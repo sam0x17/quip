@@ -4,10 +4,12 @@
 //! launch limit, a context pin from the settings, and a measured capacity
 //! receipt for this host and profile. A profile without a context pin is
 //! automatic: a matching receipt sets its ceiling, and without one a
-//! conservative fallback applies. The fallback equals the configured launch
-//! limit for now, so no existing installation changes its limit before Quip
-//! can measure it. A probe writes receipts with [`write_receipt`]; the daemon
-//! reads them at startup.
+//! conservative fallback applies. The fallback equals the launch limit of
+//! earlier releases for now, so no existing installation changes its limit
+//! before Quip can measure it. A probe writes receipts with
+//! [`write_receipt`]. The daemon resolves a managed engine's receipt each
+//! time it launches an engine generation, which stages the resolved ceiling
+//! and instance count, and an external endpoint's receipt when it starts.
 //!
 //! The probe's private records, its report, run, candidate and applied
 //! records, live beside the receipts under `<state>/capacity/`. The host's
@@ -203,19 +205,18 @@ impl InstancePolicy {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CapacityTarget {
     pub profile: CapacityProfile,
-    /// The context pin, or the backend's launch limit when the context is
-    /// automatic: the model limit on managed oMLX and the shipped default
-    /// `ctx-size` on managed llama.cpp. A receipt never raises the ceiling
-    /// above it.
+    /// The context pin, or the model limit when the context is automatic.
+    /// A receipt never raises the ceiling above it.
     pub configured: u64,
     /// The model's own context limit, when known.
     pub model_limit: Option<u64>,
     /// No context pin: a matching receipt sets the ceiling, and without one
     /// `fallback` applies.
     pub automatic: bool,
-    /// The automatic ceiling without a matching receipt. It equals
-    /// `configured` until Quip can measure capacity, so no installation's
-    /// limit changes before then.
+    /// The automatic ceiling without a matching receipt. Until Quip can
+    /// measure capacity it is the limit earlier releases launched with, so
+    /// no installation's limit changes before then: the model limit on
+    /// managed oMLX and the shipped default `ctx-size` on managed llama.cpp.
     pub fallback: u64,
     pub instances: InstancePolicy,
 }
@@ -284,7 +285,9 @@ impl CapacityTarget {
         Self::omlx_with_maximum(managed, maximum)
     }
 
-    fn omlx_with_maximum(managed: &ManagedOmlxSettings, maximum: u32) -> Option<Self> {
+    /// The managed oMLX target on a host that runs at most `maximum`
+    /// instances.
+    pub(crate) fn omlx_with_maximum(managed: &ManagedOmlxSettings, maximum: u32) -> Option<Self> {
         let entry = quip_models::catalog::catalog_entry(&managed.model)?;
         let artifact = entry.mac_artifact;
         let environment = crate::engine::omlx::provision::environment_identity();
@@ -321,7 +324,8 @@ impl CapacityTarget {
     pub(crate) fn llama(managed: &ManagedLlamaSettings, tier: GgufTier) -> Option<Self> {
         let entry = quip_models::catalog::catalog_entry(&managed.model)?;
         let candidate = entry.linux_candidate;
-        let configured = u64::from(managed.configured_context_tokens());
+        let model_limit = u64::from(entry.mac_profile.context_tokens);
+        let configured = managed.context_tokens.map_or(model_limit, u64::from);
         Some(Self {
             profile: CapacityProfile {
                 host: host_fingerprint().into(),
@@ -344,9 +348,10 @@ impl CapacityTarget {
                 ple_ssd_offload: false,
             },
             configured,
-            model_limit: Some(u64::from(entry.mac_profile.context_tokens)),
+            model_limit: Some(model_limit),
             automatic: managed.context_tokens.is_none(),
-            fallback: configured,
+            // The pin, or the shipped default `ctx-size`.
+            fallback: u64::from(managed.configured_context_tokens()),
             // One router drives one GPU with one slot.
             instances: InstancePolicy::Automatic { max: 1 },
         })
@@ -706,7 +711,10 @@ impl ContextCapacity {
         format!("{base}; {note}")
     }
 
-    /// What raising the effective ceiling would take, by the limit that set it.
+    /// What raising the effective ceiling would take, by the limit that set
+    /// it. A managed engine applies a new measurement at its next launch and
+    /// a settings change through the settings transaction, so neither needs
+    /// a separate restart.
     pub fn raise_hint(&self) -> &'static str {
         let measured = self
             .measured
@@ -714,13 +722,15 @@ impl ContextCapacity {
         if self.model_limit == Some(self.limit) {
             "This is the largest context the model supports."
         } else if measured && self.limit < self.configured {
-            "Raising it requires a new capacity measurement and a daemon restart."
+            "Raising it requires a new capacity measurement."
         } else if measured {
-            "Raising it requires a larger context_tokens in the backend settings, a new capacity \
-             measurement and a daemon restart."
+            "Raising it requires a larger context_tokens in the backend settings and a new \
+             capacity measurement."
+        } else if self.automatic && self.limit == self.fallback && self.fallback < self.configured {
+            "Raising it requires a capacity measurement or a context_tokens pin in the backend \
+             settings."
         } else {
-            "Raising it requires a larger context_tokens in the backend settings and a daemon \
-             restart."
+            "Raising it requires a larger context_tokens in the backend settings."
         }
     }
 }
@@ -811,7 +821,8 @@ fn classify(
 }
 
 /// Atomically replace the receipt for its profile in the private state
-/// directory. The daemon applies it at its next start.
+/// directory. A managed engine applies it at its next launch, and an
+/// external endpoint at the next daemon start.
 pub fn write_receipt(state_dir: &Path, receipt: &CapacityReceipt) -> io::Result<PathBuf> {
     receipt
         .validate()

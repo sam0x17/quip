@@ -51,9 +51,10 @@ pub struct ChatModelPreferences {
     pub revision: Revision,
     pub model: Option<String>,
     pub thinking: Option<ReasoningLevel>,
-    /// Requested per-chat context ceiling. `None` follows the daemon's
-    /// effective ceiling. A value above a later, smaller ceiling is kept but
-    /// clamped when displayed and routed.
+    /// Requested per-chat context ceiling. `None` follows the effective
+    /// ceiling of the backend generation that serves the chat. A value above
+    /// a later, smaller ceiling is kept but clamped when displayed and
+    /// routed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_tokens: Option<u64>,
     pub scoped_models: Vec<String>,
@@ -75,8 +76,9 @@ pub struct ChatModelState {
     /// `display.context_tokens` is the chat's effective ceiling: the requested
     /// value clamped to `context_limit`.
     pub display: DisplayProfile,
-    /// The daemon's effective context ceiling for this backend and host. Zero
-    /// when an older daemon omits it.
+    /// The effective context ceiling of the current backend generation on
+    /// this host. A managed engine's changes when it restarts with a new
+    /// capacity measurement. Zero when an older daemon omits it.
     #[serde(default)]
     pub context_limit: u64,
     /// Selectable per-chat ceilings in ascending order. The last entry is
@@ -111,7 +113,7 @@ pub struct ChatModelUpdate {
 pub enum ChatModelChange {
     Model(String),
     Thinking(ReasoningLevel),
-    /// `None` follows the daemon's effective ceiling.
+    /// `None` follows the backend generation's effective ceiling.
     Context(Option<u64>),
     Scope(Vec<String>),
     /// Applies several non-batch changes in order as one revision. A thinking

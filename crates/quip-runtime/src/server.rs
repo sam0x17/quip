@@ -1,7 +1,8 @@
 use crate::{
     ExecutionConfig,
     engine::{
-        EngineControl, EngineController, EnginePlan, ManagedLlamaPlan, omlx::ManagedOmlxPlan,
+        EngineControl, EngineController, EnginePlan, EngineRoutes, ManagedLlamaPlan,
+        omlx::ManagedOmlxPlan,
     },
     ephemeral::{EphemeralChat, EphemeralChats},
     execution::{Control, Supervisor, goals, protocol, store_error},
@@ -54,6 +55,24 @@ impl Drop for SocketFile {
             && meta.ino() == self.ino
         {
             let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// Where `GetDisplayProfile` reads the daemon's display profile.
+#[derive(Clone)]
+enum DisplaySource {
+    /// An endpoint Quip does not manage keeps its startup profile.
+    Startup(Arc<DisplayProfile>),
+    /// A managed engine's follows its current generation.
+    Engine(Arc<EngineRoutes>),
+}
+
+impl DisplaySource {
+    fn current(&self) -> DisplayProfile {
+        match self {
+            Self::Startup(profile) => profile.as_ref().clone(),
+            Self::Engine(routes) => routes.capacity().display.clone(),
         }
     }
 }
@@ -209,18 +228,16 @@ async fn serve_inner(
         let plan = options.managed_omlx.take().map(EnginePlan::Omlx)
             .or_else(|| options.managed_llama.take().map(EnginePlan::Llama));
         let (engine, mut execution) = EngineController::initialize(&paths, plan, options.execution.take()).await?;
+        // A managed engine resolved its receipt when it launched, and does
+        // again at each later launch; only an external endpoint applies one here.
         if let Some(config) = &mut execution {
             config.apply_capacity_receipt(&paths.state);
         }
         let mut engine = Some(engine);
         let mut engine_change: Option<EngineChange> = None;
-        let display_profile = execution.as_ref().map(|config| {
-            Arc::new(DisplayProfile {
-                model: config.provider.profile().model.clone(),
-                thinking: config.request_options.reasoning.map_or("off", |level| level.as_str()).to_owned(),
-                context_tokens: config.policy.context_window,
-                automatic_compaction: true,
-            })
+        let display_profile = execution.as_ref().map(|config| match &config.engine_routes {
+            Some(routes) => DisplaySource::Engine(routes.clone()),
+            None => DisplaySource::Startup(Arc::new(config.display_profile())),
         });
         let mut supervisor = execution.map(|config| Supervisor::new(config, &paths, journal.clone())).transpose()?;
         if let Some(supervisor) = &mut supervisor {
@@ -412,7 +429,7 @@ struct ConnectionServices {
     resources: crate::resources::SessionResources,
     ephemeral_chats: EphemeralChats,
     journal: JournalHandle,
-    display_profile: Option<Arc<DisplayProfile>>,
+    display_profile: Option<DisplaySource>,
     control: Option<mpsc::Sender<Control>>,
     previews: Option<LivePreviews>,
     blobs: Arc<BlobStore>,
@@ -594,7 +611,7 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                 .await
         } else if matches!(request.action, ClientAction::GetDisplayProfile) {
             Ok(ServerResult::DisplayProfile(
-                display_profile.as_deref().cloned(),
+                display_profile.as_ref().map(DisplaySource::current),
             ))
         } else if let ClientAction::Engine(command) = request.action {
             let (reply, response) = oneshot::channel();

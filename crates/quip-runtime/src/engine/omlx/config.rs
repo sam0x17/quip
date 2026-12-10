@@ -12,6 +12,8 @@ use std::{
 };
 
 const GIB: u64 = 1 << 30;
+/// The smallest context Quip offers, as for a context pin.
+const MINIMUM_CONTEXT_TOKENS: u32 = quip_agent::compaction::MINIMUM_CONTEXT_CEILING as u32;
 const MINIMUM_MEMORY_GIB: u64 = 96;
 const OS_RESERVE_GIB: u64 = 16;
 const INSTANCE_BUDGET_GIB: u64 = 64;
@@ -29,7 +31,11 @@ pub struct OmlxConfig {
     pub model_id: String,
     pub weights: PathBuf,
     pub port: NonZeroU16,
+    /// Model instances, each an alias that serves one request at a time.
     pub instances: NonZeroU32,
+    /// The context ceiling of every instance, from 16,384 tokens to the
+    /// model's limit. The daemon stages its resolved capacity here.
+    pub context_tokens: u32,
     /// Zero disables oMLX's native idle timeout.
     pub idle_timeout_seconds: u32,
 }
@@ -89,6 +95,13 @@ impl OmlxConfig {
         ))?;
         validate_preferences(self.instances, self.idle_timeout_seconds)?;
         check_capacity(self.instances, host_memory_bytes)?;
+        let profile = model.mac_profile;
+        if !(MINIMUM_CONTEXT_TOKENS..=profile.context_tokens).contains(&self.context_tokens) {
+            return Err(OmlxError::Invalid(
+                "the oMLX context must be between 16,384 tokens and the model's limit",
+            ));
+        }
+        let output_tokens = output_tokens(profile.max_output_tokens, self.context_tokens);
 
         if !self.weights.is_absolute() || !base.is_absolute() {
             return Err(OmlxError::Invalid(
@@ -152,7 +165,6 @@ impl OmlxConfig {
                     .map_err(io::Error::from)?,
             );
 
-            let profile = model.mac_profile;
             let reasoning = profile.default_reasoning;
             let sampling = reasoning.sampling();
             let capacity = capacity_settings(&profile);
@@ -175,8 +187,8 @@ impl OmlxConfig {
                         "is_pinned": false,
                         "ttl_seconds": null,
                         "trust_remote_code": true,
-                        "max_context_window": profile.context_tokens,
-                        "max_tokens": profile.max_output_tokens,
+                        "max_context_window": self.context_tokens,
+                        "max_tokens": output_tokens,
                         "temperature": sampling.temperature,
                         "top_p": sampling.top_p,
                         "top_k": sampling.top_k,
@@ -212,7 +224,7 @@ impl OmlxConfig {
                     "cache": cache_settings,
                     "auth": {"api_key": api_key, "skip_api_key_verification": false, "allow_unauthenticated_inference": false},
                     "huggingface": {"hf_cache_enabled": false},
-                    "sampling": {"max_context_window": profile.context_tokens, "max_tokens": profile.max_output_tokens},
+                    "sampling": {"max_context_window": self.context_tokens, "max_tokens": output_tokens},
                 }),
             )?;
             models.sync_all()?;
@@ -239,6 +251,13 @@ impl OmlxConfig {
             api_key,
         })
     }
+}
+
+/// The output limit staged with a context ceiling: the model's output limit,
+/// at most an eighth of the context, which is what a request at that
+/// ceiling reserves for output.
+fn output_tokens(max_output_tokens: u32, context_tokens: u32) -> u32 {
+    max_output_tokens.min(context_tokens / 8).max(1)
 }
 
 /// Launch settings that change what oMLX allocates, apart from the context
@@ -343,6 +362,7 @@ mod tests {
             weights,
             port: NonZeroU16::new(8200).unwrap(),
             instances: NonZeroU32::new(1).unwrap(),
+            context_tokens: 1_048_576,
             idle_timeout_seconds: 900,
         }
     }
@@ -494,6 +514,42 @@ mod tests {
         mtp.mac_profile.mtp_enabled = true;
         for changed in [slots, mtp] {
             assert_ne!(capacity_preset_digest(&changed), digest);
+        }
+    }
+
+    #[test]
+    fn every_instance_and_the_sampling_defaults_stage_the_given_context() {
+        let root = tempfile::tempdir().unwrap();
+        let state = private_state(root.path());
+        let mut config = fixture(root.path());
+        config.instances = NonZeroU32::new(2).unwrap();
+        for (name, context, output) in [
+            ("measured", 524_288, 32_768),
+            ("small", 131_072, 16_384),
+            ("floor", 16_384, 2_048),
+        ] {
+            config.context_tokens = context;
+            let prepared = config.stage(&state.join(name), 256 * GIB).unwrap();
+            let models = read_json(prepared.base.join("model_settings.json"));
+            let models = models["models"].as_object().unwrap();
+            assert_eq!(models.len(), 2);
+            for model in models.values() {
+                assert_eq!(model["max_context_window"], context, "{name}");
+                assert_eq!(model["max_tokens"], output, "{name}");
+            }
+            let settings = read_json(prepared.base.join("settings.json"));
+            assert_eq!(settings["sampling"]["max_context_window"], context);
+            assert_eq!(settings["sampling"]["max_tokens"], output);
+            // oMLX applies the scheduler's limit to each model entry, so
+            // every alias serves one request at a time.
+            assert_eq!(settings["scheduler"]["max_concurrent_requests"], 1);
+        }
+        for context in [16_383, 1_048_577] {
+            config.context_tokens = context;
+            assert!(matches!(
+                config.stage(&state.join(format!("refused-{context}")), 256 * GIB),
+                Err(OmlxError::Invalid(_))
+            ));
         }
     }
 

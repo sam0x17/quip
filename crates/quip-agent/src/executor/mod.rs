@@ -114,6 +114,11 @@ pub struct InferenceRoute {
     /// Per-chat context ceiling, bounded by the backend generation profile.
     /// `None` uses the executor's configured maximum.
     pub context_tokens: Option<u64>,
+    /// The backend generation's context ceiling, which bounds
+    /// `context_tokens` and the larger ceiling a chat is told to choose
+    /// when its own cannot hold the fixed prompt. `None` uses the
+    /// executor's configured maximum.
+    pub context_limit: Option<u64>,
     pub revoked: Cancellation,
     pub assignment: Box<dyn Send>,
 }
@@ -468,12 +473,15 @@ impl Executor {
                 if revoked.is_some_and(Cancellation::is_cancelled) {
                     return self.block(lease, ENGINE_DISABLED_RUN_REASON).await;
                 }
-                let mut policy = self.policy;
-                policy.replay_thinking = self.request_options.replay_thinking;
-                policy = match policy
-                    .with_ceiling(route.as_ref().and_then(|route| route.context_tokens))
-                {
-                    Ok(policy) => policy,
+                let mut base = self.policy;
+                base.replay_thinking = self.request_options.replay_thinking;
+                // The generation's ceiling bounds the chat's, and a chat is
+                // never told to choose a ceiling the generation cannot offer.
+                let (maximum, mut policy) = match base.with_ceilings(
+                    route.as_ref().and_then(|route| route.context_limit),
+                    route.as_ref().and_then(|route| route.context_tokens),
+                ) {
+                    Ok(ceilings) => ceilings,
                     Err(error) => {
                         drop(permit);
                         return self.block(lease, error.to_string()).await;
@@ -485,7 +493,7 @@ impl Executor {
                     provider.profile().image_tokens,
                     &mut image_sizes,
                 );
-                if let Some(reason) = policy.ceiling_shortfall(self.policy, costs.fixed) {
+                if let Some(reason) = policy.ceiling_shortfall(maximum, costs.fixed) {
                     drop(permit);
                     return self.block(lease, reason).await;
                 }

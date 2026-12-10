@@ -57,12 +57,26 @@ impl ExecutionConfig {
         };
         FixedContextCosts::from_system(&system, 0, 0).total()
     }
+
+    /// What `GetDisplayProfile` reports for this configuration's capacity.
+    pub(crate) fn display_profile(&self) -> DisplayProfile {
+        DisplayProfile {
+            model: self.provider.profile().model.clone(),
+            thinking: self
+                .request_options
+                .reasoning
+                .map_or("off", ReasoningLevel::as_str)
+                .into(),
+            context_tokens: self.capacity.limit,
+            automatic_compaction: true,
+        }
+    }
 }
 
-/// Per-chat ceilings offered for one backend. The last entry is the
-/// effective daemon ceiling and stands for automatic sizing.
+/// Per-chat ceilings offered for one backend generation. The last entry is
+/// the generation's effective ceiling and stands for automatic sizing.
 #[derive(Clone)]
-pub(super) struct ContextChoices {
+pub(crate) struct ContextChoices {
     limit: u64,
     choices: Arc<[u64]>,
     reason: Arc<str>,
@@ -71,7 +85,7 @@ pub(super) struct ContextChoices {
 
 impl ContextChoices {
     pub(super) fn new(config: &ExecutionConfig, tools: &NativeTools) -> Self {
-        let limit = config.policy.context_window;
+        let limit = config.capacity.limit;
         Self {
             limit,
             choices: context_choices(
@@ -87,8 +101,29 @@ impl ContextChoices {
 
     /// A stored request above a later, smaller ceiling is clamped rather than
     /// discarded, so it applies again if the ceiling returns.
-    fn effective(&self, requested: Option<u64>) -> u64 {
+    pub(crate) fn effective(&self, requested: Option<u64>) -> u64 {
         requested.map_or(self.limit, |tokens| tokens.min(self.limit))
+    }
+}
+
+/// One engine generation's context capacity as chats see it: the limits the
+/// launch resolved, the per-chat ceilings `/model` offers, and the display
+/// profile. A managed engine builds one at every launch; an endpoint Quip
+/// does not manage has one for the daemon's lifetime.
+pub(crate) struct GenerationCapacity {
+    pub(crate) capacity: crate::capacity::ContextCapacity,
+    pub(crate) choices: ContextChoices,
+    pub(crate) display: DisplayProfile,
+}
+
+impl GenerationCapacity {
+    /// The capacity of `config`, whose `capacity` the launch resolved.
+    pub(crate) fn new(config: &ExecutionConfig) -> Self {
+        Self {
+            capacity: config.capacity.clone(),
+            choices: ContextChoices::new(config, &NativeTools::new()),
+            display: config.display_profile(),
+        }
     }
 }
 
@@ -113,6 +148,8 @@ pub(super) struct ChatInference {
     journal: JournalHandle,
     models: Arc<[ChatModel]>,
     default_reasoning: Option<ReasoningLevel>,
+    /// The daemon's ceilings for an endpoint Quip does not manage. A managed
+    /// engine's come from its current generation.
     context: ContextChoices,
     provider: OpenAiProvider,
     admission: Arc<Semaphore>,
@@ -120,6 +157,15 @@ pub(super) struct ChatInference {
 }
 
 impl ChatInference {
+    /// The ceilings of the current engine generation, which stay those of
+    /// the last generation while the engine is stopped.
+    fn context(&self) -> ContextChoices {
+        self.managed.as_ref().map_or_else(
+            || self.context.clone(),
+            |routes| routes.capacity().choices.clone(),
+        )
+    }
+
     fn selection<'a>(
         &'a self,
         preferences: &ChatModelPreferences,
@@ -142,10 +188,11 @@ impl ChatInference {
 
     fn state(&self, session_id: SessionId, preferences: ChatModelPreferences) -> ChatModelState {
         let (model, reasoning) = self.selection(&preferences);
+        let context = self.context();
         let display = DisplayProfile {
             model: model.id.clone(),
             thinking: reasoning.map_or("off", ReasoningLevel::as_str).into(),
-            context_tokens: self.context.effective(preferences.context_tokens),
+            context_tokens: context.effective(preferences.context_tokens),
             automatic_compaction: true,
         };
         ChatModelState {
@@ -153,10 +200,10 @@ impl ChatInference {
             preferences,
             models: self.models.to_vec(),
             display,
-            context_limit: self.context.limit,
-            context_choices: self.context.choices.to_vec(),
-            context_reason: self.context.reason.to_string(),
-            context_hint: self.context.hint.into(),
+            context_limit: context.limit,
+            context_choices: context.choices.to_vec(),
+            context_reason: context.reason.to_string(),
+            context_hint: context.hint.into(),
             default_thinking: self.default_reasoning,
         }
     }
@@ -167,13 +214,13 @@ impl ChatInference {
             .await
     }
 
-    /// The effective ceiling a summary or turn in this chat must respect, or
-    /// `None` when the chat follows the daemon's ceiling.
-    pub(super) async fn context_ceiling(&self, id: SessionId) -> quip_store::Result<Option<u64>> {
+    /// The ceilings a summary in this chat must respect, as a route carries
+    /// them: the current generation's limit and the chat's effective
+    /// ceiling under it.
+    pub(super) async fn context_ceilings(&self, id: SessionId) -> quip_store::Result<(u64, u64)> {
         let preferences = self.preferences(id).await?;
-        Ok(preferences
-            .context_tokens
-            .map(|_| self.context.effective(preferences.context_tokens)))
+        let context = self.context();
+        Ok((context.limit, context.effective(preferences.context_tokens)))
     }
 
     fn apply(
@@ -204,9 +251,9 @@ impl ChatInference {
             }
             ChatModelChange::Context(None) => preferences.context_tokens = None,
             ChatModelChange::Context(Some(tokens)) => {
-                if !self.context.choices.contains(&tokens) {
-                    let choices = self
-                        .context
+                let context = self.context();
+                if !context.choices.contains(&tokens) {
+                    let choices = context
                         .choices
                         .iter()
                         .map(u64::to_string)
@@ -221,7 +268,7 @@ impl ChatInference {
                 }
                 // The effective ceiling itself means automatic sizing, so a
                 // later measurement can raise or lower it.
-                preferences.context_tokens = (tokens != self.context.limit).then_some(tokens);
+                preferences.context_tokens = (tokens != context.limit).then_some(tokens);
             }
             ChatModelChange::Scope(scope) => {
                 let ids: HashSet<_> = scope.iter().collect();
@@ -261,9 +308,13 @@ impl InferenceRouter for ChatInference {
         Box::pin(async move {
             let preferences = self.preferences(session).await?;
             let (model, reasoning) = self.selection(&preferences);
+            // Every route carries the chat's ceiling. A managed route takes
+            // it from the generation it routes to.
             let mut route = match &self.managed {
                 Some(managed) => {
-                    let Some(route) = managed.route_model(session, run, private, &model.id).await
+                    let Some(route) = managed
+                        .route_model(session, run, private, &model.id, preferences.context_tokens)
+                        .await
                     else {
                         return Ok(None);
                     };
@@ -280,16 +331,14 @@ impl InferenceRouter for ChatInference {
                         permit: self.admission.clone(),
                         gate: None,
                         reasoning,
-                        context_tokens: None,
+                        context_tokens: Some(self.context.effective(preferences.context_tokens)),
+                        context_limit: Some(self.context.limit),
                         revoked: Cancellation::new(),
                         assignment: Box::new(()),
                     }
                 }
             };
             route.reasoning = reasoning;
-            route.context_tokens = preferences
-                .context_tokens
-                .map(|_| self.context.effective(preferences.context_tokens));
             Ok(Some(route))
         })
     }
@@ -410,5 +459,183 @@ mod tests {
         assert_eq!(choices.effective(None), 1_048_576);
         assert_eq!(choices.effective(Some(65_536)), 65_536);
         assert_eq!(choices.effective(Some(2_097_152)), 1_048_576);
+    }
+
+    /// A managed chat sees the capacity of the engine generation that is
+    /// running, or that ran last: a measurement saved between launches
+    /// changes its ceilings at the next launch, without a daemon restart.
+    mod generations {
+        use super::*;
+        use crate::{
+            capacity::{CapacityReceipt, CapacityTarget, ReceiptLookup},
+            engine::omlx::ManagedInference,
+            journal::Job,
+            settings::ManagedOmlxSettings,
+        };
+        use quip_agent::executor::InferenceGate;
+        use quip_store::Store;
+
+        // 2026-12-09T00:00:00Z
+        const MEASURED_AT: TimestampMs = 1_796_774_400_000;
+
+        struct OpenGate;
+
+        impl InferenceGate for OpenGate {
+            fn acquire(&self) -> std::result::Result<Box<dyn Send>, String> {
+                Ok(Box::new(()))
+            }
+        }
+
+        fn config() -> ExecutionConfig {
+            let mut config = ExecutionConfig::omlx_with_endpoint(
+                quip_models::EndpointConfig::new("http://127.0.0.1:9/v1/chat/completions").unwrap(),
+                "qwen4-abliterated",
+                std::env::current_exe().unwrap(),
+                1_048_576,
+                32_768,
+            )
+            .unwrap();
+            // The single slot serves the catalog model by its id.
+            config.configure_chat_models("oMLX", ["qwen4-abliterated"]);
+            config
+        }
+
+        /// A generation launched with the measurement `measured`, or with
+        /// none.
+        fn generation(measured: Option<u64>) -> (ManagedInference, Arc<GenerationCapacity>) {
+            let target = CapacityTarget::omlx_with_maximum(
+                &ManagedOmlxSettings::new("/fixture/python".into()),
+                3,
+            )
+            .unwrap();
+            let lookup = measured.map_or(ReceiptLookup::Missing, |tokens| {
+                ReceiptLookup::Matched(CapacityReceipt::new(
+                    target.profile.clone(),
+                    tokens,
+                    MEASURED_AT,
+                    "fixture probe",
+                ))
+            });
+            let mut config = config();
+            config.capacity = target.resolve_lookup(lookup);
+            let inference = ManagedInference::single(config.provider.clone(), Arc::new(OpenGate));
+            (inference, Arc::new(GenerationCapacity::new(&config)))
+        }
+
+        async fn session(journal: &JournalHandle) -> SessionId {
+            let id = SessionId::new();
+            let command = Command::CreateSession {
+                id,
+                branch_id: BranchId::new(),
+                parent_id: None,
+                cwd: "/".into(),
+                name: "generation test".into(),
+                environment: None,
+            };
+            journal
+                .call(move |store| {
+                    store.execute_with_disposition(&CommandRequest::new(command), crate::now_ms())
+                })
+                .await
+                .unwrap();
+            id
+        }
+
+        /// The ceiling and limit a route for `session` carries, or `None`
+        /// while no generation runs.
+        async fn routed(chats: &ChatInference, session: SessionId) -> Option<(u64, u64)> {
+            chats
+                .route(session, None, false)
+                .await
+                .unwrap()
+                .map(|route| (route.context_tokens.unwrap(), route.context_limit.unwrap()))
+        }
+
+        #[tokio::test]
+        async fn a_stored_ceiling_is_clamped_to_a_smaller_generation_and_restored_by_a_larger_one()
+        {
+            let (sender, mut receiver) = mpsc::channel::<Job>(16);
+            let mut store = Store::in_memory().unwrap();
+            let worker = tokio::spawn(async move {
+                while let Some(job) = receiver.recv().await {
+                    job(&mut store);
+                }
+            });
+            let journal = JournalHandle(sender, None);
+            let (automatic, pinned) = (session(&journal).await, session(&journal).await);
+            let (inference, capacity) = generation(None);
+            let routes = Arc::new(EngineRoutes::launched(inference, capacity));
+            let config = config();
+            let chats = ChatInference {
+                journal: journal.clone(),
+                models: config.chat_models.clone(),
+                default_reasoning: config.request_options.reasoning,
+                context: ContextChoices::new(&config, &NativeTools::new()),
+                provider: config.provider.clone(),
+                admission: Arc::new(Semaphore::new(1)),
+                managed: Some(routes.clone()),
+            };
+
+            // Without a measurement the generation runs at the model's limit.
+            // One chat chooses half of it.
+            let mut preferences = chats.preferences(pinned).await.unwrap();
+            chats
+                .apply(
+                    &mut preferences,
+                    ChatModelChange::Context(Some(524_288)),
+                    false,
+                )
+                .unwrap();
+            journal
+                .call(move |store| store.set_chat_model_preferences(pinned, preferences, 1))
+                .await
+                .unwrap();
+            assert_eq!(
+                routed(&chats, automatic).await,
+                Some((1_048_576, 1_048_576))
+            );
+            assert_eq!(routed(&chats, pinned).await, Some((524_288, 1_048_576)));
+
+            // A smaller measurement launches next: both chats get its limit,
+            // and the stored choice survives.
+            let (inference, capacity) = generation(Some(262_144));
+            routes.relaunch(inference, capacity);
+            assert_eq!(routed(&chats, automatic).await, Some((262_144, 262_144)));
+            assert_eq!(routed(&chats, pinned).await, Some((262_144, 262_144)));
+            let state = chats.state(pinned, chats.preferences(pinned).await.unwrap());
+            assert_eq!(state.preferences.context_tokens, Some(524_288));
+            assert_eq!(state.display.context_tokens, 262_144);
+            assert_eq!(state.context_limit, 262_144);
+            assert_eq!(state.context_choices.last(), Some(&262_144));
+            assert!(!state.context_choices.contains(&524_288));
+            assert_eq!(
+                state.context_reason,
+                "measured on 2026-12-09; configured 1,048,576"
+            );
+            assert_eq!(
+                state.context_hint,
+                "Raising it requires a new capacity measurement."
+            );
+            assert_eq!(routes.capacity().display.context_tokens, 262_144);
+
+            // A stopped engine routes nothing and still shows its last limit.
+            routes.stopped();
+            assert_eq!(routed(&chats, pinned).await, None);
+            let state = chats.state(pinned, chats.preferences(pinned).await.unwrap());
+            assert_eq!(state.context_limit, 262_144);
+
+            // A larger measurement restores the stored choice.
+            let (inference, capacity) = generation(Some(1_048_576));
+            routes.relaunch(inference, capacity);
+            assert_eq!(routed(&chats, pinned).await, Some((524_288, 1_048_576)));
+            assert_eq!(
+                routed(&chats, automatic).await,
+                Some((1_048_576, 1_048_576))
+            );
+            let state = chats.state(pinned, chats.preferences(pinned).await.unwrap());
+            assert_eq!(state.display.context_tokens, 524_288);
+            assert_eq!(state.context_choices.last(), Some(&1_048_576));
+            worker.abort();
+        }
     }
 }

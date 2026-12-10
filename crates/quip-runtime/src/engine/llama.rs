@@ -634,6 +634,16 @@ impl LlamaConfig {
     }
 }
 
+#[cfg(test)]
+impl LlamaConfig {
+    /// Stage this generation for a CPU router without starting it, and
+    /// return its preset.
+    pub(crate) fn staged_preset(&self) -> String {
+        drop(self.prepare(None).unwrap());
+        fs::read_to_string(self.working_directory.join("models.ini")).unwrap()
+    }
+}
+
 /// The router preset's sections: the model and its files, the context and
 /// output limits, and the runtime and placement keys.
 struct PresetText {

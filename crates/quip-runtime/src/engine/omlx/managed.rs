@@ -5,6 +5,7 @@ use super::{
 };
 use crate::{
     ExecutionConfig, Result as RuntimeResult, RuntimeError, RuntimePaths,
+    capacity::{CapacityTarget, ContextCapacity},
     settings::{ManagedOmlxSettings, Settings, SettingsError, SettingsResult},
 };
 use fs2::FileExt;
@@ -18,7 +19,7 @@ use std::{
     fs::{DirBuilder, File},
     io,
     net::{Ipv4Addr, TcpListener},
-    num::NonZeroU16,
+    num::{NonZeroU16, NonZeroU32},
     os::unix::fs::{DirBuilderExt, MetadataExt},
     path::{Path, PathBuf},
     sync::{
@@ -72,6 +73,26 @@ impl ManagedOmlxPlan {
         })
     }
 
+    /// The capacity profile of these settings on this Mac, whose memory
+    /// bounds an automatic instance count.
+    pub(crate) fn capacity_target(&self) -> Option<CapacityTarget> {
+        CapacityTarget::omlx_with_maximum(
+            &self.managed,
+            maximum_instances_for_memory(self.host_memory_bytes).max(1),
+        )
+    }
+
+    /// The capacity a launch stages, from the receipts saved under `state`:
+    /// the context ceiling and the instance count.
+    pub(crate) fn resolve(&self, state: &Path) -> ContextCapacity {
+        self.capacity_target().map_or_else(
+            || ContextCapacity::configured(u64::from(self.catalog.mac_profile.context_tokens)),
+            |target| target.resolve(state),
+        )
+    }
+
+    /// Stage and start a generation with the capacity resolved now. Its
+    /// configuration's `capacity` is that resolution.
     pub(crate) async fn start(
         &self,
         paths: &RuntimePaths,
@@ -91,6 +112,10 @@ impl ManagedOmlxPlan {
             self.catalog.id, self.catalog.mac_artifact.revision,
         ));
         owned_directory(&cache).map_err(engine_error)?;
+        // A pinned count ignores the receipt's; an automatic one adopts it.
+        let capacity = self.resolve(&paths.state);
+        let instances = NonZeroU32::new(capacity.instances).unwrap_or(NonZeroU32::MIN);
+        let context_tokens = u32::try_from(capacity.limit).unwrap_or(u32::MAX);
 
         // Old generation logs and configuration stay under state. Cache data is
         // kept by model revision and the single engine lease excludes overlap.
@@ -105,7 +130,8 @@ impl ManagedOmlxPlan {
                 model_id: self.managed.model.clone(),
                 weights: weights.clone(),
                 port,
-                instances: self.managed.instance_count(),
+                instances,
+                context_tokens,
                 idle_timeout_seconds: self.managed.idle_timeout_seconds,
             };
             let generation = root.join(format!("generation-{}", CommandId::new()));
@@ -131,6 +157,8 @@ impl ManagedOmlxPlan {
         let admission = engine.admission();
         let first = admission.try_acquire(0).map_err(engine_error)?;
         let mut execution = self.execution(first.endpoint_config().map_err(engine_error)?)?;
+        execution.capacity = capacity;
+        // One slot per staged alias.
         execution.managed_inference = Some(ManagedInference::new(
             admission.clone(),
             execution.provider.clone(),
@@ -140,6 +168,9 @@ impl ManagedOmlxPlan {
         Ok((execution, engine))
     }
 
+    /// The execution profile without a generation. Its compaction policy is
+    /// the model's limit, the backend's maximum; each route carries the
+    /// ceiling of the generation it reaches.
     pub(crate) fn execution(&self, endpoint: EndpointConfig) -> RuntimeResult<ExecutionConfig> {
         let profile = self.catalog.mac_profile;
         let mut execution = ExecutionConfig::omlx_with_endpoint(
@@ -150,11 +181,42 @@ impl ManagedOmlxPlan {
             profile.max_output_tokens,
         )?;
         execution.configure_chat_models("oMLX", [self.catalog.id]);
-        execution.capacity_target = crate::capacity::CapacityTarget::omlx(&self.managed);
         execution.max_active_runs = self.managed.max_active_runs;
         self.settings
             .apply_execution_preferences(&mut execution, self.managed.replay_thinking);
         Ok(execution)
+    }
+}
+
+#[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
+impl ManagedOmlxPlan {
+    /// The plan for `managed` on a Mac with `host_memory_bytes` of unified
+    /// memory, whose weights are sparse files recorded as verified.
+    pub(crate) fn fixture(
+        managed: ManagedOmlxSettings,
+        config_dir: &Path,
+        host_memory_bytes: u64,
+    ) -> Self {
+        let settings = Settings {
+            execution: crate::settings::ExecutionSettings::ManagedOmlx(managed.clone()),
+            ..Settings::default()
+        };
+        let catalog = quip_models::catalog::catalog_entry(&managed.model).unwrap();
+        let config_dir = config_dir.canonicalize().unwrap();
+        let weights = settings
+            .model_storage
+            .destination(&config_dir, catalog.id)
+            .unwrap();
+        super::verified_model::sparse_verified_fixture(&config_dir, catalog.id, &weights);
+        Self {
+            settings,
+            managed,
+            catalog,
+            config_dir,
+            exec_helper: "/fixture/quip-exec".into(),
+            weights,
+            host_memory_bytes,
+        }
     }
 }
 

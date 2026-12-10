@@ -228,6 +228,19 @@ impl CompactionPolicy {
         }
     }
 
+    /// This policy lowered to a backend generation's context `limit`, and
+    /// the chat policy under it for the chat's own `ceiling`. A `None` keeps
+    /// the level above it. The first policy is the maximum a chat ceiling is
+    /// measured against in [`Self::ceiling_shortfall`].
+    pub fn with_ceilings(
+        self,
+        limit: Option<u64>,
+        ceiling: Option<u64>,
+    ) -> Result<(Self, Self), CompactionError> {
+        let maximum = self.with_ceiling(limit)?;
+        Ok((maximum, maximum.with_ceiling(ceiling)?))
+    }
+
     /// Explain why this per-chat policy, lowered from `maximum`, cannot hold
     /// the fixed system prompt and tool schemas below its compaction trigger,
     /// naming the smallest ceiling that can. Compaction never removes those

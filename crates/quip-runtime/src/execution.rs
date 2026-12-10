@@ -7,6 +7,7 @@ mod extension_commands;
 pub(crate) mod goals;
 mod user_shell;
 pub(crate) use branch_summary::SummaryHistory;
+pub(crate) use chat_models::GenerationCapacity;
 
 use crate::{
     EnvironmentStore, LightpandaConfig, Result, RuntimeError, RuntimePaths, browser::Browsers,
@@ -53,9 +54,14 @@ pub struct ExecutionConfig {
     pub(crate) chat_models: Arc<[ChatModel]>,
     pub agents: AgentSettings,
     pub(crate) agents_from_settings: bool,
-    /// The effective context ceiling. `policy.context_window` matches its limit.
+    /// The effective context ceiling. For an endpoint Quip does not manage,
+    /// `policy.context_window` matches its limit. A managed engine resolves
+    /// it at each launch, and `policy` stays at the backend's maximum so
+    /// each request's route can carry the generation's ceiling.
     pub(crate) capacity: crate::capacity::ContextCapacity,
-    /// The profile whose capacity receipt can lower the configured limit.
+    /// The profile whose capacity receipt lowers an external endpoint's
+    /// configured limit at startup. Managed engines resolve their own at
+    /// each launch.
     pub(crate) capacity_target: Option<crate::capacity::CapacityTarget>,
 }
 
@@ -174,6 +180,8 @@ impl ExecutionConfig {
 
     /// Lower the configured ceiling to a matching capacity receipt in the
     /// private state directory. Without one the configured limit applies.
+    /// Only an external endpoint has a target here; a managed engine
+    /// resolves its receipt each time it launches a generation.
     pub(crate) fn apply_capacity_receipt(&mut self, state_dir: &std::path::Path) {
         let Some(target) = &self.capacity_target else {
             return;

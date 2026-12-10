@@ -339,14 +339,15 @@ impl Supervisor {
         let token = cancellation.clone();
         let candidate = request.clone();
         let task = self.branch_summaries.tasks.spawn(async move {
-            // Summaries respect the chat's own context ceiling, like its turns.
-            let ceiling = inference
-                .context_ceiling(session)
+            // Summaries respect the generation's and the chat's own context
+            // ceilings, like its turns.
+            let base = policy;
+            let (limit, ceiling) = inference
+                .context_ceilings(session)
                 .await
                 .map_err(store_error)?;
-            let maximum = policy;
-            let policy = policy
-                .with_ceiling(ceiling)
+            let (maximum, policy) = base
+                .with_ceilings(Some(limit), Some(ceiling))
                 .map_err(|error| protocol(ErrorCode::InvalidRequest, error.to_string()))?;
             let source = tokio::select! {
                 biased;
@@ -371,6 +372,11 @@ impl Supervisor {
                 _ = token.cancelled() => return Err(summary_cancelled()),
                 route = inference.route(session, None, private) => route.map_err(store_error)?.ok_or_else(engine_disabled)?,
             };
+            // An engine restart since the ceilings were read can route to a
+            // generation with another limit; its requests follow that one.
+            let policy = base
+                .with_ceilings(route.context_limit, route.context_tokens)
+                .map_or(policy, |(_, policy)| policy);
             let (provider, permit, gate, revoked, _assignment) =
                 (route.provider, route.permit, route.gate, route.revoked, route.assignment);
             let _engine = gate.as_ref().map(|gate| gate.acquire()).transpose().map_err(|message| {

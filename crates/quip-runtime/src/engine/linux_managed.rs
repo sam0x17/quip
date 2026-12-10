@@ -8,6 +8,7 @@ use super::{
 use crate::{
     ExecutionConfig, Result as RuntimeResult, RuntimePaths,
     capacity::{
+        CapacityTarget, ContextCapacity,
         host::{Eligibility, EligibilityOptions, HostFacts, NvidiaSmi},
         plan::OverheadEstimate,
     },
@@ -102,6 +103,67 @@ impl ManagedLlamaPlan {
             .map_err(|error| SettingsError::ManagedLlama(error.to_string()))
     }
 
+    /// The capacity profile of these settings with the weights of `tier`.
+    pub(crate) fn capacity_target(&self, tier: GgufTier) -> Option<CapacityTarget> {
+        CapacityTarget::llama(&self.managed, tier)
+    }
+
+    /// The capacity a launch with the weights verified at preflight
+    /// resolves from the receipts saved under `state`.
+    pub(crate) fn resolve(&self, state: &Path) -> ContextCapacity {
+        self.resolve_tier(state, self.tier)
+    }
+
+    fn resolve_tier(&self, state: &Path, tier: GgufTier) -> ContextCapacity {
+        self.capacity_target(tier).map_or_else(
+            || ContextCapacity::configured(u64::from(self.managed.configured_context_tokens())),
+            |target| target.resolve(state),
+        )
+    }
+
+    /// The `ctx-size` and `predict` a generation with `capacity` launches
+    /// with: the resolved ceiling, and the output pin or an eighth of the
+    /// ceiling up to 32,768 tokens.
+    fn launch_limits(&self, capacity: &ContextCapacity) -> (u32, u32) {
+        let context = u32::try_from(capacity.limit)
+            .unwrap_or(u32::MAX)
+            .min(i32::MAX as u32);
+        (context, self.managed.output_tokens_for(context))
+    }
+
+    /// The router configuration of a generation in `work` that runs
+    /// `weights` from the environment's `(executable, library directory)`
+    /// with `capacity`.
+    fn launch_config(
+        &self,
+        (executable, library_directory): (&Path, &Path),
+        weights: &VerifiedWeights,
+        capacity: &ContextCapacity,
+        work: PathBuf,
+    ) -> LlamaConfig {
+        let files = weights.tier.files;
+        let (context_tokens, output_tokens) = self.launch_limits(capacity);
+        LlamaConfig {
+            executable: executable.to_owned(),
+            library_directory: library_directory.to_owned(),
+            weights: weights.directory.join(files.weights),
+            projector: weights.directory.join(files.projector),
+            model_id: self.catalog.id.to_owned(),
+            context_tokens,
+            output_tokens,
+            idle_timeout_seconds: self.managed.idle_timeout_seconds,
+            placement: WeightPlacement::full_offload(files.weights_bytes, files.projector_bytes),
+            overhead: OverheadEstimate::find(
+                self.catalog.linux_candidate.gguf_architecture,
+                self.catalog.linux_candidate.backend_source_revision,
+            ),
+            backend: linux_provision::environment_identity(),
+            working_directory: work,
+        }
+    }
+
+    /// Stage and start a generation with the capacity resolved now. Its
+    /// configuration's `capacity` is that resolution.
     pub(crate) async fn start(
         &self,
         paths: &RuntimePaths,
@@ -115,36 +177,22 @@ impl ManagedLlamaPlan {
         let lease_dir = paths.state.join("managed-llama");
         let work = lease_dir.join(format!("generation-{}", quip_types::CommandId::new()));
         Directory::create(&work).map_err(super::state_error)?;
-        // The launched files and the capacity profile both follow the
-        // verified tier.
-        let tier = weights.tier;
-        let files = tier.files;
-        let engine = LlamaEngine::start(LlamaConfig {
-            executable: environment.executable().to_owned(),
-            library_directory: environment.library_directory().to_owned(),
-            weights: weights.directory.join(files.weights),
-            projector: weights.directory.join(files.projector),
-            model_id: self.catalog.id.to_owned(),
-            context_tokens: self.managed.configured_context_tokens(),
-            output_tokens: self
-                .managed
-                .output_tokens_for(self.managed.configured_context_tokens()),
-            idle_timeout_seconds: self.managed.idle_timeout_seconds,
-            placement: WeightPlacement::full_offload(files.weights_bytes, files.projector_bytes),
-            overhead: OverheadEstimate::find(
-                self.catalog.linux_candidate.gguf_architecture,
-                self.catalog.linux_candidate.backend_source_revision,
-            ),
-            backend: linux_provision::environment_identity(),
-            working_directory: work.clone(),
-        })
+        // The capacity profile follows the verified tier, as the launched
+        // files do.
+        let capacity = self.resolve_tier(&paths.state, weights.tier);
+        let engine = LlamaEngine::start(self.launch_config(
+            (environment.executable(), environment.library_directory()),
+            &weights,
+            &capacity,
+            work.clone(),
+        ))
         .await
         .map_err(super::state_error)?;
         // The healthy router holds the lease, so no earlier router can still
         // use an earlier generation.
         generations::prune_previous(&lease_dir, &work, 0, "llama.cpp");
-        let mut config =
-            self.execution_with(engine.endpoint_config().map_err(super::state_error)?, tier)?;
+        let mut config = self.execution(engine.endpoint_config().map_err(super::state_error)?)?;
+        config.capacity = capacity;
         config.managed_inference = Some(ManagedInference::single(
             config.provider.clone(),
             engine.gate(),
@@ -152,26 +200,21 @@ impl ManagedLlamaPlan {
         Ok((config, engine))
     }
 
+    /// The execution profile without a generation. Its compaction policy is
+    /// the model's limit and the largest output a launch can stage, the
+    /// backend's maximum; each route carries the ceiling of the generation
+    /// it reaches.
     pub(crate) fn execution(&self, endpoint: EndpointConfig) -> RuntimeResult<ExecutionConfig> {
-        self.execution_with(endpoint, self.tier)
-    }
-
-    /// `tier` is the verified weights' quantization tier.
-    fn execution_with(
-        &self,
-        endpoint: EndpointConfig,
-        tier: GgufTier,
-    ) -> RuntimeResult<ExecutionConfig> {
         let mut config = ExecutionConfig::llama_with_endpoint(
             endpoint,
             self.catalog.id,
             self.exec_helper.clone(),
-            u64::from(self.managed.configured_context_tokens()),
+            u64::from(self.catalog.mac_profile.context_tokens),
             self.managed
-                .output_tokens_for(self.managed.configured_context_tokens()),
+                .output_tokens
+                .unwrap_or(ManagedLlamaSettings::MAX_DERIVED_OUTPUT_TOKENS),
         )?;
         config.configure_chat_models("llama.cpp", [self.catalog.id]);
-        config.capacity_target = crate::capacity::CapacityTarget::llama(&self.managed, tier);
         config.max_active_runs = self.managed.max_active_runs;
         self.settings
             .apply_execution_preferences(&mut config, self.managed.replay_thinking);
@@ -268,19 +311,21 @@ mod tests {
         assert!(!runs_managed_llama(&state, managed.id()));
     }
 
-    #[test]
-    fn the_engine_plan_and_the_installation_name_the_verified_tier() {
-        let root = tempfile::tempdir().unwrap();
-        let private = |name: &str| {
-            let path = root.path().join(name);
-            std::fs::DirBuilder::new()
-                .mode(0o700)
-                .create(&path)
-                .unwrap();
-            path.canonicalize().unwrap()
-        };
-        let (config_dir, state_dir) = (private("config"), private("state with spaces"));
-        let managed = ManagedLlamaSettings::default();
+    fn private(path: PathBuf) -> PathBuf {
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&path)
+            .unwrap();
+        path.canonicalize().unwrap()
+    }
+
+    /// A plan for `managed` whose weights are sparse files recorded as
+    /// verified, with its settings.
+    fn fixture_plan(root: &Path, managed: ManagedLlamaSettings) -> (ManagedLlamaPlan, Settings) {
+        let (config_dir, state_dir) = (
+            private(root.join("config")),
+            private(root.join("state with spaces")),
+        );
         let settings = Settings {
             execution: ExecutionSettings::ManagedLlamaCpp(managed.clone()),
             ..Settings::default()
@@ -293,21 +338,36 @@ mod tests {
         llama_weights::sparse_verified_fixture(&config_dir, catalog.id, &weights);
         let plan = ManagedLlamaPlan {
             settings: settings.clone(),
-            managed: managed.clone(),
+            managed,
             catalog,
-            config_dir: config_dir.clone(),
+            config_dir,
             state_dir,
             exec_helper: "/fixture/quip-exec".into(),
             tier: GgufTier::setup(catalog),
             host_notices: Vec::new(),
         };
+        (plan, settings)
+    }
+
+    #[test]
+    fn the_engine_plan_and_the_installation_name_the_verified_tier() {
+        let root = tempfile::tempdir().unwrap();
+        let managed = ManagedLlamaSettings::default();
+        let (plan, settings) = fixture_plan(root.path(), managed.clone());
+        let config_dir = plan.config_dir.clone();
+        let catalog = plan.catalog;
+        let weights = settings
+            .model_storage
+            .destination(&config_dir, catalog.id)
+            .unwrap();
         let verified = plan.verified_weights().unwrap();
         assert_eq!(verified.directory, weights.canonicalize().unwrap());
         assert_eq!(verified.tier, GgufTier::setup(catalog));
-        let endpoint = EndpointConfig::new("http://127.0.0.1:9/v1/chat/completions").unwrap();
-        let execution = plan.execution_with(endpoint, verified.tier).unwrap();
         let installed = CapacityTarget::for_installation(&settings, &config_dir).unwrap();
-        assert_eq!(execution.capacity_target.as_ref(), Some(&installed));
+        assert_eq!(
+            plan.capacity_target(verified.tier).as_ref(),
+            Some(&installed)
+        );
         assert_eq!(
             installed,
             CapacityTarget::llama(&managed, verified.tier).unwrap()
@@ -321,5 +381,66 @@ mod tests {
             .set_len(1)
             .unwrap();
         assert!(plan.verified_weights().is_err());
+    }
+
+    /// Each launch stages the `ctx-size` and `predict` of the receipt saved
+    /// before it, so a new measurement applies at the next engine start
+    /// without a daemon restart.
+    #[test]
+    fn each_launch_stages_the_context_and_output_of_the_latest_receipt() {
+        let root = tempfile::tempdir().unwrap();
+        let runtime = private(root.path().join("runtime"));
+        let executable = runtime.join("llama-server");
+        std::fs::write(&executable, []).unwrap();
+        let mut launches = 0;
+        let mut stage = |plan: &ManagedLlamaPlan| {
+            // Each staging takes its own lease directory, so a lease that a
+            // parallel test's fork still holds cannot refuse the next one.
+            launches += 1;
+            let lease = private(root.path().join(format!("launch-{launches}")));
+            let work = private(lease.join("generation-1"));
+            let capacity = plan.resolve(&plan.state_dir);
+            let preset = plan
+                .launch_config(
+                    (&executable, &runtime),
+                    &plan.verified_weights().unwrap(),
+                    &capacity,
+                    work,
+                )
+                .staged_preset();
+            preset
+                .lines()
+                .filter(|line| line.starts_with("ctx-size") || line.starts_with("predict"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let (plan, _) = fixture_plan(
+            &private(root.path().join("automatic")),
+            ManagedLlamaSettings::default(),
+        );
+        let measure = |plan: &ManagedLlamaPlan, tokens| {
+            let profile = plan.capacity_target(plan.tier).unwrap().profile;
+            crate::capacity::write_receipt(
+                &plan.state_dir,
+                &crate::capacity::CapacityReceipt::new(profile, tokens, 1, "fixture probe"),
+            )
+            .unwrap();
+        };
+
+        // Without a receipt, the shipped default context.
+        assert_eq!(stage(&plan), "ctx-size = 32768\npredict = 4096");
+        measure(&plan, 184_320);
+        assert_eq!(stage(&plan), "ctx-size = 184320\npredict = 23040");
+        measure(&plan, 524_288);
+        assert_eq!(stage(&plan), "ctx-size = 524288\npredict = 32768");
+
+        // An output pin wins over the derived limit.
+        let pinned = ManagedLlamaSettings {
+            output_tokens: Some(1_024),
+            ..ManagedLlamaSettings::default()
+        };
+        let (plan, _) = fixture_plan(&private(root.path().join("pinned")), pinned);
+        measure(&plan, 184_320);
+        assert_eq!(stage(&plan), "ctx-size = 184320\npredict = 1024");
     }
 }

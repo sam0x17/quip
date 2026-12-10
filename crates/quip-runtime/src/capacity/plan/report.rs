@@ -134,8 +134,9 @@ pub struct PlanReceipt {
     /// 595.91.07 → 600.12.01`.
     pub changes: Vec<String>,
     pub explanation: String,
-    /// The ceiling the next daemon start uses with the saved settings and
-    /// receipts, and why.
+    /// The ceiling the next engine start uses with the saved settings and
+    /// receipts, and why. An external endpoint's applies at the next daemon
+    /// start.
     pub effective_context_tokens: Option<u64>,
     pub effective_cause: Option<String>,
 }
@@ -335,8 +336,13 @@ impl ProbePlan {
             self.receipt.effective_context_tokens,
             &self.receipt.effective_cause,
         ) {
+            let start = if self.backend.as_deref() == Some("external") {
+                "daemon"
+            } else {
+                "engine"
+            };
             line(format!(
-                "  The next daemon start uses {} tokens ({cause}).",
+                "  The next {start} start uses {} tokens ({cause}).",
                 grouped(tokens)
             ));
         }

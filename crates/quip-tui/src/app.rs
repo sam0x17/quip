@@ -2020,7 +2020,7 @@ mod tests {
             context_limit: 1_048_576,
             context_choices: vec![16_384, 32_768, 65_536, 131_072, 262_144, 524_288, 1_048_576],
             context_reason: "configured backend limit".into(),
-            context_hint: "Raising it requires a larger context_tokens in the backend settings and a daemon restart."
+            context_hint: "Raising it requires a larger context_tokens in the backend settings."
                 .into(),
             default_thinking: Some(ReasoningLevel::High),
         }
@@ -2175,8 +2175,9 @@ mod tests {
             "→ ✓ qwen-abliterated",
             "  Effort   off · low · ●high · xhigh",
             "  Context  16k ─ 33k ─ 66k ─ 131k ─ 262k ─ 524k ─ ●1.0M (max)",
-            "Effective ceiling 1,048,576 tokens (configured backend limit). Raising it requires a larger",
-            "in the backend settings and a daemon restart.",
+            "Effective ceiling 1,048,576 tokens (configured backend limit). Raising it requires a larger \
+             context_tokens",
+            "in the backend settings.",
         ] {
             assert!(text.contains(expected), "missing {expected:?} in\n{text}");
         }

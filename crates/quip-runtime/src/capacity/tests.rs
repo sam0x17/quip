@@ -216,19 +216,20 @@ fn the_effective_limit_is_the_smallest_known_limit_and_says_why() {
     assert_eq!(invalid.limit, 1_048_576);
     assert!(invalid.reason().contains("unusable"));
 
-    // The advice names what can raise the limit that applies.
-    let settings = "Raising it requires a larger context_tokens in the backend settings and \
-                    a daemon restart.";
+    // The advice names what can raise the limit that applies. A managed
+    // engine resolves its ceiling at every launch, so no advice asks for a
+    // daemon restart.
+    let settings = "Raising it requires a larger context_tokens in the backend settings.";
     assert_eq!(configured.raise_hint(), settings);
     assert_eq!(backend.raise_hint(), settings);
     assert_eq!(
         measured.raise_hint(),
-        "Raising it requires a new capacity measurement and a daemon restart."
+        "Raising it requires a new capacity measurement."
     );
     assert_eq!(
         ContextCapacity::resolve(262_144, None, receipt(262_144)).raise_hint(),
-        "Raising it requires a larger context_tokens in the backend settings, a new capacity \
-         measurement and a daemon restart."
+        "Raising it requires a larger context_tokens in the backend settings and a new \
+         capacity measurement."
     );
     let model_hint = "This is the largest context the model supports.";
     assert_eq!(model.raise_hint(), model_hint);
@@ -372,18 +373,33 @@ fn an_automatic_context_follows_a_receipt_and_falls_back_to_the_configured_limit
         1_048_576
     );
 
-    // Automatic llama.cpp keeps the shipped 32,768-token launch limit as its
-    // configured value and fallback, so a receipt cannot raise it yet.
+    // Automatic llama.cpp requests the model limit, and without a receipt
+    // falls back to the shipped 32,768-token `ctx-size`. Each launch stages
+    // the resolved limit, so a receipt can raise it.
     let llama = llama_target(None);
     assert!(llama.automatic);
-    assert_eq!((llama.configured, llama.fallback), (32_768, 32_768));
-    assert_eq!(llama.resolve_lookup(ReceiptLookup::Missing).limit, 32_768);
-    let receipt = llama.resolve_lookup(matched(&llama, 184_320));
-    assert_eq!(receipt.limit, 32_768);
+    assert_eq!((llama.configured, llama.fallback), (1_048_576, 32_768));
+    let unmeasured = llama.resolve_lookup(ReceiptLookup::Missing);
+    assert_eq!(unmeasured.limit, 32_768);
     assert_eq!(
-        receipt.cause(),
-        "clamped by the backend launch limit; measured 184,320 on 2026-12-09"
+        unmeasured.cause(),
+        "conservative automatic limit; not measured on this host"
     );
+    assert_eq!(
+        unmeasured.raise_hint(),
+        "Raising it requires a capacity measurement or a context_tokens pin in the backend \
+         settings."
+    );
+    let receipt = llama.resolve_lookup(matched(&llama, 184_320));
+    assert_eq!(receipt.limit, 184_320);
+    assert_eq!(receipt.cause(), "measured on 2026-12-09");
+    assert_eq!(
+        receipt.raise_hint(),
+        "Raising it requires a new capacity measurement."
+    );
+    // A pinned llama.cpp context is its own fallback.
+    let pinned = llama_target(Some(65_536));
+    assert_eq!((pinned.configured, pinned.fallback), (65_536, 65_536));
 }
 
 #[test]

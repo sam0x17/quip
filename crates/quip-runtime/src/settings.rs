@@ -167,7 +167,8 @@ pub enum ExecutionSettings {
 /// Candidate Linux CUDA profile with one inference slot.
 ///
 /// The 32,768-token default context passed long-prompt recall on the RTX 4090.
-/// It is a measured lower bound; the usable ceiling is not established yet.
+/// It is a measured lower bound and the automatic context's fallback: a
+/// capacity receipt for this host sets the ceiling of each engine launch.
 /// Quip's system prompt and tool definitions take about 10,000 tokens, so the
 /// earlier 8,192-token default could not hold an agent turn. Reasoning tokens
 /// count against the output limit, which follows the launched context unless
@@ -183,7 +184,9 @@ pub enum ExecutionSettings {
 pub struct ManagedLlamaSettings {
     pub model: String,
     pub idle_timeout_seconds: u32,
-    /// Context pin in tokens. `None` uses [`Self::DEFAULT_CONTEXT_TOKENS`].
+    /// Context pin in tokens. `None` is automatic: a matching capacity
+    /// receipt sets the ceiling, and [`Self::DEFAULT_CONTEXT_TOKENS`]
+    /// applies without one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub context_tokens: Option<u32>,
     /// Output pin in tokens. `None` derives the limit from the launched
@@ -217,7 +220,8 @@ impl ManagedLlamaSettings {
     /// how to adopt the current default.
     pub const PREVIOUS_DEFAULT_CONTEXT_TOKENS: u32 = 8_192;
 
-    /// The `ctx-size` the engine launches with: the pin or the default.
+    /// The context pin, or the shipped default that an automatic context
+    /// falls back to without a matching capacity receipt.
     pub fn configured_context_tokens(&self) -> u32 {
         self.context_tokens.unwrap_or(Self::DEFAULT_CONTEXT_TOKENS)
     }

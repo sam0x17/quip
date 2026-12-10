@@ -49,6 +49,29 @@ pub(crate) async fn start_mock(base: &Path) -> Result<OmlxEngine, OmlxError> {
     Err(OmlxError::AddressInUse)
 }
 
+/// An executable standing in for oMLX's Python in `directory`. It runs
+/// [`mock_server`] on the `--port` it is given, in the generation directory
+/// the managed launch starts it in, so the mock serves that generation's
+/// key and aliases.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub(crate) fn mock_python(directory: &Path) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let runner = std::env::current_exe().unwrap();
+    let python = directory.join("python");
+    fs::write(
+        &python,
+        format!(
+            "#!/bin/sh\nwhile [ \"$#\" -gt 0 ]; do\n\
+             if [ \"$1\" = --port ]; then export QUIP_OMLX_TEST_PORT=\"$2\"; fi\n\
+             shift\ndone\nexec '{}' --ignored --exact engine::omlx::tests::mock_server\n",
+            runner.to_str().unwrap().replace('\'', "'\\''")
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&python, fs::Permissions::from_mode(0o700)).unwrap();
+    python
+}
+
 #[test]
 #[ignore = "invoked as the managed child by lifecycle tests"]
 fn mock_server() {
@@ -56,6 +79,28 @@ fn mock_server() {
         return;
     };
     let listen = TcpListener::bind((Ipv4Addr::LOCALHOST, port.parse::<u16>().unwrap())).unwrap();
+    // A staged generation names its key and aliases. Without one, the
+    // fixture's prepared launch uses the fixture key and two aliases.
+    let staged = |name: &str| {
+        fs::read(name)
+            .ok()
+            .map(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).unwrap())
+    };
+    let api_key = staged("settings.json").map_or_else(
+        || FIXTURE_KEY.to_owned(),
+        |settings| settings["auth"]["api_key"].as_str().unwrap().to_owned(),
+    );
+    let aliases: Vec<serde_json::Value> = staged("model_settings.json").map_or_else(
+        || ["local-qwen4", "local-qwen4-2"].map(Into::into).into(),
+        |models| {
+            models["models"]
+                .as_object()
+                .unwrap()
+                .values()
+                .map(|model| model["model_alias"].clone())
+                .collect()
+        },
+    );
     for stream in listen.incoming() {
         let mut stream = stream.unwrap();
         let mut reader = BufReader::new(&stream);
@@ -70,7 +115,7 @@ fn mock_server() {
             }
             authenticated |= line.trim().split_once(':').is_some_and(|(key, value)| {
                 key.eq_ignore_ascii_case("authorization")
-                    && value.trim() == format!("Bearer {FIXTURE_KEY}")
+                    && value.trim() == format!("Bearer {api_key}")
             });
         }
         let mode = fs::read_to_string("fixture-mode").unwrap_or_default();
@@ -101,7 +146,7 @@ fn mock_server() {
                 (
                     200,
                     serde_json::json!({
-                        "status": "ok", "version": version, "models_discovered": 2,
+                        "status": "ok", "version": version, "models_discovered": aliases.len(),
                         "models_loaded": loaded, "models_loading": loading,
                     "active_requests": active, "waiting_requests": waiting,
                     "model_memory_used": u64::from(loaded) * 4096,
@@ -111,7 +156,10 @@ fn mock_server() {
             }
             "/v1/models" if authenticated => (
                 200,
-                r#"{"data":[{"id":"local-qwen4"},{"id":"local-qwen4-2"}]}"#.into(),
+                serde_json::json!({
+                    "data": aliases.iter().map(|id| serde_json::json!({"id": id})).collect::<Vec<_>>(),
+                })
+                .to_string(),
             ),
             _ => (401, String::new()),
         };

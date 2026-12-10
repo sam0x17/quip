@@ -4,7 +4,9 @@ use super::{
     state_error,
 };
 use crate::{
-    ExecutionConfig, Result, RuntimeError, RuntimePaths, execution::protocol,
+    ExecutionConfig, Result, RuntimeError, RuntimePaths,
+    capacity::ContextCapacity,
+    execution::{GenerationCapacity, protocol},
     settings::filesystem::Directory,
 };
 use quip_agent::executor::InferenceRoute;
@@ -13,6 +15,7 @@ use quip_tools::native::Cancellation;
 use quip_types::*;
 use std::{
     collections::BTreeSet,
+    path::Path,
     sync::{Arc, Mutex},
 };
 use tokio::sync::oneshot;
@@ -39,17 +42,32 @@ impl EnginePlan {
         }
     }
 
-    fn disabled_execution(&self) -> Result<ExecutionConfig> {
+    /// The capacity a launch would resolve now, from the saved receipts.
+    fn resolve(&self, state: &Path) -> ContextCapacity {
+        match self {
+            Self::Omlx(plan) => plan.resolve(state),
+            Self::Llama(plan) => plan.resolve(state),
+        }
+    }
+
+    fn disabled_execution(&self, paths: &RuntimePaths) -> Result<ExecutionConfig> {
         // Construct the display and tool profile without binding a backend.
         // The managed router is the only path to inference for this profile.
         let endpoint =
             EndpointConfig::new("http://127.0.0.1:1/v1/chat/completions").map_err(state_error)?;
-        match self {
+        let mut config = match self {
             Self::Omlx(plan) => plan.execution(endpoint),
             Self::Llama(plan) => plan.execution(endpoint),
-        }
+        }?;
+        // Chats see the capacity the next launch would use.
+        config.capacity = self.resolve(&paths.state);
+        Ok(config)
     }
 
+    /// Start a generation with the capacity resolved from the receipts saved
+    /// now: its context ceiling, output limit and, when the count is
+    /// automatic, the measured instance count. The returned configuration's
+    /// `capacity` is that resolution.
     async fn launch(&self, paths: &RuntimePaths) -> Result<(ExecutionConfig, ManagedEngine)> {
         match self {
             Self::Omlx(plan) => {
@@ -64,30 +82,51 @@ impl EnginePlan {
     }
 }
 
-#[derive(Default)]
 pub(crate) struct EngineRoutes {
     current: Mutex<Option<Generation>>,
+    /// What chats see of the engine's capacity: the current generation's,
+    /// or while none is published, the last launched or resolved one.
+    capacity: Mutex<Arc<GenerationCapacity>>,
     transition: tokio::sync::Mutex<()>,
 }
 
 struct Generation {
     inference: ManagedInference,
+    /// The context capacity, per-chat ceilings and display profile this
+    /// generation launched with.
+    capacity: Arc<GenerationCapacity>,
     revoked: Cancellation,
     runs: Arc<Mutex<BTreeSet<RunId>>>,
 }
 
 impl EngineRoutes {
+    fn new(capacity: Arc<GenerationCapacity>) -> Self {
+        Self {
+            current: Mutex::default(),
+            capacity: Mutex::new(capacity),
+            transition: tokio::sync::Mutex::default(),
+        }
+    }
+
     pub fn is_available(&self) -> bool {
         self.current.lock().expect("engine routes mutex").is_some()
     }
 
-    fn publish(&self, inference: ManagedInference) {
+    /// The current generation's capacity, which stays the last one's while
+    /// the engine is stopped. `ChatModelState` and `GetDisplayProfile` read it.
+    pub(crate) fn capacity(&self) -> Arc<GenerationCapacity> {
+        self.capacity.lock().expect("engine capacity mutex").clone()
+    }
+
+    fn publish(&self, inference: ManagedInference, capacity: Arc<GenerationCapacity>) {
+        *self.capacity.lock().expect("engine capacity mutex") = capacity.clone();
         let replaced = self
             .current
             .lock()
             .expect("engine routes mutex")
             .replace(Generation {
                 inference,
+                capacity,
                 revoked: Cancellation::new(),
                 runs: Arc::default(),
             });
@@ -127,12 +166,16 @@ impl Drop for RunAdmission {
 }
 
 impl EngineRoutes {
+    /// Route a request to the current generation. `requested` is the chat's
+    /// stored context ceiling; the route carries it clamped to the
+    /// generation's limit, or the limit itself for a chat on automatic.
     pub(crate) async fn route_model(
         &self,
         session: SessionId,
         run: Option<RunId>,
         private: bool,
         model: &str,
+        requested: Option<u64>,
     ) -> Option<InferenceRoute> {
         let _transition = self.transition.lock().await;
         let routes = self.current.lock().expect("engine routes mutex");
@@ -159,7 +202,8 @@ impl EngineRoutes {
             permit: route.permit,
             gate: Some(route.gate),
             reasoning: None,
-            context_tokens: None,
+            context_tokens: Some(generation.capacity.choices.effective(requested)),
+            context_limit: Some(generation.capacity.capacity.limit),
             revoked: generation.revoked.clone(),
             assignment: Box::new((route.assignment, run)),
         })
@@ -206,25 +250,29 @@ impl EngineController {
             Some(ENABLED) | None => false,
             Some(_) => return Err(state_error("invalid managed engine intent")),
         };
-        let mut managed = Managed {
-            plan,
-            directory,
-            routes: Arc::default(),
-            process: None,
-            inhibited,
-        };
-        let mut config = if inhibited {
-            managed.plan.disabled_execution()?
+        let (mut config, process) = if inhibited {
+            (plan.disabled_execution(paths)?, None)
         } else {
-            let (mut config, process) = managed.plan.launch(paths).await?;
-            managed.routes.publish(
+            let (config, process) = plan.launch(paths).await?;
+            (config, Some(process))
+        };
+        let capacity = Arc::new(GenerationCapacity::new(&config));
+        let routes = Arc::new(EngineRoutes::new(capacity.clone()));
+        if process.is_some() {
+            routes.publish(
                 config
                     .managed_inference
                     .take()
                     .expect("managed inference routes"),
+                capacity,
             );
-            managed.process = Some(process);
-            config
+        }
+        let managed = Managed {
+            plan,
+            directory,
+            routes,
+            process,
+            inhibited,
         };
         config.engine_routes = Some(managed.routes.clone());
         Ok((
@@ -340,11 +388,13 @@ impl Managed {
             self.process = None;
             return Err(error);
         }
+        let capacity = Arc::new(GenerationCapacity::new(&config));
         self.routes.publish(
             config
                 .managed_inference
                 .take()
                 .expect("managed inference routes"),
+            capacity,
         );
         Ok(())
     }
@@ -406,6 +456,27 @@ fn busy(gpu_wait: Option<&str>) -> String {
 }
 
 #[cfg(test)]
+impl EngineRoutes {
+    /// Routes to an engine launched with `capacity`, as after daemon startup.
+    pub(crate) fn launched(inference: ManagedInference, capacity: Arc<GenerationCapacity>) -> Self {
+        let routes = Self::new(capacity.clone());
+        routes.publish(inference, capacity);
+        routes
+    }
+
+    /// Replace the published generation, as `quip engine restart` does.
+    pub(crate) fn relaunch(&self, inference: ManagedInference, capacity: Arc<GenerationCapacity>) {
+        self.revoke();
+        self.publish(inference, capacity);
+    }
+
+    /// Withdraw the published generation, as `quip engine stop` does.
+    pub(crate) fn stopped(&self) {
+        self.revoke();
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::busy;
 
@@ -422,5 +493,274 @@ mod tests {
             busy(None),
             "the engine has active or queued inference; use --force to interrupt it"
         );
+    }
+
+    /// Each managed oMLX launch stages the capacity saved since the previous
+    /// one, and chats see the generation that launched, without a daemon
+    /// restart.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    mod omlx_launches {
+        use super::super::*;
+        use crate::{
+            capacity::{CapacityProfile, CapacityReceipt, write_receipt},
+            engine::omlx::tests::mock_python,
+            settings::ManagedOmlxSettings,
+        };
+        use std::{
+            collections::BTreeSet, fs, num::NonZeroU32, os::unix::fs::DirBuilderExt, path::PathBuf,
+        };
+
+        const MODEL_LIMIT: u64 = 1_048_576;
+        // 2026-12-09T00:00:00Z
+        const MEASURED_AT: TimestampMs = 1_796_774_400_000;
+
+        struct Fixture {
+            _root: tempfile::TempDir,
+            paths: RuntimePaths,
+            profile: CapacityProfile,
+            model: &'static str,
+        }
+
+        impl Fixture {
+            /// A Mac with room for three instances whose instance count is
+            /// `instances`, or automatic.
+            fn new(instances: Option<u32>) -> (Self, EnginePlan) {
+                let root = tempfile::tempdir().unwrap();
+                let private = |name: &str| {
+                    let path = root.path().join(name);
+                    fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+                    path.canonicalize().unwrap()
+                };
+                let (state, config) = (private("state"), private("config"));
+                let mut managed = ManagedOmlxSettings::new(mock_python(&private("python")));
+                managed.instances = instances.and_then(NonZeroU32::new);
+                let plan = ManagedOmlxPlan::fixture(managed, &config, 256 << 30);
+                let target = plan.capacity_target().unwrap();
+                let fixture = Self {
+                    _root: root,
+                    paths: RuntimePaths::new(state, config).unwrap(),
+                    model: quip_models::catalog::catalog_entry(&target.profile.model)
+                        .unwrap()
+                        .id,
+                    profile: target.profile,
+                };
+                (fixture, EnginePlan::Omlx(plan))
+            }
+
+            /// Save a measurement of `tokens` with `instances` instances.
+            fn measure(&self, instances: u32, tokens: u64) {
+                let profile = CapacityProfile {
+                    instances,
+                    ..self.profile.clone()
+                };
+                write_receipt(
+                    &self.paths.state,
+                    &CapacityReceipt::new(profile, tokens, MEASURED_AT, "fixture probe"),
+                )
+                .unwrap();
+            }
+
+            fn generations(&self) -> BTreeSet<PathBuf> {
+                let Ok(entries) = fs::read_dir(self.paths.state.join("managed-omlx")) else {
+                    return BTreeSet::new();
+                };
+                entries
+                    .map(|entry| entry.unwrap().path())
+                    .filter(|path| {
+                        path.file_name()
+                            .unwrap()
+                            .to_str()
+                            .unwrap()
+                            .starts_with("generation-")
+                    })
+                    .collect()
+            }
+
+            /// Launch through `launch` and return the generation it staged.
+            async fn launch<T>(&self, launch: impl AsyncFnOnce() -> T) -> (T, PathBuf) {
+                let before = self.generations();
+                let result = launch().await;
+                let mut added: Vec<_> = self.generations().difference(&before).cloned().collect();
+                assert_eq!(added.len(), 1, "one new generation");
+                (result, added.remove(0))
+            }
+
+            /// The aliases two concurrent routes for one chat reach.
+            async fn routed(&self, routes: &EngineRoutes) -> BTreeSet<String> {
+                let session = SessionId::new();
+                let first = routes
+                    .route_model(session, None, false, self.model, None)
+                    .await
+                    .unwrap();
+                let second = routes
+                    .route_model(session, None, false, self.model, None)
+                    .await
+                    .unwrap();
+                [first, second]
+                    .iter()
+                    .map(|route| route.provider.profile().model.clone())
+                    .collect()
+            }
+        }
+
+        /// The aliases and their context windows in a staged generation, and
+        /// its sampling defaults.
+        fn staged(generation: &Path) -> (BTreeSet<String>, BTreeSet<u64>, (u64, u64)) {
+            let read = |name: &str| {
+                serde_json::from_slice::<serde_json::Value>(
+                    &fs::read(generation.join(name)).unwrap(),
+                )
+                .unwrap()
+            };
+            let models = read("model_settings.json");
+            let models = models["models"].as_object().unwrap().values();
+            let aliases = models
+                .clone()
+                .map(|model| model["model_alias"].as_str().unwrap().to_owned())
+                .collect();
+            let windows = models
+                .map(|model| model["max_context_window"].as_u64().unwrap())
+                .collect();
+            let sampling = &read("settings.json")["sampling"];
+            (
+                aliases,
+                windows,
+                (
+                    sampling["max_context_window"].as_u64().unwrap(),
+                    sampling["max_tokens"].as_u64().unwrap(),
+                ),
+            )
+        }
+
+        fn aliases(names: &[&str]) -> BTreeSet<String> {
+            names.iter().map(|name| (*name).to_owned()).collect()
+        }
+
+        async fn restart(controller: &mut EngineController, paths: &RuntimePaths) {
+            controller
+                .command(paths, EngineCommand::Restart { force: false })
+                .await
+                .unwrap();
+        }
+
+        #[tokio::test]
+        async fn an_automatic_count_and_context_follow_the_receipt_saved_before_each_launch() {
+            let (fixture, plan) = Fixture::new(None);
+            let paths = &fixture.paths;
+
+            // Without a receipt, one instance at the model's limit.
+            let ((mut controller, config), first) = fixture
+                .launch(async || {
+                    EngineController::initialize(paths, Some(plan), None)
+                        .await
+                        .unwrap()
+                })
+                .await;
+            let config = config.unwrap();
+            let routes = config.engine_routes.clone().unwrap();
+            assert_eq!(config.capacity.instances, 1);
+            assert_eq!(
+                staged(&first),
+                (
+                    aliases(&["local-qwen4"]),
+                    [MODEL_LIMIT].into(),
+                    (MODEL_LIMIT, 32_768)
+                )
+            );
+            assert_eq!(routes.capacity().capacity.limit, MODEL_LIMIT);
+            assert_eq!(fixture.routed(&routes).await, aliases(&["local-qwen4"]));
+
+            // A measurement of two instances stages two aliases at its limit,
+            // each with its own slot.
+            fixture.measure(2, 262_144);
+            let ((), second) = fixture
+                .launch(async || restart(&mut controller, paths).await)
+                .await;
+            assert_eq!(
+                staged(&second),
+                (
+                    aliases(&["local-qwen4", "local-qwen4-2"]),
+                    [262_144].into(),
+                    (262_144, 32_768)
+                )
+            );
+            let capacity = routes.capacity();
+            assert_eq!(
+                (capacity.capacity.limit, capacity.capacity.instances),
+                (262_144, 2)
+            );
+            assert_eq!(capacity.choices.effective(None), 262_144);
+            assert_eq!(capacity.display.context_tokens, 262_144);
+            assert_eq!(
+                fixture.routed(&routes).await,
+                aliases(&["local-qwen4", "local-qwen4-2"])
+            );
+
+            // Back to one instance: no slot for the second alias remains.
+            fixture.measure(1, 131_072);
+            let ((), third) = fixture
+                .launch(async || restart(&mut controller, paths).await)
+                .await;
+            assert_eq!(
+                staged(&third),
+                (
+                    aliases(&["local-qwen4"]),
+                    [131_072].into(),
+                    (131_072, 16_384)
+                )
+            );
+            assert_eq!(routes.capacity().capacity.instances, 1);
+            assert_eq!(fixture.routed(&routes).await, aliases(&["local-qwen4"]));
+
+            // A stopped engine keeps showing the last generation's capacity.
+            controller
+                .command(paths, EngineCommand::Stop { force: false })
+                .await
+                .unwrap();
+            assert!(!routes.is_available());
+            assert_eq!(routes.capacity().capacity.limit, 131_072);
+        }
+
+        #[tokio::test]
+        async fn a_pinned_count_ignores_a_receipt_measured_with_another() {
+            let (fixture, plan) = Fixture::new(Some(2));
+            let paths = &fixture.paths;
+            fixture.measure(1, 131_072);
+
+            let ((mut controller, config), first) = fixture
+                .launch(async || {
+                    EngineController::initialize(paths, Some(plan), None)
+                        .await
+                        .unwrap()
+                })
+                .await;
+            let config = config.unwrap();
+            let routes = config.engine_routes.clone().unwrap();
+            assert_eq!(
+                staged(&first),
+                (
+                    aliases(&["local-qwen4", "local-qwen4-2"]),
+                    [MODEL_LIMIT].into(),
+                    (MODEL_LIMIT, 32_768)
+                )
+            );
+            assert!(config.capacity.ignored.is_some());
+            assert_eq!(
+                fixture.routed(&routes).await,
+                aliases(&["local-qwen4", "local-qwen4-2"])
+            );
+
+            // A receipt measured with the pinned count applies.
+            fixture.measure(2, 262_144);
+            let ((), second) = fixture
+                .launch(async || restart(&mut controller, paths).await)
+                .await;
+            assert_eq!(staged(&second).1, [262_144].into());
+            assert_eq!(routes.capacity().capacity.instances, 2);
+            controller
+                .command(paths, EngineCommand::Stop { force: false })
+                .await
+                .unwrap();
+        }
     }
 }

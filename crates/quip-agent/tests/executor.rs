@@ -1465,6 +1465,7 @@ async fn capacity_failure_compacts_once_and_retries_with_a_changed_projection() 
 struct CeilingRouter {
     provider: OpenAiProvider,
     ceiling: Option<u64>,
+    limit: Option<u64>,
 }
 
 impl InferenceRouter for CeilingRouter {
@@ -1476,6 +1477,7 @@ impl InferenceRouter for CeilingRouter {
                 gate: None,
                 reasoning: None,
                 context_tokens: self.ceiling,
+                context_limit: self.limit,
                 revoked: Cancellation::new(),
                 assignment: Box::new(()),
             }))
@@ -1509,6 +1511,7 @@ async fn per_chat_context_ceiling_compacts_at_its_lower_trigger() {
         fixture.executor.inference_router = Some(Arc::new(CeilingRouter {
             provider: fixture.executor.provider.clone(),
             ceiling,
+            limit: None,
         }));
         let outcome = tokio::time::timeout(
             Duration::from_secs(10),
@@ -1545,16 +1548,17 @@ async fn per_chat_context_ceiling_compacts_at_its_lower_trigger() {
     }
 }
 
-#[tokio::test]
-async fn a_chat_ceiling_too_small_for_the_fixed_prompt_blocks_with_a_larger_choice() {
+/// Run one turn whose chat ceiling is `ceiling` in a generation limited to
+/// `limit`, with `rules` repetitions of a project rule in the custom prompt,
+/// and return why it was blocked.
+async fn blocked_by_ceiling(rules: usize, ceiling: u64, limit: Option<u64>) -> String {
     let server = FakeServer::start(Vec::new()).await;
     let mut fixture = Fixture::new(server.endpoint.clone());
-    // About 18K estimated tokens of instructions: more than a 16K ceiling
-    // leaves before compaction, and compaction cannot remove them.
-    fixture.executor.custom_system_prompt = "Keep this project rule. ".repeat(667);
+    fixture.executor.custom_system_prompt = "Keep this project rule. ".repeat(rules);
     fixture.executor.inference_router = Some(Arc::new(CeilingRouter {
         provider: fixture.executor.provider.clone(),
-        ceiling: Some(16_384),
+        ceiling: Some(ceiling),
+        limit,
     }));
     let outcome = tokio::time::timeout(
         Duration::from_secs(10),
@@ -1568,14 +1572,6 @@ async fn a_chat_ceiling_too_small_for_the_fixed_prompt_blocks_with_a_larger_choi
     let TurnOutcome::Blocked { reason } = outcome else {
         panic!("expected a blocked turn, got {outcome:?}");
     };
-    assert!(
-        reason.starts_with("the chat's 16384-token context ceiling cannot hold"),
-        "{reason}"
-    );
-    assert!(
-        reason.ends_with("choose 32768 tokens or more in /model"),
-        "{reason}"
-    );
     assert_eq!(fixture.saved_run().state, RunState::Blocked);
     assert!(
         fixture
@@ -1585,6 +1581,39 @@ async fn a_chat_ceiling_too_small_for_the_fixed_prompt_blocks_with_a_larger_choi
         "a hopeless compaction must not run"
     );
     assert!(server.finish().await.is_empty(), "no model request is sent");
+    reason
+}
+
+#[tokio::test]
+async fn a_chat_ceiling_too_small_for_the_fixed_prompt_blocks_with_a_larger_choice() {
+    // About 18K estimated tokens of instructions: more than a 16K ceiling
+    // leaves before compaction, and compaction cannot remove them.
+    let reason = blocked_by_ceiling(667, 16_384, None).await;
+    assert!(
+        reason.starts_with("the chat's 16384-token context ceiling cannot hold"),
+        "{reason}"
+    );
+    assert!(
+        reason.ends_with("choose 32768 tokens or more in /model"),
+        "{reason}"
+    );
+}
+
+#[tokio::test]
+async fn the_larger_choice_a_blocked_chat_is_offered_stays_within_the_generation_limit() {
+    // About 27K estimated tokens of instructions: more than a 32K ceiling
+    // leaves before compaction, but within a 64K ceiling's trigger.
+    let unbounded = blocked_by_ceiling(1_000, 16_384, None).await;
+    assert!(
+        unbounded.ends_with("choose 65536 tokens or more in /model"),
+        "{unbounded}"
+    );
+    // A generation limited to 32,768 tokens offers nothing larger.
+    let bounded = blocked_by_ceiling(1_000, 16_384, Some(32_768)).await;
+    assert!(
+        bounded.ends_with("choose 32768 tokens or more in /model"),
+        "{bounded}"
+    );
 }
 
 #[tokio::test]
