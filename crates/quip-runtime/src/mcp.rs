@@ -2,7 +2,7 @@ use crate::{
     Result, RuntimeError, RuntimePaths, SettingsError, SettingsStore,
     settings::{AgentsRead, McpServerSettings},
 };
-use quip_agent::executor::{ExternalToolFuture, ExternalTools};
+use quip_agent::executor::{ExternalToolFuture, ExternalTools, settings_unreadable};
 use quip_tools::{
     ToolError, ToolResult,
     native::{
@@ -174,7 +174,10 @@ impl McpServers {
         {
             return;
         }
-        let settings = load_servers(&self.settings).unwrap_or_default();
+        // Servers stay as they are while `[mcp]` cannot be read.
+        let Ok(settings) = load_servers(&self.settings) else {
+            return;
+        };
         let mut closed = Vec::new();
         self.chats().retain(|_, chat| {
             let Ok(mut connections) = chat.connections.try_lock() else {
@@ -414,6 +417,11 @@ impl ExternalTools for TurnTools {
             else {
                 return refusal("Unknown MCP tool.");
             };
+            if self.agents_from_settings
+                && let AgentsRead::Held(keys) = self.settings.load_agents()
+            {
+                return refusal(settings_unreadable(&keys));
+            }
             if !load_servers(&self.settings)
                 .is_ok_and(|servers| servers.get(server).is_some_and(McpServerSettings::enabled))
             {

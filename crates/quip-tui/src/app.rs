@@ -4045,6 +4045,7 @@ mod tests {
             tools: Vec::new(),
             usage: TokenUsage::default(),
             truncated: false,
+            settings_keys: None,
         };
         app.preview = Some(preview.clone());
         redraw(&mut app, &mut terminal);
@@ -4214,6 +4215,7 @@ mod tests {
             tools: Vec::new(),
             usage: TokenUsage::default(),
             truncated: false,
+            settings_keys: None,
         }));
         assert!(app.preview.is_none());
     }

@@ -3,6 +3,7 @@
 
 mod browser;
 mod coordinated;
+mod hold;
 mod journal;
 mod mail;
 mod model;
@@ -19,6 +20,7 @@ pub use coordinated::{
     AgentFollowUpArgs, AgentListArgs, AgentTargetArgs, CoordinatedCall, CoordinatedFuture,
     CoordinatedResult, CoordinatedTools, coordinated_tool_definitions,
 };
+pub use hold::{Ceiling, settings_unreadable};
 pub use journal::load_context;
 pub use model::{ImageSizes, context_costs};
 use model::{has_partial, is_capacity};
@@ -175,8 +177,9 @@ pub struct Executor {
     /// Durable upper bound assigned to this chat.
     pub permissions: Option<AgentPermissions>,
     /// Current global ceiling, sampled again before each model request and
-    /// immediately before each tool dispatch.
-    pub permission_ceiling: Option<Arc<dyn Fn() -> AgentPermissions + Send + Sync>>,
+    /// immediately before each tool dispatch. While it is held, the turn
+    /// waits without an inference slot until it is ready again.
+    pub permission_ceiling: Option<Arc<dyn Fn() -> Ceiling + Send + Sync>>,
     pub coordinated: Option<Arc<dyn CoordinatedTools>>,
 }
 
@@ -262,7 +265,17 @@ impl Executor {
                 Err(ExecutorError::Invariant(reason)) => return self.block(lease, reason).await,
                 Err(error) => return Err(error),
             };
-            let permissions = self.current_permissions();
+            let permissions = match self.current_permissions() {
+                Ok(permissions) => permissions,
+                // Nothing is patched while the settings cannot be read.
+                Err(keys) => match self
+                    .hold(lease, keys, (&cancellation, None), progress)
+                    .await?
+                {
+                    Some(outcome) => return Ok(outcome),
+                    None => continue,
+                },
+            };
             if !skills_refreshed {
                 skills_refreshed = true;
                 match self
@@ -451,8 +464,13 @@ impl Executor {
                 }
                 permit = admission.acquire() => permit.map_err(|_| ExecutorError::Invariant("model admission closed".into()))?,
             };
-            let permit = (slot, inference_lease);
-            let latest = self.current_permissions();
+            let mut permit = (slot, inference_lease);
+            // Settings that broke while the request waited send it back to
+            // the loop top, which waits without the permit.
+            let Ok(latest) = self.current_permissions() else {
+                drop(permit);
+                continue;
+            };
             // Tools of a browser, MCP server or extension allowed, enabled or
             // changed while the request waited are discovered at the loop
             // top, never under a permit, so the request then queues again.
@@ -506,6 +524,18 @@ impl Executor {
                     coordinated::Recheck::Blocked(reason) => {
                         drop(permit);
                         return self.block(lease, reason).await;
+                    }
+                    // The request waits here, so the turn keeps its place.
+                    coordinated::Recheck::Held(keys) => {
+                        drop(permit);
+                        permit = match self
+                            .hold_and_readmit(lease, keys, (gate, admission), signals, progress)
+                            .await?
+                        {
+                            Ok(permit) => permit,
+                            Err(outcome) => return Ok(outcome),
+                        };
+                        continue;
                     }
                 };
                 let costs = context_costs(
@@ -663,7 +693,7 @@ impl Executor {
                         )
                         .await;
                 }
-                if self.current_permissions() != prepared_permissions {
+                if self.current_permissions() != Ok(prepared_permissions) {
                     // They changed while the request was prepared or counted.
                     continue;
                 }

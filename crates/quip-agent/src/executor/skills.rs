@@ -62,7 +62,12 @@ impl Executor {
         let catalog = self
             .skill_catalog
             .clone()
-            .filter(|_| self.tool_permitted("load_skill", self.current_permissions()));
+            // Settings that cannot be read leave loaded skills as they are.
+            .filter(|_| {
+                self.current_permissions().map_or(true, |permissions| {
+                    self.tool_permitted("load_skill", permissions)
+                })
+            });
         let artifacts = StoredArtifacts(self.blobs.clone());
         let journal_lifetime = self.journal.clone();
         let worker_cancellation = cancellation.child_token();

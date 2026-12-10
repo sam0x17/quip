@@ -54,17 +54,21 @@ impl Coordination {
         })
     }
 
+    /// The ceiling for a turn: while the agent tables cannot be read, it
+    /// waits instead of losing its tools.
+    pub(super) fn ceiling(&self) -> quip_agent::executor::Ceiling {
+        match self.read_settings() {
+            Ok(settings) => quip_agent::executor::Ceiling::Ready(settings.permissions),
+            Err(keys) => quip_agent::executor::Ceiling::Held { keys },
+        }
+    }
+
+    /// The agent settings for a tool's own check, the policies and the
+    /// user's shell. While they cannot be read, the last ones read stay in
+    /// force: nothing is granted or taken away, and the schedulers start no
+    /// turn until they read again.
     pub(super) fn settings(&self) -> AgentSettings {
-        // An unreadable policy cannot grant tools.
-        self.read_settings().unwrap_or_else(|_| AgentSettings {
-            permissions: AgentPermissions {
-                files: AgentFileAccess::None,
-                shell: false,
-                browser: false,
-                spawn: false,
-            },
-            ..*self.last_read()
-        })
+        self.read_settings().unwrap_or_else(|_| *self.last_read())
     }
 
     /// The agent settings in force, read from their own tables, or what in

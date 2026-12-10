@@ -45,6 +45,7 @@ impl Progress {
                     tools: Vec::new(),
                     usage: TokenUsage::default(),
                     truncated: false,
+                    settings_keys: None,
                 },
                 published: None,
                 dirty: false,
@@ -70,7 +71,25 @@ impl Progress {
             return;
         };
         state.preview.phase = phase;
+        if phase != TurnPhase::WaitingForSettings {
+            state.preview.settings_keys = None;
+        }
         self.publish(true);
+    }
+
+    /// The turn waits until `settings.toml` reads again; `keys` names what
+    /// cannot be read. Publishes only a change.
+    pub(super) fn waiting_for_settings(&mut self, keys: &str) {
+        let Some(state) = &mut self.state else {
+            return;
+        };
+        if state.preview.phase == TurnPhase::WaitingForSettings
+            && state.preview.settings_keys.as_deref() == Some(keys)
+        {
+            return;
+        }
+        state.preview.settings_keys = Some(keys.to_owned());
+        self.phase(TurnPhase::WaitingForSettings);
     }
 
     pub(super) fn event(&mut self, event: &ModelEvent) {

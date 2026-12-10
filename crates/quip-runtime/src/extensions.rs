@@ -15,7 +15,7 @@ use crate::{
     Result, RuntimeError, RuntimePaths, SettingsError, SettingsStore,
     settings::{AgentsRead, ExtensionSettings, ExtensionsSettings},
 };
-use quip_agent::executor::{ExternalToolFuture, ExternalTools};
+use quip_agent::executor::{ExternalToolFuture, ExternalTools, settings_unreadable};
 use quip_tools::{
     ToolError, ToolResult,
     extension::split_tool_name,
@@ -97,14 +97,15 @@ fn load(settings: &SettingsStore) -> std::result::Result<Vec<DiscoveredExtension
 }
 
 /// Whether the agent permissions allow extension tools and commands, which
-/// need full access.
-fn allowed(settings: &SettingsStore) -> bool {
+/// need full access. `Err` names the keys of agent tables that cannot be
+/// read.
+fn allowed(settings: &SettingsStore) -> std::result::Result<bool, String> {
     match settings.load_agents() {
         AgentsRead::Ready { tables, .. } => {
-            tables.agents.permissions == quip_types::AgentPermissions::FULL
+            Ok(tables.agents.permissions == quip_types::AgentPermissions::FULL)
         }
-        AgentsRead::Missing => true,
-        AgentsRead::Held(_) => false,
+        AgentsRead::Missing => Ok(true),
+        AgentsRead::Held(keys) => Err(keys),
     }
 }
 
@@ -277,6 +278,8 @@ enum Access {
     Allowed(DiscoveredExtension),
     /// Enabled, but the agent permissions in settings are not full.
     Restricted,
+    /// The agent permissions cannot be read for these keys.
+    Held(String),
     Unavailable,
 }
 
@@ -507,8 +510,11 @@ impl Extensions {
         {
             return;
         }
-        let current: BTreeMap<_, _> = load(&self.settings)
-            .unwrap_or_default()
+        // Processes stay as they are while `[extensions]` cannot be read.
+        let Ok(current) = load(&self.settings) else {
+            return;
+        };
+        let current: BTreeMap<_, _> = current
             .into_iter()
             .map(|extension| (extension.name.clone(), extension))
             .collect();
@@ -622,7 +628,7 @@ impl ChatScope {
     /// The tools' revision for [`ExternalTools::revision`]: the extensions
     /// that may launch, while this chat may use them.
     fn revision(&self) -> Option<u64> {
-        if self.agents_from_settings && !allowed(&self.settings) {
+        if self.agents_from_settings && allowed(&self.settings) != Ok(true) {
             return None;
         }
         let launchable: Vec<_> = load(&self.settings)
@@ -649,8 +655,12 @@ impl ChatScope {
         else {
             return Access::Unavailable;
         };
-        if self.agents_from_settings && !allowed(&self.settings) {
-            return Access::Restricted;
+        if self.agents_from_settings {
+            match allowed(&self.settings) {
+                Ok(true) => {}
+                Ok(false) => return Access::Restricted,
+                Err(keys) => return Access::Held(keys),
+            }
         }
         Access::Allowed(extension)
     }
@@ -658,7 +668,7 @@ impl ChatScope {
     fn current(&self, name: &str) -> Option<DiscoveredExtension> {
         match self.access(name) {
             Access::Allowed(extension) => Some(extension),
-            Access::Restricted | Access::Unavailable => None,
+            Access::Restricted | Access::Held(_) | Access::Unavailable => None,
         }
     }
 
@@ -870,8 +880,12 @@ impl ChatScope {
         let Some((extension_name, _)) = split_tool_name(name) else {
             return refusal("Unknown extension tool.");
         };
-        let Some(extension) = self.current(extension_name) else {
-            return refusal("Extension is disabled in global settings.");
+        let extension = match self.access(extension_name) {
+            Access::Allowed(extension) => extension,
+            Access::Held(keys) => return refusal(settings_unreadable(&keys)),
+            Access::Restricted | Access::Unavailable => {
+                return refusal("Extension is disabled in global settings.");
+            }
         };
         let Some(slot) = self.existing_slot(extension_name) else {
             return refusal(NOT_ADVERTISED);
@@ -951,6 +965,14 @@ impl ChatScope {
                         .push(format!("Extension {}: {RESTRICTED}", extension.name));
                     continue;
                 }
+                Access::Held(keys) => {
+                    list.diagnostics.push(format!(
+                        "Extension {}: {}",
+                        extension.name,
+                        settings_unreadable(&keys)
+                    ));
+                    continue;
+                }
             };
             let Some(slot) = self.slot(&extension.name) else {
                 list.diagnostics.push(TOO_MANY_CHATS.into());
@@ -1025,6 +1047,10 @@ impl ChatScope {
             Access::Allowed(extension) => extension,
             Access::Restricted => {
                 outcome.failure = Some(RESTRICTED.into());
+                return outcome;
+            }
+            Access::Held(keys) => {
+                outcome.failure = Some(settings_unreadable(&keys));
                 return outcome;
             }
             Access::Unavailable => {

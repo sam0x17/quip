@@ -265,6 +265,8 @@ pub(super) enum Recheck {
     Ready(Option<AgentPermissions>),
     /// The tool list cannot be patched; block the run with this reason.
     Blocked(String),
+    /// The settings cannot be read for these keys; nothing was patched.
+    Held(String),
 }
 
 impl Executor {
@@ -285,7 +287,10 @@ impl Executor {
         loaded: &mut LoadedContext,
         initialized: &mut Option<Option<AgentPermissions>>,
     ) -> Result<Recheck, ExecutorError> {
-        let latest = self.current_permissions();
+        let latest = match self.current_permissions() {
+            Ok(latest) => latest,
+            Err(keys) => return Ok(Recheck::Held(keys)),
+        };
         if *initialized == Some(latest) {
             return Ok(Recheck::Ready(latest));
         }
@@ -303,14 +308,17 @@ impl Executor {
         Ok(Recheck::Ready(latest))
     }
 
-    pub(super) fn current_permissions(&self) -> Option<AgentPermissions> {
-        match &self.permission_ceiling {
-            Some(current) => Some(
+    /// The chat's cap within the global ceiling, or the settings keys that
+    /// cannot be read while the ceiling is held.
+    pub(super) fn current_permissions(&self) -> Result<Option<AgentPermissions>, String> {
+        match self.permission_ceiling.as_ref().map(|current| current()) {
+            Some(super::Ceiling::Ready(ceiling)) => Ok(Some(
                 self.permissions
                     .unwrap_or(AgentPermissions::FULL)
-                    .intersect(current()),
-            ),
-            None => self.permissions,
+                    .intersect(ceiling),
+            )),
+            Some(super::Ceiling::Held { keys }) => Err(keys),
+            None => Ok(self.permissions),
         }
     }
 

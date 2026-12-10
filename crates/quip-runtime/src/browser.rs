@@ -1,7 +1,7 @@
 use crate::{
     Result, RuntimeError, RuntimePaths, SettingsError, SettingsStore, settings::AgentsRead,
 };
-use quip_agent::executor::{BrowserFuture, BrowserTools};
+use quip_agent::executor::{BrowserFuture, BrowserTools, settings_unreadable};
 use quip_tools::{
     ToolError, ToolResult,
     native::{Cancellation, ToolContext, browser::LightpandaSession},
@@ -92,7 +92,9 @@ impl Browsers {
         {
             return;
         }
-        let enabled = self.shared.enabled();
+        // Settings that cannot be read leave open browsers to their idle
+        // timeout.
+        let enabled = self.shared.switch().unwrap_or(true);
         let mut closed = Vec::new();
         self.sessions.retain(|_, session| {
             let Ok(mut open) = session.browser.try_lock() else {
@@ -124,17 +126,28 @@ impl Browsers {
 }
 
 impl Shared {
+    fn enabled(&self) -> bool {
+        self.switch() == Ok(true)
+    }
+
     /// Reads only the Lightpanda switch and the agent permissions, so a
     /// problem elsewhere in the file leaves the browser as it was. No file
-    /// means the defaults, which enable it.
-    fn enabled(&self) -> bool {
+    /// means the defaults, which enable it. `Err` names the keys of agent
+    /// tables that cannot be read.
+    fn switch(&self) -> std::result::Result<bool, String> {
         match self.settings.load_agents() {
-            AgentsRead::Ready { tables, .. } => {
-                tables.lightpanda == Some(true)
-                    && (!self.agents_from_settings || tables.agents.permissions.browser)
-            }
-            AgentsRead::Missing => true,
-            AgentsRead::Held(_) => false,
+            AgentsRead::Ready { tables, .. } => Ok(tables.lightpanda == Some(true)
+                && (!self.agents_from_settings || tables.agents.permissions.browser)),
+            AgentsRead::Missing => Ok(true),
+            AgentsRead::Held(keys) => Err(keys),
+        }
+    }
+
+    fn refusal(&self) -> Option<std::result::Result<ToolResult, ToolError>> {
+        match self.switch() {
+            Ok(true) => None,
+            Ok(false) => Some(refusal("Lightpanda is disabled in global settings.")),
+            Err(keys) => Some(refusal(settings_unreadable(&keys))),
         }
     }
 }
@@ -179,16 +192,16 @@ impl BrowserTools for SessionBrowser {
         cancellation: &'a Cancellation,
     ) -> BrowserFuture<'a, std::result::Result<ToolResult, ToolError>> {
         Box::pin(async move {
-            if !self.shared.enabled() {
-                return refusal("Lightpanda is disabled in global settings.");
+            if let Some(refused) = self.shared.refusal() {
+                return refused;
             }
             let mut open = tokio::select! {
                 biased;
                 _ = cancellation.cancelled() => return refusal("Lightpanda was cancelled before dispatch."),
                 open = self.browser.lock() => open,
             };
-            if !self.shared.enabled() {
-                return refusal("Lightpanda is disabled in global settings.");
+            if let Some(refused) = self.shared.refusal() {
+                return refused;
             }
             if open.is_none() {
                 match LightpandaSession::new(&self.shared.config.executable) {

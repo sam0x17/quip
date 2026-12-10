@@ -186,3 +186,93 @@ async fn a_file_renamed_away_and_rewritten_keeps_the_ceiling_and_one_gone_means_
     say(&mut call, "Done.").await;
     daemon.stop().await;
 }
+
+/// Polls a run's preview until it waits for the settings.
+async fn held_for_settings(client: &mut Client, run_id: RunId) -> TurnPreview {
+    bounded(async {
+        loop {
+            if let ServerResult::TurnPreview(Some(preview)) = ask(
+                client,
+                ClientAction::GetTurnPreview {
+                    run_id,
+                    after: None,
+                },
+            )
+            .await
+                && preview.phase == TurnPhase::WaitingForSettings
+            {
+                break preview;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+}
+
+/// A save with a syntax error mid-turn is a hold, not a narrowing: the
+/// turn's next request waits, with nothing patched or refused, and goes out
+/// with the same tools within a second of the fix.
+#[tokio::test]
+async fn invalid_settings_saved_mid_turn_hold_the_turn_until_fixed() {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let store = saved(&fixture, endpoint, AgentPermissions::FULL);
+    configure_external_tools(&fixture, &store);
+    switch_external_tools(&store, true, false);
+    let (daemon, mut client) = start(&fixture, &store).await;
+    let session = fixture.session(&mut client).await;
+    let run = begin(&mut client, &session).await;
+    let (mut call, first) = request(&listener).await;
+    for name in ["write", "bash", NOTE_TOOL] {
+        assert!(advertised(&first, name), "{name}: {first}");
+    }
+    let patches = system_patches(&history(&mut client, session.active_branch).await).len();
+    let good = contents(&fixture);
+    rewrite(
+        &fixture,
+        &good.replace("schema_version = 1", "schema_version = 1\nbroken = ["),
+    );
+    reply(
+        &mut call,
+        &tool(
+            "after-the-fix",
+            "write",
+            json!({"path":"held.txt","content":"written after the fix\n"}),
+        ),
+    )
+    .await;
+    let preview = held_for_settings(&mut client, run.id).await;
+    let keys = preview.settings_keys.unwrap();
+    assert!(keys.starts_with("invalid TOML at line "), "{keys}");
+    assert!(
+        timeout(Duration::from_millis(700), listener.accept())
+            .await
+            .is_err(),
+        "no request while held"
+    );
+    assert!(!fixture.cwd.join("held.txt").exists());
+    assert!(
+        invocations(&mut client, run.id).await.is_empty(),
+        "nothing refused"
+    );
+
+    rewrite(&fixture, &good);
+    let fixed = std::time::Instant::now();
+    let (mut call, second) = request(&listener).await;
+    assert!(fixed.elapsed() < Duration::from_secs(1));
+    for name in ["write", "bash", NOTE_TOOL] {
+        assert!(advertised(&second, name), "{name}: {second}");
+    }
+    assert_eq!(
+        fs::read_to_string(fixture.cwd.join("held.txt")).unwrap(),
+        "written after the fix\n"
+    );
+    let nodes = history(&mut client, session.active_branch).await;
+    assert_eq!(system_patches(&nodes).len(), patches, "nothing patched");
+    say(&mut call, "Saved.").await;
+    assert_eq!(
+        finished_run(&mut client, run.id).await.state,
+        RunState::Completed
+    );
+    daemon.stop().await;
+}

@@ -137,6 +137,7 @@ mod tests {
             tools: vec![],
             usage: TokenUsage::default(),
             truncated: false,
+            settings_keys: None,
         }
     }
 

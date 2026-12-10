@@ -883,7 +883,7 @@ impl Supervisor {
             observer: Some(previews.begin(lease)),
             skill_catalog: None,
             permissions: Some(permissions),
-            permission_ceiling: Some(Arc::new(move || coordination.settings().permissions)),
+            permission_ceiling: Some(Arc::new(move || coordination.ceiling())),
             coordinated,
             browser: self
                 .browsers

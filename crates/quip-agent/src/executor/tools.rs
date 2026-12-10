@@ -77,6 +77,15 @@ impl Executor {
                 .await
                 .map(Some);
         }
+        // A call prepared while the settings cannot be read neither starts
+        // nor is refused until they read again.
+        if let Err(keys) = self.current_permissions()
+            && let Some(outcome) = self
+                .hold(lease, keys, (&cancellation, None), progress)
+                .await?
+        {
+            return Ok(Some(outcome));
+        }
         let Some(started) = self
             .dispatch_command(lease, Command::StartTool { lease, id: tool.id })
             .await?
@@ -112,7 +121,12 @@ impl Executor {
         // observed result (or finds that the runtime already fenced its lease).
         let worker = tokio::task::spawn_blocking(move || {
             handle.block_on(async move {
-                let result = if !owner.tool_permitted(&name, owner.current_permissions()) {
+                let permitted = owner
+                    .current_permissions()
+                    .map(|permissions| owner.tool_permitted(&name, permissions));
+                let result = if let Err(keys) = &permitted {
+                    Err(ToolError::Refused(settings_unreadable(keys)))
+                } else if permitted == Ok(false) {
                     Err(ToolError::Refused(format!(
                         "Tool {name} exceeds this agent's permissions."
                     )))

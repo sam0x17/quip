@@ -14,6 +14,10 @@ pub struct TurnPreview {
     pub tools: Vec<PreviewToolCall>,
     pub usage: TokenUsage,
     pub truncated: bool,
+    /// While `phase` is `WaitingForSettings`: what in `settings.toml`
+    /// cannot be read, by key or line, never a value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings_keys: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -36,6 +40,9 @@ pub enum TurnPhase {
     Completed,
     Paused,
     Blocked,
+    /// The turn waits, holding no inference slot, until `settings.toml`
+    /// can be read again.
+    WaitingForSettings,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

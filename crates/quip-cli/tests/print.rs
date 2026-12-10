@@ -381,6 +381,7 @@ fn json_stream_separates_preview_snapshots_and_durable_events() {
                 tools: Vec::new(),
                 usage: TokenUsage::default(),
                 truncated: false,
+                settings_keys: None,
             })),
         );
         let request = read(&mut stream);
@@ -1066,6 +1067,7 @@ fn newer_executor_preview_does_not_enter_the_requested_turn_stream() {
                 tools: Vec::new(),
                 usage: TokenUsage::default(),
                 truncated: false,
+                settings_keys: None,
             })),
         );
         let request = read(&mut stream);

@@ -1,7 +1,7 @@
 //! A permission change reaches the next model request, including one that
 //! waited for an admission slot, a compaction or token counting.
 use super::*;
-use quip_agent::executor::{ExternalToolFuture, ExternalTools};
+use quip_agent::executor::{self, ExternalToolFuture, ExternalTools};
 use quip_tools::{ToolError, ToolResult, native::browser::LIGHTPANDA_TOOL_PREFIX};
 use std::collections::BTreeSet;
 use tokio::sync::mpsc;
@@ -17,18 +17,23 @@ const NO_BROWSER: AgentPermissions = AgentPermissions {
 };
 
 /// The global settings ceiling, changed by the test while the turn runs.
-struct Ceiling(Arc<Mutex<AgentPermissions>>);
+struct Ceiling(Arc<Mutex<executor::Ceiling>>);
 
 impl Ceiling {
     fn install(fixture: &mut Fixture, initial: AgentPermissions) -> Self {
-        let current = Arc::new(Mutex::new(initial));
+        let current = Arc::new(Mutex::new(executor::Ceiling::Ready(initial)));
         let read = current.clone();
-        fixture.executor.permission_ceiling = Some(Arc::new(move || *read.lock().unwrap()));
+        fixture.executor.permission_ceiling = Some(Arc::new(move || read.lock().unwrap().clone()));
         Self(current)
     }
 
     fn set(&self, permissions: AgentPermissions) {
-        *self.0.lock().unwrap() = permissions;
+        *self.0.lock().unwrap() = executor::Ceiling::Ready(permissions);
+    }
+
+    /// The settings file stops reading, for `keys`.
+    fn hold(&self, keys: &str) {
+        *self.0.lock().unwrap() = executor::Ceiling::Held { keys: keys.into() };
     }
 }
 
@@ -736,3 +741,5 @@ async fn a_browser_allowed_during_compaction_reaches_the_next_request() {
         "discovery never runs under the permit: {discoveries:?}"
     );
 }
+
+mod hold;
