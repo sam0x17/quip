@@ -4,7 +4,7 @@ mod agents;
 mod branch_summary;
 mod chat_models;
 mod extension_commands;
-mod external;
+pub(crate) mod external;
 pub(crate) mod goals;
 mod user_shell;
 pub(crate) use branch_summary::SummaryHistory;

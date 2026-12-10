@@ -12,7 +12,7 @@ pub mod sse;
 mod stream;
 
 pub use provider::{
-    AnthropicProvider, AnthropicSettings, COUNT_TOKENS_TIMEOUT, DISCOVERY_TIMEOUT,
-    UNKNOWN_API_WINDOW,
+    AnthropicProvider, AnthropicSettings, COUNT_TOKENS_TIMEOUT, DISCOVERY_TIMEOUT, PROBE_TIMEOUT,
+    Reachability, UNKNOWN_API_WINDOW,
 };
 pub use stream::AnthropicStream;

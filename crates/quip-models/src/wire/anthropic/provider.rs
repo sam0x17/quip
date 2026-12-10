@@ -38,6 +38,23 @@ pub const COUNT_TOKENS_TIMEOUT: Duration = Duration::from_secs(5);
 pub const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(10);
 /// A `count_tokens` answer is one small object.
 const MAX_COUNT_BODY_BYTES: usize = 64 * 1024;
+/// The wait for the reachability check's whole answer (EP §8.1).
+pub const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// What `GET /v1/models?limit=1` says about an endpoint (EP §8.1). A
+/// connection, TLS or timeout failure is an error instead: the endpoint is
+/// unreachable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reachability {
+    /// 2xx: the Models API answered.
+    Listed(u16),
+    /// 404: reachable, without a Models API, as most gateways.
+    NoModelsApi,
+    /// 401 or 403: the endpoint rejected the credential.
+    Rejected(u16),
+    /// Any other status.
+    Status(u16),
+}
 
 /// The per-route choices a provider is built with.
 #[derive(Clone, Debug)]
@@ -485,6 +502,42 @@ impl AnthropicProvider {
         let models = self.within(DISCOVERY_TIMEOUT, exchange).await?;
         memory.set_models(models.clone());
         Ok(models)
+    }
+
+    /// Checks that the endpoint answers and accepts the credential with one
+    /// free request, `GET /v1/models?limit=1`, within [`PROBE_TIMEOUT`]
+    /// (EP §8.1). Nothing is cached, and the body is never read.
+    pub async fn probe(&self) -> Result<Reachability> {
+        let exchange = async {
+            let sent = self
+                .shared
+                .client
+                .send(HttpRequest {
+                    query: Some("limit=1".into()),
+                    headers: vec![(
+                        HeaderName::from_static("anthropic-version"),
+                        HeaderValue::from_static(ANTHROPIC_VERSION),
+                    )],
+                    timeout: Some(PROBE_TIMEOUT),
+                    ..HttpRequest::get("/v1/models")
+                })
+                .await?;
+            Ok(match sent {
+                Sent::Success(response) => {
+                    self.note_signals(&response.signals);
+                    Reachability::Listed(response.status.as_u16())
+                }
+                Sent::Failure(failure) => {
+                    self.note_signals(&failure.signals);
+                    match failure.status {
+                        404 => Reachability::NoModelsApi,
+                        401 | 403 => Reachability::Rejected(failure.status),
+                        status => Reachability::Status(status),
+                    }
+                }
+            })
+        };
+        self.within(PROBE_TIMEOUT, exchange).await
     }
 
     /// Runs a whole exchange, headers and body, within `wait`: a server

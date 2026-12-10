@@ -53,6 +53,14 @@ pub mod prompt;
 mod resources;
 #[cfg(feature = "server")]
 mod server;
+/// Claude as this process's environment and working directory resolve it,
+/// for `quip provider`, `quip doctor` and the CLI's model flags (EP §6.8,
+/// §8.2).
+#[cfg(feature = "server")]
+pub mod providers {
+    pub use crate::execution::external::report::*;
+    pub use quip_models::wire::anthropic::Reachability;
+}
 #[cfg(feature = "server")]
 pub mod service;
 #[cfg(feature = "server")]

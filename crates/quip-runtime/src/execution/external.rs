@@ -10,6 +10,8 @@
 //! resolution and one [`EndpointMemory`] per endpoint key, and takes a
 //! permit from the provider's own semaphore, separate from local admission.
 
+pub(crate) mod report;
+
 use super::*;
 use crate::ephemeral::EphemeralChat;
 use crate::settings::{

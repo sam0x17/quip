@@ -28,7 +28,7 @@ use quip_models::{
     external::http::HttpPlan,
     vision::{ImageTokenProfile, read_image_dimensions, resized_size},
     wire::anthropic::{
-        AnthropicProvider, AnthropicSettings, AnthropicStream,
+        AnthropicProvider, AnthropicSettings, AnthropicStream, Reachability,
         discovery::DiscoveredModel,
         memory::{BetaQuery, CountTokensSupport, SealMemory},
         model::{ModelTraits, ThinkingDisplay},
@@ -1718,6 +1718,46 @@ async fn discovery_falls_back_on_a_gateway_without_the_models_api() {
         fresh.discover().await.unwrap_err().kind,
         ErrorKind::Protocol
     );
+}
+
+/// `quip provider check` and doctor (EP §8.1): one free `GET /v1/models`
+/// with `limit=1`, never cached, mapped by status.
+#[tokio::test]
+async fn a_probe_names_reachable_rejected_and_unreachable_endpoints() {
+    let fake = FakeAnthropic::start().await;
+    let provider = provider(&fake, settings(OPUS));
+    fake.push(Scripted::json(200, listing()));
+    assert_eq!(provider.probe().await.unwrap(), Reachability::Listed(200));
+    for (status, expected) in [
+        (404, Reachability::NoModelsApi),
+        (401, Reachability::Rejected(401)),
+        (403, Reachability::Rejected(403)),
+        (500, Reachability::Status(500)),
+    ] {
+        fake.push(anthropic::error(status, "error", "no"));
+        assert_eq!(provider.probe().await.unwrap(), expected, "{status}");
+    }
+    let requests = fake.requests();
+    assert_eq!(requests.len(), 5, "each probe asks again");
+    assert_eq!(requests[0].method, "GET");
+    assert_eq!(requests[0].target, "/v1/models?limit=1");
+    assert_eq!(requests[0].header("anthropic-version"), Some("2023-06-01"));
+    assert_eq!(
+        requests[0].header("x-api-key"),
+        Some("test-api-key-not-a-secret")
+    );
+    // Discovery's cache is untouched by a probe.
+    fake.push(Scripted::json(200, listing()));
+    assert!(provider.discover().await.unwrap().is_some());
+
+    // Nothing listens: a transport error, which names no credential.
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = closed.local_addr().unwrap();
+    drop(closed);
+    let unreachable = provider_at(&format!("http://{address}"), settings(OPUS));
+    let error = unreachable.probe().await.unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Transport);
+    assert!(!error.message.contains("test-api-key-not-a-secret"));
 }
 
 #[tokio::test]
