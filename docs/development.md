@@ -614,7 +614,7 @@ and maps these keys:
 | `defaultThinkingLevel` | `[thinking] default` |
 | `modelThinkingLevels["PROVIDER/ID"]` | `[thinking.models]` entry `ID`, when `ID` is a model in Quip's catalog |
 | `compaction.enabled` | `[context] auto_compaction` |
-| `compaction.reserveTokens`, `compaction.keepRecentTokens` | `[context] reserve_tokens`, `keep_recent_tokens`, except qwen-pi's bundled 65,536 and 16,384 |
+| `compaction.reserveTokens`, `compaction.keepRecentTokens` | `[context] reserve_tokens`, `keep_recent_tokens`, except qwen-pi's bundled 65,536 and 16,384, which keep Quip's budgets |
 | `hideThinkingBlock` | `[appearance] hide_thinking` |
 | `quietStartup`, `doubleEscapeAction`, `treeFilterMode`, `editorPaddingX`, `autocompleteMaxVisible`, `tuiMode` | `[ui] quiet_startup`, `double_escape_action`, `tree_filter_mode`, `editor_padding_x`, `autocomplete_max_visible`, `tui_mode` |
 | `images.autoResize`, `images.blockImages` | `[images] auto_resize`, `block_images` |
@@ -622,19 +622,28 @@ and maps these keys:
 A mapped value replaces Quip's. A `modelThinkingLevels` entry replaces only
 the level of its own model, and the provider before the slash does not
 matter; if two providers give one model different levels, the first applies.
-qwen-pi's bundled compaction budgets equal Quip's automatic reserve and recent
-tail at 1,048,576 tokens, so a stock installation keeps the automatic budgets,
-and a budget already saved in Quip stays. Pi's other keys are listed as
-unmapped. A value Quip cannot take is listed as unmapped with the reason, such
-as `pi.editorPaddingX (out of range)` for a padding of 5; a name Quip does not
+A key is read only inside its object, as Pi reads it, so a top-level key
+such as `"compaction.enabled"` is an unknown key. qwen-pi's bundled compaction
+budgets equal Quip's automatic reserve and recent tail at 1,048,576 tokens, so
+for them a stock installation keeps the automatic budgets and a budget already
+saved in Quip stays; the review lists them as unmapped with the reason
+`(qwen-pi default)`. Pi's other keys are listed as unmapped. A value Quip
+cannot take is listed as unmapped with the reason, such as
+`pi.editorPaddingX (out of range)` for a padding of 5; a name Quip does not
 know, such as an unknown tree filter, is out of range too. Quip keeps its own
-setting for such a value, and nothing is clamped. qwen-pi names its model
-`omlx/local-qwen4`, which Quip calls by its catalog ID, so a level Pi saved
-for it is listed as `(not a Quip model)`. Set it again with
+setting for such a value, and nothing is clamped. The review names a
+`modelThinkingLevels` key only when its model is in Quip's catalog or is
+qwen-pi's `local-qwen4` alias, and shows a provider that is not a plain name
+as `<provider>`. Any other key, which can name a private provider, endpoint
+or model, is listed as `pi.modelThinkingLevels.<model>`. qwen-pi names its
+model `omlx/local-qwen4`, which Quip calls by its catalog ID, so a level Pi
+saved for it is listed as `(not a Quip model)`. Set it again with
 `quip settings set 'thinking.models."qwen4-abliterated"' LEVEL`, or
-`qwen4-standard` for the standard model. A value of the wrong JSON type, such
-as a string for `editorPaddingX`, stops the review, as a source that is not
-JSON does. A JSON `null` counts as an unset key. Setup saves the imported values through the
+`qwen4-standard` for the standard model. A value of the wrong JSON type stops
+the review with an error that names its key, such as
+`Pi settings.json: pi.editorPaddingX has the wrong JSON type` for a string
+padding; a file that is not a JSON object stops it as malformed. A JSON
+`null` counts as an unset key. Setup saves the imported values through the
 settings store, which changes only those keys of an existing settings file and
 keeps its comments.
 
