@@ -262,6 +262,32 @@ async fn model_requests_back_off_from_an_extension_that_failed_to_start() {
     fixture.extensions.shutdown().await.unwrap();
 }
 
+/// Each turn has its own adapter, which adds the chat to the table only
+/// when it needs a process. The failure an earlier turn recorded still holds
+/// back the next turn's first request.
+#[tokio::test]
+async fn the_startup_backoff_reaches_the_next_turn() {
+    let mut fixture = Fixture::with_script(AgentPermissions::FULL, "echo x >> starts; exit 3");
+    let session = SessionId::new();
+    let cancellation = Cancellation::new();
+    let cwd = fixture.directory.path().canonicalize().unwrap();
+    let environment = [(OsString::from("PATH"), OsString::from("/usr/bin:/bin"))];
+    let turn = || {
+        fixture
+            .extensions
+            .for_turn(session, lease(), &cwd, &environment, false)
+    };
+    let first = turn();
+    assert!(first.definitions(&cancellation).await.is_empty());
+    assert_eq!(fixture.lines("starts"), 1);
+    drop(first);
+    let second = turn();
+    assert!(second.definitions(&cancellation).await.is_empty());
+    assert_eq!(fixture.lines("starts"), 1, "the next turn backs off too");
+    drop(second);
+    fixture.extensions.shutdown().await.unwrap();
+}
+
 /// The revision a model request that waited for its slot compares. Only
 /// what the definitions depend on changes it, and reading it starts nothing.
 #[tokio::test]

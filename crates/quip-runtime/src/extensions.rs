@@ -594,6 +594,20 @@ impl ChatScope {
         Some(self.chat.get_or_init(|| chat))
     }
 
+    /// This chat's entry if it has one, without adding it. A turn's scope
+    /// finds an entry an earlier turn added before its own first slot.
+    fn existing_chat(&self) -> Option<Arc<Chat>> {
+        match self.chat.get() {
+            Some(chat) => Some(chat.clone()),
+            None => self
+                .chats
+                .lock()
+                .expect("extension chats lock")
+                .get(&self.session)
+                .cloned(),
+        }
+    }
+
     /// The tools' revision for [`ExternalTools::revision`]: the extensions
     /// that may launch, while this chat may use them.
     fn revision(&self) -> Option<u64> {
@@ -660,8 +674,7 @@ impl ChatScope {
     }
 
     fn existing_slot(&self, name: &str) -> Option<Arc<Slot>> {
-        self.chat
-            .get()?
+        self.existing_chat()?
             .slots
             .lock()
             .expect("extension slots lock")
@@ -722,9 +735,10 @@ impl ChatScope {
 
     /// Model requests skip an extension that recently failed to start, so a
     /// broken executable cannot add its startup timeout to every request.
-    /// User commands still retry immediately.
+    /// User commands still retry immediately. The failure may have been
+    /// recorded by an earlier turn.
     fn backing_off(&self, extension: &DiscoveredExtension) -> bool {
-        let Some(chat) = self.chat.get() else {
+        let Some(chat) = self.existing_chat() else {
             return false;
         };
         chat.health
