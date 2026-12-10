@@ -729,6 +729,129 @@ async fn an_older_daemon_takes_the_permissions_now_and_the_prompt_at_a_restart()
     daemon.stop().await;
 }
 
+/// T29 end to end. While a running turn waits for the model, one save
+/// changes the agent permissions (`immediate`), the prompt (`next_turn`)
+/// and the model (`next_daemon_start`). The permissions and the prompt go
+/// in the live write and the model alone in the rest. The turn's next
+/// request offers the shell and keeps its prompt and model, and the daemon
+/// names only the model as waiting for a restart.
+#[tokio::test]
+async fn a_save_writes_immediate_and_turn_leaves_first_and_restarts_only_for_the_model() {
+    use quip_runtime::{ApplyClass, settings::apply::changes};
+    fn classes(before: &Settings, after: &Settings) -> Vec<(String, ApplyClass)> {
+        let mut found: Vec<_> = changes(before, after)
+            .unwrap()
+            .into_iter()
+            .map(|change| (change.path, change.class))
+            .collect();
+        found.sort_unstable();
+        found
+    }
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let root = model_fixture(&listener, NO_SHELL);
+    let paths = paths(root.path());
+    let store = SettingsStore::open(&paths.config).unwrap();
+    let initial = store.load().unwrap();
+    let daemon = Daemon::start(&paths, &store, Daemon::FOREGROUND).await;
+    let mut client = Client::connect(&paths).await.unwrap();
+    begin_turn(&mut client, &paths, root.path(), "List the project.").await;
+    let (mut call, first) = model_request(&listener).await;
+    assert!(offers(&first, "ls") && !offers(&first, "bash"));
+
+    let (session, mut edited) = session(&paths);
+    edited.agents.permissions = AgentPermissions::FULL;
+    edited.system_prompt = "Bundled prompt edit.".into();
+    edited.model_alias = Some("other-qwen".into());
+    let candidate = session.candidate(&edited).unwrap();
+    assert_eq!(
+        classes(&initial.settings, &candidate),
+        [
+            ("agents.permissions.shell".to_owned(), ApplyClass::Immediate),
+            ("execution.model".to_owned(), ApplyClass::DaemonStart),
+            ("system_prompt".to_owned(), ApplyClass::NextTurn),
+        ]
+    );
+    let seen = Seen::default();
+    let recorder = Arc::clone(&seen);
+    let control = SaveControl::new().0;
+    let applied = session
+        .save_candidate(
+            Some(candidate),
+            &control,
+            move |session, settings, control| {
+                recorder
+                    .lock()
+                    .unwrap()
+                    .push((session.baseline(), settings.clone()));
+                Box::pin(session.save_rest(settings, control))
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        applied.message,
+        "Agent permissions and system prompt additions applied. Restart the foreground daemon to apply the other changes."
+    );
+    assert!(applied.retry.is_none());
+    {
+        let seen = seen.lock().unwrap();
+        let [((Some(_), live), Some(rest))] = seen.as_slice() else {
+            panic!("expected one call of the rest after a live write");
+        };
+        assert_eq!(
+            classes(&initial.settings, live),
+            [
+                ("agents.permissions.shell".to_owned(), ApplyClass::Immediate),
+                ("system_prompt".to_owned(), ApplyClass::NextTurn),
+            ]
+        );
+        assert_eq!(
+            classes(live, rest),
+            [("execution.model".to_owned(), ApplyClass::DaemonStart)]
+        );
+    }
+    let saved = store.load().unwrap();
+    assert_eq!(saved.settings.revision, initial.settings.revision + 2);
+
+    model_reply(
+        &mut call,
+        json!({"tool_calls":[{"index":0,"id":"listing","type":"function","function":{"name":"ls","arguments":"{\"path\":\".\"}"}}]}),
+        "tool_calls",
+    )
+    .await;
+    let (mut call, second) = model_request(&listener).await;
+    assert!(offers(&second, "bash"), "immediate");
+    // The permissions section goes with the restriction, and a running turn
+    // keeps its prompt.
+    assert!(system_prompt(&first).contains("Agent permissions now:"));
+    assert!(!system_prompt(&second).contains("Agent permissions now:"));
+    assert!(system_prompt(&first).starts_with(system_prompt(&second)));
+    assert!(!system_prompt(&second).contains("Bundled prompt edit."));
+    assert_eq!(second["model"], "fixture-qwen", "the model waits");
+    model_reply(&mut call, json!({"content": "Done."}), "stop").await;
+
+    // The daemon names only the model as waiting for a restart, and "Save
+    // and apply" again with no edits still needs one.
+    let (_client, status) = connect(&paths).await.unwrap();
+    let live = status.settings.as_ref().unwrap();
+    assert_eq!(live.hot, Some(saved.stamp.to_revision()));
+    assert_eq!(live.restart_pending, ["execution.model"]);
+    let record = store.load_applied(&paths.state).unwrap();
+    assert_eq!(
+        applied_state(Some(&saved.stamp), record.as_ref(), &status),
+        quip_runtime::AppliedState::RestartRequired {
+            paths: vec!["execution.model".into()]
+        }
+    );
+    let apply = SettingsSource.open(&paths).unwrap();
+    assert_eq!(
+        apply.session.save(None).await.unwrap().message,
+        "Settings saved. Restart the foreground daemon to apply them."
+    );
+    drop(client);
+    daemon.stop().await;
+}
+
 /// T33. After a live save, "Save and apply" with no edits finds the daemon
 /// current and restarts nothing. A setting read at startup still needs a
 /// restart.
@@ -810,6 +933,13 @@ fn offers(request: &Value, name: &str) -> bool {
         .unwrap()
         .iter()
         .any(|tool| tool["function"]["name"] == name)
+}
+
+/// The system message a model request starts with.
+fn system_prompt(request: &Value) -> &str {
+    let message = &request["messages"][0];
+    assert_eq!(message["role"], "system");
+    message["content"].as_str().unwrap()
 }
 
 async fn ask(client: &mut Client, action: ClientAction) -> Box<quip_types::CommandOutcome> {

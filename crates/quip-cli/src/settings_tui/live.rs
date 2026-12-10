@@ -1,5 +1,6 @@
 //! Saves the live part of a settings edit before the rest. The daemon reads
-//! agent permissions and the other settings below `next_turn` at each use,
+//! the `immediate` settings, the agent permissions and the Lightpanda
+//! switch, at every check, the other settings below `next_turn` at each use,
 //! and the prompt and skills at each turn when it reports live settings, so
 //! they apply without a restart, also when the rest waits for a restart that
 //! a busy daemon refuses.
@@ -75,6 +76,8 @@ impl EditSession {
             None
         };
         let reads_turn = matches!(turn, Some(Ok(true)));
+        // Only `next_daemon_start` leaves wait for the rest, and the prompt
+        // and skills unless the daemon reads them at each turn.
         let live = |change: &SettingsChange| {
             change.class < ApplyClass::NextTurn
                 || (change.class == ApplyClass::NextTurn && reads_turn)
