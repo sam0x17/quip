@@ -133,28 +133,41 @@ clients from before it ignore it, and the protocol version does not change.
 A system prompt and tool schemas estimated above 32,768 tokens are counted by
 the backend's tokenizer when the backend has one. Before its first request, a
 turn sends them alone, with no messages, to the tokenizer under the turn's own
-admission. The daemon keeps the count in memory for its 32 most recently used
-prompts, keyed by the model and a SHA-256 of the prompt as the model reads it
-and of the tool-schema JSON, so later requests and `/compact` with the same
-prompt and tools reuse it. A smaller prompt keeps the estimate from its bytes,
-so its requests are unchanged, and a count that fails keeps the estimate too.
+admission. A chat template that requires a user query refuses that request;
+the turn then counts them with a one-character user message, whose few tokens
+are charged with the prompt. The daemon keeps the count in memory for its 32
+most recently used prompts, keyed by the model and a SHA-256 of the prompt as
+the model reads it and of the tool-schema JSON, so later requests and
+`/compact` with the same prompt and tools reuse it. A smaller prompt keeps the
+estimate from its bytes, so its requests are unchanged. A count that fails
+keeps the estimate too, and the same prompt is not sent to the tokenizer again
+for a minute, so a backend that refuses it is not asked on every request.
 The count replaces the estimate wherever compaction uses the fixed costs: the
 ceiling check, the room left for history and the checkpoint. Before a turn or
 `/compact` compacts, it checks that the system prompt and tools leave room for
-a retried summary below the trigger. When they do not, the turn or `/compact`
-stops with "The system prompt and tools take about N tokens (estimated),
-leaving no room for a summary below this chat's compaction trigger of M
-tokens. Shorten the custom prompt in /settings, raise the context ceiling in
-/model, or use a backend that counts tokens." A counted prompt says
-`(counted)` and leaves out the last suggestion. With automatic compaction off,
-a request that would need compaction stops with this message instead of the
-auto-compaction one when compaction could not make room. The ceilings `/model`
-offers, `context_policy` and the budget an import is fitted to use the newest
-count for the default model of a prompt built from the daemon's base and
-custom prompts, so a ceiling the estimate ruled out becomes a choice once a
-turn has counted. `context_policy.fixed_tokens` gives the system prompt and
-tool tokens in use, and `fixed_counted` says whether the tokenizer counted
-them; both are optional. Counts last until the daemon stops.
+a retried summary below the trigger: 4,096 tokens at a 16,384-token ceiling
+and 8,192 from 32,768 tokens when the output limit allows. When they do not,
+the turn or `/compact` stops with "The system prompt and tools take about N
+tokens (estimated), leaving no room for a summary below this chat's
+compaction trigger of M tokens. Shorten the custom prompt in /settings, raise
+the context ceiling in /model, or use a backend that counts tokens." A counted
+prompt says `(counted)` and leaves out the last suggestion. This check is
+stricter than the one before it, which stopped only when the fixed costs left
+no room at all and otherwise compacted with a shorter summary: on the
+32,768-token llama.cpp default, a chat whose system prompt and tools take
+more than 16,384 of the 24,576 tokens below the trigger, for example through
+project instructions or MCP tools, now stops at its first compaction. With
+automatic compaction off, a request that would need compaction stops with
+this message instead of the auto-compaction one when compaction could not
+make room. The ceilings `/model` offers and the turn's ceiling check use the
+same rule, so every offered ceiling can compact. They, `context_policy` and
+the budget an import is fitted to use the newest count for the default model
+of a prompt built from the daemon's base and custom prompts, so a ceiling the
+estimate ruled out becomes a choice once a turn has counted. A chat whose
+project `SYSTEM.md` replaces the base text does not supply that count.
+`context_policy.fixed_tokens` gives the system prompt and tool tokens in use,
+and `fixed_counted` says whether the tokenizer counted them; both are
+optional. Counts last until the daemon stops.
 
 The CLI defaults to model `local-qwen4`, a 1,048,576-token context, and a
 32,768-token output ceiling. These are the existing Mac profile's settings.
@@ -1863,10 +1876,13 @@ listed instead.
 
 Each chat uses the daemon's effective context ceiling unless you choose a
 smaller one. The slider offers powers of two up to the ceiling, labeled in the
-footer's token format (66k for 65,536). It starts at 16,384 tokens or at the
-smallest size whose compaction trigger, under the saved `[context]` reserve,
-holds the base and custom prompts, the native and coordinated-agent tool
-schemas, and the output reserve. Project
+footer's token format (66k for 65,536). It starts at the smallest size from
+16,384 tokens whose compaction trigger, under the saved `[context]` reserve,
+holds the base and custom prompts and the native and coordinated-agent tool
+schemas with room for a retried summary, so a chat at any offered size can
+compact. Quip's own prompt and tools take about 10,000 tokens, which leave a
+16,384-token ceiling's 12,288-token trigger no room for its 4,096-token
+retried summary, so the slider starts at 32,768 tokens. Project
 instructions, skills, browser and MCP tools add to that cost per chat. When a
 chosen ceiling cannot hold them, the turn stops before calling the model, and
 `/compact` fails before summarizing. Both name the smallest ceiling that fits.
