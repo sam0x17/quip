@@ -51,6 +51,24 @@ async fn a_passing_load_and_prompt_return_the_markers_and_numbers() {
     );
 }
 
+/// A guard ceiling `/health` reports in another shape is left out of the
+/// load's record; the load and the health check still pass.
+#[tokio::test]
+async fn a_guard_ceiling_in_another_shape_is_not_recorded() {
+    let server = FakeOmlx::start(Script {
+        reported_ceiling: Some(serde_json::json!("96GB")),
+        ..Script::default()
+    })
+    .await;
+    let mut oracle = oracle(&server);
+    let spec = spec(true);
+    let warmup = prompt(&oracle, &spec, 8_192).await;
+    let load = oracle.load(&warmup).await.unwrap();
+    assert_eq!(load.guard_ceiling_bytes, None);
+    assert_eq!(load.model_bytes, 30 * GIB);
+    assert!(load.warmup.passed(), "{load:?}");
+}
+
 #[tokio::test]
 async fn a_guard_refusal_is_parsed_into_its_fields() {
     let server = FakeOmlx::start(Script::default()).await;

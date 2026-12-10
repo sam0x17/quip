@@ -39,6 +39,9 @@ pub struct Script {
     /// The guard's dynamic ceiling and the safety margin below it.
     pub ceiling_bytes: u64,
     pub margin_bytes: u64,
+    /// What `/health` reports as `engine_pool.final_ceiling` instead of
+    /// `ceiling_bytes`, as a later oMLX might.
+    pub reported_ceiling: Option<Value>,
     /// Above this many prompt tokens the first two markers come back
     /// swapped.
     pub recall_limit: Option<u64>,
@@ -61,6 +64,7 @@ impl Default for Script {
             guard_bytes_per_token: 22 * GIB / 1_000_000,
             ceiling_bytes: 96 * GIB,
             margin_bytes: 3 * GIB,
+            reported_ceiling: None,
             recall_limit: None,
             disconnect: false,
             evict: false,
@@ -129,7 +133,12 @@ impl FakeOmlx {
         let mut stream = stream.into_inner();
         let (status, content_type, response) = match (method.as_str(), path.as_str()) {
             ("GET", "/health") => {
-                let ceiling = self.with(|script| script.ceiling_bytes);
+                let ceiling = self.with(|script| {
+                    script
+                        .reported_ceiling
+                        .clone()
+                        .unwrap_or_else(|| json!(script.ceiling_bytes))
+                });
                 let health = json!({
                     "status": "healthy",
                     "pid": std::process::id(),
