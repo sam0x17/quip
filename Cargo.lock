@@ -1817,6 +1817,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "quip-external-config"
+version = "0.1.0-alpha.1"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tempfile",
+ "toml_edit",
+ "zeroize",
+]
+
+[[package]]
 name = "quip-hello-extension"
 version = "0.1.0-alpha.1"
 dependencies = [

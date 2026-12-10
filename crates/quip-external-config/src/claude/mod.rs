@@ -1,0 +1,36 @@
+//! Claude Code: the config directory, settings layers, the effective
+//! environment, models and windows.
+
+pub mod env;
+pub mod models;
+pub mod settings;
+pub mod windows;
+
+use crate::{DirSource, EnvView, HomeError, home_dir};
+use std::path::PathBuf;
+
+/// Claude Code's configuration directory.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClaudeConfigDir {
+    pub path: PathBuf,
+    pub source: DirSource,
+}
+
+/// `CLAUDE_CONFIG_DIR` when set and not empty, else `$HOME/.claude`. The
+/// directory may not exist; callers decide what that means.
+pub fn config_dir(env: &EnvView) -> Result<ClaudeConfigDir, HomeError> {
+    if let Some(dir) = env.non_empty("CLAUDE_CONFIG_DIR") {
+        return Ok(ClaudeConfigDir {
+            path: PathBuf::from(dir),
+            source: DirSource::Variable,
+        });
+    }
+    home_dir(env)
+        .map(|home| ClaudeConfigDir {
+            path: home.join(".claude"),
+            source: DirSource::HomeDefault,
+        })
+        .ok_or(HomeError::NoHome {
+            variable: "CLAUDE_CONFIG_DIR",
+        })
+}

@@ -1,0 +1,58 @@
+#!/bin/sh
+# Synthetic stand-in for the Codex CLI in Quip's tests.
+#
+# It answers `--version` and `debug models --bundled` only. Every other
+# invocation exits 97, which enforces Quip's spawn allowlist: no exec, no
+# app-server, no login commands, no catalog fetch without --bundled. Each run
+# appends one line to $FAKE_CLI_LOG (when set):
+#
+#   codex<TAB>CODEX_HOME=<dir><TAB><arguments>
+#
+# The run fails with 98 unless CODEX_HOME names an existing, empty directory:
+# Quip must give every spawn a fresh temporary home and never the user's. Like
+# the real CLI, a successful run then writes helper files into that home, so
+# tests can check that Quip deletes it. FAKE_CODEX_VERSION overrides the
+# version and FAKE_CODEX_CATALOG names a JSON file to print as the catalog.
+
+home=${CODEX_HOME-}
+if [ -n "${FAKE_CLI_LOG-}" ]; then
+    printf 'codex\tCODEX_HOME=%s\t%s\n' "$home" "$*" >> "$FAKE_CLI_LOG"
+fi
+
+if [ -z "$home" ] || [ ! -d "$home" ] || [ -L "$home" ]; then
+    echo "fake codex: CODEX_HOME is not an existing directory" >&2
+    exit 98
+fi
+if [ -n "$(ls -A "$home")" ]; then
+    echo "fake codex: CODEX_HOME is not empty" >&2
+    exit 98
+fi
+
+mark_home() {
+    mkdir -p "$home/tmp/arg0-fake" && : > "$home/tmp/arg0-fake/.lock"
+}
+
+if [ "$#" -eq 1 ] && [ "$1" = "--version" ]; then
+    mark_home
+    printf 'codex-cli %s\n' "${FAKE_CODEX_VERSION:-0.175.0}"
+    exit 0
+fi
+
+if [ "$#" -eq 3 ] && [ "$1" = "debug" ] && [ "$2" = "models" ] && [ "$3" = "--bundled" ]; then
+    mark_home
+    if [ -n "${FAKE_CODEX_CATALOG-}" ]; then
+        cat "$FAKE_CODEX_CATALOG"
+    else
+        cat <<'JSON'
+{"models":[
+{"slug":"fake-large","display_name":"Fake Large","context_window":272000,"max_context_window":272000,"effective_context_window_percent":95,"visibility":"list","priority":1,"supported_in_api":true},
+{"slug":"fake-chat-only","display_name":"Fake Chat Only","context_window":500000,"max_context_window":872000,"visibility":"list","priority":0,"supported_in_api":false},
+{"slug":"fake-hidden","context_window":128000,"visibility":"hide","priority":2,"supported_in_api":true}
+]}
+JSON
+    fi
+    exit 0
+fi
+
+echo "fake codex: unexpected invocation" >&2
+exit 97

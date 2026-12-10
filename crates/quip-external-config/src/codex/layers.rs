@@ -1,0 +1,555 @@
+//! Codex configuration layers, read through an allowlist.
+//!
+//! Layers, lowest precedence first: `/etc/codex/config.toml`,
+//! `$CODEX_HOME/config.toml`, the trusted `.codex/config.toml` project layers
+//! from the project root down to the cwd, and `/etc/codex/managed_config.toml`.
+//! `/etc/codex/requirements.toml` can pin the provider. Only the keys in
+//! [`LayerValues`] are read; provider tables contribute their ids and never
+//! their contents, which hold base URLs, headers and tokens.
+
+use super::{CodexHome, catalog::AutoCompactScope, catalog::WindowConfig};
+use crate::{
+    ConfigError, ConfigErrorKind, EnvView, FileKind, Fs, Notice, PathLabel, Platform, ProfileLabel,
+    ReadError, claude::settings::read_error, guidance, label,
+};
+use std::path::{Path, PathBuf};
+use toml_edit::{Item, TableLike};
+
+/// Configuration files larger than this are reported and skipped.
+pub const MAX_CONFIG_BYTES: u64 = 4 * 1024 * 1024;
+
+pub const SYSTEM_CONFIG: &str = "/etc/codex/config.toml";
+pub const MANAGED_CONFIG: &str = "/etc/codex/managed_config.toml";
+pub const REQUIREMENTS: &str = "/etc/codex/requirements.toml";
+const MACOS_MANAGED_PREFERENCES: &str = "/Library/Managed Preferences/com.openai.codex.plist";
+const DEFAULT_ROOT_MARKERS: [&str; 1] = [".git"];
+
+/// A configuration layer, in precedence order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LayerKind {
+    System,
+    User,
+    Project,
+    Managed,
+}
+
+impl LayerKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::System => "system config",
+            Self::User => "user config",
+            Self::Project => "project config",
+            Self::Managed => "managed config",
+        }
+    }
+}
+
+/// A `[projects."<path>"]` trust entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrustLevel {
+    Trusted,
+    Untrusted,
+    Other,
+}
+
+/// The allowlisted keys of one layer. Project layers fill only `model`,
+/// `model_context_window` and `model_auto_compact_token_limit`: Codex strips
+/// the provider and profile keys from them, and nothing else is needed here.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LayerValues {
+    /// A legacy top-level `profile = "x"`.
+    pub profile: Option<String>,
+    /// The names of legacy `[profiles.<name>]` tables.
+    pub profile_tables: Vec<String>,
+    pub model: Option<String>,
+    pub model_provider: Option<String>,
+    /// The ids of `[model_providers.<id>]` tables.
+    pub provider_tables: Vec<String>,
+    pub model_context_window: Option<u64>,
+    pub model_auto_compact_token_limit: Option<u64>,
+    pub auto_compact_scope: Option<AutoCompactScope>,
+    pub model_catalog_json: Option<String>,
+    pub project_root_markers: Option<Vec<String>>,
+    pub projects: Vec<(String, TrustLevel)>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CodexLayer {
+    pub kind: LayerKind,
+    pub file: PathLabel,
+    pub path: PathBuf,
+    pub values: LayerValues,
+}
+
+/// A provider pin from `requirements.toml`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProviderPin {
+    pub id: String,
+    pub file: PathLabel,
+}
+
+/// The inputs for loading Codex configuration.
+pub struct CodexInput<'a> {
+    pub env: &'a EnvView,
+    pub fs: &'a dyn Fs,
+    pub home: &'a CodexHome,
+    /// The folder a `codex` started here would run in.
+    pub cwd: &'a Path,
+    pub platform: Platform,
+}
+
+/// Everything Quip reads from Codex configuration.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CodexConfigView {
+    pub home: PathBuf,
+    /// Applied layers, lowest precedence first.
+    pub layers: Vec<CodexLayer>,
+    pub pin: Option<ProviderPin>,
+    pub project_root: Option<PathBuf>,
+    /// Whether Codex trusts the cwd, so project layers apply.
+    pub trusted: bool,
+    pub notices: Vec<Notice>,
+    /// Unreadable or invalid files (skipped) and wrong-typed keys (dropped).
+    pub errors: Vec<ConfigError>,
+}
+
+impl CodexConfigView {
+    /// Reads every layer. Problems become `errors` and notices; a broken
+    /// layer is skipped, as Codex skips it.
+    pub fn load(input: &CodexInput<'_>) -> Self {
+        let mut view = Self {
+            home: input.home.path.clone(),
+            layers: Vec::new(),
+            pin: None,
+            project_root: None,
+            trusted: false,
+            notices: Vec::new(),
+            errors: Vec::new(),
+        };
+        let read = |path: PathBuf, kind: LayerKind, errors: &mut Vec<ConfigError>| {
+            read_layer(input, path, kind, errors)
+        };
+        if let Some(layer) = read(
+            PathBuf::from(REQUIREMENTS),
+            LayerKind::Managed,
+            &mut view.errors,
+        ) && let Some(id) = layer.values.model_provider
+        {
+            view.pin = Some(ProviderPin {
+                id,
+                file: layer.file,
+            });
+        }
+        let system = read(
+            PathBuf::from(SYSTEM_CONFIG),
+            LayerKind::System,
+            &mut view.errors,
+        );
+        let user = read(
+            input.home.path.join("config.toml"),
+            LayerKind::User,
+            &mut view.errors,
+        );
+        let managed = read(
+            PathBuf::from(MANAGED_CONFIG),
+            LayerKind::Managed,
+            &mut view.errors,
+        );
+        view.layers.extend(system);
+        view.layers.extend(user);
+
+        let markers = view
+            .layers
+            .iter()
+            .chain(managed.iter())
+            .filter_map(|layer| layer.values.project_root_markers.clone())
+            .next_back()
+            .unwrap_or_else(|| DEFAULT_ROOT_MARKERS.map(str::to_owned).to_vec());
+        let trust: Vec<(PathBuf, TrustLevel)> = view
+            .layers
+            .iter()
+            .chain(managed.iter())
+            .filter(|layer| layer.kind != LayerKind::System)
+            .flat_map(|layer| layer.values.projects.iter())
+            .map(|(path, level)| {
+                let path = Path::new(path);
+                let path = input
+                    .fs
+                    .canonicalize(path)
+                    .unwrap_or_else(|_| path.to_owned());
+                (path, *level)
+            })
+            .collect();
+        let cwd = input
+            .fs
+            .canonicalize(input.cwd)
+            .unwrap_or_else(|_| input.cwd.to_owned());
+        let root = project_root(input.fs, &cwd, &markers);
+        view.trusted = is_trusted(&cwd, &root, &trust);
+        let home = input
+            .fs
+            .canonicalize(&input.home.path)
+            .unwrap_or_else(|_| input.home.path.clone());
+        for dir in dirs_from_root(&root, &cwd) {
+            let dot_codex = dir.join(".codex");
+            if input
+                .fs
+                .canonicalize(&dot_codex)
+                .is_ok_and(|path| path == home)
+            {
+                continue;
+            }
+            let path = dot_codex.join("config.toml");
+            if !matches!(input.fs.kind(&path), Ok(FileKind::File)) {
+                continue;
+            }
+            if view.trusted {
+                view.layers
+                    .extend(read(path, LayerKind::Project, &mut view.errors));
+            } else {
+                view.notices.push(Notice {
+                    code: guidance::CODEX_PROJECT_UNTRUSTED.code,
+                    text: guidance::CODEX_PROJECT_UNTRUSTED.render(&[
+                        ("file", label(&path, input.env).as_str()),
+                        ("dir", label(&cwd, input.env).as_str()),
+                    ]),
+                });
+            }
+        }
+        view.project_root = Some(root);
+        view.layers.extend(managed);
+        if input.platform == Platform::MacOs
+            && input.fs.kind(Path::new(MACOS_MANAGED_PREFERENCES)).is_ok()
+        {
+            view.notices.push(Notice {
+                code: guidance::CODEX_MANAGED_MAY_APPLY.code,
+                text: guidance::CODEX_MANAGED_MAY_APPLY.text.to_owned(),
+            });
+        }
+        view
+    }
+
+    /// The layers that may set the provider and profiles: every layer but the
+    /// project layers.
+    pub fn base_layers(&self) -> impl Iterator<Item = &CodexLayer> {
+        self.layers
+            .iter()
+            .filter(|layer| layer.kind != LayerKind::Project)
+    }
+
+    /// Codex 0.175 refuses a legacy top-level `profile = "x"` in the merged
+    /// system, user and managed layers, and refuses a selected profile while
+    /// a same-named `[profiles.x]` table exists. Either is
+    /// [`ConfigErrorKind::CodexLegacyProfile`].
+    pub fn check_profiles(&self, selected: Option<&str>) -> Result<(), ConfigError> {
+        if let Some(layer) = self
+            .base_layers()
+            .filter(|layer| layer.values.profile.is_some())
+            .last()
+        {
+            let name = layer.values.profile.as_deref().unwrap_or_default();
+            return Err(legacy_profile(layer, name));
+        }
+        if let Some(selected) = selected
+            && let Some(layer) = self
+                .base_layers()
+                .filter(|layer| {
+                    layer
+                        .values
+                        .profile_tables
+                        .iter()
+                        .any(|name| name == selected)
+                })
+                .last()
+        {
+            return Err(legacy_profile(layer, selected));
+        }
+        Ok(())
+    }
+
+    /// The highest layer's `model`.
+    pub fn model(&self) -> Option<(&str, &CodexLayer)> {
+        self.layers
+            .iter()
+            .filter_map(|layer| layer.values.model.as_deref().map(|model| (model, layer)))
+            .next_back()
+    }
+
+    /// The window keys from the highest layers that set them. The scope comes
+    /// from base layers only.
+    pub fn window_config(&self) -> WindowConfig {
+        WindowConfig {
+            model_context_window: self
+                .layers
+                .iter()
+                .filter_map(|layer| layer.values.model_context_window)
+                .next_back(),
+            model_auto_compact_token_limit: self
+                .layers
+                .iter()
+                .filter_map(|layer| layer.values.model_auto_compact_token_limit)
+                .next_back(),
+            scope: self
+                .base_layers()
+                .filter_map(|layer| layer.values.auto_compact_scope)
+                .last()
+                .unwrap_or_default(),
+        }
+    }
+
+    /// `model_catalog_json` from the highest base layer, resolved against
+    /// that layer's directory.
+    pub fn model_catalog_json(&self) -> Option<PathBuf> {
+        self.base_layers()
+            .filter_map(|layer| {
+                layer.values.model_catalog_json.as_ref().map(|path| {
+                    let path = Path::new(path);
+                    if path.is_absolute() {
+                        path.to_owned()
+                    } else {
+                        layer
+                            .path
+                            .parent()
+                            .unwrap_or_else(|| Path::new("/"))
+                            .join(path)
+                    }
+                })
+            })
+            .last()
+    }
+
+    /// The legacy-profile guidance with the real `CODEX_HOME`, followed by
+    /// `suffix` (one of the `guidance::CODEX_LEGACY_PROFILE_*` sentences).
+    pub fn legacy_profile_text(&self, error: &ConfigError, env: &EnvView, suffix: &str) -> String {
+        let name = match &error.kind {
+            ConfigErrorKind::CodexLegacyProfile { name } => name.to_string(),
+            _ => return error.to_string(),
+        };
+        let home = label(&self.home, env);
+        let text = guidance::CODEX_LEGACY_PROFILE.render(&[
+            ("file", error.file.as_str()),
+            ("name", &name),
+            ("CODEX_HOME", home.as_str()),
+        ]);
+        format!("{text} {}", suffix.replace("<name>", &name))
+    }
+}
+
+fn legacy_profile(layer: &CodexLayer, name: &str) -> ConfigError {
+    ConfigError::new(
+        layer.file.clone(),
+        ConfigErrorKind::CodexLegacyProfile {
+            name: ProfileLabel::new(name),
+        },
+    )
+}
+
+fn read_layer(
+    input: &CodexInput<'_>,
+    path: PathBuf,
+    kind: LayerKind,
+    errors: &mut Vec<ConfigError>,
+) -> Option<CodexLayer> {
+    let file = label(&path, input.env);
+    let bytes = match input.fs.read(&path, MAX_CONFIG_BYTES) {
+        Ok(bytes) => bytes,
+        Err(ReadError::NotFound) => return None,
+        Err(error) => {
+            errors.push(read_error(file, error));
+            return None;
+        }
+    };
+    let Ok(text) = String::from_utf8(bytes) else {
+        errors.push(ConfigError::new(file, ConfigErrorKind::InvalidToml));
+        return None;
+    };
+    match parse_layer(&text, &file, kind) {
+        Ok((values, problems)) => {
+            errors.extend(problems);
+            Some(CodexLayer {
+                kind,
+                file,
+                path,
+                values,
+            })
+        }
+        Err(error) => {
+            errors.push(error);
+            None
+        }
+    }
+}
+
+/// Parses one layer's allowlisted keys. A syntax error rejects the file; a
+/// wrong type on an allowlisted key drops that key and is reported.
+pub fn parse_layer(
+    text: &str,
+    file: &PathLabel,
+    kind: LayerKind,
+) -> Result<(LayerValues, Vec<ConfigError>), ConfigError> {
+    let document = toml_edit::Document::parse(text)
+        .map_err(|error| ConfigError::from_toml(file.clone(), text, &error))?;
+    let mut reader = Reader {
+        text,
+        file,
+        problems: Vec::new(),
+    };
+    let root: &dyn TableLike = document.as_table();
+    let mut values = LayerValues {
+        model: reader.string(root, "model", "model"),
+        model_context_window: reader.count(root, "model_context_window"),
+        model_auto_compact_token_limit: reader.count(root, "model_auto_compact_token_limit"),
+        ..LayerValues::default()
+    };
+    if kind != LayerKind::Project {
+        values.profile = reader.string(root, "profile", "profile");
+        values.profile_tables = reader.table_keys(root, "profiles");
+        values.model_provider = reader.string(root, "model_provider", "model_provider");
+        values.provider_tables = reader.table_keys(root, "model_providers");
+        values.auto_compact_scope = reader
+            .string(
+                root,
+                "model_auto_compact_token_limit_scope",
+                "model_auto_compact_token_limit_scope",
+            )
+            .map(|scope| match scope.as_str() {
+                "body_after_prefix" => AutoCompactScope::BodyAfterPrefix,
+                _ => AutoCompactScope::Total,
+            });
+        values.model_catalog_json = reader.string(root, "model_catalog_json", "model_catalog_json");
+        values.project_root_markers = reader.strings(root, "project_root_markers");
+        values.projects = reader.projects(root);
+    }
+    Ok((values, reader.problems))
+}
+
+struct Reader<'a> {
+    text: &'a str,
+    file: &'a PathLabel,
+    problems: Vec<ConfigError>,
+}
+
+impl Reader<'_> {
+    fn wrong(&mut self, item: &Item, key_path: &str) {
+        let kind = ConfigErrorKind::WrongType {
+            key_path: key_path.to_owned(),
+        };
+        self.problems.push(match item.span() {
+            Some(span) => ConfigError::at_offset(self.file.clone(), self.text, span.start, kind),
+            None => ConfigError::new(self.file.clone(), kind),
+        });
+    }
+
+    fn string(&mut self, table: &dyn TableLike, key: &str, key_path: &str) -> Option<String> {
+        let item = table.get(key)?;
+        match item.as_str() {
+            Some(value) => Some(value.to_owned()),
+            None => {
+                self.wrong(item, key_path);
+                None
+            }
+        }
+    }
+
+    fn count(&mut self, table: &dyn TableLike, key: &str) -> Option<u64> {
+        let item = table.get(key)?;
+        match item
+            .as_integer()
+            .and_then(|value| u64::try_from(value).ok())
+        {
+            Some(value) => Some(value),
+            None => {
+                self.wrong(item, key);
+                None
+            }
+        }
+    }
+
+    fn strings(&mut self, table: &dyn TableLike, key: &str) -> Option<Vec<String>> {
+        let item = table.get(key)?;
+        let values = item.as_array().and_then(|array| {
+            array
+                .iter()
+                .map(|value| value.as_str().map(str::to_owned))
+                .collect::<Option<Vec<_>>>()
+        });
+        if values.is_none() {
+            self.wrong(item, key);
+        }
+        values
+    }
+
+    /// The keys of a table, never its values.
+    fn table_keys(&mut self, table: &dyn TableLike, key: &str) -> Vec<String> {
+        let Some(item) = table.get(key) else {
+            return Vec::new();
+        };
+        match item.as_table_like() {
+            Some(inner) => inner.iter().map(|(name, _)| name.to_owned()).collect(),
+            None => {
+                self.wrong(item, key);
+                Vec::new()
+            }
+        }
+    }
+
+    fn projects(&mut self, table: &dyn TableLike) -> Vec<(String, TrustLevel)> {
+        let Some(item) = table.get("projects") else {
+            return Vec::new();
+        };
+        let Some(projects) = item.as_table_like() else {
+            self.wrong(item, "projects");
+            return Vec::new();
+        };
+        projects
+            .iter()
+            .filter_map(|(path, entry)| {
+                let level = entry.as_table_like()?.get("trust_level")?.as_str()?;
+                let level = match level {
+                    "trusted" => TrustLevel::Trusted,
+                    "untrusted" => TrustLevel::Untrusted,
+                    _ => TrustLevel::Other,
+                };
+                Some((path.to_owned(), level))
+            })
+            .collect()
+    }
+}
+
+/// The nearest ancestor of `cwd` (or `cwd` itself) holding a marker; `cwd`
+/// when none does or no markers are configured.
+fn project_root(fs: &dyn Fs, cwd: &Path, markers: &[String]) -> PathBuf {
+    if markers.is_empty() {
+        return cwd.to_owned();
+    }
+    cwd.ancestors()
+        .find(|dir| {
+            markers.iter().any(|marker| {
+                !marker.is_empty() && !marker.contains('/') && fs.kind(&dir.join(marker)).is_ok()
+            })
+        })
+        .unwrap_or(cwd)
+        .to_owned()
+}
+
+/// The directories from `root` down to `cwd`, inclusive.
+fn dirs_from_root(root: &Path, cwd: &Path) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = cwd
+        .ancestors()
+        .take_while(|dir| dir.starts_with(root))
+        .map(Path::to_owned)
+        .collect();
+    dirs.reverse();
+    dirs
+}
+
+/// The nearest trust entry from `cwd` up to the project root decides.
+fn is_trusted(cwd: &Path, root: &Path, trust: &[(PathBuf, TrustLevel)]) -> bool {
+    for dir in cwd.ancestors().take_while(|dir| dir.starts_with(root)) {
+        if let Some((_, level)) = trust.iter().rev().find(|(path, _)| path == dir) {
+            return *level == TrustLevel::Trusted;
+        }
+    }
+    false
+}
