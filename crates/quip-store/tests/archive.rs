@@ -285,6 +285,8 @@ fn archived_chats_reject_mutation_and_execution() {
                 target: SessionForkTarget::ActiveLeaf,
                 id: SessionId::new(),
                 branch_id: BranchId::new(),
+                cwd: None,
+                environment: None,
             },
         )
         .unwrap_err(),

@@ -731,6 +731,8 @@ async fn user_shell_context_survives_resume_and_fork_without_private_results() {
                     target: SessionForkTarget::ActiveLeaf,
                     id: session_id,
                     branch_id,
+                    cwd: None,
+                    environment: None,
                 }),
                 1_003,
             )

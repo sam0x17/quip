@@ -596,10 +596,11 @@ mod tests {
         assert_eq!(again.id, imported.id);
     }
 
-    /// A journal at the schema chat deletion ships (11) takes the binding
-    /// step on the first directory override, with one backup, and a schema 11
-    /// build then refuses it instead of dropping the binding from session
-    /// records it rewrites.
+    /// A journal at the schema chat deletion ships (11) stays there through a
+    /// fork into another directory and snapshot. It takes the binding step on
+    /// the first directory override, with one backup, and a schema 11 build
+    /// then refuses it instead of dropping the binding from session records
+    /// it rewrites.
     #[test]
     fn the_first_binding_change_upgrades_a_schema_11_journal_once() {
         use std::os::unix::fs::PermissionsExt;
@@ -622,6 +623,38 @@ mod tests {
                     parent_id: None,
                     cwd: "/project".into(),
                     name: "Chat".into(),
+                    environment: Some(EnvironmentId::new()),
+                }),
+                1,
+            )
+            .unwrap();
+        assert_eq!(version(&store.connection).unwrap(), ARCHIVE_SCHEMA_VERSION);
+        // A fork into another directory and snapshot writes no binding.
+        let branch = store.get_session(id).unwrap().active_branch;
+        store
+            .execute(
+                &CommandRequest::new(Command::AppendNode {
+                    session_id: id,
+                    branch_id: branch,
+                    expected_revision: 0,
+                    id: NodeId::new(),
+                    payload: NodePayload::Message(Message::text(Role::User, "copy me")),
+                    lease: None,
+                    consume_mail: None,
+                }),
+                1,
+            )
+            .unwrap();
+        store
+            .execute(
+                &CommandRequest::new(Command::ForkSession {
+                    source_session_id: id,
+                    expected_revision: 0,
+                    expected_context_revision: 1,
+                    target: SessionForkTarget::ActiveLeaf,
+                    id: SessionId::new(),
+                    branch_id: BranchId::new(),
+                    cwd: Some("/elsewhere".into()),
                     environment: Some(EnvironmentId::new()),
                 }),
                 1,

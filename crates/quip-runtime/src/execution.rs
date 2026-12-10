@@ -3,6 +3,7 @@
 mod agents;
 mod branch_summary;
 mod chat_models;
+pub(crate) mod environment;
 mod extension_commands;
 pub(crate) mod goals;
 mod user_shell;

@@ -524,8 +524,9 @@ original branches remain available in the tree.
 
 `/fork` opens a new chat with the history before a selected user message and
 puts that message in the draft. `/clone` copies the complete active path into a
-new chat. The copies reuse the original working directory and captured tool
-environment. They have their own IDs and record the source under `copied_from`.
+new chat. The copies reuse the directory the original runs in and its captured
+tool environment. They have their own IDs and record the source under
+`copied_from`.
 
 ```sh
 quip session tree CHAT_ID

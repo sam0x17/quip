@@ -315,12 +315,26 @@ fn apply_with_waiting(
             target,
             id,
             branch_id,
+            cwd,
+            environment,
         } => {
             let source = writable_session(c, *source_session_id)?;
             revision(source.metadata_revision, *expected_revision)?;
             let active = own_branch(c, *source_session_id, source.active_branch)?;
             revision(active.context_revision, *expected_context_revision)?;
-            session_tree::fork(c, &source, &active, *target, *id, *branch_id, now)
+            session_tree::fork(
+                c,
+                session_tree::Fork {
+                    source: &source,
+                    active: &active,
+                    target: *target,
+                    id: *id,
+                    branch_id: *branch_id,
+                    cwd: cwd.as_deref(),
+                    environment: *environment,
+                },
+                now,
+            )
         }
         Command::BeginTurn {
             id,

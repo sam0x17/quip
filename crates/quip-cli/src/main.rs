@@ -1057,6 +1057,8 @@ async fn fork_request(
             target,
             id: SessionId::new(),
             branch_id: BranchId::new(),
+            cwd: None,
+            environment: None,
         },
     ))))
 }

@@ -751,3 +751,149 @@ fn the_first_change_takes_the_schema_step_once_with_a_backup() {
     fixture.store = Store::open(&fixture.path).unwrap();
     assert_eq!(fixture.get(root), expected);
 }
+
+fn append(store: &mut Store, chat: &Session, text: &str) {
+    let branch = store.get_branch(chat.active_branch).unwrap();
+    store
+        .execute(
+            &CommandRequest::new(Command::AppendNode {
+                session_id: chat.id,
+                branch_id: chat.active_branch,
+                expected_revision: branch.context_revision,
+                id: NodeId::new(),
+                payload: NodePayload::Message(Message::text(Role::User, text)),
+                lease: None,
+                consume_mail: None,
+            }),
+            2,
+        )
+        .unwrap();
+}
+
+fn fork(
+    store: &mut Store,
+    source: SessionId,
+    cwd: Option<&str>,
+    environment: Option<EnvironmentId>,
+) -> quip_store::Result<Session> {
+    let chat = store.get_session(source).unwrap();
+    let branch = store.get_branch(chat.active_branch).unwrap();
+    let outcome = store.execute(
+        &CommandRequest::new(Command::ForkSession {
+            source_session_id: source,
+            expected_revision: chat.metadata_revision,
+            expected_context_revision: branch.context_revision,
+            target: SessionForkTarget::ActiveLeaf,
+            id: SessionId::new(),
+            branch_id: BranchId::new(),
+            cwd: cwd.map(str::to_owned),
+            environment,
+        }),
+        9,
+    )?;
+    match outcome.result {
+        CommandResult::Session(session) => Ok(session),
+        other => panic!("expected a session, got {other:?}"),
+    }
+}
+
+#[test]
+fn forks_take_the_source_effective_directory_and_snapshot_unless_given_others() {
+    let mut fixture = Fixture::new();
+    let root = fixture.root.clone();
+    append(&mut fixture.store, &root, "copy me");
+    let before = fixture.version();
+
+    let copy = fork(&mut fixture.store, root.id, None, None).unwrap();
+    assert_eq!(copy.cwd, PROJECT);
+    assert_eq!(copy.environment, Some(fixture.environment));
+
+    let chosen = EnvironmentId::new();
+    let copy = fork(&mut fixture.store, root.id, Some("/chosen"), None).unwrap();
+    assert_eq!(
+        (copy.cwd.as_str(), copy.environment),
+        ("/chosen", Some(fixture.environment))
+    );
+    let copy = fork(&mut fixture.store, root.id, None, Some(chosen)).unwrap();
+    assert_eq!(
+        (copy.cwd.as_str(), copy.environment),
+        (PROJECT, Some(chosen))
+    );
+    // A fork writes no binding, so it takes no schema step.
+    assert_eq!(copy.binding, None);
+    assert_eq!(copy.environment_revision(), 1);
+    assert_eq!(copy.environment_source(), EnvironmentSource::Created);
+    assert_eq!(fixture.version(), before);
+
+    // Under an override the copy lands where the chat has been running.
+    fixture
+        .set_override(root.id, Some("/alt"), true, 3)
+        .unwrap();
+    let copy = fork(&mut fixture.store, root.id, None, None).unwrap();
+    assert_eq!(copy.cwd, "/alt");
+    assert_eq!(copy.effective_cwd(), "/alt");
+    assert_eq!(copy.binding, None);
+    let copy = fork(&mut fixture.store, root.id, Some("/chosen"), None).unwrap();
+    assert_eq!(copy.effective_cwd(), "/chosen");
+
+    assert!(matches!(
+        fork(&mut fixture.store, root.id, Some("relative"), None),
+        Err(StoreError::Invalid(_))
+    ));
+}
+
+#[test]
+fn an_imported_chat_that_was_never_bound_forks_only_with_a_snapshot() {
+    let mut store = Store::in_memory().unwrap();
+    let node = NodeId::new();
+    let imported = store
+        .import_pi(
+            &PiImportRequest {
+                command_id: CommandId::new(),
+                expected_revision: None,
+                cwd_override: None,
+            },
+            PreparedImport {
+                source_identity: "qwen-pi:fork".into(),
+                format_version: 3,
+                converter_version: 1,
+                source: BlobRef {
+                    sha256: "cd".repeat(32),
+                    byte_length: 64,
+                    media_type: "application/x-ndjson".into(),
+                },
+                original_session_id: "pi-fork".into(),
+                name: Some("Imported chat".into()),
+                source_cwd: Some("/pi/project".into()),
+                parent_session: None,
+                created_at: Some(2),
+                entries: vec![quip_store::PreparedImportEntry {
+                    source_id: "first".into(),
+                    source_parent_id: None,
+                    source_line: 2,
+                    source_sha256: "ef".repeat(32),
+                    id: node,
+                    parent: None,
+                    created_at: 2,
+                    payload: NodePayload::Message(Message::text(Role::User, "first")),
+                }],
+                reopened_head: Some(node),
+                heads: vec![node],
+                issue_counts: BTreeMap::new(),
+                read_only: false,
+            },
+            3,
+        )
+        .unwrap()
+        .revision;
+    let source = imported.session_id;
+    assert!(matches!(
+        fork(&mut store, source, Some("/here"), None),
+        Err(StoreError::Conflict(message)) if message.contains("bind this imported session")
+    ));
+    let environment = EnvironmentId::new();
+    let copy = fork(&mut store, source, Some("/here"), Some(environment)).unwrap();
+    assert_eq!(copy.environment, Some(environment));
+    assert_eq!(copy.cwd, "/here");
+    assert_eq!(store.get_session(source).unwrap().environment, None);
+}

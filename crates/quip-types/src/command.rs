@@ -91,6 +91,14 @@ pub enum Command {
         target: SessionForkTarget,
         id: SessionId,
         branch_id: BranchId,
+        /// The copy's stored directory; the source's effective directory
+        /// when absent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
+        /// A snapshot for the copy; the source's when absent. Supplying one
+        /// lets an imported chat that was never bound be copied.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        environment: Option<EnvironmentId>,
     },
     /// Replace a chat's environment snapshot from the next execution epoch,
     /// optionally moving its stored directory. Accepted only through the

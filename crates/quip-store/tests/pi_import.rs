@@ -857,6 +857,8 @@ fn stats_use_original_entries_once_across_revisions_and_copied_sessions() {
                     target: SessionForkTarget::ActiveLeaf,
                     id: SessionId::new(),
                     branch_id: BranchId::new(),
+                    cwd: None,
+                    environment: None,
                 }),
                 45,
             )

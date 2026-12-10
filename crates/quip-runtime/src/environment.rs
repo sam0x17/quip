@@ -261,6 +261,16 @@ impl EnvironmentStore {
             .map(|(key, value)| (OsString::from_vec(key), OsString::from_vec(value)))
             .collect())
     }
+
+    /// Check, without opening it, that a snapshot is a private regular file
+    /// of this user, as [`Self::load`] requires.
+    #[cfg(feature = "server")]
+    pub(crate) fn check_file(state: &Path, id: EnvironmentId) -> Result<()> {
+        check_private(
+            &state.join("environments").join(format!("{id}.json")),
+            false,
+        )
+    }
 }
 
 fn check_private(path: &Path, directory: bool) -> Result<()> {

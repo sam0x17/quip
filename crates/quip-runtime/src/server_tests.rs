@@ -77,6 +77,7 @@ async fn disconnected_client_does_not_release_an_accepted_journal_jobs_admission
             ephemeral: EphemeralChats::default(),
             permits: Arc::new(tokio::sync::Semaphore::new(1)),
         },
+        state: guard.paths.state.clone(),
     };
     let (mut client, server) = UnixStream::pair().unwrap();
     let connection = tokio::spawn(connection(server, services));
@@ -147,6 +148,7 @@ async fn queued_turn_holds_admission_until_control_dispatch_or_rejection() {
             ephemeral: EphemeralChats::default(),
             permits: Arc::new(tokio::sync::Semaphore::new(1)),
         },
+        state: guard.paths.state.clone(),
     };
     let (mut client, server) = UnixStream::pair().unwrap();
     let connection = tokio::spawn(connection(server, services));

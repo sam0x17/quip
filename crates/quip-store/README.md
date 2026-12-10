@@ -127,6 +127,11 @@ children keep their directory. The first such change advances the journal to
 schema 12 after a backup, so older builds refuse the journal instead of
 dropping the binding.
 
+`ForkSession` can name the copy's directory and snapshot. Without them the copy
+takes the source's effective directory, override included, and its snapshot.
+Naming a snapshot lets an imported chat that was never bound be copied. A fork
+writes no binding and takes no schema step.
+
 Importing existing chats, projecting model context, and managing goal state remain
 outside this crate's current scope.
 

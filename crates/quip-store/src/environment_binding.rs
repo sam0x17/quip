@@ -225,3 +225,7 @@ fn bound(c: &Connection, session: Session, descendants: Vec<SessionId>) -> Resul
         live_run,
     })
 }
+
+#[cfg(test)]
+#[path = "environment_binding_tests.rs"]
+mod tests;

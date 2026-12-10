@@ -4,7 +4,7 @@ use crate::{
         EngineControl, EngineController, EnginePlan, ManagedLlamaPlan, omlx::ManagedOmlxPlan,
     },
     ephemeral::{EphemeralChat, EphemeralChats},
-    execution::{Control, Supervisor, goals, protocol, store_error},
+    execution::{Control, Supervisor, environment, goals, protocol, store_error},
     journal::{Job, JournalHandle},
     lifecycle::{Admission, Lifecycle, LifecycleControl},
     live::LivePreviews,
@@ -370,6 +370,7 @@ async fn serve_inner(
                             ephemeral: ephemeral_chats.clone(),
                             permits: blob_admission.clone(),
                         },
+                        state: paths.state.clone(),
                     };
                     clients.spawn(async move { let _ = connection(stream, services).await; });
                 }
@@ -421,6 +422,8 @@ struct ConnectionServices {
     lifecycle: mpsc::Sender<LifecycleControl>,
     engine: mpsc::Sender<EngineControl>,
     transfer: TransferServices,
+    /// The canonical state directory, whose snapshot files commands name.
+    state: PathBuf,
 }
 
 /// Resolves when the client closes its end of the connection. Bytes from a
@@ -446,6 +449,7 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
         lifecycle,
         engine,
         transfer: transfer_services,
+        state,
     } = services;
     if stream.peer_cred()?.uid() != rustix::process::geteuid().as_raw() {
         return Err(RuntimeError::ForeignPeer);
@@ -584,6 +588,10 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                 ErrorCode::InvalidRequest,
                 "this operation requires a persistent chat",
             ))
+        } else if let Err(error) =
+            environment::check_command(journal, &state, &request.action).await
+        {
+            Err(error)
         } else if let ClientAction::GetSessionResources { session_id } = request.action {
             resources
                 .query(journal, bound.as_ref(), session_id, None)
