@@ -130,7 +130,7 @@ mod tests {
                 thinking: Some(ReasoningLevel::Low),
                 context_tokens: None,
                 scoped_models: vec!["local-qwen4".into()],
-                scoped_thinking: Default::default(),
+                ..ChatModelPreferences::default()
             }
         );
         let saved = store

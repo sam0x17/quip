@@ -254,6 +254,7 @@ mod tests {
                     context_tokens: model.context,
                     output_tokens: model.max_out,
                     images: model.images,
+                    ..ChatModel::default()
                 })
                 .collect();
             // Quip replaces Pi's login guidance.

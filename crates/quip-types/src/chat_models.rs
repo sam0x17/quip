@@ -198,6 +198,17 @@ pub struct ChatModelPreferences {
     /// drops it.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub scoped_thinking: BTreeMap<String, PiThinkingLevel>,
+    /// The effort an external model uses: one of its
+    /// [`ExternalModelInfo::efforts`]. `None` uses the model's default. Local
+    /// models ignore it. Omitted when `None`, so older binaries ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    /// Requested context ceilings for external models, keyed by internal
+    /// model id. Each value was one of that model's [`ModelContext::choices`]
+    /// when it was set; a missing entry uses the model's default. Local models
+    /// keep using `context_tokens`. Omitted when empty.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub context_by_model: BTreeMap<String, u64>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -217,6 +228,136 @@ pub struct ChatModel {
     /// Whether the model accepts image input. False from older daemons.
     #[serde(default)]
     pub images: bool,
+    /// The row label and search key when it differs from `id`, such as
+    /// `claude-opus-5-5` for `claude/claude-opus-5-5`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_id: Option<String>,
+    /// This model's own context choices. `None` from older daemons, whose
+    /// clients use the chat-level fields of [`ChatModelState`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<ModelContext>,
+    /// Set for a model that a Claude or Codex endpoint serves.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external: Option<ExternalModelInfo>,
+}
+
+impl ChatModel {
+    /// The label a model row shows.
+    pub fn label(&self) -> &str {
+        self.display_id.as_deref().unwrap_or(&self.id)
+    }
+}
+
+/// A model's selectable context ceilings. `choices` ascend and end at
+/// [`ChatModel::context_tokens`]; `default` is one of them.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelContext {
+    pub choices: Vec<u64>,
+    pub default: u64,
+    /// Why the choices and default are what they are, for the panel's hint.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub reason: String,
+}
+
+impl ModelContext {
+    /// The ceiling a request uses: `requested` when it is a choice, else the
+    /// default, clamped to the largest choice not above it.
+    pub fn effective(&self, requested: Option<u64>) -> u64 {
+        let wanted = requested
+            .filter(|value| self.choices.contains(value))
+            .unwrap_or(self.default);
+        self.choices
+            .iter()
+            .copied()
+            .filter(|&choice| choice <= wanted)
+            .max()
+            .or_else(|| self.choices.first().copied())
+            .unwrap_or(wanted)
+    }
+}
+
+/// Which external provider serves a model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExternalProviderId {
+    Claude,
+    Codex,
+}
+
+impl ExternalProviderId {
+    /// The reserved id prefix and settings key, such as `claude`.
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Codex => "codex",
+        }
+    }
+
+    /// The badge text, such as `Claude`.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Claude => "Claude",
+            Self::Codex => "Codex",
+        }
+    }
+}
+
+/// How an endpoint charges for requests, as far as Quip can tell.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Billing {
+    /// Per-token API billing, such as `api.anthropic.com` with an API key.
+    Metered,
+    /// A gateway or other host whose billing Quip cannot see.
+    #[default]
+    Unknown,
+    /// No charge to the user, such as a local Codex provider.
+    Free,
+}
+
+/// One effort an external model offers.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EffortOption {
+    pub id: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+}
+
+/// What a client needs to show and configure a model an external provider
+/// serves. Limits stay in [`ChatModel`]: `context_tokens`, `output_tokens`
+/// and `images` (EP §6.1).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExternalModelInfo {
+    pub provider_id: ExternalProviderId,
+    /// The model id sent on the wire.
+    pub wire_model: String,
+    /// The provider's context window, which `context_tokens` never exceeds.
+    pub api_window: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub efforts: Vec<EffortOption>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_effort: Option<String>,
+    /// How an image is counted; `Some` exactly when [`ChatModel::images`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_tier: Option<ImageTier>,
+    #[serde(default)]
+    pub billing: Billing,
+    /// The endpoint's host, never its path or query.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub endpoint_label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via: Option<String>,
+    /// The installed CLI is newer than the one Quip was tested with.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub untested: bool,
+}
+
+impl ExternalModelInfo {
+    /// Whether `id` is one of this model's efforts.
+    pub fn offers_effort(&self, id: &str) -> bool {
+        self.efforts.iter().any(|effort| effort.id == id)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -281,8 +422,12 @@ pub enum ChatModelChange {
     /// before or after this. Any Pi level is accepted for any model, as Pi
     /// accepts `--models a:max`; it is clamped where it applies.
     ScopedThinking(BTreeMap<String, PiThinkingLevel>),
+    /// Sets the effort of the selected external model; `None` returns to
+    /// the model's default. Older daemons refuse it as an unknown variant.
+    Effort(Option<String>),
     /// Applies several non-batch changes in order as one revision. A thinking
-    /// level is validated against the model selected earlier in the batch.
+    /// level or effort is validated against the model selected earlier in the
+    /// batch.
     Batch(Vec<ChatModelChange>),
 }
 
@@ -471,5 +616,147 @@ mod tests {
             serde_json::from_value::<ChatModelChange>(wire).unwrap(),
             change
         );
+    }
+    #[test]
+    fn external_model_fields_are_optional_in_both_directions() {
+        // An older daemon sends none of them; a newer one fills them.
+        let older: ChatModel = serde_json::from_value(serde_json::json!({
+            "id": "local-qwen4",
+            "name": "Qwen4",
+            "provider": "oMLX",
+            "thinking_levels": [],
+            "context_tokens": 131_072,
+        }))
+        .unwrap();
+        assert_eq!(older.display_id, None);
+        assert_eq!(older.context, None);
+        assert_eq!(older.external, None);
+        assert_eq!(older.label(), "local-qwen4");
+        let local = serde_json::to_value(&older).unwrap();
+        for key in ["display_id", "context", "external"] {
+            assert!(local.get(key).is_none(), "{key} in {local}");
+        }
+
+        let claude = ChatModel {
+            id: "claude/claude-opus-5-5".into(),
+            name: "Claude Opus 5.5".into(),
+            provider: "Claude".into(),
+            thinking_levels: Vec::new(),
+            context_tokens: 1_000_000,
+            output_tokens: 128_000,
+            images: true,
+            display_id: Some("claude-opus-5-5".into()),
+            context: Some(ModelContext {
+                choices: vec![200_000, 400_000, 1_000_000],
+                default: 400_000,
+                reason: "400K is Quip's default for 1M models".into(),
+            }),
+            external: Some(ExternalModelInfo {
+                provider_id: ExternalProviderId::Claude,
+                wire_model: "claude-opus-5-5".into(),
+                api_window: 1_000_000,
+                efforts: vec![EffortOption {
+                    id: "high".into(),
+                    label: "high".into(),
+                    description: String::new(),
+                }],
+                default_effort: Some("high".into()),
+                image_tier: Some(ImageTier::AnthropicHighRes),
+                billing: Billing::Unknown,
+                endpoint_label: "llm-gateway.example.com".into(),
+                via: None,
+                untested: false,
+            }),
+        };
+        assert_eq!(claude.label(), "claude-opus-5-5");
+        let wire = serde_json::to_value(&claude).unwrap();
+        assert_eq!(wire["external"]["provider_id"], "claude");
+        assert_eq!(wire["external"]["image_tier"], "anthropic_high_res");
+        assert_eq!(wire["external"]["billing"], "unknown");
+        assert!(wire["external"].get("untested").is_none());
+        assert!(wire["external"]["efforts"][0].get("description").is_none());
+        // A client from before these fields reads the row as it always did.
+        #[derive(Deserialize)]
+        struct BeforeExternal {
+            id: String,
+            provider: String,
+            context_tokens: u64,
+            images: bool,
+        }
+        let decoded: BeforeExternal = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(decoded.id, "claude/claude-opus-5-5");
+        assert_eq!(decoded.provider, "Claude");
+        assert_eq!(decoded.context_tokens, 1_000_000);
+        assert!(decoded.images);
+        assert_eq!(serde_json::from_value::<ChatModel>(wire).unwrap(), claude);
+    }
+
+    #[test]
+    fn effort_and_per_model_context_preferences_are_omitted_when_unset() {
+        let preferences = ChatModelPreferences {
+            revision: 2,
+            model: Some("claude/claude-opus-5-5".into()),
+            effort: Some("max".into()),
+            context_by_model: BTreeMap::from([("claude/claude-opus-5-5".into(), 1_000_000)]),
+            ..ChatModelPreferences::default()
+        };
+        let wire = serde_json::to_value(&preferences).unwrap();
+        assert_eq!(wire["effort"], "max");
+        assert_eq!(
+            wire["context_by_model"]["claude/claude-opus-5-5"],
+            1_000_000
+        );
+        assert_eq!(
+            serde_json::from_value::<ChatModelPreferences>(wire).unwrap(),
+            preferences
+        );
+        let plain = serde_json::to_value(ChatModelPreferences::default()).unwrap();
+        assert!(plain.get("effort").is_none());
+        assert!(plain.get("context_by_model").is_none());
+        // Records written before these fields load with them empty.
+        let older: ChatModelPreferences = serde_json::from_str(
+            r#"{"revision":1,"model":null,"thinking":null,"scoped_models":[]}"#,
+        )
+        .unwrap();
+        assert_eq!(older.effort, None);
+        assert!(older.context_by_model.is_empty());
+        let change = ChatModelChange::Batch(vec![
+            ChatModelChange::Model("claude/claude-opus-5-5".into()),
+            ChatModelChange::Effort(Some("max".into())),
+            ChatModelChange::Effort(None),
+        ]);
+        let wire = serde_json::to_value(&change).unwrap();
+        assert_eq!(
+            wire["data"][1],
+            serde_json::json!({"type": "effort", "data": "max"})
+        );
+        assert_eq!(
+            wire["data"][2],
+            serde_json::json!({"type": "effort", "data": null})
+        );
+        assert_eq!(
+            serde_json::from_value::<ChatModelChange>(wire).unwrap(),
+            change
+        );
+    }
+
+    #[test]
+    fn model_context_uses_a_listed_request_or_the_default_and_clamps() {
+        let context = ModelContext {
+            choices: vec![200_000, 400_000, 1_000_000],
+            default: 400_000,
+            reason: String::new(),
+        };
+        assert_eq!(context.effective(None), 400_000);
+        assert_eq!(context.effective(Some(1_000_000)), 1_000_000);
+        // A request that is no longer a choice uses the default.
+        assert_eq!(context.effective(Some(300_000)), 400_000);
+        // A default above the choices (the 1M choice was withdrawn) clamps.
+        let capped = ModelContext {
+            choices: vec![200_000],
+            default: 400_000,
+            reason: String::new(),
+        };
+        assert_eq!(capped.effective(Some(1_000_000)), 200_000);
     }
 }

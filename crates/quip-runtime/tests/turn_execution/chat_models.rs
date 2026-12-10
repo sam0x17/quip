@@ -287,6 +287,7 @@ async fn the_catalog_lists_every_model_with_its_limits_and_the_default() {
         // An eighth of the window, below the 32,768 the endpoint allows.
         output_tokens: 25_000,
         images: true,
+        ..ChatModel::default()
     };
     assert_eq!(listed.models, [model("primary"), model("alternate")]);
     // A chat's own state carries the same models, and the catalog needs no chat.

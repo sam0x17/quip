@@ -433,6 +433,12 @@ impl ChatInference {
                 preferences.scoped_thinking = levels;
                 *scoped_thinking = true;
             }
+            ChatModelChange::Effort(_) => {
+                return Err(protocol(
+                    ErrorCode::InvalidRequest,
+                    "effort is unavailable for the current model",
+                ));
+            }
             ChatModelChange::Batch(_) => return Err(batch_error()),
         }
         Ok(())

@@ -352,6 +352,10 @@ impl App {
                 };
                 self.status = format!("{noun}: {}", safe_text(&state.display.thinking));
             }
+            Some(ChatModelChange::Effort(_)) => {
+                self.models.modal = None;
+                self.status = format!("Effort: {}", safe_text(&state.display.thinking));
+            }
             Some(ChatModelChange::Context(_)) => {
                 self.models.modal = None;
                 self.status = format!("Context ceiling: {}", context_summary(state));
@@ -593,6 +597,9 @@ impl Modal {
                 .position(|item| match &item.value {
                     ChatModelChange::Model(id) => id == &state.display.model,
                     ChatModelChange::Thinking(level) => level.as_str() == state.display.thinking,
+                    ChatModelChange::Effort(effort) => {
+                        effort.as_deref() == Some(state.display.thinking.as_str())
+                    }
                     ChatModelChange::Scope(_)
                     | ChatModelChange::ScopedThinking(_)
                     | ChatModelChange::Context(_)
