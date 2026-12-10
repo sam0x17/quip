@@ -5,9 +5,13 @@ mod assembler;
 pub mod catalog;
 mod classify;
 pub mod download;
+#[cfg(feature = "mirror")]
+pub mod mirror;
 mod provider;
 mod request;
 mod sse;
+#[cfg(test)]
+mod test_http;
 mod token_count;
 mod types;
 pub mod vision;

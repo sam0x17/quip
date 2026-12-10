@@ -494,6 +494,86 @@ The terminal shows aggregate progress, transfer rate, and ETA. Ctrl-C keeps
 verifiable partial downloads. Run the same model command again to resume in the
 saved directory. Downloading stages the files for future activation.
 
+### Download retries and transport failures
+
+Every verified download retries failures that are likely to clear: model
+files, the Lightpanda binary and Linux backend files alike.
+
+| Failure | Retry |
+| --- | --- |
+| DNS lookup failed | Once, after 2 s, to confirm it. |
+| Connection failed, timed out or cut during the transfer | Up to three attempts in all, 1 s and then 4 s apart. |
+| HTTP 500, 502, 503 or 504 | Up to three attempts in all, 1 s and then 4 s apart. |
+| HTTP 403 from a host the pinned URL redirected to (a CDN) | Once, at once, from the pinned URL, because the CDN's signed URL may have expired. |
+| Anything else: 401, 404, 410, 429, a length or SHA-256 mismatch, an unsafe destination, a busy cache | None. |
+
+A retry resumes from the bytes already verified with a ranged request, and
+progress counts each byte once. A cancelled download stops at once, also
+during the wait. Tests use `RetryPolicy::none()` or zero delays.
+
+A transport failure names its cause, with the host and the attempt count
+after the file name, for example
+`artifact model.safetensors: artifact download transport failed: DNS lookup failed (huggingface.co, 2 attempts)`.
+The causes are "DNS lookup failed", "connection failed", "TLS handshake
+failed", "timed out", "connection was cut during the transfer" and "request
+failed". The TLS cause is found inside the I/O error that rustls wraps.
+
+`DownloadError::fallback_reason` marks the failures after which a mirror may
+be tried: an unreachable host (DNS, connection, TLS, timeout or a cut
+transfer), HTTP 401, 403 and 451, and any 5xx status, each after its retries.
+Its text completes a sentence that starts with the server's name:
+
+- "could not be reached (DNS lookup for huggingface.co failed twice)";
+- "could not be reached (connection to huggingface.co failed)", and the same
+  for a "TLS handshake with";
+- "did not answer in time (huggingface.co)";
+- "cut the connection during a transfer (huggingface.co)";
+- "refused anonymous access (HTTP 401: sign-in required, or the repository is
+  no longer public)";
+- "refused access to this model (HTTP 403 from cdn-lfs.hf.co, also after a
+  fresh request)", or "(HTTP 403)" from the pinned host;
+- "blocks this model for legal reasons (HTTP 451)";
+- "failed with HTTP 503 three times".
+
+Nothing calls the Pirate Face lookup yet. The `mirror` feature of
+`quip-models`, which `quip-cli` enables, holds its client, planner and
+torrent checks.
+
+#### Manual `.torrent` layout check
+
+The planner only uses a torrent whose selected files each start on a piece
+boundary and share no piece with another file. Checking the two listed
+catalog torrents needs their metainfo, which is not fetched by any test. Run
+this only with the owner's approval each time. It downloads two `.torrent`
+files under 4 MB each, contacts no peer or tracker, and never downloads
+weights:
+
+```sh
+mkdir -p .local/pf-torrents
+for infohash in 848c7bcebda7c8cc9a9b201532bf4ab14aa5637f 73a2088e39f24e082203038d24e1b63d8ad24886; do
+  curl --fail --proto '=https' --max-redirs 0 --max-filesize 4000000 \
+    --user-agent "quip/$(cargo pkgid -p quip-models | sed 's/.*[#@]//')" \
+    --output ".local/pf-torrents/$infohash.torrent" \
+    "https://pirateface.co/api/torrents/$infohash.torrent"
+done
+QUIP_MIRROR_TORRENTS=.local/pf-torrents cargo test -p quip-models --features mirror \
+  --lib mirror::tests::torrent::manual_torrent_layout_check -- --ignored --nocapture
+rm -r .local/pf-torrents
+```
+
+The test parses each file with the planner's limits, checks every file's
+alignment, and prints the infohash, piece length, file and pad counts, and
+how many catalog pins each torrent holds by path and size. The infohashes
+come from the mlx-community and bartowski listings of 2026-12-10.
+
+`live_pirate_face_catalog_listings`, also ignored, sends the four listing
+GETs for the catalog repositories and reports their coverage by SHA-256:
+
+```sh
+cargo test -p quip-models --features mirror --lib \
+  mirror::tests::api::live_pirate_face_catalog_listings -- --ignored --nocapture
+```
+
 ### Import qwen-pi settings
 
 `quip setup --import-qwen-pi --review-import` inventories legacy settings, chats,

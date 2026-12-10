@@ -389,7 +389,7 @@ fn build_generation(
 }
 
 fn registry_unauthorized(error: &DownloadError) -> bool {
-    matches!(error, DownloadError::Artifact { path, source } if path.ends_with(".tar.gz")
+    matches!(error, DownloadError::Artifact { path, source, .. } if path.ends_with(".tar.gz")
         && matches!(source.as_ref(), DownloadError::HttpStatus(401)))
 }
 

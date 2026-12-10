@@ -74,6 +74,7 @@ pub(super) fn verify_existing(
             Err(error) => {
                 return Err(DownloadError::Artifact {
                     path: artifact.path.clone(),
+                    remote: None,
                     source: Box::new(error),
                 });
             }
@@ -98,7 +99,8 @@ fn verify_source_directory(directory: &File) -> Result<(), DownloadError> {
     Ok(())
 }
 
-pub(super) struct Cache {
+/// The staging directory of one destination, held under its exclusive lock.
+pub(crate) struct Cache {
     root: File,
     staging: File,
     // A blocking writer retains the cache Arc, including this lock, even if
@@ -128,7 +130,7 @@ pub(super) struct Partial {
 }
 
 impl Cache {
-    pub(super) fn open(path: &Path) -> Result<Self, DownloadError> {
+    pub(crate) fn open(path: &Path) -> Result<Self, DownloadError> {
         if path.components().any(|part| part == Component::ParentDir) {
             return Err(DownloadError::UnsafeDestination(
                 "download destination contains a parent directory component",
@@ -182,6 +184,45 @@ impl Cache {
         unreachable!("validated artifact path has a filename")
     }
 
+    /// Whether the artifact's final file is in place and matches its pinned
+    /// length and SHA-256, as the HTTP path checks it before each transfer.
+    /// Creates no directory or partial and touches no network.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the Pirate Face fetch is the first caller")
+    )]
+    pub(crate) fn verify_final(
+        &self,
+        artifact: &Artifact,
+        token: &DownloadCancellation,
+    ) -> Result<bool, DownloadError> {
+        check_cancelled(token)?;
+        let mut parent = self.root.try_clone()?;
+        let (directories, name) = artifact
+            .path
+            .rsplit_once('/')
+            .unwrap_or(("", &artifact.path));
+        for component in directories.split('/').filter(|part| !part.is_empty()) {
+            parent = match rustix::fs::openat(
+                &parent,
+                component,
+                OPEN_FLAGS | OFlags::RDONLY | OFlags::DIRECTORY,
+                Mode::empty(),
+            ) {
+                Ok(descriptor) => File::from(descriptor),
+                Err(rustix::io::Errno::NOENT) => return Ok(false),
+                Err(rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR) => {
+                    return Err(DownloadError::UnsafeDestination(
+                        "artifact directory is not a directory",
+                    ));
+                }
+                Err(error) => return Err(io::Error::from(error).into()),
+            };
+            ensure_directory(&parent)?;
+        }
+        verify_final_in(&parent, name, artifact, token)
+    }
+
     fn prepare_file(
         self: Arc<Self>,
         parent: File,
@@ -190,14 +231,7 @@ impl Cache {
         revision: &str,
         token: &DownloadCancellation,
     ) -> Result<Option<Partial>, DownloadError> {
-        if let Some(mut cached) = open_file(&parent, final_name, OFlags::RDONLY)?
-            && cached.metadata()?.len() == artifact.size
-            && digest_hex(hash_prefix(&mut cached, artifact.size, token)?) == artifact.sha256
-        {
-            check_cancelled(token)?;
-            verify_name(&parent, final_name, &cached)?;
-            cached.sync_all()?;
-            parent.sync_all()?;
+        if verify_final_in(&parent, final_name, artifact, token)? {
             return Ok(None);
         }
         // Reuse one partial slot per destination, but bind its bytes to the
@@ -227,6 +261,29 @@ impl Cache {
         partial.recover(artifact, token)?;
         Ok(Some(partial))
     }
+}
+
+/// Check a final file in place: its length, then its SHA-256 re-hashed from
+/// disk, then that the name still refers to the hashed file.
+fn verify_final_in(
+    parent: &File,
+    name: &str,
+    artifact: &Artifact,
+    token: &DownloadCancellation,
+) -> Result<bool, DownloadError> {
+    let Some(mut file) = open_file(parent, name, OFlags::RDONLY)? else {
+        return Ok(false);
+    };
+    if file.metadata()?.len() != artifact.size
+        || digest_hex(hash_prefix(&mut file, artifact.size, token)?) != artifact.sha256
+    {
+        return Ok(false);
+    }
+    check_cancelled(token)?;
+    verify_name(parent, name, &file)?;
+    file.sync_all()?;
+    parent.sync_all()?;
+    Ok(true)
 }
 
 impl Partial {

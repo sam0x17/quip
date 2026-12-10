@@ -27,6 +27,16 @@ sha2.workspace = true
 rustix = { workspace = true, features = ["fs"] }
 fs2.workspace = true
 tokio-util = { version = "0.7.18", features = ["rt"] }
+# Only for recognizing TLS failures in a transport error's source chain. The
+# provider stays reqwest's choice, so this enables no features.
+rustls = { version = "0.23.48", default-features = false }
+sha1 = { version = "0.11.0", default-features = false, optional = true }
+
+[features]
+# The Pirate Face lookup and torrent checks for model downloads.
+mirror = ["dep:sha1"]
 
 [dev-dependencies]
 tempfile.workspace = true
+# Only the self-signed TLS fixture, with the provider reqwest already uses.
+rustls = { version = "0.23.48", default-features = false, features = ["ring", "std"] }
