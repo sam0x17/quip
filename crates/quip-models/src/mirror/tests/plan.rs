@@ -249,6 +249,60 @@ async fn at_most_four_other_quants_are_fetched() {
 }
 
 #[tokio::test]
+async fn quants_skipped_without_a_request_do_not_use_up_the_lookups() {
+    let files: Vec<Vec<u8>> = (1..=3).map(small).collect();
+    let pins: Vec<Pin> = files
+        .iter()
+        .enumerate()
+        .map(|(index, bytes)| pin(&format!("s{index}.json"), bytes))
+        .collect();
+    let entry = |index: usize| (["s0.json", "s1.json", "s2.json"][index], sha(&files[index]));
+    let mut site = Site::default();
+    let pinned = TorrentBuilder::new(PIECE)
+        .file("s0.json", &files[0])
+        .file("s1.json", &files[1]);
+    let pinned_hash = site.serve(&pinned);
+    let last = TorrentBuilder::new(PIECE).file("s2.json", &files[2]);
+    let last_hash = site.serve(&last);
+    let mut listing = ListingJson::new(CATALOG, Vec::new(), None);
+    listing.quant = Some("q-main");
+    // After q-pinned, three quants hold only its pins and are skipped; the
+    // fifth in order is the only one holding s2.json.
+    listing.quants = vec![
+        ("q-pinned", REVISION, vec![entry(0), entry(1)]),
+        ("q-a", "rev", vec![entry(0), entry(1)]),
+        ("q-b", "rev", vec![entry(0), entry(1)]),
+        ("q-c", "rev", vec![entry(0), entry(1)]),
+        ("q-last", "rev", vec![entry(2)]),
+    ];
+    site.listing(CATALOG, None, vec![listing.answer()]);
+    let mut quant = ListingJson::new(CATALOG, vec![entry(0), entry(1)], Some(&pinned_hash));
+    quant.quant = Some("q-pinned");
+    site.listing(CATALOG, Some("q-pinned"), vec![quant.answer()]);
+    let mut quant = ListingJson::new(CATALOG, vec![entry(2)], Some(&last_hash));
+    quant.quant = Some("q-last");
+    site.listing(CATALOG, Some("q-last"), vec![quant.answer()]);
+    let fixture = SiteFixture::start(site).await;
+
+    let plan = plan_once(&fixture, &pins).await.unwrap();
+    let mut quants: Vec<_> = plan
+        .torrents
+        .iter()
+        .map(|planned| planned.quant.clone().unwrap_or_default())
+        .collect();
+    quants.sort();
+    assert_eq!(quants, ["q-last", "q-pinned"]);
+    assert_eq!(
+        fixture.listing_requests(),
+        [
+            (CATALOG.to_owned(), None),
+            (CATALOG.to_owned(), Some("q-pinned".to_owned())),
+            (CATALOG.to_owned(), Some("q-last".to_owned()))
+        ]
+    );
+}
+
+#[tokio::test]
 async fn by_sha256_finds_repositories_the_catalog_one_is_not_listed_under() {
     let (first, second, tokenizer) = (large(1), large(2), small(3));
     let pins = [
@@ -554,21 +608,78 @@ async fn licence_gates_stop_the_plan() {
         assert_eq!(fixture.torrent_requests(), 0);
     }
 
-    // A gated candidate whose files another listing covers is skipped.
-    let mut site = Site::default();
-    site.listing(
-        "org/gated",
-        None,
-        vec![Answer::Json(401, r#"{"error":"license"}"#.into())],
-    );
+    // A gated candidate that is the first to offer a pin stops the plan,
+    // although a later candidate lists the same content openly.
+    let gated_first = || {
+        let mut site = Site::default();
+        site.listing(
+            "org/gated",
+            None,
+            vec![Answer::Json(401, r#"{"error":"license"}"#.into())],
+        );
+        site.indexed(&sha(&a), "org/gated", "a.bin");
+        site
+    };
+    let mut site = gated_first();
     list(&mut site, "org/open", &torrent);
-    site.indexed(&sha(&a), "org/gated", "a.bin");
     site.indexed(&sha(&a), "org/open", "a.bin");
     let fixture = SiteFixture::start(site).await;
     assert_eq!(
-        repositories(&plan_once(&fixture, &pins).await.unwrap()),
-        ["org/open"]
+        plan_once(&fixture, &pins).await.unwrap_err(),
+        gate("org/gated", LicenceGate::Status(401))
     );
+    assert_eq!(
+        fixture.listing_requests(),
+        [(CATALOG.to_owned(), None), ("org/gated".to_owned(), None)],
+        "no other route to the gated content is looked up"
+    );
+    assert_eq!(fixture.torrent_requests(), 0);
+
+    // A gated candidate ranked after one that already offers its pins is
+    // not needed and is skipped.
+    let mut site = gated_first();
+    let open_hash = list(&mut site, "org/a-open", &torrent);
+    site.indexed(&sha(&a), "org/a-open", "a.bin");
+    let fixture = SiteFixture::start(site).await;
+    assert_eq!(
+        repositories(&plan_once(&fixture, &pins).await.unwrap()),
+        ["org/a-open"]
+    );
+
+    // If that open listing's torrent is withdrawn, the skipped gate holds
+    // the missing pin and is reported.
+    let mut site = gated_first();
+    list(&mut site, "org/a-open", &torrent);
+    site.torrent(&open_hash, vec![Answer::not_listed()]);
+    site.indexed(&sha(&a), "org/a-open", "a.bin");
+    let fixture = SiteFixture::start(site).await;
+    assert_eq!(
+        plan_once(&fixture, &pins).await.unwrap_err(),
+        gate("org/gated", LicenceGate::Status(401))
+    );
+
+    // A candidate whose own torrent holds one pin, and whose gated quant
+    // lists another pin no listing offers, stops the plan for that quant.
+    let tokenizer = small(2);
+    let both = [pin("a.bin", &a), pin("tokenizer.json", &tokenizer)];
+    let mut site = Site::default();
+    let infohash = site.serve(&torrent);
+    let mut listing = ListingJson::new("org/q", vec![("a.bin", sha(&a))], Some(&infohash));
+    listing.quant = Some("q-main");
+    listing.quants = vec![("q-gated", "rev", vec![("tokenizer.json", sha(&tokenizer))])];
+    site.listing("org/q", None, vec![listing.answer()]);
+    site.listing(
+        "org/q",
+        Some("q-gated"),
+        vec![Answer::Json(403, r#"{"error":"license"}"#.into())],
+    );
+    site.indexed(&sha(&a), "org/q", "a.bin");
+    let fixture = SiteFixture::start(site).await;
+    assert_eq!(
+        plan_once(&fixture, &both).await.unwrap_err(),
+        gate("org/q", LicenceGate::Status(403))
+    );
+    assert_eq!(fixture.torrent_requests(), 0);
 
     // The planned `.torrent` answers a JSON 403.
     let mut site = Site::default();
@@ -682,6 +793,114 @@ async fn site_outages_end_the_plan() {
         error.to_string(),
         "Pirate Face is unavailable (returned a web page instead of its API)"
     );
+}
+
+#[tokio::test]
+async fn an_unreadable_candidate_listing_is_skipped() {
+    let a = large(1);
+    let pins = [pin("a.bin", &a)];
+    let defective = [
+        (
+            Answer::Oversize("application/json", super::super::api::MAX_JSON_BYTES),
+            "its listing is unreadable",
+        ),
+        (Answer::Json(200, "{".into()), "its listing is unreadable"),
+        (Answer::Status(410), "its listing is unreadable"),
+        (
+            Answer::Json(410, r#"{"error":"gone"}"#.into()),
+            "its listing answered HTTP 410",
+        ),
+    ];
+    for (answer, reason) in defective {
+        // Ranked first by name, then a good alternative.
+        let mut site = Site::default();
+        site.listing("org/broken", None, vec![answer.clone()]);
+        site.indexed(&sha(&a), "org/broken", "a.bin");
+        let mut good = TorrentBuilder::new(PIECE).file("a.bin", &a);
+        good.name = "good".into();
+        let good_hash = list(&mut site, "org/good", &good);
+        site.indexed(&sha(&a), "org/good", "a.bin");
+        let fixture = SiteFixture::start(site).await;
+        let mut cache = LookupCache::default();
+        let plan = plan_with(&fixture, &mut cache, &pins, &BTreeSet::new())
+            .await
+            .unwrap();
+        assert_eq!(repositories(&plan), ["org/good"], "{answer:?}");
+        assert_eq!(plan.torrents[0].infohash, good_hash);
+        let before = fixture.requests().len();
+        plan_with(&fixture, &mut cache, &pins, &BTreeSet::new())
+            .await
+            .unwrap();
+        assert_eq!(
+            fixture.requests().len(),
+            before,
+            "{answer:?}: the defective listing is kept for the run"
+        );
+
+        // Alone, it leaves the pin unusable with the reason.
+        let mut site = Site::default();
+        site.listing("org/broken", None, vec![answer.clone()]);
+        site.indexed(&sha(&a), "org/broken", "a.bin");
+        let fixture = SiteFixture::start(site).await;
+        let (missing, _) = not_mirrored(plan_once(&fixture, &pins).await);
+        assert_eq!(
+            missing[0].reason,
+            MissingReason::Unusable(reason.into()),
+            "{answer:?}"
+        );
+    }
+
+    // A candidate's quant listing that is unreadable is skipped the same way.
+    let tokenizer = small(2);
+    let both = [pin("a.bin", &a), pin("tokenizer.json", &tokenizer)];
+    let mut site = Site::default();
+    let infohash = site.serve(&TorrentBuilder::new(PIECE).file("a.bin", &a));
+    let mut listing = ListingJson::new("org/q", vec![("a.bin", sha(&a))], Some(&infohash));
+    listing.quant = Some("q-main");
+    listing.quants = vec![("q-broken", "rev", vec![("tokenizer.json", sha(&tokenizer))])];
+    site.listing("org/q", None, vec![listing.answer()]);
+    site.listing(
+        "org/q",
+        Some("q-broken"),
+        vec![Answer::Json(200, "[]".into())],
+    );
+    site.indexed(&sha(&a), "org/q", "a.bin");
+    let fixture = SiteFixture::start(site).await;
+    let (missing, found_in) = not_mirrored(plan_once(&fixture, &both).await);
+    assert_eq!(
+        missing,
+        [MissingFile {
+            path: "tokenizer.json".into(),
+            size: SMALL as u64,
+            reason: MissingReason::Unusable("its listing is unreadable".into())
+        }]
+    );
+    assert_eq!(found_in, ["org/q"]);
+
+    // A web page, a 5xx, a 429 or a transport failure from a candidate's
+    // listing is still the site's outage.
+    for (answer, outage) in [
+        (Answer::Html(200), Outage::WebPage),
+        (Answer::Html(404), Outage::WebPage),
+        (Answer::Status(503), Outage::Status(503)),
+        (Answer::Status(429), Outage::Status(429)),
+    ] {
+        let mut site = Site::default();
+        site.listing("org/broken", None, vec![answer.clone()]);
+        site.indexed(&sha(&a), "org/broken", "a.bin");
+        list(
+            &mut site,
+            "org/good",
+            &TorrentBuilder::new(PIECE).file("a.bin", &a),
+        );
+        site.indexed(&sha(&a), "org/good", "a.bin");
+        let fixture = SiteFixture::start(site).await;
+        assert_eq!(
+            plan_once(&fixture, &pins).await.unwrap_err(),
+            PlanError::Unavailable(outage),
+            "{answer:?}"
+        );
+    }
 }
 
 #[derive(Clone, Copy, Debug)]

@@ -382,6 +382,25 @@ struct RetriesUsed {
     origin: u32,
 }
 
+/// What two failed requests are compared by when a message says how often a
+/// failure happened.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FailureCause {
+    Transport(TransportFailure),
+    Status(u16),
+    Other,
+}
+
+impl FailureCause {
+    fn of(error: &DownloadError) -> Self {
+        match error {
+            DownloadError::Transport(failure) => Self::Transport(*failure),
+            DownloadError::HttpStatus(status) => Self::Status(*status),
+            _ => Self::Other,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct DownloadProgress {
     pub total_bytes: u64,
@@ -409,10 +428,11 @@ pub enum FileOutcome {
     /// The file was verified, from the cache or after a transfer.
     Verified,
     Failed(DownloadError),
-    /// The worker stopped because the run was cancelled, by the caller or
-    /// after another worker failed.
+    /// The run was cancelled before the file was verified: its worker stopped
+    /// because the caller cancelled or another worker failed, or the caller
+    /// cancelled before a worker started on it while no worker had failed.
     Cancelled,
-    /// No worker started on the file.
+    /// No worker started on the file, because another worker failed first.
     NotStarted,
 }
 
@@ -425,14 +445,22 @@ pub struct DownloadReport {
     /// One outcome per manifest artifact, in manifest order.
     pub outcomes: Vec<FileOutcome>,
     /// The outcome that ended the run, in completion order: the first failure,
-    /// or the first worker that saw the caller's cancellation.
+    /// or the first worker that saw the caller's cancellation. When the caller
+    /// cancelled before any worker saw it, the first file left unverified.
+    /// `None` only when every file was verified.
     pub first_failure: Option<usize>,
 }
 
 impl DownloadReport {
-    /// The summary when every file was verified, else the error that ended the run.
+    /// The summary when every file was verified, else the error that ended the
+    /// run. A file that is not verified without a recorded failure counts as
+    /// cancelled.
     pub fn into_result(mut self) -> Result<DownloadSummary, DownloadError> {
-        let Some(index) = self.first_failure else {
+        let Some(index) = self.first_failure.or_else(|| {
+            self.outcomes
+                .iter()
+                .position(|outcome| !matches!(outcome, FileOutcome::Verified))
+        }) else {
             return Ok(self.summary);
         };
         Err(
@@ -482,6 +510,10 @@ pub struct RemoteHost {
     pub redirected: bool,
     /// Requests made for the artifact in this run, retries included.
     pub attempts: u32,
+    /// Requests in this run that failed like the last one: with the same
+    /// transport cause or HTTP status, at a redirect host if the last one was
+    /// and at the artifact URL's host if it was not. At most `attempts`.
+    pub failures: u32,
 }
 
 fn remote_suffix(remote: &Option<RemoteHost>) -> String {
@@ -496,19 +528,21 @@ fn remote_suffix(remote: &Option<RemoteHost>) -> String {
 
 /// Why a model download may continue from a mirror: the artifact server is
 /// unreachable or refuses the download. Integrity failures never qualify.
+/// Each `failures` counts the requests that failed this way
+/// ([`RemoteHost::failures`]), not every attempt.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FallbackReason {
     Unreachable {
         host: String,
         failure: TransportFailure,
-        attempts: u32,
+        failures: u32,
     },
     /// HTTP 401 or 403.
     AuthenticationRequired {
         host: String,
         status: u16,
         redirected: bool,
-        attempts: u32,
+        failures: u32,
     },
     /// HTTP 451.
     LegalReasons { host: String },
@@ -516,7 +550,7 @@ pub enum FallbackReason {
     ServerError {
         host: String,
         status: u16,
-        attempts: u32,
+        failures: u32,
     },
 }
 
@@ -548,12 +582,12 @@ impl fmt::Display for FallbackReason {
             Self::Unreachable {
                 host,
                 failure,
-                attempts,
+                failures,
             } => match failure {
                 TransportFailure::Dns => write!(
                     f,
                     "could not be reached (DNS lookup for {host} failed{})",
-                    times(*attempts)
+                    times(*failures)
                 ),
                 TransportFailure::Connect => {
                     write!(f, "could not be reached (connection to {host} failed)")
@@ -574,10 +608,10 @@ impl fmt::Display for FallbackReason {
                 host,
                 status,
                 redirected: true,
-                attempts,
+                failures,
             } => {
                 write!(f, "refused access to this model (HTTP {status} from {host}")?;
-                if *attempts > 1 {
+                if *failures > 1 {
                     f.write_str(", also after a fresh request")?;
                 }
                 f.write_str(")")
@@ -589,8 +623,8 @@ impl fmt::Display for FallbackReason {
                 f.write_str("blocks this model for legal reasons (HTTP 451)")
             }
             Self::ServerError {
-                status, attempts, ..
-            } => write!(f, "failed with HTTP {status}{}", times(*attempts)),
+                status, failures, ..
+            } => write!(f, "failed with HTTP {status}{}", times(*failures)),
         }
     }
 }
@@ -650,7 +684,7 @@ impl DownloadError {
             return None;
         };
         let host = remote.host.clone();
-        let attempts = remote.attempts;
+        let failures = remote.failures;
         match **source {
             Self::Transport(
                 failure @ (TransportFailure::Dns
@@ -661,21 +695,21 @@ impl DownloadError {
             ) => Some(FallbackReason::Unreachable {
                 host,
                 failure,
-                attempts,
+                failures,
             }),
             Self::HttpStatus(status @ (401 | 403)) => {
                 Some(FallbackReason::AuthenticationRequired {
                     host,
                     status,
                     redirected: remote.redirected,
-                    attempts,
+                    failures,
                 })
             }
             Self::HttpStatus(451) => Some(FallbackReason::LegalReasons { host }),
             Self::HttpStatus(status @ 500..=599) => Some(FallbackReason::ServerError {
                 host,
                 status,
-                attempts,
+                failures,
             }),
             _ => None,
         }
@@ -870,7 +904,21 @@ impl Outcomes {
         false
     }
 
-    fn into_report(self, summary: DownloadSummary) -> DownloadReport {
+    fn into_report(mut self, summary: DownloadSummary) -> DownloadReport {
+        if self.first_failure.is_none() {
+            // No worker failed, so a file that is not verified never had a
+            // worker: the caller cancelled before the first one started or
+            // between two of them.
+            for outcome in &mut self.outcomes {
+                if matches!(outcome, FileOutcome::NotStarted) {
+                    *outcome = FileOutcome::Cancelled;
+                }
+            }
+            self.first_failure = self
+                .outcomes
+                .iter()
+                .position(|outcome| !matches!(outcome, FileOutcome::Verified));
+        }
         DownloadReport {
             summary,
             outcomes: self.outcomes,
@@ -896,6 +944,9 @@ impl Worker {
     async fn run(mut self) -> Result<(), DownloadError> {
         let mut attempts = 0;
         let mut used = RetriesUsed::default();
+        // Each failed request's cause and whether a redirect led to its host.
+        // The retry policy bounds the list to a few entries.
+        let mut causes: Vec<(FailureCause, bool)> = Vec::new();
         loop {
             attempts += 1;
             self.host = None;
@@ -911,6 +962,8 @@ impl Worker {
                 .host
                 .as_deref()
                 .is_some_and(|host| self.artifact.redirected(host));
+            let cause = (FailureCause::of(&source), redirected);
+            causes.push(cause);
             if let Some(delay) = self.retry.next_delay(&source, redirected, &mut used) {
                 if !delay.is_zero() {
                     tokio::select! {
@@ -922,6 +975,7 @@ impl Worker {
                 check_cancelled(&self.token)?;
                 continue;
             }
+            let failures = causes.iter().filter(|other| **other == cause).count() as u32;
             let remote = self
                 .host
                 .take()
@@ -930,6 +984,7 @@ impl Worker {
                     host,
                     redirected,
                     attempts,
+                    failures,
                 });
             return Err(DownloadError::Artifact {
                 path: self.artifact.path,

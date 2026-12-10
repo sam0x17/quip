@@ -5,7 +5,9 @@
 //!
 //! 1. The catalog repository's listing, then up to four of its other quants.
 //! 2. `POST /api/files/by-sha256` for pins of at least 1 MiB, then the listings
-//!    of the eight repositories that hold the most of them.
+//!    of the eight repositories that hold the most of them. Such a listing
+//!    that is unreadable on its own is skipped; a licence-gated one stops the
+//!    plan when it is the first listing to offer a pin.
 //! 3. Small files match any listing fetched in steps 1 and 2.
 //! 4. Torrents are chosen by greedy cover (the catalog repository's first),
 //!    each one fetched and checked by [`Torrent::parse`] and
@@ -145,10 +147,11 @@ enum TorrentFetch {
 }
 
 /// Answers kept for one fetch run, so planning again after a rejected
-/// torrent sends no repeated lookups. Outages are never kept.
+/// torrent sends no repeated lookups. Site outages are never kept; a listing
+/// that is unreadable on its own, or answers a 4xx other than 408 and 429, is.
 #[derive(Default)]
 pub struct LookupCache {
-    listings: HashMap<(String, Option<String>), ListingAnswer>,
+    listings: HashMap<(String, Option<String>), Result<ListingAnswer, Outage>>,
     indexed: HashMap<String, Vec<IndexedFile>>,
     torrents: HashMap<String, TorrentFetch>,
     trackers: Option<Vec<String>>,
@@ -173,11 +176,17 @@ impl LookupCache {
     ) -> Result<ListingAnswer, Outage> {
         let key = (repository.to_owned(), quant.map(str::to_owned));
         if let Some(answer) = self.listings.get(&key) {
-            return Ok(answer.clone());
+            return answer.clone();
         }
-        let answer = api.listing(repository, quant).await?;
-        self.listings.insert(key, answer.clone());
-        Ok(answer)
+        let answer = api.listing(repository, quant).await;
+        if answer
+            .as_ref()
+            .err()
+            .is_none_or(|outage| listing_defect(*outage).is_some())
+        {
+            self.listings.insert(key, answer.clone());
+        }
+        answer
     }
 
     async fn indexed(
@@ -431,7 +440,7 @@ impl<'a> Planner<'a> {
                         gate,
                     });
                 }
-                if let Some(gate) = self.other_quants(repository, &listing, true).await? {
+                if let Some((gate, _)) = self.other_quants(repository, &listing, true).await? {
                     return Err(PlanError::LicenceRequired {
                         repository: repository.to_owned(),
                         gate,
@@ -443,15 +452,17 @@ impl<'a> Planner<'a> {
     }
 
     /// Fetch other quants of a listing whose files hold pins no candidate
-    /// holds yet. The quant at the pinned revision goes first, then the
-    /// others by how many such pins they hold. Returns a gate that stops the
-    /// lookup for the catalog repository.
+    /// holds yet, with at most [`MAX_QUANT_LOOKUPS`] listing lookups. The
+    /// quant at the pinned revision goes first, then the others by how many
+    /// such pins they hold. Returns the gate of a licence-gated quant, with
+    /// the pins its listed files hold. For another repository than the
+    /// catalog one, a quant listing that is unreadable on its own is skipped.
     async fn other_quants(
         &mut self,
         repository: &str,
         listing: &super::api::Listing,
         catalog: bool,
-    ) -> Result<Option<LicenceGate>, PlanError> {
+    ) -> Result<Option<(LicenceGate, BTreeSet<usize>)>, PlanError> {
         let mut order: Vec<(bool, usize, String)> = Vec::new();
         let unheld = self.unheld();
         for quant in &listing.quants {
@@ -470,30 +481,44 @@ impl<'a> Planner<'a> {
             }
         }
         order.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)).then(a.2.cmp(&b.2)));
-        for (_, _, quant) in order.into_iter().take(MAX_QUANT_LOOKUPS) {
-            let holds_unheld = {
-                let unheld = self.unheld();
-                listing
-                    .quants
-                    .iter()
-                    .find(|candidate| candidate.quant == quant)
-                    .is_some_and(|candidate| {
-                        self.holdings(&candidate.files)
-                            .keys()
-                            .any(|pin| unheld.contains(pin))
-                    })
-            };
-            if !holds_unheld {
+        // Quants whose pins an earlier quant already holds are skipped
+        // without a request, so only the lookups count against the limit.
+        let mut lookups = 0;
+        for (_, _, quant) in order {
+            if lookups == MAX_QUANT_LOOKUPS {
+                break;
+            }
+            let held: BTreeSet<usize> = listing
+                .quants
+                .iter()
+                .find(|candidate| candidate.quant == quant)
+                .map(|candidate| self.holdings(&candidate.files).into_keys().collect())
+                .unwrap_or_default();
+            let unheld = self.unheld();
+            if !held.iter().any(|pin| unheld.contains(pin)) {
                 continue;
             }
-            match self.listing(repository, Some(&quant)).await? {
+            lookups += 1;
+            let answer = match self.cache.listing(self.api, repository, Some(&quant)).await {
+                Ok(answer) => answer,
+                Err(outage) => match listing_defect(outage).filter(|_| !catalog) {
+                    Some(reason) => {
+                        self.unusable_for(held.iter().copied(), &reason);
+                        continue;
+                    }
+                    None => return Err(outage.into()),
+                },
+            };
+            match answer {
                 ListingAnswer::NotListed => {}
                 ListingAnswer::LicenceRequired { status } => {
-                    return Ok(Some(LicenceGate::Status(status)));
+                    return Ok(Some((LicenceGate::Status(status), held)));
                 }
                 ListingAnswer::Found(found) => {
                     if let Some(gate) = self.add_listing(repository, Some(quant), &found, catalog) {
-                        return Ok(Some(gate));
+                        let mut pins = held;
+                        pins.extend(self.holdings(&found.files).into_keys());
+                        return Ok(Some((gate, pins)));
                     }
                 }
             }
@@ -533,9 +558,7 @@ impl<'a> Planner<'a> {
             Some(_) => None,
         };
         if let Some(reason) = unusable {
-            for pin in holds.keys() {
-                self.unusable.entry(*pin).or_insert_with(|| reason.into());
-            }
+            self.unusable_for(holds.keys().copied(), reason);
         }
         self.candidates.push(Candidate {
             repository: repository.to_owned(),
@@ -584,19 +607,37 @@ impl<'a> Planner<'a> {
         ranked.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then(a.0.cmp(&b.0)));
         for (repository, holds) in ranked.into_iter().take(MAX_INDEXED_REPOSITORIES) {
             self.visited.insert(repository.clone());
-            match self.listing(&repository, None).await? {
+            // Anyone can list a repository that claims the public pins, so
+            // one unreadable listing must not block the others. A web page or
+            // a transport failure is the site's outage and still ends the plan.
+            let answer = match self.cache.listing(self.api, &repository, None).await {
+                Ok(answer) => answer,
+                Err(outage) => match listing_defect(outage) {
+                    Some(reason) => {
+                        self.unusable_for(holds.iter().copied(), &reason);
+                        continue;
+                    }
+                    None => return Err(outage.into()),
+                },
+            };
+            match answer {
                 ListingAnswer::NotListed => {}
                 ListingAnswer::LicenceRequired { status } => {
-                    self.gated
-                        .insert(repository, (LicenceGate::Status(status), holds));
+                    self.gate(repository, LicenceGate::Status(status), holds)?;
                 }
                 ListingAnswer::Found(listing) => {
                     if let Some(gate) = self.add_listing(&repository, None, &listing, false) {
-                        self.gated.insert(repository, (gate, holds));
+                        let mut pins = holds;
+                        pins.extend(self.holdings(&listing.files).into_keys());
+                        self.gate(repository, gate, pins)?;
                         continue;
                     }
-                    if let Some(gate) = self.other_quants(&repository, &listing, false).await? {
-                        self.gated.insert(repository, (gate, holds));
+                    if let Some((gate, quant_pins)) =
+                        self.other_quants(&repository, &listing, false).await?
+                    {
+                        let mut pins = holds;
+                        pins.extend(quant_pins);
+                        self.gate(repository, gate, pins)?;
                     }
                 }
             }
@@ -604,6 +645,38 @@ impl<'a> Planner<'a> {
         Ok(())
     }
 
+    /// A candidate repository is licence-gated for `pins`: the pins the index
+    /// says it holds and those its fetched listings match. When it holds a
+    /// pin no usable candidate holds yet, it is the first listing to offer
+    /// that content, and the plan stops: Quip never takes gated content from
+    /// another listing instead. Otherwise every pin it holds already has a
+    /// source, and the gate is remembered in case one of them ends up
+    /// without a torrent.
+    fn gate(
+        &mut self,
+        repository: String,
+        gate: LicenceGate,
+        pins: BTreeSet<usize>,
+    ) -> Result<(), PlanError> {
+        let unheld = self.unheld();
+        if pins.iter().any(|pin| unheld.contains(pin)) {
+            return Err(PlanError::LicenceRequired { repository, gate });
+        }
+        self.gated.insert(repository, (gate, pins));
+        Ok(())
+    }
+
+    /// Record why a candidate could not be used for `pins`, unless an earlier
+    /// reason is known.
+    fn unusable_for(&mut self, pins: impl IntoIterator<Item = usize>, reason: &str) {
+        for pin in pins {
+            self.unusable
+                .entry(pin)
+                .or_insert_with(|| reason.to_owned());
+        }
+    }
+
+    /// The catalog repository's listings are strict: any outage ends the plan.
     async fn listing(
         &mut self,
         repository: &str,
@@ -647,9 +720,7 @@ impl<'a> Planner<'a> {
                     });
                 }
                 TorrentFetch::Unusable(reason) => {
-                    for (pin, _) in &holds {
-                        self.unusable.entry(*pin).or_insert_with(|| reason.clone());
-                    }
+                    self.unusable_for(holds.iter().map(|(pin, _)| *pin), &reason);
                     continue;
                 }
                 TorrentFetch::Usable(torrent) => torrent,
@@ -769,6 +840,20 @@ impl<'a> Planner<'a> {
                 .collect(),
             found_in: found_in.into_iter().collect(),
         }
+    }
+}
+
+/// Why one candidate's listing cannot be used when the failure is that
+/// listing's own: an unreadable answer (over the size cap, not JSON, or not
+/// the expected shape) or a 4xx status other than 408 and 429. `None` for a
+/// site outage: a transport failure, a web page, a 5xx, 408, 429 or 3xx.
+fn listing_defect(outage: Outage) -> Option<String> {
+    match outage {
+        Outage::Unreadable => Some("its listing is unreadable".into()),
+        Outage::Status(status @ 400..=499) if !matches!(status, 408 | 429) => {
+            Some(format!("its listing answered HTTP {status}"))
+        }
+        Outage::Status(_) | Outage::Transport(_) | Outage::WebPage => None,
     }
 }
 

@@ -119,7 +119,8 @@ async fn a_dns_failure_is_confirmed_once_then_allows_the_fallback() {
         &RemoteHost {
             host: "localhost".into(),
             redirected: false,
-            attempts: 2
+            attempts: 2,
+            failures: 2
         }
     );
     let reason = error.fallback_reason().unwrap();
@@ -128,7 +129,7 @@ async fn a_dns_failure_is_confirmed_once_then_allows_the_fallback() {
         FallbackReason::Unreachable {
             host: "localhost".into(),
             failure: TransportFailure::Dns,
-            attempts: 2
+            failures: 2
         }
     );
     assert_eq!(
@@ -357,7 +358,7 @@ async fn server_errors_are_retried_three_times_then_allow_the_fallback() {
             FallbackReason::ServerError {
                 host: "127.0.0.1".into(),
                 status,
-                attempts: 3
+                failures: 3
             }
         );
         assert_eq!(
@@ -372,10 +373,94 @@ async fn server_errors_are_retried_three_times_then_allow_the_fallback() {
         error.fallback_reason(),
         Some(FallbackReason::ServerError {
             status: 501,
-            attempts: 1,
+            failures: 1,
             ..
         })
     ));
+}
+
+#[tokio::test]
+async fn messages_count_only_the_failures_like_the_last_one() {
+    // A cut connection, then a DNS failure and its confirmation.
+    let server = Server::start(|_| Action::Close).await;
+    let resolver = ScriptedResolver::new([true, false, false]);
+    let error = single_failure(
+        &downloader(resolver.clone(), 1),
+        &server.localhost_url("/model"),
+    )
+    .await;
+    assert_eq!(resolver.calls(), 3);
+    let (host, source) = remote(&error);
+    assert!(matches!(
+        source,
+        DownloadError::Transport(TransportFailure::Dns)
+    ));
+    assert_eq!((host.attempts, host.failures), (3, 2));
+    assert_eq!(
+        error.fallback_reason().unwrap().to_string(),
+        "could not be reached (DNS lookup for localhost failed twice)"
+    );
+    assert!(
+        error.to_string().ends_with("(localhost, 3 attempts)"),
+        "{error}"
+    );
+
+    // A cut connection, then two 503 answers.
+    let served = std::sync::atomic::AtomicUsize::new(0);
+    let server = Server::start(move |_| {
+        if served.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+            Action::Close
+        } else {
+            Action::status(503)
+        }
+    })
+    .await;
+    let error = single_failure(&downloader(resolving(), 1), &server.url("/model")).await;
+    assert_eq!(server.requests().len(), 3);
+    let (host, _) = remote(&error);
+    assert_eq!((host.attempts, host.failures), (3, 2));
+    assert_eq!(
+        error.fallback_reason().unwrap(),
+        FallbackReason::ServerError {
+            host: "127.0.0.1".into(),
+            status: 503,
+            failures: 2
+        }
+    );
+    assert_eq!(
+        error.fallback_reason().unwrap().to_string(),
+        "failed with HTTP 503 twice"
+    );
+
+    // Without the fresh request from the origin, a CDN 403 after a cut
+    // connection was seen once.
+    let server = Server::start(cdn(|count| {
+        if count == 0 {
+            Action::Close
+        } else {
+            Action::status(403)
+        }
+    }))
+    .await;
+    let options = DownloadOptions {
+        read_timeout: Duration::from_secs(10),
+        retry: RetryPolicy {
+            origin_retry_on_redirect_403: false,
+            ..immediate()
+        },
+        ..DownloadOptions::default()
+    };
+    let error = single_failure(
+        &downloader_with(resolving(), options),
+        &server.localhost_url("/model"),
+    )
+    .await;
+    let (host, _) = remote(&error);
+    assert_eq!((host.attempts, host.failures), (2, 1));
+    assert_eq!(
+        error.fallback_reason().unwrap().to_string(),
+        "refused access to this model (HTTP 403 from 127.0.0.1)"
+    );
 }
 
 #[tokio::test]
@@ -454,7 +539,8 @@ async fn a_403_from_a_redirect_host_is_retried_once_from_the_origin() {
         &RemoteHost {
             host: "127.0.0.1".into(),
             redirected: true,
-            attempts: 2
+            attempts: 2,
+            failures: 2
         }
     );
     let reason = error.fallback_reason().unwrap();
@@ -638,6 +724,129 @@ async fn workers_running_when_another_fails_are_cancelled() {
     assert_eq!(report.first_failure, Some(1));
 }
 
+#[tokio::test]
+async fn a_run_cancelled_before_any_worker_starts_is_not_a_success() {
+    let server = Server::start(serving(b"model bytes")).await;
+    let destination = private_directory();
+    let manifest = manifest(&[
+        ("first", &server.url("/first"), b"model bytes"),
+        ("second", &server.url("/second"), b"model bytes"),
+    ]);
+    let cancellation = DownloadCancellation::new();
+    let caller = cancellation.clone();
+    let report = tokio::time::timeout(
+        DEADLINE,
+        downloader(resolving(), 1).download_report(
+            &manifest,
+            destination.path(),
+            &cancellation,
+            move |_| caller.cancel(),
+        ),
+    )
+    .await
+    .expect("download deadline")
+    .expect("download report");
+    assert!(
+        report
+            .outcomes
+            .iter()
+            .all(|outcome| matches!(outcome, FileOutcome::Cancelled)),
+        "{:?}",
+        report.outcomes
+    );
+    assert_eq!(report.first_failure, Some(0));
+    assert_eq!(report.summary, DownloadSummary::default());
+    assert!(server.requests().is_empty());
+    assert!(matches!(
+        report.into_result(),
+        Err(DownloadError::Cancelled)
+    ));
+}
+
+#[tokio::test]
+async fn a_run_cancelled_after_one_of_two_files_verified_is_not_a_success() {
+    let server = Server::start(|request| match request.path() {
+        "/second" => Action::Hang,
+        _ => Action::bytes(200, "application/octet-stream", b"model bytes".as_slice()),
+    })
+    .await;
+    let destination = private_directory();
+    let manifest = manifest(&[
+        ("first", &server.url("/first"), b"model bytes"),
+        ("second", &server.url("/second"), b"model bytes"),
+    ]);
+    let cancellation = DownloadCancellation::new();
+    let caller = cancellation.clone();
+    let report = tokio::time::timeout(
+        DEADLINE,
+        downloader(resolving(), 1).download_report(
+            &manifest,
+            destination.path(),
+            &cancellation,
+            move |progress| {
+                if progress.verified_files == 1 {
+                    caller.cancel();
+                }
+            },
+        ),
+    )
+    .await
+    .expect("download deadline")
+    .expect("download report");
+    assert!(matches!(report.outcomes[0], FileOutcome::Verified));
+    assert!(
+        matches!(report.outcomes[1], FileOutcome::Cancelled),
+        "{:?}",
+        report.outcomes
+    );
+    assert_eq!(report.first_failure, Some(1));
+    assert_eq!(report.summary.downloaded_files, 1);
+    assert!(matches!(
+        report.into_result(),
+        Err(DownloadError::Cancelled)
+    ));
+}
+
+#[test]
+fn a_cancellation_between_two_workers_leaves_no_success() {
+    // The caller cancels after the first worker verified its file and before
+    // the next one starts, so no worker sees the cancellation. The real loop
+    // has no await in that gap, so the bookkeeping is tested directly.
+    let mut outcomes = Outcomes::new(3);
+    assert!(!outcomes.record(0, Ok(())));
+    let summary = DownloadSummary {
+        cached_files: 0,
+        downloaded_files: 1,
+        transferred_bytes: 11,
+    };
+    let report = outcomes.into_report(summary);
+    assert!(matches!(report.outcomes[0], FileOutcome::Verified));
+    assert!(matches!(report.outcomes[1], FileOutcome::Cancelled));
+    assert!(matches!(report.outcomes[2], FileOutcome::Cancelled));
+    assert_eq!(report.first_failure, Some(1));
+    assert!(matches!(
+        report.into_result(),
+        Err(DownloadError::Cancelled)
+    ));
+
+    // A report built without a recorded failure is not a success either.
+    let report = DownloadReport {
+        summary,
+        outcomes: vec![FileOutcome::Verified, FileOutcome::NotStarted],
+        first_failure: None,
+    };
+    assert!(matches!(
+        report.into_result(),
+        Err(DownloadError::Cancelled)
+    ));
+    let report = DownloadReport {
+        summary,
+        outcomes: vec![FileOutcome::Verified],
+        first_failure: None,
+    };
+    assert_eq!(report.into_result().unwrap(), summary);
+}
+
 #[test]
 fn a_later_integrity_failure_is_kept_beside_the_first_eligible_failure() {
     // Worker A fails DNS first; worker B, already past its last cancellation
@@ -649,6 +858,7 @@ fn a_later_integrity_failure_is_kept_beside_the_first_eligible_failure() {
                 host: "huggingface.co".into(),
                 redirected: false,
                 attempts: 2,
+                failures: 2,
             }),
             source: Box::new(source),
         })

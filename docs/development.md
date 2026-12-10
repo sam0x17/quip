@@ -505,11 +505,14 @@ files, the Lightpanda binary and Linux backend files alike.
 | Connection failed, timed out or cut during the transfer | Up to three attempts in all, 1 s and then 4 s apart. |
 | HTTP 500, 502, 503 or 504 | Up to three attempts in all, 1 s and then 4 s apart. |
 | HTTP 403 from a host the pinned URL redirected to (a CDN) | Once, at once, from the pinned URL, because the CDN's signed URL may have expired. |
-| Anything else: 401, 404, 410, 429, a length or SHA-256 mismatch, an unsafe destination, a busy cache | None. |
+| Anything else: a TLS handshake failure, 401, 404, 410, 429, 451, a length or SHA-256 mismatch, an unsafe destination, a busy cache | None. |
 
-A retry resumes from the bytes already verified with a ranged request, and
-progress counts each byte once. A cancelled download stops at once, also
-during the wait. Tests use `RetryPolicy::none()` or zero delays.
+When the server gave a strong validator (an ETag that is not weak), a retry
+resumes from the bytes already verified with a ranged request, and progress
+counts each byte once. Without one, the retry starts the file again from its
+first byte, so those bytes are transferred and counted again. A cancelled
+download stops at once, also during the wait. Tests use `RetryPolicy::none()`
+or zero delays.
 
 A transport failure names its cause, with the host and the attempt count
 after the file name, for example
@@ -534,6 +537,11 @@ Its text completes a sentence that starts with the server's name:
   fresh request)", or "(HTTP 403)" from the pinned host;
 - "blocks this model for legal reasons (HTTP 451)";
 - "failed with HTTP 503 three times".
+
+Where the text says how often a failure happened, it counts only the requests
+that failed the same way as the last one. After a timeout and then two DNS
+failures, it says the DNS lookup "failed twice", while the error itself says
+"3 attempts".
 
 Nothing calls the Pirate Face lookup yet. The `mirror` feature of
 `quip-models`, which `quip-cli` enables, holds its client, planner and

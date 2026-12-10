@@ -210,8 +210,9 @@ impl PirateFace {
 
     /// `POST /api/files/by-sha256` for at most [`MAX_HASHES_PER_REQUEST`]
     /// hashes. Returns the indexed files per hash; a hash the index does not
-    /// hold maps to nothing.
-    pub async fn by_sha256(
+    /// hold maps to nothing. Crate-internal because it panics on more hashes:
+    /// the planner, its only caller, splits its queries.
+    pub(crate) async fn by_sha256(
         &self,
         hashes: &[&str],
     ) -> Result<BTreeMap<String, Vec<IndexedFile>>, Outage> {
@@ -263,8 +264,11 @@ impl PirateFace {
         Ok(found)
     }
 
-    /// `GET /api/torrents/<infohash>.torrent`.
-    pub async fn torrent(&self, infohash: &str) -> Result<TorrentAnswer, Outage> {
+    /// `GET /api/torrents/<infohash>.torrent`. Crate-internal because it
+    /// panics on an infohash that is not 40 lowercase hex digits, which could
+    /// otherwise name another path: the planner, its only caller, checks it
+    /// first.
+    pub(crate) async fn torrent(&self, infohash: &str) -> Result<TorrentAnswer, Outage> {
         assert!(valid_infohash(infohash), "callers validate the infohash");
         let reply = self
             .send(
