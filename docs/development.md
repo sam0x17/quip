@@ -807,6 +807,8 @@ does. Drag over the transcript to select it cell by cell; wide characters are
 selected whole. A double click selects a word and a triple click a line, and a
 fourth click starts over. Words run across `/`, `-`, `+`, `\`, `~`, `_` and
 `.`, iTerm2's word characters, so a path or a hyphenated name is one word.
+Words follow Unicode's default word bounds, so in Japanese or Chinese text a
+double click selects one ideograph where Pi's dictionary picks a whole word.
 Dragging onto the first or last transcript row scrolls one row every 50 ms.
 The selection stays on its text while the view scrolls or output arrives, and
 the wheel still scrolls. When the button comes up, Quip copies the selected
