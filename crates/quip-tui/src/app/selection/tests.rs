@@ -225,6 +225,24 @@ fn only_a_single_press_released_in_place_is_a_click() {
     assert_eq!(selection.text(&rows).as_deref(), Some("ext"));
 }
 
+#[test]
+fn losing_focus_ends_a_drag_but_keeps_a_released_selection() {
+    let document = lines(&["some text"]);
+    let rows = Rows::new(&document, 20);
+    let mut selection = dragged(&rows, point(0, 0), point(0, 3));
+    assert!(!selection.focus_lost());
+    assert_eq!(selection.text(&rows).as_deref(), Some("some"));
+    selection.press(point(0, 5), &rows, Instant::now());
+    assert!(!selection.focus_lost());
+    assert_eq!(selection.bounds(), None);
+    selection.press(point(0, 5), &rows, Instant::now());
+    assert!(selection.drag(point(0, 8), &rows));
+    assert!(selection.focus_lost());
+    assert_eq!(selection.bounds(), None);
+    assert!(!selection.drag(point(0, 2), &rows));
+    assert_eq!(selection.release(point(0, 2), &rows), None);
+}
+
 fn mouse(kind: MouseEventKind, column: u16, row: u16) -> crossterm::event::Event {
     wheel(kind, column, row)
 }
@@ -582,4 +600,25 @@ fn ctrl_x_flashes_copied_in_fullscreen_while_copy_and_regular_mode_add_a_notice(
     app.update(clipboard(NOTICE, true));
     assert!(app.flashes.is_empty());
     assert!(transcript_text(&mut app).contains(NOTICE));
+}
+
+#[test]
+fn focus_loss_cancels_a_fullscreen_drag_in_progress() {
+    use crossterm::event::Event;
+    let (mut app, mut terminal) = fullscreen_chat(3, 60, 20);
+    let (tx, _rx) = mpsc::channel(4);
+    app.event(mouse(DOWN, 2, 3), &tx);
+    app.event(mouse(DRAG, 9, 4), &tx);
+    assert_eq!(app.event(Event::FocusLost, &tx), (false, true));
+    assert_eq!(app.selection, Selection::default());
+    // The release that follows refocusing selects nothing.
+    assert_eq!(app.event(Event::FocusGained, &tx), (false, false));
+    assert_eq!(app.event(mouse(UP, 9, 4), &tx), (false, false));
+    // A released selection stays through a focus change, and so does its highlight.
+    app.event(mouse(DOWN, 2, 3), &tx);
+    app.event(mouse(DRAG, 9, 4), &tx);
+    app.event(mouse(UP, 9, 4), &tx);
+    assert_eq!(app.event(Event::FocusLost, &tx), (false, false));
+    redraw(&mut app, &mut terminal);
+    assert!(!reversed(&terminal, 3).is_empty());
 }

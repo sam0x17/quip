@@ -815,8 +815,10 @@ lines stay separate, without trailing spaces. ` Copied! ` then shows for a secon
 top right of the screen; a failed copy shows the clipboard's error, or `Copy
 failed`, for five seconds. A plain click, a press below the transcript, a new
 width, switching chats or branches, and suspending the client clear the
-selection. Regular mode leaves the mouse to the terminal, whose own selection
-works as usual.
+selection. Fullscreen also asks the terminal to report focus changes: losing
+focus ends a drag in progress and drops what it selected, while a finished
+selection stays. Regular mode leaves the mouse to the terminal, whose own
+selection works as usual.
 
 `/rename` opens a blank chat-name field. Enter saves the name and Esc cancels.
 You can also supply the name inline with `/rename NAME`. Use `/copy` to copy

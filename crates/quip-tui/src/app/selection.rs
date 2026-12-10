@@ -288,6 +288,24 @@ impl Selection {
         *self = Self::default();
     }
 
+    /// Pi's focus-out handling: a drag in progress ends and its selection goes, while a
+    /// selection already released stays. Returns whether the screen must redraw.
+    pub fn focus_lost(&mut self) -> bool {
+        let pressed = self.pressed;
+        let visible = pressed && self.bounds().is_some();
+        self.pressed = false;
+        self.dragged = false;
+        self.auto_scroll = None;
+        self.clicks = None;
+        if pressed {
+            self.anchor = None;
+            self.head = None;
+            self.unit = Unit::Char;
+            self.initial = None;
+        }
+        visible
+    }
+
     /// Pi's `updateSelectionAutoScroll`: a drag on the first transcript row scrolls up and one
     /// on the last row scrolls down, one row per interval while it stays there.
     fn hold_edge(&mut self, direction: isize, pointer: (u16, u16), now: Instant) {

@@ -3,8 +3,9 @@ use base64::Engine;
 use crossterm::{
     cursor::{Hide, MoveDown, MoveTo, MoveToColumn, MoveUp, Show},
     event::{
-        DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
-        KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+        DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
+        EnableFocusChange, EnableMouseCapture, KeyboardEnhancementFlags,
+        PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
     },
     execute, queue,
     style::{Attribute, Print, SetAttribute, SetStyle},
@@ -94,13 +95,16 @@ impl TerminalGuard {
         let mut keyboard = false;
         let setup = (|| -> io::Result<_> {
             let mut output = io::stdout();
+            // Like Pi's alternate screen, fullscreen also reports focus
+            // changes, so a drag the terminal loses ends there.
             if mode == TerminalMode::Fullscreen {
                 execute!(
                     output,
                     EnterAlternateScreen,
                     Clear(ClearType::All),
                     MoveTo(0, 0),
-                    EnableMouseCapture
+                    EnableMouseCapture,
+                    EnableFocusChange
                 )?;
             }
             enable_keyboard(&mut output)?;
@@ -133,7 +137,13 @@ impl TerminalGuard {
             self.keyboard = false;
         }
         self.mode = TerminalMode::Fullscreen;
-        execute!(output, EnterAlternateScreen, EnableMouseCapture, Hide)?;
+        execute!(
+            output,
+            EnterAlternateScreen,
+            EnableMouseCapture,
+            EnableFocusChange,
+            Hide
+        )?;
         enable_keyboard(&mut output)?;
         self.keyboard = true;
         self.terminal = Terminal::new(CrosstermBackend::new(output))?;
@@ -319,7 +329,12 @@ fn restore(mode: TerminalMode, keyboard: &mut bool) -> io::Result<()> {
         Ok(())
     };
     let alternate = if mode == TerminalMode::Fullscreen {
-        execute!(output, DisableMouseCapture, LeaveAlternateScreen)
+        execute!(
+            output,
+            DisableFocusChange,
+            DisableMouseCapture,
+            LeaveAlternateScreen
+        )
     } else {
         Ok(())
     };
