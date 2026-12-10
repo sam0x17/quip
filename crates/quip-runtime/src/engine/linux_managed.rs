@@ -1,7 +1,7 @@
 //! Bind the provisioned server and the verified GGUF pair to daemon execution.
 use super::{
     generations, linux_provision,
-    llama::{LlamaConfig, LlamaEngine, WeightPlacement},
+    llama::{LlamaConfig, LlamaEngine, LlamaError, WeightPlacement},
     llama_weights::{self, GgufTier, VerifiedWeights},
     omlx::ManagedInference,
 };
@@ -173,6 +173,20 @@ impl ManagedLlamaPlan {
         &self,
         paths: &RuntimePaths,
     ) -> RuntimeResult<(ExecutionConfig, LlamaEngine)> {
+        self.start_with(paths, LlamaEngine::start).await
+    }
+
+    /// [`Self::start`], with `launch` starting the router from its staged
+    /// configuration. One resolution sets both the router's `ctx-size` and
+    /// the limit the generation's chats are routed with.
+    async fn start_with<Started>(
+        &self,
+        paths: &RuntimePaths,
+        launch: impl FnOnce(LlamaConfig) -> Started,
+    ) -> RuntimeResult<(ExecutionConfig, LlamaEngine)>
+    where
+        Started: Future<Output = Result<LlamaEngine, LlamaError>>,
+    {
         if paths.state != self.state_dir || paths.config != self.config_dir {
             return Err(super::state_error(
                 "managed llama.cpp preflight belongs to a different state or config directory",
@@ -185,7 +199,7 @@ impl ManagedLlamaPlan {
         // The capacity profile follows the verified tier, as the launched
         // files do.
         let capacity = self.resolve_tier(&paths.state, weights.tier);
-        let engine = LlamaEngine::start(self.launch_config(
+        let engine = launch(self.launch_config(
             (environment.executable(), environment.library_directory()),
             &weights,
             &capacity,
@@ -424,14 +438,6 @@ mod tests {
             &private(root.path().join("automatic")),
             ManagedLlamaSettings::default(),
         );
-        let measure = |plan: &ManagedLlamaPlan, tokens| {
-            let profile = plan.capacity_target(plan.tier).unwrap().profile;
-            crate::capacity::write_receipt(
-                &plan.state_dir,
-                &crate::capacity::CapacityReceipt::new(profile, tokens, 1, "fixture probe"),
-            )
-            .unwrap();
-        };
 
         // Without a receipt, the shipped default context.
         assert_eq!(stage(&plan), "ctx-size = 32768\npredict = 4096");
@@ -448,6 +454,140 @@ mod tests {
         let (plan, _) = fixture_plan(&private(root.path().join("pinned")), pinned);
         measure(&plan, 184_320);
         assert_eq!(stage(&plan), "ctx-size = 184320\npredict = 1024");
+    }
+
+    /// Save a measurement of `tokens` for `plan`'s profile on this host.
+    fn measure(plan: &ManagedLlamaPlan, tokens: u64) {
+        let profile = plan.capacity_target(plan.tier).unwrap().profile;
+        crate::capacity::write_receipt(
+            &plan.state_dir,
+            &crate::capacity::CapacityReceipt::new(profile, tokens, 1, "fixture probe"),
+        )
+        .unwrap();
+    }
+
+    /// A start stages the router's `ctx-size` and routes chats with the
+    /// limit of one resolution: the shipped default without a measurement,
+    /// and a receipt saved since the last start at the next one. A start
+    /// that routed chats with another limit would let them overflow the
+    /// router's context instead of compacting.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn each_start_routes_chats_with_the_context_its_router_stages() {
+        use crate::{engine::controller::EngineRoutes, execution::GenerationCapacity};
+        let root = tempfile::tempdir().unwrap();
+        let (plan, _) = fixture_plan(
+            &private(root.path().join("plan")),
+            ManagedLlamaSettings::default(),
+        );
+        linux_provision::sparse_installed_fixture(&plan.state_dir.join(ENVIRONMENTS));
+        let paths = RuntimePaths::new(plan.state_dir.clone(), plan.config_dir.clone()).unwrap();
+        let mut starts = 0;
+        let mut start = async || {
+            starts += 1;
+            let runtime = private(root.path().join(format!("router-{starts}")));
+            let (mut config, mut engine) = plan
+                .start_with(&paths, |config| {
+                    super::super::llama::tests::linux::launch_fixture_router(config, runtime)
+                })
+                .await
+                .unwrap();
+            // Earlier generations are pruned once the router is healthy.
+            let generations: Vec<_> = std::fs::read_dir(paths.state.join("managed-llama"))
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .filter(|path| {
+                    path.file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .starts_with("generation-")
+                })
+                .collect();
+            assert_eq!(generations.len(), 1, "{generations:?}");
+            let preset = std::fs::read_to_string(generations[0].join("models.ini")).unwrap();
+            let staged = preset
+                .lines()
+                .filter(|line| line.starts_with("ctx-size") || line.starts_with("predict"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let capacity = std::sync::Arc::new(GenerationCapacity::new(&config));
+            let routes =
+                EngineRoutes::launched(config.managed_inference.take().unwrap(), capacity.clone());
+            let route = routes
+                .route_model(
+                    quip_types::SessionId::new(),
+                    None,
+                    false,
+                    plan.catalog.id,
+                    None,
+                )
+                .await
+                .unwrap();
+            engine.stop(false).await.unwrap();
+            (
+                staged,
+                capacity.capacity.limit,
+                route.context_limit,
+                route.context_tokens,
+            )
+        };
+
+        assert_eq!(
+            start().await,
+            (
+                "ctx-size = 32768\npredict = 4096".into(),
+                32_768,
+                Some(32_768),
+                Some(32_768)
+            )
+        );
+        measure(&plan, 184_320);
+        assert_eq!(
+            start().await,
+            (
+                "ctx-size = 184320\npredict = 23040".into(),
+                184_320,
+                Some(184_320),
+                Some(184_320)
+            )
+        );
+    }
+
+    /// While the engine is inhibited, chats, `/model` and the display
+    /// profile show the capacity its next start would stage.
+    #[tokio::test]
+    async fn an_inhibited_engine_shows_the_capacity_its_next_start_resolves() {
+        use super::super::controller::{EngineController, EnginePlan, INHIBITED, INTENT_FILE};
+        let root = tempfile::tempdir().unwrap();
+        let (plan, _) = fixture_plan(
+            &private(root.path().join("plan")),
+            ManagedLlamaSettings::default(),
+        );
+        measure(&plan, 184_320);
+        let paths = RuntimePaths::new(plan.state_dir.clone(), plan.config_dir.clone()).unwrap();
+        Directory::open(&paths.state)
+            .unwrap()
+            .unwrap()
+            .write(INTENT_FILE, INHIBITED, || Ok(()))
+            .unwrap();
+        let (controller, config) =
+            EngineController::initialize(&paths, Some(EnginePlan::Llama(plan)), None)
+                .await
+                .unwrap();
+        assert!(!controller.has_process());
+        let config = config.unwrap();
+        assert_eq!(config.capacity.limit, 184_320);
+        let routes = config.engine_routes.unwrap();
+        assert!(!routes.is_available());
+        let capacity = routes.capacity();
+        assert_eq!(
+            (
+                capacity.capacity.limit,
+                capacity.choices.effective(None),
+                capacity.display.context_tokens
+            ),
+            (184_320, 184_320, 184_320)
+        );
     }
 
     /// An RTX 4090 host with NVIDIA driver `driver`.
@@ -482,15 +622,7 @@ mod tests {
         let facts = std::sync::Arc::new(std::sync::Mutex::new(rtx_4090_host("595.91.07")));
         let reader = facts.clone();
         plan.host = std::sync::Arc::new(move || reader.lock().unwrap().clone());
-        let measure = |tokens| {
-            let profile = plan.capacity_target(plan.tier).unwrap().profile;
-            crate::capacity::write_receipt(
-                &plan.state_dir,
-                &crate::capacity::CapacityReceipt::new(profile, tokens, 1, "fixture probe"),
-            )
-            .unwrap();
-        };
-        measure(184_320);
+        measure(&plan, 184_320);
         assert_eq!(plan.resolve(&plan.state_dir).limit, 184_320);
 
         *facts.lock().unwrap() = rtx_4090_host("600.12.01");
@@ -502,7 +634,7 @@ mod tests {
              (host changed)"
         );
 
-        measure(180_224);
+        measure(&plan, 180_224);
         assert_eq!(plan.resolve(&plan.state_dir).limit, 180_224);
     }
 }

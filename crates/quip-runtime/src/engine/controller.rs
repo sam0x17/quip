@@ -20,8 +20,8 @@ use std::{
 };
 use tokio::sync::oneshot;
 
-const INTENT_FILE: &str = "inference-engine";
-const INHIBITED: &[u8] = b"inhibited-v1\n";
+pub(super) const INTENT_FILE: &str = "inference-engine";
+pub(super) const INHIBITED: &[u8] = b"inhibited-v1\n";
 const ENABLED: &[u8] = b"enabled-v1\n";
 
 pub(crate) struct EngineControl {
@@ -744,6 +744,55 @@ mod tests {
                 .unwrap();
             assert!(!routes.is_available());
             assert_eq!(routes.capacity().capacity.limit, 131_072);
+        }
+
+        /// While the engine is inhibited, chats, `/model` and the display
+        /// profile show the capacity its next start resolves, and
+        /// `quip engine start` stages it.
+        #[tokio::test]
+        async fn an_inhibited_engine_shows_and_then_starts_with_the_capacity_it_resolves() {
+            let (fixture, plan) = Fixture::new(None);
+            let paths = &fixture.paths;
+            fixture.measure(2, 262_144);
+            Directory::open(&paths.state)
+                .unwrap()
+                .unwrap()
+                .write(INTENT_FILE, INHIBITED, || Ok(()))
+                .unwrap();
+            let (mut controller, config) = EngineController::initialize(paths, Some(plan), None)
+                .await
+                .unwrap();
+            assert!(fixture.generations().is_empty());
+            let routes = config.unwrap().engine_routes.clone().unwrap();
+            assert!(!routes.is_available());
+            let capacity = routes.capacity();
+            assert_eq!(
+                (
+                    capacity.capacity.limit,
+                    capacity.capacity.instances,
+                    capacity.display.context_tokens
+                ),
+                (262_144, 2, 262_144)
+            );
+
+            let (status, generation) = fixture
+                .launch(async || {
+                    controller
+                        .command(paths, EngineCommand::Start)
+                        .await
+                        .unwrap()
+                })
+                .await;
+            assert!(!status.inhibited);
+            assert_eq!(staged(&generation).1, [262_144].into());
+            assert_eq!(
+                fixture.routed(&routes).await,
+                aliases(&["local-qwen4", "local-qwen4-2"])
+            );
+            controller
+                .command(paths, EngineCommand::Stop { force: false })
+                .await
+                .unwrap();
         }
 
         /// An M5 Max with 256 GiB whose GPU wired limit is `wired_limit_mb`.

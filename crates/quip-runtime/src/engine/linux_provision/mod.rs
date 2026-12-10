@@ -197,6 +197,46 @@ pub fn installed(root: &Path) -> Result<Option<LinuxEnvironment>, ProvisionError
     verify_receipt(&root, &Pins::load()?, &data).map(Some)
 }
 
+/// Stand sparse files of the pinned sizes in for a provisioned generation
+/// under `root` and publish its receipt, as provisioning would after
+/// extraction. Nothing in it can run.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn sparse_installed_fixture(root: &Path) -> LinuxEnvironment {
+    use std::os::unix::fs::OpenOptionsExt;
+    let pins = Pins::load().unwrap();
+    let directory = Directory::create(root).unwrap();
+    let id = CommandId::new();
+    let generation = root.join(format!("generation-{id}"));
+    for path in [&generation, &generation.join("app")] {
+        DirBuilder::new().mode(0o700).create(path).unwrap();
+    }
+    for member in pins.members() {
+        fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(if member.name == "llama-server" {
+                0o700
+            } else {
+                0o600
+            })
+            .open(generation.join("app").join(&member.name))
+            .unwrap()
+            .set_len(member.bytes)
+            .unwrap();
+    }
+    let (environment, files) = inspect(root, id, &pins).unwrap();
+    let receipt = serde_json::to_vec(&Receipt {
+        version: 1,
+        generation: id,
+        files,
+    })
+    .unwrap();
+    directory
+        .write(&receipt_name(), &receipt, || Ok(()))
+        .unwrap();
+    environment
+}
+
 fn verify_receipt(
     root: &Directory,
     pins: &Pins,

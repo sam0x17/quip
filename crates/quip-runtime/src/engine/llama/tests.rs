@@ -424,7 +424,7 @@ fn model_state_reads_a_failed_load_and_its_exit_code() {
 }
 
 #[cfg(target_os = "linux")]
-mod linux {
+pub(crate) mod linux {
     use super::*;
     use crate::engine::llama::fake_router::memory;
     use quip_types::EngineActivity;
@@ -438,6 +438,10 @@ mod linux {
         let Ok(port) = std::env::var("QUIP_TEST_LLAMA_FIXTURE_PORT") else {
             return;
         };
+        // The model the router serves, `local-qwen4` unless the launch names
+        // the catalog model as a managed plan does.
+        let model_id =
+            std::env::var("QUIP_TEST_LLAMA_FIXTURE_MODEL").unwrap_or_else(|_| "local-qwen4".into());
         let listener = TcpListener::bind(format!("127.0.0.1:{port}")).unwrap();
         let key = fs::read_to_string("api-key").unwrap();
         let expected = format!("Bearer {}", key.trim_end());
@@ -448,7 +452,7 @@ mod linux {
         let mut streams: Vec<TcpStream> = Vec::new();
         let publish = |streams: &mut Vec<TcpStream>, data: serde_json::Value| {
             let event = serde_json::json!({
-                "model": "local-qwen4",
+                "model": model_id,
                 "event": "status_change",
                 "data": data,
             });
@@ -496,7 +500,7 @@ mod linux {
             } else if method == "POST" && path == "/models/load" {
                 // Quip loads the model explicitly before dispatch.
                 let body: serde_json::Value = serde_json::from_slice(&payload).unwrap();
-                if body != serde_json::json!({"model": "local-qwen4"}) || state != "unloaded" {
+                if body != serde_json::json!({"model": model_id}) || state != "unloaded" {
                     ("400 Bad Request", "{}".into())
                 } else {
                     publish(
@@ -532,7 +536,7 @@ mod linux {
                 }
             } else if method == "POST" && path == "/models/unload" {
                 let body: serde_json::Value = serde_json::from_slice(&payload).unwrap();
-                if body != serde_json::json!({"model": "local-qwen4"}) {
+                if body != serde_json::json!({"model": model_id}) {
                     ("400 Bad Request", "{}".into())
                 } else if state == "loaded" || state == "sleeping" {
                     if let Some(mut child) = model.take() {
@@ -553,9 +557,10 @@ mod linux {
             } else if path == "/v1/models" {
                 (
                     "200 OK",
-                    serde_json::json!({"data": [{"id": "local-qwen4", "status": {"value": state}}]}).to_string(),
+                    serde_json::json!({"data": [{"id": model_id, "status": {"value": state}}]})
+                        .to_string(),
                 )
-            } else if path == "/metrics?model=local-qwen4&autoload=false" {
+            } else if path == format!("/metrics?model={model_id}&autoload=false") {
                 ("200 OK", fs::read_to_string("metrics").unwrap())
             } else {
                 ("404 Not Found", "{}".into())
@@ -574,17 +579,40 @@ mod linux {
     }
 
     async fn launch_router_on(config: LlamaConfig, device: Option<GpuDevice>) -> LlamaEngine {
+        write_fixture_router(&config);
+        LlamaEngine::launch(config, device).await.unwrap()
+    }
+
+    /// Replace `config`'s executable with a script that runs
+    /// [`router_fixture_child`] for `config`'s model on the port the engine
+    /// passes.
+    fn write_fixture_router(config: &LlamaConfig) {
+        let quote = |text: &str| format!("'{}'", text.replace('\'', "'\\''"));
         let runner = std::env::current_exe().unwrap();
         let wrapper = format!(
-            "#!/bin/sh\nwhile [ \"$#\" -gt 0 ]; do\n\
+            "#!/bin/sh\nexport QUIP_TEST_LLAMA_FIXTURE_MODEL={}\n\
+             while [ \"$#\" -gt 0 ]; do\n\
              if [ \"$1\" = --port ]; then export QUIP_TEST_LLAMA_FIXTURE_PORT=\"$2\"; fi\n\
-             shift\ndone\nexec '{}' --exact engine::llama::tests::linux::router_fixture_child\n",
-            runner.to_str().unwrap().replace('\'', "'\\''")
+             shift\ndone\nexec {} --exact engine::llama::tests::linux::router_fixture_child\n",
+            quote(&config.model_id),
+            quote(runner.to_str().unwrap()),
         );
         fs::write(&config.executable, wrapper).unwrap();
         fs::set_permissions(&config.executable, Permissions::from_mode(0o700)).unwrap();
+    }
 
-        LlamaEngine::launch(config, device).await.unwrap()
+    /// Start `config` on the fixture router without a GPU, as a managed
+    /// plan's launch would start `llama-server`. The router script goes into
+    /// `runtime`, a private directory, so the provisioned environment the
+    /// plan verifies stays unchanged.
+    pub(crate) async fn launch_fixture_router(
+        mut config: LlamaConfig,
+        runtime: PathBuf,
+    ) -> Result<LlamaEngine, LlamaError> {
+        config.executable = runtime.join("llama-server");
+        config.library_directory = runtime;
+        write_fixture_router(&config);
+        LlamaEngine::launch(config, None).await
     }
 
     #[tokio::test]
