@@ -16,7 +16,7 @@ use quip_agent::{
         fit::{fit_import, quip_capacity},
         import::{
             GOAL_CONTINUE_KIND, ImportOptions, ImportSource, MAX_INLINE_OUTPUT_BYTES,
-            PreparedForeign, prepare_claude, prepare_codex,
+            PreparedForeign, UNNAMED_TOOL, prepare_claude, prepare_codex,
         },
         plan::Plan,
     },
@@ -1454,12 +1454,13 @@ fn hostile_transcripts_import_without_panicking() {
         }
     }
     // Odd but valid shapes: a result before any call, calls with
-    // non-object input, and an output whose call never appears.
+    // non-object input or no name, and an output whose call never appears.
     let bytes = chain(vec![
         result("toolu_early", "early"),
         assistant(
             "msg_1",
-            json!([{"type": "tool_use", "id": "", "name": "Bash", "input": "not an object"}]),
+            json!([{"type": "tool_use", "id": "", "name": "Bash", "input": "not an object"},
+                   {"type": "tool_use", "id": "toolu_n", "name": "", "input": {}}]),
         ),
         result("", "empty id output"),
     ]);
@@ -1470,4 +1471,26 @@ fn hostile_transcripts_import_without_panicking() {
         prepared.issue_counts
     );
     assert_eq!(prepared.findings.lossy_arguments, 1);
+    let named = |prepared: &PreparedForeign| {
+        messages(prepared).iter().any(|message| {
+            message.content.iter().any(|block| {
+                matches!(block, ContentBlock::ToolCall { name, .. } if name == UNNAMED_TOOL)
+            })
+        })
+    };
+    assert!(named(&prepared));
+    let rollout = format!(
+        "{}\n{}\n",
+        json!({"type": "response_item", "payload": {"type": "function_call", "name": "",
+               "arguments": "{}", "call_id": "call_n"}}),
+        json!({"type": "response_item", "payload": {"type": "function_call_output",
+               "call_id": "call_n", "output": "ok"}}),
+    );
+    let prepared = import_codex(rollout.as_bytes());
+    assert!(
+        prepared.issue_counts.is_empty(),
+        "{:?}",
+        prepared.issue_counts
+    );
+    assert!(named(&prepared));
 }

@@ -52,6 +52,17 @@ pub const MAX_INLINE_OUTPUT_LINES: usize = 2_000;
 
 /// The `CustomMessage` kind of a Codex goal auto-continue.
 pub const GOAL_CONTINUE_KIND: &str = "codex.goal_continue";
+/// The name a recorded call without one gets: a call needs a name to be
+/// valid, and one invalid node would make the whole import read-only.
+pub const UNNAMED_TOOL: &str = "unnamed_tool";
+
+fn tool_name(name: &str) -> String {
+    if name.trim().is_empty() {
+        UNNAMED_TOOL.to_owned()
+    } else {
+        name.to_owned()
+    }
+}
 
 /// Where an import comes from, as the notices name it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -716,7 +727,7 @@ impl<'a> Builder<'a> {
                     };
                     content.push(ContentBlock::ToolCall {
                         call_id: id.clone(),
-                        name: name.clone(),
+                        name: tool_name(name),
                         arguments,
                     });
                 }
@@ -789,7 +800,7 @@ impl<'a> Builder<'a> {
         let arguments = redact_value(&arguments, self.options.secrets);
         let block = ContentBlock::ToolCall {
             call_id: call_id.to_owned(),
-            name: name.to_owned(),
+            name: tool_name(name),
             arguments,
         };
         self.assistant_blocks(vec![block], None, origin);

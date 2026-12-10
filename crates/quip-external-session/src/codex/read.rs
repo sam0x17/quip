@@ -919,9 +919,13 @@ fn convert(head: &Head<'_>, stats: &mut ReadStats) -> Option<ItemKind> {
         }),
         Class::Content => content(&payload, stats),
         Class::Mail => {
-            let text = text_of("content")
-                .filter(|text| !text.is_empty())
-                .unwrap_or_else(|| "[encrypted message]".to_owned());
+            let text = match text_of("content").filter(|text| !text.is_empty()) {
+                Some(text) => text,
+                None if payload.get("encrypted_content").is_some() => {
+                    "[encrypted message]".to_owned()
+                }
+                None => String::new(),
+            };
             Some(ItemKind::AgentMessage {
                 author: text_of("author").unwrap_or_default(),
                 text,
