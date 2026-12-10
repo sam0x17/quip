@@ -608,6 +608,23 @@ impl Fixture {
             .map(str::to_owned)
             .collect()
     }
+
+    /// Waits until the server has started `count` times and returns the
+    /// process IDs. The shell creates `starts` before it writes an ID to it,
+    /// so the file can exist while still empty.
+    async fn started(&self, count: usize) -> Vec<String> {
+        timeout(Duration::from_secs(5), async {
+            loop {
+                let pids = self.pids();
+                if pids.len() >= count {
+                    break pids;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the server started")
+    }
 }
 
 #[test]
@@ -1119,8 +1136,7 @@ async fn a_connect_still_running_at_a_reload_closes_what_it_opens() {
     let mut fixture = Fixture::new(&[("notes", LATE)]);
     let session = SessionId::new();
     fixture.control(session, CONNECT);
-    wait_for(&fixture.marker("starts")).await;
-    let pid = fixture.pids().remove(0);
+    let pid = fixture.started(1).await.remove(0);
     assert_eq!(fixture.servers.reload_chat(session), ChatReload::Restarted);
     fs::write(fixture.marker("go"), "").unwrap();
     timeout(Duration::from_secs(5), async {
