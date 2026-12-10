@@ -206,6 +206,90 @@ jobs:
                       raise SystemExit(f"{scope}: an ordinary build enables fault injection: {row}")
               print(f"{' '.join(scope)}: quip-types is built without fault-injection")
           PY
+      - name: Every Rust source file belongs to a target
+        run: |
+          # A file that no target or `mod` declaration loads is never compiled,
+          # so its tests stop running without an error. A merge that keeps a
+          # module's tests.rs but drops its `mod tests;` does this.
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          import re
+          import subprocess
+
+          metadata = json.loads(subprocess.check_output([
+              "cargo", "metadata", "--locked", "--no-deps", "--format-version", "1",
+          ], text=True))
+          members = set(metadata["workspace_members"])
+          path_attribute = re.compile(r'#\[\s*path\s*=\s*"([^"]+)"\s*\]')
+          declaration = re.compile(r'(?:pub(?:\([^)]*\))?\s+)?mod\s+(?:r#)?(\w+)\s*;')
+
+          def split_attributes(line):
+              """The #[...] attributes a line starts with, and the rest of it."""
+              attributes, rest = [], line.strip()
+              while rest.startswith("#["):
+                  depth = 0
+                  for end, character in enumerate(rest[1:], start=1):
+                      depth += {"[": 1, "]": -1}.get(character, 0)
+                      if depth == 0:
+                          break
+                  else:
+                      # The attribute continues on the next line.
+                      return attributes + [rest], ""
+                  attributes.append(rest[: end + 1])
+                  rest = rest[end + 1 :].strip()
+              return attributes, rest
+
+          def submodules(source, root):
+              """The files that the `mod name;` declarations of `source` load.
+
+              Quip declares out-of-line modules only at the start of a line and
+              never inside an inline module; a file loaded any other way is
+              reported, never missed.
+              """
+              # A crate root or mod.rs holds its modules beside it; another file
+              # in a directory named after it.
+              directory = source.parent if root or source.name == "mod.rs" else source.with_suffix("")
+              path = None
+              for line in source.read_text().splitlines():
+                  attributes, rest = split_attributes(line)
+                  for attribute in attributes:
+                      if match := path_attribute.fullmatch(attribute):
+                          path = match[1]
+                  if match := declaration.fullmatch(rest):
+                      if path is not None:
+                          # #[path] is relative to the declaring file's directory.
+                          yield source.parent / path
+                      else:
+                          yield directory / f"{match[1]}.rs"
+                          yield directory / match[1] / "mod.rs"
+                      path = None
+                  elif rest and not rest.startswith("//"):
+                      path = None
+
+          orphans = []
+          for package in metadata["packages"]:
+              if package["id"] not in members:
+                  continue
+              directory = Path(package["manifest_path"]).parent
+              pending = [(Path(t["src_path"]).resolve(), True) for t in package["targets"]]
+              reached = set()
+              while pending:
+                  source, root = pending.pop()
+                  if source in reached or not source.is_file():
+                      continue
+                  reached.add(source)
+                  pending.extend((child.resolve(), False) for child in submodules(source, root))
+              for folder in ("src", "tests", "benches", "examples"):
+                  for source in sorted((directory / folder).rglob("*.rs")):
+                      if source.resolve() not in reached:
+                          orphans.append(source.relative_to(metadata["workspace_root"]))
+          for orphan in orphans:
+              print(f"{orphan}: no target or mod declaration loads this file")
+          if orphans:
+              raise SystemExit(f"{len(orphans)} Rust source files are never compiled")
+          print("every Rust source file belongs to a target")
+          PY
       - name: Check package manifests and contents
         if: matrix.platform.runner == 'ubuntu-24.04' && matrix.toolchain == '1.100.0'
         run: |

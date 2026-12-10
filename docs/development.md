@@ -2349,6 +2349,10 @@ normal/build/development dependency boundary enforced. It also runs the
 enables it (see [Fault injection](#fault-injection)). On Linux it mounts a
 64 KiB tmpfs and checks that writing a Claude Code or Codex session file there
 reports the full file system and leaves nothing behind (`QUIP_TEST_TINY_FS`).
+It fails when a Rust file in a package's `src`, `tests`, `benches` or
+`examples` directory is loaded by no target and no `mod` declaration: such a
+file is never compiled, so a merge that keeps a module's `tests.rs` but drops
+its `mod tests;` would otherwise stop those tests without an error.
 Formatting,
 Clippy, and rustdoc use the development compiler. The small dependency and
 package inspectors use the hosted runner's Python 3 standard library.
