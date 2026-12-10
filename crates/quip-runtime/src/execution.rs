@@ -1030,7 +1030,6 @@ impl Supervisor {
             skill_catalog: None,
             permissions: Some(permissions),
             permission_ceiling: Some(Arc::new(move || coordination.settings().permissions)),
-            image_policy: self.image_policy(),
             coordinated,
             browser: self
                 .browsers
@@ -1038,6 +1037,7 @@ impl Supervisor {
                 .map(|browsers| browsers.session(run.session_id)),
             mcp,
             extensions,
+            image_policy: self.image_policy(),
             // Daemon retries stay off until retry settings are wired in.
             retry_policy: None,
             retry_clock: None,

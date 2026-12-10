@@ -187,12 +187,12 @@ pub struct Executor {
     pub permissions: Option<AgentPermissions>,
     /// Current global ceiling, sampled again immediately before tool dispatch.
     pub permission_ceiling: Option<Arc<dyn Fn() -> AgentPermissions + Send + Sync>>,
+    pub coordinated: Option<Arc<dyn CoordinatedTools>>,
     /// Whether to block images, sampled before each model request, so a
     /// changed setting applies to the next one, even within a turn. `true`
     /// sends each image as [`bridge::BLOCKED_IMAGE_TEXT`]. `None` uses
     /// `request_options.block_images`.
     pub image_policy: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
-    pub coordinated: Option<Arc<dyn CoordinatedTools>>,
     /// Sampled at each model failure, so a changed setting applies to the next
     /// one. `None` uses [`RetryPolicy::DISABLED`].
     pub retry_policy: Option<Arc<dyn Fn() -> RetryPolicy + Send + Sync>>,
