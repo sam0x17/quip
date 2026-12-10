@@ -15,9 +15,9 @@ use serde_json::{Value, json};
 
 /// What a refusal names as its cause. When several restrictions exclude a
 /// capability, the first in this order is named, so a refusal by `Settings`
-/// is always one that a settings change lifts. An agent-comms answer run
-/// comes before all of these (see [`answer_run_refusal`]), and a chat's own
-/// tool selection between `Assignment` and `Settings`.
+/// is always one that a settings change lifts. An agent-comms answer run's
+/// limits come before all of these, with their own refusal text, and a
+/// chat's own tool selection between `Assignment` and `Settings`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Cause {
     /// The session works in a read-only research workspace.
