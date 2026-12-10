@@ -43,7 +43,9 @@ pub fn identity(pid: u32) -> io::Result<Option<ProcessIdentity>> {
             boot_identity: current_boot()?,
             process_group: Some(pid),
         })),
-        Probe::Exited(_) | Probe::Zombie | Probe::Gone | Probe::Foreign => Ok(None),
+        Probe::Exited(_) | Probe::Gone => Ok(None),
+        #[cfg(target_os = "macos")]
+        Probe::Zombie | Probe::Foreign => Ok(None),
     }
 }
 
@@ -59,9 +61,13 @@ pub fn liveness(recorded: &ProcessIdentity) -> Liveness {
     };
     match probe(pid) {
         Ok(Probe::Live(start)) if start == recorded.start_identity => Liveness::Running,
-        Ok(Probe::Live(_) | Probe::Foreign) => Liveness::Reused,
+        Ok(Probe::Live(_)) => Liveness::Reused,
+        #[cfg(target_os = "macos")]
+        Ok(Probe::Foreign) => Liveness::Reused,
         Ok(Probe::Exited(start)) if start != recorded.start_identity => Liveness::Reused,
-        Ok(Probe::Exited(_) | Probe::Zombie | Probe::Gone) => Liveness::Exited,
+        Ok(Probe::Exited(_) | Probe::Gone) => Liveness::Exited,
+        #[cfg(target_os = "macos")]
+        Ok(Probe::Zombie) => Liveness::Exited,
         Err(error) => Liveness::Unknown(error.to_string()),
     }
 }
@@ -82,8 +88,11 @@ pub fn kill_group(recorded: &ProcessIdentity) -> io::Result<bool> {
     }
     let reserved = match probe(pid)? {
         Probe::Live(start) | Probe::Exited(start) => start == recorded.start_identity,
+        Probe::Gone => false,
+        #[cfg(target_os = "macos")]
         Probe::Zombie => true,
-        Probe::Gone | Probe::Foreign => false,
+        #[cfg(target_os = "macos")]
+        Probe::Foreign => false,
     };
     if !reserved {
         return Ok(false);
@@ -105,9 +114,14 @@ enum Probe {
     Live(String),
     /// An exited, unreaped process with this start identity.
     Exited(String),
-    /// An exited, unreaped process whose start identity is unavailable.
+    /// An exited, unreaped process whose start identity is unavailable:
+    /// Darwin has no process information for one. Linux reads a zombie's
+    /// start from its stat.
+    #[cfg(target_os = "macos")]
     Zombie,
-    /// A process another user owns.
+    /// A process another user owns, whose information Darwin withholds.
+    /// Linux reads another user's stat as it does its own.
+    #[cfg(target_os = "macos")]
     Foreign,
     /// No process.
     Gone,
