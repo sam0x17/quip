@@ -177,6 +177,9 @@ fn check_host(report: &mut Report) {
                     host.memory_bytes >> 30
                 ),
             ),
+            Err(provision::ProvisionError::Ineligible(ineligible)) => {
+                (Status::Notice, ineligible.summary())
+            }
             Err(error) => (Status::Notice, error.to_string()),
         }
     } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {

@@ -358,6 +358,15 @@ pub(crate) mod tests {
         }
     }
 
+    pub fn details(uuid: &str, mode: ComputeMode, mig: Option<bool>, display: bool) -> GpuDetails {
+        GpuDetails {
+            uuid: uuid.into(),
+            compute_mode: Some(mode),
+            mig_enabled: mig,
+            display_active: Some(display),
+        }
+    }
+
     #[test]
     fn device_rows_of_several_gpus_keep_unreadable_fields_as_unknown() {
         let output = format!(

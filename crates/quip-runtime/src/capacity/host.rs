@@ -9,7 +9,8 @@
 //! Facts that differ between processes or over time are read separately,
 //! as inputs to a budget: a process's cgroup memory limits, free memory,
 //! swap, pressure, I/O counters, page-cache residency and footprint, and the
-//! GPU inventory from `nvidia-smi`.
+//! GPU inventory from `nvidia-smi`. [`Eligibility`] checks the facts and the
+//! GPU inventory against each managed backend's requirements.
 
 mod command;
 pub mod eligibility;
@@ -18,7 +19,11 @@ pub mod linux;
 pub mod mac;
 
 pub use command::TOOL_TIMEOUT;
-pub use eligibility::{GpuRequirements, GpuShortfall, LLAMA_GPU};
+pub use eligibility::{
+    Eligibility, EligibilityOptions, GpuFound, GpuRequirements, GpuShortfall, GpuVerdict,
+    HostIneligible, LLAMA_GPU, LLAMA_SYSTEM_MEMORY_BYTES, Machine, OMLX_MACOS_MAJOR,
+    OMLX_UNIFIED_MEMORY_BYTES, Requirement, SelectedGpu,
+};
 pub use gpu::{GpuInventory, NvidiaSmi};
 pub use linux::{LinuxFacts, LinuxRoot};
 pub use mac::{MacFacts, MacSysctls};

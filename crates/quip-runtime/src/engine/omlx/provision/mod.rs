@@ -9,7 +9,10 @@ mod process;
 #[cfg(test)]
 mod tests;
 
-use crate::settings::{SettingsError, filesystem::Directory};
+use crate::{
+    capacity::host::{Eligibility, HostFacts, HostIneligible},
+    settings::{SettingsError, filesystem::Directory},
+};
 use pins::Pins;
 use quip_models::download::{
     DownloadCancellation, DownloadError, DownloadOptions, DownloadProgress, Downloader,
@@ -21,11 +24,10 @@ use std::{
     io,
     os::unix::fs::{DirBuilderExt, PermissionsExt},
     path::{Path, PathBuf},
-    process::{Command, ExitStatus},
+    process::ExitStatus,
 };
 
 const GIB: u64 = 1 << 30;
-const MINIMUM_MEMORY: u64 = 96 * GIB;
 const WORKING_SPACE: u64 = 5 * GIB;
 const LOCK: &str = "provision.lock";
 const RECEIPT_VERSION: u32 = 1;
@@ -33,10 +35,8 @@ const MAX_RECEIPT: usize = 4096;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ProvisionError {
-    #[error("the pinned oMLX environment needs native Apple Silicon and macOS 15 or newer")]
-    UnsupportedHost,
-    #[error("the pinned oMLX setup needs at least 96 GiB of unified memory")]
-    InsufficientMemory,
+    #[error(transparent)]
+    Ineligible(#[from] HostIneligible),
     #[error("oMLX provisioning needs {required} free bytes, found {available}")]
     InsufficientDisk { required: u64, available: u64 },
     #[error("another oMLX install owns this environment directory")]
@@ -99,39 +99,23 @@ struct Receipt {
     generation: CommandId,
 }
 
-/// Check the existing Mac profile's macOS and memory floor before downloading.
+/// Check the Mac profile's requirements before downloading: native Apple
+/// Silicon, macOS 15 or newer and 96 GiB of unified memory. The error lists
+/// every unmet requirement.
 pub fn probe_host() -> Result<MacOmlxHost, ProvisionError> {
-    if !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-        return Err(ProvisionError::UnsupportedHost);
-    }
-    let version = host_value("/usr/bin/sw_vers", &["-productVersion"])?;
-    let major = version
-        .split('.')
-        .next()
-        .and_then(|major| major.parse().ok());
-    let Some(macos_major @ 15..) = major else {
-        return Err(ProvisionError::UnsupportedHost);
-    };
-    let memory_bytes = host_value("/usr/sbin/sysctl", &["-n", "hw.memsize"])?
-        .parse()
-        .map_err(|_| ProvisionError::Invalid("could not read installed Apple Silicon memory"))?;
-    if memory_bytes < MINIMUM_MEMORY {
-        return Err(ProvisionError::InsufficientMemory);
-    }
-    Ok(MacOmlxHost {
-        macos_major,
-        memory_bytes,
-    })
-}
-
-fn host_value(program: &str, args: &[&str]) -> Result<String, ProvisionError> {
-    let output = Command::new(program).args(args).env_clear().output()?;
-    if !output.status.success() {
-        return Err(ProvisionError::Invalid(
+    let facts = HostFacts::detect();
+    Eligibility::omlx(&facts).into_result()?;
+    facts
+        .mac()
+        .and_then(|mac| {
+            Some(MacOmlxHost {
+                macos_major: mac.macos_major()?,
+                memory_bytes: mac.memory_bytes?,
+            })
+        })
+        .ok_or(ProvisionError::Invalid(
             "could not read this Mac's oMLX prerequisites",
-        ));
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+        ))
 }
 
 /// Digest of the pinned packages and compatibility patch in this build's

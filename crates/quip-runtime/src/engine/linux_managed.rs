@@ -7,6 +7,7 @@ use super::{
 };
 use crate::{
     ExecutionConfig, Result as RuntimeResult, RuntimePaths,
+    capacity::host::{Eligibility, EligibilityOptions, HostFacts, NvidiaSmi},
     settings::{
         ExecutionSettings, ManagedLlamaSettings, Settings, SettingsError, SettingsResult,
         filesystem::Directory,
@@ -155,30 +156,18 @@ impl ManagedLlamaPlan {
     }
 }
 
-/// Only the RTX 4090 Ada candidate is covered by the current qualification setup.
+/// Check the RTX 4090 qualification profile before downloads: x86_64 Linux,
+/// 60 GiB of system RAM and a qualified GPU. The error lists every unmet
+/// requirement with the required and found values.
 pub fn check_candidate_host() -> std::io::Result<()> {
-    use std::io::{Error, ErrorKind};
-    if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
-        return Err(Error::new(
-            ErrorKind::Unsupported,
-            "the managed CUDA candidate requires x86_64 Linux",
-        ));
-    }
-    let info = std::fs::read_to_string("/proc/meminfo")?;
-    let kib = info.lines().find_map(|line| {
-        line.strip_prefix("MemTotal:")?
-            .split_whitespace()
-            .next()?
-            .parse::<u64>()
-            .ok()
-    });
-    if !kib.is_some_and(|kib| kib >= 60 * 1024 * 1024) {
-        return Err(Error::new(
-            ErrorKind::Unsupported,
-            "the initial RTX 4090 qualification profile requires 60 GiB usable system RAM",
-        ));
-    }
-    super::llama::probe_llama_host().map_err(Error::other)
+    Eligibility::llama(
+        &HostFacts::detect(),
+        &NvidiaSmi::system(),
+        EligibilityOptions::default(),
+    )
+    .into_result()
+    .map(|_| ())
+    .map_err(|error| std::io::Error::new(std::io::ErrorKind::Unsupported, error))
 }
 
 #[cfg(test)]

@@ -91,15 +91,6 @@ struct Prepared {
     preset_digest: String,
 }
 
-/// Check the Linux CUDA profile before downloads or model setup. This performs
-/// only a bounded nvidia-smi query and never creates a CUDA context.
-pub fn probe_llama_host() -> Result<(), LlamaError> {
-    if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
-        return Err(LlamaError::UnsupportedPlatform);
-    }
-    gpu::NvidiaGpu::select().map(|_| ())
-}
-
 #[derive(Debug, thiserror::Error)]
 pub enum LlamaError {
     #[error("managed llama.cpp requires native x86_64 Linux")]

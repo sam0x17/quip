@@ -1,6 +1,23 @@
-//! What Quip's managed backends require of a host.
+//! Whether this host can run Quip's managed inference, with every unmet
+//! requirement named by its required and found values before any download.
+//!
+//! A host that is eligible but busy, such as one whose GPU another job is
+//! using, is not ineligible: admission waits for it instead.
 
-use super::gpu::{ComputeMode, GpuDetails, GpuDevice, driver_version};
+use super::{
+    HostFacts,
+    gpu::{ComputeMode, GpuDetails, GpuDevice, GpuInventory, driver_version},
+};
+use crate::capacity::grouped;
+use std::{fmt, io, path::PathBuf};
+
+const GIB: u64 = 1 << 30;
+/// The macOS floor of the pinned oMLX environment.
+pub const OMLX_MACOS_MAJOR: u16 = 15;
+/// The unified memory the resident 8-bit oMLX profile needs.
+pub const OMLX_UNIFIED_MEMORY_BYTES: u64 = 96 * GIB;
+/// The system RAM the RTX 4090 qualification profile needs.
+pub const LLAMA_SYSTEM_MEMORY_BYTES: u64 = 60 * GIB;
 
 /// The GPUs the pinned llama.cpp build can use.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -36,6 +53,14 @@ pub enum GpuShortfall {
     MigEnabled,
     /// Its compute mode allows no CUDA context.
     ComputeProhibited,
+}
+
+impl GpuShortfall {
+    /// Found only through the best-effort detail query, which the engine's
+    /// GPU selection does not read.
+    fn is_detail(self) -> bool {
+        matches!(self, Self::MigEnabled | Self::ComputeProhibited)
+    }
 }
 
 impl GpuRequirements {
@@ -88,4 +113,496 @@ impl GpuRequirements {
     pub fn qualifies(&self, device: &GpuDevice) -> bool {
         self.is_qualified_model(&device.name) && self.shortfalls(device, None).is_empty()
     }
+
+    /// Such as `an RTX 4090 (compute 8.9, at least 24,000 MiB, driver
+    /// 570.124.06 or newer)`, with the MIG and compute-mode requirements when
+    /// a device misses them.
+    fn describe(&self, shortfalls: &[GpuShortfall]) -> String {
+        let mut text = format!(
+            "{} (compute {}, at least {} MiB, driver {} or newer",
+            self.label,
+            self.compute_capabilities.join(" or "),
+            grouped(self.min_memory_mib),
+            self.min_driver
+        );
+        if shortfalls.contains(&GpuShortfall::MigEnabled) {
+            text.push_str(", MIG disabled");
+        }
+        if shortfalls.contains(&GpuShortfall::ComputeProhibited) {
+            text.push_str(", a compute mode that allows CUDA");
+        }
+        text.push(')');
+        text
+    }
 }
+
+/// Choices that change what counts as eligible.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EligibilityOptions {
+    /// Accept a GPU that meets every requirement but is not a qualified
+    /// model. The selected GPU is then marked unqualified, so measurements
+    /// made on it can say so.
+    pub allow_unqualified_gpu: bool,
+}
+
+/// How messages name the host.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Machine {
+    Mac,
+    Other,
+}
+
+/// The outcome of an eligibility check.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Eligibility {
+    pub machine: Machine,
+    /// Every requirement the host does not meet.
+    pub unmet: Vec<Requirement>,
+    /// The GPU managed llama.cpp would use.
+    pub gpu: Option<SelectedGpu>,
+    /// Facts worth stating that do not make the host ineligible.
+    pub notices: Vec<String>,
+}
+
+/// The GPU an eligible Linux host would use.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SelectedGpu {
+    pub device: GpuDevice,
+    pub details: Option<GpuDetails>,
+    /// It meets every requirement but is not a qualified model, and the
+    /// options allowed it.
+    pub unqualified: bool,
+}
+
+/// One unmet requirement with the required and found values.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Requirement {
+    /// The operating system and processor.
+    Platform { need: &'static str, found: String },
+    /// An x86_64 build of Quip running under Rosetta on Apple Silicon.
+    NativeBuild,
+    MacosVersion {
+        need_major: u16,
+        found: Option<String>,
+    },
+    UnifiedMemory {
+        need_bytes: u64,
+        found_bytes: Option<u64>,
+    },
+    SystemMemory {
+        need_bytes: u64,
+        found_bytes: Option<u64>,
+    },
+    Gpu {
+        need: GpuRequirements,
+        found: GpuFound,
+    },
+    Disk {
+        /// What needs the space, such as `Q3_K_M weights`.
+        purpose: String,
+        directory: PathBuf,
+        need_bytes: u64,
+        free_bytes: u64,
+    },
+}
+
+/// What a GPU requirement found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GpuFound {
+    /// The GPUs could not be listed, for this reason.
+    Unreadable(String),
+    /// Each listed GPU and what it lacks; empty when there is none.
+    Devices(Vec<GpuVerdict>),
+}
+
+/// One GPU and how it measures up.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GpuVerdict {
+    pub device: GpuDevice,
+    pub details: Option<GpuDetails>,
+    pub shortfalls: Vec<GpuShortfall>,
+    pub qualified_model: bool,
+}
+
+impl GpuVerdict {
+    fn eligible(&self) -> bool {
+        self.shortfalls.is_empty()
+    }
+
+    /// Such as `NVIDIA GeForce RTX 3080 (compute 8.6, 10,240 MiB, driver
+    /// 560.35.03)`.
+    fn describe(&self) -> String {
+        let device = &self.device;
+        let mut text = format!(
+            "{} (compute {}, {}, driver {}",
+            device.name,
+            device.compute_capability.as_deref().unwrap_or("unknown"),
+            device
+                .memory_total_mib
+                .map_or("memory unknown".to_owned(), |mib| format!(
+                    "{} MiB",
+                    grouped(mib)
+                )),
+            device.driver.as_deref().unwrap_or("unknown")
+        );
+        if self.shortfalls.contains(&GpuShortfall::MigEnabled) {
+            text.push_str(", MIG enabled");
+        }
+        if self.shortfalls.contains(&GpuShortfall::ComputeProhibited) {
+            text.push_str(", compute mode Prohibited");
+        }
+        text.push(')');
+        if self.eligible() && !self.qualified_model {
+            text.push_str(", which meets these requirements but is not a qualified model");
+        }
+        text
+    }
+}
+
+impl Requirement {
+    /// One line naming the requirement, the required value and the found one.
+    pub fn line(&self) -> String {
+        match self {
+            Self::Platform { need, found } => format!("Platform: need {need}; found {found}"),
+            Self::NativeBuild => "Quip build: need the arm64 build; found the x86_64 build \
+                                  running under Rosetta. Install the arm64 build of Quip"
+                .into(),
+            Self::MacosVersion { need_major, found } => format!(
+                "macOS: need {need_major} or newer; found {}",
+                found.as_deref().unwrap_or("an unknown version")
+            ),
+            Self::UnifiedMemory {
+                need_bytes,
+                found_bytes,
+            } => format!(
+                "Unified memory: need at least {} for the resident 8-bit profile; found {}",
+                gib(*need_bytes),
+                found_bytes.map_or("an unknown amount".into(), gib)
+            ),
+            Self::SystemMemory {
+                need_bytes,
+                found_bytes,
+            } => format!(
+                "System RAM: need at least {}; found {}",
+                gib(*need_bytes),
+                found_bytes.map_or("an unknown amount".into(), gib)
+            ),
+            Self::Gpu { need, found } => {
+                let (shortfalls, found): (Vec<GpuShortfall>, String) = match found {
+                    GpuFound::Unreadable(reason) => (Vec::new(), format!("none, because {reason}")),
+                    GpuFound::Devices(devices) if devices.is_empty() => {
+                        (Vec::new(), "no NVIDIA GPU".into())
+                    }
+                    GpuFound::Devices(devices) => (
+                        devices
+                            .iter()
+                            .flat_map(|device| device.shortfalls.iter().copied())
+                            .collect(),
+                        devices
+                            .iter()
+                            .map(GpuVerdict::describe)
+                            .collect::<Vec<_>>()
+                            .join("; "),
+                    ),
+                };
+                format!(
+                    "NVIDIA GPU: need {}; found {found}",
+                    need.describe(&shortfalls)
+                )
+            }
+            Self::Disk {
+                purpose,
+                directory,
+                need_bytes,
+                free_bytes,
+            } => format!(
+                "Disk: {purpose} need {} bytes in {}; {} free",
+                grouped(*need_bytes),
+                directory.display(),
+                grouped(*free_bytes)
+            ),
+        }
+    }
+}
+
+/// Whole GiB, or one decimal rounded down so a value just under a floor
+/// never prints as the floor.
+fn gib(bytes: u64) -> String {
+    if bytes.is_multiple_of(GIB) {
+        format!("{} GiB", bytes / GIB)
+    } else {
+        let tenths = u128::from(bytes) * 10 / u128::from(GIB);
+        format!("{}.{} GiB", tenths / 10, tenths % 10)
+    }
+}
+
+impl Eligibility {
+    /// Managed oMLX: native Apple Silicon, macOS 15 or newer and 96 GiB of
+    /// unified memory.
+    pub fn omlx(facts: &HostFacts) -> Self {
+        let mut unmet = Vec::new();
+        let mac = facts.mac();
+        if facts.os != "macos" {
+            unmet.push(Requirement::Platform {
+                need: "native Apple Silicon macOS",
+                found: format!("{} {}", facts.os, facts.arch),
+            });
+        } else if facts.arch != "aarch64" {
+            unmet.push(if mac.is_some_and(|mac| mac.translated) {
+                Requirement::NativeBuild
+            } else {
+                Requirement::Platform {
+                    need: "Apple Silicon",
+                    found: format!("an Intel Mac ({})", facts.arch),
+                }
+            });
+        }
+        if let Some(mac) = mac {
+            if !mac
+                .macos_major()
+                .is_some_and(|major| major >= OMLX_MACOS_MAJOR)
+            {
+                unmet.push(Requirement::MacosVersion {
+                    need_major: OMLX_MACOS_MAJOR,
+                    found: mac.os_version.clone(),
+                });
+            }
+            if !mac
+                .memory_bytes
+                .is_some_and(|bytes| bytes >= OMLX_UNIFIED_MEMORY_BYTES)
+            {
+                unmet.push(Requirement::UnifiedMemory {
+                    need_bytes: OMLX_UNIFIED_MEMORY_BYTES,
+                    found_bytes: mac.memory_bytes,
+                });
+            }
+        }
+        Self {
+            machine: if facts.os == "macos" {
+                Machine::Mac
+            } else {
+                Machine::Other
+            },
+            unmet,
+            gpu: None,
+            notices: Vec::new(),
+        }
+    }
+
+    /// Managed llama.cpp: x86_64 Linux, 60 GiB of system RAM and an NVIDIA
+    /// GPU that meets [`LLAMA_GPU`]. It checks the GPU the engine would use,
+    /// the qualified one with the lowest UUID, or with unqualified GPUs
+    /// allowed and none qualified, the lowest UUID that otherwise meets the
+    /// required fields.
+    pub fn llama(facts: &HostFacts, gpus: &dyn GpuInventory, options: EligibilityOptions) -> Self {
+        let mut eligibility = Self {
+            machine: Machine::Other,
+            unmet: Vec::new(),
+            gpu: None,
+            notices: Vec::new(),
+        };
+        if !(facts.os == "linux" && facts.arch == "x86_64") {
+            eligibility.unmet.push(Requirement::Platform {
+                need: "x86_64 Linux",
+                found: format!("{} {}", facts.os, facts.arch),
+            });
+        }
+        let Some(linux) = facts.linux() else {
+            return eligibility;
+        };
+        let memory = linux.memory_total_kib.map(|kib| kib.saturating_mul(1024));
+        if !memory.is_some_and(|bytes| bytes >= LLAMA_SYSTEM_MEMORY_BYTES) {
+            eligibility.unmet.push(Requirement::SystemMemory {
+                need_bytes: LLAMA_SYSTEM_MEMORY_BYTES,
+                found_bytes: memory,
+            });
+        }
+        eligibility.check_gpu(gpus, options);
+        eligibility
+    }
+
+    fn check_gpu(&mut self, gpus: &dyn GpuInventory, options: EligibilityOptions) {
+        let need = LLAMA_GPU;
+        let devices = match gpus.devices() {
+            Ok(devices) => devices,
+            Err(error) => {
+                let reason = if error.kind() == io::ErrorKind::NotFound {
+                    "nvidia-smi was not found; install the NVIDIA driver".to_owned()
+                } else {
+                    format!("nvidia-smi failed: {error}")
+                };
+                self.unmet.push(Requirement::Gpu {
+                    need,
+                    found: GpuFound::Unreadable(reason),
+                });
+                return;
+            }
+        };
+        let details = match gpus.details() {
+            Ok(details) => details,
+            Err(error) => {
+                if !devices.is_empty() {
+                    self.notices.push(format!(
+                        "Could not read the GPU's compute mode, MIG mode and display state \
+                         ({error}), so they were not checked."
+                    ));
+                }
+                Vec::new()
+            }
+        };
+        let verdicts: Vec<GpuVerdict> = devices
+            .into_iter()
+            .map(|device| {
+                let details = details
+                    .iter()
+                    .find(|details| details.uuid == device.uuid)
+                    .cloned();
+                GpuVerdict {
+                    shortfalls: need.shortfalls(&device, details.as_ref()),
+                    qualified_model: need.is_qualified_model(&device.name),
+                    device,
+                    details,
+                }
+            })
+            .collect();
+        // The engine selects from the required fields alone.
+        let lowest = |qualified: bool| {
+            verdicts
+                .iter()
+                .filter(|verdict| {
+                    verdict
+                        .shortfalls
+                        .iter()
+                        .all(|shortfall| shortfall.is_detail())
+                        && (verdict.qualified_model || !qualified)
+                })
+                .min_by(|a, b| a.device.uuid.cmp(&b.device.uuid))
+        };
+        let selected =
+            lowest(true).or_else(|| lowest(false).filter(|_| options.allow_unqualified_gpu));
+        let Some(selected) = selected else {
+            self.unmet.push(Requirement::Gpu {
+                need,
+                found: GpuFound::Devices(verdicts),
+            });
+            return;
+        };
+        if !selected.eligible() {
+            // Only the GPU the engine would use matters.
+            self.unmet.push(Requirement::Gpu {
+                need,
+                found: GpuFound::Devices(vec![selected.clone()]),
+            });
+            return;
+        }
+        let device = &selected.device;
+        if !selected.qualified_model {
+            self.notices.push(format!(
+                "The {} is not a qualified GPU. Quip uses it because unqualified GPUs are \
+                 allowed, and marks its measurements as unqualified.",
+                device.name
+            ));
+        }
+        if let Some(details) = &selected.details {
+            if details.compute_mode == Some(ComputeMode::ExclusiveProcess) {
+                self.notices.push(
+                    "The GPU is in Exclusive_Process compute mode, so Quip's llama.cpp worker \
+                     must be its only compute process."
+                        .into(),
+                );
+            }
+            if details.display_active == Some(true) {
+                self.notices.push(
+                    "The GPU drives a display, whose memory use varies and lowers the context \
+                     Quip can hold."
+                        .into(),
+                );
+            }
+        }
+        if verdicts.len() > 1 {
+            self.notices.push(format!(
+                "Quip uses one GPU, {}; multi-GPU instances are not supported yet.",
+                crate::capacity::HostFact::display_value("gpu.0.uuid", &device.uuid)
+            ));
+        }
+        self.gpu = Some(SelectedGpu {
+            device: selected.device.clone(),
+            details: selected.details.clone(),
+            unqualified: !selected.qualified_model,
+        });
+    }
+
+    /// Add a disk requirement: `purpose` needs `need_bytes` in `directory`,
+    /// which has `free_bytes`. Unmet only when the space is short.
+    pub fn require_disk(
+        &mut self,
+        purpose: impl Into<String>,
+        directory: impl Into<PathBuf>,
+        need_bytes: u64,
+        free_bytes: u64,
+    ) {
+        if free_bytes < need_bytes {
+            self.unmet.push(Requirement::Disk {
+                purpose: purpose.into(),
+                directory: directory.into(),
+                need_bytes,
+                free_bytes,
+            });
+        }
+    }
+
+    pub fn is_eligible(&self) -> bool {
+        self.unmet.is_empty()
+    }
+
+    /// The eligible outcome, or an error naming every unmet requirement.
+    pub fn into_result(self) -> Result<Self, HostIneligible> {
+        if self.is_eligible() {
+            Ok(self)
+        } else {
+            Err(HostIneligible {
+                machine: self.machine,
+                unmet: self.unmet,
+            })
+        }
+    }
+}
+
+/// The host does not meet one or more requirements. Its message lists each
+/// with the required and found values.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostIneligible {
+    pub machine: Machine,
+    pub unmet: Vec<Requirement>,
+}
+
+impl HostIneligible {
+    /// The unmet requirements on one line, for a status report.
+    pub fn summary(&self) -> String {
+        let lines: Vec<String> = self.unmet.iter().map(Requirement::line).collect();
+        format!("{}.", lines.join(". "))
+    }
+}
+
+impl fmt::Display for HostIneligible {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let machine = match self.machine {
+            Machine::Mac => "this Mac",
+            Machine::Other => "this machine",
+        };
+        writeln!(f, "Quip's managed inference cannot run on {machine}:")?;
+        for requirement in &self.unmet {
+            writeln!(f, "  - {}", requirement.line())?;
+        }
+        write!(
+            f,
+            "To use another inference server instead, set mode = \"external_qwen\" with `quip \
+             settings edit`."
+        )
+    }
+}
+
+impl std::error::Error for HostIneligible {}
+
+#[cfg(test)]
+mod tests;
