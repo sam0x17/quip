@@ -591,6 +591,64 @@ fn publishing_writes_named_files_and_refreshes_the_index() {
     );
 }
 
+/// `sample` with as many results as the full catalog (performance design
+/// 4.6 and 4.9) and a little more, every one compared with a baseline.
+fn full_catalog() -> Report {
+    let mut report = sample();
+    let samples: Vec<f64> = (0..30).map(|index| 100.0 + f64::from(index)).collect();
+    for index in 0..64 {
+        let mut micro = Measurement::from_samples(
+            format!("micro.projection/load_context_with_images/long-active-{index}"),
+            "ns",
+            &samples,
+            None,
+        );
+        micro.throughput = Some(Throughput {
+            unit: "bytes".into(),
+            per_iteration: 4_194_304,
+        });
+        report.results.push(micro);
+        let mut scenario = Measurement::from_samples(
+            format!("keystroke.streaming_tools_with_preview_40x12-{index}"),
+            "ms",
+            &samples,
+            Some(50.0),
+        );
+        scenario.breakdown.insert("first_frame_ms".into(), 61.5);
+        scenario.breakdown.insert("settled_ms".into(), 190.25);
+        report.results.push(scenario);
+    }
+    report.settle();
+    report.regressions = report
+        .results
+        .iter()
+        .map(|result| Regression {
+            id: result.id.clone(),
+            baseline: 123.456789,
+            value: result.value(),
+            tolerance_pct: Some(10.0),
+            status: RegressionStatus::Ok,
+        })
+        .collect();
+    report
+}
+
+#[test]
+fn a_full_catalog_report_publishes_with_room_to_spare() {
+    let report = full_catalog();
+    assert!(report.results.len() >= 128, "{}", report.results.len());
+    let size = report.to_json().unwrap().len() as u64;
+    assert!(
+        size <= MAX_SIDECAR_BYTES / 2,
+        "{size} bytes for {} results",
+        report.results.len()
+    );
+    let root = tempfile::tempdir().unwrap();
+    let published = publish(&report, &redactor(), &root.path().join("reports"), false).unwrap();
+    let problems = check_published(&published.sidecar, &redactor());
+    assert!(problems.is_empty(), "{problems:?}");
+}
+
 #[test]
 fn an_empty_index_says_so() {
     let root = tempfile::tempdir().unwrap();

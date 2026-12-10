@@ -30,9 +30,11 @@ pub const SCHEMA: &str = "quip-perf-report/1";
 /// Where a checkout keeps accepted baselines and published reports.
 pub const BASELINE_DIRECTORY: &str = "docs/performance/baselines";
 pub const REPORT_DIRECTORY: &str = "docs/performance/reports";
-/// The largest sidecar `--check` accepts: a published report holds summary
-/// statistics only, a few KB.
-pub const MAX_SIDECAR_BYTES: u64 = 64 * 1024;
+/// The largest sidecar `publish` writes and `--check` accepts. A sidecar
+/// holds summary statistics only, about 0.5 KB per result and 0.15 KB per
+/// regression: the full catalog of about 120 results, every one compared
+/// with a baseline, is about 80 KB.
+pub const MAX_SIDECAR_BYTES: u64 = 256 * 1024;
 /// The README markers between which the report index is generated.
 pub const INDEX_START: &str = "<!-- quip-perf:reports -->";
 pub const INDEX_END: &str = "<!-- /quip-perf:reports -->";

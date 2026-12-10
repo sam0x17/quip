@@ -156,7 +156,8 @@ and every failure and exits 0; the measuring commands are the gate.
   under the same name needs `--replace`.
 - `--check <PATH>...` checks published reports and baselines, and this file's
   index when given `docs/performance`, and exits 1 on any problem. A
-  publication must be named after its sidecar, at most 64 KiB, byte for byte
+  publication must be named after its sidecar, at most 256 KiB (a full run
+  with every result compared is about 80 KB), byte for byte
   what `quip-perf` writes, already redacted, and its Markdown must be the
   sidecar's rendering.
 
