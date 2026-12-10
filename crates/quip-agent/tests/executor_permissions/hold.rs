@@ -284,6 +284,10 @@ async fn a_call_that_finds_the_settings_unreadable_as_it_starts_is_refused_with_
         format!("{outcome:?}").contains(&executor::settings_unreadable(KEYS)),
         "{outcome:?}"
     );
+    assert_eq!(
+        outcome.structured_content["permission_denied"],
+        json!({"capability": "file_read", "source": "settings_unreadable"})
+    );
 }
 
 #[tokio::test]

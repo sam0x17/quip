@@ -2,12 +2,12 @@ use crate::{
     Result, RuntimeError, SettingsError, SettingsStore,
     settings::{AgentTables, AgentsRead},
 };
-use quip_agent::executor::{BrowserFuture, BrowserTools, settings_unreadable};
+use quip_agent::executor::{BrowserFuture, BrowserTools, Cause, permission_refusal};
 use quip_tools::{
     ToolError, ToolResult,
     native::{Cancellation, ToolContext, browser::LightpandaSession},
 };
-use quip_types::{SessionId, ToolDefinition};
+use quip_types::{AgentCapability, SessionId, ToolDefinition};
 use serde_json::Value;
 use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Duration};
 use tokio::{
@@ -153,12 +153,23 @@ impl Shared {
         }
     }
 
-    fn refusal(&self) -> Option<std::result::Result<ToolResult, ToolError>> {
-        match self.switch() {
-            Ok(true) => None,
-            Ok(false) => Some(refusal("Lightpanda is disabled in global settings.")),
-            Err(keys) => Some(refusal(settings_unreadable(&keys))),
-        }
+    /// The refusal of a call to `name` while the settings forbid it: the
+    /// switch is off, the agent permissions turn browser tools off, or the
+    /// agent tables cannot be read.
+    fn refusal(&self, name: &str) -> Option<std::result::Result<ToolResult, ToolError>> {
+        let cause = match self.settings.load_agents() {
+            AgentsRead::Ready { tables, .. } if tables.lightpanda != Some(true) => {
+                return Some(refusal("Lightpanda is disabled in global settings."));
+            }
+            AgentsRead::Ready { tables, .. } if !self.allows(tables) => Cause::Settings,
+            AgentsRead::Ready { .. } | AgentsRead::Missing => return None,
+            AgentsRead::Held(keys) => Cause::SettingsUnreadable(keys),
+        };
+        Some(Ok(permission_refusal(
+            name,
+            AgentCapability::Browser,
+            &cause,
+        )))
     }
 }
 
@@ -202,7 +213,7 @@ impl BrowserTools for SessionBrowser {
         cancellation: &'a Cancellation,
     ) -> BrowserFuture<'a, std::result::Result<ToolResult, ToolError>> {
         Box::pin(async move {
-            if let Some(refused) = self.shared.refusal() {
+            if let Some(refused) = self.shared.refusal(name) {
                 return refused;
             }
             let mut open = tokio::select! {
@@ -210,7 +221,7 @@ impl BrowserTools for SessionBrowser {
                 _ = cancellation.cancelled() => return refusal("Lightpanda was cancelled before dispatch."),
                 open = self.browser.lock() => open,
             };
-            if let Some(refused) = self.shared.refusal() {
+            if let Some(refused) = self.shared.refusal(name) {
                 return refused;
             }
             if open.is_none() {
@@ -231,7 +242,10 @@ impl BrowserTools for SessionBrowser {
             {
                 Ok(result) => Ok(result),
                 Err(error) if admitted => Err(ToolError::Uncertain(error.to_string())),
-                Err(error) => refusal(error.to_string()),
+                Err(error) => self
+                    .shared
+                    .refusal(name)
+                    .unwrap_or_else(|| refusal(error.to_string())),
             }
         })
     }

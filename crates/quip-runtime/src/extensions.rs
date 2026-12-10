@@ -15,7 +15,9 @@ use crate::{
     Result, RuntimeError, SettingsError, SettingsStore,
     settings::{AgentsRead, ExtensionSettings, ExtensionsSettings},
 };
-use quip_agent::executor::{ExternalToolFuture, ExternalTools, settings_unreadable};
+use quip_agent::executor::{
+    Cause, ExternalToolFuture, ExternalTools, permission_refusal, settings_unreadable,
+};
 use quip_tools::{
     ToolError, ToolResult,
     extension::split_tool_name,
@@ -25,8 +27,8 @@ use quip_tools::{
     },
 };
 use quip_types::{
-    ExtensionCommandInfo, ExtensionCommandList, ExtensionCommandOutcome, ExtensionPanel,
-    ExtensionStatus, RunLease, SessionId, ToolDefinition,
+    AgentCapability, ExtensionCommandInfo, ExtensionCommandList, ExtensionCommandOutcome,
+    ExtensionPanel, ExtensionStatus, RunLease, SessionId, ToolDefinition,
 };
 use serde_json::Value;
 use std::{
@@ -900,10 +902,21 @@ impl ChatScope {
         };
         let extension = match self.access(extension_name) {
             Access::Allowed(extension) => extension,
-            Access::Held(keys) => return refusal(settings_unreadable(&keys)),
-            Access::Restricted | Access::Unavailable => {
-                return refusal("Extension is disabled in global settings.");
+            Access::Held(keys) => {
+                return Ok(permission_refusal(
+                    name,
+                    AgentCapability::FullAccess,
+                    &Cause::SettingsUnreadable(keys),
+                ));
             }
+            Access::Restricted => {
+                return Ok(permission_refusal(
+                    name,
+                    AgentCapability::FullAccess,
+                    &Cause::Settings,
+                ));
+            }
+            Access::Unavailable => return refusal("Extension is disabled in global settings."),
         };
         let Some(slot) = self.existing_slot(extension_name) else {
             return refusal(NOT_ADVERTISED);

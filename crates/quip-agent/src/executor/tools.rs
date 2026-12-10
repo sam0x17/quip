@@ -1,4 +1,5 @@
 use super::coordinated::{ModelTool, preserve_wait_marker, refusal, wait_registered};
+use super::refusal::Dispatch;
 use super::*;
 
 #[derive(Default)]
@@ -121,15 +122,17 @@ impl Executor {
         // observed result (or finds that the runtime already fenced its lease).
         let worker = tokio::task::spawn_blocking(move || {
             handle.block_on(async move {
-                let permitted = owner
-                    .current_permissions()
-                    .map(|permissions| owner.tool_permitted(&name, permissions));
-                let result = if let Err(keys) = &permitted {
-                    Err(ToolError::Refused(settings_unreadable(keys)))
-                } else if permitted == Ok(false) {
-                    Err(ToolError::Refused(format!(
-                        "Tool {name} exceeds this agent's permissions."
-                    )))
+                let refused = match owner.dispatch_check(&name) {
+                    Dispatch::Run => None,
+                    Dispatch::Refuse(result) => Some(result),
+                    Dispatch::Hold { capability, keys } => Some(permission_refusal(
+                        &name,
+                        capability,
+                        &Cause::SettingsUnreadable(keys),
+                    )),
+                };
+                let result = if let Some(refused) = refused {
+                    Ok(refused)
                 } else if let Some(model_tool) = ModelTool::named(&name) {
                     owner
                         .coordinated_call(

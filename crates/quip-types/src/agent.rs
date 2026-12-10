@@ -55,6 +55,57 @@ impl AgentPermissions {
     }
 }
 
+/// One thing the agent permissions allow or not, as a refusal names it.
+/// Serialized as its [`key`](Self::key).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentCapability {
+    FileRead,
+    FileWrite,
+    /// The shell flag alone. Running a command also needs `FileWrite`.
+    Shell,
+    Browser,
+    Spawn,
+    /// MCP and extension tools, which need every permission.
+    FullAccess,
+}
+
+impl AgentCapability {
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::FileRead => "file_read",
+            Self::FileWrite => "file_write",
+            Self::Shell => "shell",
+            Self::Browser => "browser",
+            Self::Spawn => "spawn",
+            Self::FullAccess => "full_access",
+        }
+    }
+
+    /// What the capability lets an agent use, in a sentence's words.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::FileRead => "reading files",
+            Self::FileWrite => "file writes",
+            Self::Shell => "shell commands",
+            Self::Browser => "browser tools",
+            Self::Spawn => "sub-agents",
+            Self::FullAccess => "MCP and extension tools",
+        }
+    }
+
+    pub fn allowed_by(self, permissions: AgentPermissions) -> bool {
+        match self {
+            Self::FileRead => permissions.files >= AgentFileAccess::Read,
+            Self::FileWrite => permissions.files == AgentFileAccess::ReadWrite,
+            Self::Shell => permissions.shell,
+            Self::Browser => permissions.browser,
+            Self::Spawn => permissions.spawn,
+            Self::FullAccess => permissions == AgentPermissions::FULL,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum AgentWorkspace {

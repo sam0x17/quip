@@ -447,6 +447,7 @@ impl Fixture {
             mcp: None,
             extensions: None,
             permissions: None,
+            research_workspace: false,
             permission_ceiling: None,
             coordinated: None,
         };

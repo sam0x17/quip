@@ -898,6 +898,9 @@ impl Supervisor {
         let permissions = child
             .as_ref()
             .map_or(AgentPermissions::FULL, |child| child.permissions);
+        let research_workspace = child
+            .as_ref()
+            .is_some_and(|child| child.workspace == AgentWorkspace::Research);
         let coordination = self.coordination.clone();
         // A coordinated child's durable mailbox and worktree belong to a persistent chat.
         let coordinated = ephemeral
@@ -939,6 +942,7 @@ impl Supervisor {
             observer: Some(previews.begin(lease)),
             skill_catalog: None,
             permissions: Some(permissions),
+            research_workspace,
             permission_ceiling: Some(Arc::new(move || coordination.ceiling())),
             coordinated,
             browser: self

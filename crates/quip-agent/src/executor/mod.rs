@@ -9,6 +9,7 @@ mod mail;
 mod model;
 mod output;
 mod preview;
+mod refusal;
 mod skills;
 mod tools;
 
@@ -29,6 +30,7 @@ pub use preview::{
     MAX_PREVIEW_TOOLS, PREVIEW_ARGUMENT_BYTES, PREVIEW_TEXT_BYTES, PREVIEW_THINKING_BYTES,
     TurnObserver,
 };
+pub use refusal::{Cause, permission_refusal};
 use tools::pending_calls;
 
 use crate::{
@@ -176,6 +178,9 @@ pub struct Executor {
     pub extensions: Option<Arc<dyn ExternalTools>>,
     /// Durable upper bound assigned to this chat.
     pub permissions: Option<AgentPermissions>,
+    /// The chat works in a read-only research workspace, which bounds it
+    /// within `RESEARCH` and is named as the cause of what that refuses.
+    pub research_workspace: bool,
     /// Current global ceiling, sampled again before each model request and
     /// immediately before each tool dispatch. While it is held, the turn
     /// waits without an inference slot until it is ready again.

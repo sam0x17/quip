@@ -443,17 +443,22 @@ fn advertised(request: &Value, name: &str) -> bool {
         .any(|tool| tool["function"]["name"] == name)
 }
 
-async fn assert_refused(client: &mut Client, run: RunId, name: &str) {
+/// `name` was refused before it started, for `source`, which excluded
+/// `capability`.
+async fn assert_refused(
+    client: &mut Client,
+    run: RunId,
+    name: &str,
+    (capability, source): (&str, &str),
+) {
     let tools = invocations(client, run).await;
     let tool = tools.iter().find(|tool| tool.name == name).unwrap();
     assert_eq!(tool.state, ToolState::Settled, "{tool:?}");
     let outcome = tool.outcome.as_ref().unwrap();
-    assert!(outcome.is_error, "{outcome:?}");
-    assert!(
-        outcome.content.iter().any(|part| matches!(
-            part,
-            ContentBlock::Text { text } if text.contains("permissions")
-        )),
+    assert!(outcome.is_error && outcome.not_started(), "{outcome:?}");
+    assert_eq!(
+        outcome.structured_content["permission_denied"],
+        json!({"capability": capability, "source": source}),
         "{outcome:?}"
     );
 }
@@ -482,7 +487,7 @@ async fn settings_revoke_an_advertised_write_and_resume_restores_access() {
 
     let (pending_reply, restricted) = request(&provider).await;
     assert_research_tools(&restricted);
-    assert_refused(&mut client, run.id, "write").await;
+    assert_refused(&mut client, run.id, "write", ("file_write", "settings")).await;
     assert!(!fixture.cwd.join("output.txt").exists());
     let shell = UserShellRequest {
         id: CommandId::new(),
@@ -611,7 +616,7 @@ async fn live_spawn_limits_and_workspace_preserve_a_childs_permission_ceiling() 
     let (mut call, restricted) = request(&provider).await;
     assert!(!advertised(&restricted, "read"));
     assert!(!restricted["messages"].to_string().contains(secret));
-    assert_refused(&mut client, run.id, "read").await;
+    assert_refused(&mut client, run.id, "read", ("file_read", "settings")).await;
     update_agents(&store, |agents| agents.permissions = AgentPermissions::FULL);
     reply(
         &mut call,
@@ -624,7 +629,7 @@ async fn live_spawn_limits_and_workspace_preserve_a_childs_permission_ceiling() 
     .await;
     let (mut call, restored) = request(&provider).await;
     assert_research_tools(&restored);
-    assert_refused(&mut client, run.id, "write").await;
+    assert_refused(&mut client, run.id, "write", ("file_write", "workspace")).await;
     assert!(!fixture.cwd.join("child.txt").exists());
     say(&mut call, "Finished.").await;
     child_at(&mut client, child.id, AgentState::Complete).await;

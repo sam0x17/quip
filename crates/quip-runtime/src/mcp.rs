@@ -2,7 +2,7 @@ use crate::{
     Result, RuntimeError, SettingsError, SettingsStore,
     settings::{AgentsRead, McpServerSettings},
 };
-use quip_agent::executor::{ExternalToolFuture, ExternalTools, settings_unreadable};
+use quip_agent::executor::{Cause, ExternalToolFuture, ExternalTools, permission_refusal};
 use quip_tools::{
     ToolError, ToolResult,
     native::{
@@ -10,7 +10,9 @@ use quip_tools::{
         mcp::{McpEndpoint, McpSession},
     },
 };
-use quip_types::{McpServerStatus, RunLease, SessionId, ToolDefinition};
+use quip_types::{
+    AgentCapability, AgentPermissions, McpServerStatus, RunLease, SessionId, ToolDefinition,
+};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, HashMap, hash_map::Entry},
@@ -422,10 +424,23 @@ impl ExternalTools for TurnTools {
             else {
                 return refusal("Unknown MCP tool.");
             };
-            if self.agents_from_settings
-                && let AgentsRead::Held(keys) = self.settings.load_agents()
-            {
-                return refusal(settings_unreadable(&keys));
+            if self.agents_from_settings {
+                let cause = match self.settings.load_agents() {
+                    AgentsRead::Held(keys) => Some(Cause::SettingsUnreadable(keys)),
+                    AgentsRead::Ready { tables, .. }
+                        if tables.agents.permissions != AgentPermissions::FULL =>
+                    {
+                        Some(Cause::Settings)
+                    }
+                    AgentsRead::Ready { .. } | AgentsRead::Missing => None,
+                };
+                if let Some(cause) = cause {
+                    return Ok(permission_refusal(
+                        name,
+                        AgentCapability::FullAccess,
+                        &cause,
+                    ));
+                }
             }
             if !load_servers(&self.settings)
                 .is_ok_and(|servers| servers.get(server).is_some_and(McpServerSettings::enabled))

@@ -4,9 +4,9 @@ use super::{
 };
 use quip_tools::native::Cancellation;
 use quip_types::{
-    AgentFileAccess, AgentId, AgentPermissions, AgentSendArgs, AgentSpawnArgs, AgentWait,
-    AgentWorkspaceChange, AgentWorkspaceChangeKind, RunLease, SystemPatch, ToolDefinition,
-    ToolInvocation, ToolInvocationId,
+    AgentId, AgentPermissions, AgentSendArgs, AgentSpawnArgs, AgentWait, AgentWorkspaceChange,
+    AgentWorkspaceChangeKind, RunLease, SystemPatch, ToolDefinition, ToolInvocation,
+    ToolInvocationId,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -320,12 +320,12 @@ impl Executor {
                     ..
                 },
             ) => Ok(Some(
-                self.permissions
+                self.cap()
                     .unwrap_or(AgentPermissions::FULL)
                     .intersect(ceiling),
             )),
             Some(super::Ceiling::Held { keys }) => Err(keys),
-            None => Ok(self.permissions),
+            None => Ok(self.cap()),
         }
     }
 
@@ -338,29 +338,14 @@ impl Executor {
         }
     }
 
+    /// Whether `permissions` let this chat offer `name`. `None` permits
+    /// everything.
     pub(super) fn tool_permitted(&self, name: &str, permissions: Option<AgentPermissions>) -> bool {
         let Some(permissions) = permissions else {
             return true;
         };
-        match name {
-            "read" | "grep" | "find" | "ls" | "load_skill" => {
-                permissions.files >= AgentFileAccess::Read
-            }
-            "write" | "edit" => permissions.files == AgentFileAccess::ReadWrite,
-            "bash" | "git_integrate" | "git_worktree" => {
-                permissions.shell && permissions.files == AgentFileAccess::ReadWrite
-            }
-            "agent_spawn" | "agent_follow_up" => permissions.spawn,
-            _ if ModelTool::named(name).is_some() => true,
-            _ if super::browser::is_browser_tool(name) => permissions.browser,
-            _ if super::browser::is_mcp_tool(name) => {
-                self.mcp.is_some() && permissions == AgentPermissions::FULL
-            }
-            _ if super::browser::is_extension_tool(name) => {
-                self.extensions.is_some() && permissions == AgentPermissions::FULL
-            }
-            _ => false,
-        }
+        self.needs(name)
+            .is_some_and(|needs| needs.iter().all(|need| need.allowed_by(permissions)))
     }
 
     pub(super) fn tool_scope_patch(

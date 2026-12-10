@@ -307,7 +307,11 @@ async fn restricted_chat_never_starts_an_enabled_external_server() {
         assert!(!has_tool(&first));
         reply(&mut stream, &tool("refused", NOTE_TOOL, json!({}))).await;
         let (mut stream, second) = request(&provider).await;
-        assert!(model_saw(&second, "exceeds this agent's permissions"));
+        assert!(model_saw(
+            &second,
+            "MCP tools need full agent permissions in Quip settings. The user can turn them on \
+             with /permissions full."
+        ));
         reply(
             &mut stream,
             &(delta(json!({"content":"Done."}), json!("stop")) + "data: [DONE]\n\n"),
