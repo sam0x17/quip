@@ -1,6 +1,7 @@
 //! Claude Code session files: `<config>/projects/<slug>/<sessionId>.jsonl`.
 
 pub mod discover;
+pub mod read;
 pub mod summary;
 
 use std::{
@@ -12,6 +13,23 @@ use unicode_normalization::UnicodeNormalization;
 /// Claude Code keeps slugs up to this length as they are. Longer slugs are cut
 /// to this length and given a runtime-specific hash suffix.
 pub const MAX_SLUG_LEN: usize = 200;
+
+/// User text that starts with these is Claude Code harness text, such as a
+/// slash-command expansion or a reminder, not a request.
+pub const HARNESS_PREFIXES: [&str; 4] = [
+    "<command-name>",
+    "<command-message>",
+    "<local-command-stdout>",
+    "<system-reminder>",
+];
+
+/// Whether user text is harness text rather than something the user typed.
+pub fn is_harness_text(text: &str) -> bool {
+    let text = text.trim_start();
+    HARNESS_PREFIXES
+        .iter()
+        .any(|prefix| text.starts_with(prefix))
+}
 
 /// `<config dir>/projects`.
 pub fn projects_root(config_dir: &Path) -> PathBuf {

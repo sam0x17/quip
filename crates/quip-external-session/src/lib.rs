@@ -11,9 +11,11 @@
 mod civil;
 pub mod claude;
 pub mod codex;
+mod de;
+pub mod lines;
 pub mod scan;
 
-pub use civil::LocalDateTime;
+pub use civil::{LocalDateTime, parse_rfc3339_ms};
 
 use std::path::{Path, PathBuf};
 

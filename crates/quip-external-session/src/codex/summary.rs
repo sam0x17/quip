@@ -6,6 +6,7 @@
 
 use super::{is_injected, request_text};
 use crate::{
+    de::lenient,
     one_line,
     scan::{ScanLimits, ScanStats, TAIL_BYTES, read_first_line, scan_file},
 };
@@ -147,25 +148,6 @@ impl Source {
             Self::Tagged(map) => map.into_keys().next(),
         }
     }
-}
-
-/// Deserializes `T`, or `None` when the value has another shape, so one odd
-/// field never hides the rest of a line.
-fn lenient<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-    T: Deserialize<'de>,
-{
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum Lenient<T> {
-        Value(T),
-        Other(serde::de::IgnoredAny),
-    }
-    Ok(match Lenient::<T>::deserialize(deserializer)? {
-        Lenient::Value(value) => Some(value),
-        Lenient::Other(_) => None,
-    })
 }
 
 /// Summarizes head lines (in order) then tail lines (in order).
