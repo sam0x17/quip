@@ -6,8 +6,8 @@ use quip_agent::{
     compaction::CompactionPolicy,
 };
 use quip_bench::synth::{
-    self, CwdRef, DEFAULT_SEED, Event, MAX_WINDOW_IMAGES, MemorySink, Profile, SseScriptSink,
-    TAIL_NODES, max_window_image_bytes, tail_marker,
+    self, CwdRef, DEFAULT_SEED, Event, MAX_WINDOW_IMAGES, MODEL_CONTEXT_TOKENS, MemorySink,
+    Profile, SseScriptSink, TAIL_NODES, max_window_image_bytes, tail_marker,
 };
 use quip_models::vision::ImageDimensions;
 use quip_store::{BlobStore, validate_record_size};
@@ -17,8 +17,8 @@ use std::collections::{HashMap, HashSet};
 
 /// Changes to the generator or to payload serialization change these on
 /// purpose; bump `SYNTH_VERSION` with them.
-const TINY_DIGEST: &str = "694d3ca7ba4be796d986a9f5b9cb0b07c5fd51235e7839513d21953e53ade009";
-const TAIL_DIGEST: &str = "f9eb1b8e3b415ac565e724601cdfbd4c0a93e73d6a340badfcd6cb7d864a8d29";
+const TINY_DIGEST: &str = "59d0f5c55b3a1ae0970d2092c62566d1f4278f276f3ae7ee793fc0447f13c53d";
+const TAIL_DIGEST: &str = "9dc2e241554d755f8d5ea25fc4edc893fdcd45c3e678cf173a5a05eb9b11ece2";
 
 fn memory(profile: Profile) -> (synth::Summary, MemorySink) {
     let mut sink = MemorySink::new();
@@ -252,6 +252,78 @@ fn checkpointed_profiles_keep_the_active_window_bounded() {
             .map(|node| synth::context_tokens(&node.payload))
             .sum::<u64>()
     });
+}
+
+/// Checks that each assistant message reports the window before it as its
+/// prompt, up to the model's window. The tail's messages count the system
+/// patch and the tail so far, so the tail stays the same in every profile.
+/// Returns the largest prompt reported before the tail.
+fn check_usage(profile: Profile) -> u64 {
+    let (summary, sink) = memory(profile);
+    let path = sink.path(summary.target.session_id);
+    let position: HashMap<_, _> = path
+        .iter()
+        .enumerate()
+        .map(|(index, node)| (node.id, index))
+        .collect();
+    let tokens = |nodes: &[&ConversationNode]| -> u64 {
+        nodes
+            .iter()
+            .map(|node| synth::context_tokens(&node.payload))
+            .sum()
+    };
+    let system = tokens(&path[..1]);
+    let tail = if profile.has_tail() {
+        path.len() - TAIL_NODES
+    } else {
+        path.len()
+    };
+    let mut window = 0;
+    let mut largest = 0;
+    for (index, node) in path.iter().enumerate() {
+        if index == tail {
+            window = system;
+        }
+        let usage = match &node.payload {
+            NodePayload::Message(message) => message.usage.as_ref(),
+            NodePayload::InterruptedAssistant { usage, .. } => usage.as_ref(),
+            _ => None,
+        };
+        if let Some(usage) = usage {
+            assert_eq!(
+                usage.input,
+                window.min(MODEL_CONTEXT_TOKENS),
+                "{profile}: node {index}"
+            );
+            if index < tail {
+                largest = largest.max(usage.input);
+            }
+        }
+        if let NodePayload::Compaction { first_kept, .. } = &node.payload {
+            let first_kept = position[&first_kept.expect("a checkpoint keeps recent turns")];
+            window =
+                system + synth::context_tokens(&node.payload) + tokens(&path[first_kept..index]);
+        } else {
+            window += synth::context_tokens(&node.payload);
+        }
+    }
+    largest
+}
+
+#[test]
+fn usage_reports_the_active_window() {
+    check_usage(Profile::Tiny);
+    check_usage(Profile::Tail);
+    assert!(check_usage(Profile::Small) > 50_000);
+    assert!(check_usage(Profile::Medium) < 180_000);
+    assert!(check_usage(Profile::Long) < 200_000);
+    // A footer reading the last prefix answer shows most of a 1M window.
+    assert!(check_usage(Profile::LongActive) > 800_000);
+    assert!(check_usage(Profile::Xl) < 200_000);
+    assert_eq!(
+        check_usage(Profile::Active(2_000_000)),
+        MODEL_CONTEXT_TOKENS
+    );
 }
 
 fn images(node: &ConversationNode) -> Vec<&quip_types::BlobRef> {

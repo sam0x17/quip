@@ -46,7 +46,7 @@ use sha2::{Digest, Sha256};
 use std::{fmt, str::FromStr};
 
 /// Changes whenever generated content changes on purpose.
-pub const SYNTH_VERSION: u32 = 2;
+pub const SYNTH_VERSION: u32 = 3;
 /// Seed of the tail every history profile ends with.
 pub const TAIL_SEED: u64 = 0x5eed_7a11;
 /// Nodes in the shared tail: more than the terminal's 200-node window and
@@ -62,6 +62,9 @@ pub const TAIL_IMAGE_CAP: usize = 2;
 pub const TINY_NODES: usize = 120;
 /// The default seed of every profile.
 pub const DEFAULT_SEED: u64 = 1;
+/// The context window of the synthetic model, the one `long-active` is sized
+/// for. No assistant message reports a larger prompt.
+pub const MODEL_CONTEXT_TOKENS: u64 = 1_048_576;
 
 /// 75% of the request's total image budget.
 pub fn max_window_image_bytes() -> u64 {

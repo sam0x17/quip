@@ -1,7 +1,7 @@
 //! One session's history: a prefix of turns and an optional shared tail.
 
 use super::{
-    MAX_WINDOW_IMAGES, TAIL_IMAGE_CAP, TAIL_NODES, TAIL_TOKENS,
+    MAX_WINDOW_IMAGES, MODEL_CONTEXT_TOKENS, TAIL_IMAGE_CAP, TAIL_NODES, TAIL_TOKENS,
     clock::IdClock,
     context_tokens,
     corpus::{self, Extras},
@@ -138,7 +138,10 @@ pub(crate) struct Tail {
 
 /// Generates the nodes of a tail with placeholder session and branch IDs and
 /// no parent for its first node. Nothing in it depends on the session it is
-/// attached to, so every profile carries the same bytes.
+/// attached to, so every profile carries the same bytes. Its assistant
+/// messages report prompts of the system patch and the tail so far, which is
+/// exact for the `tail` profile and understates the window after a longer
+/// prefix.
 pub(crate) fn tail(plan: &TailPlan) -> Tail {
     let base = SplitMix64::new(plan.seed);
     let mut segment = Segment::new(
@@ -150,6 +153,7 @@ pub(crate) fn tail(plan: &TailPlan) -> Tail {
         TAIL_IMAGE_CAP,
         Checkpoints::None,
     );
+    segment.usage_base = context_tokens(&NodePayload::SystemPatch(initial_patch()));
     let mut events = Vec::new();
     segment
         .run_nodes(
@@ -318,6 +322,9 @@ struct Segment {
     tokens: u64,
     /// Tokens of the active context window.
     context: u64,
+    /// Window tokens before the segment's first node that assistant
+    /// messages count in their prompts.
+    usage_base: u64,
     system_tokens: u64,
     window_images: Vec<(usize, u64)>,
     window_cuts: Vec<Cut>,
@@ -350,6 +357,7 @@ impl Segment {
             nodes: 0,
             tokens: 0,
             context: 0,
+            usage_base: 0,
             system_tokens: 0,
             window_images: Vec::new(),
             window_cuts: Vec::new(),
@@ -789,6 +797,8 @@ impl Segment {
         }
     }
 
+    /// What a model would report for a message: its prompt is the active
+    /// window so far, up to the model's window.
     fn usage(&self, turn: &Turn, content: &[ContentBlock]) -> TokenUsage {
         let payload = NodePayload::Message(Message {
             role: Role::Assistant,
@@ -798,7 +808,7 @@ impl Segment {
             usage: None,
         });
         TokenUsage {
-            input: self.tokens + turn.tokens,
+            input: (self.usage_base + self.context + turn.context).min(MODEL_CONTEXT_TOKENS),
             output: node_tokens(&payload),
             cache_read: 0,
             cache_write: 0,

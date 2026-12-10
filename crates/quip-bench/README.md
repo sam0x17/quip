@@ -34,6 +34,13 @@ Nominal tokens are UTF-8 bytes divided by four, rounded up; tool-call
 arguments count by their serialized bytes, blobs by their full length and
 images by `ImageTokenProfile::Qwen4Conservative` at 512x512.
 
+Each assistant message reports the active window before it as its prompt
+(`usage.input`), up to the synthetic model's 1,048,576-token window, and its
+own nominal tokens as output. The tail is the same in every profile, so its
+messages count only the system patch and the tail so far. That is exact for
+`tail`, but after a longer prefix the footer's context share on a screen that
+shows only the tail reflects the tail alone.
+
 | Profile | Nominal tokens | Shape |
 | --- | --- | --- |
 | `tail` | 25,601 | The system patch and the shared 320-node tail (25,000 tokens) |
