@@ -177,17 +177,19 @@ impl Coordination {
                     AgentWorkspace::Worktree { .. } => AgentWorkspaceChoice::Worktree,
                 })
         });
-        let ceiling = self
+        // The parent's stored cap, which is full access under a root chat.
+        // The settings stay out of the child's record: they apply to every
+        // agent live, so a later widening reaches the child too.
+        let cap = self
             .registered(parent)
             .await
             .map_err(tool_error)?
-            .map_or(settings.permissions, |record| {
-                record.permissions.intersect(settings.permissions)
-            });
+            .map_or(AgentPermissions::FULL, |record| record.permissions);
+        let ceiling = cap.intersect(settings.permissions);
         let limit = if workspace_choice == AgentWorkspaceChoice::Research {
-            ceiling.intersect(AgentPermissions::RESEARCH)
+            cap.intersect(AgentPermissions::RESEARCH)
         } else {
-            ceiling
+            cap
         };
         let permissions = args
             .permissions

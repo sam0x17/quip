@@ -1,9 +1,14 @@
 //! A change to the agent permissions in settings reaches the next model
-//! request of a running turn or goal, including one queued for the only
-//! inference slot while another chat uses it.
+//! request of a running turn, goal or child, including one queued for the
+//! only inference slot while another chat uses it.
 use super::*;
 use quip_runtime::{
     CredentialMode, ExecutionSettings, ExternalQwenSettings, Settings, SettingsStore,
+};
+
+const NO_SHELL: AgentPermissions = AgentPermissions {
+    shell: false,
+    ..AgentPermissions::FULL
 };
 
 fn saved(fixture: &Fixture, endpoint: String, permissions: AgentPermissions) -> SettingsStore {
@@ -292,6 +297,82 @@ async fn a_widening_while_a_goal_attempt_is_queued_reaches_its_first_request() {
     assert_eq!(
         finished_run(&mut client, busy_run.id).await.state,
         RunState::Completed
+    );
+    daemon.stop().await;
+}
+
+/// A child started while the settings deny the shell stores only its
+/// parent's cap, as does the grandchild it starts, so the user's widening
+/// reaches the child's running turn and the grandchild's first request.
+#[tokio::test]
+async fn a_widening_reaches_children_started_under_narrower_settings() {
+    const GRANDCHILD: &str = "Run the fixture checks again.";
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let store = saved(&fixture, endpoint, NO_SHELL);
+    let (daemon, mut client) = start(&fixture, &store).await;
+    let parent = fixture.session(&mut client).await;
+    let spawn = AgentControlRequest {
+        id: CommandId::new(),
+        session_id: parent.id,
+        command: AgentUserCommand::Spawn(Box::new(AgentSpawnArgs {
+            objective: "Run the fixture checks.".into(),
+            model: None,
+            name: None,
+            permissions: None,
+            workspace: Some(AgentWorkspaceChoice::Shared),
+        })),
+    };
+    let ServerResult::AgentCommand(receipt) =
+        ask(&mut client, ClientAction::AgentCommand(Box::new(spawn))).await
+    else {
+        panic!("expected a spawn receipt");
+    };
+    let AgentCommandResult::Agent(child) = receipt.result else {
+        panic!("expected a child");
+    };
+    assert_eq!(child.permissions, AgentPermissions::FULL);
+    let (mut call, first) = request(&listener).await;
+    assert!(advertised(&first, "write") && !advertised(&first, "bash"));
+    reply(
+        &mut call,
+        &tool(
+            "grandchild",
+            "agent_spawn",
+            json!({"objective": GRANDCHILD, "workspace": "shared"}),
+        ),
+    )
+    .await;
+    let (mut call, second) = request(&listener).await;
+    assert!(!advertised(&second, "bash"));
+    let ServerResult::Agents(grandchildren) = ask(
+        &mut client,
+        ClientAction::ListAgents {
+            parent_id: child.id,
+            after: None,
+            limit: 10,
+        },
+    )
+    .await
+    else {
+        panic!("expected the child's children");
+    };
+    let [grandchild] = grandchildren.as_slice() else {
+        panic!("expected one grandchild: {grandchildren:?}");
+    };
+    assert_eq!(grandchild.permissions, AgentPermissions::FULL);
+
+    set_permissions(&store, AgentPermissions::FULL);
+    reply(&mut call, &tool("look", "ls", json!({}))).await;
+    let (mut call, third) = request(&listener).await;
+    assert!(advertised(&third, "bash"), "the child's running turn");
+    say(&mut call, "Checked.").await;
+    // Both write the shared directory, so the grandchild runs after it.
+    let (_call, fourth) = request(&listener).await;
+    assert!(fourth.to_string().contains(GRANDCHILD));
+    assert!(
+        advertised(&fourth, "bash"),
+        "the grandchild's first request"
     );
     daemon.stop().await;
 }

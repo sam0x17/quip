@@ -258,6 +258,48 @@ fn managed_registration_is_atomic_lazy_and_replays_the_pinned_child() {
 }
 
 #[test]
+fn a_child_is_bounded_by_its_parent_and_not_by_the_settings_ceiling() {
+    fn full(parent: SessionId) -> AgentRequest {
+        let mut request = child_request(parent);
+        let AgentCommand::Spawn(spec) = &mut request.command else {
+            panic!("expected spawn");
+        };
+        spec.permissions = AgentPermissions::FULL;
+        spec.workspace = AgentWorkspace::Shared;
+        request
+    }
+    fn started(fixture: &mut Fixture, request: &AgentRequest) -> AgentRecord {
+        let outcome = fixture
+            .operation(AgentActor::User, request)
+            .unwrap()
+            .outcome;
+        let AgentCommandResult::Agent(agent) = outcome.result else {
+            panic!("expected agent receipt");
+        };
+        *agent
+    }
+    let mut fixture = Fixture::new();
+    // Settings without the shell, which the runtime applies live.
+    fixture.policy.root_permissions.shell = false;
+    let root = fixture.root;
+    let child = started(&mut fixture, &full(root));
+    assert_eq!(child.permissions, AgentPermissions::FULL);
+    let grandchild = started(&mut fixture, &full(child.id));
+    assert_eq!(grandchild.permissions, AgentPermissions::FULL);
+    // A research parent's cap still bounds its children.
+    let research = fixture.spawn(root);
+    assert!(matches!(
+        fixture.operation(AgentActor::User, &full(research.id)),
+        Err(StoreError::Invalid(_))
+    ));
+    fixture.policy.root_permissions.spawn = false;
+    assert!(matches!(
+        fixture.operation(AgentActor::User, &child_request(root)),
+        Err(StoreError::Invalid(_))
+    ));
+}
+
+#[test]
 fn active_children_respect_fan_out_depth_and_inherited_permissions() {
     let mut fixture = Fixture::new();
     fixture.policy.max_fan_out = NonZeroU16::new(1).unwrap();

@@ -242,10 +242,13 @@ Use `--install-path` to choose a different entry. Queued updates remember that p
 
 ### Agent permissions
 
-Agents have full access by default: file reads and writes, shell commands, the
-browser and sub-agents. Narrow it under **Agent permissions and coordination**
-in `/settings` or in `[agents.permissions]` in `~/.quip/settings.toml`. A
-change needs no restart and applies to running chats and goals. Quip checks
+Agents have full access by default: file reads and writes, shell commands,
+sub-agents and, once Lightpanda is set up (below), the browser. Narrow it
+under **Agent permissions and coordination** in `/settings` or in
+`[agents.permissions]` in `~/.quip/settings.toml`. A change needs no restart
+and applies to running chats, goals and sub-agents. A sub-agent stores only
+the limits its parent or a research workspace gave it, so widening the
+settings also reaches sub-agents started while they were narrower. Quip checks
 the permissions when each tool call starts and again before each model
 request, so the model's next request lists only the tools they allow. That
 includes a request that was already waiting for an inference slot, a
