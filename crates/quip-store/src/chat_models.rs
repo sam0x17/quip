@@ -51,6 +51,33 @@ pub(super) fn copy(c: &Connection, source: SessionId, target: SessionId) -> Resu
     Ok(())
 }
 
+/// A spawned child runs on its parent's selected model (EP §7.5), with the
+/// parent's thinking, effort and context ceiling for that model. Model
+/// cycling stays the parent's.
+pub(super) fn inherit(c: &Connection, parent: SessionId, child: SessionId) -> Result<()> {
+    let parent = load(c, parent)?;
+    let context_by_model = parent
+        .model
+        .as_ref()
+        .and_then(|model| Some((model.clone(), *parent.context_by_model.get(model)?)))
+        .into_iter()
+        .collect();
+    let preferences = ChatModelPreferences {
+        revision: 0,
+        model: parent.model,
+        thinking: parent.thinking,
+        context_tokens: parent.context_tokens,
+        scoped_models: Vec::new(),
+        scoped_thinking: Default::default(),
+        effort: parent.effort,
+        context_by_model,
+    };
+    if preferences != ChatModelPreferences::default() {
+        write(c, child, &preferences)?;
+    }
+    Ok(())
+}
+
 fn load(c: &Connection, id: SessionId) -> Result<ChatModelPreferences> {
     if schema::version(c)? < schema::CHAT_MODELS_SCHEMA_VERSION {
         return Ok(ChatModelPreferences::default());

@@ -1507,6 +1507,12 @@ max_concurrent_requests = 4
   edits next. A credential added to the settings during a run is redacted
   from then on. Full raw output saved as a blob is kept as captured; reading
   it back goes through the same redaction.
+- **Children.** A child that `agent_spawn` starts without naming a model
+  runs on its parent's selected model, with the parent's thinking, effort
+  and ceiling for it, written as the child's own model settings when it is
+  registered. Naming the daemon's model runs the child on that model. The
+  agent record's `model` stays the daemon's model string, which the
+  scheduler checks at claim; the child-models design replaces both.
 - **Goals.** `quip goal create`, `queue`, `replace` and `status` print
   "Goal runs on Claude claude-opus-5-5 (metered API usage)" on standard error
   when the chat's model is a metered or gateway-billed external model.

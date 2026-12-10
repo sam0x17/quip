@@ -258,6 +258,92 @@ fn managed_registration_is_atomic_lazy_and_replays_the_pinned_child() {
 }
 
 #[test]
+fn a_spawned_child_runs_on_its_parents_selected_model() {
+    let mut fixture = Fixture::new();
+    // A parent with no selection leaves its child on the first listed model.
+    let first = fixture.spawn(fixture.root);
+    assert_eq!(
+        fixture.store.chat_model_preferences(first.id).unwrap(),
+        ChatModelPreferences::default()
+    );
+    let opus = "claude/claude-opus-5-5";
+    fixture
+        .store
+        .set_chat_model_preferences(
+            fixture.root,
+            ChatModelPreferences {
+                revision: 0,
+                model: Some(opus.into()),
+                thinking: Some(ReasoningLevel::Low),
+                context_tokens: Some(32_768),
+                scoped_models: vec![opus.into(), "fixture-qwen".into()],
+                scoped_thinking: [("fixture-qwen".into(), PiThinkingLevel::High)].into(),
+                effort: Some("max".into()),
+                context_by_model: [
+                    (opus.into(), 1_000_000),
+                    ("claude/claude-haiku-4-5".into(), 200_000),
+                ]
+                .into(),
+            },
+            3,
+        )
+        .unwrap();
+    let child = fixture.spawn(fixture.root);
+    let inherited = ChatModelPreferences {
+        revision: 0,
+        model: Some(opus.into()),
+        thinking: Some(ReasoningLevel::Low),
+        context_tokens: Some(32_768),
+        scoped_models: Vec::new(),
+        scoped_thinking: Default::default(),
+        effort: Some("max".into()),
+        context_by_model: [(opus.into(), 1_000_000)].into(),
+    };
+    assert_eq!(
+        fixture.store.chat_model_preferences(child.id).unwrap(),
+        inherited
+    );
+    // The scheduler's claim check still reads the daemon's model (CM 3.5).
+    assert_eq!(child.model, fixture.policy.model);
+    // A grandchild inherits through its parent, and a replayed spawn writes
+    // nothing new.
+    let grandchild = fixture.spawn(child.id);
+    assert_eq!(
+        fixture.store.chat_model_preferences(grandchild.id).unwrap(),
+        inherited
+    );
+    // A child that names the daemon's model runs on it.
+    let mut named = child_request(fixture.root);
+    let AgentCommand::Spawn(spec) = &mut named.command else {
+        unreachable!()
+    };
+    spec.model = Some(fixture.policy.model.clone());
+    let named_id = spec.id;
+    fixture.operation(AgentActor::User, &named).unwrap();
+    assert_eq!(
+        fixture.store.chat_model_preferences(named_id).unwrap(),
+        ChatModelPreferences::default()
+    );
+    // The parent's later change does not move a running child.
+    let parent = fixture.store.chat_model_preferences(fixture.root).unwrap();
+    fixture
+        .store
+        .set_chat_model_preferences(
+            fixture.root,
+            ChatModelPreferences {
+                model: Some("fixture-qwen".into()),
+                ..parent
+            },
+            4,
+        )
+        .unwrap();
+    assert_eq!(
+        fixture.store.chat_model_preferences(child.id).unwrap(),
+        inherited
+    );
+}
+
+#[test]
 fn active_children_respect_fan_out_depth_and_inherited_permissions() {
     let mut fixture = Fixture::new();
     fixture.policy.max_fan_out = NonZeroU16::new(1).unwrap();

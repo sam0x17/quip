@@ -558,3 +558,86 @@ async fn turning_claude_off_stops_a_running_turn_at_its_next_request() {
     assert!(journaled.contains("fixture notes"), "{journaled}");
     daemon.stop().await;
 }
+
+#[tokio::test]
+async fn a_child_spawned_on_claude_runs_on_claude() {
+    let (_listener, endpoint) = listener().await;
+    let claude = FakeAnthropic::start().await;
+    let fixture = Fixture::new();
+    let mut config = local_config(&endpoint);
+    config.providers.claude.enabled = quip_runtime::settings::ProviderEnabled::On;
+    let (daemon, mut client) = fixture.start_config(Some(config)).await;
+    let parent = fixture
+        .session_with_environment(
+            &mut client,
+            environment(
+                &home(&fixture, "parent home"),
+                &[
+                    ("ANTHROPIC_BASE_URL", &claude.base_url()),
+                    ("ANTHROPIC_AUTH_TOKEN", SNAPSHOT_TOKEN),
+                ],
+            ),
+        )
+        .await;
+    let initial = state(&mut client, parent.id).await;
+    let chosen = change(&mut client, &initial, ChatModelChange::Model(OPUS.into()))
+        .await
+        .unwrap();
+    change(
+        &mut client,
+        &chosen,
+        ChatModelChange::Effort(Some("low".into())),
+    )
+    .await
+    .unwrap();
+    claude.push(anthropic::tool_use(
+        "claude-opus-5-5",
+        "toolu_spawn",
+        "agent_spawn",
+        json!({"objective": "Find the fixture value", "workspace": "research"}),
+    ));
+    // The parent's next reply, the child's and any wake all end in text,
+    // in whatever order they arrive.
+    for _ in 0..4 {
+        claude.push(anthropic::text("claude-opus-5-5", "Done."));
+    }
+    let run = turn(&mut client, &parent, "delegate the search").await;
+    finished_run(&mut client, run.id).await;
+    let ServerResult::Agents(children) = ask(
+        &mut client,
+        ClientAction::ListAgents {
+            parent_id: parent.id,
+            after: None,
+            limit: 10,
+        },
+    )
+    .await
+    else {
+        panic!("expected the spawned child");
+    };
+    let [child] = children.as_slice() else {
+        panic!("expected one child, got {children:?}");
+    };
+    let child_models = state(&mut client, child.id).await;
+    assert_eq!(child_models.preferences.model.as_deref(), Some(OPUS));
+    assert_eq!(child_models.preferences.effort.as_deref(), Some("low"));
+    assert_eq!(child_models.display.model, OPUS);
+    // The child's own request goes to Claude with the parent's effort, and
+    // nothing reaches the local model.
+    let delegated = bounded(async {
+        loop {
+            if let Some(request) = claude.requests().into_iter().find(|request| {
+                request.path() == "/v1/messages"
+                    && request.text().contains("Find the fixture value")
+                    && !request.text().contains("delegate the search")
+            }) {
+                return request.json();
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    assert_eq!(delegated["model"], "claude-opus-5-5");
+    assert_eq!(delegated["output_config"]["effort"], "low", "{delegated}");
+    daemon.stop().await;
+}
