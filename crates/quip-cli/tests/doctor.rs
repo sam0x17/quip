@@ -475,9 +475,9 @@ fn doctor_names_chats_whose_snapshot_is_gone_old_unnamed_ones_and_missing_mcp_cr
         (
             "notice",
             format!(
-                "Chat {chat} names environment snapshot {snapshot}, whose file is missing, so its \
-                 tools cannot run. Run quip session refresh-env {chat} from a terminal with the \
-                 environment it needs, or /env refresh in that chat.",
+                "Chat {chat} names environment snapshot {snapshot}, whose file is missing, so the \
+                 chat cannot run until it is bound again. Run quip session refresh-env {chat} \
+                 from a terminal with the environment it needs, or /env refresh in that chat.",
                 chat = gone.id,
                 snapshot = gone.environment.unwrap(),
             ),

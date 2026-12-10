@@ -116,8 +116,9 @@ fn report_snapshots(report: &mut Report, snapshots: &EnvironmentPage, now: Times
             Status::Notice,
             format!(
                 "Chat {chat} names environment snapshot {snapshot}, whose file is missing, so \
-                 its tools cannot run. Run quip session refresh-env {chat} from a terminal with \
-                 the environment it needs, or /env refresh in that chat.",
+                 the chat cannot run until it is bound again. Run quip session refresh-env \
+                 {chat} from a terminal with the environment it needs, or /env refresh in that \
+                 chat.",
                 chat = missing.session_id,
                 snapshot = missing.environment,
             ),
@@ -348,8 +349,9 @@ mod tests {
                 "notice",
                 format!(
                     "Chat {chat} names environment snapshot {snapshot}, whose file is missing, \
-                     so its tools cannot run. Run quip session refresh-env {chat} from a \
-                     terminal with the environment it needs, or /env refresh in that chat.",
+                     so the chat cannot run until it is bound again. Run quip session \
+                     refresh-env {chat} from a terminal with the environment it needs, or /env \
+                     refresh in that chat.",
                     chat = first.session_id,
                     snapshot = first.environment,
                 )

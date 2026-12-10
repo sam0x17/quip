@@ -2165,16 +2165,19 @@ rebinds the agent chats that share the refreshed chat's snapshot, so those are
 left out. `unreadable`, present only when there are some, lists the same for
 snapshots whose entry is not a private regular file of this user, such as a
 file others can read after a restore, another user's file or a link. Such
-chats cannot run tools until `quip session refresh-env CHAT_ID`, or `/env
-refresh` in the chat, binds them again. `--limit` takes 1
-to 500 (100 by default); when more follow, `next` is the last ID on the page
-and `--after` takes it. Only private snapshot files of this user are listed,
-from their metadata: no file is opened, and no other name in the directory is
-shown. The running daemon lists by default. `--offline` reads the journal
-read-only and the directory itself, changing neither, so it works while no
-daemon runs; it is refused for a state directory without a binding or bound
-to other directories, and when the journal is missing or empty. Without a
-running daemon, `quip env list` exits 8 and names `--offline`.
+chats cannot run a turn, a goal continuation, a `!` command or an extension
+command until `quip session refresh-env CHAT_ID`, or `/env refresh` in the
+chat, binds them again. `--limit` takes 1 to 500 (100 by default); when more
+follow, `next` is the last ID on the page and `--after` takes it. Only private
+snapshot files of this user are listed, from their metadata: no file is
+opened, and no other name in the directory is shown. The running daemon lists
+by default. `--offline` reads the journal read-only and the directory itself,
+so it works while no daemon runs. It writes no journal data and touches no
+snapshot, though SQLite may create the journal's `-wal` and `-shm` files
+beside it when they are absent. It is refused for a state directory without a
+binding or bound to other directories, and when the journal is missing or
+empty. Without a running daemon, `quip env list` exits 8 and names
+`--offline`.
 
 Snapshots are deleted only on request. `quip env purge` deletes the snapshot
 files in `<state>/environments` that no chat names, deleted and agent chats

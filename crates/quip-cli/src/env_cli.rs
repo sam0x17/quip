@@ -52,13 +52,15 @@ gone, with the chats to refresh: refreshing a chat rebinds its agent chats \
 that share its snapshot, so those are left out. unreadable, shown only when \
 there are some, lists the same for snapshots whose entry is not a private \
 regular file of this user, such as a file others can read or a link. Those \
-chats cannot run tools until `quip session refresh-env CHAT_ID`, or /env \
-refresh in the chat, binds them to a terminal's environment.
+chats cannot run a turn, a goal or a command until `quip session refresh-env \
+CHAT_ID`, or /env refresh in the chat, binds them to a terminal's \
+environment.
 
 When more snapshots follow, next is the last ID on the page; pass it to \
 --after for the next page. The running daemon lists by default. --offline \
-reads the journal and the directory itself, without changing either, so it \
-works while no daemon runs.";
+reads the journal read-only and the directory itself, so it works while no \
+daemon runs. It writes no journal data and touches no snapshot, though SQLite \
+may create the journal's -wal and -shm files beside it.";
 
 /// What a purge reports when no daemon runs.
 const NO_DAEMON_PURGE: &str =
