@@ -231,7 +231,10 @@ impl App {
                 cursor: None,
             };
         }
-        if let Some((body, cursor)) = self.model_rows(width, height) {
+        if let Some((body, cursor)) = self
+            .model_rows(width, height)
+            .or_else(|| self.permission_rows(width, height))
+        {
             let border = role("border");
             let mut dock = vec![Line::raw(""), rule(width, border)];
             dock.extend(
@@ -408,6 +411,7 @@ impl App {
         self.screen == Screen::Chat
             && self.settings.is_none()
             && self.models.modal.is_none()
+            && self.permissions.selector.is_none()
             && self.tree.is_none()
             && self.rename_dialog.is_none()
             && self.import_prompt.is_none()

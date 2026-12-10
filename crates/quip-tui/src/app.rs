@@ -5,6 +5,7 @@ mod delete;
 mod extensions;
 mod input;
 mod models;
+mod permissions;
 mod picker;
 pub(crate) mod render;
 mod scroll;
@@ -380,6 +381,7 @@ struct App {
     settings_source: Option<Arc<dyn crate::settings::Source>>,
     settings: Option<settings::Modal>,
     models: models::Controls,
+    permissions: permissions::Permissions,
     tree: Option<tree::Picker>,
     compaction: Option<compaction::State>,
     shells: Vec<UserShellRecord>,
@@ -455,6 +457,7 @@ impl Default for App {
             settings_source: None,
             settings: None,
             models: models::Controls::default(),
+            permissions: permissions::Permissions::default(),
             tree: None,
             compaction: None,
             shells: Vec::new(),
@@ -538,15 +541,16 @@ impl App {
     }
 
     fn settings_pending(&self) -> bool {
-        self.settings.as_ref().is_some_and(settings::Modal::pending)
+        self.settings.as_ref().is_some_and(settings::Modal::pending) || self.permissions_pending()
     }
 
     fn poll_settings(&mut self, actions: &mpsc::Sender<Action>) -> bool {
+        let permissions = self.poll_permissions(actions);
         let Some(modal) = self.settings.as_mut() else {
-            return false;
+            return permissions;
         };
         let Some(outcome) = modal.take_outcome() else {
-            return modal.progress_changed();
+            return modal.progress_changed() || permissions;
         };
         // A partial save keeps the modal open and shows what it saved now.
         let appearance = if outcome.close {
@@ -710,6 +714,8 @@ impl App {
                     }
                 } else if self.models.modal.is_some() && self.screen != Screen::Picker {
                     self.paste_model_search(&text);
+                } else if self.permissions.selector.is_some() && self.screen != Screen::Picker {
+                    self.paste_permissions_search(&text);
                 } else if let Some(modal) = self
                     .settings
                     .as_mut()
@@ -1709,6 +1715,7 @@ impl App {
             "/thinking" => {
                 self.request_chat_model(actions, models::Request::Thinking(argument.into()))
             }
+            "/permissions" => self.permissions_command(argument),
             "/scoped-models" if argument.is_empty() => {
                 self.request_chat_model(actions, models::Request::Scope);
             }
@@ -2023,7 +2030,7 @@ mod tests {
         KeyEvent::new(code, modifiers)
     }
 
-    fn model_state(app: &App) -> ChatModelState {
+    pub(super) fn model_state(app: &App) -> ChatModelState {
         use ReasoningLevel::*;
         ChatModelState {
             session_id: app.session.as_ref().unwrap().id,

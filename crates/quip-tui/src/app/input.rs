@@ -89,6 +89,10 @@ impl App {
             self.model_key(key, actions);
             return false;
         }
+        if self.permissions.selector.is_some() && !picker {
+            self.permissions_key(key);
+            return false;
+        }
         if let Some(modal) = self.settings.as_mut().filter(|_| !picker) {
             match modal.key(key) {
                 super::settings::Effect::Stay => {}

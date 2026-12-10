@@ -73,6 +73,10 @@ pub(super) const COMMANDS: &[(&str, &str)] = &[
         "effort",
         "<level> — Set reasoning effort (opens the /model panel)",
     ),
+    (
+        "permissions",
+        "<full|no-shell|read-only> — Set agent permissions (opens selector UI)",
+    ),
 ];
 
 pub(crate) fn is_builtin(name: &str) -> bool {
@@ -570,11 +574,11 @@ mod tests {
                 "  tree           Navigate session tree (switch branches)",
                 "  thinking       <level> — Set thinking level",
                 "  scoped-models  Enable/disable models for Ctrl+P cycling",
-                "  (1/32)",
+                "  (1/33)",
             ]
         );
         menu.move_selection(false, false);
-        assert_eq!(apply_command(&mut menu, "/"), "/effort ");
+        assert_eq!(apply_command(&mut menu, "/"), "/permissions ");
 
         menu.refresh("  /res");
         assert_eq!(

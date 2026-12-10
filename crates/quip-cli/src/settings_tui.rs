@@ -16,8 +16,8 @@ use quip_runtime::{
     service::{ServiceError, ServiceManager, ServiceSpec, SystemCommandRunner},
 };
 use quip_tui::settings::{
-    Applied, Draft, ManagedOmlxDraft, ModelSummary, SaveControl, SaveFuture, Session, Snapshot,
-    Source,
+    Applied, Draft, ManagedOmlxDraft, ModelSummary, PermissionsSaved, SaveControl, SaveFuture,
+    Session, Snapshot, Source,
 };
 use quip_types::{ClientAction, DisplayProfile, LifecycleStatus, ServerResult};
 use std::{
@@ -41,6 +41,21 @@ impl Source for SettingsSource {
 
     fn agent_permissions(&self, paths: &RuntimePaths) -> Option<quip_types::AgentPermissions> {
         saved_agent_permissions(paths)
+    }
+
+    fn set_agent_permissions(
+        &self,
+        paths: &RuntimePaths,
+        permissions: quip_types::AgentPermissions,
+    ) -> Result<PermissionsSaved, String> {
+        let store = SettingsStore::open(&paths.config).map_err(|error| error.to_string())?;
+        let written = store
+            .set_agent_permissions(permissions)
+            .map_err(|error| error.to_string())?;
+        Ok(PermissionsSaved {
+            previous: written.previous,
+            changed: written.changed,
+        })
     }
 
     fn external_editor(&self, paths: &RuntimePaths) -> Result<Option<String>, String> {
@@ -570,6 +585,42 @@ mod tests {
         assert_eq!(SettingsSource.agent_permissions(&paths), None);
         std::fs::write(paths.config.join("settings.toml"), "[agents\n").unwrap();
         assert_eq!(SettingsSource.agent_permissions(&paths), None);
+    }
+
+    /// `/permissions` writes only the agent permissions, so it works on a
+    /// file with a key this version does not know, keeps that key, and
+    /// refuses a file that is not TOML with the doctor hint.
+    #[test]
+    fn permissions_command_writes_a_file_a_whole_save_refuses() {
+        use quip_types::AgentPermissions;
+        let root = tempfile::tempdir().unwrap();
+        let paths =
+            RuntimePaths::new(root.path().join("state"), root.path().join("config")).unwrap();
+        let store = SettingsStore::open(&paths.config).unwrap();
+        store.initialize(Settings::default()).unwrap();
+        let file = paths.config.join("settings.toml");
+        let saved = std::fs::read_to_string(&file).unwrap();
+        std::fs::write(&file, format!("{saved}\n[misspelled]\nkey = true\n")).unwrap();
+        let written = SettingsSource
+            .set_agent_permissions(&paths, AgentPermissions::NO_SHELL)
+            .unwrap();
+        assert_eq!(
+            written,
+            PermissionsSaved {
+                previous: Some(AgentPermissions::FULL),
+                changed: true,
+            }
+        );
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.contains("[misspelled]\nkey = true\n"), "{text}");
+        assert!(text.contains("shell = false"), "{text}");
+
+        std::fs::write(&file, "[agents\n").unwrap();
+        assert_eq!(
+            SettingsSource.set_agent_permissions(&paths, AgentPermissions::FULL),
+            Err("settings.toml has a syntax error; fix it first (quip doctor shows where).".into())
+        );
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "[agents\n");
     }
 
     #[tokio::test]

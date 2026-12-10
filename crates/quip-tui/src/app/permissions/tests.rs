@@ -1,0 +1,296 @@
+use super::super::tests::{attached, key, model_state};
+use super::*;
+use crate::{network::Update, settings::Source};
+use quip_runtime::RuntimePaths;
+use quip_types::{ChatModelState, ReasoningLevel};
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+/// Saved settings whose agent permissions `/permissions` reads and writes.
+#[derive(Default)]
+pub(in crate::app) struct Host {
+    pub(in crate::app) saved: Mutex<Option<AgentPermissions>>,
+    pub(in crate::app) writes: Mutex<Vec<AgentPermissions>>,
+    pub(in crate::app) refusal: Mutex<Option<String>>,
+}
+
+impl Host {
+    pub(in crate::app) fn new(saved: AgentPermissions) -> Arc<Self> {
+        Arc::new(Self {
+            saved: Mutex::new(Some(saved)),
+            ..Self::default()
+        })
+    }
+}
+
+impl Source for Host {
+    fn open(&self, _paths: &RuntimePaths) -> Result<crate::settings::Snapshot, String> {
+        Err("unused".into())
+    }
+
+    fn agent_permissions(&self, _paths: &RuntimePaths) -> Option<AgentPermissions> {
+        *self.saved.lock().unwrap()
+    }
+
+    fn set_agent_permissions(
+        &self,
+        _paths: &RuntimePaths,
+        permissions: AgentPermissions,
+    ) -> Result<PermissionsSaved, String> {
+        if let Some(refusal) = self.refusal.lock().unwrap().clone() {
+            return Err(refusal);
+        }
+        let previous = self.saved.lock().unwrap().replace(permissions);
+        self.writes.lock().unwrap().push(permissions);
+        Ok(PermissionsSaved {
+            previous,
+            changed: previous != Some(permissions),
+        })
+    }
+}
+
+/// An attached chat whose settings `host` holds.
+pub(in crate::app) fn with_host(host: &Arc<Host>) -> App {
+    let mut app = attached();
+    app.paths = Some(RuntimePaths::new("/sessions", "/config").unwrap());
+    app.settings_source = Some(host.clone());
+    app
+}
+
+/// Waits for the write in flight to report, as the draw tick polls it.
+pub(in crate::app) async fn settle(app: &mut App, actions: &mpsc::Sender<Action>) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while app.permissions_pending() {
+            app.poll_settings(actions);
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .expect("the permission write reports");
+}
+
+fn text(rows: &[Line<'static>]) -> Vec<String> {
+    rows.iter().map(ToString::to_string).collect()
+}
+
+fn press(app: &mut App, code: KeyCode, actions: &mpsc::Sender<Action>) {
+    assert!(!app.key(key(code, KeyModifiers::NONE), actions));
+}
+
+/// T25: the selector draws the thinking selector's rows, with its own
+/// title, context, items and check mark on the saved value.
+#[test]
+fn the_selector_follows_the_thinking_selector_rows() {
+    let host = Host::new(AgentPermissions::FULL);
+    let mut app = with_host(&host);
+    let (actions, _messages) = mpsc::channel(4);
+    // Three thinking levels, so both lists have three rows.
+    let mut state: ChatModelState = model_state(&app);
+    state.models[0].thinking_levels = vec![
+        ReasoningLevel::Off,
+        ReasoningLevel::Low,
+        ReasoningLevel::High,
+    ];
+    app.update(Update::ChatModels {
+        session_id: state.session_id,
+        state: Some(Box::new(state)),
+        change: None,
+        error: None,
+    });
+    app.command("/thinking", &actions);
+    let (thinking, thinking_cursor) = app.model_rows(100, 30).unwrap();
+    press(&mut app, KeyCode::Esc, &actions);
+    assert!(app.models.modal.is_none());
+
+    app.command("/permissions", &actions);
+    let (rows, cursor) = app.permission_rows(100, 30).unwrap();
+    assert_eq!(
+        text(&rows),
+        [
+            "",
+            " Agent Permissions",
+            " Changes apply at the next tool call, including in running chats",
+            "> ",
+            "",
+            "→ ✓ full  Everything: files, shell, browser, sub-agents, MCP, extensions · default",
+            "    no-shell  Files, browser and sub-agents; no shell, MCP or extensions",
+            "    read-only  Read files, browser and sub-agents; no writes, shell, MCP or extensions",
+            "",
+            " ↑↓ navigate · enter select · escape cancel",
+        ]
+    );
+    // The same rows, columns, styles and cursor as the thinking selector.
+    assert_eq!(cursor, thinking_cursor);
+    assert_eq!(rows.len(), thinking.len());
+    let thinking_text = text(&thinking);
+    assert_eq!(thinking_text[1], " Thinking Level");
+    for index in [0, 3, 4, rows.len() - 2, rows.len() - 1] {
+        assert_eq!(text(&rows)[index], thinking_text[index], "row {index}");
+    }
+    // Rows, then the selected and an unselected item, styled alike.
+    let styles = |line: &Line<'static>| {
+        let spans: Vec<_> = line.spans.iter().map(|span| span.style).collect();
+        (line.style, spans)
+    };
+    for index in [0, 1, 2, 3, 4, rows.len() - 2, rows.len() - 1] {
+        assert_eq!(
+            styles(&rows[index]),
+            styles(&thinking[index]),
+            "row {index}"
+        );
+    }
+    let item = |rows: &[Line<'static>], selected: bool| {
+        rows[5..rows.len() - 2]
+            .iter()
+            .find(|row| row.to_string().starts_with('→') == selected)
+            .map(styles)
+            .unwrap()
+    };
+    assert_eq!(item(&rows, true), item(&thinking, true));
+    assert_eq!(item(&rows, false), item(&thinking, false));
+    let marked = |rows: &[String]| rows.iter().any(|row| row.starts_with("→ ✓ "));
+    assert!(marked(&text(&rows)));
+    assert!(marked(&thinking_text));
+
+    // It draws in the dock like the thinking selector.
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
+    terminal.draw(|frame| app.draw(frame)).unwrap();
+    let screen = format!("{:?}", terminal.backend().buffer());
+    assert!(screen.contains("Agent Permissions"), "{screen}");
+    press(&mut app, KeyCode::Esc, &actions);
+    assert!(app.permissions.selector.is_none());
+    assert!(host.writes.lock().unwrap().is_empty());
+}
+
+/// T25: `/permissions full` writes at once and reports it like a thinking
+/// level; `/permissions no-shell` adds what the narrowing means.
+#[tokio::test]
+async fn a_preset_argument_writes_without_the_selector_and_sets_the_status() {
+    let host = Host::new(AgentPermissions::RESEARCH);
+    let mut app = with_host(&host);
+    let (actions, _messages) = mpsc::channel(4);
+    app.command("/permissions full", &actions);
+    assert!(app.permissions.selector.is_none());
+    assert_eq!(app.status, "Saving agent permissions...");
+    settle(&mut app, &actions).await;
+    assert_eq!(app.status, "Agent permissions: full");
+    app.command("/permissions no-shell", &actions);
+    settle(&mut app, &actions).await;
+    assert_eq!(
+        app.status,
+        "Agent permissions: no-shell. Commands already running are not stopped. Goals that \
+         change files need shell commands to verify them."
+    );
+    app.command("/permissions read-only", &actions);
+    settle(&mut app, &actions).await;
+    assert_eq!(
+        app.status,
+        "Agent permissions: read-only. Commands already running are not stopped."
+    );
+    // The same preset again reports it without the notes.
+    app.command("/permissions read-only", &actions);
+    settle(&mut app, &actions).await;
+    assert_eq!(app.status, "Agent permissions: read-only");
+    assert_eq!(
+        *host.writes.lock().unwrap(),
+        [
+            AgentPermissions::FULL,
+            AgentPermissions::NO_SHELL,
+            AgentPermissions::RESEARCH,
+            AgentPermissions::RESEARCH,
+        ]
+    );
+
+    // A refusal is the status line.
+    *host.refusal.lock().unwrap() =
+        Some("settings.toml has a syntax error; fix it first (quip doctor shows where).".into());
+    app.command("/permissions full", &actions);
+    settle(&mut app, &actions).await;
+    assert_eq!(
+        app.status,
+        "settings.toml has a syntax error; fix it first (quip doctor shows where)."
+    );
+}
+
+/// T25: an unknown preset is named, and nothing is written; without the
+/// settings host the command says settings are unavailable.
+#[test]
+fn an_unknown_preset_is_refused_without_a_write() {
+    let host = Host::new(AgentPermissions::FULL);
+    let mut app = with_host(&host);
+    let (actions, _messages) = mpsc::channel(4);
+    app.command("/permissions everything", &actions);
+    assert_eq!(
+        app.status,
+        "Unknown permission preset \"everything\". Use full, no-shell or read-only."
+    );
+    assert!(!app.permissions_pending());
+    assert!(app.permissions.selector.is_none());
+    app.settings_source = None;
+    app.command("/permissions", &actions);
+    assert_eq!(app.status, "Global settings are unavailable.");
+    assert!(app.permissions.selector.is_none());
+    assert!(host.writes.lock().unwrap().is_empty());
+}
+
+/// T25: saved permissions that match no preset get a first `custom` row with
+/// the check mark, which Enter leaves as it is; another row sets its preset.
+#[tokio::test]
+async fn a_custom_row_describes_saved_permissions_no_preset_has() {
+    let custom = AgentPermissions {
+        browser: false,
+        ..AgentPermissions::RESEARCH
+    };
+    let host = Host::new(custom);
+    let mut app = with_host(&host);
+    let (actions, _messages) = mpsc::channel(4);
+    app.command("/permissions", &actions);
+    let rows = text(&app.permission_rows(100, 30).unwrap().0);
+    assert_eq!(
+        rows[5..9],
+        [
+            "→ ✓ custom  Read files and sub-agents; no writes, shell, browser, MCP or extensions",
+            "    full  Everything: files, shell, browser, sub-agents, MCP, extensions · default",
+            "    no-shell  Files, browser and sub-agents; no shell, MCP or extensions",
+            "    read-only  Read files, browser and sub-agents; no writes, shell, MCP or extensions",
+        ]
+    );
+    press(&mut app, KeyCode::Enter, &actions);
+    assert!(app.permissions.selector.is_none());
+    assert!(!app.permissions_pending());
+    assert!(host.writes.lock().unwrap().is_empty());
+
+    // Typing filters the rows; Enter sets the best match.
+    app.command("/permissions", &actions);
+    for character in "no-sh".chars() {
+        press(&mut app, KeyCode::Char(character), &actions);
+    }
+    let rows = text(&app.permission_rows(100, 30).unwrap().0);
+    assert_eq!(rows[3], "> no-sh");
+    assert!(rows[5].starts_with("→   no-shell  "), "{rows:?}");
+    press(&mut app, KeyCode::Enter, &actions);
+    settle(&mut app, &actions).await;
+    assert_eq!(*host.writes.lock().unwrap(), [AgentPermissions::NO_SHELL]);
+    assert!(
+        app.status.starts_with("Agent permissions: no-shell. "),
+        "{}",
+        app.status
+    );
+
+    // Unreadable settings mark no row; the cursor starts on the first.
+    *host.saved.lock().unwrap() = None;
+    app.command("/permissions", &actions);
+    let rows = text(&app.permission_rows(100, 30).unwrap().0);
+    assert!(rows[5].starts_with("→   full  "), "{rows:?}");
+    assert!(!rows.iter().any(|row| row.contains('✓')), "{rows:?}");
+    press(&mut app, KeyCode::Down, &actions);
+    press(&mut app, KeyCode::Down, &actions);
+    press(&mut app, KeyCode::Enter, &actions);
+    settle(&mut app, &actions).await;
+    assert_eq!(
+        app.status,
+        "Agent permissions: read-only. Commands already running are not stopped."
+    );
+}

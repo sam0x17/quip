@@ -54,6 +54,29 @@ pub trait Source: Send + Sync {
     fn agent_permissions(&self, _paths: &RuntimePaths) -> Option<AgentPermissions> {
         None
     }
+
+    /// Sets the agent permissions in the saved settings at once, writing
+    /// only `[agents.permissions]`, so it works while other settings keep a
+    /// whole save from working. It can wait for the settings lock, so the
+    /// terminal calls it on a blocking thread. An error is a message for the
+    /// user.
+    fn set_agent_permissions(
+        &self,
+        _paths: &RuntimePaths,
+        _permissions: AgentPermissions,
+    ) -> Result<PermissionsSaved, String> {
+        Err("Agent permissions cannot be changed from this terminal.".into())
+    }
+}
+
+/// What a write of the agent permissions found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PermissionsSaved {
+    /// What the settings allowed before, or `None` when that could not be
+    /// read.
+    pub previous: Option<AgentPermissions>,
+    /// Whether the settings file changed.
+    pub changed: bool,
 }
 
 pub struct Snapshot {
