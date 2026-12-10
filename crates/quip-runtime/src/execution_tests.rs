@@ -594,3 +594,115 @@ fn image_token_estimates_follow_the_backend_quip_manages() {
         ImageTokenProfile::Qwen4LlamaCpp
     );
 }
+
+/// A root chat's MCP and extension adapters exist with nothing enabled, but
+/// add the chat to the daemon's tables, which keep its reap tick running,
+/// only once a definition list finds a server or extension enabled.
+#[tokio::test]
+async fn root_chats_join_the_tool_tables_only_once_something_is_enabled() {
+    use crate::settings::{ExtensionSettings, McpServerSettings};
+    const SERVER: &str = r#"
+while IFS= read -r line; do
+    field=${line#*\"id\":}
+    id=${field%%[!0-9]*}
+    case "$line" in
+      *'"method":"initialize"'*)
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"notes","version":"1"}}}\n' "$id";;
+      *'"method":"tools/list"'*)
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"write_note","inputSchema":{"type":"object"}}]}}\n' "$id";;
+    esac
+done
+"#;
+    const EXTENSION: &str = r#"
+while IFS= read -r line; do
+    field=${line#*\"id\":}
+    id=${field%%[!0-9]*}
+    case "$line" in
+      *'"type":"hello"'*)
+        printf '%s\n' '{"type":"hello","protocol":1,"extension":{"name":"fake","version":"1"},"capabilities":["tools","commands"]}';;
+      *'"type":"describe"'*)
+        printf '{"type":"manifest","id":%s,"manifest":{"tools":[{"name":"echo","description":"Echo","parameters":{"type":"object"}}],"commands":[]}}\n' "$id";;
+      *'"type":"shutdown"'*)
+        exit 0;;
+    esac
+done
+"#;
+    let mut fixture = Fixture::new().await;
+    let cwd = fixture.directory.path().canonicalize().unwrap();
+    let environment = [(OsString::from("PATH"), OsString::from("/usr/bin:/bin"))];
+    let (session, lease) = (
+        SessionId::new(),
+        RunLease {
+            run_id: RunId::new(),
+            epoch: 1,
+        },
+    );
+    let cancellation = Cancellation::new();
+    let mcp = fixture
+        .supervisor
+        .mcp
+        .for_turn(session, lease, &environment, false);
+    let extensions =
+        fixture
+            .supervisor
+            .extensions
+            .for_turn(session, lease, &cwd, &environment, false);
+    for tools in [&mcp, &extensions] {
+        assert!(tools.definitions(&cancellation).await.is_empty());
+        assert_eq!(tools.revision(), None);
+    }
+    assert!(!fixture.supervisor.has_tool_sessions());
+
+    let mut settings = crate::Settings::default();
+    settings.mcp.servers.insert(
+        "notes".into(),
+        McpServerSettings::Stdio {
+            enabled: true,
+            executable: "/bin/sh".into(),
+            cwd: cwd.clone(),
+            args: vec!["-c".into(), SERVER.into()],
+            inherit_environment: None,
+        },
+    );
+    let mut extension = ExtensionSettings::new("/bin/sh");
+    extension.enabled = true;
+    extension.args = vec!["-c".into(), EXTENSION.into()];
+    settings.extensions.insert("fake", extension);
+    let store = crate::SettingsStore::open(fixture.directory.path().join("config")).unwrap();
+    let snapshot = store.initialize(settings).unwrap();
+    let revisions = (mcp.revision(), extensions.revision());
+    assert!(revisions.0.is_some() && revisions.1.is_some());
+    let mut settings = snapshot.settings;
+    settings.system_prompt = "Answer briefly.".into();
+    store.update(&snapshot.stamp, settings).unwrap();
+    assert_eq!(
+        (mcp.revision(), extensions.revision()),
+        revisions,
+        "an unrelated save"
+    );
+    assert!(
+        !fixture.supervisor.has_tool_sessions(),
+        "a revision is read from settings and starts nothing"
+    );
+
+    let names = |tools: Vec<ToolDefinition>| -> Vec<String> {
+        tools.into_iter().map(|tool| tool.name).collect()
+    };
+    assert_eq!(
+        names(mcp.definitions(&cancellation).await),
+        ["mcp__notes__write_note"]
+    );
+    assert!(fixture.supervisor.mcp.has_chats());
+    assert!(!fixture.supervisor.extensions.has_chats());
+    assert_eq!(
+        names(extensions.definitions(&cancellation).await),
+        ["ext__fake__echo"]
+    );
+    assert!(fixture.supervisor.extensions.has_chats());
+
+    drop((mcp, extensions));
+    fixture.supervisor.mcp.shutdown().await.unwrap();
+    fixture.supervisor.extensions.shutdown().await.unwrap();
+    assert!(!fixture.supervisor.has_tool_sessions());
+    fixture.stop().await;
+}

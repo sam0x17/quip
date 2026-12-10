@@ -15,7 +15,7 @@ use std::{
     collections::{BTreeMap, HashMap},
     ffi::OsString,
     hash::{DefaultHasher, Hash, Hasher},
-    sync::{Arc, Mutex as SyncMutex},
+    sync::{Arc, Mutex as SyncMutex, OnceLock},
     time::{Duration, Instant},
 };
 use tokio::{
@@ -28,13 +28,19 @@ const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(3);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_OPEN_SERVERS: usize = 64;
 const MAX_TRACKED_CHATS: usize = 128;
+const NOT_ADVERTISED: &str = "MCP tool was not advertised for this run.";
 
 type ServerSettings = BTreeMap<String, McpServerSettings>;
+
+/// Chats that have used an enabled server, shared with their turns'
+/// adapters. A chat with nothing enabled has no entry, so the daemon's reap
+/// tick stays off.
+type Chats = Arc<SyncMutex<HashMap<SessionId, Arc<Chat>>>>;
 
 pub(crate) struct McpServers {
     settings: SettingsStore,
     agents_from_settings: bool,
-    chats: HashMap<SessionId, Arc<Chat>>,
+    chats: Chats,
     server_admission: Arc<Semaphore>,
     cleanup: Option<JoinHandle<()>>,
 }
@@ -66,7 +72,11 @@ struct TurnTools {
     ephemeral: bool,
     settings: SettingsStore,
     agents_from_settings: bool,
-    chat: Arc<Chat>,
+    chats: Chats,
+    session: SessionId,
+    /// This chat's entry, added the first time a definition list finds a
+    /// server enabled.
+    chat: OnceLock<Arc<Chat>>,
     lease: RunLease,
     environment: Vec<(OsString, OsString)>,
     server_admission: Arc<Semaphore>,
@@ -78,43 +88,40 @@ impl McpServers {
         Ok(Self {
             settings,
             agents_from_settings,
-            chats: HashMap::new(),
+            chats: Chats::default(),
             server_admission: Arc::new(Semaphore::new(MAX_OPEN_SERVERS)),
             cleanup: None,
         })
     }
 
+    /// A root chat's adapter for one turn. It has no tools while no server is
+    /// enabled, and serves one enabled later from the turn's next request.
     pub(crate) fn for_turn(
-        &mut self,
+        &self,
         session: SessionId,
         lease: RunLease,
         environment: &[(OsString, OsString)],
         ephemeral: bool,
-    ) -> Option<Arc<dyn ExternalTools>> {
-        if !load_servers(&self.settings)
-            .is_ok_and(|servers| servers.values().any(McpServerSettings::enabled))
-        {
-            return None;
-        }
-        if self.chats.len() >= MAX_TRACKED_CHATS && !self.chats.contains_key(&session) {
-            self.reap();
-            if self.chats.len() >= MAX_TRACKED_CHATS {
-                return None;
-            }
-        }
-        Some(Arc::new(TurnTools {
+    ) -> Arc<dyn ExternalTools> {
+        Arc::new(TurnTools {
             ephemeral,
             settings: self.settings.clone(),
             agents_from_settings: self.agents_from_settings,
-            chat: self.chats.entry(session).or_default().clone(),
+            chats: self.chats.clone(),
+            session,
+            chat: OnceLock::new(),
             lease,
             environment: environment.to_vec(),
             server_admission: self.server_admission.clone(),
-        }))
+        })
+    }
+
+    fn chats(&self) -> std::sync::MutexGuard<'_, HashMap<SessionId, Arc<Chat>>> {
+        self.chats.lock().expect("MCP chats lock")
     }
 
     pub(crate) fn has_chats(&self) -> bool {
-        !self.chats.is_empty()
+        !self.chats().is_empty()
     }
 
     pub(crate) fn status(&self) -> Result<Vec<McpServerStatus>> {
@@ -130,7 +137,7 @@ impl McpServers {
             };
             let mut latest = None;
             if status.enabled {
-                for chat in self.chats.values() {
+                for chat in self.chats().values() {
                     let health = chat.health.lock().expect("MCP health lock");
                     let Some(health) = health.get(&status.name).filter(|x| x.settings == server)
                     else {
@@ -158,7 +165,7 @@ impl McpServers {
         }
         let settings = load_servers(&self.settings).unwrap_or_default();
         let mut closed = Vec::new();
-        self.chats.retain(|_, chat| {
+        self.chats().retain(|_, chat| {
             let Ok(mut connections) = chat.connections.try_lock() else {
                 return true;
             };
@@ -189,7 +196,7 @@ impl McpServers {
     }
 
     pub(crate) async fn shutdown(&mut self) -> Result<()> {
-        let chats = std::mem::take(&mut self.chats);
+        let chats = std::mem::take(&mut *self.chats());
         let close = tokio::task::spawn_blocking(move || drop(chats));
         let previous = match self.cleanup.take() {
             Some(task) => task.await.map_err(|_| RuntimeError::WorkerStopped),
@@ -201,6 +208,22 @@ impl McpServers {
 }
 
 impl TurnTools {
+    /// This chat's entry, added to the shared table on first use. `None` while
+    /// the table is full; the daemon's reap tick frees entries of idle chats.
+    fn chat(&self) -> Option<&Arc<Chat>> {
+        if let Some(chat) = self.chat.get() {
+            return Some(chat);
+        }
+        let chat = {
+            let mut chats = self.chats.lock().expect("MCP chats lock");
+            if chats.len() >= MAX_TRACKED_CHATS && !chats.contains_key(&self.session) {
+                return None;
+            }
+            chats.entry(self.session).or_default().clone()
+        };
+        Some(self.chat.get_or_init(|| chat))
+    }
+
     fn permission_matches(
         &self,
         name: &str,
@@ -226,12 +249,13 @@ impl TurnTools {
 
     fn record(
         &self,
+        chat: &Chat,
         name: &str,
         settings: &McpServerSettings,
         connected: bool,
         error: Option<String>,
     ) {
-        self.chat.health.lock().expect("MCP health lock").insert(
+        chat.health.lock().expect("MCP health lock").insert(
             name.to_owned(),
             Health {
                 settings: settings.clone(),
@@ -250,6 +274,7 @@ impl TurnTools {
 
     async fn server_definitions(
         &self,
+        chat: &Chat,
         name: &str,
         settings: &McpServerSettings,
         cancellation: &Cancellation,
@@ -260,7 +285,7 @@ impl TurnTools {
         let mut connections = tokio::select! {
             biased;
             _ = cancellation.cancelled() => return Ok(Vec::new()),
-            connections = self.chat.connections.lock() => connections,
+            connections = chat.connections.lock() => connections,
         };
         if !connections
             .get(name)
@@ -308,7 +333,7 @@ impl TurnTools {
         if !self.permission_matches(name, &open.settings, &open.endpoint) {
             return Ok(Vec::new());
         }
-        self.record(name, settings, connected, None);
+        self.record(chat, name, settings, connected, None);
         open.advertised = Some(self.lease);
         open.definitions.clone_from(&definitions);
         Ok(definitions)
@@ -322,17 +347,24 @@ impl ExternalTools for TurnTools {
     ) -> ExternalToolFuture<'a, Vec<ToolDefinition>> {
         Box::pin(async move {
             let mut definitions = Vec::new();
-            for (name, settings) in load_servers(&self.settings).unwrap_or_default() {
+            let servers = load_servers(&self.settings).unwrap_or_default();
+            if !servers.values().any(McpServerSettings::enabled) {
+                return definitions;
+            }
+            let Some(chat) = self.chat() else {
+                return definitions;
+            };
+            for (name, settings) in servers {
                 if cancellation.is_cancelled() {
                     break;
                 }
                 if settings.enabled() {
                     match self
-                        .server_definitions(&name, &settings, cancellation)
+                        .server_definitions(chat, &name, &settings, cancellation)
                         .await
                     {
                         Ok(tools) => definitions.extend(tools),
-                        Err(error) => self.record(&name, &settings, false, Some(error)),
+                        Err(error) => self.record(chat, &name, &settings, false, Some(error)),
                     }
                 }
             }
@@ -359,13 +391,16 @@ impl ExternalTools for TurnTools {
             {
                 return refusal("MCP server is disabled in global settings.");
             }
+            let Some(chat) = self.chat.get() else {
+                return refusal(NOT_ADVERTISED);
+            };
             let mut connections = tokio::select! {
                 biased;
                 _ = cancellation.cancelled() => return refusal("MCP request was cancelled before dispatch."),
-                connections = self.chat.connections.lock() => connections,
+                connections = chat.connections.lock() => connections,
             };
             let Some(open) = connections.get_mut(server) else {
-                return refusal("MCP tool was not advertised for this run.");
+                return refusal(NOT_ADVERTISED);
             };
             if open.advertised != Some(self.lease)
                 || !open
@@ -387,7 +422,7 @@ impl ExternalTools for TurnTools {
                 .await;
             open.last_used = Instant::now();
             let message = result.as_ref().err().map(ToString::to_string);
-            self.record(server, settings, open.session.is_connected(), message);
+            self.record(chat, server, settings, open.session.is_connected(), message);
             match result {
                 Ok(result) => Ok(result),
                 Err(error) if error.effect_uncertain() => {

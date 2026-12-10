@@ -35,7 +35,7 @@ use std::{
     hash::{DefaultHasher, Hash, Hasher},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex as SyncMutex,
+        Arc, Mutex as SyncMutex, OnceLock,
         atomic::{AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
@@ -50,6 +50,7 @@ const MAX_OPEN_PROCESSES: usize = 64;
 const MAX_TRACKED_CHATS: usize = 128;
 const MAX_COMMAND_TASKS: usize = 32;
 const STARTUP_BACKOFF: Duration = Duration::from_secs(30);
+pub(crate) const TOO_MANY_CHATS: &str = "too many chats are using extensions; retry shortly";
 
 /// Where an extension definition came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -96,10 +97,15 @@ fn load(settings: &SettingsStore) -> std::result::Result<Vec<DiscoveredExtension
     }
 }
 
+/// Chats that have started or listed an extension, shared with their turns'
+/// adapters. A chat with no extension that may start has no entry, so the
+/// daemon's reap tick stays off.
+type Chats = Arc<SyncMutex<HashMap<SessionId, Arc<Chat>>>>;
+
 pub(crate) struct Extensions {
     settings: SettingsStore,
     agents_from_settings: bool,
-    chats: HashMap<SessionId, Arc<Chat>>,
+    chats: Chats,
     admission: Arc<Semaphore>,
     cleanup: Option<JoinHandle<()>>,
     commands: JoinSet<()>,
@@ -243,7 +249,10 @@ pub(crate) struct ChatScope {
     ephemeral: bool,
     settings: SettingsStore,
     agents_from_settings: bool,
-    chat: Arc<Chat>,
+    chats: Chats,
+    session: SessionId,
+    /// This chat's entry, added the first time it needs a process.
+    chat: Arc<OnceLock<Arc<Chat>>>,
     cwd: PathBuf,
     environment: Vec<(OsString, OsString)>,
     admission: Arc<Semaphore>,
@@ -263,18 +272,38 @@ const NOT_ADVERTISED: &str = "Extension tool was not advertised for this run.";
 struct TurnExtensions {
     scope: ChatScope,
     lease: RunLease,
+    /// The chat this turn counts in, once the scope has one.
+    turn: OnceLock<Arc<Chat>>,
 }
 
 impl TurnExtensions {
     fn new(scope: ChatScope, lease: RunLease) -> Self {
-        scope.chat.turns.fetch_add(1, Ordering::AcqRel);
-        Self { scope, lease }
+        let turn = Self {
+            scope,
+            lease,
+            turn: OnceLock::new(),
+        };
+        turn.count();
+        turn
+    }
+
+    /// Counts this turn in its chat, so the chat's processes stay open while
+    /// it runs.
+    fn count(&self) {
+        if let Some(chat) = self.scope.chat.get() {
+            self.turn.get_or_init(|| {
+                chat.turns.fetch_add(1, Ordering::AcqRel);
+                chat.clone()
+            });
+        }
     }
 }
 
 impl Drop for TurnExtensions {
     fn drop(&mut self) {
-        self.scope.chat.turns.fetch_sub(1, Ordering::AcqRel);
+        if let Some(chat) = self.turn.get() {
+            chat.turns.fetch_sub(1, Ordering::AcqRel);
+        }
     }
 }
 
@@ -284,7 +313,7 @@ impl Extensions {
             settings: SettingsStore::open(&paths.config)
                 .map_err(|error| RuntimeError::State(error.to_string()))?,
             agents_from_settings,
-            chats: HashMap::new(),
+            chats: Chats::default(),
             admission: Arc::new(Semaphore::new(MAX_OPEN_PROCESSES)),
             cleanup: None,
             commands: JoinSet::new(),
@@ -297,6 +326,7 @@ impl Extensions {
         load(&self.settings).is_ok_and(|extensions| extensions.iter().any(may_launch))
     }
 
+    /// A scope for the chat's commands, with its entry in the chat table.
     /// Returns `None` when no extension may launch or the chat table is full.
     /// Processes start in `cwd` with `environment`, the chat's snapshot.
     pub(crate) fn scope(
@@ -309,32 +339,56 @@ impl Extensions {
         if !self.any_launchable() {
             return None;
         }
-        if self.chats.len() >= MAX_TRACKED_CHATS && !self.chats.contains_key(&session) {
+        let full = |chats: &HashMap<_, _>| {
+            chats.len() >= MAX_TRACKED_CHATS && !chats.contains_key(&session)
+        };
+        if full(&self.chats()) {
             self.reap();
-            if self.chats.len() >= MAX_TRACKED_CHATS {
+            if full(&self.chats()) {
                 return None;
             }
         }
-        Some(ChatScope {
+        let scope = self.chat_scope(session, cwd, environment, ephemeral);
+        scope.chat()?;
+        Some(scope)
+    }
+
+    /// A root chat's adapter for one turn. It has no tools while no extension
+    /// may launch, and adds the chat to the table only when one may.
+    pub(crate) fn for_turn(
+        &self,
+        session: SessionId,
+        lease: RunLease,
+        cwd: &Path,
+        environment: &[(OsString, OsString)],
+        ephemeral: bool,
+    ) -> Arc<dyn ExternalTools> {
+        let scope = self.chat_scope(session, cwd, environment, ephemeral);
+        Arc::new(TurnExtensions::new(scope, lease))
+    }
+
+    fn chat_scope(
+        &self,
+        session: SessionId,
+        cwd: &Path,
+        environment: &[(OsString, OsString)],
+        ephemeral: bool,
+    ) -> ChatScope {
+        ChatScope {
             ephemeral,
             settings: self.settings.clone(),
             agents_from_settings: self.agents_from_settings,
-            chat: self.chats.entry(session).or_default().clone(),
+            chats: self.chats.clone(),
+            session,
+            chat: Arc::default(),
             cwd: cwd.to_path_buf(),
             environment: environment.to_vec(),
             admission: self.admission.clone(),
-        })
+        }
     }
 
-    pub(crate) fn for_turn(
-        &mut self,
-        session: SessionId,
-        lease: RunLease,
-        context: &ToolContext,
-        ephemeral: bool,
-    ) -> Option<Arc<dyn ExternalTools>> {
-        let scope = self.scope(session, &context.cwd, &context.environment, ephemeral)?;
-        Some(Arc::new(TurnExtensions::new(scope, lease)))
+    fn chats(&self) -> std::sync::MutexGuard<'_, HashMap<SessionId, Arc<Chat>>> {
+        self.chats.lock().expect("extension chats lock")
     }
 
     pub(crate) fn command_capacity(&self) -> bool {
@@ -375,7 +429,7 @@ impl Extensions {
     }
 
     pub(crate) fn has_chats(&self) -> bool {
-        !self.chats.is_empty()
+        !self.chats().is_empty()
     }
 
     pub(crate) fn status(&self) -> Result<Vec<ExtensionStatus>> {
@@ -394,7 +448,7 @@ impl Extensions {
                 last_error: None,
             };
             let mut latest: Option<(Instant, Health)> = None;
-            for chat in self.chats.values() {
+            for chat in self.chats().values() {
                 let health = chat.health.lock().expect("extension health lock");
                 let Some(health) = health
                     .get(&extension.name)
@@ -438,7 +492,7 @@ impl Extensions {
             .map(|extension| (extension.name.clone(), extension))
             .collect();
         let mut closed = Vec::new();
-        self.chats.retain(|_, chat| {
+        self.chats().retain(|_, chat| {
             let turn_running = chat.turns.load(Ordering::Acquire) > 0;
             let mut slots = chat.slots.lock().expect("extension slots lock");
             let mut health = chat.health.lock().expect("extension health lock");
@@ -484,7 +538,8 @@ impl Extensions {
             task.await.map_err(|_| RuntimeError::WorkerStopped)?;
         }
         let mut closed = Vec::new();
-        for (_, chat) in self.chats.drain() {
+        let chats = std::mem::take(&mut *self.chats());
+        for chat in chats.into_values() {
             let slots = std::mem::take(&mut *chat.slots.lock().expect("extension slots lock"));
             for slot in slots.into_values() {
                 closed.extend(slot.open.lock().await.take());
@@ -506,6 +561,22 @@ async fn shutdown_all(closed: Vec<Open>) {
 type Guard<'a> = MutexGuard<'a, Option<Open>>;
 
 impl ChatScope {
+    /// This chat's entry, added to the shared table on first use. `None` while
+    /// the table is full; the daemon's reap tick frees entries of idle chats.
+    fn chat(&self) -> Option<&Arc<Chat>> {
+        if let Some(chat) = self.chat.get() {
+            return Some(chat);
+        }
+        let chat = {
+            let mut chats = self.chats.lock().expect("extension chats lock");
+            if chats.len() >= MAX_TRACKED_CHATS && !chats.contains_key(&self.session) {
+                return None;
+            }
+            chats.entry(self.session).or_default().clone()
+        };
+        Some(self.chat.get_or_init(|| chat))
+    }
+
     /// The tools' revision for [`ExternalTools::revision`]: the extensions
     /// that may launch, while this chat may use them.
     fn revision(&self) -> Option<u64> {
@@ -557,18 +628,23 @@ impl ChatScope {
         self.current(&extension.name).as_ref() == Some(extension)
     }
 
-    fn slot(&self, name: &str) -> Arc<Slot> {
-        self.chat
-            .slots
-            .lock()
-            .expect("extension slots lock")
-            .entry(name.to_owned())
-            .or_default()
-            .clone()
+    /// The extension's slot, adding the chat to the table first. `None` while
+    /// the table is full.
+    fn slot(&self, name: &str) -> Option<Arc<Slot>> {
+        Some(
+            self.chat()?
+                .slots
+                .lock()
+                .expect("extension slots lock")
+                .entry(name.to_owned())
+                .or_default()
+                .clone(),
+        )
     }
 
     fn existing_slot(&self, name: &str) -> Option<Arc<Slot>> {
         self.chat
+            .get()?
             .slots
             .lock()
             .expect("extension slots lock")
@@ -600,7 +676,11 @@ impl ChatScope {
         error: Option<String>,
         description: Option<&Description>,
     ) {
-        let mut health = self.chat.health.lock().expect("extension health lock");
+        // Only an extension with a slot is recorded, and its slot added the chat.
+        let Some(chat) = self.chat.get() else {
+            return;
+        };
+        let mut health = chat.health.lock().expect("extension health lock");
         let previous = health
             .get(&extension.name)
             .filter(|health| health.settings == extension.settings)
@@ -627,8 +707,10 @@ impl ChatScope {
     /// broken executable cannot add its startup timeout to every request.
     /// User commands still retry immediately.
     fn backing_off(&self, extension: &DiscoveredExtension) -> bool {
-        self.chat
-            .health
+        let Some(chat) = self.chat.get() else {
+            return false;
+        };
+        chat.health
             .lock()
             .expect("extension health lock")
             .get(&extension.name)
@@ -724,7 +806,9 @@ impl ChatScope {
             {
                 continue;
             }
-            let slot = self.slot(&extension.name);
+            let Some(slot) = self.slot(&extension.name) else {
+                break;
+            };
             if let Ok(open) = slot.open.try_lock()
                 && self
                     .start(&slot, open, &extension, cancellation)
@@ -805,7 +889,10 @@ impl ChatScope {
                 return list;
             }
         };
-        let turn_running = self.chat.turns.load(Ordering::Acquire) > 0;
+        let turn_running = self
+            .chat
+            .get()
+            .is_some_and(|chat| chat.turns.load(Ordering::Acquire) > 0);
         let mut restart = reload;
         if reload && turn_running && extensions.iter().any(may_launch) {
             restart = false;
@@ -827,7 +914,10 @@ impl ChatScope {
                     continue;
                 }
             };
-            let slot = self.slot(&extension.name);
+            let Some(slot) = self.slot(&extension.name) else {
+                list.diagnostics.push(TOO_MANY_CHATS.into());
+                break;
+            };
             let started = match slot.open.try_lock() {
                 Ok(mut open) => {
                     if restart && let Some(mut previous) = open.take() {
@@ -904,7 +994,10 @@ impl ChatScope {
                 return outcome;
             }
         };
-        let slot = self.slot(extension_name);
+        let Some(slot) = self.slot(extension_name) else {
+            outcome.failure = Some(TOO_MANY_CHATS.into());
+            return outcome;
+        };
         let mut open = match self.open(&slot, &extension, cancellation).await {
             Ok(open) => open,
             Err(error) => {
@@ -958,7 +1051,11 @@ impl ExternalTools for TurnExtensions {
         &'a self,
         cancellation: &'a Cancellation,
     ) -> ExternalToolFuture<'a, Vec<ToolDefinition>> {
-        Box::pin(self.scope.definitions(self.lease, cancellation))
+        Box::pin(async move {
+            let definitions = self.scope.definitions(self.lease, cancellation).await;
+            self.count();
+            definitions
+        })
     }
 
     fn call<'a>(

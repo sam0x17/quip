@@ -1,9 +1,11 @@
 //! A change to the agent permissions in settings reaches the next model
 //! request of a running turn, goal or child, including one queued for the
-//! only inference slot while another chat uses it.
+//! only inference slot while another chat uses it. So does an MCP server or
+//! extension enabled while a root chat runs.
 use super::*;
 use quip_runtime::{
     CredentialMode, ExecutionSettings, ExternalQwenSettings, Settings, SettingsStore,
+    settings::{ExtensionSettings, McpServerSettings},
 };
 
 const NO_SHELL: AgentPermissions = AgentPermissions {
@@ -374,5 +376,178 @@ async fn a_widening_reaches_children_started_under_narrower_settings() {
         advertised(&fourth, "bash"),
         "the grandchild's first request"
     );
+    daemon.stop().await;
+}
+
+const NOTE_TOOL: &str = "mcp__notes__write_note";
+const ECHO_TOOL: &str = "ext__fake__echo";
+
+/// An MCP server with one tool. Started for the chat labelled `queued`, it
+/// creates `queued-started` and answers only once `queued-go` exists, or
+/// after 5 s, so a failed test leaves no process behind.
+const SERVER: &str = r#"
+while IFS= read -r line; do
+    field=${line#*\"id\":}
+    id=${field%%[!0-9]*}
+    case "$line" in
+      *'"method":"initialize"'*)
+        if test "$QUIP_MCP_LABEL" = queued; then
+            : > queued-started
+            waited=0
+            while test ! -e queued-go && test "$waited" -lt 500; do
+                /bin/sleep 0.01
+                waited=$((waited + 1))
+            done
+        fi
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"notes","version":"1"}}}\n' "$id";;
+      *'"method":"tools/list"'*)
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"write_note","inputSchema":{"type":"object"}}]}}\n' "$id";;
+    esac
+done
+"#;
+
+/// An extension with one tool that speaks just enough of the wire format.
+const EXTENSION: &str = r#"
+while IFS= read -r line; do
+    field=${line#*\"id\":}
+    id=${field%%[!0-9]*}
+    case "$line" in
+      *'"type":"hello"'*)
+        printf '%s\n' '{"type":"hello","protocol":1,"extension":{"name":"fake","version":"1"},"capabilities":["tools","commands"]}';;
+      *'"type":"describe"'*)
+        printf '{"type":"manifest","id":%s,"manifest":{"tools":[{"name":"echo","description":"Echo","parameters":{"type":"object"}}],"commands":[]}}\n' "$id";;
+      *'"type":"shutdown"'*)
+        exit 0;;
+    esac
+done
+"#;
+
+/// Configures the `notes` MCP server and the `fake` extension, both
+/// disabled, as `/settings` leaves them until the user turns them on.
+fn configure_external_tools(fixture: &Fixture, store: &SettingsStore) {
+    let snapshot = store.load().unwrap();
+    let mut settings = snapshot.settings;
+    settings.mcp.servers.insert(
+        "notes".into(),
+        McpServerSettings::Stdio {
+            enabled: false,
+            executable: "/bin/sh".into(),
+            args: vec!["-c".into(), SERVER.into()],
+            cwd: fixture.cwd.clone(),
+            inherit_environment: Some(vec!["QUIP_MCP_LABEL".into()]),
+        },
+    );
+    let mut extension = ExtensionSettings::new("/bin/sh");
+    extension.args = vec!["-c".into(), EXTENSION.into()];
+    settings.extensions.insert("fake", extension);
+    store.update(&snapshot.stamp, settings).unwrap();
+}
+
+/// Turns on the MCP server and, with `extension`, the extension.
+fn enable_external_tools(store: &SettingsStore, extension: bool) {
+    let snapshot = store.load().unwrap();
+    let mut settings = snapshot.settings;
+    settings
+        .mcp
+        .servers
+        .get_mut("notes")
+        .unwrap()
+        .set_enabled(true);
+    if extension {
+        settings.extensions.0.get_mut("fake").unwrap().enabled = true;
+    }
+    store.update(&snapshot.stamp, settings).unwrap();
+}
+
+async fn labelled(fixture: &Fixture, client: &mut Client, label: &str) -> Session {
+    fixture
+        .session_with_environment(
+            client,
+            vec![
+                ("SHELL".into(), "/bin/sh".into()),
+                ("PATH".into(), "/usr/bin:/bin".into()),
+                ("QUIP_MCP_LABEL".into(), label.into()),
+            ],
+        )
+        .await
+}
+
+/// A root chat that started with nothing enabled still has MCP and
+/// extension adapters, so a server or extension turned on during its turn
+/// is offered from its next request.
+#[tokio::test]
+async fn an_mcp_server_and_an_extension_enabled_mid_turn_reach_the_next_request() {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let store = saved(&fixture, endpoint, AgentPermissions::FULL);
+    configure_external_tools(&fixture, &store);
+    let (daemon, mut client) = start(&fixture, &store).await;
+    let session = fixture.session(&mut client).await;
+    let run = begin(&mut client, &session).await;
+    let (mut call, first) = request(&listener).await;
+    assert!(!advertised(&first, NOTE_TOOL) && !advertised(&first, ECHO_TOOL));
+    enable_external_tools(&store, true);
+    reply(&mut call, &tool("look", "ls", json!({}))).await;
+    let (mut call, second) = request(&listener).await;
+    assert!(advertised(&second, NOTE_TOOL), "{second}");
+    assert!(advertised(&second, ECHO_TOOL), "{second}");
+    say(&mut call, "Done.").await;
+    assert_eq!(
+        finished_run(&mut client, run.id).await.state,
+        RunState::Completed
+    );
+    daemon.stop().await;
+}
+
+/// A server turned on while the request waits for the only inference slot
+/// starts after the request has given the slot up: another chat's request
+/// reaches the model while it starts. Its tool then reaches the request.
+#[tokio::test]
+async fn an_mcp_server_enabled_while_queued_starts_without_the_slot_and_reaches_the_request() {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let store = saved(&fixture, endpoint, AgentPermissions::FULL);
+    configure_external_tools(&fixture, &store);
+    let (daemon, mut client) = start(&fixture, &store).await;
+    let busy = labelled(&fixture, &mut client, "busy").await;
+    let queued = labelled(&fixture, &mut client, "queued").await;
+    let other = labelled(&fixture, &mut client, "other").await;
+    let busy_run = begin(&mut client, &busy).await;
+    let (mut busy_call, _) = request(&listener).await;
+    let run = begin(&mut client, &queued).await;
+    queued_for_model(&mut client, run.id).await;
+    enable_external_tools(&store, false);
+    say(&mut busy_call, "Done.").await;
+
+    let started = fixture.cwd.join("queued-started");
+    bounded(async {
+        while !started.exists() {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    let other_run = begin(&mut client, &other).await;
+    let (mut other_call, other_first) = request(&listener).await;
+    assert!(
+        advertised(&other_first, NOTE_TOOL),
+        "the other chat's request, sent while the queued chat's server starts: {other_first}"
+    );
+    fs::write(fixture.cwd.join("queued-go"), "").unwrap();
+    say(&mut other_call, "Done.").await;
+
+    let (mut call, first) = request(&listener).await;
+    assert!(advertised(&first, NOTE_TOOL), "{first}");
+    let patches = system_patches(&history(&mut client, queued.active_branch).await)
+        .into_iter()
+        .filter(|patch| patch.tools_added.iter().any(|tool| tool.name == NOTE_TOOL))
+        .count();
+    assert_eq!(patches, 1);
+    say(&mut call, "Done.").await;
+    for id in [run.id, busy_run.id, other_run.id] {
+        assert_eq!(
+            finished_run(&mut client, id).await.state,
+            RunState::Completed
+        );
+    }
     daemon.stop().await;
 }

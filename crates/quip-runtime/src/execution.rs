@@ -800,17 +800,24 @@ impl Supervisor {
             (goal, wake) => goal.or(wake),
         };
         let lease = run.lease();
-        // Only roots receive these adapters. Discovery and dispatch both require full access.
+        // Only roots receive these adapters, even with nothing enabled, so a
+        // server or extension enabled later reaches the turn's next request.
+        // Discovery and dispatch both require full access.
         let (mcp, extensions) = if root_session {
             (
-                self.mcp.for_turn(
+                Some(self.mcp.for_turn(
                     run.session_id,
                     lease,
                     &tool_context.environment,
                     ephemeral.is_some(),
-                ),
-                self.extensions
-                    .for_turn(run.session_id, lease, &tool_context, ephemeral.is_some()),
+                )),
+                Some(self.extensions.for_turn(
+                    run.session_id,
+                    lease,
+                    &tool_context.cwd,
+                    &tool_context.environment,
+                    ephemeral.is_some(),
+                )),
             )
         } else {
             (None, None)

@@ -107,7 +107,8 @@ fn lease() -> RunLease {
     }
 }
 
-fn backdate(chat: &Chat, by: Duration) {
+fn backdate(scope: &ChatScope, by: Duration) {
+    let chat = scope.chat.get().expect("the chat has an entry");
     let past = Instant::now().checked_sub(by).unwrap();
     for health in chat.health.lock().unwrap().values_mut() {
         health.observed = past;
@@ -133,7 +134,7 @@ async fn status_stays_visible_during_a_long_turn_and_idle_processes_stop_after_i
 
     // A turn that has made no extension request for longer than the idle
     // timeout keeps its process and its status.
-    backdate(&scope.chat, IDLE_TIMEOUT * 2);
+    backdate(&scope, IDLE_TIMEOUT * 2);
     fixture.extensions.reap();
     let status = &fixture.extensions.status().unwrap()[0];
     assert_eq!(status.running_sessions, 1);
@@ -162,7 +163,7 @@ async fn restricted_agent_permissions_explain_why_commands_are_missing() {
     assert!(scope.definitions(lease(), &cancellation).await.is_empty());
     // Nothing was started.
     assert_eq!(fixture.running(), 0);
-    assert!(scope.chat.slots.lock().unwrap().is_empty());
+    assert!(scope.chat.get().unwrap().slots.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -255,7 +256,7 @@ async fn model_requests_back_off_from_an_extension_that_failed_to_start() {
     assert_eq!(fixture.lines("starts"), 2);
 
     // Once the backoff has passed, a model request tries again.
-    backdate(&scope.chat, STARTUP_BACKOFF);
+    backdate(&scope, STARTUP_BACKOFF);
     assert!(scope.definitions(lease(), &cancellation).await.is_empty());
     assert_eq!(fixture.lines("starts"), 3);
     fixture.extensions.shutdown().await.unwrap();
