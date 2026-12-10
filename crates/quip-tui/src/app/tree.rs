@@ -655,7 +655,9 @@ impl App {
                 "No entries in session"
             };
             self.tree = None;
-            self.notice(message.into());
+            // Pi shows these with `showStatus`, so a repeated attempt updates
+            // the last status line instead of adding another.
+            self.transcript.add_notice(message.into(), true);
         }
     }
 
@@ -1029,5 +1031,40 @@ mod tests {
         assert!(tree.filter == Filter::Default);
         assert_eq!(tree.rows.len(), 2);
         assert!(!rows(&mut app).iter().any(|row| row.contains("[labeled]")));
+    }
+
+    #[test]
+    fn repeated_double_escapes_on_an_empty_chat_keep_one_status_line() {
+        use quip_types::DoubleEscapeAction;
+        for (action, message) in [
+            (DoubleEscapeAction::Tree, "No entries in session"),
+            (DoubleEscapeAction::Fork, "No messages to fork from"),
+        ] {
+            let mut app = attached();
+            app.preferences.ui.double_escape_action = action;
+            let (actions, mut receiver) = mpsc::channel(4);
+            for _ in 0..3 {
+                for _ in 0..2 {
+                    assert!(!app.key(key(KeyCode::Esc, KeyModifiers::NONE), &actions));
+                }
+                assert!(matches!(
+                    receiver.try_recv(),
+                    Ok(Action::ReadTree { after: None, .. })
+                ));
+                let mut empty = chat(&app);
+                empty.entries.clear();
+                empty.branch.head = None;
+                app.tree_page(empty, None);
+                assert!(app.tree.is_none());
+            }
+            // Pi's `showStatus` updates its last status line in place.
+            let shown: Vec<String> = app
+                .transcript
+                .rows(100)
+                .iter()
+                .map(|line| line.to_string().trim_end().to_owned())
+                .collect();
+            assert_eq!(shown, ["".to_owned(), format!(" {message}")], "{action:?}");
+        }
     }
 }
