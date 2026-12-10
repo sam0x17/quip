@@ -246,15 +246,15 @@ fn reconnect(expected_attempt: Option<u64>) -> McpSessionAction {
 }
 
 impl Fixture {
-    fn row(&self) -> McpServerView {
-        self.pool.row("/config/settings.toml", None)
+    fn row(&self, session: SessionId) -> McpServerView {
+        self.pool.row(session, "/config/settings.toml", None)
     }
 
     /// Polls the row until no catalog check runs.
-    async fn checked(&self) -> McpServerView {
+    async fn checked(&self, session: SessionId) -> McpServerView {
         timeout(Duration::from_secs(5), async {
             loop {
-                let row = self.row();
+                let row = self.row(session);
                 if row.state != McpConnectionState::Connecting {
                     break row;
                 }
@@ -270,7 +270,7 @@ impl Fixture {
 async fn the_mcp_row_follows_the_catalog_check() {
     let mut fixture = Fixture::new();
     let session = SessionId::new();
-    let row = fixture.row();
+    let row = fixture.row(session);
     assert_eq!(row.server, McpServerRef::Lightpanda);
     assert_eq!(row.name, "lightpanda");
     assert_eq!(row.transport, None);
@@ -288,13 +288,13 @@ async fn the_mcp_row_follows_the_catalog_check() {
     // the chat.
     fixture.pool.act(session, &CONNECT);
     fixture.pool.act(session, &CONNECT);
-    let row = fixture.row();
+    let row = fixture.row(session);
     assert_eq!(
         (row.state, row.attempt),
         (McpConnectionState::Connecting, 1)
     );
     fs::write(fixture.marker("ready"), []).unwrap();
-    let row = fixture.checked().await;
+    let row = fixture.checked(session).await;
     assert_eq!(row.state, McpConnectionState::Connected);
     assert_eq!(row.attempt, 1);
     assert_eq!(row.tools.len(), LIGHTPANDA_TOOLS.len());
@@ -309,20 +309,25 @@ async fn the_mcp_row_follows_the_catalog_check() {
         LIGHTPANDA_TOOLS.len()
     );
     fixture.pool.act(session, &CONNECT);
-    assert_eq!(fixture.row().attempt, 1);
+    assert_eq!(fixture.row(session).attempt, 1);
 
     fixture.update_settings(|settings| settings.lightpanda = false);
-    let row = fixture.row();
+    let row = fixture.row(session);
     assert_eq!(
         (row.enabled, row.state),
         (false, McpConnectionState::Disabled)
     );
     assert!(row.tools.is_empty());
-    let row = fixture.pool.row("/config/settings.toml", Some("why"));
+    let row = fixture
+        .pool
+        .row(session, "/config/settings.toml", Some("why"));
     assert_eq!(row.state, McpConnectionState::Disabled);
     fixture.update_settings(|settings| settings.lightpanda = true);
     assert_eq!(
-        fixture.pool.row("/config/settings.toml", Some("why")).state,
+        fixture
+            .pool
+            .row(session, "/config/settings.toml", Some("why"))
+            .state,
         McpConnectionState::Unavailable {
             reason: "why".into()
         }
@@ -337,19 +342,19 @@ async fn a_failed_check_stays_until_cleared_and_reconnect_closes_the_chats_brows
     let session = SessionId::new();
     fs::write(fixture.marker("broken"), []).unwrap();
     fixture.pool.act(session, &CONNECT);
-    let row = fixture.checked().await;
+    let row = fixture.checked(session).await;
     assert!(
         matches!(&row.state, McpConnectionState::Failed { error } if error.contains("Lightpanda")),
         "{row:?}"
     );
     // A view does not retry it; applying the enabled flag does.
     fixture.pool.act(session, &CONNECT);
-    assert_eq!(fixture.row().attempt, row.attempt);
+    assert_eq!(fixture.row(session).attempt, row.attempt);
     let sync = McpSessionAction::Sync {
         server: McpServerRef::Lightpanda,
     };
     fixture.pool.act(session, &sync);
-    let row = fixture.checked().await;
+    let row = fixture.checked(session).await;
     assert!(matches!(row.state, McpConnectionState::Failed { .. }));
     assert_eq!(row.attempt, 2);
 
@@ -373,7 +378,7 @@ async fn a_failed_check_stays_until_cleared_and_reconnect_closes_the_chats_brows
 
     // Reconnect closes it and checks the catalog again.
     fixture.pool.act(session, &reconnect(Some(row.attempt)));
-    let row = fixture.checked().await;
+    let row = fixture.checked(session).await;
     assert_eq!((row.state, row.attempt), (McpConnectionState::Connected, 3));
     timeout(Duration::from_secs(5), async {
         while chat_profile.exists() {
@@ -385,8 +390,53 @@ async fn a_failed_check_stays_until_cleared_and_reconnect_closes_the_chats_brows
 
     // A retried request names the check it already replaced.
     fixture.pool.act(session, &reconnect(Some(2)));
-    let row = fixture.row();
+    let row = fixture.row(session);
     assert_eq!((row.state, row.attempt), (McpConnectionState::Connected, 3));
     drop(browser);
     fixture.pool.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn each_chat_numbers_its_own_catalog_checks() {
+    let mut fixture = Fixture::new();
+    fs::write(fixture.marker("ready"), []).unwrap();
+    let (first, second) = (SessionId::new(), SessionId::new());
+    fixture.pool.act(first, &CONNECT);
+    let row = fixture.checked(first).await;
+    assert_eq!((row.state, row.attempt), (McpConnectionState::Connected, 1));
+    assert_eq!(fixture.row(second).attempt, 0);
+
+    // Another chat's check leaves this chat's attempt current, so its
+    // reconnect still runs.
+    fixture.pool.act(second, &reconnect(Some(0)));
+    assert_eq!(fixture.checked(second).await.attempt, 2);
+    assert_eq!(fixture.row(first).attempt, 1);
+    fixture.pool.act(first, &reconnect(Some(1)));
+    let row = fixture.checked(first).await;
+    assert_eq!((row.state, row.attempt), (McpConnectionState::Connected, 3));
+    assert_eq!(fixture.row(second).attempt, 2);
+
+    // Its retry names a check it already replaced.
+    fixture.pool.act(first, &reconnect(Some(1)));
+    assert_eq!(fixture.row(first).attempt, 3);
+    fixture.pool.shutdown().await.unwrap();
+}
+
+#[test]
+fn past_the_limit_the_chat_with_the_oldest_check_is_forgotten() {
+    let mut attempts = Attempts::default();
+    let chats: Vec<_> = (0..MAX_TRACKED_ATTEMPTS)
+        .map(|_| SessionId::new())
+        .collect();
+    for chat in &chats {
+        attempts.start(*chat);
+    }
+    // The first chat checks again, so the second has the oldest check.
+    let again = attempts.start(chats[0]);
+    let newest = attempts.start(SessionId::new());
+    assert_eq!(newest, again + 1);
+    assert_eq!(attempts.chats.len(), MAX_TRACKED_ATTEMPTS);
+    assert_eq!(attempts.get(chats[1]), 0);
+    assert_eq!(attempts.get(chats[0]), again);
+    assert_eq!(attempts.get(chats[2]), 3);
 }

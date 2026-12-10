@@ -34,10 +34,13 @@ pub struct LightpandaConfig {
 }
 
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(3);
+/// How many chats' last catalog checks are remembered.
+const MAX_TRACKED_ATTEMPTS: usize = 128;
 
 pub(crate) struct Browsers {
     shared: Arc<Shared>,
     sessions: HashMap<SessionId, Arc<SessionBrowser>>,
+    attempts: Attempts,
     cleanup: Option<JoinHandle<()>>,
     /// Catalog checks and browser closes that clients started. A stop
     /// aborts them.
@@ -64,8 +67,40 @@ struct Catalog {
     last_error: Option<String>,
     /// Discoveries running or waiting for one.
     checking: usize,
-    /// The last check a client started.
-    attempt: u64,
+}
+
+/// The last catalog check each chat started. The numbers increase across
+/// the daemon, so a chat's number changes only with its own checks and a
+/// retried reconnect from one chat is told apart from another chat's.
+#[derive(Default)]
+struct Attempts {
+    chats: HashMap<SessionId, u64>,
+    last: u64,
+}
+
+impl Attempts {
+    /// The chat's last check, or 0 when it started none.
+    fn get(&self, session: SessionId) -> u64 {
+        self.chats.get(&session).copied().unwrap_or(0)
+    }
+
+    /// Numbers a new check for the chat. Past the limit, the chat whose last
+    /// check is the oldest is forgotten and shows none.
+    fn start(&mut self, session: SessionId) -> u64 {
+        if self.chats.len() >= MAX_TRACKED_ATTEMPTS && !self.chats.contains_key(&session) {
+            let oldest = self
+                .chats
+                .iter()
+                .min_by_key(|(_, attempt)| **attempt)
+                .map(|(chat, _)| *chat);
+            if let Some(oldest) = oldest {
+                self.chats.remove(&oldest);
+            }
+        }
+        self.last += 1;
+        self.chats.insert(session, self.last);
+        self.last
+    }
 }
 
 /// Counts a running or waiting discovery while it lives.
@@ -114,6 +149,7 @@ impl Browsers {
                 catalog: SyncMutex::default(),
             }),
             sessions: HashMap::new(),
+            attempts: Attempts::default(),
             cleanup: None,
             tasks: JoinSet::new(),
         })
@@ -157,23 +193,23 @@ impl Browsers {
                     && catalog.last_error.is_none();
                 drop(catalog);
                 if idle {
-                    self.check(None);
+                    self.check(session, None);
                 }
             }
             McpSessionAction::Reconnect {
                 server: McpServerRef::Lightpanda,
                 expected_attempt,
             } => {
-                let mut catalog = self.shared.catalog();
                 // A retried request finds the check it started.
-                if expected_attempt.is_some_and(|expected| expected < catalog.attempt) {
+                if expected_attempt.is_some_and(|expected| expected < self.attempts.get(session)) {
                     return;
                 }
+                let mut catalog = self.shared.catalog();
                 catalog.tools = None;
                 catalog.last_error = None;
                 drop(catalog);
                 let browser = self.sessions.get(&session).cloned();
-                self.check(browser);
+                self.check(session, browser);
             }
             McpSessionAction::Sync {
                 server: McpServerRef::Lightpanda,
@@ -183,7 +219,7 @@ impl Browsers {
                 let idle = catalog.tools.is_none() && catalog.checking == 0;
                 drop(catalog);
                 if idle {
-                    self.check(None);
+                    self.check(session, None);
                 }
             }
             _ => {}
@@ -191,10 +227,11 @@ impl Browsers {
     }
 
     /// Discovers the catalog in the background for up to the panel's
-    /// connect timeout, after closing the chat's browser when given.
-    fn check(&mut self, browser: Option<Arc<SessionBrowser>>) {
+    /// connect timeout, after closing the chat's browser when given. The
+    /// check counts as the chat's next attempt.
+    fn check(&mut self, session: SessionId, browser: Option<Arc<SessionBrowser>>) {
         let checking = Checking::new(&self.shared);
-        self.shared.catalog().attempt += 1;
+        self.attempts.start(session);
         let shared = self.shared.clone();
         self.tasks.spawn(async move {
             let _checking = checking;
@@ -215,8 +252,14 @@ impl Browsers {
     }
 
     /// Lightpanda as a chat's MCP view lists it. `source` is the settings
-    /// file that names it.
-    pub(crate) fn row(&self, source: &str, unavailable: Option<&str>) -> McpServerView {
+    /// file that names it. The state follows the daemon's catalog; the
+    /// attempt is the chat's own last check.
+    pub(crate) fn row(
+        &self,
+        session: SessionId,
+        source: &str,
+        unavailable: Option<&str>,
+    ) -> McpServerView {
         let enabled = self.shared.switched_on();
         let catalog = self.shared.catalog();
         let state = view::derive_state(&view::Observed {
@@ -240,7 +283,7 @@ impl Browsers {
             _ => Vec::new(),
         };
         let mut row = view::lightpanda(&self.shared.config.executable, source, enabled, state);
-        row.attempt = catalog.attempt;
+        row.attempt = self.attempts.get(session);
         row.tools = tools;
         row
     }

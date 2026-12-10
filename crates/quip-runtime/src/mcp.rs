@@ -580,7 +580,7 @@ impl McpServers {
                 if matches!(access, Access::Full { .. }) {
                     browsers.act(session, action);
                 }
-                rows.push(browsers.row(&self.settings_path, restriction.as_deref()));
+                rows.push(browsers.row(session, &self.settings_path, restriction.as_deref()));
             }
             // Settings name an executable the daemon did not start with.
             None => {
