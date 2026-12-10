@@ -23,7 +23,7 @@ use std::{
     io::{self, Read},
     os::unix::fs::{DirBuilderExt, PermissionsExt},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::{Child, Command, Stdio},
     sync::{
         atomic::{AtomicU64, Ordering},
         mpsc,
@@ -235,14 +235,34 @@ fn keep_variable(name: &OsStr, query: CliQuery) -> bool {
         && !name.starts_with("CLAUDE_CODE_CHILD_")
 }
 
+/// How many times a start that fails with "text file busy" is tried. Linux
+/// will not execute a file that any process holds open for writing: an
+/// updater rewriting the CLI, or a child forked by another thread that has
+/// not reached exec yet and still holds a descriptor opened for writing.
+const BUSY_ATTEMPTS: u64 = 5;
+
+/// Starts `command`, retrying a busy executable after 10, 20, 30 and 40 ms.
+fn spawn(command: &mut Command) -> io::Result<Child> {
+    let mut attempt = 1;
+    loop {
+        match command.spawn() {
+            Err(error)
+                if error.kind() == io::ErrorKind::ExecutableFileBusy && attempt < BUSY_ATTEMPTS =>
+            {
+                thread::sleep(Duration::from_millis(10 * attempt));
+                attempt += 1;
+            }
+            result => return result,
+        }
+    }
+}
+
 fn run_bounded(
     command: &mut Command,
     timeout: Duration,
     max_stdout: usize,
 ) -> Result<SpawnOutput, SpawnError> {
-    let mut child = command
-        .spawn()
-        .map_err(|error| SpawnError::Start(error.kind()))?;
+    let mut child = spawn(command).map_err(|error| SpawnError::Start(error.kind()))?;
     let Some(mut stdout) = child.stdout.take() else {
         let _ = child.kill();
         let _ = child.wait();
