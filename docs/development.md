@@ -1035,13 +1035,48 @@ chat's row shows its held mail, open questions, deferred wakes and the turns
 agent mail started since you last wrote there, for example `2 held messages ·
 1 open question · 3 turns started by agent mail`.
 
+A `bash` call that has run for 10 seconds moves to the background when mail
+that needs a reply waits for its chat: a question, a redirect, or anything the
+user sent. Updates and status mail wait for the call to end. The call then
+settles with a known, provisional result: `"status": "detached"` with the job
+ID, the PID, the output so far and a note that the exit will be delivered. The
+turn goes on and reads the mail in its next model request. The command keeps
+the call's timeout, and reaching it stops the command as a failure. When the
+command ends, Quip sends its chat a status message about itself, such as
+``Your background command `cargo build` (job ...) failed with exit code
+101.`` with the end of its output, and the whole output attached when that end
+omits some. The message wakes the chat like any other mail. While a job runs,
+an agent whose turn ends waits, with the reason `background command running`,
+instead of completing; a root chat's turn completes; and a goal waits for the
+job's exit before its next attempt. A chat may run 4 jobs at once, and a root
+chat with all its agents 16; a call over a limit stays in the foreground.
+Answering turns, ephemeral chats and your own `!` commands never move to the
+background. Quip does not stop a model's response or a started call to deliver
+mail; only `bash` moves aside.
+
+The pending area shows each of the chat's running jobs as `Background: cargo
+build (job 3c4d5e6f, 3 min)`. `/jobs` lists the running jobs of every chat,
+and `/jobs kill JOB` stops one, named by those 8 characters or the whole ID;
+its chat hears that you killed it. `quip run jobs [--session SESSION_ID]` and
+`quip run jobs --kill JOB` do the same from the CLI. Escape does not stop a
+background job. Cancelling an agent or deleting a chat kills its jobs. A
+daemon that stops leaves its jobs running, and the next daemon re-attaches each
+one by its recorded process identity and polls whether it still runs. It cannot
+see such a job's exit code or later output, so the exit notice says the exit
+code is unknown. A job whose process is gone after a restart is reported as
+lost, with its outcome unknown. A command that writes output after the daemon
+that started it stopped dies of SIGPIPE, because its output pipes closed with
+that daemon.
+
 The first delegated agent in a journal advances it to schema 13, which adds
 wait timeouts, and saves a verified backup of the previous schema; a journal
 that already has agents takes the same step when the daemon opens it. Mail left
 unread across that step keeps the rule it was accepted under, so only a
 question, answer, redirect or result, or a reply to a question its recipient
 still waits on, starts a turn; an older update is read at the recipient's next
-turn. Use a schema 13 binary when rolling back a daemon that has done so.
+turn. Use a schema 13 binary when rolling back a daemon that has done so. The first
+background job advances the journal to schema 14, which records jobs, in the
+same way; roll back with a schema 14 binary after that.
 Status mail, delivery decisions, run origins, mailbox summaries and each
 message's state use local protocol 4, so run `quip restart` after updating.
 
