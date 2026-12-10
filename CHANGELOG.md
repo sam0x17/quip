@@ -23,6 +23,38 @@ journal format or the library APIs.
 - In fullscreen, dragging the mouse selects transcript text (double-click for a
   word, triple-click for a line) and copies it when the button is released.
   Ctrl+X flashes `Copied!`.
+- `/permissions` and `quip settings permissions` set the `full`, `no-shell` or
+  `read-only` agent permission preset. They write only `[agents.permissions]`,
+  so they work while a whole save refuses the file.
+- The `immediate` apply class, for `[agents.permissions]` and `lightpanda`, in
+  save receipts and `quip settings show --json`.
+- A refused tool call tells the model what was refused, why, and how the user
+  can allow it. A call refused before it starts settles without starting.
+- A goal whose work needs a permission that the settings turned off blocks on
+  it instead of using up its attempts, and resumes by itself once the
+  permission is turned on.
+
+### Changed
+
+- A change to the agent permissions, from `/permissions`,
+  `quip settings permissions`, `/settings` or an editor, reaches running
+  chats, goals and sub-agents without a restart: the next tool call is checked
+  against it, and the next model request offers only the tools it allows. A
+  tool that has already started is not stopped. Sub-agents follow the settings
+  within the limits their parent gave them.
+  [Agent permissions](https://github.com/sam0x17/quip/blob/main/docs/development.md#agent-permissions)
+- The local protocol is now 6, for turns that wait while `settings.toml`
+  cannot be read. Run `quip restart` after updating; until then the client
+  reports a version mismatch with the running daemon.
+- A `settings.toml` that is removed while the daemon runs now means the
+  defaults, full access, as a file missing at startup already did. Before,
+  once the daemon had read a settings file, removing it left agents no tools.
+  A file Quip cannot read now holds running turns until it is fixed, without
+  taking their tools away, and a key this build does not know never widens
+  the permissions.
+  [Problems in settings.toml](https://github.com/sam0x17/quip/blob/main/docs/development.md#problems-in-settingstoml)
+- Your own `!` and `!!` commands no longer check the agent permissions, as in
+  Pi: you are the one running them.
 
 ## [0.1.0] - 2026-12-10
 
