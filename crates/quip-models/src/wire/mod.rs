@@ -4,5 +4,6 @@
 pub mod anthropic;
 pub mod common;
 pub mod ids;
+pub mod responses;
 pub mod seals;
 pub mod stream;
