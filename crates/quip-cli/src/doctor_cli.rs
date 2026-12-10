@@ -645,7 +645,14 @@ fn check_capacity(
         _ if runs_saved => Applies::EngineStart,
         _ => Applies::SavedSettings,
     };
-    let (status, detail) = capacity_detail(&view, applies, live_context);
+    let (status, mut detail) = capacity_detail(&view, applies, live_context);
+    let memory_bytes = quip_runtime::capacity::host::HostFacts::detect()
+        .mac()
+        .and_then(|mac| mac.memory_bytes);
+    if let Some(suggestion) = view.memory_suggestion(memory_bytes) {
+        detail.push(' ');
+        detail.push_str(&suggestion);
+    }
     report.checks.push(Check {
         name: "capacity",
         status,
@@ -692,6 +699,9 @@ fn capacity_detail(view: &CapacityView, applies: Applies, live: Option<u64>) -> 
         view.ceiling(),
         view.instances()
     );
+    if let Some(memory) = view.memory() {
+        detail.push_str(&format!(" Model memory: {}.", memory.label()));
+    }
     let fallback = capacity.automatic && view.unmeasured();
     if let Some(problem) = view.receipt_problem() {
         status = Status::Notice;
@@ -1048,6 +1058,69 @@ mod tests {
         }
     }
 
+    /// Doctor suggests SSD-backed embeddings when memory limits the
+    /// resident ceiling, with the report's measured numbers, or the
+    /// benchmark's when the probe did not measure offload; never once
+    /// offload is on.
+    #[test]
+    fn the_capacity_check_suggests_ssd_backed_embeddings_when_memory_limits_the_ceiling() {
+        let target = mac_target(true);
+        let measured = receipt(&target, 589_824);
+        let mut report = probe_report(&measured, Vec::new());
+        report.memory_model = Some(quip_runtime::capacity::MemoryModel {
+            resident_bytes: 62_706_000_000,
+            bytes_per_token: 46_080,
+            guard_bytes_per_token: None,
+        });
+        let offload = quip_runtime::capacity::ProbeAlternative {
+            instances: Some(1),
+            ple_ssd_offload: Some(true),
+            quantization: None,
+            available: true,
+            measured: true,
+            context_tokens: Some(1_048_576),
+            reason: None,
+            resident_bytes: Some(39_663_000_000),
+        };
+        let suggest = |report: CapacityProbeReport| {
+            view(
+                target.clone(),
+                ReceiptLookup::Matched(measured.clone()),
+                Parts {
+                    report: Some(report),
+                    ..Parts::default()
+                },
+            )
+            .memory_suggestion(Some(128 << 30))
+        };
+        let mut with_offload = report.clone();
+        with_offload.alternatives.push(offload);
+        assert_eq!(
+            suggest(with_offload).as_deref(),
+            Some(
+                "Memory limits the resident ceiling of 589,824 tokens; SSD-backed embeddings \
+                 keep 36.9 GiB per instance resident instead of 58.4 GiB and allow 1,048,576 \
+                 tokens (measured), about 10% slower: choose Model memory in /settings or run \
+                 `quip settings set execution.qwen4_ple_ssd_offload true`."
+            )
+        );
+        let benchmark = suggest(report.clone()).unwrap();
+        assert!(benchmark.contains("(benchmark estimate)"), "{benchmark}");
+
+        let mut pinned = target.clone();
+        pinned.profile.ple_ssd_offload = true;
+        let on = view(
+            pinned.clone(),
+            ReceiptLookup::Matched(receipt(&pinned, 589_824)),
+            Parts {
+                report: Some(report),
+                ..Parts::default()
+            },
+        );
+        assert_eq!(on.memory(), Some(quip_types::MemoryMode::SsdPle));
+        assert_eq!(on.memory_suggestion(Some(128 << 30)), None);
+    }
+
     fn run(phase: ProbePhase, detail: &str) -> ProbeRun {
         ProbeRun {
             schema_version: CAPACITY_RECORD_SCHEMA_VERSION,
@@ -1093,14 +1166,15 @@ mod tests {
             (
                 Status::Ok,
                 "Context ceiling 589,824 tokens (measured 2026-12-09, probe v1); requested \
-                 automatic. 1 instance (recommended 1)."
+                 automatic. 1 instance (recommended 1). Model memory: Resident."
                     .to_owned()
                     + CHOOSE
             )
         );
 
         let fallback = "Context ceiling 262,144 tokens (conservative default; not measured); \
-                        requested automatic. 1 instance (automatic).";
+                        requested automatic. 1 instance (automatic). Model memory: \
+                        Resident.";
         assert_eq!(
             check(ReceiptLookup::Missing, Parts::default()),
             (Status::Notice, fallback.to_owned() + PROBE + CHOOSE)
@@ -1160,7 +1234,7 @@ mod tests {
                 Status::Ok,
                 "Context ceiling 524,288 tokens (the context pin; measured 589,824 on \
                  2026-12-09, probe v1); requested 524,288 tokens (context_tokens pin). 1 instance \
-                 (automatic)."
+                 (automatic). Model memory: Resident."
                     .to_owned()
                     + CHOOSE
             )
@@ -1170,7 +1244,8 @@ mod tests {
             (
                 Status::Ok,
                 "Context ceiling 524,288 tokens (configured backend limit; not measured on this \
-                 host); requested 524,288 tokens (context_tokens pin). 1 instance (automatic)."
+                 host); requested 524,288 tokens (context_tokens pin). 1 instance (automatic). \
+                 Model memory: Resident."
                     .to_owned()
                     + CHOOSE
             )
@@ -1276,7 +1351,7 @@ mod tests {
         let view = view(target, ReceiptLookup::Missing, Parts::default());
         let resolved = "Context ceiling 524,288 tokens (configured backend limit; not measured on \
                         this host); requested 524,288 tokens (context_tokens pin). 1 instance \
-                        (automatic).";
+                        (automatic). Model memory: Resident.";
         assert_eq!(
             capacity_detail(&view, Applies::EngineStart, Some(524_288)),
             (Status::Ok, resolved.to_owned() + CHOOSE)
@@ -1343,7 +1418,7 @@ mod tests {
                 Status::Notice,
                 "Context ceiling 524,288 tokens (configured backend limit; not measured on this \
                  host); requested 524,288 tokens (context_tokens pin). 1 instance (automatic). \
-                 The running engine uses 1,048,576 tokens. The running daemon has not applied \
+                 Model memory: Resident. The running engine uses 1,048,576 tokens. The running daemon has not applied \
                  the saved settings, so `quip engine restart` still uses the settings it \
                  started with; restart the daemon to apply them. Chats can choose a lower \
                  ceiling in /model."

@@ -13,7 +13,7 @@ use quip_runtime::{
         read_probe_run, read_report, staleness_with_facts, utc_date,
     },
 };
-use quip_types::{CapacityPhase, CapacityRun, CapacityStatus};
+use quip_types::{CapacityPhase, CapacityRun, CapacityStatus, MemoryMode};
 use serde_json::{Value, json};
 use std::path::Path;
 
@@ -29,6 +29,8 @@ pub(crate) struct CapacityView {
     pub(crate) pins: Pins,
     /// The instance count the last report for this profile recommended.
     pub(crate) recommended_instances: Option<u32>,
+    /// The report of the measurement that applies, if any.
+    pub(crate) report: Option<CapacityProbeReport>,
     pub(crate) run: Option<ProbeRun>,
     pub(crate) applied: Option<AppliedCapacity>,
     /// Probe records that exist but cannot be read.
@@ -142,14 +144,13 @@ impl CapacityView {
             .applied
             .filter(|applied| applied.backend == profile.backend && applied.model == profile.model);
         // Only a report of this profile's measurement recommends a count.
-        let recommended_instances = parts
-            .report
+        let report = parts.report.filter(|report| match &lookup {
+            ReceiptLookup::Matched(receipt) => report.profile == receipt.profile,
+            _ => false,
+        });
+        let recommended_instances = report
             .as_ref()
-            .filter(|report| match &lookup {
-                ReceiptLookup::Matched(receipt) => report.profile == receipt.profile,
-                _ => false,
-            })
-            .map(|report| report.recommended_instances());
+            .map(CapacityProbeReport::recommended_instances);
         Self {
             target,
             lookup,
@@ -157,10 +158,44 @@ impl CapacityView {
             changes: parts.changes,
             pins: parts.pins,
             recommended_instances,
+            report,
             run,
             applied,
             unreadable: parts.unreadable,
         }
+    }
+
+    /// How a managed engine holds the model's per-layer embeddings: managed
+    /// oMLX as its settings say, managed llama.cpp always SSD-backed.
+    pub(crate) fn memory(&self) -> Option<MemoryMode> {
+        match self.target.profile.backend.as_str() {
+            "omlx" if self.target.profile.ple_ssd_offload => Some(MemoryMode::SsdPle),
+            "omlx" => Some(MemoryMode::Resident),
+            "external" => None,
+            _ => Some(MemoryMode::SsdPle),
+        }
+    }
+
+    /// Doctor's suggestion of SSD-backed embeddings for managed oMLX: when
+    /// memory limits the resident ceiling, or another instance or a larger
+    /// context fits only with them, with the report's numbers where it
+    /// measured them and the benchmark's otherwise.
+    pub(crate) fn memory_suggestion(&self, memory_bytes: Option<u64>) -> Option<String> {
+        if self.memory() != Some(MemoryMode::Resident) {
+            return None;
+        }
+        let report = self.report.as_ref()?;
+        let ReceiptLookup::Matched(receipt) = &self.lookup else {
+            return None;
+        };
+        quip_runtime::capacity::plan::ssd_ple_suggestion(
+            report,
+            receipt.context_tokens,
+            memory_bytes,
+            self.capacity
+                .model_limit
+                .unwrap_or(self.capacity.configured),
+        )
     }
 
     /// The profile has no measurement the next launch can use, so an
@@ -321,6 +356,7 @@ impl CapacityView {
             "automatic": self.capacity.automatic,
             "reason": self.capacity.reason(),
             "recommended_instances": self.recommended_instances,
+            "memory": self.memory(),
             "receipt": receipt,
             "pins": self.pins.json(),
             "fallback": {
@@ -487,15 +523,24 @@ pub(crate) fn status_line(
             None => current.reason.clone(),
         };
         let count = current.instances;
+        let memory = current
+            .memory_mode()
+            .or_else(|| view.and_then(CapacityView::memory))
+            .map(|memory| format!(" · memory: {}", memory.label()))
+            .unwrap_or_default();
         return Some(format!(
-            "Capacity: {} tokens ({when}) · {count} instance{} · {probe}",
+            "Capacity: {} tokens ({when}) · {count} instance{}{memory} · {probe}",
             grouped(current.context_tokens),
             if count == 1 { "" } else { "s" }
         ));
     }
     let view = view?;
+    let memory = view
+        .memory()
+        .map(|memory| format!(" · memory: {}", memory.label()))
+        .unwrap_or_default();
     Some(format!(
-        "Capacity: {} · {} · {probe}",
+        "Capacity: {} · {}{memory} · {probe}",
         view.ceiling(),
         view.instances()
     ))
@@ -678,6 +723,14 @@ pub(crate) mod tests {
             status_line(Some(&measured), None).unwrap(),
             "Capacity: 589,824 tokens (measured 2026-12-09) · 1 instance · no probe running"
         );
+        // A daemon that reports its memory mode names it.
+        let mut offloaded = measured.clone();
+        offloaded.current.as_mut().unwrap().memory = vec![quip_types::MemoryMode::SsdPle];
+        assert_eq!(
+            status_line(Some(&offloaded), None).unwrap(),
+            "Capacity: 589,824 tokens (measured 2026-12-09) · 1 instance · memory: SSD-backed \
+             embeddings · no probe running"
+        );
         let running = CapacityStatus {
             run: Some(CapacityRun {
                 run_id: "r1".into(),
@@ -710,7 +763,7 @@ pub(crate) mod tests {
         assert_eq!(
             status_line(None, Some(&saved)).unwrap(),
             "Capacity: 262,144 tokens (conservative default; not measured) · 1 instance \
-             (automatic) · no probe running"
+             (automatic) · memory: Resident · no probe running"
         );
         assert_eq!(status_line(None, None), None);
     }

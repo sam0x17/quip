@@ -16,6 +16,7 @@
 
 pub mod fallback;
 pub mod instances;
+pub mod memory;
 pub mod quantization;
 mod report;
 pub mod vram;
@@ -28,6 +29,10 @@ pub use instances::{
     INSTANCE_CONTEXT_FLOOR, InstanceCost, InstancePlan, MacInstanceInputs,
     QWEN4_MAC_INSTANCE_ESTIMATE, instance_context, mac_budget, plan_linux_instances,
     plan_mac_instances,
+};
+pub use memory::{
+    MemoryModeCost, QWEN4_SSD_PLE_ESTIMATE, SSD_PLE_SLOWDOWN_PERCENT, memory_mode_costs,
+    ssd_ple_suggestion,
 };
 pub use quantization::{QuantizationInputs, QuantizationPlan, TierChoice, plan_quantization};
 pub use report::{PROBE_PLAN_SCHEMA, PlanContext, ProbePlan};
