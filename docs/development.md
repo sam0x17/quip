@@ -1572,8 +1572,9 @@ quip provider check [claude] [--cwd DIR]
   default model and its source, billing, and one line per model with its API
   window, default ceiling, output limit, efforts (the default starred) and
   images. `--session ID` shows what that chat resolved, from the daemon.
-  It exits 3 when Claude is not ready and 7 for a missing directory or
-  unknown chat.
+  It exits 3 when a chat started there would not list Claude, which
+  includes `[providers.claude] enabled = "off"`, and 7 for a missing
+  directory or unknown chat.
 - `check` runs the explicit checks and prints `[ok|notice|failed] name
   detail` lines: `providers.claude.cli`, `.version` (oldest supported 2.1.0,
   tested 2.1.340), `.credential` (or `.guard` for a refused token),
@@ -1582,8 +1583,11 @@ quip provider check [claude] [--cwd DIR]
   `.project`, `.managed`, `.tls` and `.config`. Reachability is one free
   `GET /v1/models?limit=1` with a 5 second timeout: 200 is reachable, 404 is
   reachable without a Models API, and 401 or 403 is a rejected credential.
-  It exits 3 when Claude is unusable, 8 when the endpoint does not answer and
-  9 when it rejects the credential; a 5xx is a notice.
+  It exits 3 when Claude is unusable or off in settings, 8 when the endpoint
+  does not answer and 9 when it rejects the credential; a 5xx is a notice.
+  With Claude off, `quip provider check` alone prints that it is disabled
+  and runs nothing; `quip provider check claude` checks it anyway and still
+  exits 3 when everything answers.
 - `quip doctor` runs the same checks except `.login`, which it shows only
   when Claude Code disagrees. They are notices unless `enabled = "on"`; with
   Claude off the doctor prints one notice that it is disabled in settings.

@@ -55,7 +55,8 @@ pub enum ProviderAction {
         json: bool,
     },
     /// Check that a provider's endpoint answers and accepts its credential,
-    /// and compare with what its CLI reports.
+    /// and compare with what its CLI reports. Without a name, a provider
+    /// that is off in settings is not checked.
     Check {
         #[arg(value_enum)]
         provider: Option<ProviderName>,
@@ -93,7 +94,7 @@ pub async fn run(paths: &RuntimePaths, action: ProviderAction) -> Result<()> {
             provider: Some(ProviderName::Codex),
             ..
         } => codex(false),
-        ProviderAction::Check { cwd, .. } => check(paths, cwd).await,
+        ProviderAction::Check { provider, cwd } => check(paths, cwd, provider.is_some()).await,
     }
 }
 
@@ -580,7 +581,8 @@ fn show(paths: &RuntimePaths, cwd: Option<PathBuf>, json: bool) -> Result<()> {
         }
         write_text(&text)?;
     }
-    if report.verdict == ClaudeVerdict::Ready {
+    // What a chat started here sees: off in settings is not ready either.
+    if report.state() == ProviderState::Ready {
         Ok(())
     } else {
         Err(CliExit::new(ExitCode::Blocked, status_phrase(&report)).into())
@@ -883,28 +885,48 @@ pub async fn claude_checks(
     (checks, outcome)
 }
 
-async fn check(paths: &RuntimePaths, cwd: Option<PathBuf>) -> Result<()> {
+/// `named` is `quip provider check claude`. A Claude that is off in settings
+/// is checked only when named: `quip provider check` alone runs no
+/// `claude` and sends nothing for it, as doctor does. Either way it exits 3
+/// unless a chat started here would list Claude, or with 8 or 9 when the
+/// named check found the endpoint unreachable or the credential rejected.
+async fn check(paths: &RuntimePaths, cwd: Option<PathBuf>, named: bool) -> Result<()> {
     let settings = saved_providers(paths)?;
     let mut report = resolve(&settings, cwd)?;
-    let (mut checks, outcome) = claude_checks(&mut report, &spawner(), Mode::Check).await;
-    if report.enabled == ProviderEnabled::Off {
-        checks.insert(
-            0,
-            ProviderCheck {
-                name: "providers.claude",
-                level: Level::Notice,
-                detail: "disabled in settings ([providers.claude] enabled = \"off\")".into(),
+    let off = report.enabled == ProviderEnabled::Off;
+    let mut checks = Vec::new();
+    if off {
+        checks.push(ProviderCheck {
+            name: "providers.claude",
+            level: Level::Notice,
+            detail: if named {
+                "disabled in settings ([providers.claude] enabled = \"off\")".into()
+            } else {
+                "disabled in settings ([providers.claude] enabled = \"off\"); \
+                 `quip provider check claude` checks it anyway"
+                    .into()
             },
-        );
+        });
     }
+    let outcome = if off && !named {
+        Outcome::Unusable
+    } else {
+        let (more, outcome) = claude_checks(&mut report, &spawner(), Mode::Check).await;
+        checks.extend(more);
+        outcome
+    };
     let mut text = String::new();
     for check in &checks {
         text.push_str(&check_line(check));
     }
     write_text(&text)?;
     let (code, message) = match outcome {
-        Outcome::Ok => return Ok(()),
-        Outcome::Unusable => (ExitCode::Blocked, "Claude is not usable"),
+        Outcome::Ok | Outcome::Unusable if off => (
+            ExitCode::Blocked,
+            "Claude is off in settings ([providers.claude] enabled = \"off\")",
+        ),
+        Outcome::Ok if report.state() == ProviderState::Ready => return Ok(()),
+        Outcome::Ok | Outcome::Unusable => (ExitCode::Blocked, "Claude is not usable"),
         Outcome::Unreachable => (ExitCode::Unreachable, "the Claude endpoint did not answer"),
         Outcome::Rejected => (
             ExitCode::AuthRejected,

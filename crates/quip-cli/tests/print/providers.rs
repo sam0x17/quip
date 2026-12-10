@@ -398,6 +398,78 @@ fn provider_check_exits_with_what_the_endpoint_and_claude_code_said() {
     assert_eq!(fake.requests().len(), before);
 }
 
+/// Off in settings, a ready configuration is still not what a chat lists:
+/// `show` and `check` exit 3. `check` alone runs no `claude` and sends
+/// nothing; `check claude` checks it anyway.
+#[test]
+fn provider_show_and_check_exit_3_while_claude_is_off() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let fake = runtime.block_on(FakeAnthropic::start());
+    let fixture = Providers::new(ProviderEnabled::Off);
+    fixture.settings_env(json!({ "ANTHROPIC_AUTH_TOKEN": TOKEN }));
+    let base = fake.base_url();
+    let log = fixture.project.join("fake-cli.log");
+    let log_text = log.to_str().unwrap();
+    let env = [
+        ("ANTHROPIC_BASE_URL", base.as_str()),
+        ("FAKE_CLI_LOG", log_text),
+    ];
+    let invocations = || std::fs::read_to_string(&log).unwrap_or_default();
+
+    let show = fixture.run(&["provider", "show", "claude"], &env);
+    assert_eq!(show.status.code(), Some(3), "{show:?}");
+    assert_no_secret(&show);
+    assert!(
+        stdout(&show).contains("  status      off in settings ([providers.claude] enabled)\n"),
+        "{}",
+        stdout(&show)
+    );
+    let json = fixture.run(&["provider", "show", "claude", "--json"], &env);
+    assert_eq!(json.status.code(), Some(3), "{json:?}");
+    let value: Value = serde_json::from_slice(&json.stdout).unwrap();
+    assert_eq!(value["status"], "disabled");
+    assert_eq!(value["verdict"], "ready");
+    std::fs::remove_file(&log).unwrap();
+
+    let unnamed = fixture.run(&["provider", "check"], &env);
+    assert_eq!(unnamed.status.code(), Some(3), "{unnamed:?}");
+    assert_eq!(
+        stdout(&unnamed),
+        "[notice] providers.claude  disabled in settings ([providers.claude] enabled = \"off\"); \
+         `quip provider check claude` checks it anyway\n"
+    );
+    assert!(
+        String::from_utf8_lossy(&unnamed.stderr).contains("Claude is off in settings"),
+        "{unnamed:?}"
+    );
+    assert_eq!(invocations(), "", "no claude runs for an off provider");
+    assert!(fake.requests().is_empty(), "nothing is sent");
+
+    fake.push(Scripted::json(200, json!({ "data": [] })));
+    let named = fixture.run(&["provider", "check", "claude"], &env);
+    assert_eq!(named.status.code(), Some(3), "{named:?}");
+    assert_no_secret(&named);
+    assert_eq!(
+        stdout(&named),
+        "[notice] providers.claude  disabled in settings ([providers.claude] enabled = \"off\")\n\
+         [ok] providers.claude.cli  Claude Code 2.1.340 on PATH\n\
+         [ok] providers.claude.credential  Bearer token (ANTHROPIC_AUTH_TOKEN, user settings env) -> 127.0.0.1\n\
+         [ok] providers.claude.login  claude auth status agrees: authMethod oauth_token, apiProvider firstParty\n\
+         [ok] providers.claude.reachable  GET /v1/models 200\n"
+    );
+    assert_eq!(fake.requests().len(), 1);
+    assert!(
+        invocations().contains("auth status --json"),
+        "{}",
+        invocations()
+    );
+
+    // What the named check found about the endpoint still decides.
+    fake.push(anthropic::error(401, "authentication_error", "invalid"));
+    let rejected = fixture.run(&["provider", "check", "claude"], &env);
+    assert_eq!(rejected.status.code(), Some(9), "{rejected:?}");
+}
+
 #[test]
 fn doctor_reports_claude_as_notices_unless_it_is_on() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
