@@ -1,16 +1,20 @@
-//! Processes Quip starts for a chat see its id in `QUIP_SESSION_ID`: the
-//! bash tool the model calls and the `!` commands the user runs. A private
-//! daemon talks to an in-test fake chat-completions endpoint on loopback.
+//! Processes Quip starts for a chat see its id in `QUIP_SESSION_ID`, and the
+//! environment and directory the chat is bound to, across daemon restarts:
+//! the bash tool the model calls and the `!` commands the user runs. A
+//! private daemon talks to an in-test fake chat-completions endpoint on
+//! loopback.
 
 use quip_runtime::{Client, RuntimePaths};
 use quip_types::*;
 use serde_json::{Value, json};
 use std::{
+    ffi::OsString,
     io::{BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
     os::unix::{fs::PermissionsExt, net::UnixStream},
     path::PathBuf,
     process::{Child, Command, Stdio},
+    sync::mpsc,
     thread,
     time::{Duration, Instant},
 };
@@ -38,7 +42,7 @@ impl Fixture {
             .tempdir_in("/tmp")
             .unwrap();
         std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-        for name in ["work", "home"] {
+        for name in ["work", "home", "elsewhere"] {
             std::fs::create_dir(root.path().join(name)).unwrap();
         }
         Self { root }
@@ -176,13 +180,18 @@ fn fake_model(listener: TcpListener) -> thread::JoinHandle<Vec<Value>> {
     })
 }
 
-async fn user_shell(paths: &RuntimePaths, session: SessionId, branch: BranchId) -> String {
+async fn user_shell(
+    paths: &RuntimePaths,
+    session: SessionId,
+    branch: BranchId,
+    command: &str,
+) -> String {
     let mut client = Client::connect(paths).await.unwrap();
     let request = UserShellRequest {
         id: CommandId::new(),
         session_id: session,
         branch_id: branch,
-        command: PRINT_ID.into(),
+        command: command.into(),
         exclude_from_context: true,
     };
     let scope = request.scope();
@@ -283,6 +292,175 @@ async fn the_bash_tool_and_user_shell_commands_see_the_chat_id() {
     assert!(output.contains(&expected), "bash tool output: {output}");
     assert!(!output.contains("captured-from-an-outer-chat"));
 
-    let shell = user_shell(&fixture.paths(), session, branch).await;
+    let shell = user_shell(&fixture.paths(), session, branch, PRINT_ID).await;
     assert_eq!(shell, expected);
+}
+
+const REPORT: &str = "printf 'label=%s cwd=%s' \"$QUIP_LABEL\" \"$(pwd -P)\"";
+
+/// Answers each turn with a bash call running [`REPORT`], then a reply, and
+/// sends each turn's tool output as it arrives.
+fn reporting_model(listener: TcpListener) -> mpsc::Receiver<String> {
+    listener.set_nonblocking(true).unwrap();
+    let (outputs, received) = mpsc::channel();
+    thread::spawn(move || {
+        loop {
+            let stream = accept(&listener);
+            read_request(&stream);
+            let call = json!({"tool_calls": [{"index": 0, "id": "call_report", "type": "function",
+                "function": {"name": "bash", "arguments": json!({"command": REPORT}).to_string()}}]});
+            respond(stream, &[chunk(call, json!("tool_calls"))]);
+            let stream = accept(&listener);
+            // The request carries the whole chat; this turn's call is last.
+            let request = read_request(&stream);
+            let output = request["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .rev()
+                .find(|message| message["role"] == "tool")
+                .map(|message| tool_output(&json!({"messages": [message]})))
+                .unwrap();
+            respond(
+                stream,
+                &[chunk(json!({"content": "Reported."}), json!("stop"))],
+            );
+            if outputs.send(output).is_err() {
+                break;
+            }
+        }
+    });
+    received
+}
+
+impl Fixture {
+    /// Runs one turn and returns what its bash call printed.
+    fn turn(&self, session: SessionId, outputs: &mpsc::Receiver<String>) -> String {
+        let prompt = self
+            .command()
+            .args(["session", "prompt", &session.to_string(), "Report."])
+            .output()
+            .unwrap();
+        assert!(prompt.status.success(), "{prompt:?}");
+        outputs.recv_timeout(DEADLINE).unwrap()
+    }
+}
+
+async fn stored(paths: &RuntimePaths, session: SessionId) -> Session {
+    let mut client = Client::connect(paths).await.unwrap();
+    let ServerResult::Session(session) = client
+        .request(ClientAction::GetSession {
+            session_id: session,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected the chat");
+    };
+    session
+}
+
+async fn change_binding(paths: &RuntimePaths, command: quip_types::Command) {
+    let mut client = Client::connect(paths).await.unwrap();
+    let ServerResult::Command(outcome) = client
+        .request(ClientAction::SessionEnvironment(Box::new(
+            CommandRequest::new(command),
+        )))
+        .await
+        .unwrap()
+    else {
+        panic!("expected a command receipt");
+    };
+    assert!(
+        matches!(
+            outcome.result,
+            CommandResult::EnvironmentBound {
+                live_run: false,
+                ..
+            }
+        ),
+        "{outcome:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chat_keeps_its_environment_across_restarts_until_a_refresh_or_override() {
+    let fixture = Fixture::new();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!(
+        "http://{}/v1/chat/completions",
+        listener.local_addr().unwrap()
+    );
+    let outputs = reporting_model(listener);
+    let paths = fixture.paths();
+    let mut daemon = fixture.daemon(&endpoint);
+    let work = fixture.path("work");
+    let elsewhere = fixture.path("elsewhere");
+    let created = fixture
+        .command()
+        .env("QUIP_LABEL", "captured")
+        .args(["session", "new", "--cwd", work.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(created.status.success(), "{created:?}");
+    let created: Value = serde_json::from_slice(&created.stdout).unwrap();
+    let (session, branch) = session_ids(&created);
+    let captured = format!("label=captured cwd={}", work.display());
+    assert_eq!(fixture.turn(session, &outputs), captured);
+    assert_eq!(user_shell(&paths, session, branch, REPORT).await, captured);
+    let before = stored(&paths, session).await;
+    assert_eq!(before.environment_revision(), 1);
+
+    // A restart reloads the same snapshot and directory: the daemon's own
+    // environment never stands in for them.
+    drop(daemon);
+    daemon = fixture.daemon(&endpoint);
+    assert_eq!(fixture.turn(session, &outputs), captured);
+    assert_eq!(user_shell(&paths, session, branch, REPORT).await, captured);
+    let after = stored(&paths, session).await;
+    assert_eq!(after.environment, before.environment);
+    assert_eq!(after.environment_revision(), 1);
+
+    // A refresh and an override hold across the next restart too.
+    let environment = quip_runtime::EnvironmentStore::open(&paths.state)
+        .unwrap()
+        .save([
+            (OsString::from("SHELL"), OsString::from("/bin/sh")),
+            (OsString::from("PATH"), OsString::from("/usr/bin:/bin")),
+            (OsString::from("HOME"), fixture.path("home").into()),
+            (OsString::from("QUIP_LABEL"), OsString::from("refreshed")),
+        ])
+        .unwrap();
+    change_binding(
+        &paths,
+        quip_types::Command::RefreshSessionEnvironment {
+            session_id: session,
+            expected_revision: after.metadata_revision,
+            environment,
+            cwd: None,
+            descendants: true,
+        },
+    )
+    .await;
+    let refreshed = stored(&paths, session).await;
+    change_binding(
+        &paths,
+        quip_types::Command::SetSessionCwdOverride {
+            session_id: session,
+            expected_revision: refreshed.metadata_revision,
+            cwd: Some(elsewhere.to_str().unwrap().into()),
+            descendants: true,
+        },
+    )
+    .await;
+    drop(daemon);
+    let _daemon = fixture.daemon(&endpoint);
+    let moved = format!("label=refreshed cwd={}", elsewhere.display());
+    assert_eq!(fixture.turn(session, &outputs), moved);
+    assert_eq!(user_shell(&paths, session, branch, REPORT).await, moved);
+    let last = stored(&paths, session).await;
+    assert_eq!(last.environment, Some(environment));
+    assert_eq!(last.environment_revision(), 2);
+    assert_eq!(last.cwd, work.to_str().unwrap());
+    assert_eq!(last.effective_cwd(), elsewhere.to_str().unwrap());
 }
