@@ -269,14 +269,16 @@ fn write_row(output: &mut impl Write, width: u16, line: &Line<'_>) -> io::Result
     queue!(output, SetAttribute(Attribute::Reset))
 }
 
-/// A line as the styled text [`write_row`] sends for it, ending with a reset but without the
-/// clear to the end of the row. `/debug` records rows this way.
-pub(crate) fn line_to_ansi(line: &Line<'_>) -> String {
+/// A line as the styled text [`write_row`] sends for it in a row of `width` columns, ending with a
+/// reset but without the clear to the end of the row, and the columns that text covers. Like the
+/// row, it is cut at `width`. `/debug` records rows this way.
+pub(crate) fn line_to_ansi(line: &Line<'_>, width: u16) -> (String, usize) {
     let mut bytes = Vec::new();
-    write_spans(&mut bytes, usize::MAX, line)
-        .and_then(|_| queue!(bytes, SetAttribute(Attribute::Reset)))
+    let remaining = write_spans(&mut bytes, usize::from(width), line)
+        .and_then(|remaining| queue!(bytes, SetAttribute(Attribute::Reset)).map(|()| remaining))
         .expect("writing to memory cannot fail");
-    String::from_utf8(bytes).expect("styled text stays UTF-8")
+    let text = String::from_utf8(bytes).expect("styled text stays UTF-8");
+    (text, usize::from(width) - remaining)
 }
 
 /// Write a line's spans, each after a reset and its SGR style, up to `width` columns. Returns
@@ -358,20 +360,34 @@ mod tests {
             Span::raw("界"),
         ])
         .style(Style::new().bg(Color::Indexed(1)));
-        let ansi = line_to_ansi(&line);
+        let (ansi, width) = line_to_ansi(&line, 4);
         assert_eq!(
             ansi,
             "\x1b[0m\x1b[48;5;1m\x1b[38;5;4m\x1b[1mab\x1b[0m\x1b[48;5;1m界\x1b[0m"
         );
+        assert_eq!(width, 4);
         // A row exactly as wide as the line sends the same bytes.
         let mut row = Vec::new();
         write_row(&mut row, 4, &line).unwrap();
         assert_eq!(String::from_utf8(row).unwrap(), ansi);
         // A wider row also clears to its end in the line's style.
+        assert_eq!(line_to_ansi(&line, 10), (ansi.clone(), 4));
         let mut row = Vec::new();
         write_row(&mut row, 10, &line).unwrap();
         let row = String::from_utf8(row).unwrap();
         assert!(row.starts_with(ansi.strip_suffix("\x1b[0m").unwrap()));
         assert!(row.ends_with("\x1b[0m\x1b[48;5;1m\x1b[K\x1b[0m"));
+        // A narrower row is cut as the row is, here before the wide character that would not fit.
+        let (cut, width) = line_to_ansi(&line, 3);
+        assert_eq!(
+            cut,
+            "\x1b[0m\x1b[48;5;1m\x1b[38;5;4m\x1b[1mab\x1b[0m\x1b[48;5;1m\x1b[0m"
+        );
+        assert_eq!(width, 2);
+        let mut row = Vec::new();
+        write_row(&mut row, 3, &line).unwrap();
+        let row = String::from_utf8(row).unwrap();
+        assert!(row.starts_with(cut.strip_suffix("\x1b[0m").unwrap()));
+        assert!(row.ends_with("\x1b[K\x1b[0m"));
     }
 }

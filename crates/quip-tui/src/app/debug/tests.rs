@@ -211,8 +211,8 @@ fn the_log_holds_pis_three_parts_then_the_client_state() {
          term: TERM=xterm-kitty TERM_PROGRAM=  capabilities: images=none hyperlinks=false truecolor=true\n\
          session: {session}  branch: {branch}  run: {run} running  scroll: 7  ephemeral: false\n",
         lines[0].width(),
-        serde_json::to_string(&line_to_ansi(&lines[0])).unwrap(),
-        serde_json::to_string(&line_to_ansi(&lines[1])).unwrap(),
+        serde_json::to_string(&line_to_ansi(&lines[0], 100).0).unwrap(),
+        serde_json::to_string(&line_to_ansi(&lines[1], 100).0).unwrap(),
         serde_json::to_string(&messages[0]).unwrap(),
         serde_json::to_string(&messages[1]).unwrap(),
         env!("CARGO_PKG_VERSION"),
@@ -222,6 +222,34 @@ fn the_log_holds_pis_three_parts_then_the_client_state() {
     assert!(expected.contains(r#"[0] (w=9) "\u001b[0m"#));
     assert!(expected.contains(r#"Hi\u001b[0m"#));
     assert!(expected.contains(r#" 界 \"q\"\u001b[0m""#));
+}
+
+#[test]
+fn rows_are_cut_at_the_terminal_width_as_they_are_drawn() {
+    let (session, branch, run) = (SessionId::new(), BranchId::new(), RunId::new());
+    let lines = [Line::raw("abcdefghijklmnop"), Line::raw("界界界界界界")];
+    let mut report = Report {
+        at: at(),
+        size: (11, 5),
+        lines: &lines,
+        messages: &[],
+        ephemeral: false,
+        lists_ephemeral: false,
+        client: client(session, branch, run),
+    };
+    let log = written(&report, MAX_LOG_BYTES);
+    assert!(log.contains(
+        "=== All rendered lines with visible widths ===\n\
+         [0] (w=11) \"\\u001b[0mabcdefghijk\\u001b[0m\"\n\
+         [1] (w=10) \"\\u001b[0m界界界界界\\u001b[0m\"\n\n"
+    ));
+    // Left-out rows keep the widths drawn.
+    report.lists_ephemeral = true;
+    let log = written(&report, MAX_LOG_BYTES);
+    assert!(log.contains(
+        "[0] (w=11) \"<omitted: ephemeral chat>\"\n\
+         [1] (w=10) \"<omitted: ephemeral chat>\"\n\n"
+    ));
 }
 
 #[test]
@@ -410,12 +438,22 @@ fn the_debug_command_records_the_screen_and_adds_pis_notice() {
     )));
     // The rows are those of the screen before the notice, with the editor already cleared.
     for (index, line) in expected.iter().enumerate() {
+        let (text, width) = line_to_ansi(line, 60);
         let row = format!(
-            "[{index}] (w={}) {}\n",
-            line.width(),
-            serde_json::to_string(&line_to_ansi(line)).unwrap()
+            "[{index}] (w={width}) {}\n",
+            serde_json::to_string(&text).unwrap()
         );
         assert!(log.contains(&row), "missing {row}");
+    }
+    // The header's key hints run past 60 columns. The log cuts them, as the screen does.
+    assert!(expected.iter().any(|line| line.width() > 60));
+    for row in rows_section(&log).lines() {
+        let width: usize = row
+            .split_once("(w=")
+            .and_then(|(_, rest)| rest.split_once(')'))
+            .and_then(|(width, _)| width.parse().ok())
+            .unwrap();
+        assert!(width <= 60, "{row}");
     }
     assert!(log.contains("Prompt about opal"));
     for node in &app.nodes {

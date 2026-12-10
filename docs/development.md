@@ -873,7 +873,9 @@ directory, replacing the previous one, and adds a notice with its path. Pi
 names the same log `pi-debug.log`. As in Pi, the log records the terminal
 size, then every row of the chat at the current width with its visible width
 and its styled text as a JSON string, then the messages of the loaded history
-page, one JSON object per line. Quip adds the client version, protocol,
+page, one JSON object per line. Each row is recorded as drawn, cut at the
+terminal width, so no `w=` exceeds the width, as no Pi row can. Quip adds the
+client version, protocol,
 layout, `TERM`, `TERM_PROGRAM`, whether colors are 24-bit, and the attached
 chat, branch and run. Nothing is fetched for the log, so stored images and
 large text stay blob references. A message whose line passes 1 MiB keeps only

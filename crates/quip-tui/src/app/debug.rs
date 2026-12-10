@@ -57,6 +57,7 @@ struct Report<'a> {
     /// The terminal's columns and rows.
     size: (u16, u16),
     /// Every composed row at the terminal's width: the transcript, then the editor and footer.
+    /// The log cuts each one at that width, as drawing does.
     lines: &'a [Line<'static>],
     /// The history page the client holds, oldest first.
     messages: &'a [ConversationNode],
@@ -100,12 +101,11 @@ fn write_limited(out: &mut impl Write, report: &Report<'_>, limit: usize) -> io:
     writeln!(out, "=== All rendered lines with visible widths ===")?;
     let private_rows = report.ephemeral || report.lists_ephemeral;
     for (index, line) in report.lines.iter().enumerate() {
-        let text = if private_rows {
-            json(OMITTED)
-        } else {
-            json(&line_to_ansi(line))
-        };
-        writeln!(out, "[{index}] (w={}) {text}", line.width())?;
+        // Rows are recorded as drawn, cut at the terminal's width, so none is wider than the
+        // terminal, as Pi's rows never are.
+        let (text, columns) = line_to_ansi(line, width);
+        let text: &str = if private_rows { OMITTED } else { &text };
+        writeln!(out, "[{index}] (w={columns}) {}", json(text))?;
     }
     writeln!(out)?;
     writeln!(out, "=== Agent messages (JSONL) ===")?;
