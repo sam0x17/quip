@@ -1,6 +1,6 @@
 //! Child processes that cannot outlive their test.
 
-use rustix::process::{Pid, Signal, getpgid, kill_process_group};
+use rustix::process::{Pid, Signal, kill_process_group};
 use std::{
     io,
     os::unix::process::CommandExt,
@@ -13,9 +13,8 @@ use std::{
 enum Group {
     /// The child shares the test's process group: signal only the child.
     Shared,
-    /// The guard spawned the child as the leader of a new group.
-    Own,
-    /// The child makes itself a group leader, for example with `setsid`.
+    /// The child leads, or is about to lead, the process group whose ID is
+    /// its PID: the guard spawned it that way, or the child calls `setsid`.
     Leader,
 }
 
@@ -36,7 +35,7 @@ impl ChildGuard {
     /// kills its descendants too.
     pub fn spawn(command: &mut Command) -> io::Result<Self> {
         let child = command.process_group(0).spawn()?;
-        Ok(Self::with_group(child, Group::Own))
+        Ok(Self::with_group(child, Group::Leader))
     }
 
     /// Adopts a child that stays in the test's process group; the guard kills
@@ -46,8 +45,9 @@ impl ChildGuard {
     }
 
     /// Adopts a child that starts its own session or process group, such as
-    /// one launched through `quip-pty-exec`. The guard kills the child's group
-    /// if the child leads one when the guard acts, and otherwise the child.
+    /// one launched through `quip-pty-exec`. The guard kills the process
+    /// group whose ID is the child's PID, if there is one, and the child,
+    /// even when the child has already exited and only its group remains.
     pub fn leader(child: Child) -> Self {
         Self::with_group(child, Group::Leader)
     }
@@ -130,17 +130,15 @@ impl ChildGuard {
         let Some(child) = self.child.as_mut() else {
             return;
         };
-        // The child is not reaped, so its PID, and a group it leads, still
-        // name this process tree.
-        if let Some(pid) = i32::try_from(child.id()).ok().and_then(Pid::from_raw) {
-            let group = match self.group {
-                Group::Shared => false,
-                Group::Own => true,
-                Group::Leader => getpgid(Some(pid)).is_ok_and(|group| group == pid),
-            };
-            if group {
-                let _ = kill_process_group(pid, Signal::KILL);
-            }
+        // The child is not reaped, so it still holds its PID, even as a
+        // zombie, and the system cannot have given that ID to another process
+        // group: a group with this ID is one the child created. Signal it
+        // without asking first, because macOS getpgid fails for a zombie, and
+        // ESRCH only means the child has not created the group yet.
+        if self.group == Group::Leader
+            && let Some(pid) = i32::try_from(child.id()).ok().and_then(Pid::from_raw)
+        {
+            let _ = kill_process_group(pid, Signal::KILL);
         }
         let _ = child.kill();
         let _ = child.wait();

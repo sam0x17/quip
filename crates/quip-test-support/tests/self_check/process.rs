@@ -4,15 +4,19 @@ use quip_test_support::{
 };
 use rustix::{
     fs::{Mode, OFlags, open},
+    io::Errno,
     io::{FdFlags, fcntl_setfd},
-    process::{Pid, getpgid, getsid, test_kill_process},
+    process::{Pid, WaitId, WaitIdOptions, getpgid, getsid, test_kill_process, waitid},
     pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt},
     termios::{Winsize, tcsetwinsize},
 };
 use std::{
     fs::File,
     io::{BufRead, BufReader, Read, Write},
-    os::{fd::OwnedFd, unix::fs::PermissionsExt},
+    os::{
+        fd::OwnedFd,
+        unix::{fs::PermissionsExt, process::CommandExt},
+    },
     process::{Command, Stdio},
     sync::mpsc,
     time::{Duration, Instant},
@@ -48,6 +52,41 @@ fn a_spawned_guard_kills_its_whole_group_on_drop() {
         .read_line(&mut line)
         .unwrap();
     let sleeper: u32 = line.trim().parse().unwrap();
+    assert!(test_kill_process(pid(sleeper)).is_ok());
+    drop(guard);
+    assert_gone(leader);
+    assert_gone(sleeper);
+}
+
+#[test]
+fn a_leader_guard_kills_the_group_of_a_leader_that_exited_first() {
+    // process_group(0) stands in for a child that makes itself a group
+    // leader, as quip-pty-exec does with setsid.
+    let child = Command::new("/bin/sh")
+        .args(["-c", "sleep 600 >/dev/null 2>&1 & echo $!"])
+        .stdout(Stdio::piped())
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let mut guard = ChildGuard::leader(child);
+    let leader = guard.id();
+    let mut line = String::new();
+    BufReader::new(guard.stdout().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    let sleeper: u32 = line.trim().parse().unwrap();
+    // Wait for the leader to exit without reaping it. The zombie still holds
+    // its PID, and its group still holds the sleeper.
+    loop {
+        match waitid(
+            WaitId::Pid(pid(leader)),
+            WaitIdOptions::EXITED | WaitIdOptions::NOWAIT,
+        ) {
+            Ok(_) => break,
+            Err(Errno::INTR) => {}
+            Err(error) => panic!("cannot wait for the leader: {error}"),
+        }
+    }
     assert!(test_kill_process(pid(sleeper)).is_ok());
     drop(guard);
     assert_gone(leader);
