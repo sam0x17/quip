@@ -313,13 +313,48 @@ fn tools_and_exposure_screens_return_to_the_server_menu() {
         ]
     );
     assert_eq!(rows[7], "→ Tools                           1 offered");
-    // Going back from the chooser, or saving direct, leaves no message.
+    // Going back from the chooser leaves no message, on the menu's first
+    // item.
     press(&mut panel, KeyCode::Down);
     press(&mut panel, KeyCode::Down);
     press(&mut panel, KeyCode::Enter);
+    assert_eq!(screen(&panel, 100)[1], " Exposure of notes");
     press(&mut panel, KeyCode::Esc);
-    assert_eq!(screen(&panel, 100)[5], "");
-    assert_eq!(rows[7], "→ Tools                           1 offered");
+    assert_eq!(
+        screen(&panel, 100)[4..7],
+        [
+            " State: connected · 1 tool",
+            "",
+            "→ Tools                           1 offered"
+        ]
+    );
+    // So does saving direct after a choice Quip cannot make.
+    press(&mut panel, KeyCode::Down);
+    press(&mut panel, KeyCode::Down);
+    press(&mut panel, KeyCode::Enter);
+    press(&mut panel, KeyCode::Up);
+    press(&mut panel, KeyCode::Enter);
+    assert_eq!(
+        screen(&panel, 100)[5],
+        " Quip declares MCP tools directly; deferred exposure is not available."
+    );
+    press(&mut panel, KeyCode::Down);
+    press(&mut panel, KeyCode::Down);
+    press(&mut panel, KeyCode::Enter);
+    assert_eq!(
+        panel.list.selected_item().unwrap().value,
+        "direct",
+        "the chooser opens on the current exposure"
+    );
+    assert_eq!(press(&mut panel, KeyCode::Enter), Effect::Stay);
+    assert_eq!(
+        screen(&panel, 100)[4..7],
+        [
+            " State: connected · 1 tool",
+            "",
+            "→ Tools                           1 offered"
+        ]
+    );
     // The tool count includes tools the view had no room for.
     let id = panel.session_id;
     let mut many = view(id);
