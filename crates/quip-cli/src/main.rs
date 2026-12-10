@@ -499,9 +499,6 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     let chat = chat_target(&arguments)?;
-    if let Some(Action::Setup(args)) = &arguments.command {
-        setup_cli::preflight(args).await?;
-    }
     if let Some(Action::Migration {
         command: migration_cli::MigrationAction::Inventory(source),
     }) = &arguments.command
@@ -525,6 +522,9 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
             )?
         }
     };
+    if let Some(Action::Setup(args)) = &arguments.command {
+        setup_cli::preflight(&paths, args).await?;
+    }
     if let Some(chat) = chat {
         return run_chat(
             paths,

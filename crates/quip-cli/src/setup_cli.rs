@@ -10,12 +10,20 @@ use clap::{
     builder::{OsStringValueParser, PossibleValuesParser, TypedValueParser},
 };
 use quip_models::{
-    catalog::{CatalogEntry, DEFAULT_MODEL_ID, MODEL_CATALOG, catalog_entry},
+    catalog::{
+        CatalogEntry, DEFAULT_MODEL_ID, MODEL_CATALOG, QuantTier, catalog_entry, linux_ladder,
+        linux_setup_tier, linux_tier_manifest,
+    },
     download::{ArtifactManifest, DownloadCancellation, DownloadError},
 };
 use quip_runtime::{
     RuntimeError, RuntimePaths,
-    engine::{EngineIntent, read_engine_intent},
+    capacity::{
+        grouped,
+        host::{Eligibility, EligibilityOptions, GpuInventory, HostFacts, NvidiaSmi},
+        plan::{OverheadEstimate, ProjectorPlacement, QuantizationInputs, plan_quantization},
+    },
+    engine::{EngineIntent, read_engine_intent, runs_managed_llama},
     migration::{
         ChatImportSelection, InventoryLimits, QwenPiPreferences, QwenPiSource, ReviewedChatBatch,
         SettingsImportReview,
@@ -54,6 +62,11 @@ pub(crate) struct SetupArgs {
     /// Install the experimental NVIDIA RTX 4090 candidate on x86_64 Linux.
     #[arg(long)]
     linux_candidate: bool,
+    /// Use an NVIDIA GPU that meets every requirement but is not a qualified
+    /// model. Settings keep the choice, and capacity measurements say the GPU
+    /// is unqualified.
+    #[arg(long, requires = "linux_candidate")]
+    allow_unqualified_gpu: bool,
     /// Prepare and activate this model. Defaults to the saved model.
     #[arg(long, value_parser = PossibleValuesParser::new(MODEL_CATALOG.map(|entry| entry.id)))]
     model: Option<String>,
@@ -145,7 +158,11 @@ struct ReviewedImport {
     cutover: bool,
 }
 
-pub(crate) async fn preflight(args: &SetupArgs) -> Result<()> {
+/// Check the host before anything is downloaded or installed. On Linux this
+/// lists every unmet requirement at once, the disk space of the weights the
+/// quantization plan chose among them, and otherwise prints the plan and that
+/// disk line.
+pub(crate) async fn preflight(paths: &RuntimePaths, args: &SetupArgs) -> Result<()> {
     if args.review_import {
         return Ok(());
     }
@@ -156,12 +173,36 @@ pub(crate) async fn preflight(args: &SetupArgs) -> Result<()> {
         if !args.linux_candidate {
             return Err("managed Linux inference is in hardware qualification; use quip setup --linux-candidate to install the RTX 4090 candidate".into());
         }
-        let host = tokio::task::spawn_blocking(|| {
-            quip_runtime::engine::check_candidate_host(Default::default())
+        let settings = saved_settings(&paths.config)?.unwrap_or_default();
+        let model = selected_model(&settings, args.model.as_deref())?;
+        let options = EligibilityOptions {
+            allow_unqualified_gpu: args.allow_unqualified_gpu
+                || settings.execution.gpu_options().allow_unqualified_gpu,
+        };
+        let destination = settings
+            .model_storage
+            .destination(&paths.config, model.id)?;
+        let (config, state) = (paths.config.clone(), paths.state.clone());
+        let plan = tokio::task::spawn_blocking(move || {
+            plan_linux_setup(
+                &LinuxSetupHost {
+                    facts: &HostFacts::detect(),
+                    gpus: &NvidiaSmi::system(),
+                    options,
+                    quip_process: &|pid| runs_managed_llama(&state, pid),
+                },
+                model,
+                &destination,
+                &|tier| linux_disk_space(&config, model, tier, &destination),
+            )
         })
-        .await??;
-        for notice in &host.notices {
+        .await?
+        .map_err(|error| -> Box<dyn std::error::Error> { error })?;
+        for notice in &plan.notices {
             eprintln!("Notice: {notice}");
+        }
+        for line in &plan.lines {
+            eprintln!("{line}");
         }
     } else {
         if args.linux_candidate {
@@ -170,6 +211,193 @@ pub(crate) async fn preflight(args: &SetupArgs) -> Result<()> {
         quip_runtime::engine::omlx::provision::probe_host()?;
     }
     Ok(())
+}
+
+type SendResult<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+/// The saved settings, or `None` before the first setup.
+fn saved_settings(config: &Path) -> Result<Option<Settings>> {
+    match SettingsStore::open(config)?.load() {
+        Ok(snapshot) => Ok(Some(snapshot.settings)),
+        Err(SettingsError::Missing) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// What the Linux preflight reads about the host.
+struct LinuxSetupHost<'a> {
+    facts: &'a HostFacts,
+    gpus: &'a dyn GpuInventory,
+    options: EligibilityOptions,
+    /// Whether a GPU compute process is Quip's own llama.cpp worker, whose
+    /// memory a probe frees first, as `quip probe --plan` counts it.
+    quip_process: &'a dyn Fn(u32) -> bool,
+}
+
+/// The weights' space on disk: the bytes setup still downloads, and the
+/// free space where it puts them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DiskSpace {
+    missing: u64,
+    free: u64,
+}
+
+/// What the Linux preflight prints before any download.
+#[derive(Debug, PartialEq, Eq)]
+struct LinuxSetupPlan {
+    notices: Vec<String>,
+    lines: Vec<String>,
+}
+
+/// Check the Linux host for `model`, whose weights go to `directory`. The
+/// quantization plan chooses the tier among those with download pins; a GPU
+/// that is eligible but too busy to hold one now is a notice, since the
+/// probe waits for it. `disk` then reads the space of that tier's weights,
+/// so the refusal lists every unmet requirement, including disk space, and
+/// otherwise the plan and its disk line name the tier.
+fn plan_linux_setup(
+    host: &LinuxSetupHost<'_>,
+    model: &'static CatalogEntry,
+    directory: &Path,
+    disk: &dyn Fn(&'static QuantTier) -> SendResult<DiskSpace>,
+) -> SendResult<LinuxSetupPlan> {
+    let mut eligibility = Eligibility::llama(host.facts, host.gpus, host.options);
+    let mut notices = Vec::new();
+    let mut lines = Vec::new();
+    let ladder = linux_ladder(model);
+    let mut tier = linux_setup_tier(model);
+    let candidate = model.linux_candidate;
+    let overhead = OverheadEstimate::find(
+        candidate.gguf_architecture,
+        candidate.backend_source_revision,
+    );
+    if let Some(gpu) = &eligibility.gpu {
+        match (gpu_free_bytes(host, &gpu.device.uuid), overhead) {
+            (Some(free_bytes), Some(overhead)) => {
+                let plan = plan_quantization(
+                    ladder,
+                    &QuantizationInputs {
+                        free_bytes,
+                        model_limit: u64::from(model.mac_profile.context_tokens),
+                        projector: ProjectorPlacement::Pinned,
+                        overhead,
+                    },
+                );
+                match &plan.chosen {
+                    Ok(choice) => {
+                        if let Some(chosen) = ladder.iter().find(|tier| tier.id == choice.tier) {
+                            tier = chosen;
+                        }
+                        let mut line = format!(
+                            "Plan: {}, predicted ceiling {} tokens",
+                            choice.tier,
+                            grouped(choice.context_tokens)
+                        );
+                        for other in &plan.candidates {
+                            let Some(reason) = &other.reason else {
+                                continue;
+                            };
+                            line.push_str("; ");
+                            if !reason.starts_with(&other.tier) {
+                                line.push_str(&other.tier);
+                                line.push(' ');
+                            }
+                            line.push_str(reason);
+                        }
+                        lines.push(line);
+                    }
+                    Err(requirement) => notices.push(format!(
+                        "The GPU cannot hold the model now: {} {requirement}. Setup continues, \
+                         and the capacity probe waits until that memory is free.",
+                        tier.id
+                    )),
+                }
+            }
+            (None, _) => notices.push(format!(
+                "Could not read the GPU's free memory, so setup installs {} without a \
+                 capacity prediction.",
+                tier.id
+            )),
+            (_, None) => notices.push(format!(
+                "Quip has no GPU memory estimate for this model, so setup installs {} without \
+                 a capacity prediction.",
+                tier.id
+            )),
+        }
+    }
+    let space = disk(tier)?;
+    let purpose = format!("{} weights", tier.id);
+    eligibility.require_disk(purpose.as_str(), directory, space.missing, space.free);
+    let eligibility = eligibility.into_result()?;
+    notices.splice(0..0, eligibility.notices);
+    lines.push(if space.missing == 0 {
+        format!(
+            "Disk: verified {purpose} in {}; nothing to download",
+            directory.display()
+        )
+    } else {
+        format!(
+            "Disk: {purpose} need {} bytes in {}; {} free",
+            grouped(space.missing),
+            directory.display(),
+            grouped(space.free)
+        )
+    });
+    Ok(LinuxSetupPlan { notices, lines })
+}
+
+/// The selected GPU's free memory, with Quip's own worker counted as free.
+fn gpu_free_bytes(host: &LinuxSetupHost<'_>, uuid: &str) -> Option<u64> {
+    let free_mib = host
+        .gpus
+        .free_memory()
+        .ok()?
+        .into_iter()
+        .find(|row| row.uuid == uuid)?
+        .free_mib?;
+    let quip_mib: u64 = host
+        .gpus
+        .compute_apps()
+        .unwrap_or_default()
+        .iter()
+        .filter(|app| app.gpu_uuid == uuid && (host.quip_process)(app.pid))
+        .filter_map(|app| app.used_mib)
+        .sum();
+    Some(
+        free_mib
+            .saturating_add(quip_mib)
+            .saturating_mul(1024 * 1024),
+    )
+}
+
+/// The bytes of `tier`'s weights still missing in `destination` and the free
+/// space there. Verified weights need nothing.
+fn linux_disk_space(
+    config: &Path,
+    model: &CatalogEntry,
+    tier: &QuantTier,
+    destination: &Path,
+) -> SendResult<DiskSpace> {
+    let missing = if platform_weights::verified_model_path(config, model.id, destination).is_ok() {
+        0
+    } else {
+        missing_model_bytes(&linux_tier_manifest(model, tier)?, destination)?
+    };
+    Ok(DiskSpace {
+        missing,
+        free: free_bytes_near(destination)?,
+    })
+}
+
+/// The free space of the file system that holds `path`, or the nearest
+/// directory above it that exists, since setup creates the rest.
+fn free_bytes_near(path: &Path) -> io::Result<u64> {
+    let existing = path
+        .ancestors()
+        .find(|ancestor| ancestor.is_dir())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no existing parent directory"))?;
+    let stats = rustix::fs::statvfs(existing)?;
+    Ok(stats.f_frsize.saturating_mul(stats.f_bavail))
 }
 
 pub(crate) async fn run(paths: RuntimePaths, args: SetupArgs) -> Result<()> {
@@ -221,7 +449,11 @@ pub(crate) async fn run(paths: RuntimePaths, args: SetupArgs) -> Result<()> {
             }
         }
     });
-    let result = run_setup(paths, args.model, &source, imported, &token).await;
+    let choices = SetupChoices {
+        model: args.model,
+        allow_unqualified_gpu: args.allow_unqualified_gpu,
+    };
+    let result = run_setup(paths, choices, &source, imported, &token).await;
     signal.abort();
     result
 }
@@ -275,9 +507,15 @@ pub(crate) fn user_service(paths: RuntimePaths, executable: PathBuf) -> Result<S
     )?)
 }
 
+/// The setup flags that shape what it installs and does after activation.
+struct SetupChoices {
+    model: Option<String>,
+    allow_unqualified_gpu: bool,
+}
+
 async fn run_setup(
     paths: RuntimePaths,
-    requested_model: Option<String>,
+    choices: SetupChoices,
     source: &QwenPiSource,
     import: Option<ReviewedImport>,
     token: &DownloadCancellation,
@@ -310,7 +548,8 @@ async fn run_setup(
     }
     let model = selected_model(
         &settings,
-        requested_model
+        choices
+            .model
             .as_deref()
             .or_else(|| imported.and_then(QwenPiPreferences::model)),
     )?;
@@ -353,7 +592,13 @@ async fn run_setup(
         lightpanda::smoke(&browser, token).await?;
         settings.lightpanda_executable = Some(browser);
     }
-    settings.execution = configure_engine(settings.execution, &environment, model.id, imported);
+    settings.execution = configure_engine(
+        settings.execution,
+        &environment,
+        model.id,
+        imported,
+        choices.allow_unqualified_gpu,
+    );
     if let Some(notice) = capacity_notice(&settings.execution) {
         eprintln!("Notice: {notice}");
     }
@@ -457,6 +702,7 @@ fn configure_engine(
     environment: &PlatformEnvironment,
     model: &str,
     imported: Option<&QwenPiPreferences>,
+    _allow_unqualified_gpu: bool,
 ) -> ExecutionSettings {
     use quip_runtime::settings::ManagedOmlxSettings;
     let mut managed = ManagedOmlxSettings::new(environment.python().into());
@@ -487,19 +733,24 @@ fn configure_engine(
     _: &PlatformEnvironment,
     model: &str,
     imported: Option<&QwenPiPreferences>,
+    allow_unqualified_gpu: bool,
 ) -> ExecutionSettings {
     linux_settings(
         execution,
         model,
         imported.and_then(QwenPiPreferences::idle_timeout_seconds),
+        allow_unqualified_gpu,
     )
 }
 
+/// The managed llama.cpp profile setup saves. `--allow-unqualified-gpu`
+/// sets the saved choice; without the flag setup keeps what was saved.
 #[cfg(any(target_os = "linux", test))]
 fn linux_settings(
     execution: ExecutionSettings,
     model: &str,
     imported_timeout: Option<u32>,
+    allow_unqualified_gpu: bool,
 ) -> ExecutionSettings {
     let mut managed = quip_runtime::settings::ManagedLlamaSettings::default();
     match execution {
@@ -519,6 +770,7 @@ fn linux_settings(
     if let Some(seconds) = imported_timeout {
         managed.idle_timeout_seconds = seconds;
     }
+    managed.allow_unqualified_gpu |= allow_unqualified_gpu;
     ExecutionSettings::ManagedLlamaCpp(managed)
 }
 
@@ -697,7 +949,7 @@ mod linux_tests {
             DEFAULT_MODEL_ID
         );
         let ExecutionSettings::ManagedLlamaCpp(managed) =
-            linux_settings(settings.execution, "qwen4-standard", Some(180))
+            linux_settings(settings.execution, "qwen4-standard", Some(180), false)
         else {
             panic!("expected managed Linux")
         };
@@ -721,7 +973,7 @@ mod linux_tests {
             ..Default::default()
         });
         let settings = Settings {
-            execution: linux_settings(execution, DEFAULT_MODEL_ID, None),
+            execution: linux_settings(execution, DEFAULT_MODEL_ID, None, false),
             ..Settings::default()
         };
         let ExecutionSettings::ManagedLlamaCpp(managed) = &settings.execution else {
@@ -751,7 +1003,7 @@ mod linux_tests {
              output_tokens = 1024\nmax_active_runs = 64\nreplay_thinking = true\n",
         )
         .unwrap();
-        let execution = linux_settings(previous.execution, DEFAULT_MODEL_ID, None);
+        let execution = linux_settings(previous.execution, DEFAULT_MODEL_ID, None, false);
         let ExecutionSettings::ManagedLlamaCpp(managed) = &execution else {
             panic!("expected managed Linux")
         };
@@ -804,7 +1056,7 @@ mod linux_tests {
             "schema_version = 1\nrevision = 3\n\n[execution]\nmode = \"managed_llama_cpp\"\n",
         )
         .unwrap();
-        let execution = linux_settings(unchosen.execution, DEFAULT_MODEL_ID, None);
+        let execution = linux_settings(unchosen.execution, DEFAULT_MODEL_ID, None, false);
         let ExecutionSettings::ManagedLlamaCpp(managed) = &execution else {
             panic!("expected managed Linux")
         };
@@ -821,6 +1073,7 @@ mod linux_tests {
                 }),
                 DEFAULT_MODEL_ID,
                 None,
+                false,
             );
             let ExecutionSettings::ManagedLlamaCpp(managed) = &execution else {
                 panic!("expected managed Linux")
@@ -828,6 +1081,319 @@ mod linux_tests {
             assert_eq!(managed.context_tokens, Some(chosen));
             assert_eq!(capacity_notice(&execution), None);
         }
+    }
+}
+
+#[cfg(test)]
+mod preflight_tests {
+    use super::*;
+    use quip_runtime::capacity::host::{
+        LinuxFacts, PlatformFacts,
+        gpu::{GpuComputeApp, GpuDetails, GpuDevice, GpuFreeMemory, GpuUsage},
+    };
+    use quip_runtime::settings::ManagedLlamaSettings;
+
+    struct Gpus {
+        devices: Vec<GpuDevice>,
+        free_mib: u64,
+        apps: Vec<GpuComputeApp>,
+    }
+
+    impl GpuInventory for Gpus {
+        fn devices(&self) -> io::Result<Vec<GpuDevice>> {
+            Ok(self.devices.clone())
+        }
+        fn details(&self) -> io::Result<Vec<GpuDetails>> {
+            Ok(Vec::new())
+        }
+        fn free_memory(&self) -> io::Result<Vec<GpuFreeMemory>> {
+            Ok(self
+                .devices
+                .iter()
+                .map(|device| GpuFreeMemory {
+                    uuid: device.uuid.clone(),
+                    free_mib: Some(self.free_mib),
+                })
+                .collect())
+        }
+        fn usage(&self) -> io::Result<Vec<GpuUsage>> {
+            Ok(Vec::new())
+        }
+        fn compute_apps(&self) -> io::Result<Vec<GpuComputeApp>> {
+            Ok(self.apps.clone())
+        }
+    }
+
+    const UUID: &str = "GPU-00000001-2345-6789-abcd-ef0123456789";
+
+    fn gpus(name: &str, compute: &str, memory_mib: u64, driver: &str, free_mib: u64) -> Gpus {
+        Gpus {
+            devices: vec![GpuDevice {
+                uuid: UUID.into(),
+                name: name.into(),
+                compute_capability: Some(compute.into()),
+                memory_total_mib: Some(memory_mib),
+                driver: Some(driver.into()),
+            }],
+            free_mib,
+            apps: Vec::new(),
+        }
+    }
+
+    fn rtx_4090(free_mib: u64) -> Gpus {
+        gpus(
+            "NVIDIA GeForce RTX 4090",
+            "8.9",
+            24_564,
+            "595.91.07",
+            free_mib,
+        )
+    }
+
+    fn linux(memory_total_kib: u64) -> HostFacts {
+        HostFacts {
+            os: "linux".into(),
+            arch: "x86_64".into(),
+            platform: PlatformFacts::Linux(LinuxFacts {
+                memory_total_kib: Some(memory_total_kib),
+                ..LinuxFacts::default()
+            }),
+        }
+    }
+
+    fn preflight(
+        facts: &HostFacts,
+        gpus: &Gpus,
+        options: EligibilityOptions,
+        space: DiskSpace,
+        quip_process: &dyn Fn(u32) -> bool,
+    ) -> (SendResult<LinuxSetupPlan>, Vec<&'static str>) {
+        let model = catalog_entry(DEFAULT_MODEL_ID).unwrap();
+        let asked = std::sync::Mutex::new(Vec::new());
+        let result = plan_linux_setup(
+            &LinuxSetupHost {
+                facts,
+                gpus,
+                options,
+                quip_process,
+            },
+            model,
+            Path::new("/home/u/.quip/models"),
+            &|tier| {
+                asked.lock().unwrap().push(tier.id);
+                Ok(space)
+            },
+        );
+        (result, asked.into_inner().unwrap())
+    }
+
+    #[test]
+    fn an_ineligible_host_lists_every_requirement_and_the_q3_disk_space_first() {
+        let short = DiskSpace {
+            missing: 30_615_031_392,
+            free: 12_884_901_888,
+        };
+        let (result, asked) = preflight(
+            &linux(32_000_000),
+            &gpus("NVIDIA GeForce RTX 3080", "8.6", 10_240, "560.35.03", 9_000),
+            EligibilityOptions::default(),
+            short,
+            &|_| false,
+        );
+        assert_eq!(asked, ["Q3_K_M"]);
+        let message = result.unwrap_err().to_string();
+        assert!(
+            message.starts_with("Quip's managed inference cannot run on this machine:\n"),
+            "{message}"
+        );
+        for line in [
+            "  - NVIDIA GPU: need an RTX 4090 (compute 8.9, at least 24,000 MiB, driver \
+             570.124.06 or newer",
+            "  - System RAM: need at least 60 GiB",
+            "  - Disk: Q3_K_M weights need 30,615,031,392 bytes in /home/u/.quip/models; \
+             12,884,901,888 free",
+        ] {
+            assert!(message.contains(line), "{line:?} missing from:\n{message}");
+        }
+        assert!(message.contains("mode = \"external_qwen\""), "{message}");
+    }
+
+    #[test]
+    fn an_eligible_host_prints_the_plan_and_a_disk_line_naming_q3_k_m() {
+        let room = DiskSpace {
+            missing: 30_615_031_392,
+            free: 400_000_000_000,
+        };
+        let (result, _) = preflight(
+            &linux(65_520_244),
+            &rtx_4090(24_000),
+            EligibilityOptions::default(),
+            room,
+            &|_| false,
+        );
+        let plan = result.unwrap();
+        assert!(plan.notices.is_empty(), "{:?}", plan.notices);
+        assert_eq!(plan.lines.len(), 2, "{:?}", plan.lines);
+        assert!(
+            plan.lines[0].starts_with("Plan: Q3_K_M, predicted ceiling "),
+            "{}",
+            plan.lines[0]
+        );
+        assert!(
+            plan.lines[0].contains("; Q4_K_M needs 24,880 MiB of free GPU memory"),
+            "{}",
+            plan.lines[0]
+        );
+        assert_eq!(
+            plan.lines[1],
+            "Disk: Q3_K_M weights need 30,615,031,392 bytes in /home/u/.quip/models; \
+             400,000,000,000 free"
+        );
+
+        // Verified weights need nothing more.
+        let (result, _) = preflight(
+            &linux(65_520_244),
+            &rtx_4090(24_000),
+            EligibilityOptions::default(),
+            DiskSpace {
+                missing: 0,
+                free: 1,
+            },
+            &|_| false,
+        );
+        assert_eq!(
+            result.unwrap().lines[1],
+            "Disk: verified Q3_K_M weights in /home/u/.quip/models; nothing to download"
+        );
+    }
+
+    #[test]
+    fn a_busy_gpu_is_a_notice_and_quip_s_own_worker_counts_as_free() {
+        let room = DiskSpace {
+            missing: 1,
+            free: u64::MAX,
+        };
+        let mut busy = rtx_4090(4_000);
+        let (result, _) = preflight(
+            &linux(65_520_244),
+            &busy,
+            EligibilityOptions::default(),
+            room,
+            &|_| false,
+        );
+        let plan = result.unwrap();
+        assert_eq!(plan.lines.len(), 1, "{:?}", plan.lines);
+        assert!(
+            plan.notices[0].starts_with("The GPU cannot hold the model now: Q3_K_M needs ")
+                && plan.notices[0].contains("the capacity probe waits"),
+            "{:?}",
+            plan.notices
+        );
+
+        // The same memory held by Quip's own worker is free for the plan.
+        busy.apps = vec![GpuComputeApp {
+            gpu_uuid: UUID.into(),
+            pid: 42,
+            used_mib: Some(20_000),
+        }];
+        let (result, _) = preflight(
+            &linux(65_520_244),
+            &busy,
+            EligibilityOptions::default(),
+            room,
+            &|pid| pid == 42,
+        );
+        let plan = result.unwrap();
+        assert!(plan.notices.is_empty(), "{:?}", plan.notices);
+        assert!(
+            plan.lines[0].starts_with("Plan: Q3_K_M"),
+            "{:?}",
+            plan.lines
+        );
+    }
+
+    #[test]
+    fn an_unqualified_gpu_needs_the_flag_and_the_flag_is_saved() {
+        let room = DiskSpace {
+            missing: 1,
+            free: u64::MAX,
+        };
+        let ada = || {
+            gpus(
+                "NVIDIA RTX 6000 Ada Generation",
+                "8.9",
+                49_140,
+                "595.91.07",
+                40_000,
+            )
+        };
+        let (refused, _) = preflight(
+            &linux(65_520_244),
+            &ada(),
+            EligibilityOptions::default(),
+            room,
+            &|_| false,
+        );
+        assert!(
+            refused
+                .unwrap_err()
+                .to_string()
+                .contains("NVIDIA GPU: need an RTX 4090"),
+        );
+        let allowed = EligibilityOptions {
+            allow_unqualified_gpu: true,
+        };
+        let (result, _) = preflight(&linux(65_520_244), &ada(), allowed, room, &|_| false);
+        let plan = result.unwrap();
+        assert!(
+            plan.lines[0].starts_with("Plan: Q3_K_M"),
+            "{:?}",
+            plan.lines
+        );
+
+        // Setup saves the flag, and a later setup without it keeps the choice.
+        let ExecutionSettings::ManagedLlamaCpp(managed) =
+            linux_settings(ExecutionSettings::JournalOnly, DEFAULT_MODEL_ID, None, true)
+        else {
+            panic!("expected managed Linux")
+        };
+        assert!(managed.allow_unqualified_gpu);
+        let ExecutionSettings::ManagedLlamaCpp(kept) = linux_settings(
+            ExecutionSettings::ManagedLlamaCpp(managed),
+            DEFAULT_MODEL_ID,
+            None,
+            false,
+        ) else {
+            panic!("expected managed Linux")
+        };
+        assert!(kept.allow_unqualified_gpu);
+        assert!(
+            !ManagedLlamaSettings::default()
+                .gpu_options()
+                .allow_unqualified_gpu
+        );
+    }
+
+    #[test]
+    fn allowing_an_unqualified_gpu_needs_the_linux_candidate() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Command {
+            #[command(flatten)]
+            setup: SetupArgs,
+        }
+        assert!(Command::try_parse_from(["setup", "--allow-unqualified-gpu"]).is_err());
+        let parsed =
+            Command::try_parse_from(["setup", "--linux-candidate", "--allow-unqualified-gpu"])
+                .unwrap();
+        assert!(parsed.setup.allow_unqualified_gpu);
+    }
+
+    #[test]
+    fn free_space_is_read_where_setup_will_create_the_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let free = free_bytes_near(&root.path().join("models/not yet/created")).unwrap();
+        assert!(free > 0);
     }
 }
 
