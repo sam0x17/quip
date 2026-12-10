@@ -16,8 +16,8 @@ use quip_models::{
 use quip_store::BlobStore;
 use quip_tools::{ToolError, ToolResult, native::ArtifactSink};
 use quip_types::{
-    BlobRef, ContentBlock, MAX_SKILL_BODY_BYTES, MAX_TEXT_BLOB_PREVIEW_BYTES, Message, Role,
-    TextBlobKind, ToolOutcome,
+    BlobRef, ContentBlock, MAX_SKILL_BODY_BYTES, MAX_TEXT_BLOB_PREVIEW_BYTES, Message,
+    ReasoningSeal, Role, TextBlobKind, ToolOutcome,
 };
 use std::{io::Read, sync::Arc};
 
@@ -129,6 +129,7 @@ pub fn prepare_request(
                     }
                     if options.replay_thinking {
                         budget.text(value.len())?;
+                        charge_seal(seal.as_deref(), &mut budget)?;
                         charge_boundary(&mut thinking_seen, &mut budget)?;
                         parts.push(AssistantPart::Thinking {
                             text: value.clone(),
@@ -154,6 +155,9 @@ pub fn prepare_request(
                         if !options.replay_thinking {
                             continue;
                         }
+                    }
+                    if *kind == TextBlobKind::Thinking {
+                        charge_seal(seal.as_deref(), &mut budget)?;
                     }
                     let body = load_text(source, "text/plain", None, blobs, &mut budget)?;
                     if *kind == TextBlobKind::Thinking {
@@ -605,6 +609,11 @@ fn join_boundary(
 
 /// Charge the newline that joins a block to the previous one of its kind, as
 /// Chat Completions sends them. Returns whether one was charged.
+/// A seal is cloned into the request, whatever its target later sends.
+fn charge_seal(seal: Option<&ReasoningSeal>, budget: &mut Budget) -> Result<(), BridgeError> {
+    seal.map_or(Ok(()), |seal| budget.text(seal.byte_length()))
+}
+
 fn charge_boundary(seen: &mut bool, budget: &mut Budget) -> Result<bool, BridgeError> {
     let joined = *seen;
     if joined {

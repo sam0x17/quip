@@ -1,6 +1,6 @@
 use quip_agent::{
     bridge::*,
-    context::{LocalEstimator, project_native},
+    context::{LocalEstimator, NativeProjection, project_native},
 };
 use quip_models::{
     AssistantPart, AssistantResponse, FinishReason, ImageSource, RequestMessage, ToolCall,
@@ -318,6 +318,71 @@ fn seal(payload: &str) -> Option<Box<ReasoningSeal>> {
         item_id: None,
         summary: Vec::new(),
     }))
+}
+
+#[test]
+fn reasoning_seals_are_charged_to_the_request_byte_budget() {
+    let fixture = Fixture::new();
+    let long = "saved reasoning ".repeat(10);
+    let blob = fixture
+        .blobs
+        .put(long.as_bytes(), "text/plain", long.len() as u64)
+        .unwrap();
+    let payload = "S".repeat(4096);
+    let projection = |sealed: bool| {
+        let seal = || if sealed { seal(&payload) } else { None };
+        let assistant = Message {
+            role: Role::Assistant,
+            content: vec![
+                ContentBlock::Thinking {
+                    text: "plan".into(),
+                    seal: seal(),
+                },
+                ContentBlock::TextBlob {
+                    source: blob.clone(),
+                    preview: "saved".into(),
+                    kind: TextBlobKind::Thinking,
+                    seal: seal(),
+                },
+                ContentBlock::text("answer"),
+            ],
+            tool_call_id: None,
+            model: Some("claude/claude-opus-5-5".into()),
+            usage: None,
+        };
+        project_native(&path(vec![
+            NodePayload::Message(Message::text(Role::User, "question")),
+            NodePayload::Message(assistant),
+            NodePayload::Message(Message::text(Role::User, "next")),
+        ]))
+        .unwrap()
+    };
+    let fits = |projection: &NativeProjection, replay_thinking: bool, max_text_bytes: usize| {
+        let options = RequestOptions {
+            replay_thinking,
+            max_text_bytes,
+            ..RequestOptions::default()
+        };
+        match prepare_request(projection, &fixture.blobs, &options) {
+            Ok(_) => true,
+            Err(BridgeError::Limit("text byte")) => false,
+            Err(error) => panic!("unexpected {error}"),
+        }
+    };
+    let (unsealed, sealed) = (projection(false), projection(true));
+    let seals = 2 * seal(&payload).unwrap().byte_length();
+    for replay_thinking in [true, false] {
+        let minimum = (0..8 * 1024)
+            .find(|&budget| fits(&unsealed, replay_thinking, budget))
+            .unwrap();
+        if replay_thinking {
+            assert!(!fits(&sealed, true, minimum + seals - 1));
+            assert!(fits(&sealed, true, minimum + seals));
+        } else {
+            // Reasoning that is not replayed is not cloned, nor its seal.
+            assert!(fits(&sealed, false, minimum));
+        }
+    }
 }
 
 fn read_call(id: &str) -> ToolCall {
