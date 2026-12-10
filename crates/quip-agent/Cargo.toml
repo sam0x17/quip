@@ -16,6 +16,7 @@ workspace = true
 
 [dependencies]
 quip-types.workspace = true
+quip-external-session.workspace = true
 quip-store.workspace = true
 quip-models.workspace = true
 quip-tools = { workspace = true, features = ["native"] }

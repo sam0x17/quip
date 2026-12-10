@@ -1,0 +1,312 @@
+//! The fit planner: which turns a destination receives, and how.
+//!
+//! The planner is pure and deterministic. A renderer reports, for each turn,
+//! what it costs at each tier ([`TurnCosts`]); the planner picks a plan
+//! within the budget:
+//!
+//! 1. Everything as stored ([`Plan::Verbatim`]) or with outputs shortened
+//!    ([`Plan::AllFull`]) when that fits and nothing is unmaterialized.
+//! 2. Otherwise the summary reservation `S = clamp(B / 5, 2,000, 24,000)`
+//!    is fixed first, and the anchor (the newest turn) gets the best tier
+//!    that fits beside it. When even the request alone does not fit beside
+//!    `S`, the summary is squeezed down to what remains (never below
+//!    [`SUMMARY_MIN`]); when it does not fit beside [`SUMMARY_MIN`], the
+//!    request is clipped and the plan is over budget.
+//! 3. The room left for older turns is split into two independent pools:
+//!    [`FULL_SHARE`] for turns shown in full, newest first, and the rest for
+//!    the next older turns shown without tool activity. Everything older is
+//!    elided into the summary's index. Neither pool spills into the other,
+//!    which keeps the plan monotone in the budget.
+//! 4. With an item cap, the oldest full turn is demoted to the conversation
+//!    tier, then the oldest conversation turn is elided, until the items fit.
+
+use quip_types::AnchorTier;
+use std::ops::Range;
+
+pub const SUMMARY_MIN: u64 = 2_000;
+pub const SUMMARY_CAP: u64 = 24_000;
+/// Share of the summary an earlier summary may take.
+pub const PRIOR_SHARE_PERCENT: u64 = 35;
+/// Share of the room for older turns that full turns may take, in percent.
+pub const FULL_SHARE: u64 = 60;
+/// Items kept free under an item cap.
+pub const ITEM_RESERVE: u64 = 64;
+
+/// One turn's cost and item count at each tier. [`TurnCosts::normalized`]
+/// makes costs monotone, so a lower tier never costs more than a higher one.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TurnCosts {
+    pub verbatim: u64,
+    pub full: u64,
+    pub tight: u64,
+    pub minimal: u64,
+    pub prompt_only: u64,
+    /// The part of `prompt_only` that is not the request itself.
+    pub prompt_only_rest: u64,
+    pub conversation: u64,
+    pub items_verbatim: u64,
+    pub items_full: u64,
+    pub items_tight: u64,
+    pub items_minimal: u64,
+    pub items_prompt_only: u64,
+    pub items_conversation: u64,
+}
+
+impl TurnCosts {
+    pub fn normalized(mut self) -> Self {
+        self.full = self.full.min(self.verbatim);
+        self.tight = self.tight.min(self.full);
+        self.minimal = self.minimal.min(self.tight);
+        self.prompt_only = self.prompt_only.min(self.minimal);
+        self.prompt_only_rest = self.prompt_only_rest.min(self.prompt_only);
+        self.conversation = self.conversation.min(self.full);
+        self.items_full = self.items_full.min(self.items_verbatim);
+        self.items_tight = self.items_tight.min(self.items_full);
+        self.items_minimal = self.items_minimal.min(self.items_tight);
+        self.items_prompt_only = self.items_prompt_only.min(self.items_minimal);
+        self.items_conversation = self.items_conversation.min(self.items_full);
+        self
+    }
+
+    fn anchor(&self, tier: AnchorTier) -> (u64, u64) {
+        match tier {
+            AnchorTier::Full => (self.full, self.items_full),
+            AnchorTier::Tight => (self.tight, self.items_tight),
+            AnchorTier::Minimal => (self.minimal, self.items_minimal),
+            AnchorTier::PromptOnly | AnchorTier::PromptOnlyClipped => {
+                (self.prompt_only, self.items_prompt_only)
+            }
+        }
+    }
+}
+
+/// What the planner fits.
+#[derive(Clone, Copy, Debug)]
+pub struct PlanInput<'a> {
+    /// Normalized costs, oldest turn first; the last is the anchor.
+    pub turns: &'a [TurnCosts],
+    /// The cost of the source's own summary, when shown as is.
+    pub prior_tokens: u64,
+    /// Some turns exist only as index lines.
+    pub unmaterialized: bool,
+    pub budget: u64,
+    pub item_cap: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Plan {
+    Verbatim,
+    AllFull,
+    Tiered(TieredPlan),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TieredPlan {
+    /// The anchor's index, or `None` when there are no turns.
+    pub anchor: Option<usize>,
+    pub anchor_tier: AnchorTier,
+    /// Turns shown in full, contiguous and just before the anchor.
+    pub full: Range<usize>,
+    /// Turns shown without tool activity, just before `full`.
+    pub conversation: Range<usize>,
+    /// Turns listed in the index: `0..conversation.start`.
+    pub elided: Range<usize>,
+    /// The summary block's budget; zero when no block is needed.
+    pub summary_budget: u64,
+    /// For a clipped request, the tokens its text may keep.
+    pub max_prompt_tokens: Option<u64>,
+    pub over_budget: bool,
+    /// The anchor alone exceeds the item cap.
+    pub items_over_cap: bool,
+}
+
+impl Plan {
+    /// The anchor tier rank and kept turn count, for comparing plans.
+    pub fn rank(&self, turns: usize) -> (u8, usize, usize) {
+        match self {
+            Self::Verbatim => (6, turns, turns),
+            Self::AllFull => (5, turns, turns),
+            Self::Tiered(plan) => (
+                plan.anchor_tier as u8,
+                plan.full.len() + plan.conversation.len() + usize::from(plan.anchor.is_some()),
+                plan.full.len(),
+            ),
+        }
+    }
+}
+
+fn summary_reserve(budget: u64) -> u64 {
+    (budget / 5).clamp(SUMMARY_MIN, SUMMARY_CAP)
+}
+
+/// Picks a plan for `input`.
+pub fn plan(input: &PlanInput<'_>) -> Plan {
+    let turns = input.turns;
+    let budget = input.budget;
+    let fits_items = |items: u64| input.item_cap.is_none_or(|cap| items <= cap);
+    if !input.unmaterialized && !turns.is_empty() {
+        let verbatim: u64 = turns.iter().map(|turn| turn.verbatim).sum();
+        let items: u64 = turns.iter().map(|turn| turn.items_verbatim).sum();
+        if verbatim.saturating_add(input.prior_tokens) <= budget && fits_items(items) {
+            return Plan::Verbatim;
+        }
+        let full: u64 = turns.iter().map(|turn| turn.full).sum();
+        let items: u64 = turns.iter().map(|turn| turn.items_full).sum();
+        if full.saturating_add(input.prior_tokens) <= budget && fits_items(items) {
+            return Plan::AllFull;
+        }
+    }
+    let Some(anchor) = turns.len().checked_sub(1) else {
+        let needed = input.unmaterialized || input.prior_tokens > 0;
+        return Plan::Tiered(TieredPlan {
+            anchor: None,
+            anchor_tier: AnchorTier::Full,
+            full: 0..0,
+            conversation: 0..0,
+            elided: 0..0,
+            summary_budget: if needed { summary_reserve(budget) } else { 0 },
+            max_prompt_tokens: None,
+            over_budget: needed && summary_reserve(budget) > budget,
+            items_over_cap: false,
+        });
+    };
+    let costs = turns[anchor];
+    let mut summary = summary_reserve(budget);
+    let mut over_budget = false;
+    let mut max_prompt_tokens = None;
+    let tier = [
+        AnchorTier::Full,
+        AnchorTier::Tight,
+        AnchorTier::Minimal,
+        AnchorTier::PromptOnly,
+    ]
+    .into_iter()
+    .find(|tier| costs.anchor(*tier).0.saturating_add(summary) <= budget);
+    let anchor_tier = match tier {
+        Some(tier) => tier,
+        None if costs.prompt_only.saturating_add(SUMMARY_MIN) <= budget => {
+            // Squeezed: the request fits only beside a smaller summary.
+            summary = budget - costs.prompt_only;
+            AnchorTier::PromptOnly
+        }
+        None => {
+            summary = SUMMARY_MIN;
+            over_budget = true;
+            max_prompt_tokens = Some(
+                budget
+                    .saturating_sub(summary)
+                    .saturating_sub(costs.prompt_only_rest)
+                    .max(budget / 2),
+            );
+            AnchorTier::PromptOnlyClipped
+        }
+    };
+    let (anchor_cost, anchor_items) = costs.anchor(anchor_tier);
+    let room = budget.saturating_sub(summary.saturating_add(anchor_cost));
+    let full_pool = room * FULL_SHARE / 100;
+    let conversation_pool = room - full_pool;
+    let mut full_start = anchor;
+    let mut spent = 0_u64;
+    while full_start > 0 {
+        let next = spent.saturating_add(turns[full_start - 1].full);
+        if next > full_pool {
+            break;
+        }
+        spent = next;
+        full_start -= 1;
+    }
+    let mut conversation_start = full_start;
+    let mut spent = 0_u64;
+    while conversation_start > 0 {
+        let next = spent.saturating_add(turns[conversation_start - 1].conversation);
+        if next > conversation_pool {
+            break;
+        }
+        spent = next;
+        conversation_start -= 1;
+    }
+    let mut items_over_cap = false;
+    if let Some(cap) = input.item_cap {
+        let items = |full_start: usize, conversation_start: usize| -> u64 {
+            anchor_items
+                + turns[full_start..anchor]
+                    .iter()
+                    .map(|turn| turn.items_full)
+                    .sum::<u64>()
+                + turns[conversation_start..full_start]
+                    .iter()
+                    .map(|turn| turn.items_conversation)
+                    .sum::<u64>()
+        };
+        while items(full_start, conversation_start).saturating_add(ITEM_RESERVE) > cap {
+            if full_start < anchor {
+                full_start += 1;
+            } else if conversation_start < full_start {
+                conversation_start += 1;
+            } else {
+                items_over_cap = true;
+                break;
+            }
+        }
+    }
+    let elided = 0..conversation_start;
+    if elided.is_empty() && !input.unmaterialized && input.prior_tokens == 0 {
+        summary = 0;
+    }
+    Plan::Tiered(TieredPlan {
+        anchor: Some(anchor),
+        anchor_tier,
+        full: full_start..anchor,
+        conversation: conversation_start..full_start,
+        elided,
+        summary_budget: summary,
+        max_prompt_tokens,
+        over_budget,
+        items_over_cap,
+    })
+}
+
+/// The tokens a plan uses at most: kept turns at their tiers plus the
+/// summary budget (or the prior summary for the untiered plans).
+pub fn plan_cost(plan: &Plan, input: &PlanInput<'_>) -> u64 {
+    match plan {
+        Plan::Verbatim => input.prior_tokens + input.turns.iter().map(|t| t.verbatim).sum::<u64>(),
+        Plan::AllFull => input.prior_tokens + input.turns.iter().map(|t| t.full).sum::<u64>(),
+        Plan::Tiered(tiered) => {
+            let anchor = tiered
+                .anchor
+                .map_or(0, |index| input.turns[index].anchor(tiered.anchor_tier).0);
+            anchor
+                + input.turns[tiered.full.clone()]
+                    .iter()
+                    .map(|turn| turn.full)
+                    .sum::<u64>()
+                + input.turns[tiered.conversation.clone()]
+                    .iter()
+                    .map(|turn| turn.conversation)
+                    .sum::<u64>()
+                + tiered.summary_budget
+        }
+    }
+}
+
+/// The items a plan sends.
+pub fn plan_items(plan: &Plan, input: &PlanInput<'_>) -> u64 {
+    match plan {
+        Plan::Verbatim => input.turns.iter().map(|t| t.items_verbatim).sum(),
+        Plan::AllFull => input.turns.iter().map(|t| t.items_full).sum(),
+        Plan::Tiered(tiered) => {
+            tiered
+                .anchor
+                .map_or(0, |index| input.turns[index].anchor(tiered.anchor_tier).1)
+                + input.turns[tiered.full.clone()]
+                    .iter()
+                    .map(|turn| turn.items_full)
+                    .sum::<u64>()
+                + input.turns[tiered.conversation.clone()]
+                    .iter()
+                    .map(|turn| turn.items_conversation)
+                    .sum::<u64>()
+        }
+    }
+}

@@ -5,4 +5,5 @@ pub mod compaction;
 pub mod context;
 pub mod executor;
 pub mod goals;
+pub mod interchange;
 pub mod secrets;

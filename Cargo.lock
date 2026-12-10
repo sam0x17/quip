@@ -1783,6 +1783,7 @@ version = "0.1.0-alpha.1"
 dependencies = [
  "aho-corasick",
  "base64 0.22.1",
+ "quip-external-session",
  "quip-models",
  "quip-store",
  "quip-tools",
