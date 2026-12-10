@@ -722,15 +722,15 @@ back a daemon that has accepted a goal.
 ### Coordinated agents and agent mail
 
 A persistent chat delegates work through the model tools `agent_spawn`,
-`agent_send`, `agent_wait`, `agent_follow_up`, `agent_interrupt`, `agent_list`
-and `agent_result`. `quip agents SESSION_ID --help` lists the same controls for
-a user acting as that chat. Mail goes one level at a time, between a parent and
-its direct child. A reply needs no recipient: `agent_send` with `reply_to` goes
-to the other participant of the message it replies to. Mail of any kind to a
-cancelled or deleted agent is refused, and the refusal gives the UTC time the
-agent was cancelled or its chat deleted. When an agent is cancelled with mail
-from other agents still unread, each sender gets one notice listing the
-messages that will not be read.
+`agent_send`, `agent_wait`, `agent_follow_up`, `agent_interrupt`, `agent_list`,
+`agent_result` and `agent_mail_read`. `quip agents SESSION_ID --help` lists the
+same controls for a user acting as that chat. Mail goes one level at a time,
+between a parent and its direct child. A reply needs no recipient: `agent_send`
+with `reply_to` goes to the other participant of the message it replies to.
+Mail of any kind to a cancelled or deleted agent is refused, and the refusal
+gives the UTC time the agent was cancelled or its chat deleted. When an agent
+is cancelled with mail from other agents still unread, each sender gets one
+notice listing the messages that will not be read.
 
 Every message reaches its recipient as conversation input, and a recipient
 without a live turn gets a new turn that begins with it. That turn is recorded
@@ -746,7 +746,7 @@ paused chat, starts one answering turn, and the result says so.
 
 An answering turn reads the mail after a note on why the agent is stopped. It
 can use `read`, `grep`, `find`, `ls`, `load_skill`, `agent_list`,
-`agent_result`, and
+`agent_result`, `agent_mail_read`, and
 `agent_send` with an update, a question or an answer, and makes at most 16
 model requests. Other tools return a refusal as their result. A call from
 before the pause that never started shows that it did not run, and a call whose
@@ -848,21 +848,83 @@ past that, Quip drops the notice rather than fail the change it reports.
 A child that ends its turn with an unanswered question it sent does not finish:
 it waits as `awaiting answer`, and the reply wakes it, so it needs no
 `agent_wait` call. The wait ends with an answer, or once the child has read any
-other message from the question's recipient except a further question: guidance the user types into the child's
-chat, or a parent's update, counts as the reply. The question itself stays open
-for a formal answer. If the question's recipient is cancelled, finished, or
-deleted first, the child is woken with a note naming the questions that will not
-be answered. `agent_wait` on an answer is admitted for any question the caller
-sent, named by that question's message ID, and waits for the answer itself. `agent_wait` on a child is refused only when that child is waiting
-for the caller's answer to a question the caller has already read. The refusal
-names the question and shows the `agent_send` call that answers it. The same
-deadlock can form after the fact: a parent that waits on a child, or awaits its
-delegated work, reads the child's question without answering, and the child
-then waits for the answer. Two agents can also each wait for the other's
-answer. Quip then wakes the session that owes the answer once, with a note that
-names the question and shows the call that answers it. Escalating a repeated
-deadlock to the parent and the user, and goal roots, come with the later
-obligation work.
+other message from the question's recipient except a further question: guidance
+the user types into the child's chat, or a parent's update, counts as the
+reply. The question itself stays open for a formal answer. If the question's
+recipient is cancelled, finished, or deleted first, the child is woken with a
+note naming the questions that will not be answered. `agent_wait` on an answer
+is admitted for any question the caller sent, named by that question's message
+ID, and waits for the answer itself. `agent_wait` on a child is refused only
+when that child is waiting for the caller's answer to a question the caller has
+already read. The refusal names the question and shows the `agent_send` call
+that answers it. The same deadlock can form after the fact: a parent that waits
+on a child, or awaits its delegated work, reads the child's question without
+answering, and the child then waits for the answer. Two agents can also each
+wait for the other's answer. Quip then wakes the session that owes the answer
+once, with a note that names the question and shows the call that answers it.
+An agent that ignores it gets a second notice; after that its parent gets one,
+saying who asked what, and the root chat, when it is not that parent, gets a
+quiet copy that `/agents inbox` shows. A root chat that owes the answer gets
+the second notice and then a quiet note in its own inbox that the user can
+answer as the chat. An owner that passed the question on, by sending mail about
+it or asking someone else a question of its own, gets no notices: the answer it
+waits for will wake it. A retry or restart never sends a notice twice, because
+each notice's ID derives from the question and its number.
+
+An idle agent that owes an answer to an asker that waits for it, with no
+deadlock and nothing passed on, is reminded 5 minutes after the question
+arrived and again 5 minutes later, and then no more. Each reminder wakes it
+with the call that answers. A root chat's reminders start no turn: the root's
+model has usually asked the user already, so they are quiet notes in
+`/agents inbox` that the user can answer as the chat.
+
+`agent_wait` takes an optional `timeout_seconds`, from 1 to 86,400. When it
+passes, the wait ends and wakes its session with a note: a child wait says the
+child has not finished, and an answer wait says the question stays open and an
+answer still arrives. An answer wait on an agent that has finished stays until
+the agent's answering turn answers; one on an agent that was cancelled, or
+whose chat was deleted, ends at once.
+
+Mail reaches the model as numbered messages. Each says who sent it and when,
+and as whom when the user wrote it. A question shows the exact `agent_send`
+call that answers it, or says it was already answered. The batch ends with the
+questions its recipient owes and the answers it waits for. Mail staged before
+this change keeps its earlier form. An `answer` that names neither `reply_to`
+nor `recipient` answers the only open question its sender owes; with only
+`recipient`, the only one it owes that recipient. When that is not exactly one,
+the call is refused with the open question IDs. A second answer to the same
+question is refused with the first, for example `Not sent: 7f3a1b2c was already
+answered by the user acting as you at 12:04: '...'. Send an update with
+reply_to to add to it.` When the user sends mail as one side of an edge, that
+side gets a quiet copy at its next turn, so it knows what was said in its name.
+
+Local models often answer in prose. When an answering turn, or a child's reply
+to its parent, ends with a final message while its session owes exactly one
+open question to an asker that waits for it, has read that question or a
+notice about it, and sent the asker nothing, Quip sends that final message as
+the answer. The asker sees it as an answer "captured from Builder's final
+message".
+
+Delegated agents are told: "Messages from your parent arrive automatically; do
+not poll. When you need an answer, send a question; you do not need
+agent_wait. If you end your turn with an unanswered question, Quip keeps you
+waiting and wakes you with the answer. Do not send acknowledgement-only
+messages. Report your result with agent_send kind result, or in your final
+message." Root chats read the same in the descriptions of `agent_spawn` and
+`agent_send`.
+
+Compaction keeps the newest mail the model has not answered yet. When context
+overflows, or a request limit forces compaction, the newest mail batch that no
+model response has followed stays verbatim after the summary. If that batch
+alone does not fit, each message shows its first 2 KiB and a marker such as
+`[Excerpt: the first 2048 of 52113 bytes. Read the whole message with
+agent_mail_read {"mail": ["..."]}.]`; attachments are shown by reference only.
+`agent_mail_read` takes up to 16 message IDs and returns whole messages the
+chat sent or has already received; it changes nothing and works in answering
+turns. Every checkpoint also restates, after the summary, the questions the
+chat owes with the calls that answer them, the questions it waits on, its child
+agents and their states, and how many messages it sent are held, read from the
+journal rather than summarized.
 
 A finished child's recorded result, which `agent_result` returns, is the latest
 `result` mail it sent for its current assignment. Without one, it is the final
@@ -895,14 +957,15 @@ worktree child whose checkout may exist but whose registration did not commit
 settings), and a `git_integrate` or `git_worktree` call whose Git command may
 have run.
 
-The first delegated agent in a journal advances it to schema 12 and saves a
-verified backup of the previous schema; a journal that already has agents takes
-the same step when the daemon opens it. Mail left unread across that step keeps
-the rule it was accepted under, so only a question, answer, redirect or result,
-or a reply to a question its recipient still waits on, starts a turn; an older
-update is read at the recipient's next turn. Use a schema 12 binary when
-rolling back a daemon that has done so. Status mail, delivery decisions and run origins
-use local protocol 4, so run `quip restart` after updating.
+The first delegated agent in a journal advances it to schema 13, which adds
+wait timeouts, and saves a verified backup of the previous schema; a journal
+that already has agents takes the same step when the daemon opens it. Mail left
+unread across that step keeps the rule it was accepted under, so only a
+question, answer, redirect or result, or a reply to a question its recipient
+still waits on, starts a turn; an older update is read at the recipient's next
+turn. Use a schema 13 binary when rolling back a daemon that has done so.
+Status mail, delivery decisions and run origins use local protocol 4, so run
+`quip restart` after updating.
 
 ### Terminal controls
 

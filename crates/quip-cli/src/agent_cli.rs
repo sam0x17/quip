@@ -39,7 +39,8 @@ enum AgentAction {
     },
     /// Show an agent's assignment and status. Defaults to the acting agent.
     Status { agent_id: Option<AgentId> },
-    /// Read incoming mail and its user or agent provenance.
+    /// Read incoming mail and its user or agent provenance, including
+    /// Quip's reminders of questions the chat has not answered.
     #[command(visible_alias = "mail")]
     Inbox {
         #[arg(long, default_value_t = 0)]
