@@ -306,7 +306,14 @@ seconds after that. A later successful connection, a change to the server's
 settings, a reconnect or applying the saved enabled flag clears it. A
 connection whose server has exited stops counting as connected.
 `quip mcp disable notes` applies at the next dispatch check. A request already
-admitted can finish within its deadline.
+admitted can finish within its deadline. Both commands change only the server's
+`enabled` key, keep the file's comments and write nothing when the key already
+has the value. When another client saved the file between the read and the
+write, they read it again and write once more; a second conflict fails. The
+terminal's settings host saves the same flag, and the top-level `lightpanda`
+flag for Lightpanda, in the same way for the `/mcp` manager's Enable and
+Disable, which the terminal does not offer yet. Enabling Lightpanda there needs
+`lightpanda_executable`.
 
 The global settings file controls which MCP servers an unrestricted root chat can use. Generic servers can run commands or modify files, so a restricted root chat or a child agent has no connection to them. Lightpanda has its own browser permission. Project manifest review is planned separately.
 
