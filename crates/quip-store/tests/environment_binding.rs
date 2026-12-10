@@ -1092,3 +1092,29 @@ fn a_turn_cannot_replace_a_paused_run_yet() {
     assert_eq!(fixture.store.last_event_sequence().unwrap(), before);
     assert_eq!(fixture.store.get_run(run.id).unwrap(), paused);
 }
+
+#[test]
+fn deleted_descendants_keep_their_binding() {
+    let mut fixture = Fixture::new();
+    let root = fixture.root.id;
+    let child = fixture.spawn(root, AgentWorkspace::Research);
+    // Deletion archives whole families, so mark one child as a journal
+    // written that way would.
+    rusqlite::Connection::open(&fixture.path)
+        .unwrap()
+        .execute(
+            "UPDATE sessions SET archived = 1, record = json_set(record, '$.archived', json('true'))
+             WHERE id = ?1",
+            [child.id.to_string()],
+        )
+        .unwrap();
+    let archived = fixture.get(child.id);
+    assert!(archived.archived);
+    let outcome = fixture
+        .refresh(root, EnvironmentId::new(), Some("/moved"), true, 3)
+        .unwrap();
+    assert!(bound(&outcome).1.is_empty());
+    let outcome = fixture.set_override(root, Some("/alt"), true, 4).unwrap();
+    assert!(bound(&outcome).1.is_empty());
+    assert_eq!(fixture.get(child.id), archived);
+}
