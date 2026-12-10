@@ -205,6 +205,7 @@ mod tests {
             Profile::Medium,
             Profile::Xl,
             Profile::HostHeavy,
+            Profile::Host(20),
         ] {
             assert!(!runs_turns(profile));
             assert_eq!(window(profile, None).unwrap(), None);

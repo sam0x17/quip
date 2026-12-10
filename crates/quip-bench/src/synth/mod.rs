@@ -182,12 +182,19 @@ pub enum Profile {
     Xl,
     /// 4,096 listed sessions and 64 archived ones around one `long` target.
     HostHeavy,
+    /// N listed sessions: a `long` target in the fixture directory, small
+    /// sessions older than it there and small sessions newer than it in
+    /// other directories.
+    Host(u32),
 }
 
 impl Profile {
     /// Smallest `active@N`: the tail and one closing turn.
     pub const MIN_ACTIVE: u64 = 32_000;
     pub const MAX_ACTIVE: u64 = 10_000_000;
+    /// Sessions of the smallest and largest `host@N`.
+    pub const MIN_HOST: u32 = 2;
+    pub const MAX_HOST: u32 = 4_096;
 
     /// Every fixed profile, smallest first.
     pub const FIXED: [Profile; 8] = [
@@ -204,7 +211,7 @@ impl Profile {
     /// Total nominal tokens of the target session, where the profile sets one.
     pub fn target_tokens(self) -> Option<u64> {
         match self {
-            Profile::Tail | Profile::HostHeavy => None,
+            Profile::Tail | Profile::HostHeavy | Profile::Host(_) => None,
             Profile::Tiny => Some(20_000),
             Profile::Small => Some(125_000),
             Profile::Medium => Some(250_000),
@@ -233,6 +240,7 @@ impl fmt::Display for Profile {
             Profile::Active(tokens) => write!(f, "active@{tokens}"),
             Profile::Xl => f.write_str("xl"),
             Profile::HostHeavy => f.write_str("host-heavy"),
+            Profile::Host(sessions) => write!(f, "host@{sessions}"),
         }
     }
 }
@@ -253,6 +261,19 @@ impl FromStr for Profile {
                 )));
             }
             return Ok(Profile::Active(tokens));
+        }
+        if let Some(sessions) = value.strip_prefix("host@") {
+            let sessions: u32 = sessions
+                .parse()
+                .map_err(|_| Error::Generation(format!("invalid profile {value:?}")))?;
+            if !(Self::MIN_HOST..=Self::MAX_HOST).contains(&sessions) {
+                return Err(Error::Generation(format!(
+                    "host@N needs N from {} to {}",
+                    Self::MIN_HOST,
+                    Self::MAX_HOST
+                )));
+            }
+            return Ok(Profile::Host(sessions));
         }
         Self::FIXED
             .into_iter()
@@ -353,6 +374,7 @@ pub fn generate(profile: Profile, seed: u64, sink: &mut dyn Sink) -> Result<Summ
     };
     let target = match profile {
         Profile::HostHeavy => host_heavy(&base, &shared, &mut out)?,
+        Profile::Host(sessions) => host(sessions, &base, &shared, &mut out)?,
         Profile::Xl => {
             let plan = target_plan(profile, &base, &shared);
             let root = session::session(plan, None, &mut out)?;
@@ -405,14 +427,16 @@ fn target_plan(profile: Profile, base: &SplitMix64, shared: &TailPlan) -> Sessio
     let tail = Some(shared.clone());
     let (mix, checkpoints) = match profile {
         Profile::Medium => (Mix::standard(), Checkpoints::Once(112_000)),
-        Profile::Long | Profile::HostHeavy => (Mix::standard(), Checkpoints::Every(200_000)),
+        Profile::Long | Profile::HostHeavy | Profile::Host(_) => {
+            (Mix::standard(), Checkpoints::Every(200_000))
+        }
         Profile::Xl => (Mix::goal(), Checkpoints::Every(200_000)),
         Profile::Tiny => (Mix::tiny(), Checkpoints::None),
         _ => (Mix::standard(), Checkpoints::None),
     };
     let tokens = match profile {
         Profile::Tail => 0,
-        Profile::HostHeavy => 1_000_000,
+        Profile::HostHeavy | Profile::Host(_) => 1_000_000,
         profile => profile
             .target_tokens()
             .expect("history profiles set a size"),
@@ -573,6 +597,46 @@ fn host_heavy(base: &SplitMix64, shared: &TailPlan, out: &mut Output<'_>) -> Res
             NEWER,
             index,
             next_marker(),
+            CwdRef::Elsewhere(index),
+            start,
+        );
+        session::session(plan, None, out)?;
+    }
+    Ok(target_of(&target, shared.marker.clone()))
+}
+
+/// `host@N`, newest last: `(N - 1) / 2` small sessions in the fixture
+/// directory, ten minutes apart; the `long` target, whose tail is the shared
+/// one and which is therefore the newest chat in the fixture directory; then
+/// the other small sessions in other directories, newer than the target, so
+/// `quip continue` passes them on its way to the target. Small sessions are
+/// named `Synthetic chat <k>` with the marker `⟦quip-other-<k>⟧`, numbered
+/// from the oldest.
+fn host(
+    sessions: u32,
+    base: &SplitMix64,
+    shared: &TailPlan,
+    out: &mut Output<'_>,
+) -> Result<Target, Error> {
+    let others = sessions - 1;
+    let older = others / 2;
+    for index in 0..older {
+        let start = EPOCH_MS + u64::from(index + 1) * 10 * 60 * 1_000;
+        let plan = small_plan(base, OLDER, index, index + 1, CwdRef::Fixture, start);
+        session::session(plan, None, out)?;
+    }
+    let target = session::session(
+        target_plan(Profile::Host(sessions), base, shared),
+        None,
+        out,
+    )?;
+    for index in 0..others - older {
+        let start = NEWER_EPOCH_MS + 24 * HOUR_MS + u64::from(index) * 5 * 60 * 1_000;
+        let plan = small_plan(
+            base,
+            NEWER,
+            index,
+            older + index + 1,
             CwdRef::Elsewhere(index),
             start,
         );

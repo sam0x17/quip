@@ -2526,8 +2526,8 @@ cargo test -p quip-test-support --all-targets --locked
 never packaged, and it depends on that package by path for the OpenAI stream
 builders. Its `synth` module generates deterministic histories from a profile
 and a seed with no model or network: `tail` (the shared 320-node, 25K-token
-tail), `tiny`, `small`, `medium`, `long`, `long-active`, `active@N`, `xl` and
-`host-heavy`. Sizes are nominal tokens, a quarter of the UTF-8 bytes. Every
+tail), `tiny`, `small`, `medium`, `long`, `long-active`, `active@N`, `xl`,
+`host-heavy` and `host@N` (the `long` target among N sessions). Sizes are nominal tokens, a quarter of the UTF-8 bytes. Every
 history profile ends with the same tail, whose last answer carries
 `⟦quip-tail-<SYNTH_VERSION>⟧`, and each active window holds at most 12 images
 and 75% of the request's image bytes. The same profile and seed give the same digest on every

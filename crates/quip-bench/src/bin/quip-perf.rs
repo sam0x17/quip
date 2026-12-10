@@ -101,8 +101,8 @@ Usage: quip-perf fixtures [OPTIONS] [PROFILE]...
 
 Builds each profile's fixture store in the cache, or verifies the cached
 one, and prints its key, size and location. Profiles: tail, tiny, small,
-medium, long, long-active, xl, host-heavy and active@N [default: tiny tail
-small].
+medium, long, long-active, xl, host-heavy, host@N and active@N [default: tiny
+tail small].
 
 Options:
       --fixture-cache <DIR>  The cache root [default: .local/perf/fixtures in

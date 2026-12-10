@@ -11,7 +11,10 @@ use quip_bench::synth::{
 };
 use quip_models::vision::ImageDimensions;
 use quip_store::{BlobStore, validate_record_size};
-use quip_types::{ContentBlock, ConversationNode, Message, NodePayload, Role, image_media_type};
+use quip_types::{
+    ContentBlock, ConversationNode, Message, NodePayload, Role, SessionId, TimestampMs,
+    image_media_type,
+};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 
@@ -645,38 +648,58 @@ fn profiles_parse_and_print() {
     }
 }
 
+/// Collects a profile's events, with node payloads emptied.
+struct Collect<'a>(&'a mut Vec<Event>);
+
+impl synth::Sink for Collect<'_> {
+    fn session(&mut self, value: &synth::SessionSpec) -> Result<(), quip_bench::Error> {
+        self.0.push(Event::Session(value.clone()));
+        Ok(())
+    }
+    fn blob(&mut self, _: &synth::BlobSpec) -> Result<(), quip_bench::Error> {
+        Ok(())
+    }
+    fn node(&mut self, value: &synth::NodeSpec) -> Result<(), quip_bench::Error> {
+        self.0.push(Event::Node(synth::NodeSpec {
+            payload: NodePayload::Message(Message::text(Role::User, "")),
+            ..value.clone()
+        }));
+        Ok(())
+    }
+    fn fork(&mut self, value: &synth::ForkSpec) -> Result<(), quip_bench::Error> {
+        self.0.push(Event::Fork(value.clone()));
+        Ok(())
+    }
+    fn mail(&mut self, value: &synth::MailSpec) -> Result<(), quip_bench::Error> {
+        self.0.push(Event::Mail(value.clone()));
+        Ok(())
+    }
+    fn archive(&mut self, value: &synth::ArchiveSpec) -> Result<(), quip_bench::Error> {
+        self.0.push(Event::Archive(value.clone()));
+        Ok(())
+    }
+}
+
+/// When each session last changed: its creation or its newest node.
+fn last_changes(events: &[Event]) -> HashMap<SessionId, TimestampMs> {
+    let mut last_at = HashMap::new();
+    for event in events {
+        match event {
+            Event::Session(session) => {
+                last_at.insert(session.id, session.at);
+            }
+            Event::Node(node) => {
+                last_at.insert(node.session_id, node.at);
+            }
+            _ => {}
+        }
+    }
+    last_at
+}
+
 #[test]
 fn the_host_profile_surrounds_its_target_with_other_chats() {
     let mut events = Vec::new();
-    struct Collect<'a>(&'a mut Vec<Event>);
-    impl synth::Sink for Collect<'_> {
-        fn session(&mut self, value: &synth::SessionSpec) -> Result<(), quip_bench::Error> {
-            self.0.push(Event::Session(value.clone()));
-            Ok(())
-        }
-        fn blob(&mut self, _: &synth::BlobSpec) -> Result<(), quip_bench::Error> {
-            Ok(())
-        }
-        fn node(&mut self, value: &synth::NodeSpec) -> Result<(), quip_bench::Error> {
-            self.0.push(Event::Node(synth::NodeSpec {
-                payload: NodePayload::Message(Message::text(Role::User, "")),
-                ..value.clone()
-            }));
-            Ok(())
-        }
-        fn fork(&mut self, value: &synth::ForkSpec) -> Result<(), quip_bench::Error> {
-            self.0.push(Event::Fork(value.clone()));
-            Ok(())
-        }
-        fn mail(&mut self, value: &synth::MailSpec) -> Result<(), quip_bench::Error> {
-            self.0.push(Event::Mail(value.clone()));
-            Ok(())
-        }
-        fn archive(&mut self, value: &synth::ArchiveSpec) -> Result<(), quip_bench::Error> {
-            self.0.push(Event::Archive(value.clone()));
-            Ok(())
-        }
-    }
     let summary =
         synth::generate(Profile::HostHeavy, DEFAULT_SEED, &mut Collect(&mut events)).unwrap();
     assert_eq!(summary.stats.sessions, 4_160);
@@ -688,20 +711,14 @@ fn the_host_profile_surrounds_its_target_with_other_chats() {
         "the target is the long profile"
     );
 
-    let mut last_at = HashMap::new();
-    let mut sessions = Vec::new();
-    for event in &events {
-        match event {
-            Event::Session(session) => {
-                last_at.insert(session.id, session.at);
-                sessions.push(session);
-            }
-            Event::Node(node) => {
-                last_at.insert(node.session_id, node.at);
-            }
-            _ => {}
-        }
-    }
+    let last_at = last_changes(&events);
+    let sessions: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Session(session) => Some(session),
+            _ => None,
+        })
+        .collect();
     let archived: HashSet<_> = events
         .iter()
         .filter_map(|event| match event {
@@ -748,4 +765,57 @@ fn the_host_profile_surrounds_its_target_with_other_chats() {
     }
     let large = counts.values().filter(|count| **count > 41).count();
     assert_eq!(large, 16 + 1 + 1);
+}
+
+#[test]
+fn a_host_of_n_chats_puts_the_target_last_in_its_directory() {
+    for (value, sessions) in [("host@2", 2), ("host@20", 20), ("host@4096", 4_096)] {
+        assert_eq!(value.parse::<Profile>().unwrap(), Profile::Host(sessions));
+        assert_eq!(Profile::Host(sessions).to_string(), value);
+    }
+    for bad in ["host@1", "host@4097", "host@", "host@x"] {
+        assert!(bad.parse::<Profile>().is_err(), "{bad}");
+    }
+    let mut events = Vec::new();
+    let summary =
+        synth::generate(Profile::Host(20), DEFAULT_SEED, &mut Collect(&mut events)).unwrap();
+    assert_eq!(summary.profile, "host@20");
+    assert_eq!((summary.stats.sessions, summary.stats.archived), (20, 0));
+    let long = synth::summarize(Profile::Long, DEFAULT_SEED).unwrap();
+    assert_eq!(
+        summary.target, long.target,
+        "the target is the long profile"
+    );
+
+    let last_at = last_changes(&events);
+    let target_at = last_at[&summary.target.session_id];
+    let mut older = 0;
+    let mut newer = 0;
+    for event in &events {
+        let Event::Session(session) = event else {
+            continue;
+        };
+        if session.id == summary.target.session_id {
+            assert_eq!(session.name, "Synthetic host@20 chat");
+            assert!(matches!(session.cwd, CwdRef::Fixture));
+            continue;
+        }
+        let number: u32 = session
+            .name
+            .strip_prefix("Synthetic chat ")
+            .and_then(|number| number.parse().ok())
+            .unwrap_or_else(|| panic!("unexpected name {:?}", session.name));
+        assert!((1..=19).contains(&number));
+        if last_at[&session.id] < target_at {
+            // Older chats share the target's directory.
+            assert!(matches!(session.cwd, CwdRef::Fixture), "{number}");
+            assert!(number <= 9);
+            older += 1;
+        } else {
+            assert!(matches!(session.cwd, CwdRef::Elsewhere(_)), "{number}");
+            newer += 1;
+        }
+    }
+    assert_eq!((older, newer), (9, 10));
+    assert_eq!(synth::other_marker(19), "⟦quip-other-19⟧");
 }

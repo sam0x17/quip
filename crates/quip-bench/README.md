@@ -55,6 +55,7 @@ shows only the tail reflects the tail alone.
 | `active@N` | N | No checkpoint; N from 32,000 to 10,000,000 |
 | `xl` | 10,000,000 | A long-running goal with many checkpoints and two child sessions that exchange mail with it |
 | `host-heavy` | n/a | The `long` target among 4,096 listed and 64 archived sessions |
+| `host@N` | n/a | The `long` target among N sessions in all; N from 2 to 4,096 |
 
 Every history profile ends with the same tail, byte for byte: its node IDs
 come from `TAIL_SEED`, and only its first node's parent depends on the
@@ -74,6 +75,12 @@ and one `long-active`-sized one in the fixture directory, each with its own
 tail and marker (`⟦quip-other-N⟧`); the target; then 32 child sessions of the
 medium ones, which exchange a question and an answer with their parents, 64
 archived sessions, and 4,000 small sessions in other directories.
+
+`host@N` writes, newest last: (N-1)/2 small sessions in the fixture
+directory, the target, then the other small sessions in other directories.
+Each small session is named `Synthetic chat <k>` and carries `⟦quip-other-k⟧`.
+Scenarios use it where a modest host is enough: `host@20` for `/continue` and
+switching chats inside one TUI, `host@200` for the smoke run's picker.
 
 Sinks:
 
