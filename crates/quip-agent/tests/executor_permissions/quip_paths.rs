@@ -253,3 +253,61 @@ async fn worktrees_and_full_access_are_written() {
     let (tool, _) = call(&fixture, &mut model, write(&display(&quip.settings()))).await;
     assert_ran(&tool);
 }
+
+/// Checking a write against Quip's paths reads the file system, which can
+/// stall on a mount that stopped responding. The check runs off the async
+/// runtime, so a cancellation while it stalls pauses the turn, and the
+/// call, which never started, stays prepared to be decided again.
+#[tokio::test]
+async fn a_cancellation_while_the_write_check_stalls_pauses_the_turn() {
+    let mut model = ScriptedModel::start(false).await;
+    let quip = Quip::new();
+    let (mut fixture, _ceiling) = quip.fixture(&model, None, NO_SHELL);
+    // Stands in for the stalled file system: a check made off the runtime's
+    // thread waits until it is released.
+    let runtime = std::thread::current().id();
+    let stalled = Arc::new(tokio::sync::Notify::new());
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let released = Mutex::new(released);
+    let stall = stalled.clone();
+    fixture.executor.permission_ceiling = Some(Arc::new(move || {
+        if std::thread::current().id() != runtime {
+            stall.notify_one();
+            let _ = released.lock().unwrap().recv();
+        }
+        executor::Ceiling::Ready(NO_SHELL)
+    }));
+    let cancellation = Cancellation::new();
+    let script = async {
+        let (stream, _) = model.next().await;
+        let (name, arguments) = write(&display(&quip.settings()));
+        respond(
+            stream,
+            "text/event-stream",
+            &tool_reply("call", name, arguments).bytes,
+        )
+        .await;
+        stalled.notified().await;
+        cancellation.cancel();
+    };
+    let (outcome, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(
+            fixture
+                .executor
+                .execute(fixture.run.lease(), cancellation.clone()),
+            script
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        outcome.unwrap(),
+        TurnOutcome::Paused {
+            reason: "turn cancelled before tool dispatch".into()
+        }
+    );
+    let [tool] = <[ToolInvocation; 1]>::try_from(fixture.tools()).unwrap();
+    assert_eq!(tool.state, ToolState::Prepared);
+    drop(release);
+    assert_eq!(fs::read_to_string(quip.settings()).unwrap(), SETTINGS);
+}

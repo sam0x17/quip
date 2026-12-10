@@ -5,7 +5,9 @@
 //! writers, so they are the ones checked; with shell commands the agent can
 //! run anything anyway. Under full access nothing is checked.
 
-use super::Executor;
+use super::refusal::Dispatch;
+use super::{Executor, ExecutorError};
+use quip_tools::native::Cancellation;
 use quip_types::AgentPermissions;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -61,5 +63,31 @@ impl Executor {
             .as_str()
             .and_then(|path| quip_tools::write_target(&self.tool_context, path).ok())
             .is_some_and(|target| paths.contain(&target))
+    }
+
+    /// [`Executor::dispatch_check`] before a call starts, from the async
+    /// runtime. Checking a `write` or `edit` against Quip's paths reads the
+    /// file system, which can stall on a mount that stopped responding, so
+    /// that check runs on a blocking thread and `cancellation` ends the
+    /// wait. `None` is a cancellation.
+    pub(super) async fn check_before_start(
+        &self,
+        name: &str,
+        arguments: &Value,
+        cancellation: &Cancellation,
+    ) -> Result<Option<Dispatch>, ExecutorError> {
+        if self.quip_paths.is_none() || !matches!(name, "write" | "edit") {
+            return Ok(Some(self.dispatch_check(name, arguments)));
+        }
+        let owner = self.clone();
+        let (name, arguments) = (name.to_owned(), arguments.clone());
+        let check = tokio::task::spawn_blocking(move || owner.dispatch_check(&name, &arguments));
+        tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => Ok(None),
+            decided = check => decided
+                .map(Some)
+                .map_err(|error| ExecutorError::Worker(error.to_string())),
+        }
     }
 }

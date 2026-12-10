@@ -84,7 +84,16 @@ impl Executor {
         // settings can decide while they cannot be read neither starts nor
         // is refused until they read again.
         loop {
-            match self.dispatch_check(&name, &arguments) {
+            let Some(decided) = self
+                .check_before_start(&name, &arguments, &cancellation)
+                .await?
+            else {
+                return self
+                    .pause(lease, "turn cancelled before tool dispatch")
+                    .await
+                    .map(Some);
+            };
+            match decided {
                 Dispatch::Run => break,
                 Dispatch::Refuse(result) => {
                     self.settle(lease, branch, tool.id, bridge::tool_outcome(result))
