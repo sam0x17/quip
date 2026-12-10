@@ -289,10 +289,13 @@ disabled, or when the daemon stops.
 
 `quip mcp list` lists the global definitions. Use `quip mcp enable notes` to
 approve a server and `quip mcp status notes` to inspect its connections and last
-error. A failed connection stays the last error while a chat still holds the
-server, also during a long turn, until a later connection succeeds or the
-server's settings change. `quip mcp disable notes` applies at the next dispatch
-check. A request already admitted can finish within its deadline.
+error. A failed connection stays the last error while a turn runs in the chat,
+also when it failed before connecting, for example for a missing credential or
+at the connection limit, and for 60 seconds after the chat last used the
+server. A later successful connection or a change to the server's settings
+clears it. A connection whose server has exited stops counting as connected.
+`quip mcp disable notes` applies at the next dispatch check. A request already
+admitted can finish within its deadline.
 
 The global settings file controls which MCP servers an unrestricted root chat can use. Generic servers can run commands or modify files, so a restricted root chat or a child agent has no connection to them. Lightpanda has its own browser permission. Project manifest review and in-chat MCP controls are planned separately.
 
