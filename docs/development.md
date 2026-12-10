@@ -975,39 +975,59 @@ have run.
 
 In the terminal, the pending area shows agent mail below Pi's queued
 messages and their Alt+Up hint, which do not change. The terminal reads the
-chat's mailbox every 250 ms. A question shows as `Agent question (Builder):
-...`, followed by `↳ /agents reply <answer>` when it is the chat's only open
-question, or by how many are open. The two newest unread updates follow, then
+chat's mailbox every 250 ms. A question shows as `Agent question (Builder ·
+5d1e9a7c): ...` with the message's short ID, followed by `↳ /agents reply
+<answer>` when it is the chat's only open question, or by `↳ /agents reply
+<agent|id> <answer>` and, when more are open than shown, how many `/agents
+inbox` lists. The two newest unread updates follow, then
 why mail waits, for example `Held: chat paused. Resume to deliver 2
 messages.`, `Held: the engine is stopped. Start it to deliver 1 message.` or
 `Deferred until 14:02:10: rate limit (Builder)`. A message you sent shows as
 `Sent to Builder: ...` until Builder reads it and `Read by Builder: ...`
-after, for 5 minutes after you sent it or until it is read. In the
-transcript, a turn that mail started is headed `Woken by mail from Builder`,
-and a one-turn answer run is labelled with why the agent was stopped, for
-example `Woken for one turn to answer mail (paused by parent)`, and ends with
-`Back to paused`. A message an answer run sent says so in its recipient's
-transcript, and each message there shows its kind, origin, sender and the
-first 8 characters of its ID. Esc still only aborts the turn, as in Pi.
+after, for 5 minutes after you sent it or until it is read. If Builder is
+cancelled or its chat deleted before it reads it, it shows as `Not delivered
+to Builder (cancelled): ...` for 5 minutes, and `/agents` and `quip agents
+inbox` report it as undelivered instead of unread. In the transcript, a turn
+that mail started is headed `Woken by mail from Builder`; mail read when a
+turn reached its final response continues that turn and gets no header. A
+one-turn answer run is labelled with why the agent was stopped, for example
+`Woken for one turn to answer mail (paused by parent)`, and ends with `Back to
+paused` where the run ended: at its final response, at its request limit, or
+before the next message you typed or the next turn's mail. Each mail node
+records where it was staged, so these labels need no guessing. A message an
+answer run sent says so in its recipient's transcript, and each message there
+shows its kind, origin, sender and short ID: the last 8 characters, which
+differ between IDs made within the same minute. Esc still only aborts the
+turn, as in Pi.
 
 `/agents` lists the chat's direct agents with their state and pause cause,
 whether each is answering mail in a one-turn run, its unread mail in both
 directions and the questions it has open; `/agents help` lists every command.
-An agent can be named by its name, its ID, or a unique start of either.
-`/agents ask AGENT QUESTION`, `/agents tell AGENT MESSAGE` (or `guide`) and
-`/agents follow-up AGENT OBJECTIVE` send a question, an update and a new task,
-which reopens a finished agent. `/agents reply ANSWER` answers the chat's only
-open question; `/agents reply AGENT ANSWER` or `/agents reply MAIL_ID ANSWER`
-picks one. `/agents inbox` shows unread mail newest first with each message's
-state, and `/agents inbox all` shows everything. `/agents activity [AGENT]`
-shows every message on the chat's edges, including what you and Quip sent.
-`/agents pause AGENT [--stop]`, `resume`, `cancel`, `reconcile` and `wake`
-act as the CLI commands do. Typing in an agent's chat sends it an update.
+An agent can be named by its name, its ID, or a unique start of either. A name
+may have several words: the longest run of leading words that is a whole name
+is the agent, and quotes end a name where that is ambiguous. Two agents with
+the same name are refused until the ID or more of the name picks one. Commands
+reach any agent below the chat, a direct agent first; for one further down you
+act as its parent. `/agents ask AGENT QUESTION`, `/agents tell AGENT MESSAGE`
+(or `guide`) and `/agents follow-up AGENT OBJECTIVE` send a question, an
+update and a new task, which reopens a finished agent. `/agents reply ANSWER`
+answers the chat's only open question; `/agents reply AGENT ANSWER` or
+`/agents reply MAIL_ID ANSWER` picks one, where MAIL_ID is the short ID Quip
+shows or the whole ID. A first word that looks like a mail ID but names no
+message to the chat is refused rather than sent as the answer. `/agents inbox`
+shows unread mail and the questions the chat has not answered, newest first
+with each message's state, and `/agents inbox all` shows everything.
+`/agents activity [AGENT]` shows every message on the chat's edges, including
+what you and Quip sent. `/agents pause AGENT [--stop]`, `resume`, `cancel`,
+`reconcile` and `wake` act as the CLI commands do. Typing in an agent's chat
+sends it an update.
 
 `quip agents SESSION_ID inbox` shows when each message was accepted and its
 state: pending, queued for the recipient's next turn, held with the reason,
-deferred until a time, staged, read, or answered with the answer's ID.
-`--unread` keeps only mail the chat's model has not read, `--newest` lists the
+deferred until a time, staged, read, answered with the answer's ID, or
+undelivered when its recipient was cancelled or deleted before reading it.
+`--unread` keeps only mail the chat's model has not read and the questions it
+has not answered, `--newest` lists the
 newest first, and `--before SEQUENCE` pages back from a mailbox position.
 `quip agents SESSION_ID wait AGENT_ID --timeout SECONDS` gives up after that
 many seconds with an error and leaves the agent as it was. In `quip resume`, a
