@@ -26,8 +26,38 @@ pub struct Draft {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct ManagedOmlxDraft {
+    /// The saved count, or the count automatic uses now.
     pub instances: NonZeroU32,
+    /// No count is saved, so the measurement's recommendation applies.
+    pub automatic: bool,
     pub idle_timeout_seconds: u32,
+}
+
+/// What the capacity measurement that applies says about each instance
+/// count, for the instance editor. Without one the editor offers the counts
+/// the RAM limit allows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InstanceReport {
+    /// The count the measurement recommends, which automatic uses.
+    pub recommended: u32,
+    /// The count the measurement ran with. Any other saved count runs at
+    /// the conservative fallback until it is measured.
+    pub measured: u32,
+    /// Each count up to the RAM limit, in order.
+    pub rows: Vec<InstanceRow>,
+    /// The context a count without a measurement runs at, such as 262,144.
+    pub fallback_tokens: u64,
+    /// How long measuring the context takes, such as `about 10 minutes`.
+    pub probe_duration: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InstanceRow {
+    pub count: u32,
+    /// Such as `589,824 measured`, `403,456 predicted` or `unavailable, 2
+    /// resident copies need 117.0 GiB of the 96.0 GiB budget`.
+    pub detail: String,
+    pub available: bool,
 }
 
 pub struct ModelSummary {
@@ -53,6 +83,8 @@ pub struct Snapshot {
     pub draft: Draft,
     pub models: Vec<ModelSummary>,
     pub max_instances: Option<u32>,
+    /// The instance rows of the measurement that applies, if any.
+    pub instance_report: Option<InstanceReport>,
     pub session: Arc<dyn Session>,
 }
 
@@ -71,6 +103,13 @@ pub trait Session: Send + Sync {
             Ok(()) => self.save(draft),
             Err(error) => Box::pin(async move { Err(error) }),
         }
+    }
+
+    /// Save as [`Session::save_with_progress`] does, then measure the
+    /// context of the daemon that applied the settings, as `/probe
+    /// --context-only` does. A host that cannot probe only saves.
+    fn save_and_probe(self: Arc<Self>, draft: Option<Draft>, control: SaveControl) -> SaveFuture {
+        self.save_with_progress(draft, control)
     }
 }
 

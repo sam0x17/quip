@@ -1197,7 +1197,8 @@ fn context_slider(state: &ChatModelState, chosen: usize, width: usize) -> Vec<Sp
     spans
 }
 
-fn grouped(value: u64) -> String {
+/// `262,144`.
+pub(super) fn grouped(value: u64) -> String {
     let digits = value.to_string();
     let mut text = String::new();
     for (index, digit) in digits.chars().enumerate() {

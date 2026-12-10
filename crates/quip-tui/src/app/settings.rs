@@ -1,8 +1,11 @@
 mod agents;
 
+use super::models::grouped;
 use crate::{
     editor::Editor,
-    settings::{Draft, ModelSummary, SaveControl, SaveStatus, Session, Snapshot, Source},
+    settings::{
+        Draft, InstanceReport, ModelSummary, SaveControl, SaveStatus, Session, Snapshot, Source,
+    },
     transcript::safe_text,
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -30,6 +33,7 @@ const EDIT_HINT: &[(&str, &str)] = &[
 const INPUT_HINT: &[(&str, &str)] = &[("enter", "submit"), ("escape/ctrl+c", "cancel")];
 const MODEL_TITLE: &str = "Model for all Quip agents";
 const INSTANCE_TITLE: &str = "Separate model copies in RAM";
+const INSTANCE_CHANGE_CHOICES: [&str; 3] = ["Apply and probe", "Apply", "Cancel"];
 const IDLE_TITLE: &str = "Idle seconds before unloading (0 keeps models loaded)";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,6 +53,7 @@ pub(super) struct Modal {
     session: Arc<dyn Session>,
     models: Vec<ModelSummary>,
     max_instances: Option<u32>,
+    instance_report: Option<InstanceReport>,
     original: Draft,
     draft: Draft,
     selected: usize,
@@ -78,6 +83,8 @@ enum Mode {
     Main,
     Model,
     Instances,
+    /// Confirm a count that differs from the one measured.
+    InstanceChange(Box<Draft>),
     Unavailable(&'static str, &'static str),
     Appearance,
     Agents(agents::Page),
@@ -131,6 +138,7 @@ impl Modal {
             draft,
             models,
             max_instances,
+            instance_report,
             session,
         } = source.open(paths)?;
         Ok(Self {
@@ -139,6 +147,7 @@ impl Modal {
             draft,
             models,
             max_instances,
+            instance_report,
             session,
             selected: 0,
             main_selection: 0,
@@ -241,7 +250,8 @@ impl Modal {
             Mode::Main => 14,
             Mode::Agents(page) => page.len(),
             Mode::Model => self.model_choice_count(),
-            Mode::Instances => self.max_instances.unwrap_or_default() as usize,
+            Mode::Instances => self.instance_options().len(),
+            Mode::InstanceChange(_) => INSTANCE_CHANGE_CHOICES.len(),
             Mode::Appearance => 3,
             Mode::Unavailable(..) => 1,
             Mode::Edit(_) => unreachable!(),
@@ -315,12 +325,8 @@ impl Modal {
                     "On Apple Silicon, run `quip setup --model {model}` to activate managed oMLX."
                 ));
             }
-            Mode::Instances => {
-                let mut candidate = self.draft.clone();
-                candidate.managed_omlx.as_mut().unwrap().instances =
-                    NonZeroU32::new(self.selected as u32 + 1).unwrap();
-                self.accept_edit(candidate);
-            }
+            Mode::Instances => self.select_instances(),
+            Mode::InstanceChange(_) => self.confirm_instances(),
             Mode::Appearance => self.show(Mode::Main),
             Mode::Agents(page) => self.select_agent_option(page),
             Mode::Unavailable(..) => self.show(Mode::Main),
@@ -354,6 +360,7 @@ impl Modal {
             Mode::Edit(edit) if matches!(edit.field, Field::AgentLimit(_)) => {
                 Mode::Agents(agents::Page::Permissions)
             }
+            Mode::InstanceChange(_) => Mode::Instances,
             _ => Mode::Main,
         };
         self.show(parent);
@@ -374,11 +381,7 @@ impl Modal {
                 .iter()
                 .position(|model| Some(model.id) == self.model_alias())
                 .unwrap_or(0),
-            Mode::Instances => self
-                .draft
-                .managed_omlx
-                .map_or(0, |m| m.instances.get() as usize - 1)
-                .min(self.max_instances.unwrap_or(1).saturating_sub(1) as usize),
+            Mode::Instances => self.saved_instance_choice(),
             _ => 0,
         };
         self.mode = mode;
@@ -404,6 +407,96 @@ impl Modal {
             (true, Some(_)) => Mode::Instances,
         };
         self.show(mode);
+    }
+
+    /// The instance picker's choices: with a measurement, automatic and then
+    /// each count with what the report says of it; otherwise the counts the
+    /// RAM limit allows.
+    fn instance_options(&self) -> Vec<String> {
+        match &self.instance_report {
+            Some(report) => std::iter::once(format!("Automatic ({})", report.recommended))
+                .chain(
+                    report
+                        .rows
+                        .iter()
+                        .map(|row| format!("{}: {}", row.count, row.detail)),
+                )
+                .collect(),
+            None => (1..=self.max_instances.unwrap_or_default())
+                .map(|count| count.to_string())
+                .collect(),
+        }
+    }
+
+    /// The choice the draft holds.
+    fn saved_instance_choice(&self) -> usize {
+        let Some(managed) = self.draft.managed_omlx else {
+            return 0;
+        };
+        match &self.instance_report {
+            Some(_) if managed.automatic => 0,
+            Some(report) => report
+                .rows
+                .iter()
+                .position(|row| row.count == managed.instances.get())
+                .map_or(0, |index| index + 1),
+            None => (managed.instances.get() as usize - 1)
+                .min(self.max_instances.unwrap_or(1).saturating_sub(1) as usize),
+        }
+    }
+
+    fn select_instances(&mut self) {
+        let mut candidate = self.draft.clone();
+        let managed = candidate.managed_omlx.as_mut().unwrap();
+        let Some(report) = &self.instance_report else {
+            // An unchanged count keeps an automatic count automatic.
+            let count = NonZeroU32::new(self.selected as u32 + 1).unwrap();
+            if count != managed.instances {
+                managed.instances = count;
+                managed.automatic = false;
+            }
+            self.accept_edit(candidate);
+            return;
+        };
+        if self.selected == 0 {
+            managed.automatic = true;
+            managed.instances = NonZeroU32::new(report.recommended).unwrap_or(NonZeroU32::MIN);
+            self.accept_edit(candidate);
+            return;
+        }
+        let row = &report.rows[self.selected - 1];
+        if !row.available {
+            self.error = Some(format!("{} instances: {}.", row.count, row.detail));
+            return;
+        }
+        let measured = report.measured;
+        let count = NonZeroU32::new(row.count).unwrap_or(NonZeroU32::MIN);
+        let changed = managed.automatic || managed.instances != count;
+        managed.automatic = false;
+        managed.instances = count;
+        if !changed || row.count == measured {
+            self.accept_edit(candidate);
+        } else if let Err(error) = self.session.validate(&candidate) {
+            self.error = Some(error);
+        } else {
+            self.show(Mode::InstanceChange(Box::new(candidate)));
+        }
+    }
+
+    /// Apply and probe, apply, or go back to the counts.
+    fn confirm_instances(&mut self) {
+        let Mode::InstanceChange(candidate) = &self.mode else {
+            return;
+        };
+        let candidate = (**candidate).clone();
+        match self.selected {
+            choice @ (0 | 1) => {
+                self.draft = candidate;
+                self.show(Mode::Main);
+                self.start_save(choice == 0);
+            }
+            _ => self.show(Mode::Instances),
+        }
     }
 
     fn edit(&mut self, field: Field) {
@@ -574,7 +667,17 @@ impl Modal {
                 } else {
                     format!("{} seconds", managed.idle_timeout_seconds)
                 };
-                (format!("{} (RAM limit {limit})", managed.instances), idle)
+                let instances = match &self.instance_report {
+                    Some(report) if managed.automatic => {
+                        format!("Automatic ({})", report.recommended)
+                    }
+                    Some(report) => format!(
+                        "{} (saved; recommended {})",
+                        managed.instances, report.recommended
+                    ),
+                    None => format!("{} (RAM limit {limit})", managed.instances),
+                };
+                (instances, idle)
             }
             None => {
                 let value = if self.model_alias().is_some() {
@@ -666,7 +769,12 @@ impl Modal {
             }
         } else {
             match &self.mode {
-                Mode::Main | Mode::Model | Mode::Instances | Mode::Appearance | Mode::Agents(_) => {
+                Mode::Main
+                | Mode::Model
+                | Mode::Instances
+                | Mode::InstanceChange(_)
+                | Mode::Appearance
+                | Mode::Agents(_) => {
                     let options = match &self.mode {
                         Mode::Main => {
                             let title = if self.original == self.draft {
@@ -708,8 +816,34 @@ impl Modal {
                                 width,
                                 accent.add_modifier(Modifier::BOLD),
                             );
-                            (1..=self.max_instances.unwrap_or_default())
-                                .map(|count| count.to_string())
+                            self.instance_options()
+                        }
+                        Mode::InstanceChange(_) => {
+                            push_text(
+                                &mut rows,
+                                INSTANCE_TITLE,
+                                " ",
+                                width,
+                                accent.add_modifier(Modifier::BOLD),
+                            );
+                            if let Some(report) = &self.instance_report {
+                                rows.push(Line::raw(""));
+                                push_text(
+                                    &mut rows,
+                                    &format!(
+                                        "Changing instances invalidates the capacity measurement. \
+                                         Quip uses {} until it is measured again ({}).",
+                                        grouped(report.fallback_tokens),
+                                        report.probe_duration
+                                    ),
+                                    " ",
+                                    width,
+                                    muted,
+                                );
+                            }
+                            INSTANCE_CHANGE_CHOICES
+                                .iter()
+                                .map(|choice| (*choice).to_owned())
                                 .collect()
                         }
                         Mode::Agents(page) => {
@@ -822,6 +956,12 @@ impl Modal {
     }
 
     fn save(&mut self) {
+        self.start_save(false);
+    }
+
+    /// Save and apply the draft; with `probe`, then measure the context of
+    /// the daemon that applied it.
+    fn start_save(&mut self, probe: bool) {
         let session = Arc::clone(&self.session);
         let draft = (self.draft != self.original).then(|| self.draft.clone());
         let (sender, receiver) = oneshot::channel();
@@ -832,7 +972,12 @@ impl Modal {
             progress,
         });
         tokio::spawn(async move {
-            let outcome = match session.save_with_progress(draft, control).await {
+            let saved = if probe {
+                session.save_and_probe(draft, control)
+            } else {
+                session.save_with_progress(draft, control)
+            };
+            let outcome = match saved.await {
                 Ok(applied) => Outcome {
                     message: applied.message,
                     close: true,
@@ -1001,17 +1146,20 @@ pub(super) fn test_modal() -> Modal {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::settings::{Applied, ManagedOmlxDraft, SaveFuture};
+    use crate::settings::{Applied, InstanceRow, ManagedOmlxDraft, SaveFuture};
     use std::sync::Mutex;
 
     pub(super) struct Host {
         initial: Draft,
         max_instances: Option<u32>,
+        instance_report: Option<InstanceReport>,
         session: Arc<HostSession>,
     }
 
     struct HostSession {
         saved: Mutex<Vec<Option<Draft>>>,
+        /// Saves that then started a context probe.
+        probed: Mutex<Vec<Option<Draft>>>,
         fail: bool,
     }
 
@@ -1030,6 +1178,7 @@ mod tests {
                     },
                 ],
                 max_instances: self.max_instances,
+                instance_report: self.instance_report.clone(),
                 session: self.session.clone(),
             })
         }
@@ -1059,6 +1208,16 @@ mod tests {
                 })
             })
         }
+
+        fn save_and_probe(self: Arc<Self>, draft: Option<Draft>, _: SaveControl) -> SaveFuture {
+            Box::pin(async move {
+                self.probed.lock().unwrap().push(draft);
+                Ok(Applied {
+                    message: "Shared settings applied. Measuring the context.".into(),
+                    profile: None,
+                })
+            })
+        }
     }
 
     pub(super) fn fixture(fail: bool) -> (Host, Modal) {
@@ -1073,8 +1232,10 @@ mod tests {
                 ..Draft::default()
             },
             max_instances: None,
+            instance_report: None,
             session: Arc::new(HostSession {
                 saved: Mutex::new(Vec::new()),
+                probed: Mutex::new(Vec::new()),
                 fail,
             }),
         };
@@ -1134,6 +1295,7 @@ mod tests {
         host.initial.model_alias = Some("qwen4-abliterated".into());
         host.initial.managed_omlx = Some(ManagedOmlxDraft {
             instances: NonZeroU32::MIN,
+            automatic: true,
             idle_timeout_seconds: 900,
         });
         host.max_instances = Some(3);
@@ -1376,6 +1538,180 @@ mod tests {
             drop(modal);
             assert_eq!(control.cancellation().is_cancelled(), !applying);
         }
+    }
+
+    /// A modal over a managed Mac profile with automatic instances and a
+    /// measurement of one instance that recommends two of three.
+    fn measured_modal() -> (Host, Modal) {
+        let (mut host, _) = fixture(false);
+        host.initial.model_alias = Some("qwen4-abliterated".into());
+        host.initial.managed_omlx = Some(ManagedOmlxDraft {
+            instances: NonZeroU32::new(2).unwrap(),
+            automatic: true,
+            idle_timeout_seconds: 900,
+        });
+        host.max_instances = Some(3);
+        let row = |count, detail: &str, available| InstanceRow {
+            count,
+            detail: detail.into(),
+            available,
+        };
+        host.instance_report = Some(InstanceReport {
+            recommended: 2,
+            measured: 2,
+            rows: vec![
+                row(1, "1,048,576 predicted", true),
+                row(2, "1,048,576 measured", true),
+                row(
+                    3,
+                    "unavailable, 3 resident copies need 175.5 GiB of the 172.8 GiB budget",
+                    false,
+                ),
+            ],
+            fallback_tokens: 262_144,
+            probe_duration: "about 10 minutes".into(),
+        });
+        let paths = RuntimePaths::new("/quip-test-state", "/quip-test-config").unwrap();
+        let modal = Modal::open(&host, &paths, None).unwrap();
+        (host, modal)
+    }
+
+    fn text(modal: &mut Modal) -> Vec<String> {
+        let (rows, _) = modal.rows(200, 40, Style::default(), Style::default());
+        rows.into_iter().map(|line| line.to_string()).collect()
+    }
+
+    #[test]
+    fn the_instance_editor_lists_the_measurement_and_refuses_unavailable_counts() {
+        let (host, mut modal) = measured_modal();
+        assert_eq!(
+            modal.main_options()[1],
+            "Separate model instances: Automatic (2)"
+        );
+        select(&mut modal, 1);
+        assert!(matches!(modal.mode, Mode::Instances));
+        assert_eq!(modal.selected, 0);
+        let text = text(&mut modal);
+        let rows: Vec<&str> = text.iter().map(|row| row.trim_end()).collect();
+        assert!(rows.contains(&" ▸ Automatic (2)"), "{rows:?}");
+        assert!(rows.contains(&"   1   1,048,576 predicted"), "{rows:?}");
+        assert!(rows.contains(&"   2   1,048,576 measured"), "{rows:?}");
+        assert!(
+            rows.iter()
+                .any(|row| row.starts_with("   3   unavailable, 3 resident")),
+            "{rows:?}"
+        );
+
+        // An unavailable count is refused with its reason.
+        select(&mut modal, 3);
+        assert!(matches!(modal.mode, Mode::Instances));
+        assert_eq!(
+            modal.error.as_deref(),
+            Some(
+                "3 instances: unavailable, 3 resident copies need 175.5 GiB of the 172.8 GiB \
+                 budget."
+            )
+        );
+        // The measured count applies without a new measurement.
+        select(&mut modal, 2);
+        assert!(matches!(modal.mode, Mode::Main));
+        let managed = modal.draft.managed_omlx.unwrap();
+        assert_eq!((managed.instances.get(), managed.automatic), (2, false));
+        assert_eq!(
+            modal.main_options()[1],
+            "Separate model instances: 2 (saved; recommended 2)"
+        );
+        // Automatic again removes the saved count.
+        select(&mut modal, 1);
+        assert_eq!(modal.selected, 2);
+        select(&mut modal, 0);
+        assert!(modal.draft.managed_omlx.unwrap().automatic);
+        assert!(modal.draft == host.initial);
+        assert!(host.session.saved.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn another_count_asks_to_apply_and_probe_or_apply() {
+        for choice in INSTANCE_CHANGE_CHOICES {
+            let (host, mut modal) = measured_modal();
+            select(&mut modal, 1);
+            select(&mut modal, 1);
+            assert!(matches!(modal.mode, Mode::InstanceChange(_)));
+            // Nothing changes until a choice is made.
+            assert!(modal.draft == host.initial);
+            let text = text(&mut modal).join("\n");
+            assert!(
+                text.contains(
+                    "Changing instances invalidates the capacity measurement. Quip uses 262,144 \
+                     until it is measured again (about 10 minutes)."
+                ),
+                "{text}"
+            );
+            for option in INSTANCE_CHANGE_CHOICES {
+                assert!(text.contains(option), "{text}");
+            }
+            let index = INSTANCE_CHANGE_CHOICES
+                .iter()
+                .position(|option| *option == choice)
+                .unwrap();
+            select(&mut modal, index);
+            if choice == "Cancel" {
+                assert!(matches!(modal.mode, Mode::Instances));
+                assert!(modal.draft == host.initial);
+                assert!(!modal.pending());
+                continue;
+            }
+            assert!(modal.pending());
+            let outcome = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+                loop {
+                    if let Some(outcome) = modal.take_outcome() {
+                        break outcome;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            assert!(outcome.close);
+            let managed = modal.draft.managed_omlx.unwrap();
+            assert_eq!((managed.instances.get(), managed.automatic), (1, false));
+            let (saved, probed) = (
+                host.session.saved.lock().unwrap().clone(),
+                host.session.probed.lock().unwrap().clone(),
+            );
+            let expected = vec![Some(modal.draft.clone())];
+            if choice == "Apply and probe" {
+                assert!(saved.is_empty());
+                assert!(probed == expected);
+                assert!(outcome.message.contains("Measuring the context"));
+            } else {
+                assert!(saved == expected);
+                assert!(probed.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn without_a_measurement_the_editor_keeps_the_ram_limit_counts() {
+        let (mut host, _) = measured_modal();
+        host.instance_report = None;
+        let paths = RuntimePaths::new("/quip-test-state", "/quip-test-config").unwrap();
+        let mut modal = Modal::open(&host, &paths, None).unwrap();
+        assert_eq!(
+            modal.main_options()[1],
+            "Separate model instances: 2 (RAM limit 3)"
+        );
+        select(&mut modal, 1);
+        assert_eq!(modal.instance_options(), ["1", "2", "3"]);
+        assert_eq!(modal.selected, 1);
+        // The unchanged count keeps automatic, and another count saves it.
+        select(&mut modal, 1);
+        assert!(modal.draft == host.initial);
+        select(&mut modal, 1);
+        select(&mut modal, 2);
+        let managed = modal.draft.managed_omlx.unwrap();
+        assert_eq!((managed.instances.get(), managed.automatic), (3, false));
+        assert!(matches!(modal.mode, Mode::Main));
     }
 
     #[tokio::test]

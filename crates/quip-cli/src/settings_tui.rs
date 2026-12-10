@@ -2,17 +2,21 @@
 
 use quip_models::catalog::MODEL_CATALOG;
 use quip_runtime::{
-    AppliedSettings, Client, CredentialMode, ExecutionSettings, RuntimePaths, Settings,
-    SettingsError, SettingsSnapshot, SettingsStamp, SettingsStore,
+    AppliedSettings, Client, CredentialMode, ExecutionSettings, RuntimeError, RuntimePaths,
+    Settings, SettingsError, SettingsSnapshot, SettingsStamp, SettingsStore,
+    capacity::{CapacityProbeReport, CapacityTarget, ReceiptLookup, grouped, read_report},
     engine::omlx::maximum_instances,
     lifecycle_status,
     service::{ServiceError, ServiceManager, ServiceSpec, SystemCommandRunner},
 };
 use quip_tui::settings::{
-    Applied, Draft, ManagedOmlxDraft, ModelSummary, SaveControl, SaveFuture, Session, Snapshot,
-    Source,
+    Applied, Draft, InstanceReport, InstanceRow, ManagedOmlxDraft, ModelSummary, SaveControl,
+    SaveFuture, Session, Snapshot, Source,
 };
-use quip_types::{ClientAction, DisplayProfile, LifecycleStatus, ServerResult};
+use quip_types::{
+    CapacityCommand, CapacityProbeRequest, CapacityScope, CapacityStart, CapacityTrigger,
+    ClientAction, DisplayProfile, LifecycleStatus, ServerResult,
+};
 use std::{io, path::PathBuf, sync::Arc, time::Duration};
 
 pub(crate) struct SettingsSource;
@@ -52,6 +56,7 @@ impl Source for SettingsSource {
                 Some(managed.model.clone()),
                 Some(ManagedOmlxDraft {
                     instances: managed.instance_count(),
+                    automatic: managed.instances.is_none(),
                     idle_timeout_seconds: managed.idle_timeout_seconds,
                 }),
                 maximum_instances().ok(),
@@ -60,12 +65,25 @@ impl Source for SettingsSource {
                 Some(managed.model.clone()),
                 Some(ManagedOmlxDraft {
                     instances: std::num::NonZeroU32::MIN,
+                    automatic: true,
                     idle_timeout_seconds: managed.idle_timeout_seconds,
                 }),
                 Some(1),
             ),
             ExecutionSettings::JournalOnly => (None, None, None),
         };
+        let instance_report = instance_report(&original, paths, max_instances);
+        // Automatic shows the count the measurement recommends.
+        let managed_omlx = managed_omlx.map(|mut managed| {
+            if managed.automatic
+                && let Some(count) = instance_report
+                    .as_ref()
+                    .and_then(|report| std::num::NonZeroU32::new(report.recommended))
+            {
+                managed.instances = count;
+            }
+            managed
+        });
         let draft = Draft {
             model_alias,
             managed_omlx,
@@ -93,6 +111,7 @@ impl Source for SettingsSource {
             draft,
             models,
             max_instances,
+            instance_report,
             session: Arc::new(EditSession {
                 paths: paths.clone(),
                 store,
@@ -119,6 +138,13 @@ impl Session for EditSession {
 
     fn save(self: Arc<Self>, draft: Option<Draft>) -> SaveFuture {
         self.save_with_progress(draft, SaveControl::new().0)
+    }
+
+    fn save_and_probe(self: Arc<Self>, draft: Option<Draft>, control: SaveControl) -> SaveFuture {
+        Box::pin(async move {
+            let applied = Arc::clone(&self).save_with_progress(draft, control).await?;
+            Ok(self.probe_context(applied).await)
+        })
     }
 
     fn save_with_progress(
@@ -332,8 +358,9 @@ impl EditSession {
                 external.model.clone_from(alias);
             }
             (ExecutionSettings::ManagedOmlx(managed), Some(model), Some(preferences)) => {
-                // An unchanged count keeps an automatic count automatic.
-                if preferences.instances != managed.instance_count() {
+                if preferences.automatic {
+                    managed.instances = None;
+                } else if managed.instances != Some(preferences.instances) {
                     let limit = self
                         .max_instances
                         .ok_or("Could not determine the RAM limit for separate model instances.")?;
@@ -446,6 +473,157 @@ impl EditSession {
                 && record.daemon == status.identity
                 && status.admission_open
         }))
+    }
+}
+
+impl EditSession {
+    /// After a save, measure the context of the daemon that runs the saved
+    /// settings, as `quip probe --context-only` does. A daemon that does
+    /// not run them yet, such as a foreground one, is not probed.
+    async fn probe_context(&self, applied: Applied) -> Applied {
+        let later = "Run `quip probe --context-only` once the daemon runs these settings.";
+        let saved = self.store.load().map(|snapshot| snapshot.stamp);
+        let message = match (connect(&self.paths).await, saved) {
+            (Ok((mut client, status)), Ok(stamp))
+                if self.is_applied(&status, &stamp).unwrap_or(false) =>
+            {
+                match start_context_probe(&mut client).await {
+                    Ok(run) => format!(
+                        "{} Measuring the context for the new instance count (probe run {run}); \
+                         `quip probe --status` shows its progress.",
+                        applied.message
+                    ),
+                    Err(error) => format!(
+                        "{} The probe did not start: {error}. Run `quip probe --context-only` to \
+                         measure.",
+                        applied.message
+                    ),
+                }
+            }
+            _ => format!("{} {later}", applied.message),
+        };
+        Applied {
+            message,
+            profile: applied.profile,
+        }
+    }
+}
+
+/// Start a context-only probe that lets running turns finish first, and
+/// return its run ID.
+async fn start_context_probe(client: &mut Client) -> Result<String, String> {
+    let request = CapacityCommand::Start(CapacityProbeRequest {
+        scope: CapacityScope::ContextOnly,
+        start: CapacityStart::TurnBoundary,
+        dry_run: false,
+        wait_seconds: None,
+        include_offload: false,
+        trigger: CapacityTrigger::Explicit,
+    });
+    match client
+        .request(ClientAction::Capacity(Box::new(request)))
+        .await
+    {
+        Ok(ServerResult::Capacity(status)) => status
+            .run
+            .map(|run| run.run_id)
+            .ok_or_else(|| "the daemon started no probe run".into()),
+        Ok(_) => Err("the daemon answered with something else".into()),
+        Err(RuntimeError::Remote(error)) => Err(error.message),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+/// How long measuring the context takes on a Mac, for the instance editor.
+const CONTEXT_PROBE_DURATION: &str = "about 10 minutes";
+
+/// The instance editor's rows from the capacity report of the measurement
+/// that applies to `settings`, up to `limit`, the RAM limit, which stays
+/// the upper bound. Without a matching measurement the editor keeps the
+/// RAM-limit counts.
+fn instance_report(
+    settings: &Settings,
+    paths: &RuntimePaths,
+    limit: Option<u32>,
+) -> Option<InstanceReport> {
+    let ExecutionSettings::ManagedOmlx(_) = &settings.execution else {
+        return None;
+    };
+    let limit = limit.filter(|limit| *limit > 0)?;
+    let target = CapacityTarget::for_installation(settings, &paths.config)?;
+    let ReceiptLookup::Matched(receipt) = target.lookup(&paths.state) else {
+        return None;
+    };
+    let report = read_report(&paths.state, &target.profile.backend, &target.profile.model)
+        .ok()
+        .flatten()
+        .filter(|report| report.profile == receipt.profile)?;
+    Some(report_rows(
+        &report,
+        receipt.context_tokens,
+        target.fallback,
+        limit,
+    ))
+}
+
+/// Each count up to `limit`: the measured one with its validated context,
+/// and the others as the report predicts them or says why they cannot run.
+fn report_rows(
+    report: &CapacityProbeReport,
+    measured_tokens: u64,
+    fallback_tokens: u64,
+    limit: u32,
+) -> InstanceReport {
+    let measured = report.profile.instances;
+    let rows = (1..=limit)
+        .map(|count| {
+            if count == measured {
+                return InstanceRow {
+                    count,
+                    detail: format!("{} measured", grouped(measured_tokens)),
+                    available: true,
+                };
+            }
+            let alternative = report.alternatives.iter().find(|alternative| {
+                alternative.instances == Some(count) && alternative.ple_ssd_offload.is_none()
+            });
+            match alternative {
+                Some(alternative) if alternative.available => InstanceRow {
+                    count,
+                    detail: match (alternative.context_tokens, &alternative.reason) {
+                        (Some(tokens), None) => format!("{} predicted", grouped(tokens)),
+                        (Some(tokens), Some(reason)) => {
+                            format!("{} predicted; {reason}", grouped(tokens))
+                        }
+                        (None, _) => "not measured".into(),
+                    },
+                    available: true,
+                },
+                Some(alternative) => InstanceRow {
+                    count,
+                    detail: format!(
+                        "unavailable, {}",
+                        alternative
+                            .reason
+                            .as_deref()
+                            .unwrap_or("no context fits in memory")
+                    ),
+                    available: false,
+                },
+                None => InstanceRow {
+                    count,
+                    detail: "not measured".into(),
+                    available: true,
+                },
+            }
+        })
+        .collect();
+    InstanceReport {
+        recommended: report.recommended_instances().clamp(1, limit),
+        measured,
+        rows,
+        fallback_tokens,
+        probe_duration: CONTEXT_PROBE_DURATION.into(),
     }
 }
 
@@ -713,6 +891,7 @@ mod tests {
             model_alias: Some("qwen4-standard".into()),
             managed_omlx: Some(ManagedOmlxDraft {
                 instances: NonZeroU32::new(3).unwrap(),
+                automatic: false,
                 idle_timeout_seconds: 60,
             }),
             ..Draft::default()
@@ -733,8 +912,10 @@ mod tests {
             ExecutionSettings::ManagedOmlx(expected)
         );
 
-        // Saving without changing the count leaves an automatic count automatic.
-        draft.managed_omlx.as_mut().unwrap().instances = managed.instance_count();
+        // Automatic saves no count.
+        let preferences = draft.managed_omlx.as_mut().unwrap();
+        preferences.instances = managed.instance_count();
+        preferences.automatic = true;
         let candidate = session.candidate(&draft).unwrap();
         let ExecutionSettings::ManagedOmlx(saved) = candidate.execution else {
             panic!("expected managed oMLX");
@@ -882,5 +1063,210 @@ mod tests {
             .unwrap()
             .unwrap()
             .unwrap();
+    }
+
+    fn mac_report(
+        measured: u32,
+        alternatives: Vec<quip_runtime::capacity::ProbeAlternative>,
+    ) -> CapacityProbeReport {
+        CapacityProbeReport {
+            schema_version: quip_runtime::capacity::CAPACITY_RECORD_SCHEMA_VERSION,
+            run_id: "r1".into(),
+            probe_version: 1,
+            build: "quip 0.1.0 (0123456789ab)".into(),
+            measured_at_ms: 1,
+            duration_ms: 1,
+            profile: quip_runtime::capacity::CapacityProfile {
+                host: "sha256:host".into(),
+                backend: "omlx".into(),
+                backend_revision: "omlx 0.3.4".into(),
+                model: "qwen4-abliterated".into(),
+                weights: "fixture/weights@1".into(),
+                instances: measured,
+                ple_ssd_offload: false,
+            },
+            host_facts: Vec::new(),
+            conditions: Default::default(),
+            steps: Vec::new(),
+            memory_model: None,
+            vram_model: None,
+            decision: quip_runtime::capacity::ProbeDecision {
+                context_tokens: 589_824,
+                output_tokens: 32_768,
+                instances: measured,
+                parallel: 1,
+                quantization: None,
+                ple_ssd_offload: false,
+                limited_by: "guard admission".into(),
+                reasons: Vec::new(),
+            },
+            alternatives,
+            quantizations: Vec::new(),
+        }
+    }
+
+    fn alternative(
+        instances: u32,
+        context_tokens: Option<u64>,
+        reason: Option<&str>,
+    ) -> quip_runtime::capacity::ProbeAlternative {
+        quip_runtime::capacity::ProbeAlternative {
+            instances: Some(instances),
+            ple_ssd_offload: None,
+            quantization: None,
+            available: context_tokens.is_some(),
+            measured: true,
+            context_tokens,
+            reason: reason.map(Into::into),
+        }
+    }
+
+    /// The editor's rows come from the report, and the RAM limit still caps
+    /// them: a count the report predicts beyond it is not offered.
+    #[test]
+    fn instance_rows_follow_the_report_within_the_ram_limit() {
+        let report = mac_report(
+            1,
+            vec![
+                alternative(1, Some(589_824), None),
+                alternative(2, Some(403_456), None),
+                alternative(3, Some(212_992), Some("below 262,144 or half of 589,824")),
+                alternative(
+                    4,
+                    None,
+                    Some("4 resident copies need 234.0 GiB of the 220.8 GiB budget"),
+                ),
+            ],
+        );
+        let rows = report_rows(&report, 589_824, 262_144, 4);
+        let details: Vec<(u32, &str, bool)> = rows
+            .rows
+            .iter()
+            .map(|row| (row.count, row.detail.as_str(), row.available))
+            .collect();
+        assert_eq!(
+            details,
+            [
+                (1, "589,824 measured", true),
+                (2, "403,456 predicted", true),
+                (
+                    3,
+                    "212,992 predicted; below 262,144 or half of 589,824",
+                    true
+                ),
+                (
+                    4,
+                    "unavailable, 4 resident copies need 234.0 GiB of the 220.8 GiB budget",
+                    false
+                ),
+            ]
+        );
+        assert_eq!((rows.recommended, rows.measured), (2, 1));
+        assert_eq!(rows.fallback_tokens, 262_144);
+        assert_eq!(rows.probe_duration, "about 10 minutes");
+
+        // The heuristic RAM limit is the hard upper bound.
+        let capped = report_rows(&report, 589_824, 262_144, 1);
+        assert_eq!(capped.rows.len(), 1);
+        assert_eq!(capped.recommended, 1);
+        // A count the report says nothing about is offered as unmeasured.
+        let sparse = report_rows(&mac_report(2, Vec::new()), 573_440, 262_144, 3);
+        let details: Vec<&str> = sparse.rows.iter().map(|row| row.detail.as_str()).collect();
+        assert_eq!(
+            details,
+            ["not measured", "573,440 measured", "not measured"]
+        );
+    }
+
+    /// "Apply and probe" asks the daemon for a context-only probe that lets
+    /// running turns finish, and names the run.
+    #[tokio::test]
+    async fn the_context_probe_after_a_save_is_context_only_at_a_turn_boundary() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let root = tempfile::tempdir_in("/tmp").unwrap();
+        let paths =
+            RuntimePaths::new(root.path().join("state"), root.path().join("config")).unwrap();
+        std::fs::create_dir(&paths.state).unwrap();
+        let listener = tokio::net::UnixListener::bind(paths.state.join("daemon.sock")).unwrap();
+        let daemon = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(stream);
+            let mut line = String::new();
+            stream.read_line(&mut line).await.unwrap();
+            let request: quip_types::ClientRequest = serde_json::from_str(&line).unwrap();
+            let ClientAction::Capacity(command) = &request.action else {
+                panic!("expected a capacity request");
+            };
+            let command = (**command).clone();
+            let response = quip_types::ServerResponse {
+                version: request.version,
+                request_id: request.request_id,
+                result: Ok(ServerResult::Capacity(Box::new(
+                    quip_types::CapacityStatus {
+                        backend: quip_types::EngineBackend::Omlx,
+                        current: None,
+                        run: Some(quip_types::CapacityRun {
+                            run_id: "r9".into(),
+                            phase: quip_types::CapacityPhase::Pending,
+                            started_at: 1,
+                            updated_at: 1,
+                            detail: None,
+                            deferred: None,
+                            progress: None,
+                            before: None,
+                            after: None,
+                            proposal: None,
+                            applies_at_next_start: false,
+                        }),
+                    },
+                ))),
+            };
+            let mut bytes = serde_json::to_vec(&response).unwrap();
+            bytes.push(b'\n');
+            stream.write_all(&bytes).await.unwrap();
+            command
+        });
+        let mut client = Client::connect(&paths).await.unwrap();
+        assert_eq!(start_context_probe(&mut client).await.unwrap(), "r9");
+        assert_eq!(
+            daemon.await.unwrap(),
+            CapacityCommand::Start(CapacityProbeRequest {
+                scope: CapacityScope::ContextOnly,
+                start: CapacityStart::TurnBoundary,
+                dry_run: false,
+                wait_seconds: None,
+                include_offload: false,
+                trigger: CapacityTrigger::Explicit,
+            })
+        );
+    }
+
+    /// Without a daemon that runs the saved settings, nothing is probed and
+    /// the message says how to measure later.
+    #[tokio::test]
+    async fn no_probe_starts_without_a_daemon_running_the_saved_settings() {
+        let root = tempfile::tempdir_in("/tmp").unwrap();
+        let paths =
+            RuntimePaths::new(root.path().join("state"), root.path().join("config")).unwrap();
+        let store = SettingsStore::open(&paths.config).unwrap();
+        let snapshot = store.initialize(Settings::default()).unwrap();
+        let session = EditSession {
+            paths,
+            store,
+            stamp: Some(snapshot.stamp),
+            original: snapshot.settings,
+            max_instances: Some(2),
+        };
+        let applied = session
+            .probe_context(Applied {
+                message: "Settings saved. Restart the foreground daemon to apply them.".into(),
+                profile: None,
+            })
+            .await;
+        assert_eq!(
+            applied.message,
+            "Settings saved. Restart the foreground daemon to apply them. Run `quip probe \
+             --context-only` once the daemon runs these settings."
+        );
     }
 }
