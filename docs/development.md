@@ -291,11 +291,13 @@ HTTP bearer credentials can come from a private file or a variable in the
 chat's captured environment. Use HTTPS or a loopback address when sending
 bearer credentials. Each enabled server gets its own connection per root chat.
 A turn opens it when it collects tool definitions, unless a client connected it
-for the chat already. Requests to different servers in the same chat do not
-wait for each other, so a slow tool call holds up only its own server. A
-connection stays open while a turn runs in its chat or a client keeps the chat
-open. Without either, it closes after 60 idle seconds, or as soon as its server
-has exited. It also closes when its settings change or it is disabled, or when
+for the chat already. The terminal connects a chat's enabled servers in the
+background when it opens the chat, as a Pi session does at startup, and keeps
+them open while the chat stays open in it. Requests to different servers in the
+same chat do not wait for each other, so a slow tool call holds up only its own
+server. A connection stays open while a turn runs in its chat or a client keeps
+the chat open. Without either, it closes after 60 idle seconds, or as soon as
+its server has exited. It also closes when its settings change or it is disabled, or when
 the daemon stops.
 
 `quip mcp list` lists the global definitions. Use `quip mcp enable notes` to
@@ -966,8 +968,36 @@ chat's enabled servers and refreshes the list every 2 seconds, or every 250
 milliseconds while a server connects, over its own connection to the daemon.
 A failed save shows on the server's menu until its next action, and the
 manager shows a server's message again when it reopens in the same chat.
-`/mcp` with arguments shows its usage; `login`, `logout` and `reconnect` are
-not available yet.
+
+Opening a chat connects its enabled MCP servers in the background. Once none
+is connecting, or after 30 seconds, a warning lists settings errors and
+servers that failed, as Pi's does at startup:
+
+```text
+Warning: MCP servers need attention:
+  config: <error>
+  notes: failed: <first line of the error>
+Run /mcp to fix.
+```
+
+Child chats and chats without full agent permissions connect nothing and get
+no warning. While the chat stays open, the terminal asks the daemon every 20
+seconds to keep its MCP sessions open, also with the manager closed. Opening
+the same chat again, as a tree change does, connects nothing new.
+
+`/mcp reconnect [server]` closes a server's connection and connects again. It
+takes a server that connects, is connected, disconnected or failed. Without a
+name it picks the only such server, or the only one that failed or
+disconnected, and otherwise asks which in Pi's selector, which takes the
+editor's place until Enter, Escape or Ctrl+C. It then waits for the attempt and
+reports `Reconnected to MCP server "<name>" (<state>).`, or the error's first
+line. Pi signs in to OAuth servers with `/mcp login` and `/mcp logout`; Quip's
+servers use bearer credentials from the settings, so these say how to
+configure one instead. An unknown server name is an error. Subcommands
+started right after opening a chat wait for its servers to settle, as Pi's
+wait for the startup connections. Other arguments show Pi's usage. Tab
+completes the subcommands and, after `reconnect `, the chat's servers with
+their state.
 
 ### Print, piped input, and JSONL
 
