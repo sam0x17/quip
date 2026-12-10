@@ -346,6 +346,14 @@ async fn http_errors_carry_their_status_cause_and_retry_after() {
             None,
         ),
         (
+            "408 Request Timeout",
+            "",
+            r#"{"error":{"message":"Request Timeout"}}"#,
+            ErrorKind::Backend,
+            Some(TransientCause::Timeout),
+            None,
+        ),
+        (
             "507 Insufficient Storage",
             "",
             r#"{"error":{"message":"Request aborted after memory pressure drops."}}"#,
@@ -473,6 +481,39 @@ async fn mid_stream_errors_and_finish_reasons_are_classified_where_they_arrive()
                 json!({"error":{"code":400,"message":"the request exceeds the available context size","type":"exceed_context_size_error"}})
             ),
             ErrorKind::ContextOverflow,
+            None,
+        ),
+        (
+            "gateway string code",
+            omlx(),
+            format!(
+                "{}data: {}\n\n",
+                text("partial"),
+                json!({"error":{"code":"503","message":"upstream busy"}})
+            ),
+            ErrorKind::Backend,
+            Some(TransientCause::ServerError),
+        ),
+        (
+            "gateway status wording",
+            omlx(),
+            format!(
+                "{}event: error\ndata: {}\n\n",
+                text("partial"),
+                json!({"error":{"message":"The connection to the provider was reset."}})
+            ),
+            ErrorKind::Backend,
+            Some(TransientCause::ServerError),
+        ),
+        (
+            "llama.cpp load failure",
+            llama(),
+            format!(
+                "{}data: {}\n\n",
+                text("partial"),
+                json!({"error":{"message":"error loading model: missing tensor 'blk.0.attn_q'"}})
+            ),
+            ErrorKind::Backend,
             None,
         ),
         (

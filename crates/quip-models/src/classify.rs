@@ -5,8 +5,11 @@
 //! errors (which have their own compaction path), protocol and limit
 //! violations, cancellation, and length truncation are never transient. The
 //! retry wording follows Pi 1.8's `RETRYABLE_PROVIDER_ERROR_PATTERN` and
-//! `NON_RETRYABLE_PROVIDER_LIMIT_ERROR_PATTERN`, matched as lowercase substrings
-//! of the unredacted diagnostic body, which is bounded at 64 KiB and never shown.
+//! `NON_RETRYABLE_PROVIDER_LIMIT_ERROR_PATTERN`. It is matched in the
+//! lowercase diagnostic body with `-`, `_` and whitespace removed from both
+//! sides, which stands in for Pi's separator-tolerant `.?`. Status numbers and
+//! socket error codes match only as whole tokens, as in Pi. The body is
+//! unredacted, at most 64 KiB, and never shown.
 
 use crate::{ErrorKind, ProviderProtocol};
 use quip_types::TransientCause;
@@ -41,106 +44,115 @@ const CONTEXT: &[&str] = &[
     "exceed_context_size",
 ];
 
-/// Quota, budget, and billing exhaustion: retrying cannot help.
+/// Quota, budget, and billing exhaustion: retrying cannot help. "usage limit"
+/// also covers Pi's `GoUsageLimitError`, `FreeUsageLimitError`, and the Sign in
+/// with ChatGPT `*_usage_limit_exceeded` codes.
 const QUOTA: &[&str] = &[
-    "insufficient_quota",
+    "insufficient quota",
     "quota exceeded",
-    "quota_exceeded",
     "out of budget",
     "billing",
     "usage limit",
-    "usage_limit",
-    "usagelimit",
     "available balance",
 ];
 
-/// The engine is loading the model: oMLX's `ModelLoadingError` default text and
-/// llama.cpp's 503 `unavailable_error` ("Loading model"). oMLX 409s for a cached
-/// load failure ("is unavailable"), a deliberate unload ("being unloaded"), or
-/// an unload of a model in use ("is busy") are not transient.
-const ENGINE_LOADING: &[&str] = &[
-    "is already being loaded",
-    "unavailable_error",
-    "loading model",
-];
+/// Zhipu's plan usage limit, sent as a 429 with code 1308.
+const ZHIPU_USAGE_LIMIT: &str = "1308";
 
 /// Generic server-error words. Enough for a status-less body, but a llama.cpp
 /// 500 also needs [`TRANSIENT`] wording: llama.cpp reports any handler
 /// exception, such as a template or parse failure, as a 500 `server_error`.
 const SERVER: &[&str] = &[
-    "server_error",
     "server error",
-    "internal_error",
     "internal error",
     "bad gateway",
-    "bad_gateway",
     "gateway timeout",
-    "gateway_timeout",
 ];
 
-/// Wording that names a transient condition, anchored as Pi anchors it.
+/// Wording that names a transient condition, anchored as Pi anchors it. Pi's
+/// bare `terminated` is not adopted, nor `retry delay`, which names Pi's own
+/// provider-level retry. "temporarily unavailable", "connection reset" and
+/// "stream ended before" are a little broader than Pi's forms.
 const TRANSIENT: &[&str] = &[
     "overloaded",
-    "server_busy",
+    "server busy",
     "servers are currently busy",
     "currently experiencing high demand",
     "model is at capacity",
     "admission ceiling",
     "rate limit",
-    "rate_limit",
-    "ratelimit",
     "too many requests",
     "rate increased too quickly",
     "temporarily unavailable",
-    "temporarily_unavailable",
     "service unavailable",
-    "service_unavailable",
     "service is unavailable",
     "provider returned error",
     "provider returned an error",
+    "exceeded request buffer limit while retrying upstream",
     "unable to forward upstream",
     "upstream connect",
     "upstream request failed",
-    "upstream_request_failed",
-    "upstream_stream_read_error",
+    "upstream stream read error",
     "upstream sse stream failed",
     "stream was interrupted",
     "http2 stream failed",
     "http/2 stream failed",
     "network error",
-    "network_error",
     "connection error",
-    "connection_error",
     "connection refused",
     "connection lost",
     "connection closed",
     "connection reset",
+    "connection to the provider was reset",
     "other side closed",
+    "fetch failed",
+    "getaddrinfo",
+    "enotfound",
+    "eai_again",
     "reset before headers",
     "socket hang up",
-    "econnreset",
-    "econnrefused",
-    "econnaborted",
-    "etimedout",
+    "socket connection was closed",
     "timed out",
     "timeout",
+    "websocket closed",
+    "websocket error",
+    "websocket connection limit reached",
     "ended without",
     "stream ended before",
-    "ended the response before it was complete",
-    "stopped before completing the response",
+    "http2 request did not get a response",
+    "provider finish_reason: error",
+    "provider stopped with: error",
+    "provider stopped with: malformed_response",
     "returned an empty response",
+    "stopped before completing the response",
     "stream disconnected before completion",
+    "cut short after the reply had begun",
+    "ended the response before it was complete",
+    "reported a failure while generating the response",
+    "pending stream has been canceled",
     "you can retry your request",
     "try your request again",
     "please retry your request",
     "repeat the request later",
     "resource exhausted",
-    "resource_exhausted",
-    "resourceexhausted",
+    "subscription_sharing_usage_unavailable",
+    "subscription_sharing_user_unavailable",
+];
+
+/// Node socket error codes, matched as whole tokens.
+const SOCKET_CODES: &[&str] = &[
+    "econnreset",
+    "econnaborted",
+    "econnrefused",
+    "etimedout",
+    "epipe",
 ];
 
 /// Statuses whose failures are retried unless their body says otherwise.
 const RETRYABLE_STATUSES: &[u16] = &[500, 502, 503, 504, 520, 524, 525, 529];
+
+/// Status numbers that a status-less body's wording may name, as Pi lists them.
+const STATUS_TOKENS: &[&str] = &["429", "500", "502", "503", "504", "520", "524", "525"];
 
 /// The fields of a backend error body, from `{"error": {...}}`, a bare error
 /// object, a bare error string, or plain text.
@@ -149,7 +161,9 @@ pub(crate) struct ErrorBody {
     pub code: String,
     pub error_type: String,
     pub message: String,
-    /// llama.cpp's integer `code`, which repeats its HTTP status.
+    /// A numeric `code` from 400 to 599, which repeats the HTTP status:
+    /// llama.cpp's integer, or a gateway's string. Lower codes say nothing
+    /// about a failure.
     pub status: Option<u16>,
 }
 
@@ -167,9 +181,10 @@ impl ErrorBody {
                 .unwrap_or("")
                 .to_owned()
         };
-        let numeric = object
+        let code = object
             .and_then(|error| error.get("code"))
-            .and_then(Value::as_u64);
+            .and_then(Value::as_u64)
+            .map_or_else(|| field("code"), |code| code.to_string());
         let message = object
             .and_then(|error| {
                 error
@@ -179,20 +194,24 @@ impl ErrorBody {
             })
             .map(str::to_owned)
             .unwrap_or_else(|| String::from_utf8_lossy(bytes).into_owned());
+        let status = code
+            .trim()
+            .parse::<u16>()
+            .ok()
+            .filter(|code| (400..600).contains(code));
         Self {
-            code: numeric.map_or_else(|| field("code"), |code| code.to_string()),
+            code,
             error_type: field("type"),
             message,
-            status: numeric
-                .filter(|code| (100..600).contains(code))
-                .map(|code| code as u16),
+            status,
         }
     }
 }
 
 /// Classify a backend error. `status` is the HTTP status when a response
-/// carried one; otherwise the body's integer code stands in for it. The body
-/// is the unredacted diagnostic, at most 64 KiB: it is matched, never shown.
+/// carried one; otherwise a body code from 400 to 599 stands in for it. The
+/// body is the unredacted diagnostic, at most 64 KiB: it is matched, never
+/// shown.
 pub(crate) fn backend(
     status: Option<u16>,
     body: &ErrorBody,
@@ -200,31 +219,48 @@ pub(crate) fn backend(
 ) -> (ErrorKind, Option<TransientCause>) {
     let status = status.or(body.status);
     let text = format!("{} {} {}", body.code, body.error_type, body.message).to_ascii_lowercase();
-    let has = |words: &[&str]| words.iter().any(|word| text.contains(word));
+    let squashed = squash(&text);
+    let exact = |words: &[&str]| words.iter().any(|word| text.contains(word));
+    let has = |words: &[&str]| words.iter().any(|word| squashed.contains(&squash(word)));
     if matches!(status, Some(401 | 403)) {
         return (ErrorKind::Authentication, None);
     }
-    if has(MEMORY) {
+    if exact(MEMORY) {
         return (ErrorKind::MemoryAdmission, None);
     }
-    if has(CONTEXT) {
+    if exact(CONTEXT) {
         return (ErrorKind::ContextOverflow, None);
     }
-    let quota = has(QUOTA);
+    let quota =
+        has(QUOTA) || json_code(&squashed, ZHIPU_USAGE_LIMIT) || body.code == ZHIPU_USAGE_LIMIT;
+    // oMLX's `ModelLoadingError` default text and llama.cpp's 503
+    // `unavailable_error` ("Loading model"). Other load wording, such as
+    // llama.cpp's "error loading model: ...", is a lasting failure.
+    let loading = text.contains("is already being loaded")
+        || body.error_type.eq_ignore_ascii_case("unavailable_error")
+        || body.message.trim().eq_ignore_ascii_case("loading model");
+    let transient = has(TRANSIENT)
+        || SOCKET_CODES.iter().any(|code| token(&text, code, true))
+        || body
+            .message
+            .trim_start()
+            .to_ascii_lowercase()
+            .starts_with("throttling error:")
+        || request_failed(&text);
     match status {
         Some(429) if quota => (ErrorKind::RateLimited, None),
         Some(429) => (ErrorKind::RateLimited, Some(TransientCause::RateLimited)),
         Some(409) if !quota && text.contains("is already being loaded") => {
             (ErrorKind::Backend, Some(TransientCause::EngineBusy))
         }
+        // The server gave up waiting for the request.
+        Some(408) if !quota => (ErrorKind::Backend, Some(TransientCause::Timeout)),
         Some(400..=499) => (ErrorKind::InvalidRequest, None),
         _ if quota => (ErrorKind::Backend, None),
-        Some(503) | None if has(ENGINE_LOADING) => {
-            (ErrorKind::Backend, Some(TransientCause::EngineBusy))
-        }
+        Some(503) | None if loading => (ErrorKind::Backend, Some(TransientCause::EngineBusy)),
         Some(500) if protocol == ProviderProtocol::LlamaCpp => (
             ErrorKind::Backend,
-            has(TRANSIENT).then_some(TransientCause::ServerError),
+            transient.then_some(TransientCause::ServerError),
         ),
         Some(status) if RETRYABLE_STATUSES.contains(&status) => {
             (ErrorKind::Backend, Some(TransientCause::ServerError))
@@ -232,10 +268,54 @@ pub(crate) fn backend(
         Some(_) => (ErrorKind::Backend, None),
         None => (
             ErrorKind::Backend,
-            (has(SERVER) || has(TRANSIENT) || body.error_type == "api_error")
-                .then_some(TransientCause::ServerError),
+            (transient
+                || has(SERVER)
+                || body.error_type == "api_error"
+                || squashed.contains("\"type\":\"apierror\"")
+                || STATUS_TOKENS
+                    .iter()
+                    .any(|status| token(&text, status, false)))
+            .then_some(TransientCause::ServerError),
         ),
     }
+}
+
+/// Lowercase text without `-`, `_` or whitespace.
+fn squash(text: &str) -> String {
+    text.chars()
+        .filter(|c| !matches!(c, '-' | '_') && !c.is_whitespace())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+/// Whether `text` holds `word` with no ASCII letter or digit on either side,
+/// nor an underscore when `underscore` is set.
+fn token(text: &str, word: &str, underscore: bool) -> bool {
+    let bytes = text.as_bytes();
+    let joins = |byte: u8| byte.is_ascii_alphanumeric() || (underscore && byte == b'_');
+    text.match_indices(word).any(|(start, _)| {
+        let end = start + word.len();
+        (start == 0 || !joins(bytes[start - 1])) && (end == bytes.len() || !joins(bytes[end]))
+    })
+}
+
+/// Pi's `"code"\s*:\s*"?<code>(?![0-9])`, on squashed text.
+fn json_code(squashed: &str, code: &str) -> bool {
+    ["\"code\":", "\"code\":\""].iter().any(|prefix| {
+        let needle = format!("{prefix}{code}");
+        squashed.match_indices(&needle).any(|(start, _)| {
+            !squashed[start + needle.len()..].starts_with(|c: char| c.is_ascii_digit())
+        })
+    })
+}
+
+/// Node's fetch failure, Pi's `request to \S+ failed, reason:`.
+fn request_failed(text: &str) -> bool {
+    text.match_indices("request to ").any(|(start, prefix)| {
+        let rest = &text[start + prefix.len()..];
+        let target = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        target > 0 && rest[target..].starts_with(" failed, reason:")
+    })
 }
 
 /// A `Retry-After` delay in delta-seconds, capped at [`MAX_RETRY_AFTER_MS`].
@@ -288,6 +368,7 @@ mod tests {
             (403, (Authentication, None)),
             (400, (InvalidRequest, None)),
             (404, (InvalidRequest, None)),
+            (408, (Backend, Some(Cause::Timeout))),
             (429, (RateLimited, Some(Cause::RateLimited))),
             (500, (Backend, Some(Cause::ServerError))),
             (502, (Backend, Some(Cause::ServerError))),
@@ -525,6 +606,119 @@ mod tests {
             }
         );
         assert_eq!(ErrorBody::parse(b"not json").message, "not json");
+        // A gateway's string code stands in for a status like llama.cpp's
+        // integer, but only from 400 to 599.
+        for (body, status) in [
+            (r#"{"error":{"code":"503","message":"busy"}}"#, Some(503)),
+            (r#"{"error":{"code":" 429 ","message":"slow"}}"#, Some(429)),
+            (r#"{"error":{"code":200,"message":"overloaded"}}"#, None),
+            (r#"{"error":{"code":"399","message":"odd"}}"#, None),
+            (r#"{"error":{"code":"600","message":"odd"}}"#, None),
+            (r#"{"error":{"code":"5o3","message":"odd"}}"#, None),
+        ] {
+            assert_eq!(ErrorBody::parse(body.as_bytes()).status, status, "{body}");
+        }
+    }
+
+    #[test]
+    fn status_less_wording_matches_pi_separators_tokens_and_phrases() {
+        for transient in [
+            // A string code is a status, and a low code says nothing.
+            r#"{"error":{"code":"503","message":"busy"}}"#,
+            r#"{"error":{"code":"502"}}"#,
+            r#"{"error":{"code":200,"message":"The server is overloaded"}}"#,
+            r#"{"error":{"code":"204","message":"Service Unavailable"}}"#,
+            // Pi's status tokens.
+            r#"{"error":{"message":"upstream returned HTTP 503"}}"#,
+            r#"{"error":{"message":"gateway error (status=429)"}}"#,
+            r#"{"error":{"code":"upstream_525","message":"handshake"}}"#,
+            // Pi's `.?` separators.
+            r#"{"error":{"message":"Request was rate-limited"}}"#,
+            r#"{"error":{"message":"ServiceUnavailable"}}"#,
+            r#"{"error":{"message":"Internal-Error while sampling"}}"#,
+            r#"{"error":{"message":"operation time-out"}}"#,
+            r#"{"error":{"message":"upstream_request_failed"}}"#,
+            // Pi phrases.
+            r#"{"error":{"message":"The connection to the provider was reset."}}"#,
+            r#"{"error":{"message":"The provider reported a failure while generating the response."}}"#,
+            r#"{"error":{"message":"TypeError: fetch failed"}}"#,
+            r#"{"error":{"message":"The socket connection was closed unexpectedly."}}"#,
+            r#"{"error":{"message":"getaddrinfo ENOTFOUND api.example"}}"#,
+            r#"{"error":{"message":"Responses websocket connection limit reached"}}"#,
+            r#"{"error":{"message":"Claude Code's stream from Anthropic was cut short after the reply had begun"}}"#,
+            r#"{"error":{"message":"Exceeded request buffer limit while retrying upstream"}}"#,
+            r#"{"error":{"message":"Provider stopped with: malformed_response"}}"#,
+            r#"{"error":{"message":"subscription_sharing_usage_unavailable"}}"#,
+            r#"{"error":{"message":"request to https://api.example/v1/chat failed, reason: "}}"#,
+            r#"{"error":{"message":"Throttling error: Too many tokens, please wait."}}"#,
+            r#"{"error":{"message":"relay failed: {"type": "api_error", "message": "x"}"}}"#,
+            // Socket codes as whole tokens.
+            r#"{"error":{"message":"write EPIPE"}}"#,
+            r#"{"error":{"message":"read ECONNRESET"}}"#,
+            r#"{"error":{"message":"connect ETIMEDOUT 10.0.0.1:443"}}"#,
+        ] {
+            assert_eq!(
+                omlx(None, transient),
+                (Backend, Some(Cause::ServerError)),
+                "{transient}"
+            );
+        }
+        for permanent in [
+            // A status number inside a longer number or word is not a token.
+            r#"{"error":{"message":"request id 15030 rejected"}}"#,
+            r#"{"error":{"message":"error code e503x"}}"#,
+            r#"{"error":{"message":"tool recipe pipeline rejected"}}"#,
+            r#"{"error":{"message":"invalid parameter econnreset_handler"}}"#,
+            // Another load failure is lasting, not a model that is loading.
+            r#"{"error":{"message":"error loading model: missing tensor 'blk.0.attn_q'"}}"#,
+            r#"{"error":{"message":"request to the tool failed"}}"#,
+            r#"{"error":{"message":"The process terminated"}}"#,
+        ] {
+            assert_eq!(omlx(None, permanent), (Backend, None), "{permanent}");
+        }
+        let load_failure = message("error loading model: missing tensor 'blk.0.attn_q'");
+        assert_eq!(
+            omlx(Some(503), &load_failure),
+            (Backend, Some(Cause::ServerError))
+        );
+        assert_eq!(llama(None, &load_failure), (Backend, None));
+        assert_eq!(llama(Some(500), &load_failure), (Backend, None));
+        // A 4xx status decides, apart from 408, even with transient wording.
+        assert_eq!(
+            omlx(Some(400), &message("upstream returned HTTP 503")),
+            (InvalidRequest, None)
+        );
+        assert_eq!(
+            omlx(Some(408), &message("Request Timeout")),
+            (Backend, Some(Cause::Timeout))
+        );
+        assert_eq!(
+            omlx(Some(408), &message("Monthly usage limit reached")),
+            (InvalidRequest, None)
+        );
+    }
+
+    #[test]
+    fn pi_limit_wording_is_never_transient() {
+        for body in [
+            r#"{"error":{"code":1308,"message":"plan limit reached"}}"#,
+            r#"{"error":{"code":"1308","message":"plan limit reached"}}"#,
+            r#"{"error":{"message":"upstream said {"code": "1308", "msg": "plan limit"}"}}"#,
+            r#"{"error":{"type":"GoUsageLimitError","message":"Rate limit"}}"#,
+            r#"{"error":{"code":"subscription_sharing_usage_limit_exceeded","message":"Rate limit"}}"#,
+            r#"{"error":{"message":"Insufficient-Quota: rate limit"}}"#,
+        ] {
+            assert_eq!(omlx(Some(429), body), (RateLimited, None), "{body}");
+            assert_eq!(omlx(None, body), (Backend, None), "{body}");
+        }
+        // A longer code is not Zhipu's.
+        assert_eq!(
+            omlx(
+                Some(429),
+                r#"{"error":{"message":"upstream said {"code":13080}"}}"#
+            ),
+            (RateLimited, Some(Cause::RateLimited))
+        );
     }
 
     #[test]

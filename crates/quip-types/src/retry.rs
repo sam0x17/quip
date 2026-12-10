@@ -19,7 +19,8 @@ pub const MAX_RETRY_DELAY_MS: u64 = 600_000;
 pub enum TransientCause {
     /// Refused, reset, or unresolved before any response.
     Connect,
-    /// Response headers or stream inactivity exceeded the read timeout.
+    /// Response headers or stream inactivity exceeded the read timeout, or
+    /// the server answered 408 Request Timeout.
     Timeout,
     /// The transport failed after response bytes arrived.
     StreamReset,
