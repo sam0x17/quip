@@ -392,8 +392,13 @@ impl TrustStore {
         chats: &dyn Fn(SessionId) -> ChatPresence,
         change: impl FnOnce(&mut Change<'_>) -> Result<T, TrustError>,
     ) -> Result<T, TrustError> {
-        let directory = Directory::create(&self.directory).map_err(io_error)?;
-        let _lock = StoreLock(directory.lock(LOCK).map_err(io_error)?);
+        let directory =
+            Directory::create(&self.directory).map_err(|error| self.directory_error(error))?;
+        let _lock = StoreLock(
+            directory
+                .lock(LOCK)
+                .map_err(|error| self.directory_error(error))?,
+        );
         let invalid = || TrustError::StoreInvalid(self.path().display().to_string());
         let mut file = match directory.read(FILE, MAX_STORE_BYTES) {
             Ok(None) => StoreFile::empty(),
@@ -485,6 +490,19 @@ impl TrustStore {
             Ok(None) => Ok(StoreFile::empty()),
             Ok(Some(bytes)) => parse(&bytes),
             Err(error) => Err(read_problem(error)),
+        }
+    }
+
+    /// Why `<state>/trust/` or its lock cannot be written. One that is not
+    /// private, or a lock with an unknown owner, is refused like an invalid
+    /// file, and naming the directory tells the user what to move aside: a
+    /// new one is created private at the next write.
+    fn directory_error(&self, error: SettingsError) -> TrustError {
+        match error {
+            SettingsError::Invalid(_) => {
+                TrustError::StoreInvalid(self.directory.display().to_string())
+            }
+            other => io_error(other),
         }
     }
 

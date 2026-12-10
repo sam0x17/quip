@@ -324,6 +324,50 @@ fn a_store_readable_by_others_is_refused() {
 }
 
 #[test]
+fn a_trust_directory_or_lock_readable_by_others_is_refused_with_its_path() {
+    for (name, relative, refused) in [("directory", "", 0o755), ("lock", "lock", 0o644)] {
+        let (state, store) = new_store();
+        store
+            .update(&unknown, |change| {
+                change.set_record("/x", true, DecidedBy::Cli, None);
+                Ok(())
+            })
+            .unwrap();
+        let before = fs::read(store.path()).unwrap();
+        let directory = state.path().join("trust");
+        let path = directory.join(relative);
+        fs::set_permissions(&path, fs::Permissions::from_mode(refused)).unwrap();
+        let fresh = TrustStore::new(state.path());
+        let error = fresh
+            .update(&unknown, |change| {
+                change.set_record("/y", false, DecidedBy::Cli, None);
+                Ok(())
+            })
+            .unwrap_err();
+        assert_eq!(
+            error,
+            TrustError::StoreInvalid(directory.display().to_string()),
+            "{name}"
+        );
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "trust store is invalid; move it aside: {}",
+                directory.display()
+            ),
+            "{name}"
+        );
+        assert_eq!(fs::read(store.path()).unwrap(), before, "{name}");
+        assert_eq!(mode(&path), refused, "{name}: the mode is not repaired");
+        if relative.is_empty() {
+            let snapshot = fresh.snapshot();
+            assert!(snapshot.problem.as_deref().unwrap().contains("private"));
+            assert!(snapshot.unreadable);
+        }
+    }
+}
+
+#[test]
 fn readers_keep_the_last_good_decisions_when_the_file_turns_invalid() {
     let (_state, store) = new_store();
     store
