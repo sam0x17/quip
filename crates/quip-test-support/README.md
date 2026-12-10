@@ -21,6 +21,10 @@ Base modules:
 - `bounded`: a ten-second bound for fixture waits and an `eventually` poll.
 - `dirs`: private `/tmp` state, config and working directories that refuse to
   resolve inside the developer's home or a live Quip installation.
+- `fixture_bin`: the path of a binary from any workspace package, built once
+  per test process into `<target>/quip-test-fixtures` with
+  `cargo build --offline --locked`. `QUIP_TEST_BIN_<NAME>` (upper case, `-` as
+  `_`) names a prebuilt copy instead.
 - `http`: a scripted HTTP/1.1 server on a loopback port. Requests match
   exchanges by method and path; replies choose content-length or chunked
   framing and can hold, delay, truncate (FIN) or reset (RST) the connection.
@@ -31,10 +35,18 @@ Base modules:
   tool calls, reasoning, usage, context overflow, memory admission, a
   transient 503, malformed JSON, UTF-8 split across chunks, a duplicate end
   marker, and a partial tool call followed by a wire fault.
+- `process`: `ChildGuard`, which kills a child and the process group it leads
+  and reaps it on drop, and never signals a PID it has already reaped.
 - `provider`: `FakeProvider`, a fake model endpoint on
   `/v1/chat/completions` with an optional oMLX-style `/v1/tokenize` route. It
   exposes the request bodies, which are the model context, and counts requests
   that contain a string.
+
+The `quip-pty-exec PROGRAM [ARGS...]` binary starts a new session, makes its
+standard input (a pseudo-terminal) the controlling terminal and replaces
+itself with `PROGRAM`. Without it, a terminal program under test would query
+the test runner's own `/dev/tty`. Other packages reach it with
+`fixture_bin("quip-test-support", "quip-pty-exec")`.
 
 Part of the [Quip workspace](https://github.com/sam0x17/quip). See the
 [development guide](https://github.com/sam0x17/quip/blob/main/docs/development.md)

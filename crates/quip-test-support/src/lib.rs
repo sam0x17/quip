@@ -3,6 +3,8 @@
 
 pub mod bounded;
 pub mod dirs;
+pub mod fixture_bin;
 pub mod http;
+pub mod process;
 pub mod provider;
 pub mod sse;

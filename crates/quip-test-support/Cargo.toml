@@ -14,6 +14,12 @@ include = ["src/**", "tests/**", "Cargo.toml", "README.md", "LICENSE"]
 [lints]
 workspace = true
 
+# Starts a program in a new session whose controlling terminal is its standard
+# input, for the PTY harness. Other packages reach it through fixture_bin.
+[[bin]]
+name = "quip-pty-exec"
+path = "src/bin/pty_exec.rs"
+
 [features]
 # Base features depend on no Quip crate other than quip-types, so the TUI can
 # use them as a development dependency without crossing its dependency
@@ -21,6 +27,7 @@ workspace = true
 default = []
 
 [dependencies]
+rustix = { workspace = true, features = ["fs", "process", "pty", "termios"] }
 serde_json.workspace = true
 tempfile.workspace = true
 tokio.workspace = true
