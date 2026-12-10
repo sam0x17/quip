@@ -48,6 +48,26 @@ Base modules:
   sleep 600'` so a test can record a live PID. `sigkill`, `sigkill_group` and
   `assert_gone` signal and check processes, and refuse to signal the test
   process, its group or `init`.
+- `mcp`: fake MCP servers. `StdioScript` generates a stdio server as a
+  POSIX shell script; stdio fakes stay shell scripts because libtest writes to
+  standard output before a re-executed helper's body runs, which would
+  corrupt the protocol. Each tool answers its calls with scripted
+  `CallBehavior`s in turn: text or a raw result, an exit, a hang that keeps
+  reading, a stall that stops reading, a truncated line, a line that is not
+  JSON, an oversized result, a `tools/list_changed` notification first, or
+  withdrawal from later listings. The server can append each call to a
+  ledger, tagged with an environment variable to tell clients apart, record
+  its PID and its `env -0` environment at startup, log the notifications it
+  receives, and refuse to start unless its arguments and variables arrive as
+  given. `FakeMcpHttp` serves Streamable HTTP through `respond_with`, either
+  protocol 2026-07-28 through `server/discover` or, with `legacy_sessions`,
+  2025-11-25 through `initialize` and `Mcp-Session-Id`. It pages tool lists,
+  answers calls with JSON, an event stream or a bare status, expires a
+  session on cue, and can require a bearer token. It records the methods,
+  call parameters and bearer tokens it received, and a request that breaks
+  the protocol's headers fails `finish`.
+- `script`: `pids` and `environment` read the PID files and environment
+  dumps that the generated fakes write.
 - `fault`: the `quip_types::fault` plan types, and `wait_reached`, which
   waits for the `<point>.<pid>.reached` marker of a paused or hung process
   and returns its PID. It returns each process once per point, so after a

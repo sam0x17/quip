@@ -16,7 +16,7 @@ use tokio::{
 
 /// How the server ended the connection, as a raw client saw it.
 #[derive(Debug, PartialEq, Eq)]
-enum End {
+pub(crate) enum End {
     /// A clean close (FIN).
     Eof,
     /// An abortive close (RST).
@@ -25,7 +25,7 @@ enum End {
     Open,
 }
 
-async fn read_response(stream: &mut TcpStream, idle: Duration) -> (Vec<u8>, End) {
+pub(crate) async fn read_response(stream: &mut TcpStream, idle: Duration) -> (Vec<u8>, End) {
     let mut bytes = Vec::new();
     let mut buffer = [0; 4096];
     loop {
@@ -53,19 +53,19 @@ fn post(path: &str, body: &[u8]) -> Vec<u8> {
     .concat()
 }
 
-async fn send(address: SocketAddr, request: &[u8]) -> TcpStream {
+pub(crate) async fn send(address: SocketAddr, request: &[u8]) -> TcpStream {
     let mut stream = TcpStream::connect(address).await.unwrap();
     stream.write_all(request).await.unwrap();
     stream
 }
 
-async fn roundtrip(address: SocketAddr, request: &[u8]) -> (Vec<u8>, End) {
+pub(crate) async fn roundtrip(address: SocketAddr, request: &[u8]) -> (Vec<u8>, End) {
     let mut stream = send(address, request).await;
     read_response(&mut stream, Duration::from_secs(5)).await
 }
 
 /// Splits a response into its head and body.
-fn split(response: &[u8]) -> (String, Vec<u8>) {
+pub(crate) fn split(response: &[u8]) -> (String, Vec<u8>) {
     let end = response
         .windows(4)
         .position(|window| window == b"\r\n\r\n")
@@ -79,7 +79,7 @@ fn split(response: &[u8]) -> (String, Vec<u8>) {
 
 /// Decodes a chunked body, returning the payload and whether the final chunk
 /// arrived.
-fn dechunk(mut body: &[u8]) -> (Vec<u8>, bool) {
+pub(crate) fn dechunk(mut body: &[u8]) -> (Vec<u8>, bool) {
     let mut payload = Vec::new();
     while let Some(line) = body.windows(2).position(|window| window == b"\r\n") {
         let size = usize::from_str_radix(std::str::from_utf8(&body[..line]).unwrap(), 16).unwrap();
