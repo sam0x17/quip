@@ -227,6 +227,9 @@ pub enum TrustError {
     OtherChat,
     #[error("trust store is invalid; move it aside: {0}")]
     StoreInvalid(String),
+    /// The change would leave a file that readers refuse.
+    #[error("cannot save this decision: {0}")]
+    Unsavable(String),
     #[error("trust store is full; remove decisions with quip trust revoke (see quip trust list)")]
     StoreFull,
     #[error("cannot write the trust store: {0}")]
@@ -241,7 +244,8 @@ impl From<TrustError> for quip_types::ProtocolError {
             TrustError::Child
             | TrustError::TooMany
             | TrustError::NoParent(_)
-            | TrustError::OtherChat => ErrorCode::InvalidRequest,
+            | TrustError::OtherChat
+            | TrustError::Unsavable(_) => ErrorCode::InvalidRequest,
             TrustError::StoreInvalid(_) | TrustError::StoreFull | TrustError::Io(_) => {
                 ErrorCode::Internal
             }
@@ -418,6 +422,8 @@ impl TrustStore {
         }
         file.revision = revision;
         let bytes = fit(&mut file, &presence, &kept, MAX_STORE_BYTES)?;
+        // A file the readers would refuse is never written.
+        validate(&file).map_err(TrustError::Unsavable)?;
         directory.write(FILE, &bytes, || Ok(())).map_err(io_error)?;
         let seen = self.stat();
         let mut cache = self.lock_cache();

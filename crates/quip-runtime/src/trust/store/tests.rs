@@ -503,6 +503,43 @@ fn malformed_contents_are_named_without_quoting_the_file() {
 }
 
 #[test]
+fn a_change_that_readers_would_refuse_is_not_written() {
+    let (_state, store) = new_store();
+    store
+        .update(&unknown, |change| {
+            change.set_record("/p", true, DecidedBy::Tui, None);
+            Ok(())
+        })
+        .unwrap();
+    let before = fs::read(store.path()).unwrap();
+    for path in ["relative", "/p/../q", "/p/"] {
+        let error = store
+            .update(&unknown, |change| {
+                change.set_record(path, true, DecidedBy::Cli, None);
+                Ok(())
+            })
+            .unwrap_err();
+        assert_eq!(
+            error,
+            TrustError::Unsavable("a saved folder is not a canonical absolute path".into())
+        );
+    }
+    let error = store
+        .update(&unknown, |change| {
+            change.set_record(
+                "/p/q",
+                true,
+                DecidedBy::Parent("/elsewhere".into()),
+                Some(manifest(0, 0)),
+            );
+            Ok(())
+        })
+        .unwrap_err();
+    assert!(matches!(error, TrustError::Unsavable(_)), "{error}");
+    assert_eq!(fs::read(store.path()).unwrap(), before);
+}
+
+#[test]
 fn grants_of_missing_chats_and_moved_folders_are_collected() {
     let (_state, store) = new_store();
     let [live, archived, missing, moved, unknown_chat] = std::array::from_fn(|_| SessionId::new());
