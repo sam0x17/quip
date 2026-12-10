@@ -497,6 +497,19 @@ pub struct FinalReply {
     pub sends: Vec<serde_json::Value>,
 }
 
+impl FinalReply {
+    /// The final response `node` with its `text`, before the scan of its
+    /// segment adds what it read and sent.
+    pub fn new(node: NodeId, text: String) -> Self {
+        Self {
+            node,
+            text,
+            read: Vec::new(),
+            sends: Vec::new(),
+        }
+    }
+}
+
 /// The longest answer Quip takes from a final response, in bytes.
 const CAPTURED_BYTES: usize = 64 * 1024;
 

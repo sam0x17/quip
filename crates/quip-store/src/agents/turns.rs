@@ -490,6 +490,7 @@ fn answer(
             pause_requested: run.pause_requested,
             final_response: run.final_response,
         }),
+        after: branch(c, chat.active_branch)?.head,
     };
     let trigger = AgentTurnTrigger::Mailbox {
         sequence,

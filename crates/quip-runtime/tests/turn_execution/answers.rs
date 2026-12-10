@@ -1293,3 +1293,219 @@ async fn wake_after_a_failed_answer_run_answers_the_staged_question() {
     quiet(&listener).await;
     daemon.stop().await;
 }
+
+/// The root's newest message is the child's prose, captured as the answer to
+/// `question`; it was sent once.
+async fn assert_captured(
+    client: &mut Client,
+    (root, child): (SessionId, AgentId),
+    question: MailId,
+) {
+    let answer = newest_mail(client, root).await;
+    assert_eq!(
+        (
+            answer.item.mail.kind,
+            answer.item.mail.from,
+            answer.item.mail.reply_to
+        ),
+        (MailKind::Answer, child, Some(question))
+    );
+    assert_eq!(answer.item.mail.body, ANSWER);
+    assert!(answer.context.unwrap().captured);
+    let answers = inbox(client, root)
+        .await
+        .into_iter()
+        .filter(|item| item.item.mail.kind == MailKind::Answer)
+        .count();
+    assert_eq!(answers, 1);
+}
+
+/// The root asks the stopped `child` and waits for the answer; the child's
+/// answer run reads the question and answers in prose. The root wakes for
+/// that prose, sent as its answer, and the child's run returns to the pause.
+async fn root_asks_and_child_answers_in_prose(
+    client: &mut Client,
+    listener: &TcpListener,
+    (root, child): (&Session, AgentId),
+    stopped: &Run,
+) {
+    let root_run = start_turn(client, root).await;
+    let (mut call, body) = request(listener).await;
+    assert!(!from_child(&body));
+    let ask = json!({"recipient": child, "kind": "question", "body": QUESTION});
+    reply(&mut call, &send_call("ask", ask)).await;
+    let ((mut root_call, _), (mut child_call, child_body)) = parent_and_child(listener).await;
+    assert_model_mail(&child_body, QUESTION, AgentMailOrigin::Agent);
+    assert!(
+        text(&child_body).contains("Quip woke you for one turn"),
+        "{}",
+        text(&child_body)
+    );
+    let question = newest_mail(client, child).await.item.mail.id;
+    wait_for_answer(&mut root_call, question).await;
+    assert_eq!(
+        finished_run(client, root_run.id).await.state,
+        RunState::Completed
+    );
+    say(&mut child_call, ANSWER).await;
+    let (call, body) = request(listener).await;
+    assert!(!from_child(&body), "the captured answer wakes the root");
+    assert_captured(client, (root.id, child), question).await;
+    let run = active_run(client, root.id).await;
+    acknowledge(client, call, &run).await;
+    let returned = stopped_run(client, child).await;
+    assert_eq!(
+        (returned.id, returned.state),
+        (stopped.id, RunState::Paused)
+    );
+    quiet(listener).await;
+}
+
+/// A child its parent interrupted mid-request answers a question in prose
+/// in the answer run the question started. The answer run resumed the
+/// paused run, and its end restores that run's final response; the prose is
+/// still sent as the answer the parent waits for.
+#[tokio::test]
+async fn parent_interrupted_child_answers_in_prose() {
+    parent_interrupted_child_prose(false).await;
+}
+
+/// The same after the child sent its parent an update during its work: that
+/// update came before the answer run and does not count as its reply.
+#[tokio::test]
+async fn parent_interrupted_child_answers_in_prose_after_an_update() {
+    parent_interrupted_child_prose(true).await;
+}
+
+async fn parent_interrupted_child_prose(update: bool) {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture
+        .start_config(Some(concurrent_config(&endpoint)))
+        .await;
+    let root = fixture.session(&mut client).await;
+    let child = spawn_research_child(&mut client, root.id, "Report the fixture value.").await;
+    let (mut child_call, body) = request(&listener).await;
+    assert!(from_child(&body));
+    if update {
+        let starting = json!({"recipient": root.id, "kind": "update", "body": "Starting on it."});
+        reply(&mut child_call, &send_call("update", starting)).await;
+        let ((root_call, _), (next, _)) = parent_and_child(&listener).await;
+        child_call = next;
+        let run = active_run(&mut client, root.id).await;
+        acknowledge(&mut client, root_call, &run).await;
+    }
+    let root_run = start_turn(&mut client, &root).await;
+    let (mut call, body) = request(&listener).await;
+    assert!(!from_child(&body));
+    let interrupt = json!({"agent_id": child.id});
+    reply(&mut call, &tool("interrupt", "agent_interrupt", interrupt)).await;
+    let (mut call, _) = request(&listener).await;
+    let paused = child_at(&mut client, child.id, AgentState::Paused).await;
+    assert_eq!(paused.paused_by(), Some(PauseCause::Parent));
+    let stopped = stopped_run(&mut client, child.id).await;
+    assert_eq!(stopped.state, RunState::Paused);
+    drop(child_call);
+    say(&mut call, "Interrupted it.").await;
+    assert_eq!(
+        finished_run(&mut client, root_run.id).await.state,
+        RunState::Completed
+    );
+
+    root_asks_and_child_answers_in_prose(&mut client, &listener, (&root, child.id), &stopped).await;
+    assert_eq!(
+        child_at(&mut client, child.id, AgentState::Paused)
+            .await
+            .paused_by(),
+        Some(PauseCause::Parent)
+    );
+    daemon.stop().await;
+}
+
+/// A child the user paused with Esc answers its parent's question in prose
+/// in one turn; the prose is the answer the parent waits for.
+#[tokio::test]
+async fn user_paused_child_answers_in_prose() {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture
+        .start_config(Some(concurrent_config(&endpoint)))
+        .await;
+    let root = fixture.session(&mut client).await;
+    let child = spawn_research_child(&mut client, root.id, "Report the fixture value.").await;
+    let (_child_call, _) = request(&listener).await;
+    user_pause_with(&mut client, root.id, child.id, true).await;
+    child_at(&mut client, child.id, AgentState::Paused).await;
+    let stopped = stopped_run(&mut client, child.id).await;
+    settle_root(&mut client, &listener, root.id).await;
+
+    root_asks_and_child_answers_in_prose(&mut client, &listener, (&root, child.id), &stopped).await;
+    assert_eq!(
+        child_at(&mut client, child.id, AgentState::Paused)
+            .await
+            .paused_by(),
+        Some(PauseCause::User)
+    );
+    daemon.stop().await;
+}
+
+/// A question the child's turn staged just before the user's stop is
+/// answered by the answer run that follows, which reads it in its context
+/// rather than as new mail. Its prose is still the answer.
+#[tokio::test]
+async fn prose_answer_to_a_question_staged_before_the_stop_is_captured() {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture
+        .start_config(Some(concurrent_config(&endpoint)))
+        .await;
+    let root = fixture.session(&mut client).await;
+    let child = spawn_research_child(&mut client, root.id, "Report the fixture value.").await;
+    let (mut child_call, _) = request(&listener).await;
+    let root_run = start_turn(&mut client, &root).await;
+    let (mut call, body) = request(&listener).await;
+    assert!(!from_child(&body));
+    let ask = json!({"recipient": child.id, "kind": "question", "body": QUESTION});
+    reply(&mut call, &send_call("ask", ask)).await;
+    let (mut call, body) = request(&listener).await;
+    assert!(!from_child(&body));
+    let question = newest_mail(&mut client, child.id).await.item.mail.id;
+    wait_for_answer(&mut call, question).await;
+    assert_eq!(
+        finished_run(&mut client, root_run.id).await.state,
+        RunState::Completed
+    );
+    // The child's next request stages the question; the user stops it.
+    reply(&mut child_call, &tool("look", "ls", json!({}))).await;
+    let (_call, body) = request(&listener).await;
+    assert!(from_child(&body));
+    assert_model_mail(&body, QUESTION, AgentMailOrigin::Agent);
+    user_pause_with(&mut client, root.id, child.id, true).await;
+    let stopped = stopped_run(&mut client, child.id).await;
+    assert_eq!(stopped.state, RunState::Paused);
+    let cursor = mailbox(&mut client, child.id).await;
+    assert_eq!((cursor.consumed, cursor.read), (1, 0));
+
+    // The root reads the pause while the child answers in one turn.
+    let ((mut root_call, _), (mut child_call, body)) = parent_and_child(&listener).await;
+    assert_model_mail(&body, QUESTION, AgentMailOrigin::Agent);
+    let run = active_run(&mut client, root.id).await;
+    say(&mut root_call, "Noted.").await;
+    assert_eq!(
+        finished_run(&mut client, run.id).await.state,
+        RunState::Completed
+    );
+    say(&mut child_call, ANSWER).await;
+    let (call, body) = request(&listener).await;
+    assert!(!from_child(&body), "the captured answer wakes the root");
+    assert_captured(&mut client, (root.id, child.id), question).await;
+    let run = active_run(&mut client, root.id).await;
+    acknowledge(&mut client, call, &run).await;
+    let returned = stopped_run(&mut client, child.id).await;
+    assert_eq!(
+        (returned.id, returned.state),
+        (stopped.id, RunState::Paused)
+    );
+    quiet(&listener).await;
+    daemon.stop().await;
+}

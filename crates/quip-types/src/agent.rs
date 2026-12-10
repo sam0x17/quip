@@ -461,6 +461,11 @@ pub struct AnswerRun {
     /// run, or `None` when it began a new run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resumed: Option<RunReturn>,
+    /// The end of the branch when the answer run began. Every node the
+    /// answer run appends follows it, so its own final response is the one
+    /// after it; `None` when the branch was empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<NodeId>,
 }
 
 impl AnswerRun {
