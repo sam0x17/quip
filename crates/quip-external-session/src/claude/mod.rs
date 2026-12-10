@@ -4,6 +4,7 @@ pub mod discover;
 pub mod read;
 pub mod sidecars;
 pub mod summary;
+pub mod write;
 
 use std::{
     io,

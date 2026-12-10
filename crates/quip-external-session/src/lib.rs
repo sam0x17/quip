@@ -14,11 +14,13 @@ pub mod claude;
 pub mod codex;
 mod de;
 pub mod fs;
+#[cfg(test)]
+mod golden;
 pub mod lines;
 pub mod sanitize;
 pub mod scan;
 
-pub use civil::{LocalDateTime, parse_rfc3339_ms};
+pub use civil::{LocalDateTime, format_rfc3339_ms, parse_rfc3339_ms};
 
 use std::path::{Path, PathBuf};
 

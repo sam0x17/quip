@@ -40,6 +40,22 @@ impl LocalDateTime {
     }
 }
 
+/// `utc_ms` as an RFC 3339 UTC timestamp with milliseconds, such as
+/// `2026-12-09T14:00:00.001Z`, the form both tools write.
+pub fn format_rfc3339_ms(utc_ms: i64) -> String {
+    let time = LocalDateTime::from_unix_ms(utc_ms, 0);
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
+        time.year,
+        time.month,
+        time.day,
+        time.hour,
+        time.minute,
+        time.second,
+        utc_ms.rem_euclid(1000)
+    )
+}
+
 /// Milliseconds after the Unix epoch for an RFC 3339 timestamp such as
 /// `2026-12-09T14:00:00.123Z` or `2026-12-09T09:00:00-05:00`. Fractions past
 /// milliseconds are dropped. Anything else is `None`.
@@ -149,6 +165,18 @@ fn civil_from_days(days: i64) -> (i32, u8, u8) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn formatted_timestamps_parse_back() {
+        assert_eq!(
+            format_rfc3339_ms(1_796_824_800_001),
+            "2026-12-09T14:00:00.001Z"
+        );
+        assert_eq!(format_rfc3339_ms(0), "1970-01-01T00:00:00.000Z");
+        for ms in [0, 1, 999, 1_709_164_800_123, 1_796_824_800_001, -1] {
+            assert_eq!(parse_rfc3339_ms(&format_rfc3339_ms(ms)), Some(ms));
+        }
+    }
 
     #[test]
     fn epoch_offsets_cross_day_boundaries() {
