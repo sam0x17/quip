@@ -362,7 +362,7 @@ pub(in crate::agents) fn framing(
     };
     let tools = match tools {
         AnswerTools::ReadAndMail => {
-            "read, grep, find, ls, agent_list, agent_result and agent_send (update, question, answer)"
+            "read, grep, find, ls, load_skill, agent_list, agent_result and agent_send (update, question, answer)"
         }
         AnswerTools::MailOnly => {
             "agent_send (update, question, answer), agent_list and agent_result"

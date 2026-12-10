@@ -475,9 +475,9 @@ pub(super) fn pending_calls(
         .collect())
 }
 
-/// Whether an answer run may execute the call: read-only file tools while it
-/// has its worktree, the agent read tools, and mail that updates, asks or
-/// answers. Everything else is refused as a result.
+/// Whether an answer run may execute the call: read-only file tools and
+/// skills while it has its worktree, the agent read tools, and mail that
+/// updates, asks or answers. Everything else is refused as a result.
 pub fn answer_permits(tools: AnswerTools, name: &str, arguments: &serde_json::Value) -> bool {
     match name {
         "agent_list" | "agent_result" => true,
@@ -485,7 +485,7 @@ pub fn answer_permits(tools: AnswerTools, name: &str, arguments: &serde_json::Va
             arguments.get("kind").and_then(serde_json::Value::as_str),
             Some("update" | "question" | "answer")
         ),
-        "read" | "grep" | "find" | "ls" => tools == AnswerTools::ReadAndMail,
+        "read" | "grep" | "find" | "ls" | "load_skill" => tools == AnswerTools::ReadAndMail,
         _ => false,
     }
 }
@@ -493,7 +493,7 @@ pub fn answer_permits(tools: AnswerTools, name: &str, arguments: &serde_json::Va
 fn answer_refusal(tools: AnswerTools) -> String {
     let allowed = match tools {
         AnswerTools::ReadAndMail => {
-            "read, grep, find, ls, agent_list, agent_result and agent_send (update, question, answer)"
+            "read, grep, find, ls, load_skill, agent_list, agent_result and agent_send (update, question, answer)"
         }
         AnswerTools::MailOnly => {
             "agent_send (update, question, answer), agent_list and agent_result"

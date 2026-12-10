@@ -971,6 +971,21 @@ async fn answer_mode_refuses_mutating_and_extension_tools_as_results() {
     assert_eq!(fixture.saved_run().state, RunState::Paused);
 }
 
+#[test]
+fn answer_mode_loads_skills_while_it_has_its_files() {
+    let skill = json!({"name": "review"});
+    assert!(quip_agent::executor::answer_permits(
+        AnswerTools::ReadAndMail,
+        "load_skill",
+        &skill
+    ));
+    assert!(!quip_agent::executor::answer_permits(
+        AnswerTools::MailOnly,
+        "load_skill",
+        &skill
+    ));
+}
+
 #[tokio::test]
 async fn answer_run_stops_after_sixteen_requests() {
     // Every response asks for another call, and the run ends after the

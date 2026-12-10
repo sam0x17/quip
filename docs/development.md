@@ -745,7 +745,8 @@ engine is stopped. Mail to a paused or finished child, or to a child below a
 paused chat, starts one answering turn, and the result says so.
 
 An answering turn reads the mail after a note on why the agent is stopped. It
-can use `read`, `grep`, `find`, `ls`, `agent_list`, `agent_result`, and
+can use `read`, `grep`, `find`, `ls`, `load_skill`, `agent_list`,
+`agent_result`, and
 `agent_send` with an update, a question or an answer, and makes at most 16
 model requests. Other tools return a refusal as their result. A call from
 before the pause that never started shows that it did not run, and a call whose
