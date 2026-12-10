@@ -7,6 +7,7 @@ use super::{
     file, setting,
     tokens::{Slot, TOKENS},
 };
+use crate::palette;
 use ratatui::style::Color;
 use serde_json::Value;
 use std::sync::OnceLock;
@@ -90,6 +91,7 @@ fn oracle_holds_every_documented_case() {
     assert_eq!(count("documents"), 101);
     assert_eq!(count("settings"), 21);
     assert_eq!(count("colorfgbg"), 28);
+    assert_eq!(count("terminal"), 32);
     let documents = oracle()["documents"].as_array().unwrap();
     let loaded = documents.iter().filter(|case| case.get("ok").is_some());
     assert_eq!(loaded.clone().count(), 33);
@@ -279,6 +281,26 @@ fn theme_settings_resolve_as_pi_does() {
             setting::colorfgbg(value),
             appearance(&case["appearance"]),
             "COLORFGBG={value:?}"
+        );
+    }
+}
+
+#[test]
+fn terminal_appearance_follows_pi() {
+    for case in oracle()["terminal"].as_array().unwrap() {
+        let color = |key: &str| {
+            let hex = case[key].as_str()?;
+            let channel = |range| u8::from_str_radix(&hex[range], 16).unwrap();
+            Some([channel(1..3), channel(3..5), channel(5..7)])
+        };
+        let reports = palette::fixtures::reports(color("foreground"), color("background"));
+        assert_eq!(
+            Some(palette::detect_appearance(
+                &reports,
+                case["colorfgbg"].as_str()
+            )),
+            appearance(&case["appearance"]),
+            "{case}"
         );
     }
 }

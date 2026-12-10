@@ -6,6 +6,7 @@
 pub(crate) mod oklab;
 mod system;
 
+use crate::theme::{Appearance, setting};
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::style::{Color, Modifier, Style};
 use std::{
@@ -209,6 +210,17 @@ pub(crate) fn editor_border(thinking: &str) -> Style {
         "max" => "thinkingMax",
         _ => "thinkingOff",
     })
+}
+
+/// Pi's `detectTerminalTheme`: the reported background decides, classified as the system theme
+/// classifies it. Without one, `COLORFGBG` decides, then dark. Quip never asks for the
+/// terminal's own light or dark report (DEC mode 2031), so that step of Pi's never applies.
+// The theme controller resolves `light/dark` settings with it once a theme can be selected.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn detect_appearance(reports: &Reports, colorfgbg: Option<&str>) -> Appearance {
+    system::terminal_appearance(reports)
+        .or_else(|| setting::colorfgbg(colorfgbg))
+        .unwrap_or(Appearance::Dark)
 }
 
 /// The colors the terminal reported. A later report replaces only the colors it carries.
@@ -825,6 +837,30 @@ mod tests {
                 assert_eq!(role("accent"), table[accent]);
                 assert_eq!(logo(), logo_styles(None, false));
             },
+        );
+    }
+
+    #[test]
+    fn terminal_appearance_uses_the_background_then_colorfgbg_then_dark() {
+        let none = Reports::default();
+        assert_eq!(detect_appearance(&none, None), Appearance::Dark);
+        assert_eq!(detect_appearance(&none, Some("0;15")), Appearance::Light);
+        assert_eq!(detect_appearance(&none, Some("15;0")), Appearance::Dark);
+        assert_eq!(detect_appearance(&none, Some("0;16")), Appearance::Dark);
+        // A reported foreground alone says nothing.
+        let foreground = fixtures::reports(Some([0; 3]), None);
+        assert_eq!(
+            detect_appearance(&foreground, Some("0;15")),
+            Appearance::Light
+        );
+        // A reported background outranks COLORFGBG.
+        assert_eq!(
+            detect_appearance(&fixtures::light(), Some("15;0")),
+            Appearance::Light
+        );
+        assert_eq!(
+            detect_appearance(&fixtures::dark(), Some("0;15")),
+            Appearance::Dark
         );
     }
 

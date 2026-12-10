@@ -9966,5 +9966,199 @@
    "value": "0;7\n",
    "appearance": "light"
   }
+ ],
+ "terminal": [
+  {
+   "background": null,
+   "foreground": null,
+   "colorfgbg": null,
+   "appearance": "dark"
+  },
+  {
+   "background": null,
+   "foreground": null,
+   "colorfgbg": "0;15",
+   "appearance": "light"
+  },
+  {
+   "background": null,
+   "foreground": null,
+   "colorfgbg": "15;0",
+   "appearance": "dark"
+  },
+  {
+   "background": null,
+   "foreground": null,
+   "colorfgbg": "0;16",
+   "appearance": "dark"
+  },
+  {
+   "background": null,
+   "foreground": "#000000",
+   "colorfgbg": "0;15",
+   "appearance": "light"
+  },
+  {
+   "background": null,
+   "foreground": "#ffffff",
+   "colorfgbg": null,
+   "appearance": "dark"
+  },
+  {
+   "background": "#000000",
+   "foreground": null,
+   "colorfgbg": null,
+   "appearance": "dark"
+  },
+  {
+   "background": "#ffffff",
+   "foreground": null,
+   "colorfgbg": null,
+   "appearance": "light"
+  },
+  {
+   "background": "#ffffff",
+   "foreground": null,
+   "colorfgbg": "15;0",
+   "appearance": "light"
+  },
+  {
+   "background": "#000000",
+   "foreground": null,
+   "colorfgbg": "0;15",
+   "appearance": "dark"
+  },
+  {
+   "background": "#101015",
+   "foreground": "#e5e5e7",
+   "colorfgbg": null,
+   "appearance": "dark"
+  },
+  {
+   "background": "#f3f3f3",
+   "foreground": "#202020",
+   "colorfgbg": null,
+   "appearance": "light"
+  },
+  {
+   "background": "#767676",
+   "foreground": "#898989",
+   "colorfgbg": null,
+   "appearance": "dark"
+  },
+  {
+   "background": "#757575",
+   "foreground": null,
+   "colorfgbg": null,
+   "appearance": "dark"
+  },
+  {
+   "background": "#767676",
+   "foreground": null,
+   "colorfgbg": null,
+   "appearance": "light"
+  },
+  {
+   "background": "#777777",
+   "foreground": null,
+   "colorfgbg": null,
+   "appearance": "light"
+  },
+  {
+   "background": "#757575",
+   "foreground": "#000000",
+   "colorfgbg": null,
+   "appearance": "light"
+  },
+  {
+   "background": "#767676",
+   "foreground": "#ffffff",
+   "colorfgbg": null,
+   "appearance": "dark"
+  },
+  {
+   "background": "#777777",
+   "foreground": "#ffffff",
+   "colorfgbg": null,
+   "appearance": "light"
+  },
+  {
+   "background": "#3a3a3a",
+   "foreground": "#000000",
+   "colorfgbg": null,
+   "appearance": "dark"
+  },
+  {
+   "background": "#c0c0c0",
+   "foreground": "#ffffff",
+   "colorfgbg": null,
+   "appearance": "light"
+  },
+  {
+   "background": "#808080",
+   "foreground": "#828282",
+   "colorfgbg": null,
+   "appearance": "light"
+  },
+  {
+   "background": "#808080",
+   "foreground": "#ffffff",
+   "colorfgbg": null,
+   "appearance": "light"
+  },
+  {
+   "background": "#808080",
+   "foreground": "#000000",
+   "colorfgbg": null,
+   "appearance": "light"
+  },
+  {
+   "background": "#5a5a5a",
+   "foreground": "#ffffff",
+   "colorfgbg": null,
+   "appearance": "dark"
+  },
+  {
+   "background": "#5a5a5a",
+   "foreground": "#000000",
+   "colorfgbg": null,
+   "appearance": "dark"
+  },
+  {
+   "background": "#fdf6e3",
+   "foreground": "#657b83",
+   "colorfgbg": null,
+   "appearance": "light"
+  },
+  {
+   "background": "#002b36",
+   "foreground": "#839496",
+   "colorfgbg": null,
+   "appearance": "dark"
+  },
+  {
+   "background": "#1e1e1e",
+   "foreground": "#d4d4d4",
+   "colorfgbg": "0;15",
+   "appearance": "dark"
+  },
+  {
+   "background": "#282a36",
+   "foreground": "#f8f8f2",
+   "colorfgbg": null,
+   "appearance": "dark"
+  },
+  {
+   "background": "#ffffff",
+   "foreground": "#ffffff",
+   "colorfgbg": null,
+   "appearance": "light"
+  },
+  {
+   "background": "#000000",
+   "foreground": "#000000",
+   "colorfgbg": "0;15",
+   "appearance": "dark"
+  }
  ]
 }

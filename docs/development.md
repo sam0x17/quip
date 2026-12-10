@@ -1120,6 +1120,8 @@ holds:
 - the result or exact error for 101 theme documents loaded through Pi's own file
   loader, with the HTML export colors of each one that loads;
 - 21 theme settings and 28 `COLORFGBG` values;
+- 32 reported terminal backgrounds and foregrounds, with and without
+  `COLORFGBG`, classified as light or dark;
 - the SHA-256 of every Pi module that ran.
 
 Unit tests compare the Rust reader with it and check these counts, so a

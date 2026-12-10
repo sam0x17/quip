@@ -293,6 +293,31 @@ const colorFgBg = colorFgBgCases.map((value) => ({
   appearance: themes.detectColorFgBgTheme(value === null ? {} : { COLORFGBG: value }) ?? null,
 }));
 
+// detectTerminalTheme over reported background and foreground colors, with and without COLORFGBG.
+// Pi's own light/dark report (DEC mode 2031) is left out, since Quip never asks for it.
+const rgb = (hex) =>
+  hex === null ? undefined : { r: parseInt(hex.slice(1, 3), 16), g: parseInt(hex.slice(3, 5), 16), b: parseInt(hex.slice(5, 7), 16) };
+const terminalCases = [
+  [null, null, null], [null, null, "0;15"], [null, null, "15;0"], [null, null, "0;16"], [null, "#000000", "0;15"],
+  [null, "#ffffff", null], ["#000000", null, null], ["#ffffff", null, null], ["#ffffff", null, "15;0"],
+  ["#000000", null, "0;15"], ["#101015", "#e5e5e7", null], ["#f3f3f3", "#202020", null], ["#767676", "#898989", null],
+  ["#757575", null, null], ["#767676", null, null], ["#777777", null, null], ["#757575", "#000000", null],
+  ["#767676", "#ffffff", null], ["#777777", "#ffffff", null], ["#3a3a3a", "#000000", null], ["#c0c0c0", "#ffffff", null],
+  ["#808080", "#828282", null], ["#808080", "#ffffff", null], ["#808080", "#000000", null], ["#5a5a5a", "#ffffff", null],
+  ["#5a5a5a", "#000000", null], ["#fdf6e3", "#657b83", null], ["#002b36", "#839496", null], ["#1e1e1e", "#d4d4d4", "0;15"],
+  ["#282a36", "#f8f8f2", null], ["#ffffff", "#ffffff", null], ["#000000", "#000000", "0;15"],
+];
+const terminal = terminalCases.map(([background, foreground, colorfgbg]) => ({
+  background,
+  foreground,
+  colorfgbg,
+  appearance: themes.detectTerminalTheme(
+    { background: rgb(background), foreground: rgb(foreground) },
+    undefined,
+    colorfgbg === null ? {} : { COLORFGBG: colorfgbg },
+  ),
+}));
+
 // Provenance: SHA-256 of every Pi module that ran, and an aggregate digest per third-party package.
 const sha256 = (path) => createHash("sha256").update(readFileSync(path)).digest("hex");
 const sources = {};
@@ -332,6 +357,7 @@ console.log(
       documents: documentResults,
       settings,
       colorfgbg: colorFgBg,
+      terminal,
     },
     null,
     1,
