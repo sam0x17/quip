@@ -481,23 +481,31 @@ goal attempt, its system prompt asks the model to end its message with a
 permission without counting the attempt. It also blocks when the model
 changed files it cannot verify without shell commands, when a call the
 settings refused was all the attempt did, and when the attempt would
-otherwise be its third in a row without progress, so a model that never names
-what it needs blocks on everything the settings keep from it. `/goal status`
-then shows `Needs shell commands. Turn them on in /settings, under Agent
-permissions and coordination, and the goal resumes by itself.` or `No
-progress while shell commands and file writes are off. ...`, and the status
-line shows `goal blocked: needs shell commands`. Only what a settings change
-can give back counts: a key that names something the chat already has, or
-that only a parent's limits or a research workspace keep from a sub-agent, is
-ignored, and their refusals count as attempts without progress as before.
+otherwise be its third in a row without progress while file or shell access
+is off, so a model that never names what it needs blocks on the file and
+shell access the settings keep from it. Browser tools and sub-agents turned
+off by choice do not count for that third attempt. `/goal status` then shows
+`Needs shell commands. Turn them on in /settings, under Agent permissions and
+coordination, and the goal resumes by itself.` or `No progress while shell
+commands and file writes are off. ...`, and the status line shows `goal
+blocked: needs shell commands`. The message names the switches that are off:
+shell commands also need file writes, so with the shell switch on and file
+writes off it says `Needs file writes for shell commands.` Only what a
+settings change can give back counts: a key that names something the chat
+already has, or that only a parent's limits or a research workspace keep from
+a sub-agent, is ignored, and their refusals, like a refusal of browser tools
+on a daemon without Lightpanda, count as attempts without progress as before.
 
 Turn the permission on and the goal resumes by itself, within about half a
 second, with no `/goal resume`. Quip watches the settings file while a goal
 waits for a permission, so a change from `/settings`, the CLI or an editor all
 count, and a change made while the daemon was stopped resumes the goal when it
-starts. A change made while the attempt was still running starts the next one
-at once. A paused goal stays paused after the change; `/goal resume` runs it.
-`/goal resume` also retries a goal that waits for a permission as it is, once.
+starts. Removing `settings.toml` brings back full access a second after it is
+gone, and the goal resumes then. A change made while the attempt was still
+running starts the next one at once. A paused goal stays paused after the
+change; `/goal resume` runs it, together with any of its work that the change
+allows, and reopening a cancelled goal does the same. `/goal resume` also
+retries a goal that waits for a permission as it is, once.
 Goals that stopped on `NoProgress` before this Quip still need `/goal resume`.
 
 ### Lightpanda browser tools

@@ -9,7 +9,7 @@ pub(crate) const HELP: &str =
 /goal replace <objective>  Replace the active goal after its turn settles.
 /goal queue <objective>  Start after the active goal.
 /goal pause [goal-id]  Pause a goal and interrupt its turn.
-/goal resume [work-item]  Resume the active goal or retry an exhausted item.
+/goal resume [work-item]  Resume the active goal, or retry an exhausted item or one waiting for a permission.
 /goal cancel [goal-id]  Cancel a goal.
 /goal reopen <goal-id>  Reopen a completed or cancelled goal.";
 
