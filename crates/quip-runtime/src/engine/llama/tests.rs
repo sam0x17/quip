@@ -109,6 +109,57 @@ fn busy_or_ambiguous_router_status_never_authorizes_shutdown() {
     );
 }
 
+#[test]
+fn model_state_reads_a_failed_load_and_its_exit_code() {
+    let status = |status: serde_json::Value| {
+        let models = serde_json::json!({
+            "data": [{"id": "local-qwen4", "aliases": [], "status": status}],
+            "object": "list",
+        });
+        model_state(models.to_string().as_bytes(), "local-qwen4")
+    };
+    for (value, state) in [
+        ("loaded", ModelState::Loaded),
+        ("loading", ModelState::Loading),
+        ("unloaded", ModelState::Unloaded),
+        ("sleeping", ModelState::Sleeping),
+    ] {
+        let parsed = status(serde_json::json!({"value": value, "args": ["--ctx-size", "4096"]}));
+        assert_eq!(parsed.unwrap(), state);
+    }
+    // Recorded from the pinned router after a worker exited during its load.
+    assert_eq!(
+        status(serde_json::json!({
+            "value": "unloaded",
+            "args": [],
+            "exit_code": 1,
+            "failed": true,
+        }))
+        .unwrap(),
+        ModelState::Failed { exit_code: 1 }
+    );
+    // A failed model holds no weights and reports no activity.
+    assert_eq!(
+        model_activity(ModelState::Failed { exit_code: 1 }, (0, 0)),
+        model_activity(ModelState::Unloaded, (0, 0))
+    );
+    for malformed in [
+        serde_json::json!({"value": "unloaded", "failed": true}),
+        serde_json::json!({"value": "unloaded", "failed": true, "exit_code": 0}),
+        serde_json::json!({"value": "loaded", "failed": true, "exit_code": 1}),
+        serde_json::json!({"value": "unloaded", "failed": "yes", "exit_code": 1}),
+        serde_json::json!({"value": "unloaded", "failed": true, "exit_code": "1"}),
+        serde_json::json!({"value": "unloaded", "failed": true, "exit_code": 4_294_967_296_u64}),
+        serde_json::json!({"value": "downloading"}),
+        serde_json::json!({"failed": false}),
+    ] {
+        assert!(
+            matches!(status(malformed.clone()), Err(LlamaError::InvalidStatus)),
+            "{malformed}"
+        );
+    }
+}
+
 #[cfg(target_os = "linux")]
 mod linux {
     use super::*;

@@ -315,7 +315,7 @@ impl LlamaEngine {
                 return Err(LlamaError::ListenerUnverified);
             }
             match self.control.model_state(&self.model_id).await? {
-                ModelState::Unloaded | ModelState::Sleeping => {}
+                ModelState::Unloaded | ModelState::Failed { .. } | ModelState::Sleeping => {}
                 ModelState::Loaded if self.control.requests(&self.model_id).await? == (0, 0) => {}
                 _ => return Err(LlamaError::Busy),
             }
@@ -646,17 +646,22 @@ impl Control {
     }
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ModelState {
     Unloaded,
     Loading,
     Loaded,
     Sleeping,
+    /// Unloaded because the model's worker exited with this nonzero code
+    /// while it loaded, for example when a CUDA allocation failed with full
+    /// GPU offload. The next load request starts a new worker.
+    Failed {
+        exit_code: i32,
+    },
 }
 
-/// Sleeping and unloaded both hold no weights. Only a sleeping model keeps its
-/// server process, CUDA context and part of its VRAM.
+/// Sleeping, unloaded and failed models hold no weights. Only a sleeping
+/// model keeps its server process, CUDA context and part of its VRAM.
 fn model_activity(state: ModelState, requests: (u64, u64)) -> quip_types::EngineActivity {
     quip_types::EngineActivity {
         loaded_models: u32::from(state == ModelState::Loaded),
@@ -679,13 +684,40 @@ fn model_state(bytes: &[u8], model_id: &str) -> Result<ModelState, LlamaError> {
     }
     #[derive(Deserialize)]
     struct Status {
-        value: ModelState,
+        value: Value,
+        // The router adds both fields when a worker exited during its load.
+        #[serde(default)]
+        failed: bool,
+        #[serde(default)]
+        exit_code: Option<i32>,
+    }
+    #[derive(Clone, Copy, Deserialize)]
+    #[serde(rename_all = "lowercase")]
+    enum Value {
+        Unloaded,
+        Loading,
+        Loaded,
+        Sleeping,
     }
 
     let models: Models = serde_json::from_slice(bytes).map_err(|_| LlamaError::InvalidStatus)?;
-    match models.data.as_slice() {
-        [model] if model.id == model_id => Ok(model.status.value),
-        _ => Err(LlamaError::InvalidStatus),
+    let [model] = models.data.as_slice() else {
+        return Err(LlamaError::InvalidStatus);
+    };
+    if model.id != model_id {
+        return Err(LlamaError::InvalidStatus);
+    }
+    let status = &model.status;
+    match (status.value, status.failed, status.exit_code) {
+        (Value::Unloaded, true, Some(exit_code)) if exit_code != 0 => {
+            Ok(ModelState::Failed { exit_code })
+        }
+        // A failure is only reported for an unloaded model with its exit code.
+        (_, true, _) => Err(LlamaError::InvalidStatus),
+        (Value::Unloaded, false, _) => Ok(ModelState::Unloaded),
+        (Value::Loading, false, _) => Ok(ModelState::Loading),
+        (Value::Loaded, false, _) => Ok(ModelState::Loaded),
+        (Value::Sleeping, false, _) => Ok(ModelState::Sleeping),
     }
 }
 

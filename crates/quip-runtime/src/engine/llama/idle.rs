@@ -145,7 +145,7 @@ impl Router {
     /// until the router reports that the child process has exited.
     pub async fn release(&self) -> Result<Release, LlamaError> {
         match self.state().await? {
-            ModelState::Unloaded => return Ok(Release::Unloaded),
+            ModelState::Unloaded | ModelState::Failed { .. } => return Ok(Release::Unloaded),
             ModelState::Loading => return Ok(Release::Busy),
             ModelState::Loaded => {
                 self.verify()?;
@@ -161,7 +161,9 @@ impl Router {
         timeout(UNLOAD_TIMEOUT, async {
             loop {
                 match self.state().await {
-                    Ok(ModelState::Unloaded) => return Ok(Release::Unloaded),
+                    Ok(ModelState::Unloaded | ModelState::Failed { .. }) => {
+                        return Ok(Release::Unloaded);
+                    }
                     // Only a request from outside Quip's gate can start a load here.
                     Ok(ModelState::Loading) => return Ok(Release::Busy),
                     Ok(ModelState::Loaded | ModelState::Sleeping)
