@@ -51,6 +51,9 @@ impl Default for JobConfig {
 
 /// How long a kill waits for its job's end before answering.
 const KILL_WAIT: Duration = Duration::from_secs(10);
+/// The first and the longest wait before recording a job's end again after
+/// the journal refused it.
+const RECORD_RETRY: (Duration, Duration) = (Duration::from_millis(50), Duration::from_secs(5));
 
 struct Tracked {
     kill: Cancellation,
@@ -111,7 +114,12 @@ impl JobMonitor {
                 Liveness::Rebooted => "the computer restarted".to_owned(),
                 Liveness::Unknown(error) => format!("its process could not be inspected ({error})"),
             };
-            self.report(job.id, JobEnding::Lost { reason }).await;
+            // Tracked until its end is recorded, as a running job is.
+            self.track(job.id, move |_, release, _, monitor| async move {
+                monitor
+                    .report(job.id, JobEnding::Lost { reason }, &release)
+                    .await;
+            });
         }
         Ok(())
     }
@@ -241,8 +249,9 @@ impl JobMonitor {
             let handle = tokio::runtime::Handle::current();
             // A job's whole life runs on a blocking thread: its cleanup
             // blocks while it inspects and signals the process group.
+            let released = release.clone();
             let end =
-                tokio::task::spawn_blocking(move || handle.block_on(job.finish(kill, release)))
+                tokio::task::spawn_blocking(move || handle.block_on(job.finish(kill, released)))
                     .await;
             let ending = match end {
                 Ok(Some(end)) => JobEnding::Exited {
@@ -260,7 +269,7 @@ impl JobMonitor {
                     reason: "Quip stopped watching it".into(),
                 },
             };
-            monitor.report(id, ending).await;
+            monitor.report(id, ending, &release).await;
         });
         Ok(id.to_string())
     }
@@ -320,7 +329,7 @@ impl JobMonitor {
                     }
                 }
             };
-            monitor.report(job.id, ending).await;
+            monitor.report(job.id, ending, &release).await;
         });
     }
 
@@ -354,13 +363,49 @@ impl JobMonitor {
     }
 
     /// Record the job's end and tell its chat, then let the scheduler start
-    /// the turn the notice wakes.
-    async fn report(&self, id: JobId, ending: JobEnding) {
-        let _ = self
-            .journal
-            .call(move |store| store.end_job(id, &ending, crate::now_ms()))
-            .await;
-        self.signal.notify_one();
+    /// the turn the notice wakes. The journal can refuse the record, as when
+    /// its disk is full: the job then stays tracked and running, and the
+    /// record is tried again until it is made or `release` is cancelled, when
+    /// the next daemon finds the job's process gone and reports it.
+    async fn report(&self, id: JobId, ending: JobEnding, release: &Cancellation) {
+        let recorded = retry(release, RECORD_RETRY, || {
+            let ending = ending.clone();
+            async move {
+                self.journal
+                    .call(move |store| store.end_job(id, &ending, crate::now_ms()))
+                    .await
+                    .is_ok()
+            }
+        })
+        .await;
+        if recorded {
+            self.signal.notify_one();
+        }
+    }
+}
+
+/// Run `attempt` until it succeeds, waiting `first` after the first failure
+/// and twice as long after each next one, up to `longest`. Returns false,
+/// without trying again, once `release` is cancelled.
+async fn retry<F, Fut>(
+    release: &Cancellation,
+    (first, longest): (Duration, Duration),
+    mut attempt: F,
+) -> bool
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let mut wait = first;
+    loop {
+        if attempt().await {
+            return true;
+        }
+        tokio::select! {
+            () = release.cancelled() => return false,
+            () = tokio::time::sleep(wait) => {}
+        }
+        wait = (wait * 2).min(longest);
     }
 }
 
@@ -425,5 +470,41 @@ impl JobHost for RunJobs {
         job: BackgroundJob,
     ) -> JobFuture<'_, std::result::Result<String, BackgroundJob>> {
         Box::pin(self.monitor.adopt(self.session, self.run, job))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    #[tokio::test]
+    async fn a_refused_record_is_retried_until_it_is_made_or_released() {
+        const WAITS: (Duration, Duration) = (Duration::from_millis(5), Duration::from_millis(20));
+        let release = Cancellation::new();
+        let attempts = AtomicUsize::new(0);
+        let started = tokio::time::Instant::now();
+        let recorded = retry(&release, WAITS, || {
+            let attempt = attempts.fetch_add(1, Ordering::SeqCst);
+            async move { attempt >= 5 }
+        })
+        .await;
+        assert!(recorded);
+        assert_eq!(attempts.load(Ordering::SeqCst), 6);
+        // 5, 10, 20, 20 and 20 ms between the six attempts.
+        assert!(started.elapsed() >= Duration::from_millis(75));
+
+        // A daemon that stops gives up; the next one reports the job.
+        let attempts = AtomicUsize::new(0);
+        let stopping = release.clone();
+        let recorded = retry(&release, WAITS, || {
+            if attempts.fetch_add(1, Ordering::SeqCst) == 2 {
+                stopping.cancel();
+            }
+            async { false }
+        })
+        .await;
+        assert!(!recorded);
+        assert_eq!(attempts.load(Ordering::SeqCst), 3);
     }
 }
