@@ -288,8 +288,21 @@ pub(crate) async fn run(paths: &RuntimePaths, args: &ProbeArgs) -> Result<()> {
 /// `--json`, the probe's `probe:` lines go to standard error and the report
 /// alone to standard output.
 pub(crate) async fn before_doctor(paths: &RuntimePaths, json: bool) -> i32 {
+    with_defaults(paths, json).await
+}
+
+/// The probe `quip update` offers after activation. Unless standard output
+/// is a terminal, its `probe:` lines go to standard error, so the update's
+/// JSON status stays alone on standard output.
+pub(crate) async fn after_update(paths: &RuntimePaths) -> i32 {
+    with_defaults(paths, !io::stdout().is_terminal()).await
+}
+
+/// A probe with the defaults, writing `probe:` lines to standard error when
+/// `lines_on_stderr`. Returns its exit status, having said why.
+async fn with_defaults(paths: &RuntimePaths, lines_on_stderr: bool) -> i32 {
     let args = ProbeArgs {
-        lines_on_stderr: json,
+        lines_on_stderr,
         ..ProbeArgs::default()
     };
     match run(paths, &args).await {
