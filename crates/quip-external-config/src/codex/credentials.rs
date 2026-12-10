@@ -13,18 +13,23 @@
 //! 1. a file Codex can't read or parse, or a key of the wrong type, which
 //!    Codex 0.175 refuses to start with: `Unsupported(codex.config_error)`;
 //! 2. a legacy profile: `Unsupported(codex.legacy_profile)`;
-//! 3. the provider id (requirements pin, else `model_provider`, else
-//!    `openai`) and its table: a built-in, a defined custom provider, else
-//!    `Unsupported(codex.provider_not_found)`; a table Codex refuses is
-//!    `Unsupported(codex.provider_invalid)`;
-//! 4. Amazon Bedrock, Google Cloud, `aws` or `gateway_oauth`:
-//!    `Unsupported(codex.cloud_provider)`; a `wire_api` other than
-//!    `responses`: `Unsupported(codex.wire_api)`;
+//! 3. every provider table, the selected one first, as Codex's
+//!    `validate_model_providers` checks them: a reserved id, an empty name,
+//!    `aws` outside Amazon Bedrock, an `auth` command with another
+//!    credential, or a Bedrock table changing more than Codex allows is
+//!    `Unsupported(codex.provider_invalid)`, and a `wire_api` other than
+//!    `responses` is `Unsupported(codex.wire_api)` for the selected
+//!    provider and `codex.provider_invalid` for another;
+//! 4. the provider id (requirements pin, else `model_provider`, else
+//!    `openai`) and its table: a built-in or a defined custom provider, else
+//!    `Unsupported(codex.provider_not_found)`; Amazon Bedrock, Google Cloud
+//!    or `gateway_oauth`: `Unsupported(codex.cloud_provider)`;
 //! 5. the base URL, its host mapped to ASCII, and the host guard:
 //!    `Refused(codex.chatgpt_backend)` for the ChatGPT backend. There is no
 //!    path rule, so a gateway on another host is direct;
-//! 6. the credential: `env_key`, `experimental_bearer_token`, an `auth`
-//!    command (`Unsupported(codex.auth_command_not_yet)`), none when
+//! 6. the credential: `env_key`, `experimental_bearer_token` (even empty,
+//!    as Codex sends it), an `auth` command
+//!    (`Unsupported(codex.auth_command_not_yet)`), none when
 //!    `requires_openai_auth` is false, Quip's `credential_env`,
 //!    `CODEX_API_KEY`, else `NotConfigured(codex.needs_codex_login)`;
 //! 7. the headers and query parameters, and the token guard on every value:
@@ -52,7 +57,7 @@ use crate::{
 };
 use quip_secrets::Credentials;
 use quip_types::Billing;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fmt;
 use toml_edit::{Item, TableLike};
 
@@ -103,8 +108,9 @@ struct ProviderTable {
     env_http_headers: BTreeMap<String, String>,
     requires_openai_auth: Option<bool>,
     stream_idle_timeout_ms: Option<u64>,
-    /// Every key any layer set, for the built-in providers' rules.
-    keys: BTreeSet<String>,
+    /// Every key any layer set, and whether the value that wins is
+    /// `ModelProviderInfo::default()`'s, for the built-in providers' rules.
+    keys: BTreeMap<String, bool>,
     /// The highest layer that defines the table.
     file: Option<PathLabel>,
 }
@@ -137,6 +143,14 @@ impl ProviderTable {
         self.http_headers.extend(upper.http_headers);
         self.env_http_headers.extend(upper.env_http_headers);
         self.keys.extend(upper.keys);
+    }
+
+    /// Whether a key other than `allowed` holds a value that isn't Codex's
+    /// default.
+    fn changes_other_than(&self, allowed: &[&str]) -> bool {
+        self.keys
+            .iter()
+            .any(|(key, default)| !default && !allowed.contains(&key.as_str()))
     }
 
     /// Every secret the table holds.
@@ -538,7 +552,10 @@ impl SecretReader<'_, '_> {
                 &path("env_http_headers"),
                 str::to_owned,
             ),
-            keys: table.iter().map(|(key, _)| key.to_owned()).collect(),
+            keys: table
+                .iter()
+                .map(|(key, item)| (key.to_owned(), is_default(key, item)))
+                .collect(),
             ..ProviderTable::default()
         };
         if let Some(item) = table.get("requires_openai_auth") {
@@ -557,6 +574,21 @@ impl SecretReader<'_, '_> {
             }
         }
         provider
+    }
+}
+
+/// Whether `item` is `ModelProviderInfo::default()`'s value for `key`, as
+/// Codex compares a `[model_providers.openai]` table: `name = ""`,
+/// `wire_api = "responses"` and the flags at `false`. Any other key that is
+/// present differs, since its default is absent.
+fn is_default(key: &str, item: &Item) -> bool {
+    match key {
+        "name" => item.as_str() == Some(""),
+        "wire_api" => item.as_str() == Some("responses"),
+        "requires_openai_auth" | "supports_websockets" | "supports_standalone_web_search" => {
+            item.as_bool() == Some(false)
+        }
+        _ => false,
     }
 }
 
@@ -770,12 +802,15 @@ enum Builtin {
     Cloud(&'static str),
 }
 
+/// Amazon Bedrock's label, for both of its ids.
+const BEDROCK: &str = "Amazon Bedrock";
+
 fn builtin(id: &str) -> Option<Builtin> {
     match id {
         "openai" => Some(Builtin::OpenAi),
         "ollama" => Some(Builtin::Oss(11_434)),
         "lmstudio" => Some(Builtin::Oss(1_234)),
-        "amazon-bedrock" | "amazon-bedrock-runtime" => Some(Builtin::Cloud("Amazon Bedrock")),
+        "amazon-bedrock" | "amazon-bedrock-runtime" => Some(Builtin::Cloud(BEDROCK)),
         "gcp" => Some(Builtin::Cloud("Google Cloud")),
         _ => None,
     }
@@ -825,12 +860,22 @@ fn verdict(
     let shown = printable(id);
     let table = config.tables.get(id);
     let kind = builtin(id);
-    let invalid = |problem: &str| {
-        Verdict::Unsupported(reason(
-            guidance::CODEX_PROVIDER_INVALID,
-            &[("id", shown), ("problem", problem)],
-        ))
-    };
+    // Codex validates every table, whichever provider is selected, and
+    // refuses to start if one fails (`validate_model_providers`).
+    if let Some(verdict) = table
+        .map(|table| (id, table))
+        .into_iter()
+        .chain(
+            config
+                .tables
+                .iter()
+                .filter(|(other, _)| other.as_str() != id)
+                .map(|(other, table)| (other.as_str(), table)),
+        )
+        .find_map(|(table_id, table)| table_problem(table_id, table, table_id == id))
+    {
+        return verdict;
+    }
     match (kind, table) {
         (Some(Builtin::Cloud(label)), _) => {
             return Verdict::Unsupported(reason(
@@ -838,56 +883,19 @@ fn verdict(
                 &[("id", shown), ("Bedrock/GCP", label)],
             ));
         }
-        (Some(Builtin::OpenAi), Some(table))
-            if table.keys.iter().any(|key| key != "model_catalog_url") =>
-        {
-            return invalid("a [model_providers.openai] table may set only model_catalog_url");
-        }
-        (Some(Builtin::Oss(_)), Some(_)) => {
-            return invalid("ollama and lmstudio are built in and can't be redefined");
-        }
         (None, None) => {
             return Verdict::Unsupported(reason(
                 guidance::CODEX_PROVIDER_NOT_FOUND,
                 &[("id", shown)],
             ));
         }
-        (None, Some(table)) => {
-            if table
-                .name
-                .as_deref()
-                .is_none_or(|name| name.trim().is_empty())
-            {
-                return invalid("its name is empty");
-            }
-            if table.aws {
-                return invalid("aws is only for amazon-bedrock");
-            }
-            if table.auth
-                && (table.env_key.is_some()
-                    || table.bearer.is_some()
-                    || table.requires_openai_auth == Some(true))
-            {
-                return invalid(
-                    "auth can't be combined with env_key, experimental_bearer_token or requires_openai_auth",
-                );
-            }
-            if table.gateway_oauth {
-                return Verdict::Unsupported(reason(
-                    guidance::CODEX_CLOUD_PROVIDER,
-                    &[("id", shown), ("Bedrock/GCP", "gateway OAuth")],
-                ));
-            }
-            if let Some(wire_api) = table.wire_api.as_deref()
-                && wire_api != "responses"
-            {
-                return Verdict::Unsupported(reason(
-                    guidance::CODEX_WIRE_API,
-                    &[("id", shown), ("value", printable_value(wire_api))],
-                ));
-            }
+        (None, Some(table)) if table.gateway_oauth => {
+            return Verdict::Unsupported(reason(
+                guidance::CODEX_CLOUD_PROVIDER,
+                &[("id", shown), ("Bedrock/GCP", "gateway OAuth")],
+            ));
         }
-        (Some(Builtin::OpenAi | Builtin::Oss(_)), _) => {}
+        _ => {}
     }
     let custom = table.filter(|_| kind.is_none());
 
@@ -1128,6 +1136,78 @@ fn verdict(
     }))
 }
 
+/// Why Codex 0.175 refuses the table `id`, as `validate_model_providers`
+/// and the deserialization before it decide: a redefined built-in, an empty
+/// name, `aws` outside Amazon Bedrock, an `auth` command with another
+/// credential, a Bedrock table that changes more than Codex allows, or a
+/// `wire_api` other than `responses`. `selected` is whether it is the
+/// provider in use, which keeps `codex.wire_api` for that one.
+fn table_problem(id: &str, table: &ProviderTable, selected: bool) -> Option<Verdict> {
+    let shown = printable(id);
+    let invalid = |problem: &str| {
+        Some(Verdict::Unsupported(reason(
+            guidance::CODEX_PROVIDER_INVALID,
+            &[("id", shown), ("problem", problem)],
+        )))
+    };
+    if let Some(wire_api) = table.wire_api.as_deref()
+        && wire_api != "responses"
+    {
+        return if selected {
+            Some(Verdict::Unsupported(reason(
+                guidance::CODEX_WIRE_API,
+                &[("id", shown), ("value", printable_value(wire_api))],
+            )))
+        } else {
+            invalid("its wire_api isn't responses")
+        };
+    }
+    let aws_conflict = table.aws
+        && (table.env_key.is_some()
+            || table.bearer.is_some()
+            || table.auth
+            || table.requires_openai_auth == Some(true));
+    match builtin(id) {
+        Some(Builtin::OpenAi) if table.changes_other_than(&["model_catalog_url"]) => {
+            invalid("a [model_providers.openai] table may change only model_catalog_url")
+        }
+        Some(Builtin::Oss(_)) => invalid("ollama and lmstudio are built in and can't be redefined"),
+        Some(Builtin::Cloud(BEDROCK)) => {
+            if table.changes_other_than(&["base_url", "auth", "aws", "http_headers"]) {
+                invalid(
+                    "an Amazon Bedrock table may change only base_url, auth, aws and http_headers",
+                )
+            } else if aws_conflict {
+                invalid(
+                    "aws can't be combined with env_key, experimental_bearer_token, auth or requires_openai_auth",
+                )
+            } else {
+                None
+            }
+        }
+        Some(Builtin::Cloud(_)) if table.aws => invalid("aws is only for amazon-bedrock"),
+        Some(_) => None,
+        None if table
+            .name
+            .as_deref()
+            .is_none_or(|name| name.trim().is_empty()) =>
+        {
+            invalid("its name is empty")
+        }
+        None if table.aws => invalid("aws is only for amazon-bedrock"),
+        None if table.auth
+            && (table.env_key.is_some()
+                || table.bearer.is_some()
+                || table.requires_openai_auth == Some(true)) =>
+        {
+            invalid(
+                "auth can't be combined with env_key, experimental_bearer_token or requires_openai_auth",
+            )
+        }
+        None => None,
+    }
+}
+
 /// Step 6: the bearer credential, `None` when the provider needs none, or
 /// the verdict that ends resolution.
 fn credential(
@@ -1165,11 +1245,9 @@ fn credential(
                 ))),
             };
         }
-        if let Some(bearer) = table
-            .bearer
-            .as_ref()
-            .filter(|bearer| !bearer.value().trim().is_empty())
-        {
+        // Present is enough: Codex sends even an empty token
+        // (`bearer_auth_for_provider`) and never falls back to its login.
+        if let Some(bearer) = &table.bearer {
             return Ok(Some(CodexCredential {
                 secret: bearer.duplicate(),
                 source: CredentialSource::BearerToken,

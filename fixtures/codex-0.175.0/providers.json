@@ -1,6 +1,6 @@
 {
  "codex_version": "0.175.0",
- "about": "Codex 0.175.0 provider resolution as its source decides it (model-provider-info/src/lib.rs, model-provider/src/auth.rs, config/src/config_toml.rs, config/src/loader/mod.rs), for Quip's resolver. $SENTINEL and $SENTINEL2 are replaced by fresh synthetic credentials and $JWT by a synthetic ChatGPT-shaped token; each config is $CODEX_HOME/config.toml, `files` adds other files by absolute path, and `profile` is [providers.codex] profile.",
+ "about": "Codex 0.175.0 provider resolution as its source decides it (model-provider-info/src/lib.rs, model-provider/src/auth.rs, config/src/config_toml.rs, config/src/loader/mod.rs), for Quip's resolver. $SENTINEL and $SENTINEL2 are replaced by fresh synthetic credentials and $JWT by a synthetic ChatGPT-shaped token; each config is $CODEX_HOME/config.toml, `files` adds other files by absolute path, `profile` is [providers.codex] profile, and `secret` is the bearer's expected value when it isn't $SENTINEL.",
  "cases": [
   {
    "name": "openai without a credential needs the Codex login",
@@ -785,6 +785,99 @@
    },
    "expect": {
     "code": "codex.config_error"
+   }
+  },
+  {
+   "name": "a reserved id next to the selected provider stops Codex",
+   "config": "model_provider = \"gw\"\n[model_providers.gw]\nname = \"Gateway\"\nbase_url = \"https://gw.example/v1\"\n[model_providers.ollama]\nname = \"x\"\n",
+   "env": {},
+   "expect": {
+    "code": "codex.provider_invalid",
+    "text": "Codex refuses the configuration of the provider ollama: ollama and lmstudio are built in and can't be redefined. Quip can't use it either."
+   }
+  },
+  {
+   "name": "a table without a name that isn't selected stops Codex",
+   "config": "model_provider = \"gw\"\n[model_providers.gw]\nname = \"Gateway\"\nbase_url = \"https://gw.example/v1\"\n[model_providers.other]\nbase_url = \"https://other.example/v1\"\n",
+   "env": {},
+   "expect": {
+    "code": "codex.provider_invalid",
+    "text": "Codex refuses the configuration of the provider other: its name is empty. Quip can't use it either."
+   }
+  },
+  {
+   "name": "wire_api chat on a table that isn't selected stops Codex",
+   "config": "model_provider = \"gw\"\n[model_providers.gw]\nname = \"Gateway\"\nbase_url = \"https://gw.example/v1\"\n[model_providers.other]\nname = \"Other\"\nwire_api = \"chat\"\n",
+   "env": {},
+   "expect": {
+    "code": "codex.provider_invalid",
+    "text": "Codex refuses the configuration of the provider other: its wire_api isn't responses. Quip can't use it either."
+   }
+  },
+  {
+   "name": "an Amazon Bedrock table that sets env_key stops Codex",
+   "config": "model_provider = \"gw\"\n[model_providers.gw]\nname = \"Gateway\"\nbase_url = \"https://gw.example/v1\"\n[model_providers.amazon-bedrock]\nenv_key = \"AWS_KEY\"\n",
+   "env": {},
+   "expect": {
+    "code": "codex.provider_invalid"
+   }
+  },
+  {
+   "name": "an Amazon Bedrock table may change its region",
+   "config": "model_provider = \"gw\"\n[model_providers.gw]\nname = \"Gateway\"\nbase_url = \"https://gw.example/v1\"\n[model_providers.amazon-bedrock.aws]\nregion = \"us-west-2\"\n",
+   "env": {},
+   "expect": {
+    "ready": {
+     "base_url": "https://gw.example/v1",
+     "credential": null,
+     "headers": [],
+     "query": [],
+     "billing": "unknown"
+    }
+   }
+  },
+  {
+   "name": "an openai table may keep the defaults Codex compares it against",
+   "config": "[model_providers.openai]\nname = \"\"\nwire_api = \"responses\"\nrequires_openai_auth = false\nsupports_websockets = false\nmodel_catalog_url = \"https://chatgpt.com/backend-api/models\"\n",
+   "env": {
+    "CODEX_API_KEY": "$SENTINEL"
+   },
+   "expect": {
+    "ready": {
+     "base_url": "https://api.openai.com/v1",
+     "credential": "codex_api_key",
+     "headers": [],
+     "query": [],
+     "billing": "metered"
+    }
+   }
+  },
+  {
+   "name": "an openai table that names itself redefines the provider",
+   "config": "[model_providers.openai]\nname = \"OpenAI\"\n",
+   "env": {
+    "CODEX_API_KEY": "$SENTINEL"
+   },
+   "expect": {
+    "code": "codex.provider_invalid",
+    "text": "Codex refuses the configuration of the provider openai: a [model_providers.openai] table may change only model_catalog_url. Quip can't use it either."
+   }
+  },
+  {
+   "name": "an empty bearer token is the credential, as Codex sends it",
+   "config": "model_provider = \"gw\"\n[model_providers.gw]\nname = \"Gateway\"\nbase_url = \"https://gw.example/v1\"\nrequires_openai_auth = true\nexperimental_bearer_token = \"\"\n",
+   "env": {
+    "CODEX_API_KEY": "$SENTINEL"
+   },
+   "expect": {
+    "ready": {
+     "base_url": "https://gw.example/v1",
+     "credential": "bearer_token",
+     "secret": "",
+     "headers": [],
+     "query": [],
+     "billing": "unknown"
+    }
    }
   }
  ]

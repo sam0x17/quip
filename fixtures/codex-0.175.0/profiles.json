@@ -129,6 +129,36 @@
    "quip": {
     "code": "codex.config_error"
    }
+  },
+  {
+   "name": "a reserved provider id stops Codex",
+   "files": {
+    "config.toml": "[model_providers.ollama]\nname = \"x\"\n"
+   },
+   "profile": null,
+   "codex": {
+    "exit": 1,
+    "stderr_starts": "Error: ",
+    "stderr_contains": "model_providers contains reserved built-in provider IDs: `ollama`"
+   },
+   "quip": {
+    "code": "codex.provider_invalid"
+   }
+  },
+  {
+   "name": "an openai table at Codex's defaults is accepted",
+   "files": {
+    "config.toml": "[model_providers.openai]\nrequires_openai_auth = false\nwire_api = \"responses\"\n"
+   },
+   "profile": null,
+   "codex": {
+    "exit": 0
+   },
+   "quip": {
+    "code": "codex.needs_codex_login",
+    "provider": "openai",
+    "source": "default"
+   }
   }
  ]
 }

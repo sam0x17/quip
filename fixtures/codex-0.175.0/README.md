@@ -15,10 +15,11 @@ sentinel.
   Quip's `credential_env`, `CODEX_API_KEY`, the built-in `openai`, `ollama`,
   `lmstudio`, `amazon-bedrock` and `gcp` providers, `CODEX_OSS_PORT` and
   `CODEX_OSS_BASE_URL`), the destination guards, and the files and keys
-  Codex refuses to start with (a syntax error in any layer and a key of the
-  wrong type). The expectations follow the 0.175.0 source:
-  `model-provider-info/src/lib.rs` (built-in providers, the table merge,
-  `validate`), `model-provider/src/auth.rs` (credential order),
+  Codex refuses to start with (a syntax error in any layer, a key of the
+  wrong type, and an invalid table that is not the selected one). The
+  expectations follow the 0.175.0 source: `model-provider-info/src/lib.rs`
+  (built-in providers, the table merge, `validate`),
+  `model-provider/src/auth.rs` (credential order),
   `config/src/config_toml.rs` (reserved ids, empty names, `aws`),
   `config/src/loader/mod.rs` (fatal parse errors),
   `http-client/src/chatgpt_hosts.rs` (the ChatGPT hosts) and
@@ -26,16 +27,18 @@ sentinel.
   were not observed with a real credential: no model call was allowed. The
   refusals that a `config.toml` alone can show were also run offline against
   the real binary, which exited with a configuration error for each, and
-  accepted a negative `model_context_window`.
+  accepted a negative `model_context_window`, an empty
+  `experimental_bearer_token` and a Bedrock table that sets only `aws`.
   `quip-external-config/tests/codex_credentials.rs` runs every case.
 - `profiles.json`: how Codex reads profiles (EP §15 Q19), observed with the
   real 0.175.0 binary. `--profile <name>` reads
   `$CODEX_HOME/<name>.config.toml`; Codex refuses to start while the user
   config has `profile = "<name>"` or, for the selected profile, a
   `[profiles.<name>]` table; a `[profiles.<other>]` table is never read; a
-  syntax error in the user or selected profile file and a provider key of
-  the wrong type each stop Codex. `tests/codex_credentials.rs` checks Quip
-  against every case, and the opt-in
+  syntax error in the user or selected profile file, a provider key of the
+  wrong type and a reserved provider id each stop Codex, while an `openai`
+  table at Codex's default values does not. `tests/codex_credentials.rs`
+  checks Quip against every case, and the opt-in
   `real_codex_reads_profiles_as_the_fixture_records` re-runs them against a
   real `codex` named by `QUIP_TEST_REAL_CODEX`.
 

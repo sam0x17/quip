@@ -169,7 +169,8 @@ fn every_0_175_provider_fixture_resolves_as_codex_would() {
             .unwrap_or(Value::Null);
         assert_eq!(credential, ready["credential"], "{name}");
         if let Some(bearer) = &endpoint.bearer {
-            assert!(bearer.secret.matches(first.as_str()), "{name}: wrong value");
+            let secret = fill(ready["secret"].as_str().unwrap_or("$SENTINEL"));
+            assert!(bearer.secret.matches(&secret), "{name}: wrong value");
         }
         let headers: Vec<&str> = endpoint.headers.iter().map(|h| h.name.as_str()).collect();
         assert_eq!(
