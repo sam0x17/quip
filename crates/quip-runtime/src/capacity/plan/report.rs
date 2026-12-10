@@ -613,6 +613,9 @@ fn omlx_plan(context: &PlanContext<'_>, managed: &ManagedOmlxSettings) -> Option
             prediction.context_tokens = Some(tokens);
             prediction.limited_by = Some(limited_by);
         }
+        None if instances.instances == 0 => {
+            prediction.error = Some("no instance of the model fits this Mac's memory".into());
+        }
         None => {
             prediction.error = Some(format!(
                 "{} resident instance{} do not fit this Mac's memory budget",
@@ -732,7 +735,7 @@ fn llama_plan(context: &PlanContext<'_>, managed: &ManagedLlamaSettings) -> Opti
     let mut chosen_model = None;
     match (free_mib, overhead) {
         (Some(free_mib), Some(overhead)) => {
-            let free_bytes = free_mib * super::MIB;
+            let free_bytes = free_mib.saturating_mul(super::MIB);
             let plan = plan_quantization(
                 linux_ladder(entry),
                 &QuantizationInputs {
@@ -790,14 +793,14 @@ fn llama_plan(context: &PlanContext<'_>, managed: &ManagedLlamaSettings) -> Opti
     }
     let instances = plan_linux_instances(
         chosen_model.as_ref(),
-        free_mib.map(|mib| mib * super::MIB),
+        free_mib.map(|mib| mib.saturating_mul(super::MIB)),
         prediction.context_tokens,
     );
     prediction.instances = instances.instances;
     prediction.parallel = instances.parallel;
     prediction.instance_options = instances.alternatives;
     prediction.reasons = instances.reasons;
-    let available = free_mib.map(|mib| available_vram(mib * super::MIB));
+    let available = free_mib.map(|mib| available_vram(mib.saturating_mul(super::MIB)));
     if available == Some(0) {
         notes.push("The GPU has less free memory than the 1,056 MiB reserve.".into());
     }

@@ -426,8 +426,15 @@ fn the_heuristic_caps_and_pins_are_reported_not_changed() {
     assert_eq!(plan(2_048).alternatives.len(), 16);
     // Below 96 GiB the profile cannot run.
     let small = plan(64);
-    assert_eq!((small.recommended, small.maximum), (0, 0));
+    assert_eq!(
+        (small.recommended, small.instances, small.maximum),
+        (0, 0, 0)
+    );
     assert!(small.reasons[0].contains("at least 96 GiB"));
+    assert_eq!(
+        instance_context(0, mac_budget(64 * GIB), cheap, 1_048_576),
+        None
+    );
 
     // A pin is the count the profile runs; the plan only recommends.
     let pinned = mac(256, Some(1));
@@ -782,6 +789,29 @@ fn mac_external_and_unsupported_plans() {
     assert_eq!(plan.backend.as_deref(), Some("external"));
     assert_eq!(plan.prediction.context_tokens, Some(65_536));
     assert_eq!(plan.fallback.planned, 65_536);
+
+    // A Mac below the 96 GiB floor, or one whose memory is unknown, runs no
+    // instance: the plan says so instead of predicting a context.
+    for memory_bytes in [Some(64 * GIB), None] {
+        let small = HostFacts {
+            platform: PlatformFacts::Mac(MacFacts {
+                memory_bytes,
+                ..mac_facts.mac().unwrap().clone()
+            }),
+            ..mac_facts.clone()
+        };
+        let plan = build(&Settings::default(), &small, &gpus, directory.path());
+        assert!(!plan.eligibility.eligible);
+        assert_eq!(plan.prediction.instances, 0);
+        assert_eq!(plan.prediction.context_tokens, None);
+        assert_eq!(
+            plan.prediction.error.as_deref(),
+            Some("no instance of the model fits this Mac's memory")
+        );
+        let text = plan.render();
+        assert!(text.contains("  Cannot run: no instance of the model fits this Mac's memory\n"));
+        assert!(text.contains("  Managed oMLX needs at least 96 GiB of unified memory"));
+    }
 
     // Another platform has nothing to plan.
     let other = HostFacts {

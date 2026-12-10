@@ -40,13 +40,17 @@ pub fn mac_budget(memory_bytes: u64) -> u64 {
 
 /// `C_k`: the context each of `instances` instances keeps with all of them
 /// running a request at the ceiling, capped at `limit` and rounded down to
-/// 4,096 tokens. `None` when the resident copies alone exhaust the budget.
+/// 4,096 tokens. `None` for no instance, or when the resident copies alone
+/// exhaust the budget.
 pub fn instance_context(
     instances: u32,
     budget_bytes: u64,
     cost: InstanceCost,
     limit: u64,
 ) -> Option<u64> {
+    if instances == 0 {
+        return None;
+    }
     let instances = u64::from(instances);
     let room = budget_bytes.checked_sub(instances.checked_mul(cost.resident_bytes)?)?;
     let per_token = instances.checked_mul(cost.bytes_per_token.max(1))?;
