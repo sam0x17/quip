@@ -149,7 +149,7 @@ fn pending_area_shows_held_deferred_and_background_lines() {
                 senders: vec!["Builder".into()],
             }),
             jobs: vec![BackgroundJob {
-                id: "3f2a91c0".into(),
+                id: "0193f2a4-7c1e-7d3a-9b2f-1a2b3c4d5e6f".parse().unwrap(),
                 label: "cargo test".into(),
                 started_at: now - 45_200,
             }],
@@ -165,7 +165,7 @@ fn pending_area_shows_held_deferred_and_background_lines() {
             crate::agent_lines::clock(until)
         ),
     );
-    row(&shown, "Background: cargo test (job 3f2a, 45 s)");
+    row(&shown, "Background: cargo test (job 3c4d5e6f, 45 s)");
 
     for (reason, detail, text) in [
         (

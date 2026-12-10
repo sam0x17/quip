@@ -9,6 +9,8 @@ use std::{fs::Permissions, num::NonZeroU16, os::unix::fs::PermissionsExt, path::
 mod answers;
 #[path = "agents/comms.rs"]
 mod comms;
+#[path = "agents/jobs.rs"]
+mod jobs;
 #[path = "agents/obligations.rs"]
 mod obligations;
 #[path = "agents/surfaces.rs"]

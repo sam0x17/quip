@@ -1259,6 +1259,11 @@ pub(super) fn mark_started_unknown(c: &Connection, run: &Run, now: TimestampMs) 
                 is_error: true,
                 structured_content: serde_json::Value::Null,
             });
+        } else if let Some(job) = agents::jobs::job_of_tool(c, id)? {
+            // The call detached just before the stop: its command runs on as
+            // a job, which recovery re-attaches or reports lost.
+            tool.state = ToolState::Settled;
+            tool.outcome = Some(detached_outcome(&job));
         } else {
             tool.state = ToolState::OutcomeUnknown;
         }
@@ -1266,6 +1271,26 @@ pub(super) fn mark_started_unknown(c: &Connection, run: &Run, now: TimestampMs) 
         emit(c, tool.session_id, Event::ToolChanged(tool), now)?;
     }
     Ok(changed)
+}
+
+/// The provisional result of a call that detached into `job`, as the shell
+/// gives it, with no output yet.
+fn detached_outcome(job: &JobRecord) -> ToolOutcome {
+    let shown = serde_json::json!({
+        "status": "detached",
+        "job": job.id,
+        "pid": job.process.pid,
+        "output_so_far": "",
+        "note": JOB_DETACHED_NOTE,
+    });
+    let text = serde_json::to_string_pretty(&shown).unwrap_or_else(|_| shown.to_string());
+    let mut structured_content = shown;
+    structured_content["outcome_unknown"] = false.into();
+    ToolOutcome {
+        content: vec![ContentBlock::text(text)],
+        is_error: false,
+        structured_content,
+    }
 }
 
 const INTERRUPTED_READ_ONLY: &str =

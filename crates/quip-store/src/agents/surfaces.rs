@@ -146,7 +146,15 @@ impl Store {
             held: state.hold(c, id)?,
             deferred: state.deferral(c, id)?,
             sent,
-            jobs: Vec::new(),
+            jobs: jobs::running_jobs(c, Some(id))?
+                .into_iter()
+                .take(MailboxSummary::LINES)
+                .map(|job| BackgroundJob {
+                    id: job.id,
+                    label: preview(&job.command, 48),
+                    started_at: job.started_at,
+                })
+                .collect(),
         })
     }
 

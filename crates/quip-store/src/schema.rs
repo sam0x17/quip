@@ -18,6 +18,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("archive.sql"),
     include_str!("agents/comms.sql"),
     include_str!("agents/waits.sql"),
+    include_str!("agents/jobs.sql"),
 ];
 pub const SCHEMA_VERSION: u32 = BASE_SCHEMA_VERSION + MIGRATIONS.len() as u32;
 pub(super) const PI_IMPORT_SCHEMA_VERSION: u32 = 2;
@@ -34,6 +35,8 @@ pub(super) const AGENT_COMMS_SCHEMA_VERSION: u32 = 12;
 /// Wait timeouts. Every journal with agents takes this step with the
 /// waking-mail step, so agent code may rely on both.
 pub(super) const AGENT_WAIT_TIMEOUT_SCHEMA_VERSION: u32 = 13;
+/// Detached shell jobs, taken when the first job detaches.
+pub(super) const JOB_SCHEMA_VERSION: u32 = 14;
 const APPLICATION_ID: u32 = 0x5354_5250;
 const FORMAT: &str = "strapon-sqlite-journal";
 
@@ -181,6 +184,17 @@ pub(super) fn activate_agents(tx: &Transaction<'_>, path: Option<&Path>) -> Resu
         path,
         validate(tx, SCHEMA_VERSION)?,
         AGENT_WAIT_TIMEOUT_SCHEMA_VERSION,
+        MIGRATIONS,
+    )
+}
+
+/// The first detached job takes the journal through every earlier step.
+pub(super) fn activate_jobs(tx: &Transaction<'_>, path: Option<&Path>) -> Result<()> {
+    apply_steps(
+        tx,
+        path,
+        validate(tx, SCHEMA_VERSION)?,
+        JOB_SCHEMA_VERSION,
         MIGRATIONS,
     )
 }

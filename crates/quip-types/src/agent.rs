@@ -345,6 +345,24 @@ pub enum MailEvent {
         asked_at: TimestampMs,
         notice: u8,
     },
+    /// A background command the recipient's `bash` call detached into
+    /// ended. `exit_code` is `None` when it could not be observed, as after
+    /// a restart. `tail` is the end of its output; `output`, when present,
+    /// is all of it.
+    JobExited {
+        job: JobId,
+        exit_code: Option<i32>,
+        timed_out: bool,
+        killed_by_user: bool,
+        tail: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output: Option<BlobRef>,
+    },
+    /// A background command the recipient's `bash` call detached into could
+    /// not be found after Quip restarted: its outcome is unknown.
+    JobLost {
+        job: JobId,
+    },
     /// An event this build does not know.
     #[serde(other)]
     Unknown,
@@ -359,7 +377,10 @@ impl MailEvent {
     /// Notes a session gets about itself that start its turn, where its other
     /// notes to itself wait for a turn that starts for another reason.
     pub fn wakes_its_subject(&self) -> bool {
-        matches!(self, Self::WaitTimedOut { .. })
+        matches!(
+            self,
+            Self::WaitTimedOut { .. } | Self::JobExited { .. } | Self::JobLost { .. }
+        )
     }
 }
 
@@ -787,10 +808,62 @@ pub const JOB_DETACHED_NOTE: &str =
 /// A tool process that keeps running in the background.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BackgroundJob {
-    pub id: String,
-    /// The tool and the start of its command.
+    pub id: JobId,
+    /// The start of its command.
     pub label: String,
     pub started_at: TimestampMs,
+}
+
+/// A `bash` command that detached into a background job.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobRecord {
+    pub id: JobId,
+    pub session_id: SessionId,
+    pub run_id: RunId,
+    pub tool_id: ToolInvocationId,
+    pub command: String,
+    /// The identity recorded when the command started, which a restarted
+    /// daemon re-attaches by.
+    pub process: ProcessIdentity,
+    pub started_at: TimestampMs,
+    /// When the call's timeout stops it.
+    pub timeout_at: TimestampMs,
+    pub state: JobState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    /// All of its output, when the exit report's tail omits some.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<BlobRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<TimestampMs>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobState {
+    Running,
+    Exited,
+    /// The call's timeout stopped it.
+    TimedOut,
+    /// The user, a cancellation or a deletion stopped it.
+    Killed,
+    /// A restarted daemon could not find it: its outcome is unknown.
+    Lost,
+    #[serde(other)]
+    Unknown,
+}
+
+impl JobState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Exited => "exited",
+            Self::TimedOut => "timed_out",
+            Self::Killed => "killed",
+            Self::Lost => "lost",
+            Self::Unknown => "unknown",
+        }
+    }
 }
 
 /// What `quip resume` shows beside a chat about its agent mail.

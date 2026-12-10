@@ -26,7 +26,8 @@ mod user_shell;
 pub use agents::delivery::MailLimits;
 pub use agents::turns::{AgentClaim, AgentTurnClaim};
 pub use agents::{
-    AgentActor, AgentExecution, AgentPolicy, FinalReply, InboxQuery, MailView, RunFence,
+    AgentActor, AgentExecution, AgentPolicy, FinalReply, InboxQuery, JobEnding, JobLimits,
+    MailView, NewJob, RunFence,
 };
 pub use blobs::{BlobReader, BlobStore, MAX_BLOB_RANGE_BYTES};
 pub use branch_summary::BranchSummaryPlan;

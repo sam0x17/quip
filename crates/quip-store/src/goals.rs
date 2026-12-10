@@ -126,6 +126,11 @@ impl GoalTransaction<'_> {
         agents::turns::take_agent_wake(self.connection, &self.limits, session_id)
     }
 
+    /// A background job of the session that still runs, if any.
+    pub fn running_job(&self, session_id: SessionId) -> Result<Option<JobId>> {
+        agents::jobs::running_job(self.connection, session_id)
+    }
+
     pub fn unresolved_goal_children(&self, id: GoalId) -> Result<Vec<AgentId>> {
         agents::unresolved_goal_children(self.connection, id)
     }

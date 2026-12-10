@@ -49,10 +49,10 @@ pub(crate) fn pending(summary: &MailboxSummary, now: TimestampMs) -> Vec<String>
         lines.push(sent_line(sent));
     }
     for job in &summary.jobs {
-        let short: String = job.id.chars().take(4).collect();
         lines.push(format!(
-            "Background: {} (job {short}, {})",
+            "Background: {} (job {}, {})",
             job.label,
+            crate::agents::short(job.id),
             elapsed(now.saturating_sub(job.started_at))
         ));
     }

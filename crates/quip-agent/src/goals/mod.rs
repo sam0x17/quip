@@ -8,7 +8,7 @@ mod controller;
 mod progress;
 
 use quip_types::{
-    CommandId, GoalId, MailId, Revision, RunLease, SessionId, TimestampMs, ToolInvocationId,
+    CommandId, GoalId, JobId, MailId, Revision, RunLease, SessionId, TimestampMs, ToolInvocationId,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -71,12 +71,25 @@ pub enum Authority {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "kind")]
 pub enum WaitReason {
-    Child { session: SessionId },
-    AgentAnswer { correlation_id: MailId },
-    UserAnswer { question: DependencyId },
+    Child {
+        session: SessionId,
+    },
+    AgentAnswer {
+        correlation_id: MailId,
+    },
+    UserAnswer {
+        question: DependencyId,
+    },
     ModelQueue,
     EngineDisabled,
-    Backoff { until: TimestampMs },
+    Backoff {
+        until: TimestampMs,
+    },
+    /// A background command the attempt's `bash` call detached into still
+    /// runs; its exit mail readies the item.
+    Job {
+        job: JobId,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -28,6 +28,34 @@ pub(in crate::agents) fn send_status(
     send_with_body(c, limits, cap, (from, to), event, key, None, false, now)
 }
 
+/// Report how a background job of `session` ended, to the session itself,
+/// with `body` and the job's full output, if any, attached. It wakes the
+/// session.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::agents) fn send_job_notice(
+    c: &Connection,
+    limits: &MailLimits,
+    cap: u16,
+    session: SessionId,
+    event: MailEvent,
+    key: &str,
+    body: String,
+    attachments: Vec<BlobRef>,
+    now: TimestampMs,
+) -> Result<Option<MailId>> {
+    send_with_body(
+        c,
+        limits,
+        cap,
+        (session, session),
+        event,
+        key,
+        Some((body, attachments)),
+        false,
+        now,
+    )
+}
+
 /// Like `send_status`, with `body` in place of the event's usual text.
 #[allow(clippy::too_many_arguments)]
 pub(in crate::agents) fn send_notice(
@@ -40,7 +68,17 @@ pub(in crate::agents) fn send_notice(
     body: String,
     now: TimestampMs,
 ) -> Result<Option<MailId>> {
-    send_with_body(c, limits, cap, parties, event, key, Some(body), false, now)
+    send_with_body(
+        c,
+        limits,
+        cap,
+        parties,
+        event,
+        key,
+        Some((body, Vec::new())),
+        false,
+        now,
+    )
 }
 
 /// Like `send_notice`, for a report its recipient reads at its next turn
@@ -56,7 +94,17 @@ pub(in crate::agents) fn send_quiet_notice(
     body: String,
     now: TimestampMs,
 ) -> Result<Option<MailId>> {
-    send_with_body(c, limits, cap, parties, event, key, Some(body), true, now)
+    send_with_body(
+        c,
+        limits,
+        cap,
+        parties,
+        event,
+        key,
+        Some((body, Vec::new())),
+        true,
+        now,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -67,7 +115,7 @@ fn send_with_body(
     (from, to): (SessionId, SessionId),
     event: MailEvent,
     key: &str,
-    body_text: Option<String>,
+    body_text: Option<(String, Vec<BlobRef>)>,
     quiet: bool,
     now: TimestampMs,
 ) -> Result<Option<MailId>> {
@@ -97,17 +145,18 @@ fn send_with_body(
     if unread >= u64::from(cap) + u64::from(limits.system_headroom) {
         return Ok(None);
     }
+    let (body, attachments) = match body_text {
+        Some(given) => given,
+        None => (body(c, from, to, &event)?, Vec::new()),
+    };
     let mail = AgentMail {
         id,
         from,
         to,
         reply_to: None,
         kind: MailKind::Status,
-        body: match body_text {
-            Some(text) => text,
-            None => body(c, from, to, &event)?,
-        },
-        attachments: Vec::new(),
+        body,
+        attachments,
     };
     let mut context = AgentMailContext::new(id, id, AgentMailOrigin::System);
     context.quiet = quiet;
@@ -234,7 +283,9 @@ fn body(c: &Connection, from: SessionId, to: SessionId, event: &MailEvent) -> Re
         MailEvent::UserActed { .. }
         | MailEvent::WaitTimedOut { .. }
         | MailEvent::Cycle { .. }
-        | MailEvent::Reminder { .. } => {
+        | MailEvent::Reminder { .. }
+        | MailEvent::JobExited { .. }
+        | MailEvent::JobLost { .. } => {
             return Err(StoreError::Invalid(
                 "this notice carries its own text".into(),
             ));
@@ -277,7 +328,7 @@ pub(in crate::agents) fn user_acted(
             peer: mail.to,
         },
         &format!("user-acted:{}", mail.id),
-        Some(text),
+        Some((text, Vec::new())),
         false,
         now,
     )
@@ -405,7 +456,7 @@ pub(in crate::agents) fn resumed(
             by_user: by == Resumer::User,
         },
         &format!("resumed:{}", agent.revision),
-        Some(text.into()),
+        Some((text.into(), Vec::new())),
         false,
         now,
     )
