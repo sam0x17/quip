@@ -80,7 +80,7 @@ impl Fixture {
             1024,
         )
         .unwrap();
-        let supervisor = Supervisor::new(config, &paths, journal.clone()).unwrap();
+        let supervisor = Supervisor::new(config, &paths, journal.clone(), None).unwrap();
         let model_admission = supervisor.admission.clone().acquire_owned().await.unwrap();
         Self {
             supervisor,

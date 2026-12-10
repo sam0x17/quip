@@ -35,7 +35,8 @@ The `[agents]` section of `~/.quip/settings.toml` sets `max_fan_out`,
 `max_depth`, and `default_workspace`. Defaults are four active children per
 parent, a depth of two, and `worktree`. `[agents.permissions]` sets `files`
 (`none`, `read`, or `read_write`), `shell`, `browser`, and `spawn`. The daemon
-applies these settings at startup. A child may request narrower permissions.
+reads these settings each time it uses them, so a saved change applies without
+a restart. A child may request narrower permissions.
 
 Live previews carry bounded text, reasoning, and partial tool arguments for one
 execution lease. They are temporary display data; durable journal events remain
@@ -53,6 +54,16 @@ cancelling workers and wait for a durable shutdown receipt.
 The settings store uses a revision and content digest to detect concurrent
 edits. The applied record identifies the daemon instance that loaded the saved
 configuration. The current execution profile connects to an external endpoint.
+`settings::apply` holds one table that assigns every settings path an apply
+class: `client`, `next_use`, `next_turn`, `next_daemon_start` or `unused`.
+Receipts, `settings show --json`, the settings editor and the daemon's restart
+report all read it. Readers that run on every use call
+`SettingsStore::load_cached`, which reuses the last parse while the file's
+inode, size and timestamps are unchanged and rereads files modified within the
+last two seconds. Given a `SettingsBaseline` in `ServeOptions`, the daemon's
+`LiveSettings` gives each new turn the saved custom prompt and skill settings,
+keeps the last valid values when the file is invalid, and reports both applied
+revisions in lifecycle inspections.
 
 Part of the [Quip workspace](https://github.com/sam0x17/quip). See the
 [development guide](https://github.com/sam0x17/quip/blob/main/docs/development.md)

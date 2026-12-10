@@ -206,7 +206,7 @@ impl TurnTools {
         settings: &McpServerSettings,
         endpoint: &McpEndpoint,
     ) -> bool {
-        let Ok(snapshot) = self.settings.load() else {
+        let Ok(snapshot) = self.settings.load_cached() else {
             return false;
         };
         if self.agents_from_settings
@@ -399,8 +399,8 @@ impl ExternalTools for TurnTools {
 }
 
 fn load_servers(settings: &SettingsStore) -> std::result::Result<ServerSettings, SettingsError> {
-    match settings.load() {
-        Ok(snapshot) => Ok(snapshot.settings.mcp.servers),
+    match settings.load_cached() {
+        Ok(snapshot) => Ok(snapshot.settings.mcp.servers.clone()),
         Err(SettingsError::Missing) => Ok(BTreeMap::new()),
         Err(error) => Err(error),
     }

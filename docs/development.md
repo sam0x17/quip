@@ -143,17 +143,57 @@ For an authenticated service, add `[execution.auth]` with `kind = "file"`
 and an absolute `path` to a private credential file with mode 0600. Foreground
 configuration can also use `kind = "environment"` and a variable `name`.
 
-`settings show --json` displays the saved revision and the last applied record.
 `settings edit` opens a private copy in the configured editor. Use
-`settings update --stdin` for a complete TOML document or
-`settings update --system-prompt-stdin` for just the custom prompt. CLI edits
-reject concurrent changes to the underlying file. Saved settings apply when the
-daemon next starts. The custom prompt is limited to 64 KiB and is applied to
-existing chats when their next execution begins.
+`settings update --stdin` for a complete TOML document,
+`settings update --system-prompt-stdin` for just the custom prompt, or
+`settings set PATH VALUE` for one setting, such as
+`settings set ui.tui_mode regular` or
+`settings set 'thinking.models."qwen3.5"' low`. `PATH` is a dotted TOML key;
+quote a key that contains a dot. `VALUE` is read as a TOML literal (`false`,
+`5`, `"text"`) when the setting accepts it, and otherwise as text.
+`settings set PATH --unset` removes the key, which returns it to its default.
+`schema_version` and `revision` cannot be set. Every edit keeps comments and
+rejects concurrent changes to the underlying file. The custom prompt is limited
+to 64 KiB.
+
+A running daemon reads some settings again after it starts. Each one belongs
+to an apply class:
+
+| Class | Settings | Takes effect |
+|---|---|---|
+| `client` | `auto_update`, `external_editor`, `[appearance]` | In the terminal that saved it; other terminals when they start |
+| `next_use` | `lightpanda`, `[agents]`, `[mcp]`, `[extensions]`, `prompt_paths` | The next time the daemon uses it, such as before a tool call |
+| `next_turn` | `system_prompt`, `[skills]` | When the next turn starts; a running turn keeps its prompt and skills |
+| `next_daemon_start` | `[execution]`, `[model_storage]`, `lightpanda_executable`, `lightpanda_idle_timeout_seconds` | When the daemon next starts |
+| `unused` | `[context]`, `[thinking]`, `[goals]`, `[ui]`, `[images]` | Saved; nothing reads them yet |
+
+Each edit prints a receipt with the new `desired_stamp`, an `activation` naming
+the slowest class among the changes (or `none`), and a `changes` list of
+`{path, class}` for every changed key. `settings show --json` prints the saved
+settings, `applied_record` (the daemon's startup record), `apply_classes` (the
+table above) and `live`. `live` is `null` when no daemon answers within two
+seconds. Otherwise it holds `settings`, the daemon's two applied revisions, and
+`applied`, whose `state` is one of `started`, `applied_live`,
+`restart_required` (with `paths`), `overrides`, `invalid`, `pending` or
+`unrecorded`. `structural` is the revision the daemon started from. `hot` is
+the newest valid saved revision whose other settings are in effect.
+`restart_pending` lists saved paths that differ from `structural` and need a
+restart. If the saved file becomes invalid or is removed, the daemon keeps its
+last valid settings and reports the error, which names keys but never values.
+
+`settings apply` asks the running daemon to read the saved file and reports the
+same `applied` state. It exits 0 when the saved settings are in effect, 3 when
+a restart or a fix is needed (run `quip daemon restart`, or restart a
+foreground daemon), and 8 when no daemon answers. It never restarts the daemon
+itself.
 
 In chat, `/settings` edits the system prompt and global skill discovery.
 Use the arrow keys to move and Space or Enter to toggle a checkbox. Fullscreen
 mode also accepts clicks. Choose **Save and apply changes** to save the draft.
+A draft that changes only the prompt, skills, agents, Lightpanda, appearance or
+update checks is saved without restarting the daemon; new turns use a saved
+prompt and skills. A daemon from before live settings still restarts to apply a
+prompt or skill change.
 **Appearance** (also available as `/appearance`) sets the defaults for showing
 thinking blocks and expanding tool output. Ctrl-T and Ctrl-O toggle those views
 in the current client.
@@ -169,12 +209,13 @@ again resumes a partial download when the source still matches.
 Managed edits use the setup transaction. If active work prevents the service
 from stopping, the draft stays open so you can retry. If the new service
 fails to start, Quip restores the prior settings and service. Foreground
-daemons apply saved changes on restart. External inference uses its own model
+daemons apply saved `next_daemon_start` changes on restart. External inference uses its own model
 alias, instance count, and unload policy. Select a catalog entry for the
 command to switch to managed oMLX.
 
 `quip doctor` checks local setup and prints the saved settings revision,
-the revision loaded by the daemon, service and socket status, and the
+the revision loaded by the daemon, whether later saves are in effect or which
+paths wait for a restart, service and socket status, and the
 readiness of the configured model and tools. Its read-only checks include
 the cached verification receipt for managed model files and the startup
 configuration for an external endpoint. `quip doctor --json` emits the same
@@ -215,7 +256,7 @@ Settings also accept the preference tables `[context]` (`auto_compaction`,
 `tree_filter_mode`, `quiet_startup`, `editor_padding_x`,
 `autocomplete_max_visible`, with Pi's values) and `[images]` (`auto_resize`,
 `block_images`). They are validated and saved, but no behavior reads them yet;
-the features that use them will. Defaults are never written. The same rollback
+the features that use them will, and their apply class is `unused` until then. Defaults are never written. The same rollback
 limit applies: a build from before these tables refuses a file that contains
 one, even an empty one, and names it, so remove them before rolling back.
 `applied-settings.json` keeps its own record format, version 1, so a rolled-back
@@ -1061,7 +1102,8 @@ when the model calls `load_skill` for a relevant skill. Loaded instructions are
 stored with source provenance and enter the active context without duplicating
 an already loaded body. Configure discovery in the `[skills]` table using
 `enabled`, `codex`, `claude`, `claude_plugins`, `additional_dirs`, and
-`disabled_skills`. Changes apply at the next daemon start.
+`disabled_skills`. Changes apply when the next turn starts, without a daemon
+restart.
 
 ### Project instructions and prompt templates
 

@@ -1,11 +1,15 @@
 //! Persisted execution configuration. Changing this file
 //! changes desired configuration; activation is recorded separately at startup.
 
+pub mod apply;
 mod extensions;
 pub(crate) mod filesystem;
+mod live;
 mod mcp;
 mod store;
+pub use apply::{AppliedState, ApplyClass, SettingsChange, applied_state};
 pub use extensions::{ExtensionSettings, ExtensionsSettings};
+pub use live::{HotSettings, LiveSettings, SettingsBaseline};
 pub use mcp::{McpServerSettings, McpSettings};
 pub use quip_types::Appearance;
 pub use store::SettingsStore;
@@ -507,6 +511,20 @@ impl Default for SkillPreferences {
     }
 }
 
+impl SkillPreferences {
+    /// These preferences as skill discovery reads them.
+    pub fn skill_settings(&self) -> quip_tools::skills::SkillSettings {
+        quip_tools::skills::SkillSettings {
+            enabled: self.enabled,
+            codex: self.codex,
+            claude: self.claude,
+            claude_plugins: self.claude_plugins,
+            additional_dirs: self.additional_dirs.clone(),
+            disabled_skills: self.disabled_skills.clone(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct SettingsStamp {
@@ -781,14 +799,7 @@ impl Settings {
         config.agents_from_settings = true;
         config.request_options.replay_thinking = replay_thinking;
         config.policy.replay_thinking = replay_thinking;
-        config.skill_settings = quip_tools::skills::SkillSettings {
-            enabled: self.skills.enabled,
-            codex: self.skills.codex,
-            claude: self.skills.claude,
-            claude_plugins: self.skills.claude_plugins,
-            additional_dirs: self.skills.additional_dirs.clone(),
-            disabled_skills: self.skills.disabled_skills.clone(),
-        };
+        config.skill_settings = self.skills.skill_settings();
         config.lightpanda =
             self.lightpanda_executable
                 .clone()

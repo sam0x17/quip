@@ -4,6 +4,7 @@ use crate::{
     engine::{EngineShutdownPermit, ManagedEngine},
     execution::{Supervisor, protocol},
     journal::JournalHandle,
+    settings::LiveSettings,
 };
 use quip_types::*;
 use std::sync::{Arc, Mutex};
@@ -69,6 +70,8 @@ pub(crate) struct LifecycleControl {
 
 pub(crate) struct Lifecycle {
     status: LifecycleStatus,
+    /// Reported by inspections. Absent when the daemon has no settings store.
+    pub settings: Option<Arc<LiveSettings>>,
     pub admission: Admission,
     pauses_recorded: bool,
     commit_attempted: bool,
@@ -85,7 +88,9 @@ impl Lifecycle {
                 generation: 0,
                 admission_open: true,
                 operation: None,
+                settings: None,
             },
+            settings: None,
             admission: Admission::new(),
             pauses_recorded: false,
             commit_attempted: false,
@@ -166,7 +171,11 @@ impl Lifecycle {
         engine: Option<&mut ManagedEngine>,
     ) -> std::result::Result<LifecycleStatus, ProtocolError> {
         let ticket = match &command {
-            LifecycleCommand::Inspect => return Ok(self.status()),
+            LifecycleCommand::Inspect => {
+                let mut status = self.status();
+                status.settings = self.settings.as_ref().map(|live| live.status());
+                return Ok(status);
+            }
             LifecycleCommand::Prepare { ticket }
             | LifecycleCommand::Commit { ticket }
             | LifecycleCommand::Abort { ticket } => ticket,

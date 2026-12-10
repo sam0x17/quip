@@ -1,15 +1,18 @@
 use super::{
     APPLIED_RECORD_VERSION, AppliedSettings, MAX_SETTINGS_BYTES, Settings, SettingsError,
-    SettingsResult, SettingsSnapshot, SettingsStamp, digest, filesystem::Directory, valid_digest,
+    SettingsResult, SettingsSnapshot, SettingsStamp, digest,
+    filesystem::{Directory, FileKey},
+    valid_digest,
 };
 use quip_types::DaemonIdentity;
 use serde::{Deserialize, Serialize};
 use std::{
     fs::File,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, PoisonError},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use toml_edit::{DocumentMut, Item};
+use toml_edit::{DocumentMut, Item, TableLike};
 
 const SETTINGS_FILE: &str = "settings.toml";
 const SETTINGS_LOCK: &str = "settings.lock";
@@ -34,6 +37,70 @@ pub struct SettingsStore {
 struct StoreInner {
     requested: PathBuf,
     directory: Mutex<Option<Arc<Directory>>>,
+    cache: Mutex<SnapshotCache>,
+}
+
+/// Git's "racy" rule: bytes read within this long of their modification time
+/// could change again without a different size or timestamp, so they are
+/// read again, and compared by digest, before the parse is reused.
+const RACY_WINDOW: Duration = Duration::from_secs(2);
+
+/// The last parse of `settings.toml`, reused while the file's metadata is
+/// unchanged.
+#[derive(Default)]
+struct SnapshotCache(Option<CachedSnapshot>);
+
+struct CachedSnapshot {
+    key: FileKey,
+    snapshot: Arc<SettingsSnapshot>,
+    /// Taken before the bytes were last read, by the clock that sets mtimes.
+    verified_at: SystemTime,
+}
+
+impl SnapshotCache {
+    fn reusable(&self, key: &FileKey) -> Option<Arc<SettingsSnapshot>> {
+        let cached = self.0.as_ref()?;
+        (cached.key == *key && !racy(key, cached.verified_at)).then(|| Arc::clone(&cached.snapshot))
+    }
+
+    /// Records bytes read at `key`. Equal bytes keep the earlier parse.
+    fn fill(
+        &mut self,
+        origin: &Path,
+        key: FileKey,
+        bytes: Vec<u8>,
+        verified_at: SystemTime,
+    ) -> SettingsResult<Arc<SettingsSnapshot>> {
+        let snapshot = match self.0.take() {
+            Some(cached)
+                if cached.snapshot.origin == origin
+                    && cached.snapshot.stamp.digest == digest(&bytes) =>
+            {
+                cached.snapshot
+            }
+            _ => {
+                let document = String::from_utf8(bytes)
+                    .map_err(|_| SettingsError::Invalid("settings document must be UTF-8"))?;
+                Arc::new(snapshot_from_document(origin, document)?)
+            }
+        };
+        self.0 = Some(CachedSnapshot {
+            key,
+            snapshot: Arc::clone(&snapshot),
+            verified_at,
+        });
+        Ok(snapshot)
+    }
+}
+
+fn racy(key: &FileKey, verified_at: SystemTime) -> bool {
+    let (seconds, nanos) = key.mtime;
+    let modified = u64::try_from(seconds)
+        .ok()
+        .zip(u32::try_from(nanos).ok())
+        .and_then(|(seconds, nanos)| UNIX_EPOCH.checked_add(Duration::new(seconds, nanos)))
+        .and_then(|modified| modified.checked_add(RACY_WINDOW));
+    modified.is_none_or(|stable| verified_at < stable)
 }
 
 impl SettingsStore {
@@ -44,6 +111,7 @@ impl SettingsStore {
             inner: Arc::new(StoreInner {
                 requested,
                 directory: Mutex::new(directory),
+                cache: Mutex::default(),
             }),
         })
     }
@@ -51,6 +119,32 @@ impl SettingsStore {
     pub fn load(&self) -> SettingsResult<SettingsSnapshot> {
         let directory = self.directory(false)?;
         snapshot(&directory)
+    }
+
+    /// `load` for readers that run on every use. While the file's device,
+    /// inode, size and timestamps are unchanged it reuses the last parse, so
+    /// a call costs one open and `fstat`. It fails the same way `load` does.
+    pub fn load_cached(&self) -> SettingsResult<Arc<SettingsSnapshot>> {
+        let directory = self.directory(false)?;
+        let mut cache = self
+            .inner
+            .cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let verified_at = SystemTime::now();
+        let read = directory.read_unless(SETTINGS_FILE, MAX_SETTINGS_BYTES, |key| {
+            cache.reusable(key).is_some()
+        });
+        let result = match read {
+            Ok(None) => Err(SettingsError::Missing),
+            Ok(Some((key, None))) => cache.reusable(&key).ok_or(SettingsError::Conflict),
+            Ok(Some((key, Some(bytes)))) => cache.fill(directory.path(), key, bytes, verified_at),
+            Err(error) => Err(error),
+        };
+        if result.is_err() {
+            cache.0 = None;
+        }
+        result
     }
 
     /// Explicit initialization never replaces an existing settings file.
@@ -126,6 +220,26 @@ impl SettingsStore {
         let revision = next_revision(current.settings.revision)?;
         replace_item(&mut document["revision"], toml_edit::value(revision as i64));
         self.persist_update(&directory, expected, document.to_string())
+    }
+
+    /// Sets one leaf of the saved document in place, or removes it when
+    /// `value` is `None`. `path` is a dotted TOML key, such as `ui.tui_mode`
+    /// or `thinking.models."qwen3.5"`. `value` is read as a TOML literal when
+    /// the settings accept it that way, and otherwise as text. An unchanged
+    /// document keeps its revision.
+    pub fn set(
+        &self,
+        expected: &SettingsStamp,
+        path: &str,
+        value: Option<&str>,
+    ) -> SettingsResult<SettingsSnapshot> {
+        let current = self.load()?;
+        require_stamp(&current.stamp, expected)?;
+        let document = set_leaf(&current.toml, path, value)?;
+        if document == current.toml {
+            return Ok(current);
+        }
+        self.update_document(expected, &document)
     }
 
     fn persist_update(
@@ -380,7 +494,7 @@ fn merge_settings(current: &SettingsSnapshot, mut settings: Settings) -> Setting
 /// Comparing their effective values instead means that crossing that boundary
 /// changes individual leaves in the user's TOML: a table is neither replaced
 /// nor removed as a whole, so the comments in it survive.
-fn settings_for_merge(settings: &Settings) -> SettingsResult<DocumentMut> {
+pub(super) fn settings_for_merge(settings: &Settings) -> SettingsResult<DocumentMut> {
     let mut document = parse_document(&settings.to_toml()?)?;
     insert_table(&mut document, &["appearance"], &settings.appearance)?;
     insert_table(&mut document, &["agents"], &settings.agents)?;
@@ -426,6 +540,67 @@ fn insert_table(
         table.insert(name, parse_document(&encoded)?.into_item());
     }
     Ok(())
+}
+
+/// Paths name keys, never values, in errors: a value can be a credential.
+fn set_leaf(document: &str, path: &str, value: Option<&str>) -> SettingsResult<String> {
+    let keys = toml_edit::Key::parse(path).map_err(|_| {
+        SettingsError::Invalid("a settings path is a dotted TOML key, such as ui.tui_mode")
+    })?;
+    let (leaf, parents) = keys.split_last().ok_or(SettingsError::Invalid(
+        "a settings path is a dotted TOML key, such as ui.tui_mode",
+    ))?;
+    if parents.is_empty() && matches!(leaf.get(), "schema_version" | "revision") {
+        return Err(SettingsError::Invalid(
+            "schema_version and revision are managed by Quip",
+        ));
+    }
+    let edit = |item: Option<Item>| -> SettingsResult<String> {
+        let mut document = parse_document(document)?;
+        let mut table: &mut dyn TableLike = document.as_table_mut();
+        for key in parents {
+            if !table.contains_key(key.get()) {
+                let mut child = toml_edit::Table::new();
+                child.set_implicit(true);
+                table.insert(key.get(), Item::Table(child));
+            }
+            table = table
+                .get_mut(key.get())
+                .and_then(Item::as_table_like_mut)
+                .ok_or(SettingsError::Invalid(
+                    "a settings path continues past a value",
+                ))?;
+        }
+        match (item, table.get_mut(leaf.get())) {
+            (None, _) => {
+                table.remove(leaf.get());
+            }
+            (Some(item), Some(existing)) if existing.is_value() => replace_item(existing, item),
+            (Some(_), Some(_)) => {
+                return Err(SettingsError::Invalid(
+                    "a settings path names a table; set one of its keys",
+                ));
+            }
+            (Some(item), None) => {
+                table.insert(leaf.get(), item);
+            }
+        }
+        let document = document.to_string();
+        Settings::from_toml(&document)?;
+        Ok(document)
+    };
+    let Some(value) = value else {
+        return edit(None);
+    };
+    let text = || edit(Some(toml_edit::value(value)));
+    match value.parse::<toml_edit::Value>() {
+        // `true` for a prompt is text; `false` for a switch is a literal.
+        Ok(mut literal) => {
+            literal.decor_mut().clear();
+            edit(Some(Item::Value(literal))).or_else(|error| text().map_err(|_| error))
+        }
+        Err(_) => text(),
+    }
 }
 
 fn absolute(path: &Path) -> SettingsResult<PathBuf> {
@@ -633,5 +808,224 @@ mod setup_tests {
         activation.apply(&prepared).unwrap();
         activation.restore(&prepared).unwrap();
         assert!(matches!(store.load(), Err(SettingsError::Missing)));
+    }
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+
+    fn key(ino: u64, size: u64, mtime: i64) -> FileKey {
+        FileKey {
+            dev: 1,
+            ino,
+            size,
+            mtime: (mtime, 0),
+            ctime: (mtime, 0),
+        }
+    }
+
+    fn at(seconds: u64) -> SystemTime {
+        UNIX_EPOCH + Duration::from_secs(seconds)
+    }
+
+    fn document(prompt: &str) -> Vec<u8> {
+        Settings {
+            system_prompt: prompt.into(),
+            ..Settings::default()
+        }
+        .to_toml()
+        .unwrap()
+        .into_bytes()
+    }
+
+    #[test]
+    fn unchanged_metadata_reuses_the_parse_and_a_new_inode_does_not() {
+        let origin = Path::new("/config");
+        let mut cache = SnapshotCache::default();
+        let first = cache
+            .fill(origin, key(1, 10, 100), document("one"), at(200))
+            .unwrap();
+        let reused = cache.reusable(&key(1, 10, 100)).unwrap();
+        assert!(Arc::ptr_eq(&first, &reused));
+        // An atomic replacement has a new inode even with equal size and mtime.
+        assert!(cache.reusable(&key(2, 10, 100)).is_none());
+        assert!(cache.reusable(&key(1, 11, 100)).is_none());
+    }
+
+    #[test]
+    fn bytes_read_within_the_racy_window_are_read_again_and_compared_by_digest() {
+        let origin = Path::new("/config");
+        let mut cache = SnapshotCache::default();
+        let recent = key(1, 10, 100);
+        let first = cache
+            .fill(origin, recent, document("one"), at(101))
+            .unwrap();
+        assert!(
+            cache.reusable(&recent).is_none(),
+            "verified 1 s after mtime"
+        );
+        // Equal bytes keep the parse and, verified later, become reusable.
+        let again = cache
+            .fill(origin, recent, document("one"), at(103))
+            .unwrap();
+        assert!(Arc::ptr_eq(&first, &again));
+        assert!(Arc::ptr_eq(&cache.reusable(&recent).unwrap(), &first));
+        // A same-size edit in place inside the window is a different parse.
+        let mut cache = SnapshotCache::default();
+        cache
+            .fill(origin, recent, document("one"), at(100))
+            .unwrap();
+        let edited = cache
+            .fill(origin, recent, document("two"), at(101))
+            .unwrap();
+        assert_eq!(edited.settings.system_prompt, "two");
+        assert!(cache.reusable(&recent).is_none());
+        // Timestamps before the epoch are always racy.
+        assert!(racy(&key(1, 10, -5), at(1_000)));
+    }
+
+    #[test]
+    fn invalid_bytes_fail_closed_and_clear_the_cache() {
+        let origin = Path::new("/config");
+        let mut cache = SnapshotCache::default();
+        cache
+            .fill(origin, key(1, 10, 100), document("one"), at(200))
+            .unwrap();
+        assert!(
+            cache
+                .fill(
+                    origin,
+                    key(1, 12, 300),
+                    b"schema_version = 1\n[x]\n".to_vec(),
+                    at(400)
+                )
+                .is_err()
+        );
+        assert!(cache.reusable(&key(1, 10, 100)).is_none());
+    }
+
+    #[test]
+    fn load_cached_follows_saves_and_manual_edits_through_the_store() {
+        let root = tempfile::tempdir().unwrap();
+        let store = SettingsStore::open(root.path().join("config")).unwrap();
+        assert!(matches!(store.load_cached(), Err(SettingsError::Missing)));
+        let created = store.initialize(Settings::default()).unwrap();
+        let path = created.origin.join(SETTINGS_FILE);
+        // Age the file past the racy window so the next reads can reuse it.
+        File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(10))
+            .unwrap();
+        let first = store.load_cached().unwrap();
+        assert!(Arc::ptr_eq(&first, &store.load_cached().unwrap()));
+        assert_eq!(first.stamp, created.stamp);
+
+        let mut settings = created.settings.clone();
+        settings.system_prompt = "saved".into();
+        let saved = store.update(&created.stamp, settings).unwrap();
+        let reloaded = store.load_cached().unwrap();
+        assert_eq!(reloaded.stamp, saved.stamp);
+        assert_eq!(reloaded.settings.system_prompt, "saved");
+
+        std::fs::write(&path, "schema_version = 1\nrevision = 3\n[unknown]\n").unwrap();
+        assert!(matches!(
+            store.load_cached(),
+            Err(SettingsError::UnknownSetting(_))
+        ));
+        std::fs::remove_file(&path).unwrap();
+        assert!(matches!(store.load_cached(), Err(SettingsError::Missing)));
+    }
+
+    #[test]
+    fn set_edits_one_leaf_in_place_and_reads_values_as_literals_or_text() {
+        let base = "# Keep this comment.\nschema_version = 1\nrevision = 2\nsystem_prompt = \"old\" # trailing\n\n[execution]\nmode = \"journal_only\"\n";
+        let prompt = set_leaf(base, "system_prompt", Some("true")).unwrap();
+        assert!(
+            prompt.contains("system_prompt = \"true\" # trailing"),
+            "{prompt}"
+        );
+        assert!(prompt.starts_with("# Keep this comment.\n"));
+        let switch = set_leaf(base, "context.auto_compaction", Some("false")).unwrap();
+        assert!(
+            !Settings::from_toml(&switch)
+                .unwrap()
+                .context
+                .auto_compaction
+        );
+        let mode = set_leaf(base, "ui.tui_mode", Some("regular")).unwrap();
+        assert_eq!(
+            Settings::from_toml(&mode).unwrap().ui.tui_mode,
+            quip_types::TuiMode::Regular
+        );
+        let dotted = set_leaf(base, "thinking.models.\"qwen3.5\"", Some("low")).unwrap();
+        assert_eq!(
+            Settings::from_toml(&dotted).unwrap().thinking.models["qwen3.5"],
+            "low"
+        );
+        assert!(
+            dotted.contains("[thinking.models]\n\"qwen3.5\" = \"low\""),
+            "{dotted}"
+        );
+        let unset = set_leaf(&dotted, "thinking.models.\"qwen3.5\"", None).unwrap();
+        assert!(
+            Settings::from_toml(&unset)
+                .unwrap()
+                .thinking
+                .models
+                .is_empty()
+        );
+        assert_eq!(
+            set_leaf(base, "context.reserve_tokens", None).unwrap(),
+            base
+        );
+    }
+
+    #[test]
+    fn set_refuses_managed_keys_bad_paths_and_values_without_quoting_them() {
+        let base = "schema_version = 1\nrevision = 2\n\n[execution]\nmode = \"journal_only\"\n";
+        for (path, value) in [
+            ("revision", Some("9")),
+            ("schema_version", Some("2")),
+            ("context..reserve_tokens", Some("1")),
+            ("execution.mode.inner", Some("x")),
+            ("execution", Some("x")),
+            ("ui.theme", Some("dark")),
+            ("context.reserve_tokens", Some("private-sentinel")),
+            ("context.reserve_tokens", Some("0")),
+        ] {
+            let error = set_leaf(base, path, value).unwrap_err().to_string();
+            assert!(!error.contains("private-sentinel"), "{error}");
+        }
+        assert!(matches!(
+            set_leaf(base, "ui.theme", Some("dark")),
+            Err(SettingsError::UnknownSetting(key)) if key == "theme"
+        ));
+        assert!(matches!(
+            set_leaf(base, "execution", None),
+            Err(SettingsError::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn store_set_keeps_the_revision_when_nothing_changes() {
+        let root = tempfile::tempdir().unwrap();
+        let store = SettingsStore::open(root.path().join("config")).unwrap();
+        let created = store.initialize(Settings::default()).unwrap();
+        let same = store
+            .set(&created.stamp, "goals.resume_after_restart", None)
+            .unwrap();
+        assert_eq!(same.stamp, created.stamp);
+        let changed = store
+            .set(&created.stamp, "goals.resume_after_restart", Some("false"))
+            .unwrap();
+        assert_eq!(changed.stamp.revision, created.stamp.revision + 1);
+        assert!(!changed.settings.goals.resume_after_restart);
+        assert!(matches!(
+            store.set(&created.stamp, "goals.resume_after_restart", Some("true")),
+            Err(SettingsError::Conflict)
+        ));
     }
 }

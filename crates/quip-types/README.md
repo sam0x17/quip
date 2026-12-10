@@ -35,6 +35,13 @@ messages that never quote a value. `[thinking.models]` values are strings, so
 external providers' effort names fit. `SettingsRevision` carries a saved
 revision and its document digest across the protocol.
 
+A lifecycle inspection reply carries `LiveSettingsStatus` in the optional
+`settings` field of `LifecycleStatus`: the revision the daemon started from
+(`structural`), the newest saved revision whose turn and per-use settings are
+in effect (`hot`), the saved paths that wait for a restart and any error
+reading the file. The field is omitted when absent, so older clients ignore it
+and replies from older daemons decode with `None`.
+
 `GetActiveRun` requests a session's authoritative unfinished run. Paginated
 session queries use update time and ID as their cursor; paginated run queries
 order opaque IDs and do not establish creation chronology.

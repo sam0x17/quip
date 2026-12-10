@@ -60,7 +60,7 @@ impl Coordination {
         let Some(store) = &self.saved_settings else {
             return self.initial_settings;
         };
-        match store.load() {
+        match store.load_cached() {
             Ok(snapshot) => {
                 self.settings_seen.store(true, Ordering::Relaxed);
                 snapshot.settings.agents

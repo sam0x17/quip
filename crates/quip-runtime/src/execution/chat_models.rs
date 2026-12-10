@@ -47,12 +47,12 @@ impl ExecutionConfig {
     /// instructions, skill indexes, browser and MCP tools add to this per
     /// chat; a turn whose ceiling cannot hold them stops with a message
     /// naming a size that can.
-    fn fixed_context_estimate(&self, tools: &NativeTools) -> u64 {
+    fn fixed_context_estimate(&self, tools: &NativeTools, custom_system_prompt: &str) -> u64 {
         let mut definitions = tools.definitions();
         definitions.extend(coordinated_tool_definitions());
         let system = SystemState {
             content: self.base_system_prompt.clone(),
-            sections: vec![("custom".into(), self.custom_system_prompt.clone())],
+            sections: vec![("custom".into(), custom_system_prompt.to_owned())],
             tools: definitions,
         };
         FixedContextCosts::from_system(&system, 0, 0).total()
@@ -70,13 +70,17 @@ pub(super) struct ContextChoices {
 }
 
 impl ContextChoices {
-    pub(super) fn new(config: &ExecutionConfig, tools: &NativeTools) -> Self {
+    pub(super) fn new(
+        config: &ExecutionConfig,
+        tools: &NativeTools,
+        custom_system_prompt: &str,
+    ) -> Self {
         let limit = config.policy.context_window;
         Self {
             limit,
             choices: context_choices(
                 limit,
-                config.fixed_context_estimate(tools),
+                config.fixed_context_estimate(tools, custom_system_prompt),
                 config.policy.provider_max_output_tokens,
             )
             .into(),
@@ -297,14 +301,38 @@ impl InferenceRouter for ChatInference {
 
 impl Supervisor {
     pub(super) fn chat_inference(&self, journal: &JournalHandle) -> ChatInference {
+        self.chat_inference_for(journal, &self.turn_settings())
+    }
+
+    pub(super) fn chat_inference_for(
+        &self,
+        journal: &JournalHandle,
+        turn: &TurnSettings,
+    ) -> ChatInference {
         ChatInference {
             journal: journal.clone(),
             models: self.config.chat_models.clone(),
             default_reasoning: self.config.request_options.reasoning,
-            context: self.context_choices.clone(),
+            context: self.context_choices(turn),
             provider: self.config.provider.clone(),
             admission: self.admission.clone(),
             managed: self.config.engine_routes.clone(),
+        }
+    }
+
+    fn context_choices(&self, turn: &TurnSettings) -> ContextChoices {
+        let mut cached = self
+            .context_choices
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match &*cached {
+            Some((generation, choices)) if *generation == turn.generation => choices.clone(),
+            _ => {
+                let choices =
+                    ContextChoices::new(&self.config, &self.tools, &turn.custom_system_prompt);
+                *cached = Some((turn.generation, choices.clone()));
+                choices
+            }
         }
     }
 
@@ -379,7 +407,7 @@ mod tests {
             32_768,
         )
         .unwrap();
-        let fixed = config.fixed_context_estimate(&NativeTools::new());
+        let fixed = config.fixed_context_estimate(&NativeTools::new(), "");
         let schemas = |tools| {
             FixedContextCosts::from_system(
                 &SystemState {
@@ -404,7 +432,7 @@ mod tests {
         );
         // Quip's prompt and tools are about 10K tokens: 8K is never usable.
         assert!((8_192..12_288).contains(&fixed), "{fixed}");
-        let choices = ContextChoices::new(&config, &NativeTools::new());
+        let choices = ContextChoices::new(&config, &NativeTools::new(), "");
         assert_eq!(choices.choices.first(), Some(&MINIMUM_CONTEXT_CHOICE));
         assert_eq!(choices.choices.last(), Some(&1_048_576));
         assert_eq!(choices.effective(None), 1_048_576);

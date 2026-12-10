@@ -1,11 +1,15 @@
+use crate::exit::{CliExit, ExitCode};
 use clap::{Args, Subcommand};
 use quip_runtime::{
-    MAX_SETTINGS_BYTES, MAX_SYSTEM_PROMPT_BYTES, RuntimePaths, Settings, SettingsSnapshot,
-    SettingsStamp, SettingsStore,
+    AppliedState, Client, MAX_SETTINGS_BYTES, MAX_SYSTEM_PROMPT_BYTES, RuntimePaths, Settings,
+    SettingsSnapshot, SettingsStamp, SettingsStore, applied_state, lifecycle_status,
+    settings::apply::{APPLY_CLASSES, activation, changes},
 };
+use quip_types::LifecycleStatus;
 use std::{
     io::{IsTerminal, Write},
     path::PathBuf,
+    time::Duration,
 };
 use tokio::io::AsyncReadExt;
 
@@ -24,6 +28,24 @@ pub enum SettingsAction {
     Edit(Edit),
     /// Replace a TOML document or update the custom system prompt.
     Update(Update),
+    /// Set one setting by its dotted path, such as `ui.tui_mode regular`.
+    Set(SetSetting),
+    /// Report whether the running daemon has applied the saved settings.
+    Apply,
+}
+
+#[derive(Args)]
+pub struct SetSetting {
+    /// A dotted TOML key. Quote a key that contains a dot: 'thinking.models."qwen3.5"'.
+    path: String,
+    /// A TOML literal, such as false, 5 or "text"; anything else is text.
+    #[arg(required_unless_present = "unset", allow_hyphen_values = true)]
+    value: Option<String>,
+    /// Remove the setting, which returns it to its default.
+    #[arg(long, conflicts_with = "value")]
+    unset: bool,
+    #[command(flatten)]
+    expected: Expected,
 }
 
 #[derive(Args)]
@@ -99,17 +121,28 @@ pub async fn run(paths: RuntimePaths, action: SettingsAction) -> Result<()> {
             } else {
                 Settings::default()
             };
-            receipt(store.initialize(settings)?)?;
+            receipt(&Settings::default(), &store.initialize(settings)?)?;
         }
         SettingsAction::Show { json } => {
             let snapshot = store.load()?;
             if json {
                 let applied = store.load_applied(&paths.state)?;
+                let live = inspect(&paths).await.map(|status| {
+                    serde_json::json!({
+                        "applied": applied_state(Some(&snapshot.stamp), applied.as_ref(), &status),
+                        "settings": status.settings,
+                    })
+                });
+                let classes: Vec<_> = APPLY_CLASSES
+                    .iter()
+                    .map(|(path, class)| serde_json::json!({"path": path, "class": class}))
+                    .collect();
                 write_json(serde_json::json!({
                     "desired_stamp": snapshot.stamp,
                     "settings": snapshot.settings,
                     "applied_record": applied,
-                    "apply_mode": "on_daemon_start",
+                    "apply_classes": classes,
+                    "live": live,
                 }))?;
             } else {
                 std::io::stdout().write_all(snapshot.toml.as_bytes())?;
@@ -120,7 +153,7 @@ pub async fn run(paths: RuntimePaths, action: SettingsAction) -> Result<()> {
             let current = store.load()?;
             let expected = options.expected.check(&current.stamp)?;
             let updated = if options.system_prompt_stdin {
-                let mut settings = current.settings;
+                let mut settings = current.settings.clone();
                 settings.system_prompt =
                     read_text(tokio::io::stdin(), MAX_SYSTEM_PROMPT_BYTES, "system prompt").await?;
                 store.update(&expected, settings)?
@@ -128,8 +161,18 @@ pub async fn run(paths: RuntimePaths, action: SettingsAction) -> Result<()> {
                 let document = read_document(options.file).await?;
                 store.update_document(&expected, &document)?
             };
-            receipt(updated)?;
+            receipt(&current.settings, &updated)?;
         }
+        SettingsAction::Set(options) => {
+            let current = store.load()?;
+            let expected = options.expected.check(&current.stamp)?;
+            let value = (!options.unset)
+                .then_some(options.value.as_deref())
+                .flatten();
+            let updated = store.set(&expected, &options.path, value)?;
+            receipt(&current.settings, &updated)?;
+        }
+        SettingsAction::Apply => apply(&paths, &store).await?,
         SettingsAction::Edit(options) => {
             if !options.stdin
                 && (!std::io::stdin().is_terminal() || !std::io::stdout().is_terminal())
@@ -143,17 +186,81 @@ pub async fn run(paths: RuntimePaths, action: SettingsAction) -> Result<()> {
             } else {
                 edit_document(&current.toml, options.editor).await?
             };
-            receipt(store.update_document(&expected, &document)?)?;
+            receipt(
+                &current.settings,
+                &store.update_document(&expected, &document)?,
+            )?;
         }
     }
     Ok(())
 }
 
-fn receipt(snapshot: SettingsSnapshot) -> Result<()> {
+/// `activation` is when the slowest change applies, or `none`.
+fn receipt(before: &Settings, snapshot: &SettingsSnapshot) -> Result<()> {
+    let changes = changes(before, &snapshot.settings)?;
     write_json(serde_json::json!({
         "desired_stamp": snapshot.stamp,
-        "activation": "next_daemon_start",
+        "activation": activation(&changes),
+        "changes": changes,
     }))
+}
+
+/// The running daemon's lifecycle status, or `None` when no daemon answers
+/// within two seconds.
+async fn inspect(paths: &RuntimePaths) -> Option<LifecycleStatus> {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        let mut client = Client::connect(paths).await.ok()?;
+        lifecycle_status(&mut client).await.ok()
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+/// An inspection makes the daemon read the saved file, so settings that do
+/// not need a restart are in effect when this reports them applied.
+async fn apply(paths: &RuntimePaths, store: &SettingsStore) -> Result<()> {
+    let mut snapshot = store.load()?;
+    let mut status = inspect(paths).await.ok_or_else(|| {
+        CliExit::new(
+            ExitCode::Unreachable,
+            "no daemon answered at the selected state directory; it reads the saved settings when it starts",
+        )
+    })?;
+    let mut state = applied_state(
+        Some(&snapshot.stamp),
+        store.load_applied(&paths.state)?.as_ref(),
+        &status,
+    );
+    // The file can change between reading it and the inspection. Compare
+    // once more with what the daemon read.
+    if state == AppliedState::Pending && status.settings.is_some() {
+        snapshot = store.load()?;
+        status = inspect(paths).await.unwrap_or(status);
+        state = applied_state(
+            Some(&snapshot.stamp),
+            store.load_applied(&paths.state)?.as_ref(),
+            &status,
+        );
+    }
+    write_json(serde_json::json!({
+        "desired_stamp": snapshot.stamp,
+        "applied": state,
+        "live": status.settings,
+    }))?;
+    let message = match &state {
+        AppliedState::Started | AppliedState::AppliedLive => return Ok(()),
+        AppliedState::RestartRequired { paths } => format!(
+            "saved changes to {} take effect at the next daemon start; run `quip daemon restart` or restart the foreground daemon",
+            paths.join(", ")
+        ),
+        AppliedState::Overrides => "the daemon runs with command-line overrides; restart it without them to apply the saved settings".into(),
+        AppliedState::Invalid { error } => format!(
+            "the daemon cannot read the saved settings and keeps its last valid ones: {error}"
+        ),
+        AppliedState::Pending | AppliedState::Unrecorded => "the daemon has not applied the saved settings; restart it to apply them".into(),
+    };
+    Err(CliExit::new(ExitCode::Blocked, message).into())
 }
 
 fn write_json(value: serde_json::Value) -> Result<()> {

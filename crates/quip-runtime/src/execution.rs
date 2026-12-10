@@ -233,8 +233,17 @@ struct PreparedExecution {
     ephemeral: Option<Arc<EphemeralChat>>,
     tool_context: ToolContext,
     skill_paths: Option<SkillPaths>,
+    turn: TurnSettings,
     root_session: bool,
     child: Option<AgentRecord>,
+}
+
+/// The settings one run reads when it starts. A running turn keeps them.
+struct TurnSettings {
+    /// Changes whenever the values below change.
+    generation: u64,
+    custom_system_prompt: String,
+    skill_settings: SkillSettings,
 }
 
 pub(crate) struct Supervisor {
@@ -246,7 +255,12 @@ pub(crate) struct Supervisor {
     blobs: Arc<BlobStore>,
     admission: Arc<Semaphore>,
     preparation_admission: Arc<Semaphore>,
-    context_choices: chat_models::ContextChoices,
+    /// Saved settings read at each turn start. Without them the turn
+    /// settings stay those in `config`.
+    live_settings: Option<Arc<crate::settings::LiveSettings>>,
+    /// Rebuilt when the turn settings' generation changes, because the custom
+    /// prompt counts toward the smallest usable ceiling.
+    context_choices: std::sync::Mutex<Option<(u64, chat_models::ContextChoices)>>,
     browsers: Option<Browsers>,
     mcp: McpServers,
     extensions: Extensions,
@@ -272,6 +286,7 @@ impl Supervisor {
         config: ExecutionConfig,
         paths: &RuntimePaths,
         journal: JournalHandle,
+        live_settings: Option<Arc<crate::settings::LiveSettings>>,
     ) -> Result<Self> {
         config.validate()?;
         let blobs = Arc::new(
@@ -294,7 +309,8 @@ impl Supervisor {
             stopping: false,
             admission: Arc::new(Semaphore::new(config.inference_slots)),
             preparation_admission: Arc::new(Semaphore::new(4)),
-            context_choices: chat_models::ContextChoices::new(&config, &NativeTools::new()),
+            live_settings,
+            context_choices: std::sync::Mutex::new(None),
             browsers: config
                 .lightpanda
                 .clone()
@@ -700,6 +716,24 @@ impl Supervisor {
         Ok(ServerResult::Command(Box::new(execution.outcome)))
     }
 
+    fn turn_settings(&self) -> TurnSettings {
+        match &self.live_settings {
+            Some(live) => {
+                let hot = live.current();
+                TurnSettings {
+                    generation: hot.generation,
+                    custom_system_prompt: hot.custom_system_prompt.clone(),
+                    skill_settings: hot.skills.skill_settings(),
+                }
+            }
+            None => TurnSettings {
+                generation: 0,
+                custom_system_prompt: self.config.custom_system_prompt.clone(),
+                skill_settings: self.config.skill_settings.clone(),
+            },
+        }
+    }
+
     fn prepare_execution(
         &self,
         session: Session,
@@ -729,7 +763,8 @@ impl Supervisor {
                 )
             }
         };
-        let skill_paths = if self.config.skill_settings.enabled {
+        let turn = self.turn_settings();
+        let skill_paths = if turn.skill_settings.enabled {
             match &self.config.skill_paths {
                 Some(paths) => Some(paths.clone()),
                 None => SkillPaths::from_environment_snapshot(&environment)
@@ -765,6 +800,7 @@ impl Supervisor {
             ephemeral,
             tool_context,
             skill_paths,
+            turn,
             root_session: session.parent_id.is_none(),
             child: None,
         })
@@ -791,6 +827,7 @@ impl Supervisor {
             ephemeral,
             tool_context,
             skill_paths,
+            turn,
             root_session,
             child,
         } = prepared;
@@ -855,13 +892,13 @@ impl Supervisor {
             blobs: blobs.clone(),
             admission: self.admission.clone(),
             inference_gate: None,
-            inference_router: Some(Arc::new(self.chat_inference(journal))),
+            inference_router: Some(Arc::new(self.chat_inference_for(journal, &turn))),
             private: ephemeral.is_some(),
             tool_context,
             policy: self.config.policy,
             request_options: self.config.request_options.clone(),
             base_system_prompt,
-            custom_system_prompt: self.config.custom_system_prompt.clone(),
+            custom_system_prompt: turn.custom_system_prompt,
             observer: Some(previews.begin(lease)),
             skill_catalog: None,
             permissions: Some(permissions),
@@ -877,7 +914,7 @@ impl Supervisor {
             retry_policy: None,
             retry_clock: None,
         };
-        let settings = self.config.skill_settings.clone();
+        let settings = turn.skill_settings;
         let limits = self.config.skill_limits.clone();
         let preparation_admission = self.preparation_admission.clone();
         let cancellation = Cancellation::new();

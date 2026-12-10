@@ -1,0 +1,279 @@
+//! The saved settings a running daemon reads after it starts.
+//!
+//! A daemon fixes the settings it reads only at startup. It reads the custom
+//! prompt and skill settings again whenever a turn starts, through
+//! [`LiveSettings::current`]. Each read costs one `fstat` while the file is
+//! unchanged.
+
+use super::{
+    Settings, SettingsError, SettingsSnapshot, SettingsStamp, SettingsStore, SkillPreferences,
+    apply::restart_pending,
+};
+use quip_types::LiveSettingsStatus;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+/// What a daemon was started from. Restart reports compare saved settings
+/// with `captured`, so command-line overrides never look like pending
+/// changes.
+pub struct SettingsBaseline {
+    store: SettingsStore,
+    captured: Option<SettingsSnapshot>,
+    effective: Settings,
+}
+
+impl SettingsBaseline {
+    /// `captured` is the snapshot the daemon loaded, if a file existed, and
+    /// `effective` the settings it runs with, including overrides. Overrides
+    /// change only `[execution]`, so the turn settings come from `effective`.
+    pub fn new(
+        store: SettingsStore,
+        captured: Option<SettingsSnapshot>,
+        effective: Settings,
+    ) -> Self {
+        Self {
+            store,
+            captured,
+            effective,
+        }
+    }
+}
+
+/// The settings one turn reads when it starts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HotSettings {
+    /// Increases only when a value below changes.
+    pub generation: u64,
+    /// The newest valid saved revision these values came from.
+    pub stamp: Option<SettingsStamp>,
+    pub custom_system_prompt: String,
+    pub skills: SkillPreferences,
+}
+
+pub struct LiveSettings {
+    store: SettingsStore,
+    structural: Option<SettingsStamp>,
+    /// The saved settings at startup, or the defaults without a file.
+    baseline: Settings,
+    state: Mutex<LiveState>,
+}
+
+struct LiveState {
+    current: Arc<HotSettings>,
+    /// A settings file has been read. Its removal afterwards is an error.
+    loaded: bool,
+    seen: Option<SettingsStamp>,
+    restart_pending: Vec<String>,
+    error: Option<String>,
+}
+
+impl LiveSettings {
+    pub fn new(baseline: SettingsBaseline) -> Self {
+        let SettingsBaseline {
+            store,
+            captured,
+            effective,
+        } = baseline;
+        let structural = captured.as_ref().map(|snapshot| snapshot.stamp.clone());
+        let current = HotSettings {
+            generation: 0,
+            stamp: structural.clone(),
+            custom_system_prompt: effective.system_prompt,
+            skills: effective.skills,
+        };
+        Self {
+            store,
+            state: Mutex::new(LiveState {
+                current: Arc::new(current),
+                loaded: captured.is_some(),
+                seen: structural.clone(),
+                restart_pending: Vec::new(),
+                error: None,
+            }),
+            structural,
+            baseline: captured
+                .map(|snapshot| snapshot.settings)
+                .unwrap_or_default(),
+        }
+    }
+
+    /// The values a turn starting now uses. Invalid or removed settings keep
+    /// the last valid values.
+    pub fn current(&self) -> Arc<HotSettings> {
+        Arc::clone(&self.refresh().current)
+    }
+
+    /// Both applied revisions, as an inspection reports them.
+    pub fn status(&self) -> LiveSettingsStatus {
+        let state = self.refresh();
+        LiveSettingsStatus {
+            structural: self.structural.as_ref().map(SettingsStamp::to_revision),
+            hot: state.current.stamp.as_ref().map(SettingsStamp::to_revision),
+            restart_pending: state.restart_pending.clone(),
+            error: state.error.clone(),
+        }
+    }
+
+    fn refresh(&self) -> MutexGuard<'_, LiveState> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        match self.store.load_cached() {
+            Ok(snapshot) => state.observe(&self.baseline, &snapshot),
+            // Before any file exists the daemon runs on its startup values.
+            Err(SettingsError::Missing) if !state.loaded => state.error = None,
+            Err(SettingsError::Missing) => {
+                state.error = Some(
+                    "the settings file was removed; the daemon keeps its last valid settings"
+                        .into(),
+                );
+            }
+            Err(error) => state.error = Some(error.to_string()),
+        }
+        state
+    }
+}
+
+impl LiveState {
+    fn observe(&mut self, baseline: &Settings, snapshot: &SettingsSnapshot) {
+        self.loaded = true;
+        if self.seen.as_ref() != Some(&snapshot.stamp) {
+            match restart_pending(baseline, &snapshot.settings) {
+                Ok(paths) => self.restart_pending = paths,
+                Err(error) => {
+                    self.error = Some(error.to_string());
+                    return;
+                }
+            }
+            let settings = &snapshot.settings;
+            let changed = settings.system_prompt != self.current.custom_system_prompt
+                || settings.skills != self.current.skills;
+            self.current = Arc::new(HotSettings {
+                generation: self.current.generation + u64::from(changed),
+                stamp: Some(snapshot.stamp.clone()),
+                custom_system_prompt: settings.system_prompt.clone(),
+                skills: settings.skills.clone(),
+            });
+            self.seen = Some(snapshot.stamp.clone());
+        }
+        self.error = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn store() -> (tempfile::TempDir, SettingsStore) {
+        let root = tempfile::tempdir().unwrap();
+        let store = SettingsStore::open(root.path().join("config")).unwrap();
+        (root, store)
+    }
+
+    fn started(store: &SettingsStore) -> LiveSettings {
+        let captured = store.load().ok();
+        let effective = captured
+            .as_ref()
+            .map(|snapshot| snapshot.settings.clone())
+            .unwrap_or_default();
+        LiveSettings::new(SettingsBaseline::new(store.clone(), captured, effective))
+    }
+
+    #[test]
+    fn hot_values_follow_saves_and_restart_paths_compare_with_startup() {
+        let (_root, store) = store();
+        let first = store
+            .initialize(Settings {
+                system_prompt: "before".into(),
+                ..Settings::default()
+            })
+            .unwrap();
+        let live = started(&store);
+        let initial = live.current();
+        assert_eq!(initial.generation, 0);
+        assert_eq!(initial.stamp, Some(first.stamp.clone()));
+        assert_eq!(live.status().hot, live.status().structural);
+
+        let mut settings = first.settings.clone();
+        settings.system_prompt = "after".into();
+        settings.skills.codex = false;
+        let second = store.update(&first.stamp, settings.clone()).unwrap();
+        let hot = live.current();
+        assert_eq!(hot.generation, 1);
+        assert_eq!(hot.custom_system_prompt, "after");
+        assert!(!hot.skills.codex);
+        let status = live.status();
+        assert_eq!(status.hot, Some(second.stamp.to_revision()));
+        assert_eq!(status.structural, Some(first.stamp.to_revision()));
+        assert!(status.restart_pending.is_empty());
+
+        // A change nothing in a turn reads moves the stamp, not the generation.
+        settings.lightpanda_idle_timeout_seconds = 5;
+        let third = store.update(&second.stamp, settings.clone()).unwrap();
+        let hot = live.current();
+        assert_eq!(hot.generation, 1);
+        assert_eq!(hot.stamp, Some(third.stamp.clone()));
+        assert_eq!(
+            live.status().restart_pending,
+            ["lightpanda_idle_timeout_seconds"]
+        );
+
+        // Returning to the startup value clears the pending restart.
+        settings.lightpanda_idle_timeout_seconds = first.settings.lightpanda_idle_timeout_seconds;
+        store.update(&third.stamp, settings).unwrap();
+        assert!(live.status().restart_pending.is_empty());
+    }
+
+    #[test]
+    fn invalid_or_removed_settings_keep_the_last_valid_values() {
+        let (_root, store) = store();
+        let first = store
+            .initialize(Settings {
+                system_prompt: "kept".into(),
+                ..Settings::default()
+            })
+            .unwrap();
+        let live = started(&store);
+        let path = first.origin.join("settings.toml");
+        std::fs::write(&path, "schema_version = 1\nrevision = 1\n[unknown]\n").unwrap();
+        let status = live.status();
+        assert!(status.error.as_deref().unwrap().contains("unknown"));
+        assert_eq!(status.hot, Some(first.stamp.to_revision()));
+        assert_eq!(live.current().custom_system_prompt, "kept");
+
+        std::fs::write(&path, &first.toml).unwrap();
+        assert_eq!(live.status().error, None);
+
+        std::fs::remove_file(&path).unwrap();
+        let status = live.status();
+        assert!(status.error.as_deref().unwrap().contains("removed"));
+        assert_eq!(live.current().custom_system_prompt, "kept");
+    }
+
+    #[test]
+    fn a_daemon_started_without_a_file_uses_its_startup_values_until_one_appears() {
+        let (_root, store) = store();
+        let live = LiveSettings::new(SettingsBaseline::new(
+            store.clone(),
+            None,
+            Settings {
+                system_prompt: "startup".into(),
+                ..Settings::default()
+            },
+        ));
+        assert_eq!(live.current().custom_system_prompt, "startup");
+        let status = live.status();
+        assert_eq!(
+            (status.structural, status.hot, status.error),
+            (None, None, None)
+        );
+
+        let created = store
+            .initialize(Settings {
+                system_prompt: "saved".into(),
+                ..Settings::default()
+            })
+            .unwrap();
+        let hot = live.current();
+        assert_eq!(hot.custom_system_prompt, "saved");
+        assert_eq!(hot.stamp, Some(created.stamp));
+        assert_eq!(hot.generation, 1);
+    }
+}
