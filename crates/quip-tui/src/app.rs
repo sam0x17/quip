@@ -2962,6 +2962,7 @@ mod tests {
                 path: "/project/.pi/prompts/review.md".into(),
             }],
             diagnostics: vec!["fixture warning".into()],
+            ..Default::default()
         };
         app.update(Update::Resources {
             session_id: id,

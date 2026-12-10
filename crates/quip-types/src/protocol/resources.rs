@@ -1,0 +1,95 @@
+//! A chat's loaded resources, as the terminal's startup listing shows them.
+//!
+//! Fields after the first three are optional on the wire, so clients and
+//! daemons that predate them still read each other's inventories.
+
+use serde::{Deserialize, Serialize};
+
+/// Longest skill description an inventory carries: one line.
+pub const MAX_SKILL_DESCRIPTION_BYTES: usize = 1024;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResourceInventory {
+    pub instructions: Vec<String>,
+    pub templates: Vec<PromptTemplateInfo>,
+    /// Context and prompt warnings as `<path>: <message>`. Still filled for
+    /// clients that predate the structured lists below.
+    pub diagnostics: Vec<String>,
+    /// The `[Prompt conflicts]` section.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prompt_diagnostics: Vec<ResourceDiagnostic>,
+    /// Context file warnings, in Quip's own `[Resource diagnostics]` section.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub context_diagnostics: Vec<ResourceDiagnostic>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skills: Vec<SkillInfo>,
+    /// The `[Skill warnings]` section.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skill_diagnostics: Vec<ResourceDiagnostic>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extensions: Vec<ExtensionInfo>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromptTemplateInfo {
+    pub name: String,
+    pub description: String,
+    pub argument_hint: Option<String>,
+    pub path: String,
+}
+
+/// Pi's three listing groups. Entries from global settings are `user`;
+/// `path` is for paths given on the command line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResourceScope {
+    Project,
+    User,
+    Path,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillInfo {
+    pub name: String,
+    /// One line, at most [`MAX_SKILL_DESCRIPTION_BYTES`].
+    pub description: String,
+    /// Lossy display of the canonical `SKILL.md` path.
+    pub path: String,
+    pub scope: ResourceScope,
+    /// `plugin:<name>` for a Claude plugin skill, drawn like a Pi package group.
+    pub package: Option<String>,
+    /// False when the skill sets `disable-model-invocation`.
+    pub model_invocable: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiagnosticSeverity {
+    Warning,
+    Error,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResourceDiagnostic {
+    pub severity: DiagnosticSeverity,
+    pub path: Option<String>,
+    pub message: String,
+    /// Set for a name collision, so the client can draw Pi's ✓/✗ group.
+    pub collision: Option<ResourceCollision>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResourceCollision {
+    pub name: String,
+    pub winner_path: String,
+    pub loser_path: String,
+}
+
+/// A native extension that may launch in the chat.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExtensionInfo {
+    pub name: String,
+    /// Lossy display of the executable path.
+    pub path: String,
+    pub scope: ResourceScope,
+}

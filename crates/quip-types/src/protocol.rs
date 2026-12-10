@@ -2,6 +2,9 @@ use crate::*;
 use serde::{Deserialize, Serialize};
 
 mod prompt_text;
+mod resources;
+
+pub use resources::*;
 
 /// Includes the terminating newline. Large tool output belongs in blob storage.
 pub const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
@@ -20,21 +23,6 @@ pub const MAX_COMPACTION_INSTRUCTIONS_BYTES: usize = 8192;
 pub struct SessionCursor {
     pub updated_at: TimestampMs,
     pub id: SessionId,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ResourceInventory {
-    pub instructions: Vec<String>,
-    pub templates: Vec<PromptTemplateInfo>,
-    pub diagnostics: Vec<String>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PromptTemplateInfo {
-    pub name: String,
-    pub description: String,
-    pub argument_hint: Option<String>,
-    pub path: String,
 }
 
 /// Active inference settings safe to display in terminal clients.
