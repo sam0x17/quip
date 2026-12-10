@@ -25,7 +25,7 @@ use quip_external_config::{
     guidance::{CODEX_NEEDS_CODEX_LOGIN, CODEX_SUBSCRIPTION_GATEWAY},
     spawn::{codex_version, find_program},
 };
-use quip_models::external::http::ResponsesEndpoint;
+use quip_models::external::http::{HttpPlan, ResponsesEndpoint};
 use quip_models::wire::{
     anthropic::Reachability,
     responses::{ResponsesProvider, ResponsesSettings},
@@ -336,10 +336,11 @@ impl CodexReport {
             return report;
         };
         let wire = first.row.display_id.clone().unwrap_or_default();
-        match ResponsesProvider::new(
-            ResponsesEndpoint::from_codex(*endpoint),
-            ResponsesSettings::new(wire),
-        ) {
+        // A credential command runs before the probe's deadline starts, so
+        // one that takes long says so on stderr (EP §4.2.5).
+        let plan = HttpPlan::responses(ResponsesEndpoint::from_codex(*endpoint))
+            .with_wait_notice(super::command_wait_notice());
+        match ResponsesProvider::from_plan(plan, ResponsesSettings::new(wire)) {
             Ok(client) => report.client = Some(client),
             Err(error) => {
                 report.verdict = CodexVerdict::Unsupported;

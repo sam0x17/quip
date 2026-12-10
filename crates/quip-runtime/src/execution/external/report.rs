@@ -22,6 +22,7 @@ use quip_external_config::{
     guidance::CLAUDE_SUBSCRIPTION_GATEWAY,
     spawn::{claude_version, find_program},
 };
+use quip_models::external::http::HttpPlan;
 use quip_models::wire::anthropic::{AnthropicProvider, AnthropicSettings, Reachability};
 use quip_types::{Billing, ChatModel, CredentialSlot, ProviderState};
 use std::path::{Path, PathBuf};
@@ -339,7 +340,20 @@ impl ClaudeReport {
         if let Some(first) = listed.first() {
             let base =
                 AnthropicSettings::new(first.external().wire_model.clone(), first.traits.clone());
-            match AnthropicProvider::new(*endpoint, base) {
+            let credentials::ClaudeEndpoint {
+                base_url,
+                auth,
+                headers,
+                betas,
+                transport,
+                ..
+            } = *endpoint;
+            // A credential command runs before the probe's deadline starts,
+            // so one that takes long says so on stderr instead of leaving the
+            // check silent (EP §4.2.5).
+            let plan = HttpPlan::claude(base_url, auth, headers, transport)
+                .with_wait_notice(super::command_wait_notice());
+            match AnthropicProvider::from_plan(plan, betas, base) {
                 Ok(provider) => report.provider = Some(provider),
                 Err(error) => {
                     report.verdict = ClaudeVerdict::Unsupported;

@@ -1537,7 +1537,10 @@ max_concurrent_requests = 4
   `.` or relative entries, no standard input and its own process group,
   which the timeout kills whole: 60 seconds for a helper, 30 for `ant`. A
   helper still running after 10 seconds writes "quip: waiting for
-  apiKeyHelper in user settings to print a credential" to the daemon log.
+  apiKeyHelper in user settings to print a credential" to the daemon log, or
+  to standard error in `quip provider check` and the doctor. A command runs
+  before a request's deadline starts, so a slow one is never reported as the
+  host not answering, and one past its own timeout fails as that command.
   The trimmed standard output, at most 64 KiB, is the credential and stays
   in memory. It is reused for 5 minutes (a helper's
   `CLAUDE_CODE_API_KEY_HELPER_TTL_MS` overrides that) or until a JWT's `exp`;

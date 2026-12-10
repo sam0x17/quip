@@ -523,6 +523,44 @@ fn provider_show_and_check_put_a_claude_ai_login_ahead_of_a_profile_on_disk() {
     );
 }
 
+/// A credential command runs before the reachability check's deadline
+/// starts, so a slow helper is no timeout, and after 10 seconds the check
+/// says on stderr what it is waiting for (EP §4.2.5).
+#[test]
+fn provider_check_waits_for_a_slow_helper_and_says_so() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let fake = runtime.block_on(FakeAnthropic::start());
+    let fixture = Providers::new(ProviderEnabled::Auto);
+    std::fs::write(
+        fixture.home.join(".claude/settings.json"),
+        json!({
+            "apiKeyHelper": format!("sleep 11; echo {TOKEN}"),
+            "env": { "ANTHROPIC_BASE_URL": fake.base_url() },
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fake.push(Scripted::json(200, json!({ "data": [] })));
+    let check = fixture.run(&["provider", "check", "claude"], &[]);
+    assert_eq!(check.status.code(), Some(0), "{check:?}");
+    assert_no_secret(&check);
+    assert!(
+        stdout(&check).contains("[ok] providers.claude.reachable  GET /v1/models 200"),
+        "{}",
+        stdout(&check)
+    );
+    let stderr = String::from_utf8_lossy(&check.stderr);
+    assert!(
+        stderr.contains("quip: waiting for apiKeyHelper in user settings to print a credential"),
+        "{stderr}"
+    );
+    assert_eq!(
+        fake.requests()[0].header("x-api-key"),
+        Some(TOKEN),
+        "the helper's value is sent"
+    );
+}
+
 /// A gateway whose answer carries Claude subscription rate-limit headers
 /// gets EP §4.1.7's notice, and nothing is refused (§19 D1).
 #[test]
