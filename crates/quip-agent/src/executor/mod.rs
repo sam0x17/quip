@@ -814,20 +814,19 @@ impl Executor {
                     (None, failure)
                 }
             };
-            // Decide first, so the failed attempt records the retry it caused.
             let decision = decide(self.sample_retry_policy(), &retry, &failure.error);
-            if let Some(partial) = partial {
-                self.persist_partial(
-                    lease,
-                    &mut loaded.branch,
-                    &partial,
-                    &failure.reason,
-                    Some(attempt_failure(&failure.error, decision.retry_attempt())),
-                )
-                .await?;
-            }
             let (attempt, max_attempts, delay_ms) = match decision {
                 Decision::Final { max_attempts } => {
+                    if let Some(partial) = &partial {
+                        self.persist_partial(
+                            lease,
+                            &mut loaded.branch,
+                            partial,
+                            &failure.reason,
+                            Some(attempt_failure(&failure.error, None)),
+                        )
+                        .await?;
+                    }
                     return self
                         .fail_request(lease, &retry, max_attempts, failure)
                         .await;
@@ -844,17 +843,32 @@ impl Executor {
                 prior_tools.pending.is_empty(),
                 "a model retry must not follow accepted tool calls"
             );
+            // Journal the schedule first, so the failed attempt names only a
+            // retry that the journal accepted.
+            let scheduled = self
+                .schedule_retry(lease, (attempt, max_attempts, delay_ms), &failure)
+                .await;
+            if let Some(partial) = &partial {
+                let retry_attempt = matches!(scheduled, Ok(None)).then_some(attempt);
+                self.persist_partial(
+                    lease,
+                    &mut loaded.branch,
+                    partial,
+                    &failure.reason,
+                    Some(attempt_failure(&failure.error, retry_attempt)),
+                )
+                .await?;
+            }
+            // The failed attempt is durable history now; never draw it twice.
+            progress.clear_stream();
+            if let Some(refusal) = scheduled? {
+                return refusal.stop(self, lease).await;
+            }
             let revoked = revoked.cloned();
             // Release the engine assignment for the backoff.
             drop(route);
             if let Some(outcome) = self
-                .back_off(
-                    lease,
-                    (attempt, max_attempts, delay_ms),
-                    &failure,
-                    (&cancellation, revoked),
-                    progress,
-                )
+                .back_off(lease, delay_ms, (&cancellation, revoked), progress)
                 .await?
             {
                 return Ok(outcome);

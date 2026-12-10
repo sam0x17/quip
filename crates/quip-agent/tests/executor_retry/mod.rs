@@ -596,6 +596,36 @@ async fn cancelling_or_pausing_during_the_backoff_sends_no_retry() {
 }
 
 #[tokio::test]
+async fn a_schedule_refused_by_a_pause_records_no_retry_on_the_attempt() {
+    let server = FakeServer::start(vec![unavailable()]).await;
+    let mut fixture = Fixture::new(server.endpoint.clone());
+    let clock = Arc::new(TestClock::default());
+    enable_retry(&mut fixture, clock.clone());
+    *fixture.journal.before_retry_schedule.lock().unwrap() = Some(Box::new(|store, lease| {
+        store
+            .execute(
+                &CommandRequest::new(Command::RequestRunPause { lease }),
+                1_000,
+            )
+            .unwrap();
+    }));
+    assert_eq!(
+        run(&fixture, Cancellation::new()).await,
+        TurnOutcome::Paused {
+            reason: "user requested pause".into()
+        }
+    );
+    assert!(clock.delays().is_empty());
+    assert_eq!(
+        failures(&fixture),
+        [Some((Some(TransientCause::ServerError), None))],
+        "the attempt must not name a retry the journal refused"
+    );
+    assert_eq!(fixture.saved_run().model_retry, None);
+    assert_eq!(server.finish().await.len(), 1);
+}
+
+#[tokio::test]
 async fn a_transient_token_count_failure_uses_the_same_budget() {
     let server = FakeServer::start(vec![
         unavailable(),

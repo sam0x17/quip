@@ -56,7 +56,11 @@ struct MemoryJournal {
     pause_before_start: AtomicBool,
     pause_before_completion: AtomicBool,
     expected_custom_prompt_before_tool: Mutex<Option<String>>,
+    /// Runs once on the store just before the next retry schedule commits.
+    before_retry_schedule: Mutex<Option<StoreHook>>,
 }
+
+type StoreHook = Box<dyn FnOnce(&mut Store, RunLease) + Send>;
 
 impl Journal for MemoryJournal {
     fn advance_input(
@@ -129,6 +133,14 @@ impl Journal for MemoryJournal {
                     &CommandRequest::new(Command::RequestRunPause { lease }),
                     1_000,
                 )?;
+            }
+            if let Command::RecordModelRetry {
+                lease,
+                update: ModelRetryUpdate::Schedule { .. },
+            } = &request.command
+                && let Some(hook) = self.before_retry_schedule.lock().unwrap().take()
+            {
+                hook(&mut store, *lease);
             }
             if let Command::AppendNode {
                 session_id,
@@ -412,6 +424,7 @@ impl Fixture {
             pause_before_start: AtomicBool::new(false),
             pause_before_completion: AtomicBool::new(false),
             expected_custom_prompt_before_tool: Mutex::new(None),
+            before_retry_schedule: Mutex::new(None),
         });
         let executor = Executor {
             journal: journal.clone(),

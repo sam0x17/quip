@@ -2,10 +2,11 @@
 //!
 //! Only the failed model request is retried, never a response whose tool calls
 //! were accepted. Before the backoff the executor releases its inference
-//! permit, gate lease and engine route, keeps the failed attempt as
-//! non-executable history and journals the schedule. After the wait it
-//! re-enters normal dispatch: it routes again, queues behind other work and
-//! rechecks the host before the retried request.
+//! permit, gate lease and engine route, journals the schedule, and then keeps
+//! the failed attempt as non-executable history that names the retry only if
+//! the journal accepted it. After the wait it re-enters normal dispatch: it
+//! routes again, queues behind other work and rechecks the host before the
+//! retried request.
 
 use super::*;
 use std::time::Duration;
@@ -98,16 +99,6 @@ pub(super) enum Decision {
     },
 }
 
-impl Decision {
-    /// The retry this failure schedules, recorded on its failed attempt.
-    pub(super) fn retry_attempt(self) -> Option<u32> {
-        match self {
-            Self::Retry { attempt, .. } => Some(attempt),
-            Self::Final { .. } => None,
-        }
-    }
-}
-
 /// Retry a transient failure while the sampled policy allows another attempt.
 pub(super) fn decide(policy: RetryPolicy, request: &RequestRetry, error: &ModelError) -> Decision {
     let max_attempts = policy.ceiling();
@@ -136,36 +127,49 @@ impl Executor {
             .map_or(RetryPolicy::DISABLED, |sample| sample())
     }
 
-    /// Journal the backoff, wait for it without an inference permit, gate lease
-    /// or engine route, and journal the retried request. `None` means dispatch
-    /// continues. A withdrawn engine generation ends the wait early; dispatch
-    /// then routes again and blocks only if no engine is available.
-    pub(super) async fn back_off(
+    /// Journal the backoff. The caller keeps the failed attempt afterwards, so
+    /// the attempt names only a retry the journal accepted. `Some` is a
+    /// refusal the run stops for; any other refusal is an error.
+    pub(super) async fn schedule_retry(
         &self,
         lease: RunLease,
         (attempt, max_attempts, delay_ms): (u32, u32, u64),
         failure: &ModelFailure,
-        (cancellation, revoked): (&Cancellation, Option<Cancellation>),
-        progress: &mut Progress,
-    ) -> Result<Option<TurnOutcome>, ExecutorError> {
+    ) -> Result<Option<Refusal>, ExecutorError> {
         let Some(cause) = failure.error.transient else {
             return Err(ExecutorError::Invariant(
                 "only a transient model failure can be retried".into(),
             ));
         };
-        // The failed attempt is durable history now; never draw it twice.
-        progress.clear_stream();
-        progress.phase(TurnPhase::WaitingForModel);
-        let schedule = ModelRetryUpdate::Schedule {
+        let update = ModelRetryUpdate::Schedule {
             attempt,
             max_attempts,
             delay_ms,
             cause,
             error: bound_retry_error(&failure.error.message),
         };
-        if let Some(outcome) = self.record_retry(lease, schedule).await? {
-            return Ok(Some(outcome));
+        match self
+            .command(Command::RecordModelRetry { lease, update })
+            .await
+        {
+            Ok(_) => Ok(None),
+            Err(_) if self.pause_pending(lease).await? => Ok(Some(Refusal::Pause)),
+            Err(error) => Err(error),
         }
+    }
+
+    /// Wait out a scheduled backoff without an inference permit, gate lease or
+    /// engine route, and journal the retried request. `None` means dispatch
+    /// continues. A withdrawn engine generation ends the wait early; dispatch
+    /// then routes again and blocks only if no engine is available.
+    pub(super) async fn back_off(
+        &self,
+        lease: RunLease,
+        delay_ms: u64,
+        (cancellation, revoked): (&Cancellation, Option<Cancellation>),
+        progress: &mut Progress,
+    ) -> Result<Option<TurnOutcome>, ExecutorError> {
+        progress.phase(TurnPhase::WaitingForModel);
         let delay = Duration::from_millis(delay_ms);
         let sleep = match &self.retry_clock {
             Some(clock) => clock.sleep(delay),
@@ -180,7 +184,19 @@ impl Executor {
         if cancellation.is_cancelled() {
             return self.pause(lease, RETRY_CANCELLED_REASON).await.map(Some);
         }
-        self.record_retry(lease, ModelRetryUpdate::Begin).await
+        match self
+            .command(Command::RecordModelRetry {
+                lease,
+                update: ModelRetryUpdate::Begin,
+            })
+            .await
+        {
+            Ok(_) => Ok(None),
+            Err(_) if self.pause_pending(lease).await? => {
+                Refusal::Pause.stop(self, lease).await.map(Some)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// Record the final failure of the pending request. A transient one keeps
@@ -215,27 +231,29 @@ impl Executor {
     /// The journal refuses a backoff or a retried request once a pause is
     /// requested, as it refuses `PrepareTool` and `StartTool`. The executor
     /// then pauses, from a running or a waiting run.
-    async fn record_retry(
-        &self,
+    async fn pause_pending(&self, lease: RunLease) -> Result<bool, ExecutorError> {
+        let run = self.journal.get_run(lease.run_id).await?;
+        Ok(run.lease() == lease
+            && matches!(run.state, RunState::Running | RunState::Waiting)
+            && run.pause_requested)
+    }
+}
+
+/// A journal refusal of a retry that stops the run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Refusal {
+    /// A pause request is pending.
+    Pause,
+}
+
+impl Refusal {
+    pub(super) async fn stop(
+        self,
+        executor: &Executor,
         lease: RunLease,
-        update: ModelRetryUpdate,
-    ) -> Result<Option<TurnOutcome>, ExecutorError> {
-        match self
-            .command(Command::RecordModelRetry { lease, update })
-            .await
-        {
-            Ok(_) => Ok(None),
-            Err(error) => {
-                let run = self.journal.get_run(lease.run_id).await?;
-                if run.lease() == lease
-                    && matches!(run.state, RunState::Running | RunState::Waiting)
-                    && run.pause_requested
-                {
-                    self.pause(lease, "user requested pause").await.map(Some)
-                } else {
-                    Err(error)
-                }
-            }
+    ) -> Result<TurnOutcome, ExecutorError> {
+        match self {
+            Self::Pause => executor.pause(lease, "user requested pause").await,
         }
     }
 }
