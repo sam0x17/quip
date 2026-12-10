@@ -41,6 +41,16 @@ fn begin(store: &mut Store, session: &Session) -> Run {
 }
 
 fn prepare(store: &mut Store, run: &Run, call_id: &str, name: &str) -> ToolInvocation {
+    prepare_with(store, run, call_id, name, EffectKind::ReadOnly)
+}
+
+fn prepare_with(
+    store: &mut Store,
+    run: &Run,
+    call_id: &str,
+    name: &str,
+    effect: EffectKind,
+) -> ToolInvocation {
     match execute(
         store,
         Command::PrepareTool {
@@ -49,7 +59,7 @@ fn prepare(store: &mut Store, run: &Run, call_id: &str, name: &str) -> ToolInvoc
             call_id: call_id.into(),
             name: name.into(),
             arguments: json!({"path": "src/lib.rs", "content": "x".repeat(4096)}),
-            effect: EffectKind::ReadOnly,
+            effect,
         },
     ) {
         CommandResult::Tool(tool) => tool,
@@ -641,7 +651,9 @@ fn a_call_whose_outcome_is_unknown_is_uncertain() {
     let mut store = Store::in_memory().unwrap();
     let session = create(&mut store);
     let run = begin(&mut store, &session);
-    let tool = prepare(&mut store, &run, "call-lost", "bash");
+    // A read-only call that a stop interrupts settles as interrupted, since
+    // it has no effect to reconcile; a mutating one's outcome is unknown.
+    let tool = prepare_with(&mut store, &run, "call-lost", "bash", EffectKind::Mutating);
     start(&mut store, &run, &tool);
     let (summaries, _) = store
         .tool_summaries(session.id, &ids(&["call-lost"]))
