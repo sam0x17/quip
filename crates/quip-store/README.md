@@ -83,7 +83,8 @@ which sessions later commits touched. Only committed rows are reported; the
 next commit can reuse the sequence numbers of a transaction that rolled back.
 `read_session_nodes` pages all of one session's nodes, on every branch, in the
 order they were appended through the `nodes_session` index, continuing from the
-last returned node.
+last returned node. `session_node_times` reads when up to a page's worth of one
+session's nodes were appended, without decoding them.
 
 `list_runs` and `list_run_tools` page in ascending ID order with exclusive cursors.
 Their indexes avoid sorting record payloads before the byte limit is applied.

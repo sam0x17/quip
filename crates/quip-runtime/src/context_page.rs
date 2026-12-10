@@ -7,10 +7,11 @@ use crate::{
 };
 use quip_agent::{
     bridge::RequestOptions,
-    executor::{ExecutorError, load_context_with_times},
+    executor::{ExecutorError, load_context},
 };
 use quip_store::{MAX_PAGE_BYTES, StoreError};
 use quip_types::*;
+use std::collections::BTreeMap;
 
 /// Projections a read makes when another commit keeps changing the branch
 /// under it.
@@ -33,12 +34,12 @@ pub(crate) async fn read_context(
     }
     let options = RequestOptions::default();
     let mut attempt = 1;
-    let (loaded, times) = loop {
+    let loaded = loop {
         let session = journal
             .call(move |store| store.get_session(session_id))
             .await
             .map_err(store_error)?;
-        match load_context_with_times(journal, session.active_branch, &options).await {
+        match load_context(journal, session.active_branch, &options).await {
             Ok(loaded) => break loaded,
             // The branch moved between the projection's first and last read.
             Err(ExecutorError::Journal(StoreError::Conflict(_))) if attempt < ATTEMPTS => {
@@ -53,7 +54,7 @@ pub(crate) async fn read_context(
     let projection = loaded.projection;
     let sources: Vec<NodeId> = projection.message_source_ids().collect();
     let total = u32::try_from(projection.messages.len()).unwrap_or(u32::MAX);
-    let mut messages = Vec::new();
+    let mut page = Vec::new();
     let mut bytes = 0;
     for (message, node_id) in projection
         .messages
@@ -63,19 +64,36 @@ pub(crate) async fn read_context(
         .take(limit as usize)
     {
         let size = encoded_len(&message);
-        if !messages.is_empty() && bytes + size > MAX_PAGE_BYTES {
+        if !page.is_empty() && bytes + size > MAX_PAGE_BYTES {
             break;
         }
         bytes += size;
-        let created_at = *times
-            .get(&node_id)
-            .ok_or_else(|| protocol(ErrorCode::Internal, "a context message has no source node"))?;
-        messages.push(ContextMessage {
-            node_id,
-            created_at,
-            message,
-        });
+        page.push((node_id, message));
     }
+    // Nodes never change, so this later read gives the times of the nodes
+    // the projection read. A page has at most `limit` nodes.
+    let mut nodes: Vec<NodeId> = page.iter().map(|(node_id, _)| *node_id).collect();
+    nodes.sort_unstable();
+    nodes.dedup();
+    let times = if nodes.is_empty() {
+        BTreeMap::new()
+    } else {
+        journal
+            .call(move |store| {
+                let times = store.session_node_times(session_id, &nodes)?;
+                Ok(nodes.into_iter().zip(times).collect())
+            })
+            .await
+            .map_err(store_error)?
+    };
+    let messages = page
+        .into_iter()
+        .map(|(node_id, message)| ContextMessage {
+            node_id,
+            created_at: times[&node_id],
+            message,
+        })
+        .collect();
     Ok(ContextPage {
         branch_id: loaded.branch.id,
         context_revision: loaded.branch.context_revision,

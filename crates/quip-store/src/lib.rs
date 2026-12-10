@@ -559,6 +559,37 @@ impl Store {
         )
     }
 
+    /// When each of `ids`, all nodes of one chat, was appended, in the order
+    /// given, read without decoding the nodes. At most [`MAX_QUERY_ITEMS`]
+    /// IDs are read at once.
+    pub fn session_node_times(
+        &self,
+        session_id: SessionId,
+        ids: &[NodeId],
+    ) -> Result<Vec<TimestampMs>> {
+        query_limit(u32::try_from(ids.len()).unwrap_or(u32::MAX))?;
+        let c = &self.connection;
+        session(c, session_id)?;
+        let mut query = c.prepare(
+            "SELECT json_extract(record, '$.created_at') FROM nodes WHERE id = ?1 AND session_id = ?2",
+        )?;
+        ids.iter()
+            .map(|id| {
+                let time: Option<i64> = query
+                    .query_row(params![id.to_string(), session_id.to_string()], |row| {
+                        row.get(0)
+                    })
+                    .optional()?
+                    .ok_or_else(|| StoreError::NotFound {
+                        kind: "node",
+                        id: id.to_string(),
+                    })?;
+                time.and_then(|time| TimestampMs::try_from(time).ok())
+                    .ok_or_else(|| StoreError::Corrupt(format!("node {id} has no creation time")))
+            })
+            .collect()
+    }
+
     /// Only the current daemon directory-lock owner may invoke recovery.
     /// Prepared invocations never crossed the dispatch boundary and stay prepared.
     pub fn recover_interrupted(&mut self, now: TimestampMs) -> Result<Vec<Run>> {

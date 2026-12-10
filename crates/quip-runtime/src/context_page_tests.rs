@@ -94,9 +94,10 @@ async fn a_branch_that_keeps_moving_fails_the_read_as_a_conflict() {
         "{}",
         error.message
     );
-    // Each attempt reads the chat again before projecting.
+    // Each attempt reads the chat again before projecting. A count reads no
+    // node times, so its jobs are one attempt's.
     let reads = jobs.load(Ordering::SeqCst);
     let (journal, session_id, single) = chat_journal(|_| false);
-    read_context(&journal, session_id, 0, 10).await.unwrap();
+    read_context(&journal, session_id, 0, 0).await.unwrap();
     assert!(reads >= ATTEMPTS * single.load(Ordering::SeqCst), "{reads}");
 }

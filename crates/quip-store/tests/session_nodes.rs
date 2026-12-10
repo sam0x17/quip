@@ -28,21 +28,34 @@ fn create(store: &mut Store, name: &str) -> Session {
 
 /// Appends to the chat's current active branch and returns the new node's ID.
 fn append(store: &mut Store, session_id: SessionId, role: Role, text: &str) -> NodeId {
+    append_at(store, session_id, role, text, 1000)
+}
+
+/// As [`append`], at the time `now`.
+fn append_at(
+    store: &mut Store,
+    session_id: SessionId,
+    role: Role,
+    text: &str,
+    now: TimestampMs,
+) -> NodeId {
     let session = store.get_session(session_id).unwrap();
     let branch = store.get_branch(session.active_branch).unwrap();
     let id = NodeId::new();
-    execute(
-        store,
-        Command::AppendNode {
-            session_id,
-            branch_id: branch.id,
-            expected_revision: branch.context_revision,
-            id,
-            payload: NodePayload::Message(Message::text(role, text)),
-            lease: None,
-            consume_mail: None,
-        },
-    );
+    store
+        .execute(
+            &CommandRequest::new(Command::AppendNode {
+                session_id,
+                branch_id: branch.id,
+                expected_revision: branch.context_revision,
+                id,
+                payload: NodePayload::Message(Message::text(role, text)),
+                lease: None,
+                consume_mail: None,
+            }),
+            now,
+        )
+        .unwrap();
     id
 }
 
@@ -191,4 +204,46 @@ fn session_node_pages_stop_at_the_page_byte_limit() {
             .collect::<Vec<_>>(),
         appended
     );
+}
+
+#[test]
+fn session_node_times_follow_the_ids_given_and_only_this_chats_nodes() {
+    let mut store = Store::in_memory().unwrap();
+    let chat = create(&mut store, "timed");
+    let other = create(&mut store, "other");
+    let first = append_at(&mut store, chat.id, Role::User, "first", 2000);
+    let second = append_at(&mut store, chat.id, Role::Assistant, "second", 3000);
+    let foreign = append_at(&mut store, other.id, Role::User, "elsewhere", 4000);
+    assert_eq!(
+        store
+            .session_node_times(chat.id, &[second, first, second])
+            .unwrap(),
+        [3000, 2000, 3000]
+    );
+    // The times are the nodes' own.
+    for id in [first, second] {
+        assert_eq!(
+            store.session_node_times(chat.id, &[id]).unwrap(),
+            [store.get_session_node(chat.id, id).unwrap().created_at]
+        );
+    }
+    assert!(store.session_node_times(chat.id, &[]).unwrap().is_empty());
+    for missing in [foreign, NodeId::new()] {
+        assert!(matches!(
+            store.session_node_times(chat.id, &[first, missing]),
+            Err(StoreError::NotFound { kind: "node", id }) if id == missing.to_string()
+        ));
+    }
+    assert!(matches!(
+        store.session_node_times(SessionId::new(), &[first]),
+        Err(StoreError::NotFound {
+            kind: "session",
+            ..
+        })
+    ));
+    let too_many = vec![first; MAX_QUERY_ITEMS as usize + 1];
+    assert!(matches!(
+        store.session_node_times(chat.id, &too_many),
+        Err(StoreError::Invalid(_))
+    ));
 }
