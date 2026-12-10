@@ -3,11 +3,13 @@
 //! A daemon fixes the settings it reads only at startup. It reads the custom
 //! prompt and skill settings again whenever a run is prepared, through
 //! [`LiveSettings::current`], including a child run, which can therefore see
-//! a newer save than its parent. A read costs what
+//! a newer save than its parent. A Claude Code or Codex import reads the
+//! custom prompt again when it is inspected and when it is committed, since
+//! the prompt counts against the new chat's room. A read costs what
 //! [`SettingsStore::load_cached`] costs: a few metadata calls while the file
 //! is unchanged, and a read, hash and parse after a save. Run preparation
 //! pays that on the daemon loop, as it pays its environment load; lifecycle
-//! inspections read on a blocking thread.
+//! inspections and imports read on a blocking thread.
 
 use super::{
     Settings, SettingsError, SettingsSnapshot, SettingsStamp, SettingsStore, SkillPreferences,

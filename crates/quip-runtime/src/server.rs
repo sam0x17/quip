@@ -233,7 +233,7 @@ async fn serve_inner(
             })
         });
         let foreign_imports = crate::interchange::ForeignServices::new(
-            execution.as_ref().map_or_else(crate::interchange::ImportTarget::fallback, ExecutionConfig::import_target),
+            execution.as_ref().map(|config| config.import_destination(live_settings.clone())),
             crate::EnvironmentStore::open(&paths.state).ok(),
         );
         let mut supervisor = execution.map(|config| Supervisor::new(config, &paths, journal.clone(), live_settings)).transpose()?;

@@ -174,24 +174,67 @@ impl ExecutionConfig {
         tools: &NativeTools,
         custom_system_prompt: &str,
     ) -> FixedContextCosts {
-        let mut definitions = tools.definitions();
-        definitions.extend(coordinated_tool_definitions());
-        let system = SystemState {
-            content: self.base_system_prompt.clone(),
-            sections: vec![("custom".into(), custom_system_prompt.to_owned())],
-            tools: definitions,
-        };
-        FixedContextCosts::from_system(&system, 0, 0)
+        fixed_context_costs(&self.base_system_prompt, tools, custom_system_prompt)
     }
 
-    /// The chat a Claude Code or Codex import is fitted to: a new chat at
-    /// the daemon's ceiling, with its fixed prompt and tool costs. The custom
-    /// prompt is the one the daemon started with.
-    pub(crate) fn import_target(&self) -> crate::interchange::ImportTarget {
+    /// What Claude Code and Codex imports are fitted to. `live` is the
+    /// daemon's saved settings, as the supervisor gets them, so an import
+    /// is fitted to the custom prompt its chat's next turn would use.
+    pub(crate) fn import_destination(
+        &self,
+        live: Option<Arc<crate::settings::LiveSettings>>,
+    ) -> ImportDestination {
+        ImportDestination {
+            policy: self.policy,
+            base_system_prompt: self.base_system_prompt.clone(),
+            custom_system_prompt: self.custom_system_prompt.clone(),
+            image_tokens: self.provider.profile().image_tokens.unknown_image_tokens(),
+            live,
+        }
+    }
+}
+
+fn fixed_context_costs(
+    base_system_prompt: &str,
+    tools: &NativeTools,
+    custom_system_prompt: &str,
+) -> FixedContextCosts {
+    let mut definitions = tools.definitions();
+    definitions.extend(coordinated_tool_definitions());
+    let system = SystemState {
+        content: base_system_prompt.to_owned(),
+        sections: vec![("custom".into(), custom_system_prompt.to_owned())],
+        tools: definitions,
+    };
+    FixedContextCosts::from_system(&system, 0, 0)
+}
+
+/// The parts of a daemon's execution settings a Claude Code or Codex import
+/// is fitted to.
+pub(crate) struct ImportDestination {
+    policy: CompactionPolicy,
+    base_system_prompt: String,
+    /// The prompt the daemon started with, used without saved settings.
+    custom_system_prompt: String,
+    image_tokens: u64,
+    live: Option<Arc<crate::settings::LiveSettings>>,
+}
+
+impl ImportDestination {
+    /// A new chat at the daemon's ceiling, with the fixed prompt and tool
+    /// costs of a turn starting now. Saved settings are read again, as a
+    /// turn reads them, so this can touch the settings file.
+    pub(crate) fn target(&self) -> crate::interchange::ImportTarget {
+        let hot = self.live.as_ref().map(|live| live.current());
+        let custom = hot
+            .as_ref()
+            .map_or(self.custom_system_prompt.as_str(), |hot| {
+                hot.custom_system_prompt.as_str()
+            });
         crate::interchange::ImportTarget::new(
             self.policy,
-            self.fixed_context_costs(&NativeTools::new(), &self.custom_system_prompt),
-            self.provider.profile().image_tokens.unknown_image_tokens(),
+            fixed_context_costs(&self.base_system_prompt, &NativeTools::new(), custom),
+            self.image_tokens,
         )
     }
 }

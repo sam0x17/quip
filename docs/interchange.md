@@ -72,7 +72,9 @@ The destination's capacity is its context window less what the tool itself
 needs:
 
 - **Into Quip**, the new chat's compaction trigger under its context ceiling,
-  less its fixed prompt and tools and 8,000 tokens for the first turn.
+  less its fixed prompt and tools and 8,000 tokens for the first turn. The
+  fixed prompt includes the saved custom prompt as the chat's next turn would
+  read it, so saving a new `system_prompt` changes the fit without a restart.
 - **Into Claude Code**, the compaction threshold of the model Claude Code
   would use in the current folder (`--model`, else `ANTHROPIC_MODEL` or the
   `model` setting), less 30,000 tokens of Claude Code's own context and

@@ -43,10 +43,7 @@ impl Fixture {
             blobs: Arc::new(BlobStore::open(state.join("blobs")).unwrap()),
             ephemeral: EphemeralChats::default(),
             permits: Arc::new(tokio::sync::Semaphore::new(2)),
-            foreign: ForeignServices::new(
-                ImportTarget::fallback(),
-                Some(EnvironmentStore::open(&state).unwrap()),
-            ),
+            foreign: ForeignServices::new(None, Some(EnvironmentStore::open(&state).unwrap())),
         };
         Self {
             _directory: directory,
