@@ -2363,20 +2363,36 @@ Formatting,
 Clippy, and rustdoc use the development compiler. The small dependency and
 package inspectors use the hosted runner's Python 3 standard library.
 
-Every package, including the example under `examples/`, inherits `publish = false`. CI inspects resolved package metadata,
-checks version requirements on local path dependencies, and lists each package's
-files. It requires source targets, README, and the MIT license, and rejects files
-outside the declared source/test and package-metadata paths. To inspect the same
-inputs locally:
+Every crate under `crates/` is published to crates.io; the example under
+`examples/` sets `publish = false`. [Releasing](releasing.md) describes the
+procedure. CI inspects resolved package metadata, including the crates.io
+description, documentation link, keywords and categories, checks version
+requirements on local path dependencies, and refuses a published crate that
+depends on an unpublished one. It lists each package's files, requires the
+library and binary sources, README, and the MIT license, rejects files outside
+the declared source/test and package-metadata paths, and requires every
+`include_str!` and `include_bytes!` in a packaged file to name a file in the
+same package. It also requires every `quip-*` dependency snippet in the
+Markdown documentation to name the workspace version. `quip-cli` packages the
+repository README as its own. To inspect the same inputs locally:
 
 ```sh
 cargo metadata --locked --no-deps --format-version 1
 cargo package --workspace --list --locked --allow-dirty
 ```
 
-To build and install from the archives, run the package rehearsal with Python
-3.11 or later in a clean checkout. The first command uses the checkout's pinned
-compiler. The second runs the same build on the minimum supported compiler.
+Packages leave out the integration tests that need the workspace: those that
+read the shared `fixtures/` directory or build the example extension. Each such
+test file has a `!tests/...` entry in its crate's `include` list, and Cargo drops
+its target from the packaged manifest with an "ignoring test" warning. Add one
+when a new integration test reads outside its crate. A unit test that reads a shared fixture returns early when
+the fixture is missing outside a Git checkout, as
+`packaged_pins_match_the_repository_evidence` in `quip-models` does.
+
+To build, test and install from the archives, run the package rehearsal with
+Python 3.11 or later in a clean checkout. The first command uses the
+checkout's pinned compiler. The second runs the same build on the minimum
+supported compiler.
 
 ```sh
 python3 scripts/rehearse-packages.py
@@ -2388,11 +2404,12 @@ usual cache. The script verifies their SHA-256 digests and copies them to a
 temporary local registry. It then runs Cargo offline with a fresh build
 directory and Cargo home. Cargo packages and builds each workspace member in
 dependency order. The script checks each archive's lockfile against the staged
-digests before adding the archive to the registry. Finally it installs
-`quip-cli` from the registry, checks its version and verifies that `quip path`
-reports the supplied state and config directories. The script removes the
-temporary directory on exit.
-Tests that read repository-level Pi fixtures run in the workspace CI.
+digests before adding the archive to the registry. It then unpacks each
+published archive and runs its tests with all features against the registry.
+Finally it installs `quip-cli` from the registry, checks its version and
+verifies that `quip path` reports the supplied state and config directories.
+The script removes the temporary directory on exit. It builds and tests every
+crate from scratch in that directory; set `TMPDIR` to put it on another disk.
 
 ## Fixtures and live qualification
 

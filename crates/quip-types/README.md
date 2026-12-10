@@ -1,5 +1,9 @@
 # quip-types
 
+> Part of [Quip](https://github.com/sam0x17/quip), a local coding agent. To install Quip, run
+> `cargo install --locked quip-cli`. This crate serves Quip's own crates, and
+> its API may change in any 0.x release.
+
 Shared protocol and journal types for Quip.
 
 This crate defines session, branch, run, and tool identities; fenced run leases;
@@ -71,4 +75,3 @@ Part of the [Quip workspace](https://github.com/sam0x17/quip). The protocol
 and product are under development; see the
 [implementation plan](https://github.com/sam0x17/quip/blob/main/docs/implementation-plan.md)
 and [progress record](https://github.com/sam0x17/quip/blob/main/docs/progress.md).
-Publication is disabled.

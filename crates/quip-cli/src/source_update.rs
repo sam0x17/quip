@@ -320,7 +320,12 @@ mod tests {
     const NEW: &str = "0000000000000000000000000000000000000002";
 
     fn cargo_source(root: &Path, query: &str) {
-        let key = format!("quip-cli 0.1.0-alpha.1 (git+{REPOSITORY}{query}#{OLD})");
+        cargo_package(root, &format!("git+{REPOSITORY}{query}#{OLD}"));
+    }
+
+    fn cargo_package(root: &Path, source: &str) {
+        let version = env!("CARGO_PKG_VERSION");
+        let key = format!("quip-cli {version} ({source})");
         fs::write(
             root.join(".crates2.json"),
             serde_json::to_vec(&serde_json::json!({
@@ -447,6 +452,22 @@ mod tests {
             assert!(tracking_revision(&format!("git+{url}#{OLD}")).is_none());
         }
         assert!(tracking_revision(&format!("git+{REPOSITORY}#short")).is_none());
+    }
+
+    #[test]
+    fn leaves_a_crates_io_installation_alone() {
+        let temp = TempDir::new().unwrap();
+        let config = temp.path().join("config");
+        let bin = temp.path().join("bin");
+        fs::create_dir(&bin).unwrap();
+        fs::create_dir(&config).unwrap();
+        let launcher = bin.join("quip");
+        fs::write(&launcher, b"registry build").unwrap();
+        cargo_package(
+            temp.path(),
+            "registry+https://github.com/rust-lang/crates.io-index",
+        );
+        assert!(Installation::detect(&launcher, &config).unwrap().is_none());
     }
 
     #[test]

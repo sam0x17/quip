@@ -4,7 +4,7 @@ Status: implementation underway. Three Claude Fable Max cold reads and a follow-
 
 ## 1. Product and agreed scope
 
-Build an independent Rust coding-agent harness whose shared terminal screens match the pinned Pi interface. Quip uses an ASCII Q logo. Preserve the workflows exposed by qwen-pi, replace its TypeScript/Python/shell harness code, and add persistent goal loops and coordinated subagents. The repository is `~/workspace/quip`, published as `sam0x17/quip`, MIT licensed, with `sam0x17` as the crate author. No crates.io publication is authorized.
+Build an independent Rust coding-agent harness whose shared terminal screens match the pinned Pi interface. Quip uses an ASCII Q logo. Preserve the workflows exposed by qwen-pi, replace its TypeScript/Python/shell harness code, and add persistent goal loops and coordinated subagents. The repository is `~/workspace/quip`, published as `sam0x17/quip`, MIT licensed, with `sam0x17` as the crate author. The owner authorized publishing 0.1.0 to crates.io, as `quip-cli` and its library crates, to reserve the names; later releases follow [Releasing](releasing.md).
 
 Decisions supplied by the user:
 

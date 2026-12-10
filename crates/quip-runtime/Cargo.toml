@@ -6,10 +6,25 @@ rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
-publish.workspace = true
-description = "Daemon and local client transport for Quip"
+description = "Daemon, local client transport and managed inference engines for the Quip coding agent"
+documentation = "https://docs.rs/quip-runtime"
+keywords = ["agent", "llm", "daemon", "coding-agent", "quip"]
+categories = ["development-tools", "artificial-intelligence", "asynchronous"]
 readme = "README.md"
-include = ["src/**", "tests/**", "Cargo.toml", "README.md", "LICENSE"]
+include = [
+    "src/**",
+    "tests/**",
+    # Tests that read the repository's shared fixtures/ or build the example
+    # extension need the workspace; they run in CI, not from the package.
+    "!tests/external_export.rs",
+    "!tests/foreign_import.rs",
+    "!tests/session_transfer.rs",
+    "!tests/turn_execution.rs",
+    "!tests/turn_execution/**",
+    "Cargo.toml",
+    "README.md",
+    "LICENSE",
+]
 
 [lints]
 workspace = true
@@ -57,3 +72,6 @@ name = "bash_timeout"
 path = "tests/bash_timeout.rs"
 harness = false
 required-features = ["server"]
+
+[package.metadata.docs.rs]
+all-features = true
