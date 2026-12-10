@@ -166,7 +166,7 @@ to an apply class:
 |---|---|---|
 | `client` | `auto_update`, `external_editor`, `[appearance]` | In the terminal that saved it; other terminals when they start |
 | `next_use` | `lightpanda`, `[agents]`, `[mcp]`, `[extensions]`, `prompt_paths` | The next time the daemon uses it, such as before a tool call |
-| `next_turn` | `system_prompt`, `[skills]` | When the next turn starts; a running turn keeps its prompt and skills |
+| `next_turn` | `system_prompt`, `[skills]`, `[providers]` | When the next turn starts; a running turn keeps its prompt and skills, and a Claude chat resolves `[providers]` again at its next model request |
 | `next_daemon_start` | `[execution]`, `[model_storage]`, `lightpanda_executable`, `lightpanda_idle_timeout_seconds` | When the daemon next starts |
 | `unused` | `[context]`, `[thinking]`, `[goals]`, `[ui]`, `[images]` | Saved; nothing reads them yet |
 
@@ -1456,6 +1456,59 @@ Per D-9 nothing resumes a session in your own Claude Code or Codex setup. The
 [user guide](interchange.md#seeing-the-result-yourself) describes the check
 you can run yourself after a real export.
 
+### Claude models in chats
+
+With `[providers.claude] enabled` set to `"on"` or `"auto"`, each chat also
+lists the Claude models the user's Claude Code configuration would use. The
+setting ships `"off"` until the live gate passes.
+
+```toml
+[providers.claude]
+enabled = "on"                   # auto | on | off (default off)
+honor_claude_code_env = true     # Claude Code's model knobs, such as CLAUDE_CODE_EFFORT_LEVEL
+thinking_display = "summarized"  # summarized | omitted
+cache_ttl = "5m"                 # 5m | 1h; CLAUDE_CODE_PROMPT_CACHE_TTL wins when honoured
+# default_context = 200000       # unset: 400K for 1M models, else CLAUDE_CODE_AUTO_COMPACT_WINDOW
+models = []                      # extra wire ids to list
+max_concurrent_requests = 4
+```
+
+- **Per chat.** A chat resolves from its own captured environment and
+  working directory, as a `claude` started there would. The direct Messages
+  API path takes an API key, a bearer token or a gateway; a claude.ai login
+  is reported as unavailable until the Claude-session transport lands.
+  Resolutions are cached by snapshot, directory and settings generation for
+  at most 15 seconds, so an edited Claude Code settings file applies within
+  that, and a saved Quip setting at the chat's next model request.
+- **Rows.** Claude models are `claude/<wire id>` with `display_id` set to
+  the wire id, the badge `Claude`, efforts instead of thinking levels, and
+  their own context choices: a 1M model offers 200K, 400K (the default) and
+  1M. `ChatModelChange::Effort` and `Context` set the chat's effort and
+  per-model ceiling (`context_by_model`); a model switch clears an effort the
+  new model lacks. `--thinking` and `:<level>` reach efforts through Pi's
+  clamp.
+- **Routes.** A Claude request takes a permit from the provider's own
+  semaphore (`max_concurrent_requests`), not local admission. It compacts at
+  Claude Code's threshold, the ceiling less 33,000 tokens, while keeping
+  Quip's output reserve (`CompactionPolicy::for_external`). Its estimate is
+  the previous reply's usage plus a Claude counter over newer messages while
+  the prefix is unchanged; otherwise Quip counts with `count_tokens` where the
+  endpoint answers it, else with the counter. Messages record the internal
+  id. A chat whose saved Claude model its configuration no longer serves
+  blocks with `provider_unavailable: <code>` and the guidance; it is never
+  sent to a local model.
+- **Redaction.** Every tool result and `!` command output is journaled with
+  the chat's credential values replaced by `<redacted:NAME>`: secrets in its
+  snapshot and the credentials its Claude resolution sends, including ones
+  from Claude Code's settings files. Full raw output saved as a blob is kept
+  as captured; reading it back goes through the same redaction.
+- **Goals.** `quip goal create`, `queue`, `replace` and `status` print
+  "Goal runs on Claude claude-opus-5-5 (metered API usage)" on standard error
+  when the chat's model is a metered or gateway-billed external model.
+
+The runtime tests in `crates/quip-runtime/tests/turn_execution/claude.rs` run
+these paths against `FakeAnthropic` with sentinel credentials.
+
 ### Persistent goals
 
 Use `quip session list` to find the chat ID, then set an objective and any
@@ -1888,7 +1941,9 @@ providers: the `Secret` type and Claude credential selection. The runtime
 client and TUI trees include the crate without that feature, and CI checks
 both. Only `quip-models`' external HTTP layer may call `Secret::expose`; the
 workspace `clippy.toml` lists it under `disallowed-methods`, so a call anywhere
-else fails strict Clippy. Its tests run with the feature on and off, so the
+else fails strict Clippy. The runtime gets a chat's credential values for
+redaction from `AnthropicProvider::redaction_values`, which reads them there.
+The configuration crate's tests run with the feature on and off, so the
 credential canary passes either way:
 
 ```sh
