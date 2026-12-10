@@ -565,10 +565,16 @@ holding its cache lock:
 - Peers at loopback, unspecified, RFC 1918, shared (CGNAT), link-local,
   multicast or reserved IPv4 addresses, their IPv4-mapped forms, and IPv6
   loopback, unique local, link-local and multicast addresses are refused. The
-  list is written to `mirror-blocklist.txt` in staging for each session and
-  loaded from its `file://` URL. librqbit stores each range up to one past its
-  end with a saturating add, so `255.255.255.255`, which TCP cannot reach,
-  is the one address outside it.
+  list is written to `mirror-blocklist.txt` in staging for each session,
+  loaded from its `file://` URL and removed when the transfer ends. librqbit
+  stores each range up to one past its end with a saturating add, so
+  `255.255.255.255`, which TCP cannot reach, is the one address outside it.
+- librqbit 9.1.0 needs the IPv6 address family even for IPv4 peers: its UDP
+  tracker socket binds `[::]` whatever the session options say. On a kernel
+  without IPv6 (booted with `ipv6.disable=1`), the session cannot start, and
+  the transfer fails with "the BitTorrent session could not start", naming
+  the unsupported address family. IPv6 turned off through the `disable_ipv6`
+  sysctls, as in many containers, is fine.
 
 Each torrent fetches only its assigned files, and only into the same
 `<path key>.part` slot the HTTP path uses, through `PinnedStorage`. Torrent
@@ -578,24 +584,41 @@ missing file. A write to an unselected file, past a pin's size or to a
 verified file, and any other length than the pin's, make the torrent
 untrustworthy: the transfer drops it and adds it to the reject list. Bytes
 already in a slot stay whatever wrote them, an HTTP prefix included, and the
-initial check keeps the pieces whose hashes match.
+initial check keeps the pieces whose hashes match. The slot keeps the HTTP
+path's sidecar and length until the swarm first writes into it. That first
+write rewrites the sidecar to the swarm's identity, and pieces extend the
+file as they arrive; nothing pads it to the pin's size. A swarm run that
+writes nothing, because no peer sent data or the run was cancelled first,
+therefore leaves an HTTP prefix resumable over HTTP. A part the swarm wrote
+to resumes only in a later swarm run, and a reachable Hugging Face starts it
+again.
 
 A file is published once librqbit has every piece of it. The slot is sealed
 against writes, re-hashed from disk and checked against the pin's size and
 SHA-256, then renamed into place as on the HTTP path. A file that matches its
 torrent but not its pin is deleted with its sidecar, and the torrent's
 infohash goes into `mirror-rejected.json` in staging, which keeps the newest
-256 entries and is passed to the planner as `rejected` on later runs. Each
-torrent is deleted from the session as soon as its files are published, so it
-stops serving them, and the session stops after the last one. Nothing is
-seeded after the download.
+256 entries and is passed to the planner as `rejected` on later runs. Files
+of that torrent published earlier in the run stay installed, and the error
+counts them. If the reject list cannot be written, the error says so, with
+the cause, instead of promising that the torrent will not be used again.
+Each torrent is deleted from the session as soon as its files are published,
+so it stops serving them, and the session stops after the last one. Nothing
+is seeded after the download. Every librqbit task of the session runs under
+a cancellation token whose drop guard the transfer holds, so a transfer
+future dropped instead of cancelled (by `select!`, a timeout or an aborted
+task) stops listening and uploading at once.
 
 Two timers count only payload in pieces that passed their hash, starting when
 the existing partial files have been checked. With no such byte after
 120 seconds, the run ends with `SwarmError::NoPeers`, whose message says
 whether peers were found, connected or sent anything, and how many seeders
 the listing claimed. After 600 seconds without a new one it ends with
-`SwarmError::Stalled`. Both keep the partial files for the next run. Progress
+`SwarmError::Stalled`. Both keep the partial files. librqbit counts a piece
+as verified before it adds the piece to its file's progress, and its stats
+read the counter first, so the transfer reads the counter again after each
+sample and before it deletes a torrent; the verified payload then covers
+every piece of a published file. Progress
 uses `DownloadProgress` with its `swarm` field set: the phase (checking,
 looking for peers with the time left, downloading), live and seen peers, and
 every byte received, bad pieces included.
@@ -607,9 +630,9 @@ dependency would panic. Quip's own clients still name ring explicitly.
 
 The swarm tests run in-process seeders on `127.0.0.1` with the DHT, trackers
 and blocklist off unless a test turns one on, and never leave the machine.
-They take about a minute and run one at a time. One of them re-runs the test
-binary with empty `HOME`, `XDG_*` and `TMPDIR` directories and checks that a
-transfer with the DHT on writes nothing into them.
+They take about a minute and a half and run one at a time. One of them
+re-runs the test binary with empty `HOME`, `XDG_*` and `TMPDIR` directories
+and checks that a transfer with the DHT on writes nothing into them.
 
 #### Manual `.torrent` layout check
 

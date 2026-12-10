@@ -165,6 +165,41 @@ pub struct ArtifactManifest {
     bytes: u64,
 }
 
+/// Check that no two artifacts share a path, and that no path names a file
+/// where another uses a directory, compared without ASCII case so that a
+/// case-insensitive file system cannot alias two of them. Partial slots are
+/// keyed by path, so two such artifacts would share one. Returns the total
+/// size.
+pub(crate) fn check_artifact_paths(artifacts: &[Artifact]) -> Result<u64, DownloadError> {
+    let mut paths = BTreeMap::<String, (&str, bool)>::new();
+    let mut bytes = 0u64;
+    for artifact in artifacts {
+        bytes = bytes
+            .checked_add(artifact.size)
+            .ok_or(DownloadError::InvalidManifest(
+                "manifest byte count overflow",
+            ))?;
+        for (prefix, file) in artifact
+            .path
+            .match_indices('/')
+            .map(|(end, _)| (&artifact.path[..end], false))
+            .chain(std::iter::once((artifact.path.as_str(), true)))
+        {
+            use std::collections::btree_map::Entry;
+            match paths.entry(prefix.to_ascii_lowercase()) {
+                Entry::Vacant(entry) => {
+                    entry.insert((prefix, file));
+                }
+                Entry::Occupied(entry) if *entry.get() == (prefix, false) && !file => {}
+                Entry::Occupied(_) => {
+                    return Err(DownloadError::InvalidManifest("colliding artifact paths"));
+                }
+            }
+        }
+    }
+    Ok(bytes)
+}
+
 impl ArtifactManifest {
     pub fn new(
         revision: impl Into<String>,
@@ -177,32 +212,7 @@ impl ArtifactManifest {
         if artifacts.is_empty() || artifacts.len() > MAX_ARTIFACTS {
             return Err(DownloadError::InvalidManifest("invalid artifact count"));
         }
-        let mut paths = BTreeMap::<String, (&str, bool)>::new();
-        let mut bytes = 0u64;
-        for artifact in &artifacts {
-            bytes = bytes
-                .checked_add(artifact.size)
-                .ok_or(DownloadError::InvalidManifest(
-                    "manifest byte count overflow",
-                ))?;
-            for (prefix, file) in artifact
-                .path
-                .match_indices('/')
-                .map(|(end, _)| (&artifact.path[..end], false))
-                .chain(std::iter::once((artifact.path.as_str(), true)))
-            {
-                use std::collections::btree_map::Entry;
-                match paths.entry(prefix.to_ascii_lowercase()) {
-                    Entry::Vacant(entry) => {
-                        entry.insert((prefix, file));
-                    }
-                    Entry::Occupied(entry) if *entry.get() == (prefix, false) && !file => {}
-                    Entry::Occupied(_) => {
-                        return Err(DownloadError::InvalidManifest("colliding artifact paths"));
-                    }
-                }
-            }
-        }
+        let bytes = check_artifact_paths(&artifacts)?;
         Ok(Self {
             revision,
             artifacts,

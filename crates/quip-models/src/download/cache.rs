@@ -7,6 +7,11 @@ use super::{
 use rustix::fs::{AtFlags, FileType, Mode, OFlags};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+#[cfg(feature = "mirror")]
+use std::sync::{
+    Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 use std::{
     ffi::OsStr,
     fs::{self, File, Metadata},
@@ -518,12 +523,22 @@ impl Cache {
         }
     }
 
+    /// Remove a file from the staging directory, if it is there.
+    pub(crate) fn remove_staging_file(&self, name: &str) -> Result<(), DownloadError> {
+        remove(&self.staging, name)
+    }
+
     /// Open the partial slot of `artifact` for a swarm transfer: the same
     /// `<path_key>.part` the HTTP path uses, bound to the pin's content
     /// (path, size and SHA-256) instead of a revision and URL. Bytes already
     /// in the part file stay, whatever wrote them: the torrent's piece check
     /// keeps only pieces whose hash matches. The caller has already found the
     /// final file missing or wrong.
+    ///
+    /// Opening changes nothing on disk except creating an empty part file
+    /// where none exists. The sidecar keeps whatever the HTTP path left until
+    /// the swarm first writes into the part ([`SwarmSlot::claim`]), so a
+    /// transfer that fetches nothing leaves an HTTP prefix resumable.
     pub(crate) fn swarm_slot(
         self: &Arc<Self>,
         artifact: &Artifact,
@@ -537,20 +552,11 @@ impl Cache {
             parent = directory(&parent, component)?;
         }
         let path_key = identity(&[b"quip-artifact-path-v1", artifact.path.as_bytes()]);
-        let expected_identity = swarm_identity(artifact);
+        let identity = swarm_identity(artifact);
         let part_name = format!("{path_key}.part");
         let record_name = format!("{path_key}.json");
-        let current = read_record(&self.staging, &record_name)?;
-        if current.is_none_or(|record| record.identity != expected_identity) {
-            write_record(
-                &self.staging,
-                &record_name,
-                &PartialRecord {
-                    identity: expected_identity,
-                    etag: None,
-                },
-            )?;
-        }
+        let claimed = read_record(&self.staging, &record_name)?
+            .is_some_and(|record| record.identity == identity);
         let file = open_file(&self.staging, &part_name, OFlags::RDWR | OFlags::CREATE)?
             .expect("create a partial file");
         Ok(SwarmSlot {
@@ -559,6 +565,9 @@ impl Cache {
             final_name: final_name.into(),
             part_name,
             record_name,
+            identity,
+            claimed: AtomicBool::new(claimed),
+            claiming: Mutex::new(()),
             file: Arc::new(file),
         })
     }
@@ -584,6 +593,13 @@ pub(crate) struct SwarmSlot {
     final_name: String,
     part_name: String,
     record_name: String,
+    /// The swarm identity of the pin, `["quip-artifact-swarm-v1", path, size,
+    /// sha256]`.
+    identity: String,
+    /// Whether the sidecar holds the swarm identity.
+    claimed: AtomicBool,
+    /// Serializes the first writers while one of them rewrites the sidecar.
+    claiming: Mutex<()>,
     file: Arc<File>,
 }
 
@@ -592,6 +608,34 @@ impl SwarmSlot {
     /// The open part file, for positional reads and writes.
     pub(crate) fn file(&self) -> &Arc<File> {
         &self.file
+    }
+
+    /// Bind the part file to the swarm before the first swarm write. Until
+    /// then the sidecar keeps the HTTP path's identity and validator, and
+    /// the part its length, so a later HTTP run can still resume. Once the
+    /// swarm writes at piece offsets, an HTTP resume would append after
+    /// holes, so the sidecar must already say the bytes are the swarm's.
+    /// The rewrite is synced before this returns.
+    pub(crate) fn claim(&self) -> Result<(), DownloadError> {
+        if self.claimed.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let _claiming = self
+            .claiming
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if !self.claimed.load(Ordering::Acquire) {
+            write_record(
+                &self.cache.staging,
+                &self.record_name,
+                &PartialRecord {
+                    identity: self.identity.clone(),
+                    etag: None,
+                },
+            )?;
+            self.claimed.store(true, Ordering::Release);
+        }
+        Ok(())
     }
 
     pub(crate) fn sync(&self) -> Result<(), DownloadError> {

@@ -19,7 +19,7 @@ use super::{
 };
 use crate::download::{
     Artifact, Cache, DownloadCancellation, DownloadError, DownloadProgress, RejectedTorrent,
-    SwarmPhase, SwarmProgress, SwarmSlot, blocking,
+    SwarmPhase, SwarmProgress, SwarmSlot, blocking, check_artifact_paths,
 };
 use librqbit::{
     AddTorrent, AddTorrentOptions, AddTorrentResponse, DhtSessionConfig, ListenerMode,
@@ -35,6 +35,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::sync::Notify;
+use tokio_util::sync::CancellationToken;
 
 /// How long the swarm may take to deliver its first verified byte after the
 /// existing partial files were checked.
@@ -75,17 +76,24 @@ impl fmt::Debug for SwarmSlots {
 
 impl SwarmSlots {
     /// Lock the destination's staging directory for `pins`, whose final files
-    /// the caller found missing or wrong.
+    /// the caller found missing or wrong. Pins must have distinct paths, as
+    /// in an [`crate::download::ArtifactManifest`].
     pub async fn open(destination: &Path, pins: Vec<Artifact>) -> Result<Self, DownloadError> {
         let destination = destination.to_path_buf();
         let cache = blocking(move || Cache::open(&destination).map(Arc::new)).await?;
-        Ok(Self::with_cache(cache, pins))
+        Self::with_cache(cache, pins)
     }
 
     /// Slots in a cache the caller already holds, so one lock can span the
-    /// HTTP and swarm phases.
-    pub(crate) fn with_cache(cache: Arc<Cache>, pins: Vec<Artifact>) -> Self {
-        Self { cache, pins }
+    /// HTTP and swarm phases. Two pins with the same path, or paths that only
+    /// differ in ASCII case, would share one partial slot, so they are
+    /// refused.
+    pub(crate) fn with_cache(
+        cache: Arc<Cache>,
+        pins: Vec<Artifact>,
+    ) -> Result<Self, DownloadError> {
+        check_artifact_paths(&pins)?;
+        Ok(Self { cache, pins })
     }
 
     pub fn pins(&self) -> &[Artifact] {
@@ -169,14 +177,44 @@ fn integrity_message(
     repository: &str,
     infohash: &str,
     cause: &IntegrityCause,
+    kept: usize,
+    unlisted: Option<&str>,
 ) -> String {
+    // What happened to the torrent's files: the failed one, then any that
+    // passed their pins earlier in the run and stay installed.
+    let mut outcome = match (cause, kept) {
+        (IntegrityCause::DigestMismatch, _) => "the file was discarded".to_owned(),
+        (IntegrityCause::Storage(_), 0) => "nothing was installed from it".to_owned(),
+        (IntegrityCause::Storage(_), _) => String::new(),
+    };
+    if kept > 0 {
+        let source = match cause {
+            IntegrityCause::DigestMismatch => "that torrent",
+            IntegrityCause::Storage(_) => "it",
+        };
+        let kept = match kept {
+            1 => format!("1 verified file from {source} was kept"),
+            kept => format!("{kept} verified files from {source} were kept"),
+        };
+        outcome = if outcome.is_empty() {
+            kept
+        } else {
+            format!("{outcome}, {kept}")
+        };
+    }
+    let fate = match unlisted {
+        None => format!("{outcome} and the torrent will not be used again"),
+        Some(error) => format!(
+            "{outcome}; the torrent could not be added to the reject list, so a later download may try it again: {error}"
+        ),
+    };
     match cause {
         IntegrityCause::DigestMismatch => format!(
-            "{path} from Pirate Face ({repository}, torrent {infohash}) does not match the pinned SHA-256; the file was discarded and the torrent will not be used again"
+            "{path} from Pirate Face ({repository}, torrent {infohash}) does not match the pinned SHA-256; {fate}"
         ),
-        IntegrityCause::Storage(abort) => format!(
-            "Pirate Face torrent {infohash} ({repository}) was dropped: {abort}; nothing was installed from it and the torrent will not be used again"
-        ),
+        IntegrityCause::Storage(abort) => {
+            format!("Pirate Face torrent {infohash} ({repository}) was dropped: {abort}; {fate}")
+        }
     }
 }
 
@@ -194,7 +232,7 @@ pub enum SwarmError {
     },
     /// No new verified byte arrived within the stall timeout.
     #[error(
-        "the Pirate Face swarm sent no verified data for {} ({}, {seeders} seeders); {available} of {total} bytes are kept and resume on the next run",
+        "the Pirate Face swarm sent no verified data for {} ({}, {seeders} seeders); {available} of {total} bytes are kept for the next download from Pirate Face",
         span(*waited),
         peers(*live)
     )]
@@ -206,13 +244,21 @@ pub enum SwarmError {
         waited: Duration,
     },
     /// A torrent delivered a file that fails its pin, or wrote outside its
-    /// pinned files. It is on the reject list.
-    #[error("{}", integrity_message(path, repository, infohash, cause))]
+    /// pinned files. It is on the reject list unless `unlisted` says why not.
+    #[error(
+        "{}",
+        integrity_message(path, repository, infohash, cause, *kept, unlisted.as_deref())
+    )]
     Integrity {
         path: String,
         repository: String,
         infohash: String,
         cause: IntegrityCause,
+        /// Files from the torrent published earlier in the run. Each passed
+        /// its pin, so they stay installed.
+        kept: usize,
+        /// Why the torrent could not be added to the reject list.
+        unlisted: Option<String>,
     },
     /// librqbit stopped a torrent, for example after a failed disk write.
     #[error("Pirate Face torrent {infohash} stopped: {reason}")]
@@ -284,10 +330,15 @@ pub(crate) struct LoopbackNetwork {
     pub dht_bootstrap: Option<Vec<String>>,
     /// Called with the session once it exists.
     pub on_session: Option<SessionHook>,
+    /// Called with each torrent's infohash and storage state once the
+    /// torrent is in the session.
+    pub on_torrent: Option<TorrentHook>,
 }
 
 #[cfg(test)]
 pub(crate) type SessionHook = Arc<dyn Fn(&Arc<Session>) + Send + Sync>;
+#[cfg(test)]
+pub(crate) type TorrentHook = Arc<dyn Fn(&str, &Arc<PinnedShared>) + Send + Sync>;
 
 /// Address ranges no swarm peer may have: loopback, unspecified, private
 /// (RFC 1918), shared (CGNAT), link-local, multicast and reserved IPv4 and
@@ -412,8 +463,12 @@ pub(crate) fn session_options(
 /// [`SwarmError::NoPeers`] when no verified byte arrives within two minutes
 /// after the existing partial files were checked, and with
 /// [`SwarmError::Stalled`] after ten minutes without a new one. Partial
-/// files are kept on every failure except a rejected file, and resume on the
-/// next run.
+/// files are kept on every failure except a rejected file. A partial file
+/// the swarm never wrote to stays as the HTTP path left it, resumable over
+/// HTTP; one it wrote to resumes only in a later swarm transfer.
+///
+/// Every librqbit task of the run stops when the future completes or is
+/// dropped, so the session never outlives the call.
 pub async fn transfer(
     plan: &MirrorPlan,
     slots: &SwarmSlots,
@@ -441,6 +496,13 @@ pub(crate) async fn transfer_with(
     if cancellation.is_cancelled() {
         return Err(SwarmError::Cancelled);
     }
+    // librqbit runs the listener, the DHT, the trackers and every torrent and
+    // peer under this token. The listener task holds the session, so dropping
+    // the session stops none of them. If this future is dropped at any await
+    // point instead of cancelled, the guard cancels them all, so nothing keeps
+    // listening or uploading once the caller stops polling.
+    let session_token = CancellationToken::new();
+    let _stop_on_drop = session_token.clone().drop_guard();
     let mut meter = Meter::new(plan, &slots.pins);
     on_progress(meter.progress(&[], SwarmPhase::Checking));
 
@@ -451,6 +513,11 @@ pub(crate) async fn transfer_with(
         #[cfg(test)]
         SwarmNetwork::Loopback(loopback) => loopback.blocklist,
     };
+    // librqbit reads the list once, while the session starts.
+    let _blocklist = blocklist_wanted.then(|| StagingFile {
+        cache: Arc::clone(&slots.cache),
+        name: BLOCKLIST_FILE,
+    });
     let (opened, staging, blocklist_url) = blocking(move || {
         let opened = pins
             .iter()
@@ -467,7 +534,8 @@ pub(crate) async fn transfer_with(
     })
     .await?;
 
-    let options = session_options(&config.network, blocklist_url);
+    let mut options = session_options(&config.network, blocklist_url);
+    options.cancellation_token = Some(session_token.child_token());
     let session = tokio::select! {
         biased;
         _ = cancellation.cancelled() => return Err(SwarmError::Cancelled),
@@ -497,6 +565,20 @@ pub(crate) async fn transfer_with(
         .await;
     swarm.shutdown().await;
     result
+}
+
+/// A file in staging that one transfer writes and removes again, on every
+/// way out of the transfer, a dropped future included.
+struct StagingFile {
+    cache: Arc<Cache>,
+    name: &'static str,
+}
+
+impl Drop for StagingFile {
+    fn drop(&mut self) {
+        // Best effort, and one unlink, so cheap enough to run in place.
+        let _ = self.cache.remove_staging_file(self.name);
+    }
 }
 
 fn file_url(path: &Path) -> Result<String, DownloadError> {
@@ -566,7 +648,7 @@ struct Running {
     storage: Arc<PinnedShared>,
     files: Vec<Assigned>,
     checking: bool,
-    /// The latest `downloaded_and_checked_bytes`, kept after deletion.
+    /// The highest `downloaded_and_checked_bytes` seen, kept after deletion.
     checked_bytes: u64,
     /// The assigned pins' total size. Checked bytes count whole pieces,
     /// pad bytes included, so they are capped at this.
@@ -576,6 +658,13 @@ struct Running {
 impl Running {
     fn done(&self) -> bool {
         self.files.iter().all(|file| file.published)
+    }
+
+    /// Read librqbit's verified-payload counter while the torrent is live.
+    fn observe_checked(&mut self) {
+        if let Some(live) = self.handle.live() {
+            self.checked_bytes = self.checked_bytes.max(live.get_downloaded_bytes());
+        }
     }
 }
 
@@ -702,6 +791,17 @@ impl Swarm<'_> {
             checked_bytes: 0,
             payload: planned.files.iter().map(|&(pin, _)| pins[pin].size()).sum(),
         });
+        #[cfg(test)]
+        if let SwarmNetwork::Loopback(LoopbackNetwork {
+            on_torrent: Some(hook),
+            ..
+        }) = &config.network
+        {
+            hook(
+                &planned.infohash,
+                &self.torrents[self.torrents.len() - 1].storage,
+            );
+        }
         Ok(())
     }
 
@@ -715,6 +815,12 @@ impl Swarm<'_> {
                 continue;
             }
             let stats = self.torrents[index].handle.stats();
+            // librqbit adds a verified piece to this counter before it adds
+            // the piece to its file's progress, and `stats()` reads the
+            // counter before the file progress. Read after the sample, the
+            // counter covers every piece the sample's file progress holds, so
+            // a file is never published with its last pieces uncounted.
+            self.torrents[index].observe_checked();
             // Checked after sampling: a write the storage refused can also be
             // what moved the torrent into librqbit's error state.
             if let Some((abort, file)) = self.torrents[index].storage.aborted() {
@@ -740,7 +846,9 @@ impl Swarm<'_> {
                         }
                     }
                     if let Some(live) = &stats.live {
-                        torrent.checked_bytes = live.snapshot.downloaded_and_checked_bytes;
+                        torrent.checked_bytes = torrent
+                            .checked_bytes
+                            .max(live.snapshot.downloaded_and_checked_bytes);
                     }
                 }
                 TorrentStatsState::Error => {
@@ -763,14 +871,22 @@ impl Swarm<'_> {
                 self.torrents[index].files[position].published = true;
                 published = true;
             }
-            if self.torrents[index].done()
-                && let Some(id) = self.torrents[index].id.take()
-            {
+            if self.torrents[index].done() {
                 // Stop serving the torrent's pieces as soon as its files are in place.
-                let _ = self.session.delete(TorrentIdOrHash::Id(id), false).await;
+                self.delete(index).await;
             }
         }
         Ok(published)
+    }
+
+    /// Delete a torrent from the session, after a last read of its counter,
+    /// which stops with it.
+    async fn delete(&mut self, index: usize) {
+        let torrent = &mut self.torrents[index];
+        if let Some(id) = torrent.id.take() {
+            torrent.observe_checked();
+            let _ = self.session.delete(TorrentIdOrHash::Id(id), false).await;
+        }
     }
 
     async fn publish(
@@ -801,7 +917,8 @@ impl Swarm<'_> {
         cause: IntegrityCause,
         file_index: Option<usize>,
     ) -> SwarmError {
-        let torrent = &mut self.torrents[index];
+        self.delete(index).await;
+        let torrent = &self.torrents[index];
         let pin = file_index
             .and_then(|file| torrent.storage.mapped(file))
             .map(|mapped| mapped.pin)
@@ -813,9 +930,6 @@ impl Swarm<'_> {
                     .map(|file| file.pin)
             })
             .unwrap_or(torrent.files[0].pin);
-        if let Some(id) = torrent.id.take() {
-            let _ = self.session.delete(TorrentIdOrHash::Id(id), false).await;
-        }
         let artifact = &self.pins[pin];
         let entry = RejectedTorrent {
             infohash: torrent.infohash.clone(),
@@ -826,13 +940,19 @@ impl Swarm<'_> {
         let cache = Arc::clone(self.cache);
         // A list that cannot be written only costs one more attempt at the
         // torrent on a later run, which is checked the same way; the
-        // integrity failure is what the caller must see.
-        let _ = blocking(move || cache.reject(entry)).await;
+        // integrity failure is what the caller must see, with the reason the
+        // torrent was not listed.
+        let unlisted = blocking(move || cache.reject(entry))
+            .await
+            .err()
+            .map(|error| error.to_string());
         SwarmError::Integrity {
             path: artifact.path().to_owned(),
             repository: torrent.repository.clone(),
             infohash: torrent.infohash.clone(),
             cause,
+            kept: torrent.files.iter().filter(|file| file.published).count(),
+            unlisted,
         }
     }
 
@@ -847,10 +967,8 @@ impl Swarm<'_> {
             Ok(())
         })
         .await;
-        for torrent in &mut self.torrents {
-            if let Some(id) = torrent.id.take() {
-                let _ = self.session.delete(TorrentIdOrHash::Id(id), false).await;
-            }
+        for index in 0..self.torrents.len() {
+            self.delete(index).await;
         }
         self.session.stop().await;
     }

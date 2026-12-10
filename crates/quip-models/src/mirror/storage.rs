@@ -170,6 +170,9 @@ impl PinnedShared {
         if *sealed {
             return Err(self.abort(StorageAbort::WroteVerifiedFile, file_index));
         }
+        mapped.slot.claim().map_err(|error| {
+            anyhow::anyhow!("could not record the partial file as the swarm's: {error}")
+        })?;
         mapped.slot.file().write_all_at(buf, offset)?;
         Ok(())
     }
@@ -186,14 +189,21 @@ impl PinnedShared {
             .read()
             .unwrap_or_else(|error| error.into_inner());
         let file = mapped.slot.file();
+        let current = file.metadata()?.len();
         if *sealed {
-            if file.metadata()?.len() == length {
+            if current == length {
                 return Ok(());
             }
             return Err(self.abort(StorageAbort::ResizedFile, file_index));
         }
-        // Sparse: no blocks are allocated for the missing bytes.
-        file.set_len(length)?;
+        // Never extended: pieces extend the file as they are written, and a
+        // part left as the HTTP path wrote it stays resumable over HTTP if
+        // the swarm sends nothing. Bytes past the pin, left by another
+        // version of the file, could never be published; the HTTP path
+        // ignores such a part, so cutting them off costs it nothing.
+        if current > length {
+            file.set_len(length)?;
+        }
         Ok(())
     }
 }

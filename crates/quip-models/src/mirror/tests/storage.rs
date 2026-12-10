@@ -7,7 +7,8 @@ use crate::download::{Artifact, Cache, SwarmSlot};
 use librqbit::storage::TorrentStorage;
 use std::{
     fs,
-    os::unix::fs::{FileExt, PermissionsExt},
+    os::unix::fs::{FileExt, MetadataExt, PermissionsExt},
+    path::PathBuf,
     sync::Arc,
     time::Duration,
 };
@@ -69,6 +70,18 @@ impl Fixture {
         tokio::time::timeout(Duration::from_secs(1), self.wake.notified())
             .await
             .is_ok()
+    }
+
+    /// The sidecars in staging.
+    fn sidecars(&self) -> Vec<PathBuf> {
+        fs::read_dir(self._destination.path().join(".quip-download"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                path.extension()
+                    .is_some_and(|extension| extension == "json")
+            })
+            .collect()
     }
 }
 
@@ -162,7 +175,7 @@ async fn a_sealed_file_is_read_but_never_written_again() {
 async fn a_sealed_file_whose_length_changed_is_refused() {
     let fixture = fixture();
     let storage = fixture.storage();
-    storage.ensure_file_length(SELECTED, SIZE as u64).unwrap();
+    storage.pwrite_all(SELECTED, 0, &content(1, SIZE)).unwrap();
     fixture.shared.seal(SELECTED);
     fixture.slot.file().set_len(SIZE as u64 - 1).unwrap();
     assert!(storage.ensure_file_length(SELECTED, SIZE as u64).is_err());
@@ -173,13 +186,27 @@ async fn a_sealed_file_whose_length_changed_is_refused() {
 }
 
 #[tokio::test]
-async fn lengths_are_set_only_for_selected_files_and_only_to_the_pin() {
+async fn lengths_are_checked_only_for_selected_files_and_never_padded() {
     let fixture = fixture();
     let storage = fixture.storage();
     storage.ensure_file_length(SELECTED, SIZE as u64).unwrap();
-    // Sparse: the slot has the pin's length and no bytes written yet.
-    assert_eq!(fixture.slot_bytes(), vec![0; SIZE]);
+    // Pieces extend the slot as they are written; the length check leaves an
+    // empty or partial file as it is, so an HTTP prefix stays resumable.
+    assert!(fixture.slot_bytes().is_empty());
+    fixture.slot.file().write_all_at(b"prefix", 0).unwrap();
+    storage.ensure_file_length(SELECTED, SIZE as u64).unwrap();
+    assert_eq!(fixture.slot_bytes(), b"prefix");
+    // Bytes past the pin, left by another version of the file, are cut off.
+    fixture
+        .slot
+        .file()
+        .write_all_at(&[7; SIZE + 20], 0)
+        .unwrap();
+    storage.ensure_file_length(SELECTED, SIZE as u64).unwrap();
+    assert_eq!(fixture.slot_bytes(), vec![7; SIZE]);
     assert_eq!(fixture.shared.aborted(), None);
+    // None of this binds the slot to the swarm.
+    assert!(fixture.sidecars().is_empty());
 
     let other = fixture_with_length_change(SIZE as u64 + 1);
     assert_eq!(other, Some((StorageAbort::ResizedFile, Some(SELECTED))));
@@ -239,11 +266,38 @@ async fn take_moves_the_shared_state_and_leaves_a_storage_that_fails() {
 async fn removals_never_touch_the_disk() {
     let fixture = fixture();
     let storage = fixture.storage();
-    storage.ensure_file_length(SELECTED, SIZE as u64).unwrap();
+    storage.pwrite_all(SELECTED, 0, &content(1, SIZE)).unwrap();
     let staging = fixture._destination.path().join(".quip-download");
     let before = fs::read_dir(&staging).unwrap().count();
     storage.remove_file(SELECTED, &staging).unwrap();
     storage.remove_directory_if_empty(&staging).unwrap();
     assert_eq!(fs::read_dir(&staging).unwrap().count(), before);
     assert_eq!(fixture.slot_bytes().len(), SIZE);
+}
+
+#[tokio::test]
+async fn the_first_write_binds_the_slot_to_the_swarm_and_nothing_before_it_does() {
+    let fixture = fixture();
+    let storage = fixture.storage();
+    // Reads, length checks, empty writes and refused writes leave the
+    // sidecar as the HTTP path left it: here, absent.
+    let mut buffer = [0; 4];
+    assert!(storage.pread_exact(SELECTED, 0, &mut buffer).is_err());
+    storage.ensure_file_length(SELECTED, SIZE as u64).unwrap();
+    storage.pwrite_all(SELECTED, 0, &[]).unwrap();
+    assert!(storage.pwrite_all(SELECTED, SIZE as u64, b"x").is_err());
+    assert!(fixture.sidecars().is_empty());
+
+    let fixture = self::fixture();
+    let storage = fixture.storage();
+    storage.pwrite_all(SELECTED, 4, b"data").unwrap();
+    let sidecars = fixture.sidecars();
+    assert_eq!(sidecars.len(), 1);
+    let record = fs::read_to_string(&sidecars[0]).unwrap();
+    assert!(record.contains(r#""etag":null"#), "{record}");
+    let bound = fs::metadata(&sidecars[0]).unwrap().ino();
+    // Later writes find the slot bound and leave the sidecar alone.
+    storage.pwrite_all(SELECTED, 0, b"more").unwrap();
+    assert_eq!(fs::metadata(&sidecars[0]).unwrap().ino(), bound);
+    assert_eq!(&fixture.slot_bytes()[..8], b"moredata");
 }

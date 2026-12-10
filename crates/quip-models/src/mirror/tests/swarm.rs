@@ -4,11 +4,11 @@
 
 use super::super::{
     plan::{LookupCache, MirrorPlan, MissingReason, PlanError, PlanRequest, PlannedTorrent, plan},
-    storage::StorageAbort,
+    storage::{PinnedShared, StorageAbort},
     swarm::{
         BLOCKLIST_FILE, IntegrityCause, LoopbackNetwork, NoPeersDetail, SessionHook, SwarmConfig,
-        SwarmError, SwarmNetwork, SwarmSlots, SwarmSummary, blocklist, peer_limit, session_options,
-        transfer_with,
+        SwarmError, SwarmNetwork, SwarmSlots, SwarmSummary, TorrentHook, blocklist, peer_limit,
+        session_options, transfer_with,
     },
     torrent::{Torrent, TrackerAllowlist, select_trackers},
 };
@@ -17,13 +17,13 @@ use super::{
     sha256_hex,
 };
 use crate::download::{
-    Artifact, ArtifactManifest, Cache, DownloadCancellation, DownloadOptions, DownloadProgress,
-    Downloader, MAX_REJECTED, RejectedTorrent, RetryPolicy, SwarmPhase,
+    Artifact, ArtifactManifest, Cache, DownloadCancellation, DownloadError, DownloadOptions,
+    DownloadProgress, Downloader, MAX_REJECTED, RejectedTorrent, RetryPolicy, SwarmPhase,
 };
 use crate::test_http::{Action, Framing, Server, UntrustedTls};
 use librqbit::{ListenerMode, Session};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashMap},
     fs,
     net::{IpAddr, SocketAddr},
     os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, PermissionsExt},
@@ -483,14 +483,25 @@ async fn the_production_blocklist_keeps_a_loopback_seeder_out() {
     let bytes = content(2, 40_000);
     let torrent = TorrentBuilder::new(PIECE).file("model.bin", &bytes);
     let seeder = Seeder::start(&torrent, Seeding::Complete).await;
+    let destination = private_directory();
     let probe = SessionProbe::default();
+    // What the list file holds while the session runs.
+    let written = Arc::new(Mutex::new(None));
+    let on_session: SessionHook = {
+        let keep = probe.hook().unwrap();
+        let written = Arc::clone(&written);
+        let list = staging(destination.path()).join(BLOCKLIST_FILE);
+        Arc::new(move |session: &Arc<Session>| {
+            keep(session);
+            *written.lock().unwrap() = Some(fs::read_to_string(&list).unwrap());
+        })
+    };
     let network = LoopbackNetwork {
         peers: vec![seeder.addr],
         blocklist: true,
-        on_session: probe.hook(),
+        on_session: Some(on_session),
         ..LoopbackNetwork::default()
     };
-    let destination = private_directory();
     let slots = SwarmSlots::open(destination.path(), vec![artifact("model.bin", &bytes)])
         .await
         .unwrap();
@@ -552,11 +563,13 @@ async fn the_production_blocklist_keeps_a_loopback_seeder_out() {
             "{allowed}"
         );
     }
-    // The list is written inside the destination's staging directory.
+    // The list is written inside the destination's staging directory for
+    // the session and removed after it.
     assert_eq!(
-        fs::read_to_string(staging(destination.path()).join(BLOCKLIST_FILE)).unwrap(),
-        blocklist()
+        written.lock().unwrap().as_deref(),
+        Some(blocklist().as_str())
     );
+    assert!(!staging(destination.path()).join(BLOCKLIST_FILE).exists());
     seeder.stop().await;
 }
 
@@ -611,6 +624,133 @@ async fn eight_torrents_share_the_peer_budget_within_a_few_descriptors() {
     let most = most.into_inner();
     assert!(most < 200, "{most} descriptors open");
     seeder.stop().await;
+}
+
+/// Peers on loopback that accept a connection, read the BitTorrent
+/// handshake and never answer, so each connection holds one of the
+/// torrent's peer permits until librqbit's handshake timeout. They count the
+/// open connections of each infohash.
+struct SilentPeers {
+    addrs: Vec<SocketAddr>,
+    /// Per infohash: connections open now, and the most open at once.
+    counts: Arc<Mutex<HashMap<String, (usize, usize)>>>,
+    tasks: tokio::task::JoinSet<()>,
+}
+
+impl SilentPeers {
+    async fn start(count: usize) -> Self {
+        use tokio::io::AsyncReadExt;
+        let counts = Arc::new(Mutex::new(HashMap::<String, (usize, usize)>::new()));
+        let mut tasks = tokio::task::JoinSet::new();
+        let mut addrs = Vec::new();
+        for _ in 0..count {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            addrs.push(listener.local_addr().unwrap());
+            let counts = Arc::clone(&counts);
+            tasks.spawn(async move {
+                let mut connections = tokio::task::JoinSet::new();
+                while let Ok((mut stream, _)) = listener.accept().await {
+                    let counts = Arc::clone(&counts);
+                    connections.spawn(async move {
+                        // 19, "BitTorrent protocol", 8 reserved bytes, the
+                        // infohash and the peer ID.
+                        let mut handshake = [0; 68];
+                        if stream.read_exact(&mut handshake).await.is_err() {
+                            return;
+                        }
+                        let infohash: String = handshake[28..48]
+                            .iter()
+                            .map(|byte| format!("{byte:02x}"))
+                            .collect();
+                        {
+                            let mut counts = counts.lock().unwrap();
+                            let (open, most) = counts.entry(infohash.clone()).or_default();
+                            *open += 1;
+                            *most = (*most).max(*open);
+                        }
+                        let mut rest = [0; 256];
+                        while matches!(stream.read(&mut rest).await, Ok(read) if read > 0) {}
+                        counts.lock().unwrap().get_mut(&infohash).unwrap().0 -= 1;
+                    });
+                }
+            });
+        }
+        Self {
+            addrs,
+            counts,
+            tasks,
+        }
+    }
+
+    /// The most connections of `infohash` open at once.
+    fn most(&self, infohash: &str) -> usize {
+        self.counts
+            .lock()
+            .unwrap()
+            .get(infohash)
+            .map_or(0, |(_, most)| *most)
+    }
+
+    fn open(&self) -> usize {
+        self.counts
+            .lock()
+            .unwrap()
+            .values()
+            .map(|(open, _)| open)
+            .sum()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn librqbit_holds_each_of_eight_torrents_to_eight_peers() {
+    let _serial = SERIAL.lock().await;
+    let files: Vec<Vec<u8>> = (0..8).map(|seed| content(40 + seed, 20_000)).collect();
+    let torrents: Vec<TorrentBuilder> = files
+        .iter()
+        .enumerate()
+        .map(|(index, bytes)| {
+            let mut torrent = TorrentBuilder::new(PIECE).file(&format!("part-{index}.bin"), bytes);
+            torrent.name = format!("limited-{index}");
+            torrent
+        })
+        .collect();
+    // More peers than the limit, for every torrent.
+    let silent = SilentPeers::start(10).await;
+    let destination = private_directory();
+    let pins = files
+        .iter()
+        .enumerate()
+        .map(|(index, bytes)| artifact(&format!("part-{index}.bin"), bytes))
+        .collect();
+    let slots = SwarmSlots::open(destination.path(), pins).await.unwrap();
+    let plan = MirrorPlan {
+        torrents: torrents
+            .iter()
+            .enumerate()
+            .map(|(index, torrent)| planned(torrent, &[(index, &format!("part-{index}.bin"))]))
+            .collect(),
+    };
+    let limit = peer_limit(plan.torrents.len());
+    assert_eq!(limit, 8);
+    let run = swarm_run(&impatient(peers(&silent.addrs)), &plan, &slots).await;
+    assert!(
+        matches!(
+            run.error(),
+            SwarmError::NoPeers {
+                detail: NoPeersDetail::NoneSentData { .. },
+                ..
+            }
+        ),
+        "{}",
+        run.error()
+    );
+    // Every torrent used its whole share of the budget and never more, so
+    // librqbit received the limit and enforces it per torrent.
+    for torrent in &torrents {
+        assert_eq!(silent.most(&torrent.infohash()), limit, "{}", torrent.name);
+    }
+    assert!(eventually(Duration::from_secs(5), || silent.open() == 0).await);
+    drop(silent.tasks);
 }
 
 // --- No peers, stalls and integrity ---------------------------------------
@@ -747,10 +887,16 @@ async fn a_stalled_swarm_keeps_the_slot_and_a_new_seeder_finishes_it() {
     assert_eq!(waited, SHORT);
     assert_eq!(total, bytes.len() as u64);
     assert!(available > 0 && available < total, "{available}");
-    assert!(run.error().to_string().starts_with(
-        "the Pirate Face swarm sent no verified data for 3 seconds (0 peers, 0 seeders); "
-    ));
-    assert_eq!(parts(destination.path()), [bytes.len() as u64]);
+    assert_eq!(
+        run.error().to_string(),
+        format!(
+            "the Pirate Face swarm sent no verified data for 3 seconds (0 peers, 0 seeders); {available} of {total} bytes are kept for the next download from Pirate Face"
+        )
+    );
+    // The part holds what arrived; pieces extend it, nothing pads it out.
+    let kept = parts(destination.path());
+    assert_eq!(kept.len(), 1);
+    assert!(kept[0] > 0 && kept[0] <= total, "{kept:?}");
     assert!(tree(destination.path()).is_empty());
 
     let fresh = Seeder::start(&torrent, Seeding::Complete).await;
@@ -824,11 +970,15 @@ async fn a_torrent_whose_file_fails_its_pin_is_rejected_and_never_planned_again(
             repository,
             infohash: rejected,
             cause,
+            kept,
+            unlisted,
         } => {
             assert_eq!(path, "model.bin");
             assert_eq!(repository, REPOSITORY);
             assert_eq!(rejected, &infohash);
             assert_eq!(*cause, IntegrityCause::DigestMismatch);
+            assert_eq!(*kept, 0);
+            assert_eq!(*unlisted, None);
         }
         other => panic!("expected Integrity, got {other}"),
     }
@@ -929,6 +1079,7 @@ async fn a_complete_swarm_slot_publishes_with_no_peer_and_no_wait() {
         // An earlier run wrote every byte and stopped before publishing.
         let cache = Arc::new(Cache::open(destination.path()).unwrap());
         let slot = cache.swarm_slot(&pinned).unwrap();
+        slot.claim().unwrap();
         slot.file().write_all_at(&bytes, 0).unwrap();
     }
     let slots = SwarmSlots::open(destination.path(), vec![pinned])
@@ -1061,6 +1212,92 @@ async fn an_http_prefix_hands_over_with_its_complete_pieces_reused() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_swarm_run_that_fetches_nothing_leaves_an_http_prefix_resumable() {
+    let _serial = SERIAL.lock().await;
+    let bytes: &'static [u8] = content(35, 512 * 1024).leak();
+    let prefix = 200 * 1024;
+    let server = Server::start(move |request| {
+        if request.header("range").is_none() {
+            Action::bytes(200, "application/octet-stream", &bytes[..prefix])
+                .header("ETag", "\"v1\"")
+                .framing(Framing::Truncated(bytes.len()))
+        } else {
+            Action::bytes(206, "application/octet-stream", &bytes[prefix..])
+                .header("ETag", "\"v1\"")
+                .header(
+                    "Content-Range",
+                    &format!("bytes {prefix}-{}/{}", bytes.len() - 1, bytes.len()),
+                )
+        }
+    })
+    .await;
+    let destination = private_directory();
+    let manifest = http_manifest("model.bin", &server.url("/model.bin"), bytes);
+    assert!(
+        http_downloader()
+            .download(
+                &manifest,
+                destination.path(),
+                &DownloadCancellation::new(),
+                |_| {}
+            )
+            .await
+            .is_err()
+    );
+    let sidecar = || {
+        let found: Vec<String> = staging_names(destination.path())
+            .iter()
+            .filter(|name| name.ends_with(".json"))
+            .map(|name| fs::read_to_string(staging(destination.path()).join(name)).unwrap())
+            .collect();
+        assert_eq!(found.len(), 1);
+        found.into_iter().next().unwrap()
+    };
+    let http_record = sidecar();
+    assert_eq!(parts(destination.path()), [prefix as u64]);
+
+    // Hugging Face failed, and the swarm has no peers.
+    let torrent = TorrentBuilder::new(PIECE).file("model.bin", bytes);
+    let slots = SwarmSlots::open(destination.path(), vec![artifact("model.bin", bytes)])
+        .await
+        .unwrap();
+    let run = swarm_run(
+        &impatient(peers(&[])),
+        &one(&torrent, &[(0, "model.bin")]),
+        &slots,
+    )
+    .await;
+    assert_eq!(run.no_peers(), NoPeersDetail::NoneFound);
+    // The initial check saw the prefix's pieces, but nothing was written.
+    assert!(run.last().available_bytes >= (prefix as u64 / PIECE) * PIECE);
+    drop(slots);
+    assert_eq!(parts(destination.path()), [prefix as u64]);
+    assert_eq!(sidecar(), http_record);
+
+    // Hugging Face is back: the next run resumes the prefix over HTTP.
+    let summary = http_downloader()
+        .download(
+            &manifest,
+            destination.path(),
+            &DownloadCancellation::new(),
+            |_| {},
+        )
+        .await
+        .unwrap();
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(
+        requests[1].header("range"),
+        Some(format!("bytes={prefix}-").as_str())
+    );
+    assert_eq!(summary.transferred_bytes, (bytes.len() - prefix) as u64);
+    assert_eq!(
+        fs::read(destination.path().join("model.bin")).unwrap(),
+        bytes
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_cancelled_swarm_partial_survives_an_unreachable_hugging_face_and_resumes() {
     let _serial = SERIAL.lock().await;
     let bytes = content(13, 512 * 1024);
@@ -1089,7 +1326,7 @@ async fn a_cancelled_swarm_partial_survives_an_unreachable_hugging_face_and_resu
     drop(slots);
     let part = || fs::read(part_path(destination.path())).unwrap();
     let partial = part();
-    assert_eq!(partial.len(), bytes.len());
+    assert!(!partial.is_empty() && partial.len() <= bytes.len());
 
     // Hugging Face cannot be reached: the swarm slot is left as it was.
     let refused = {
@@ -1133,6 +1370,7 @@ async fn a_reachable_hugging_face_replaces_a_swarm_partial_from_the_start() {
     {
         let cache = Arc::new(Cache::open(destination.path()).unwrap());
         let slot = cache.swarm_slot(&pinned).unwrap();
+        slot.claim().unwrap();
         slot.file().write_all_at(&bytes[..40_000], 0).unwrap();
     }
     let server = Server::start(move |_| {
@@ -1279,6 +1517,93 @@ async fn pausing_after_a_publish_keeps_the_published_file_sealed() {
     seeder.stop().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_write_refused_in_a_live_session_rejects_the_torrent_and_keeps_its_published_file() {
+    let _serial = SERIAL.lock().await;
+    let first = content(32, 32 * 1024);
+    let second = content(33, 384 * 1024);
+    let torrent = TorrentBuilder::new(PIECE)
+        .file("first.bin", &first)
+        .file("second.bin", &second);
+    let seeder = Seeder::start(&torrent, Seeding::RateLimited(64 * 1024)).await;
+    let destination = private_directory();
+    let slots = SwarmSlots::open(
+        destination.path(),
+        vec![
+            artifact("first.bin", &first),
+            artifact("second.bin", &second),
+        ],
+    )
+    .await
+    .unwrap();
+    let probe = SessionProbe::default();
+    let storage: Arc<Mutex<Option<Arc<PinnedShared>>>> = Arc::default();
+    let on_torrent: TorrentHook = {
+        let storage = Arc::clone(&storage);
+        Arc::new(move |_: &str, shared: &Arc<PinnedShared>| {
+            *storage.lock().unwrap() = Some(Arc::clone(shared));
+        })
+    };
+    let network = LoopbackNetwork {
+        peers: vec![seeder.addr],
+        on_session: probe.hook(),
+        on_torrent: Some(on_torrent),
+        ..LoopbackNetwork::default()
+    };
+    let plan = one(&torrent, &[(0, "first.bin"), (1, "second.bin")]);
+    let second_file = plan.torrents[0].files[1].1;
+    let published = destination.path().join("first.bin");
+    let config = finishing(network);
+    let transfer = swarm_run(&config, &plan, &slots);
+    let seal = async {
+        assert!(eventually(LONG, || published.exists()).await);
+        // As if the second file were already verified: its next piece write
+        // is refused and gives up on the torrent.
+        let shared = storage.lock().unwrap().clone().expect("storage");
+        shared.seal(second_file);
+        destination.path().join("second.bin").exists()
+    };
+    let (run, second_done) = tokio::join!(transfer, seal);
+    assert!(!second_done, "the second file finished before the seal");
+    let infohash = torrent.infohash();
+    match run.error() {
+        SwarmError::Integrity {
+            path,
+            infohash: rejected,
+            cause,
+            kept,
+            unlisted,
+            ..
+        } => {
+            assert_eq!(path, "second.bin");
+            assert_eq!(rejected, &infohash);
+            assert_eq!(
+                *cause,
+                IntegrityCause::Storage(StorageAbort::WroteVerifiedFile)
+            );
+            assert_eq!(*kept, 1);
+            assert_eq!(*unlisted, None);
+        }
+        other => panic!("expected Integrity, got {other}"),
+    }
+    assert_eq!(
+        run.error().to_string(),
+        format!(
+            "Pirate Face torrent {infohash} ({REPOSITORY}) was dropped: torrent wrote to a verified file; 1 verified file from it was kept and the torrent will not be used again"
+        )
+    );
+    assert_eq!(fs::read(&published).unwrap(), first);
+    assert!(!destination.path().join("second.bin").exists());
+    assert_eq!(
+        slots.rejected().await.unwrap(),
+        BTreeSet::from([infohash.clone()])
+    );
+    let session = probe.session().expect("session");
+    assert_eq!(session.with_torrents(|torrents| torrents.count()), 0);
+    assert!(eventually(Duration::from_secs(5), || seeder.live_peers() == 0).await);
+    seeder.stop().await;
+}
+
 // --- No seeding after download ----------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1348,6 +1673,53 @@ async fn each_torrent_stops_serving_when_its_files_publish_and_the_listener_clos
         "the listener or a peer connection outlived the transfer"
     );
     quick.stop().await;
+    slow.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dropped_transfer_stops_listening_and_serving_at_once() {
+    let _serial = SERIAL.lock().await;
+    let bytes = content(34, 512 * 1024);
+    let torrent = TorrentBuilder::new(PIECE).file("model.bin", &bytes);
+    let slow = Seeder::start(&torrent, Seeding::RateLimited(32 * 1024)).await;
+    let destination = private_directory();
+    let slots = SwarmSlots::open(destination.path(), vec![artifact("model.bin", &bytes)])
+        .await
+        .unwrap();
+    let probe = SessionProbe::default();
+    let network = LoopbackNetwork {
+        peers: vec![slow.addr],
+        on_session: probe.hook(),
+        ..LoopbackNetwork::default()
+    };
+    let config = finishing(network);
+    let plan = one(&torrent, &[(0, "model.bin")]);
+    let cancellation = DownloadCancellation::new();
+    let verified = AtomicU64::new(0);
+    let transfer = transfer_with(&config, &plan, &slots, &cancellation, |progress| {
+        verified.fetch_max(progress.transferred_bytes, Ordering::Relaxed);
+    });
+    // The caller stops polling mid-transfer, as `select!`, a timeout or an
+    // aborted task would: no cancellation and no shutdown run.
+    tokio::select! {
+        result = transfer => panic!("the transfer ended first: {result:?}"),
+        arrived = eventually(LONG, || verified.load(Ordering::Relaxed) > 0) => {
+            assert!(arrived, "no verified data");
+        }
+    }
+    assert!(!cancellation.is_cancelled());
+    let session = probe.session().expect("session");
+    let listen = session.listen_addr().expect("listener");
+    let stopped = eventually(Duration::from_secs(5), || {
+        std::net::TcpStream::connect_timeout(&listen, Duration::from_millis(200)).is_err()
+            && slow.live_peers() == 0
+    })
+    .await;
+    assert!(
+        stopped,
+        "the listener or the peer connection outlived the dropped transfer"
+    );
+    drop(session);
     slow.stop().await;
 }
 
@@ -1499,17 +1871,94 @@ fn files_under(root: &Path) -> Vec<PathBuf> {
 
 #[test]
 fn storage_abort_messages_name_the_cause() {
-    assert_eq!(
+    let infohash = "ab".repeat(20);
+    let message = |cause, kept, unlisted: Option<&str>| {
         SwarmError::Integrity {
             path: "model.bin".into(),
             repository: REPOSITORY.into(),
-            infohash: "ab".repeat(20),
-            cause: IntegrityCause::Storage(StorageAbort::WroteOutsidePins),
+            infohash: infohash.clone(),
+            cause,
+            kept,
+            unlisted: unlisted.map(str::to_owned),
         }
-        .to_string(),
+        .to_string()
+    };
+    assert_eq!(
+        message(
+            IntegrityCause::Storage(StorageAbort::WroteOutsidePins),
+            0,
+            None
+        ),
         format!(
-            "Pirate Face torrent {} ({REPOSITORY}) was dropped: torrent wrote outside its pinned files; nothing was installed from it and the torrent will not be used again",
-            "ab".repeat(20)
+            "Pirate Face torrent {infohash} ({REPOSITORY}) was dropped: torrent wrote outside its pinned files; nothing was installed from it and the torrent will not be used again"
         )
     );
+    // Files of the torrent verified earlier in the run stay installed.
+    assert_eq!(
+        message(
+            IntegrityCause::Storage(StorageAbort::WroteVerifiedFile),
+            2,
+            None
+        ),
+        format!(
+            "Pirate Face torrent {infohash} ({REPOSITORY}) was dropped: torrent wrote to a verified file; 2 verified files from it were kept and the torrent will not be used again"
+        )
+    );
+    assert_eq!(
+        message(IntegrityCause::DigestMismatch, 1, None),
+        format!(
+            "model.bin from Pirate Face ({REPOSITORY}, torrent {infohash}) does not match the pinned SHA-256; the file was discarded, 1 verified file from that torrent was kept and the torrent will not be used again"
+        )
+    );
+    // A reject list that could not be written promises nothing.
+    assert_eq!(
+        message(
+            IntegrityCause::Storage(StorageAbort::WrotePastEnd),
+            0,
+            Some("No space left on device")
+        ),
+        format!(
+            "Pirate Face torrent {infohash} ({REPOSITORY}) was dropped: torrent wrote past the end of a pinned file; nothing was installed from it; the torrent could not be added to the reject list, so a later download may try it again: No space left on device"
+        )
+    );
+    assert_eq!(
+        message(IntegrityCause::DigestMismatch, 0, Some("denied")),
+        format!(
+            "model.bin from Pirate Face ({REPOSITORY}, torrent {infohash}) does not match the pinned SHA-256; the file was discarded; the torrent could not be added to the reject list, so a later download may try it again: denied"
+        )
+    );
+}
+
+#[tokio::test]
+async fn pins_that_would_share_a_partial_slot_are_refused() {
+    let destination = private_directory();
+    let (one, other) = (content(30, 100), content(31, 100));
+    let colliding = [
+        vec![artifact("model.bin", &one), artifact("model.bin", &other)],
+        vec![artifact("Model.bin", &one), artifact("model.bin", &other)],
+        vec![artifact("weights", &one), artifact("weights/a.bin", &other)],
+    ];
+    for pins in colliding.clone() {
+        let error = SwarmSlots::open(destination.path(), pins)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                DownloadError::InvalidManifest("colliding artifact paths")
+            ),
+            "{error}"
+        );
+    }
+    let cache = Arc::new(Cache::open(destination.path()).unwrap());
+    for pins in colliding {
+        assert!(SwarmSlots::with_cache(Arc::clone(&cache), pins).is_err());
+    }
+    let distinct = vec![
+        artifact("a/model.bin", &one),
+        artifact("b/model.bin", &other),
+    ];
+    let slots = SwarmSlots::with_cache(cache, distinct).unwrap();
+    let paths: Vec<&str> = slots.pins().iter().map(Artifact::path).collect();
+    assert_eq!(paths, ["a/model.bin", "b/model.bin"]);
 }
