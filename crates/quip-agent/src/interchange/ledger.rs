@@ -171,9 +171,17 @@ pub fn missing_sidecars(transcript: &claude::Transcript, attached: &BTreeSet<Str
     u32::try_from(missing.len()).unwrap_or(u32::MAX)
 }
 
+/// Whether a ledger key has a form Quip writes itself: a notice, the
+/// source's summary, a synthetic result, or `fit`, the key of a fit
+/// checkpoint.
+fn reserved_key(key: &str) -> bool {
+    matches!(key, "fit" | "prior") || key.starts_with("notice:") || key.starts_with("syn:")
+}
+
 /// One ledger entry per prepared node. Keys are unique: a repeated source
 /// key gets `#2`, `#3`, … and nodes Quip wrote get `notice:start`,
-/// `notice:end`, `prior` or `syn:<call id>`.
+/// `notice:end`, `prior` or `syn:<call id>`. A source key that has one of
+/// Quip's own forms, such as a crafted uuid `fit`, starts at `#2`.
 pub fn ledger_nodes(entries: Vec<PreparedForeignEntry>) -> Vec<PreparedForeignNode> {
     let mut used: BTreeSet<String> = BTreeSet::new();
     let mut parent_key: Option<String> = None;
@@ -218,8 +226,15 @@ pub fn ledger_nodes(entries: Vec<PreparedForeignEntry>) -> Vec<PreparedForeignNo
                 (key, role)
             }
         };
-        let mut key = base.clone();
         let mut suffix = 1;
+        if entry.role == EntryRole::Source && reserved_key(&base) {
+            suffix = 2;
+        }
+        let mut key = if suffix > 1 {
+            format!("{base}#{suffix}")
+        } else {
+            base.clone()
+        };
         while used.contains(&key) {
             suffix += 1;
             key = format!("{base}#{suffix}");

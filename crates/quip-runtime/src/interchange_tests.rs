@@ -743,6 +743,34 @@ async fn a_long_call_is_bounded_and_what_no_record_holds_is_refused_before_commi
 }
 
 #[tokio::test]
+async fn a_crafted_uuid_cannot_collide_with_the_fit_checkpoint() {
+    let fixture = Fixture::new();
+    let mut messages = Vec::new();
+    for turn in 0..40 {
+        messages.push(user(&format!("Request {turn}: {}", "detail ".repeat(200))));
+        messages.push(reply(&format!("Answer {turn}: {}", "words ".repeat(200))));
+    }
+    let lines = String::from_utf8(claude_lines(&messages))
+        .unwrap()
+        .replace("00000000-0000-4000-8000-000000000002", "fit");
+    let environment = fixture.environment(&[("PATH", "/usr/bin")]);
+    let mut transfer = Transfer::default();
+    fixture
+        .upload(&mut transfer, &claude_bundle(lines.as_bytes(), &[]))
+        .await;
+    let mut inspect = inspect_at(WORK, Some(environment));
+    inspect.policy.budget_tokens = Some(20_000);
+    let preview = fixture.inspect(&mut transfer, inspect).await.unwrap();
+    assert!(preview.fit.is_some());
+    let receipt = fixture
+        .commit(&mut transfer, commit_for(&preview, Some(environment)))
+        .await
+        .unwrap();
+    assert!(receipt.applied);
+    assert!(receipt.checkpoint, "the fit wrote a checkpoint");
+}
+
+#[tokio::test]
 async fn transcript_limits_skip_lines_window_turns_and_refuse_huge_files() {
     let fixture = Fixture::new();
     // More lines than one transcript may have.

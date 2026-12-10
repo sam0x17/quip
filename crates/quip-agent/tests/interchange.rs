@@ -543,6 +543,38 @@ fn a_sidecar_is_redacted_before_it_is_stored() {
 }
 
 #[test]
+fn a_source_key_never_takes_a_key_quip_writes() {
+    let bytes = String::from_utf8(chain(vec![
+        user("First."),
+        assistant("msg_1", json!([{"type": "text", "text": "One."}])),
+        user("Second."),
+        assistant("msg_2", json!([{"type": "text", "text": "Two."}])),
+        user("Third."),
+    ]))
+    .unwrap()
+    .replace("00000000-0000-4000-8000-000000000002", "fit")
+    .replace("00000000-0000-4000-8000-000000000003", "prior")
+    .replace("00000000-0000-4000-8000-000000000004", "notice:end");
+    let (prepared, _blobs) = import_claude(bytes.as_bytes(), &KnownSecrets::default());
+    let nodes = ledger_nodes(prepared.entries.clone());
+    let keys: Vec<&str> = nodes.iter().map(|node| node.source_key.as_str()).collect();
+    for key in ["fit#2", "prior#2", "notice:end#2"] {
+        assert!(keys.contains(&key), "{keys:?}");
+    }
+    assert!(!keys.contains(&"fit"));
+    assert!(!keys.contains(&"prior"));
+    assert_eq!(keys.last(), Some(&"notice:end"));
+    // So the store accepts a fit checkpoint after them.
+    let checkpoint = quip_store::ForeignCheckpoint {
+        id: NodeId::new(),
+        summary: "Earlier turns.".into(),
+        first_kept: Some(nodes[2].id),
+        system_checkpoint: SystemPatch::default(),
+    };
+    quip_store::check_foreign_entries(&nodes, Some(&checkpoint), false).unwrap();
+}
+
+#[test]
 fn ledger_entries_have_unique_keys_and_roles() {
     let bytes = chain(vec![
         user("Do it."),
