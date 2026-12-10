@@ -9,6 +9,7 @@ pub(super) struct InspectedTools {
 }
 
 impl Executor {
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn execute_tool(
         &self,
         lease: RunLease,
@@ -16,6 +17,7 @@ impl Executor {
         call: (String, String, serde_json::Value),
         existing: Option<&ToolInvocation>,
         cancellation: Cancellation,
+        answer: Option<AnswerTools>,
         progress: &mut Progress,
     ) -> Result<Option<TurnOutcome>, ExecutorError> {
         let (call_id, name, arguments) = call;
@@ -112,7 +114,11 @@ impl Executor {
         // observed result (or finds that the runtime already fenced its lease).
         let worker = tokio::task::spawn_blocking(move || {
             handle.block_on(async move {
-                let result = if !owner.tool_permitted(&name, owner.current_permissions()) {
+                let result = if let Some(tools) = answer
+                    && !answer_permits(tools, &name, &arguments)
+                {
+                    Err(ToolError::Refused(answer_refusal(tools)))
+                } else if !owner.tool_permitted(&name, owner.current_permissions()) {
                     Err(ToolError::Refused(format!(
                         "Tool {name} exceeds this agent's permissions."
                     )))
@@ -347,6 +353,11 @@ impl Executor {
             }
             after = page.last().map(|tool| tool.id);
             for tool in page {
+                // An answer run gave an unknown outcome a placeholder result;
+                // it stays unknown until the user reconciles it.
+                if tool.state == ToolState::OutcomeUnknown && tool.result_node_id.is_some() {
+                    continue;
+                }
                 if matches!(tool.state, ToolState::Started | ToolState::OutcomeUnknown) {
                     result.blocker = Some(
                         "an earlier tool requires reconciliation before execution can continue"
@@ -462,6 +473,35 @@ pub(super) fn pending_calls(
             _ => None,
         })
         .collect())
+}
+
+/// Whether an answer run may execute the call: read-only file tools while it
+/// has its worktree, the agent read tools, and mail that updates, asks or
+/// answers. Everything else is refused as a result.
+pub fn answer_permits(tools: AnswerTools, name: &str, arguments: &serde_json::Value) -> bool {
+    match name {
+        "agent_list" | "agent_result" => true,
+        "agent_send" => matches!(
+            arguments.get("kind").and_then(serde_json::Value::as_str),
+            Some("update" | "question" | "answer")
+        ),
+        "read" | "grep" | "find" | "ls" => tools == AnswerTools::ReadAndMail,
+        _ => false,
+    }
+}
+
+fn answer_refusal(tools: AnswerTools) -> String {
+    let allowed = match tools {
+        AnswerTools::ReadAndMail => {
+            "read, grep, find, ls, agent_list, agent_result and agent_send (update, question, answer)"
+        }
+        AnswerTools::MailOnly => {
+            "agent_send (update, question, answer), agent_list and agent_result"
+        }
+    };
+    format!(
+        "Not available while you are answering mail. You can use {allowed}. End your turn when you have replied; your task continues when you are resumed."
+    )
 }
 
 /// How a native or coordination tool affects the world, by name. Tools this

@@ -27,7 +27,7 @@ pub use preview::{
     MAX_PREVIEW_TOOLS, PREVIEW_ARGUMENT_BYTES, PREVIEW_TEXT_BYTES, PREVIEW_THINKING_BYTES,
     TurnObserver,
 };
-pub use tools::tool_effect;
+pub use tools::{answer_permits, tool_effect};
 use tools::{latest_tool_group, pending_calls};
 
 use crate::{
@@ -128,6 +128,27 @@ pub trait InferenceRouter: Send + Sync {
     fn route(&self, session: SessionId, run: Option<RunId>, private: bool) -> InferenceFuture<'_>;
 }
 
+/// How one execution runs, beyond its lease and cancellation.
+#[derive(Clone, Default)]
+pub struct RunOptions<'a> {
+    pub goal_prompt: Option<&'a str>,
+    /// Cancelled to pause the run at its next boundary: the model generation
+    /// stops, started tools finish, and the run pauses before anything else.
+    /// Make it a child of the run's cancellation.
+    pub generation_stop: Option<Cancellation>,
+    /// Set for a one-turn answer run.
+    pub answer: Option<AnswerMode>,
+}
+
+/// A one-turn answer run: the agent reads and answers its mail with a
+/// narrow set of tools, without continuing its task.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AnswerMode {
+    pub tools: AnswerTools,
+    /// The text that opens the run's first mail.
+    pub framing: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TurnOutcome {
     Completed,
@@ -220,9 +241,26 @@ impl Executor {
         cancellation: Cancellation,
         goal_prompt: Option<&str>,
     ) -> Result<TurnOutcome, ExecutorError> {
+        self.execute_with(
+            lease,
+            cancellation,
+            RunOptions {
+                goal_prompt,
+                ..RunOptions::default()
+            },
+        )
+        .await
+    }
+
+    pub async fn execute_with(
+        &self,
+        lease: RunLease,
+        cancellation: Cancellation,
+        options: RunOptions<'_>,
+    ) -> Result<TurnOutcome, ExecutorError> {
         let mut progress = Progress::new(lease, self.observer.clone());
         let result = self
-            .execute_inner(lease, cancellation, goal_prompt, &mut progress)
+            .execute_inner(lease, cancellation, options, &mut progress)
             .await;
         progress.finish(&result);
         result
@@ -232,9 +270,18 @@ impl Executor {
         &self,
         lease: RunLease,
         cancellation: Cancellation,
-        goal_prompt: Option<&str>,
+        options: RunOptions<'_>,
         progress: &mut Progress,
     ) -> Result<TurnOutcome, ExecutorError> {
+        let goal_prompt = options.goal_prompt;
+        let answer = options.answer.as_ref();
+        let answer_tools = answer.map(|mode| mode.tools);
+        // A boundary pause stops model work; the run's cancellation stops
+        // tools too.
+        let stop = options
+            .generation_stop
+            .clone()
+            .unwrap_or_else(|| cancellation.clone());
         let run = self.journal.get_run(lease.run_id).await?;
         if run.lease() != lease || run.state != RunState::Running {
             return Err(ExecutorError::Invariant(
@@ -245,8 +292,11 @@ impl Executor {
             return self.pause(lease, "user requested pause").await;
         }
         let session = self.journal.get_session(run.session_id).await?;
+        // An answer run whose worktree is gone works from another directory
+        // with no file tools.
+        let mail_only = answer_tools == Some(AnswerTools::MailOnly);
         if session.active_branch != run.branch_id
-            || self.tool_context.cwd != std::path::Path::new(&session.cwd)
+            || (!mail_only && self.tool_context.cwd != std::path::Path::new(&session.cwd))
         {
             return self
                 .block(
@@ -265,9 +315,17 @@ impl Executor {
         // Set when unread mail continued the run at a final boundary, until
         // the response to that mail is appended.
         let mut continuing = false;
+        // An answer run first gives its calls that will not run a result,
+        // stages its framing with its first mail, and bounds its requests.
+        let mut unrun_settled = answer.is_none();
+        let mut framed = false;
+        let mut requests: u8 = 0;
         loop {
             if cancellation.is_cancelled() {
                 return self.pause(lease, "turn cancelled").await;
+            }
+            if stop.is_cancelled() {
+                return self.pause(lease, "paused at its boundary").await;
             }
             let mut loaded = match self.load_context(run.branch_id).await {
                 Ok(context) => context,
@@ -317,7 +375,8 @@ impl Executor {
                     .iter()
                     .find(|(name, _)| name == "active_goal")
                     .map(|(_, value)| value.as_str());
-                if previous_goal != goal_prompt {
+                // An answer run leaves the goal section as its work left it.
+                if answer.is_none() && previous_goal != goal_prompt {
                     patch
                         .sections
                         .push(("active_goal".into(), goal_prompt.map(str::to_owned)));
@@ -339,6 +398,15 @@ impl Executor {
                 Ok(pending) => pending,
                 Err(reason) => return self.block(lease, reason).await,
             };
+            if !unrun_settled {
+                if self
+                    .settle_unrun_call(lease, run.id, &loaded.branch, &pending)
+                    .await?
+                {
+                    continue;
+                }
+                unrun_settled = true;
+            }
             let prior_tools = self
                 .inspect_tools(run.id, &pending, latest_tool_group(&loaded.projection))
                 .await?;
@@ -359,6 +427,7 @@ impl Executor {
                             (call_id.clone(), name, arguments),
                             prior_tools.pending.get(&call_id),
                             cancellation.clone(),
+                            answer_tools,
                             progress,
                         )
                         .await?
@@ -401,7 +470,7 @@ impl Executor {
                     .await?;
                 continue;
             }
-            if !steering_checked {
+            if !steering_checked && answer.is_none() {
                 steering_checked = true;
                 // A user message at the tail may be a queued message appended
                 // just before a pause or crash. Give it a response first.
@@ -419,6 +488,9 @@ impl Executor {
                 {
                     continue;
                 }
+            }
+            if answer.is_some() && requests >= AnswerRun::REQUEST_LIMIT {
+                return self.end_answer(lease).await;
             }
             progress.phase(TurnPhase::WaitingForModel);
             let route = match &self.inference_router {
@@ -495,10 +567,12 @@ impl Executor {
                 .map_or(self.policy.context_window, |ceiling| {
                     ceiling.min(self.policy.context_window)
                 });
+            let framing = answer.filter(|_| !framed).map(|mode| mode.framing.clone());
             if self
-                .stage_pending_mail(lease, &loaded.branch, window, None)
+                .stage_pending_mail(lease, &loaded.branch, window, framing)
                 .await?
             {
+                framed = true;
                 loaded = match self.load_context(run.branch_id).await {
                     Ok(context) => context,
                     Err(ExecutorError::Invariant(reason)) => {
@@ -507,6 +581,16 @@ impl Executor {
                     }
                     Err(error) => return Err(error),
                 };
+            } else if answer.is_some()
+                && loaded
+                    .projection
+                    .messages
+                    .last()
+                    .is_none_or(|message| message.role == Role::Assistant)
+            {
+                // Nothing is left to answer: the mail was read already.
+                drop(permit);
+                return self.end_answer(lease).await;
             } else if continuing {
                 // Only this run consumes its mail, so the mail that continued
                 // it is still unread. A request without it would end in the
@@ -693,8 +777,9 @@ impl Executor {
                 let mut request = request;
                 request.max_output_tokens =
                     Some(u32::try_from(policy.output_tokens).unwrap_or(u32::MAX));
+                requests = requests.saturating_add(1);
                 let attempt = self
-                    .generate(provider, request, &cancellation, revoked, progress)
+                    .generate(provider, request, &stop, revoked, progress)
                     .await;
                 if let Generation::Interrupted { partial, error } = &attempt
                     && is_capacity(error)
@@ -781,8 +866,8 @@ impl Executor {
                     }
                 }
                 Generation::Interrupted { partial, error } => {
-                    let engine_stopped = !cancellation.is_cancelled()
-                        && revoked.is_some_and(Cancellation::is_cancelled);
+                    let engine_stopped =
+                        !stop.is_cancelled() && revoked.is_some_and(Cancellation::is_cancelled);
                     let reason = if engine_stopped {
                         ENGINE_DISABLED_RUN_REASON.into()
                     } else {
@@ -790,7 +875,7 @@ impl Executor {
                     };
                     self.persist_partial(lease, &mut loaded.branch, &partial, &reason)
                         .await?;
-                    return if cancellation.is_cancelled()
+                    return if stop.is_cancelled()
                         || (!engine_stopped && error.kind == ErrorKind::Cancelled)
                     {
                         self.pause(lease, reason).await
@@ -820,6 +905,76 @@ impl Executor {
         }
     }
 
+    /// End an answer run: the store restores the run it resumed, or
+    /// completes the run it began.
+    async fn end_answer(&self, lease: RunLease) -> Result<TurnOutcome, ExecutorError> {
+        match self
+            .command(Command::EndAnswerRun { lease })
+            .await?
+            .outcome
+            .result
+        {
+            CommandResult::Run(run) => Self::completed(run),
+            _ => Err(ExecutorError::Invariant(
+                "ending an answer run returned no run".into(),
+            )),
+        }
+    }
+
+    /// Give one call the answer run will not execute a result: a call that
+    /// never started, or a placeholder for one whose outcome is unknown.
+    /// Returns whether it settled one; the context must then be reloaded.
+    async fn settle_unrun_call(
+        &self,
+        lease: RunLease,
+        run: RunId,
+        branch: &Branch,
+        pending: &[(String, String, serde_json::Value)],
+    ) -> Result<bool, ExecutorError> {
+        if pending.is_empty() {
+            return Ok(false);
+        }
+        let mut recorded = BTreeMap::new();
+        let mut after = None;
+        loop {
+            let page = self
+                .journal
+                .list_run_tools(run, after, MAX_QUERY_ITEMS)
+                .await?;
+            if page.is_empty() {
+                break;
+            }
+            after = page.last().map(|tool| tool.id);
+            for tool in page {
+                recorded.insert(tool.call_id.clone(), tool);
+            }
+        }
+        for (call_id, name, arguments) in pending {
+            let disposition = match recorded.get(call_id) {
+                None => UnrunCall::Skipped,
+                Some(tool) if tool.state == ToolState::Prepared => UnrunCall::Skipped,
+                Some(tool)
+                    if tool.state == ToolState::OutcomeUnknown && tool.result_node_id.is_none() =>
+                {
+                    UnrunCall::UnknownPlaceholder
+                }
+                Some(_) => continue,
+            };
+            self.command(Command::SettleUnrunCall {
+                lease,
+                call_id: call_id.clone(),
+                name: name.clone(),
+                arguments: arguments.clone(),
+                disposition,
+                expected_revision: branch.context_revision,
+                node_id: NodeId::new(),
+            })
+            .await?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     fn completed(finished: Run) -> Result<TurnOutcome, ExecutorError> {
         match finished.state {
             RunState::Completed => Ok(TurnOutcome::Completed),
@@ -827,6 +982,12 @@ impl Executor {
                 reason: finished
                     .reason
                     .unwrap_or_else(|| "user requested pause".into()),
+            }),
+            // An answer run returns its run to the state it resumed it from.
+            RunState::Blocked | RunState::Interrupted => Ok(TurnOutcome::Blocked {
+                reason: finished
+                    .reason
+                    .unwrap_or_else(|| "no reason recorded".into()),
             }),
             _ => Err(ExecutorError::Invariant(
                 "completion returned an unexpected run state".into(),
