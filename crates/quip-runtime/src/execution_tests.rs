@@ -29,6 +29,11 @@ struct Fixture {
 
 impl Fixture {
     async fn new() -> Self {
+        Self::with(|_, _| {}).await
+    }
+
+    /// A fixture whose paths and configuration `configure` adjusts first.
+    async fn with(configure: impl FnOnce(&RuntimePaths, &mut ExecutionConfig)) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let paths = RuntimePaths::new(
             directory.path().join("state"),
@@ -72,7 +77,7 @@ impl Fixture {
                 }
             }
         });
-        let config = ExecutionConfig::qwen(
+        let mut config = ExecutionConfig::qwen(
             "http://127.0.0.1:9/v1/chat/completions",
             "supervisor-test",
             std::env::current_exe().unwrap(),
@@ -80,6 +85,7 @@ impl Fixture {
             1024,
         )
         .unwrap();
+        configure(&paths, &mut config);
         let supervisor = Supervisor::new(config, &paths, journal.clone(), None).unwrap();
         let model_admission = supervisor.admission.clone().acquire_owned().await.unwrap();
         Self {
@@ -729,4 +735,108 @@ done
     fixture.supervisor.extensions.shutdown().await.unwrap();
     assert!(!fixture.supervisor.has_tool_sessions());
     fixture.stop().await;
+}
+
+/// The settings watch compares the file with its key from before the wake
+/// check read the settings, so a grant made right after a check that left
+/// goal work blocked, before the watch's first tick, readies it at that
+/// tick. The test runs the check and the tick itself, so no timer decides.
+#[tokio::test]
+async fn a_grant_right_after_a_permission_wake_check_readies_the_work_at_the_next_tick() {
+    let no_shell = AgentPermissions {
+        shell: false,
+        ..AgentPermissions::FULL
+    };
+    let mut fixture = Fixture::with(|paths, config| {
+        crate::SettingsStore::open(&paths.config)
+            .unwrap()
+            .initialize(crate::Settings {
+                agents: AgentSettings {
+                    permissions: no_shell,
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .unwrap();
+        config.agents_from_settings = true;
+    })
+    .await;
+    let CommandResult::Session(session) = fixture
+        .command(Command::CreateSession {
+            id: SessionId::new(),
+            branch_id: BranchId::new(),
+            parent_id: None,
+            cwd: fixture.directory.path().to_str().unwrap().into(),
+            name: "permission watch".into(),
+            environment: None,
+        })
+        .await
+    else {
+        panic!("create_session did not return a session");
+    };
+    let id = CommandId::new();
+    fixture
+        .supervisor
+        .control_goal(GoalRequest {
+            id,
+            session_id: session.id,
+            command: GoalUserCommand::Create {
+                spec: GoalSpec {
+                    objective: "Run the checks.".into(),
+                    criteria: Vec::new(),
+                },
+            },
+        })
+        .await
+        .unwrap();
+    let goal = GoalId(id.0);
+    let blobs = fixture.supervisor.blobs.clone();
+    let status = |blobs: Arc<BlobStore>| {
+        fixture.journal.call(move |store| {
+            Ok(goals::get_goal(store, &blobs, session.id, Some(goal))?
+                .unwrap()
+                .record
+                .checkpoint
+                .status)
+        })
+    };
+    fixture
+        .journal
+        .call({
+            let blobs = blobs.clone();
+            move |store| {
+                goals::block_work(
+                    store,
+                    &blobs,
+                    goal,
+                    quip_agent::goals::BlockReason::Permission {
+                        permission: "shell".into(),
+                        next_action: "Needs shell commands.".into(),
+                    },
+                )
+            }
+        })
+        .await
+        .unwrap();
+
+    // The check after a settlement leaves the work waiting and arms the
+    // watch, which a tick without a change leaves armed.
+    fixture.supervisor.wake_permission_goals().await.unwrap();
+    assert!(fixture.supervisor.watching_settings());
+    fixture.supervisor.watch_settings().await.unwrap();
+    assert!(fixture.supervisor.watching_settings());
+    assert_eq!(
+        status(blobs.clone()).await.unwrap(),
+        GoalStatusKind::Blocked
+    );
+
+    let store = crate::SettingsStore::open(fixture.directory.path().join("config")).unwrap();
+    let snapshot = store.load().unwrap();
+    let mut settings = snapshot.settings;
+    settings.agents.permissions = AgentPermissions::FULL;
+    store.update(&snapshot.stamp, settings).unwrap();
+    fixture.supervisor.watch_settings().await.unwrap();
+    assert_eq!(status(blobs).await.unwrap(), GoalStatusKind::Running);
+    assert!(!fixture.supervisor.watching_settings());
+    assert!(fixture.supervisor.goal_wake_at.is_some());
 }

@@ -185,15 +185,87 @@ pub(super) fn capability(key: &str) -> Option<AgentCapability> {
 /// The most `session` may have: full access for a root chat, or a child's
 /// stored cap within its research workspace.
 fn session_cap(tx: &GoalTransaction<'_>, session: SessionId) -> StoreResult<AgentPermissions> {
-    Ok(tx
-        .coordinated_child(session)?
-        .map_or(AgentPermissions::FULL, |child| {
-            if child.workspace == AgentWorkspace::Research {
-                child.permissions.intersect(AgentPermissions::RESEARCH)
-            } else {
-                child.permissions
-            }
-        }))
+    Ok(cap(tx.coordinated_child(session)?))
+}
+
+/// The most a session may have, given its record as a coordinated `child`.
+fn cap(child: Option<AgentRecord>) -> AgentPermissions {
+    child.map_or(AgentPermissions::FULL, |child| {
+        if child.workspace == AgentWorkspace::Research {
+            child.permissions.intersect(AgentPermissions::RESEARCH)
+        } else {
+            child.permissions
+        }
+    })
+}
+
+/// Readies `record`'s work blocked on a permission that `settings` let its
+/// session use, or that no settings change could give it, and returns
+/// whether some still waits for one. Without `settings`, which could not be
+/// read, nothing is readied. A paused goal stays as it is, even after a
+/// grant, so it neither waits nor is readied.
+pub(super) fn wake_permission_goal(
+    store: &mut Store,
+    blobs: &BlobStore,
+    record: &GoalRecord,
+    settings: Option<GoalSettings>,
+) -> StoreResult<bool> {
+    if record.checkpoint.status.is_terminal() || record.checkpoint.status == GoalStatusKind::Paused
+    {
+        return Ok(false);
+    }
+    let mut goal = read_goal(blobs, record)?;
+    let blocked: Vec<_> = goal
+        .work()
+        .values()
+        .filter_map(|item| match &item.availability {
+            WorkAvailability::Blocked {
+                reason: BlockReason::Permission { permission, .. },
+            } => Some((item.id, item.progress.clone(), permission.clone())),
+            _ => None,
+        })
+        .collect();
+    let Some(settings) = settings.filter(|_| !blocked.is_empty()) else {
+        return Ok(!blocked.is_empty());
+    };
+    let child = match store.get_agent(record.session_id) {
+        Ok(agent) => Some(agent),
+        Err(StoreError::NotFound { .. }) => None,
+        Err(error) => return Err(error),
+    };
+    let view = PermissionView::new(cap(child), settings.permissions, settings.browser);
+    let (ready, waiting): (Vec<_>, Vec<_>) = blocked
+        .into_iter()
+        .partition(|(_, _, permission)| view.releases(permission));
+    if !ready.is_empty() {
+        let now = crate::now_ms();
+        store.execute_goal_operation(
+            blobs,
+            CommandId::new(),
+            &(record.id, record.revision, "permission_wake"),
+            now,
+            |tx| {
+                let mut record = record.clone();
+                for (item, progress, _) in ready {
+                    record = mutate(
+                        tx,
+                        blobs,
+                        &record,
+                        &mut goal,
+                        Authority::Controller,
+                        GoalCommand::Observe {
+                            item,
+                            progress,
+                            availability: WorkAvailability::Ready,
+                        },
+                        now,
+                    )?;
+                }
+                Ok(())
+            },
+        )?;
+    }
+    Ok(!waiting.is_empty())
 }
 
 /// `capabilities` as a sentence names them, with the verb and pronoun that

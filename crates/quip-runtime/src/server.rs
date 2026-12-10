@@ -368,10 +368,13 @@ async fn serve_inner(
                 // evaluated again, so the tick runs while that chat has one.
                 () = async { tool_signal.as_ref().expect("enabled supervisor").notified().await },
                     if tool_signal.is_some() => {},
-                // A scheduler held a turn back: wake both once the settings
-                // read again.
+                // A scheduler held a turn back, or goal work waits for a
+                // permission: wake them once the settings read again or
+                // change.
                 _ = settings_watch.tick(), if supervisor.as_ref().is_some_and(Supervisor::watching_settings) => {
-                    supervisor.as_mut().expect("enabled supervisor").watch_settings();
+                    if let Err(error) = supervisor.as_mut().expect("enabled supervisor").watch_settings().await {
+                        break Err(error);
+                    }
                 },
                 Some(_) = clients.join_next(), if !clients.is_empty() => {},
                 accepted = listener.accept(), if clients.len() < 64 => {

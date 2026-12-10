@@ -46,7 +46,9 @@ impl Supervisor {
                 self.settle_goal(goal.id, attempt.lease, None).await?;
             }
         }
-        self.wake_engine_goals().await
+        self.wake_engine_goals().await?;
+        // The settings may have changed while the daemon was stopped.
+        self.wake_permission_goals().await
     }
 
     pub fn goal_deadline(&self) -> Option<TimestampMs> {
@@ -288,6 +290,52 @@ impl Supervisor {
                 }
             }
         }
+        self.refresh_goal_wake().await.map_err(runtime_error)
+    }
+
+    /// Readies goal work blocked on a permission that the settings now let
+    /// its session use, or that no settings change could give it, and arms
+    /// the settings watch while some still waits. The watch compares the
+    /// settings file with its key from before this check read the settings,
+    /// so a change made after that read is seen at the next tick.
+    pub(super) async fn wake_permission_goals(&mut self) -> Result<()> {
+        let baseline = self.coordination.settings_key();
+        let settings = match self.coordination.ceiling() {
+            quip_agent::executor::Ceiling::Ready(permissions)
+            | quip_agent::executor::Ceiling::Limited { permissions, .. } => Some(GoalSettings {
+                permissions,
+                browser: self.browsers.is_some(),
+            }),
+            // Nothing is readied until the settings read again.
+            quip_agent::executor::Ceiling::Held { .. } => None,
+        };
+        let mut waiting = false;
+        let mut cursor = None;
+        loop {
+            let blobs = self.blobs.clone();
+            let (last, blocked) = self
+                .journal
+                .call(move |store| {
+                    let page = store.active_goals(cursor, 64)?;
+                    let mut blocked = false;
+                    for record in &page {
+                        blocked |=
+                            permissions::wake_permission_goal(store, &blobs, record, settings)?;
+                    }
+                    Ok((page.last().map(|record| record.id), blocked))
+                })
+                .await
+                .map_err(runtime_error)?;
+            waiting |= blocked;
+            cursor = last;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        // Settings that do not come from the file never change, so there is
+        // nothing to watch for.
+        self.permission_watch = baseline.filter(|_| waiting);
+        self.notify_agent_scheduler();
         self.refresh_goal_wake().await.map_err(runtime_error)
     }
 
@@ -676,6 +724,38 @@ fn settle(
         Ok(())
     })?;
     Ok(blocked)
+}
+
+/// Blocks the goal's first work item on `reason`, as a settlement would.
+#[cfg(test)]
+pub(super) fn block_work(
+    store: &mut Store,
+    blobs: &BlobStore,
+    id: GoalId,
+    reason: BlockReason,
+) -> StoreResult<()> {
+    let record = store.get_goal(id)?;
+    let mut goal = read_goal(blobs, &record)?;
+    let item = goal.work().values().next().expect("a goal has work");
+    let (item, progress) = (item.id, item.progress.clone());
+    let now = crate::now_ms();
+    store.execute_goal_operation(blobs, CommandId::new(), &(id, "block"), now, |tx| {
+        mutate(
+            tx,
+            blobs,
+            &record,
+            &mut goal,
+            Authority::Controller,
+            GoalCommand::Observe {
+                item,
+                progress,
+                availability: WorkAvailability::Blocked { reason },
+            },
+            now,
+        )
+        .map(drop)
+    })?;
+    Ok(())
 }
 
 fn wake_engine_goal(store: &mut Store, blobs: &BlobStore, record: &GoalRecord) -> StoreResult<()> {

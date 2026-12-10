@@ -299,6 +299,26 @@ impl Fixture {
         permissions: AgentPermissions,
         settings: GoalSettings,
     ) -> PermissionView {
+        let child = self.spawn(permissions);
+        let mut view = None;
+        // The store refuses an operation that changes no goal, after the
+        // read the test needs.
+        let _ = self.store.execute_goal_operation(
+            &self.blobs,
+            CommandId::new(),
+            &(child, "view"),
+            crate::now_ms(),
+            |tx| {
+                view = Some(PermissionView::of(tx, child, settings)?);
+                Ok(())
+            },
+        );
+        view.unwrap()
+    }
+
+    /// Spawns a child of the fixture's chat whose parent gave it
+    /// `permissions`.
+    fn spawn(&mut self, permissions: AgentPermissions) -> SessionId {
         let child = SessionId::new();
         self.store
             .execute_agent(
@@ -322,20 +342,7 @@ impl Fixture {
                 2,
             )
             .unwrap();
-        let mut view = None;
-        // The store refuses an operation that changes no goal, after the
-        // read the test needs.
-        let _ = self.store.execute_goal_operation(
-            &self.blobs,
-            CommandId::new(),
-            &(child, "view"),
-            crate::now_ms(),
-            |tx| {
-                view = Some(PermissionView::of(tx, child, settings)?);
-                Ok(())
-            },
-        );
-        view.unwrap()
+        child
     }
 
     fn execute(&mut self, command: Command) {
@@ -442,5 +449,88 @@ fn a_child_waits_only_for_what_the_settings_keep_from_its_cap() {
         fixture
             .child_view(NO_SHELL, settings(AgentPermissions::FULL))
             .releases("file_write")
+    );
+}
+
+#[test]
+fn a_wake_readies_work_the_settings_allow_or_no_grant_could_and_leaves_a_pause() {
+    fn wake(fixture: &mut Fixture, permissions: Option<AgentPermissions>) -> bool {
+        let record = fixture.store.get_goal(fixture.goal).unwrap();
+        permissions::wake_permission_goal(
+            &mut fixture.store,
+            &fixture.blobs,
+            &record,
+            permissions.map(settings),
+        )
+        .unwrap()
+    }
+    fn block(fixture: &mut Fixture) {
+        block_work(
+            &mut fixture.store,
+            &fixture.blobs,
+            fixture.goal,
+            BlockReason::Permission {
+                permission: "shell".into(),
+                next_action: "Needs shell commands.".into(),
+            },
+        )
+        .unwrap();
+    }
+    let mut fixture = Fixture::new();
+    block(&mut fixture);
+    assert!(wake(&mut fixture, Some(NO_SHELL)));
+    // Settings that cannot be read ready nothing.
+    assert!(wake(&mut fixture, None));
+    assert_eq!(
+        fixture.view().record.checkpoint.status,
+        GoalStatusKind::Blocked
+    );
+    assert!(!wake(&mut fixture, Some(AgentPermissions::FULL)));
+    let running = fixture.view();
+    assert_eq!(running.record.checkpoint.status, GoalStatusKind::Running);
+    assert!(fixture.store.next_goal_wake().unwrap().is_some());
+
+    block(&mut fixture);
+    let blocked = fixture.view();
+    fixture.control(
+        GoalUserCommand::Pause {
+            target: target(&blocked),
+        },
+        true,
+    );
+    assert!(!wake(&mut fixture, Some(AgentPermissions::FULL)));
+    assert_eq!(
+        fixture.view().record.checkpoint.status,
+        GoalStatusKind::Paused
+    );
+
+    // A child's work blocked on what its parent kept from it, as an older
+    // record could be, is readied: no settings change could give it.
+    let mut fixture = Fixture::new();
+    let child = fixture.spawn(NO_SHELL);
+    fixture.session = child;
+    let id = CommandId::new();
+    control::apply(
+        &mut fixture.store,
+        &fixture.blobs,
+        &GoalRequest {
+            id,
+            session_id: child,
+            command: GoalUserCommand::Create {
+                spec: GoalSpec {
+                    objective: "Check the fixture.".into(),
+                    criteria: Vec::new(),
+                },
+            },
+        },
+        true,
+    )
+    .unwrap();
+    fixture.goal = GoalId(id.0);
+    block(&mut fixture);
+    assert!(!wake(&mut fixture, Some(NO_SHELL)));
+    assert_eq!(
+        fixture.view().record.checkpoint.status,
+        GoalStatusKind::Running
     );
 }

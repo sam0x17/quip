@@ -331,6 +331,10 @@ pub(crate) struct Supervisor {
     /// Set while a scheduler held back a turn because the agent settings
     /// cannot be read, until the daemon's watch finds them readable.
     settings_watch: bool,
+    /// While goal work waits for a permission, the settings file's key as
+    /// it was before the last check of that work read the settings. A
+    /// different key at the watch's tick checks the work again.
+    permission_watch: Option<Option<crate::settings::filesystem::FileKey>>,
     stopping: bool,
     active: HashMap<RunId, ActiveRun>,
     goal_wake_at: Option<TimestampMs>,
@@ -410,6 +414,7 @@ impl Supervisor {
                 &settings,
             )),
             settings_watch: false,
+            permission_watch: None,
             blobs,
             stopping: false,
             admission: Arc::new(Semaphore::new(config.inference_slots)),
@@ -506,23 +511,33 @@ impl Supervisor {
         })
     }
 
-    /// Whether the daemon should watch the settings for the schedulers.
+    /// Whether the daemon should watch the settings for the schedulers or
+    /// for goal work that waits for a permission.
     pub fn watching_settings(&self) -> bool {
-        self.settings_watch
+        self.settings_watch || self.permission_watch.is_some()
     }
 
     /// Runs every 500 ms while the settings watch is armed. Once the agent
     /// settings read again, both schedulers run, so the turns they held
-    /// back start.
-    pub fn watch_settings(&mut self) {
-        if !matches!(
-            self.coordination.ceiling(),
-            quip_agent::executor::Ceiling::Held { .. }
-        ) {
+    /// back start. Once the settings file changes while goal work waits for
+    /// a permission, that work is checked again.
+    pub async fn watch_settings(&mut self) -> Result<()> {
+        if self.settings_watch
+            && !matches!(
+                self.coordination.ceiling(),
+                quip_agent::executor::Ceiling::Held { .. }
+            )
+        {
             self.settings_watch = false;
             self.notify_agent_scheduler();
             self.goal_wake_at = Some(crate::now_ms());
         }
+        if let Some(baseline) = self.permission_watch
+            && self.coordination.settings_key() != Some(baseline)
+        {
+            self.wake_permission_goals().await?;
+        }
+        Ok(())
     }
 
     pub fn cancel_all(&self) {
@@ -623,8 +638,12 @@ impl Supervisor {
         }
         let last = run.last_ceiling.as_ref().and_then(|ceiling| ceiling.get());
         self.active.remove(&id);
-        if let Some(goal) = goal {
-            self.settle_goal(goal, lease, last).await?;
+        // Work that now waits for a permission the user granted during the
+        // attempt is readied at once.
+        if let Some(goal) = goal
+            && self.settle_goal(goal, lease, last).await?
+        {
+            self.wake_permission_goals().await?;
         }
         if coordinated_turn {
             self.finish_agent_turn(id, self.stopping).await?;

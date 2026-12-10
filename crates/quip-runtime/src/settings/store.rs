@@ -155,6 +155,20 @@ impl SettingsStore {
         result
     }
 
+    /// The settings file's device, inode, size and timestamps, which every
+    /// save and hand edit changes, or `None` while it is absent or cannot
+    /// be opened. It costs the directory checks, one `openat` and `fstat`,
+    /// and reads nothing.
+    pub(crate) fn file_key(&self) -> Option<FileKey> {
+        self.directory(false)
+            .and_then(|directory| {
+                directory.read_unless(SETTINGS_FILE, MAX_SETTINGS_BYTES, |_| true)
+            })
+            .ok()
+            .flatten()
+            .map(|(key, _)| key)
+    }
+
     /// Explicit initialization never replaces an existing settings file.
     pub fn initialize(&self, mut settings: Settings) -> SettingsResult<SettingsSnapshot> {
         settings.revision = 0;

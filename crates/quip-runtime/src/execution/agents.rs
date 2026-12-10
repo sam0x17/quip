@@ -76,6 +76,16 @@ impl Coordination {
         }
     }
 
+    /// The saved settings file's key for the daemon's watch, which changes
+    /// with every save or hand edit: `None` when the agent settings do not
+    /// come from the file, so nothing the user does changes them, and
+    /// `Some(None)` while the file is absent or cannot be opened.
+    pub(super) fn settings_key(&self) -> Option<Option<crate::settings::filesystem::FileKey>> {
+        self.saved_settings
+            .as_ref()
+            .map(crate::SettingsStore::file_key)
+    }
+
     /// The agent settings for a tool's own check, the policies and the
     /// user's shell. While they cannot be read, those last in force stay:
     /// nothing is granted or taken away, and the schedulers start no turn
