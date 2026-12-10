@@ -399,7 +399,7 @@ fn dragging_onto_the_edge_rows_scrolls_one_row_per_interval() {
 }
 
 #[test]
-fn a_new_width_a_new_transcript_or_a_suspend_drops_the_selection() {
+fn a_new_transcript_or_a_suspend_drops_the_selection_while_a_resize_keeps_it() {
     let (mut app, mut terminal) = fullscreen_chat(6, 60, 20);
     let (tx, _rx) = mpsc::channel(4);
     let select = |app: &mut App| {
@@ -409,15 +409,18 @@ fn a_new_width_a_new_transcript_or_a_suspend_drops_the_selection() {
         assert!(app.selection.bounds().is_some());
     };
     select(&mut app);
-    // The same width keeps it, even as the height changes.
+    // Pi keeps the selection's rows and columns through any resize, even one that wraps the
+    // transcript again and so moves its text out from under them.
+    let selected = app.selection.bounds();
     let mut shorter = Terminal::new(TestBackend::new(60, 18)).unwrap();
     redraw(&mut app, &mut shorter);
-    assert!(app.selection.bounds().is_some());
+    assert_eq!(app.selection.bounds(), selected);
     let mut narrow = Terminal::new(TestBackend::new(50, 18)).unwrap();
     redraw(&mut app, &mut narrow);
-    assert_eq!(app.selection.bounds(), None);
+    assert_eq!(app.selection.bounds(), selected);
 
     redraw(&mut app, &mut terminal);
+    app.selection.reset();
     select(&mut app);
     app.before_terminal_stop();
     assert_eq!(app.selection, Selection::default());

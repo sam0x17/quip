@@ -84,10 +84,6 @@ impl App {
         } else {
             self.visible_document(&surface.document, area.width, height, top, scrollbar)
         };
-        // Rows wrap again at a new width, so a selection would no longer cover its text.
-        if self.view.area.width != area.width {
-            self.reset_selection();
-        }
         self.view = TranscriptView {
             prompts: std::mem::take(&mut surface.prompts),
             jump_button: None,

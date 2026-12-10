@@ -813,12 +813,13 @@ the wheel still scrolls. When the button comes up, Quip copies the selected
 text with the clipboard tools `/copy` uses: one line per screen row, so wrapped
 lines stay separate, without trailing spaces. ` Copied! ` then shows for a second at the
 top right of the screen; a failed copy shows the clipboard's error, or `Copy
-failed`, for five seconds. A plain click, a press below the transcript, a new
-width, switching chats or branches, and suspending the client clear the
-selection. Fullscreen also asks the terminal to report focus changes: losing
-focus ends a drag in progress and drops what it selected, while a finished
-selection stays. Regular mode leaves the mouse to the terminal, whose own
-selection works as usual.
+failed`, for five seconds. A plain click, a press below the transcript,
+switching chats or branches, and suspending the client clear the selection. A
+resize keeps it on the same rows and columns, as Pi does, even when the
+transcript wraps again under it. Fullscreen also asks the terminal to report
+focus changes: losing focus ends a drag in progress and drops what it
+selected, while a finished selection stays. Regular mode leaves the mouse to
+the terminal, whose own selection works as usual.
 
 `/rename` opens a blank chat-name field. Enter saves the name and Esc cancels.
 You can also supply the name inline with `/rename NAME`. Use `/copy` to copy
