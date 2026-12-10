@@ -1,22 +1,19 @@
 use super::*;
 use crate::native::{ArtifactSink, ObserverFuture, ProcessObserver, ToolLimits};
+use quip_test_support::{
+    bounded::{DEFAULT, eventually},
+    ledger::EffectLedger,
+    mcp::{CallBehavior, FakeMcpHttp, HttpCall, HttpScript, StdioScript, UNAUTHORIZED_BODY},
+    script::pids,
+};
 use quip_types::{BlobRef, ContentBlock, ProcessIdentity};
 use rustix::{
     io::Errno,
     process::{Pid, WaitId, WaitIdOptions, waitid},
 };
 use serde_json::json;
-use std::{
-    cell::Cell,
-    io::Read,
-    sync::{Arc, Mutex},
-};
-use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-    net::{TcpListener, TcpStream},
-    task::JoinHandle,
-    time::{sleep, timeout},
-};
+use std::{cell::Cell, io::Read, path::Path, sync::Arc};
+use tokio::time::timeout;
 
 struct TestSink;
 
@@ -61,50 +58,48 @@ fn tool_context() -> ToolContext {
     }
 }
 
+/// An endpoint that runs `server` in `cwd` with `environment`.
+fn stdio(server: &StdioScript, cwd: &Path, environment: Vec<(OsString, OsString)>) -> McpEndpoint {
+    let (executable, args) = server.command();
+    McpEndpoint::Stdio {
+        executable,
+        args: args.into_iter().map(Into::into).collect(),
+        cwd: cwd.into(),
+        environment,
+    }
+}
+
 #[tokio::test]
 async fn stdio_tracks_notifications_results_and_policy() {
     let root = tempfile::tempdir().unwrap();
-    let fixture = r#"
-test "$QUIP_FIXTURE_ENV" = "value with spaces" || exit 1
-test "$1" = "argument with spaces" || exit 1
-printf '%s\n' "$$" > pid
-while IFS= read -r line; do
-    field=${line#*\"id\":}
-    id=${field%%[!0-9]*}
-    case "$line" in
-      *'"method":"initialize"'*)
-        printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{"listChanged":true}},"serverInfo":{"name":"fixture","version":"1"}}}\n' "$id";;
-      *'"method":"tools/list"'*)
-        if test -f refreshed; then
-            schema='{"name":"cancel_me","inputSchema":{"type":"object"}}'
-        else
-            schema='{"name":"echo","inputSchema":{"type":"object"}},{"name":"cancel_me","inputSchema":{"type":"object"}}'
-        fi
-        printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[%s]}}\n' "$id" "$schema";;
-      *'"method":"tools/call"'*'"name":"cancel_me"'*)
-        : > call_started;;
-      *'"method":"tools/call"'*)
-        : > refreshed
-        printf '{"jsonrpc":"2.0","method":"notifications/tools/list_changed"}\n'
-        printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"echoed"}],"structuredContent":{"answer":42}}}\n' "$id";;
-      *'"method":"notifications/cancelled"'*)
-        printf '%s' "$line" > cancelled;;
-    esac
-done
-"#;
+    let ledger = EffectLedger::new(root.path().join("calls"));
+    let notifications = root.path().join("notifications");
+    let server = StdioScript::new("fixture")
+        .require_env("QUIP_FIXTURE_ENV", "value with spaces")
+        .arg("argument with spaces")
+        .tool("echo", json!({"type": "object"}))
+        .tool("cancel_me", json!({"type": "object"}))
+        // The call changes the listed tools and says so before answering.
+        .on_call(
+            "echo",
+            CallBehavior::withdraw(CallBehavior::notification_then(CallBehavior::Result(
+                json!({
+                    "content": [{"type": "text", "text": "echoed"}],
+                    "structuredContent": {"answer": 42},
+                }),
+            ))),
+        )
+        .on_call("cancel_me", CallBehavior::Hang)
+        .ledger(&ledger.path)
+        .notification_log(&notifications)
+        .pid_file(root.path().join("pid"));
     let mut session = McpSession::new(
         "fixture".into(),
-        McpEndpoint::Stdio {
-            executable: "/bin/sh".into(),
-            args: vec![
-                "-c".into(),
-                fixture.into(),
-                "fixture".into(),
-                "argument with spaces".into(),
-            ],
-            cwd: root.path().into(),
-            environment: vec![("QUIP_FIXTURE_ENV".into(), "value with spaces".into())],
-        },
+        stdio(
+            &server,
+            root.path(),
+            vec![("QUIP_FIXTURE_ENV".into(), "value with spaces".into())],
+        ),
     )
     .unwrap();
     session.timeout = Duration::from_secs(5);
@@ -132,7 +127,7 @@ done
             .await,
         Err(McpError::Disabled)
     ));
-    assert!(!root.path().join("refreshed").exists());
+    assert!(ledger.entries().is_empty());
     let result = session
         .call_if("mcp__fixture__echo", &json!({}), &context, &token, || true)
         .await
@@ -161,6 +156,7 @@ done
             .await,
         Err(McpError::InvalidCall)
     ));
+    assert_eq!(ledger.entries(), ["echo"]);
 
     let cancel = Cancellation::new();
     let arguments = json!({});
@@ -172,14 +168,17 @@ done
         || true,
     );
     let signal = async {
-        wait_for_file(root.path().join("call_started")).await;
+        eventually("the server to receive the call", DEFAULT, || {
+            ledger.count("cancel_me") == 1
+        })
+        .await;
         cancel.cancel();
     };
     let (result, ()) = tokio::join!(dispatch, signal);
     assert!(
         matches!(result, Err(McpError::Uncertain(reason)) if matches!(*reason, McpError::Cancelled))
     );
-    let cancelled = wait_for_file(root.path().join("cancelled")).await;
+    let cancelled = cancelled(&notifications).await;
     assert!(cancelled["params"]["requestId"].is_number());
 
     let mut context = context;
@@ -196,41 +195,41 @@ done
     assert!(
         matches!(result, Err(McpError::Uncertain(reason)) if matches!(*reason, McpError::Timeout))
     );
+    assert_eq!(ledger.entries(), ["echo", "cancel_me", "cancel_me"]);
 
     assert!(session.close());
     assert!(!session.is_connected());
-    assert_child_reaped(wait_for_file(root.path().join("pid")).await);
+    assert_child_reaped(&pids(&root.path().join("pid")));
 }
 
 #[tokio::test]
 async fn cancelled_stdio_handshake_reaps_child() {
     let root = tempfile::tempdir().unwrap();
-    let mut session = McpSession::new(
-        "fixture".into(),
-        McpEndpoint::Stdio {
-            executable: "/bin/sh".into(),
-            args: vec![
-                "-c".into(),
-                r#"printf '%s\n' "$$" > pid; while IFS= read -r line; do :; done"#.into(),
-            ],
-            cwd: root.path().into(),
-            environment: Vec::new(),
-        },
-    )
-    .unwrap();
+    let pid_file = root.path().join("pid");
+    let server = StdioScript::new("fixture")
+        .stall_handshake()
+        .pid_file(&pid_file);
+    let mut session =
+        McpSession::new("fixture".into(), stdio(&server, root.path(), Vec::new())).unwrap();
     let cancellation = Cancellation::new();
-    let (result, pid) = tokio::join!(session.definitions(&cancellation), async {
-        let pid = wait_for_file(root.path().join("pid")).await;
+    let (result, ()) = tokio::join!(session.definitions(&cancellation), async {
+        eventually("the server to start", DEFAULT, || {
+            !pids(&pid_file).is_empty()
+        })
+        .await;
         cancellation.cancel();
-        pid
     });
     assert!(matches!(result, Err(McpError::Cancelled)));
     assert!(!session.is_connected());
-    assert_child_reaped(pid);
+    assert_child_reaped(&pids(&pid_file));
 }
 
-fn assert_child_reaped(value: Value) {
-    let pid = Pid::from_raw(i32::try_from(value.as_i64().unwrap()).unwrap()).unwrap();
+/// Checks that the one process the server recorded has been reaped.
+fn assert_child_reaped(pids: &[u32]) {
+    let [pid] = pids else {
+        panic!("expected one server process: {pids:?}");
+    };
+    let pid = Pid::from_raw(i32::try_from(*pid).unwrap()).unwrap();
     assert!(matches!(
         waitid(
             WaitId::Pid(pid),
@@ -240,190 +239,51 @@ fn assert_child_reaped(value: Value) {
     ));
 }
 
-async fn wait_for_file(path: PathBuf) -> Value {
-    timeout(Duration::from_secs(5), async {
-        loop {
-            if let Ok(text) = std::fs::read_to_string(&path) {
-                if path.ends_with("call_started") {
-                    break Value::Null;
-                }
-                if let Ok(json) = serde_json::from_str(&text) {
-                    break json;
-                }
-            }
-            sleep(Duration::from_millis(10)).await;
-        }
+/// The cancellation notification the server logged.
+async fn cancelled(log: &Path) -> Value {
+    let find = || {
+        std::fs::read_to_string(log)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .find(|notification| notification["method"] == "notifications/cancelled")
+    };
+    eventually("the cancellation notification", DEFAULT, || {
+        find().is_some()
     })
-    .await
-    .unwrap()
-}
-
-struct Request {
-    verb: String,
-    headers: BTreeMap<String, String>,
-    body: Value,
-}
-
-struct Reply {
-    status: &'static str,
-    headers: Vec<(&'static str, String)>,
-    body: String,
-}
-
-impl Reply {
-    fn status(status: &'static str) -> Self {
-        Self {
-            status,
-            headers: Vec::new(),
-            body: String::new(),
-        }
-    }
-
-    fn json(request: &Request, result: Value) -> Self {
-        Self::status("200 OK")
-            .header("Content-Type", "application/json")
-            .body(json!({"jsonrpc":"2.0", "id":request.body["id"], "result":result}).to_string())
-    }
-
-    fn header(mut self, name: &'static str, value: impl Into<String>) -> Self {
-        self.headers.push((name, value.into()));
-        self
-    }
-
-    fn body(mut self, body: String) -> Self {
-        self.body = body;
-        self
-    }
-}
-
-async fn fixture(
-    handler: impl Fn(Request) -> Reply + Send + Sync + 'static,
-) -> (String, JoinHandle<()>) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let endpoint = format!("http://{}/mcp", listener.local_addr().unwrap());
-    let handler = Arc::new(handler);
-    let task = tokio::spawn(async move {
-        while let Ok((stream, _)) = listener.accept().await {
-            let handler = handler.clone();
-            let _connection = tokio::spawn(async move {
-                let _ = respond(stream, &*handler).await;
-            });
-        }
-    });
-    (endpoint, task)
-}
-
-async fn respond(
-    stream: TcpStream,
-    handler: &(impl Fn(Request) -> Reply + Send + Sync + 'static),
-) -> io::Result<()> {
-    let mut stream = BufReader::new(stream);
-    let mut line = String::new();
-    stream.read_line(&mut line).await?;
-    let verb = line.split_ascii_whitespace().next().unwrap_or("").into();
-    let mut headers = BTreeMap::new();
-    loop {
-        line.clear();
-        if stream.read_line(&mut line).await? == 0 || line == "\r\n" {
-            break;
-        }
-        if let Some((name, value)) = line.split_once(':') {
-            headers.insert(name.to_ascii_lowercase(), value.trim().to_owned());
-        }
-    }
-    let length = headers
-        .get("content-length")
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(0);
-    let mut bytes = vec![0; length];
-    stream.read_exact(&mut bytes).await?;
-    let body = serde_json::from_slice(&bytes).unwrap_or_default();
-    let reply = handler(Request {
-        verb,
-        headers,
-        body,
-    });
-    let mut response = format!(
-        "HTTP/1.1 {}\r\nContent-Length: {}\r\nConnection: close\r\n",
-        reply.status,
-        reply.body.len(),
-    );
-    for (name, value) in reply.headers {
-        response.push_str(&format!("{name}: {value}\r\n"));
-    }
-    response.push_str("\r\n");
-    let stream = stream.get_mut();
-    stream.write_all(response.as_bytes()).await?;
-    stream.write_all(reply.body.as_bytes()).await?;
-    stream.shutdown().await
-}
-
-fn tools_description(next: Option<&str>, name: &str) -> Value {
-    let mut result = json!({
-        "tools":[{"name": name, "description":"Fixture tool", "inputSchema":{"type":"object"}}],
-    });
-    if let Some(next) = next {
-        result["nextCursor"] = next.into();
-    }
-    result
+    .await;
+    find().unwrap()
 }
 
 #[tokio::test]
 async fn standard_http_discovers_pages_and_receives_sse() {
-    let methods = Arc::new(Mutex::new(Vec::new()));
-    let records = methods.clone();
-    let (url, server) = fixture(move |request| {
-        if request.verb != "POST" {
-            return Reply::status("405 Method Not Allowed");
-        }
-        let method = request.body["method"].as_str().unwrap();
-        records.lock().unwrap().push(method.to_owned());
-        assert_eq!(request.headers.get("authorization").unwrap(), "Bearer test-only");
-        assert!(request.headers["accept"].contains("application/json"));
-        assert!(request.headers["accept"].contains("text/event-stream"));
-        if method != "server/discover" {
-            assert_eq!(request.headers["mcp-protocol-version"], "2026-07-28");
-            assert_eq!(request.headers["mcp-method"], method);
-        }
-        match method {
-            "server/discover" => Reply::json(&request, json!({
-                "resultType":"complete",
-                "supportedVersions":["2026-07-28"],
-                "capabilities":{"tools":{}},
-                "ttlMs":0,
-                "cacheScope":"private",
-            })),
-            "tools/list" => match request.body["params"]["cursor"].as_str() {
-                None => Reply::json(&request, tools_description(Some("page2"), "check.name")),
-                Some("page2") => Reply::json(&request, tools_description(None, "second")),
-                _ => panic!("unexpected tools list cursor"),
-            },
-            "tools/call" => match request.body["params"]["name"].as_str() {
-                Some("check.name") => {
-                    assert_eq!(request.body["params"]["arguments"], json!({"input":"x"}));
-                    let payload = json!({
-                        "jsonrpc":"2.0",
-                        "id":request.body["id"],
-                        "result":{"resultType":"complete","content":[{"type":"text", "text":"SSE reply"}],"isError":true},
-                    });
-                    Reply::status("200 OK")
-                        .header("Content-Type", "text/event-stream")
-                        .body(format!(": keepalive\n\nevent: message\ndata: {payload}\n\n"))
-                }
-                Some("second") => Reply::json(&request, json!({
-                    "resultType": "input_required", "requestState": "sealed",
+    // The fake checks the protocol version and method headers of every
+    // request after discovery.
+    let server = FakeMcpHttp::start(
+        HttpScript::new("fixture")
+            .tool("check.name", json!({"type": "object"}))
+            .tool("second", json!({"type": "object"}))
+            .page_size(1)
+            .require_bearer("test-only")
+            .on_call(
+                "check.name",
+                HttpCall::Sse(json!({
+                    "resultType": "complete",
+                    "content": [{"type": "text", "text": "SSE reply"}],
+                    "isError": true,
                 })),
-                _ => panic!("unexpected tool"),
-            },
-            _ => panic!("unexpected HTTP method"),
-        }
-    })
+            )
+            .on_call(
+                "second",
+                HttpCall::Json(json!({"resultType": "input_required", "requestState": "sealed"})),
+            ),
+    )
     .await;
 
     let mut session = McpSession::new(
         "fixture".into(),
         McpEndpoint::Http {
-            url,
+            url: server.url(),
             bearer_token: Some("test-only".into()),
         },
     )
@@ -457,7 +317,7 @@ async fn standard_http_discovers_pages_and_receives_sse() {
         matches!(result, Err(McpError::Uncertain(error)) if matches!(*error, McpError::Protocol("server requested another tool input round")))
     );
     assert_eq!(
-        *methods.lock().unwrap(),
+        server.methods(),
         [
             "server/discover",
             "tools/list",
@@ -466,59 +326,44 @@ async fn standard_http_discovers_pages_and_receives_sse() {
             "tools/call"
         ]
     );
-    server.abort();
+    assert_eq!(server.calls()[0]["arguments"], json!({"input":"x"}));
+    assert!(
+        server
+            .bearer_tokens()
+            .iter()
+            .all(|bearer| bearer.as_deref() == Some("test-only"))
+    );
+    server.finish().await;
 }
 
 #[tokio::test]
 async fn expired_http_session_fails_once_then_reconnects_for_next_call() {
-    #[derive(Default)]
-    struct Counts {
-        initializations: usize,
-        calls: usize,
-    }
-    let counts = Arc::new(Mutex::new(Counts::default()));
-    let observed = counts.clone();
-    let (url, server) = fixture(move |request| {
-        if request.verb != "POST" {
-            return Reply::status("405 Method Not Allowed");
-        }
-        match request.body["method"].as_str().unwrap() {
-            "server/discover" => Reply::status("200 OK").header("Content-Type", "application/json").body(
-                json!({"jsonrpc":"2.0","id":request.body["id"],"error":{"code":-32601,"message":"method not found"}}).to_string()
+    // Discovery gets method-not-found, so the client falls back to
+    // initialize; the fake checks the session ID and protocol version of
+    // every later request.
+    let server = FakeMcpHttp::start(
+        HttpScript::new("fixture")
+            .legacy_sessions()
+            .tool("touch", json!({"type": "object"}))
+            .on_call("touch", HttpCall::ExpireSession)
+            .on_call(
+                "touch",
+                HttpCall::Json(
+                    json!({"content":[{"type":"text","text":"second authorized call"}]}),
+                ),
             ),
-            "initialize" => {
-                let mut counts = observed.lock().unwrap();
-                counts.initializations += 1;
-                assert_eq!(request.body["params"]["protocolVersion"], "2025-11-25");
-                Reply::json(&request, json!({
-                    "protocolVersion":"2025-11-25",
-                    "serverInfo":{"name":"fixture","version":"1"},
-                    "capabilities":{"tools":{}},
-                })).header("Mcp-Session-Id", format!("session-{}", counts.initializations))
-            }
-            "notifications/initialized" => Reply::status("202 Accepted"),
-            "tools/list" => {
-                assert_eq!(request.headers["mcp-protocol-version"], "2025-11-25");
-                assert!(request.headers["mcp-session-id"].starts_with("session-"));
-                Reply::json(&request, tools_description(None, "touch"))
-            }
-            "tools/call" => {
-                let mut counts = observed.lock().unwrap();
-                counts.calls += 1;
-                if request.headers["mcp-session-id"] == "session-1" {
-                    Reply::status("404 Not Found")
-                } else {
-                    Reply::json(&request, json!({"content":[{"type":"text","text":"second authorized call"}]}))
-                }
-            }
-            _ => panic!("unexpected HTTP method"),
-        }
-    }).await;
+    )
+    .await;
+    let counts = || {
+        let methods = server.methods();
+        let count = |method: &str| methods.iter().filter(|seen| *seen == method).count();
+        (count("initialize"), count("tools/call"))
+    };
 
     let mut session = McpSession::new(
         "fixture".into(),
         McpEndpoint::Http {
-            url,
+            url: server.url(),
             bearer_token: None,
         },
     )
@@ -532,10 +377,7 @@ async fn expired_http_session_fails_once_then_reconnects_for_next_call() {
     assert!(
         matches!(result, Err(McpError::Uncertain(error)) if matches!(*error, McpError::Expired))
     );
-    {
-        let initial = counts.lock().unwrap();
-        assert_eq!((initial.initializations, initial.calls), (1, 1));
-    }
+    assert_eq!(counts(), (1, 1));
     assert!(!session.is_connected());
     let result = session
         .call_if(call_name, &json!({}), &context, &token, || true)
@@ -545,20 +387,17 @@ async fn expired_http_session_fails_once_then_reconnects_for_next_call() {
         result.content,
         vec![ContentBlock::text("second authorized call")]
     );
-    let final_counts = counts.lock().unwrap();
-    assert_eq!((final_counts.initializations, final_counts.calls), (2, 2));
-    server.abort();
+    assert_eq!(counts(), (2, 2));
+    server.finish().await;
 }
 
 #[tokio::test]
 async fn http_auth_failure_is_actionable_and_redacted() {
-    let (url, server) =
-        fixture(|_| Reply::status("401 Unauthorized").body("SECRET_RESPONSE_FROM_FIXTURE".into()))
-            .await;
+    let server = FakeMcpHttp::start(HttpScript::new("fixture").require_bearer("expected")).await;
     let mut session = McpSession::new(
         "fixture".into(),
         McpEndpoint::Http {
-            url,
+            url: server.url(),
             bearer_token: None,
         },
     )
@@ -566,7 +405,10 @@ async fn http_auth_failure_is_actionable_and_redacted() {
     let error = session.definitions(&Cancellation::new()).await.unwrap_err();
     assert!(matches!(error, McpError::Authentication), "{error:?}");
     assert!(!format!("{error:?}").contains("SECRET_RESPONSE_FROM_FIXTURE"));
-    server.abort();
+    assert!(UNAUTHORIZED_BODY.contains("SECRET_RESPONSE_FROM_FIXTURE"));
+    // The refusal reached the client from the server.
+    assert!(!server.bearer_tokens().is_empty());
+    server.finish().await;
 }
 
 #[test]

@@ -1,60 +1,53 @@
 use super::*;
-use std::{fs, path::Path};
+use quip_test_support::{
+    extension::{self as fake, ExtensionScript, InvokeBehavior, SHUTDOWN_ENTRY},
+    ledger::EffectLedger,
+    script::{environment, pids as recorded_pids},
+};
+use std::{ffi::OsStr, path::Path};
 
-const HELLO: &str = r#"{"type":"hello","protocol":1,"extension":{"name":"fake","version":"1"},"capabilities":["tools","commands","panels","cancellation"]}"#;
-const MANIFEST: &str = r#"{"tools":[{"name":"echo","description":"Echo","parameters":{"type":"object"}}],"commands":[{"name":"show","description":"Show"}],"panels":[{"name":"summary","title":"Summary"}]}"#;
-
-/// A deterministic extension written against the wire format. `MODE` selects a
-/// fault for the tool call; the script records its PID and environment.
-fn script(mode: &str) -> String {
-    format!(
-        r#"
-printf '%s\n' "$$" >> pids
-printf '%s|%s|%s\n' "$PWD" "$CHAT_VALUE" "${{HOME-unset}}" > environment
-mode={mode}
-while IFS= read -r line; do
-    field=${{line#*\"id\":}}
-    id=${{field%%[!0-9]*}}
-    case "$line" in
-      *'"type":"hello"'*)
-        test "$mode" = old-protocol && {{ printf '%s\n' '{{"type":"hello","protocol":7,"extension":{{"name":"fake","version":"1"}},"capabilities":[]}}'; continue; }}
-        printf '%s\n' '{HELLO}';;
-      *'"type":"describe"'*)
-        printf '{{"type":"manifest","id":%s,"manifest":%s}}\n' "$id" '{MANIFEST}'
-        # Stop reading so a large request fills the pipe.
-        test "$mode" = stall && sleep 30;;
-      *'"type":"invoke_tool"'*)
-        printf '%s\n' "$line" >> calls
-        case "$mode" in
-          crash) exit 3;;
-          malformed) printf 'this is not json\n';;
-          hang) sleep 30;;
-          wait) ;;
-          wrong-id) printf '{{"type":"tool_result","id":999,"output":"x"}}\n';;
-          *) printf '{{"type":"tool_result","id":%s,"output":"first line\\n\\tsecond line"}}\n' "$id";;
-        esac;;
-      *'"type":"cancel"'*)
-        printf '{{"type":"error","id":%s,"code":"cancelled","message":"stopped"}}\n' "$id";;
-      *'"type":"run_command"'*)
-        case "$mode" in
-          undeclared) printf '{{"type":"command_result","id":%s,"output":"","panel":{{"panel":"secret","lines":["x"]}}}}\n' "$id";;
-          *) printf '{{"type":"command_result","id":%s,"output":"shown","panel":{{"panel":"summary","lines":["one","two"]}}}}\n' "$id";;
-        esac;;
-      *'"type":"shutdown"'*)
-        printf 'shutdown\n' >> calls
-        exit 0;;
-    esac
-done
-"#
-    )
+/// A deterministic extension written against the wire format. `mode`
+/// selects a fault for the tool call or command; the extension records its
+/// PIDs, its environment and the requests that can have effects.
+fn script(directory: &Path, mode: &str) -> ExtensionScript {
+    let echo = match mode {
+        "crash" => InvokeBehavior::Exit(3),
+        "malformed" => InvokeBehavior::NonJson,
+        // Stops reading, so only the host's kill ends it.
+        "hang" => InvokeBehavior::Stall,
+        // Keeps reading, so it acknowledges a cancel.
+        "wait" => InvokeBehavior::Hang,
+        "wrong-id" => InvokeBehavior::WrongId,
+        _ => InvokeBehavior::Output("first line\n\tsecond line".into()),
+    };
+    let show = match mode {
+        "undeclared" => fake::CommandReply::new("").panel("secret", &["x"]),
+        _ => fake::CommandReply::new("shown").panel("summary", &["one", "two"]),
+    };
+    let script = ExtensionScript::new("fake")
+        .tool("echo", json!({"type": "object"}))
+        .slash_command("show")
+        .panel("summary", "Summary")
+        .on_invoke("echo", echo)
+        .on_slash_command("show", show)
+        .pid_file(directory.join("pids"))
+        .env_dump(directory.join("environment"))
+        .ledger(directory.join("calls"));
+    match mode {
+        "old-protocol" => script.protocol(7),
+        // Stops reading after describe, so a large request fills the pipe.
+        "stall" => script.stop_reading_after_describe(),
+        _ => script,
+    }
 }
 
 fn session(directory: &Path, mode: &str, timeout: Duration) -> ExtensionSession {
+    let (executable, args) = script(directory, mode).command();
     ExtensionSession::new(
         "fake",
         ExtensionLaunch {
-            executable: "/bin/sh".into(),
-            args: vec!["-c".into(), script(mode).into()],
+            executable,
+            args: args.into_iter().map(Into::into).collect(),
             cwd: directory.to_path_buf(),
             environment: vec![
                 ("PATH".into(), "/usr/bin:/bin".into()),
@@ -67,23 +60,20 @@ fn session(directory: &Path, mode: &str, timeout: Duration) -> ExtensionSession 
     .unwrap()
 }
 
-fn pids(directory: &Path) -> Vec<i32> {
-    fs::read_to_string(directory.join("pids"))
-        .unwrap_or_default()
-        .lines()
-        .map(|line| line.parse().unwrap())
-        .collect()
+fn pids(directory: &Path) -> Vec<u32> {
+    recorded_pids(&directory.join("pids"))
 }
 
-fn alive(pid: i32) -> bool {
-    rustix::process::test_kill_process(rustix::process::Pid::from_raw(pid).unwrap()).is_ok()
+fn alive(pid: u32) -> bool {
+    rustix::process::test_kill_process(
+        rustix::process::Pid::from_raw(i32::try_from(pid).unwrap()).unwrap(),
+    )
+    .is_ok()
 }
 
-fn calls(directory: &Path) -> usize {
-    fs::read_to_string(directory.join("calls"))
-        .unwrap_or_default()
-        .lines()
-        .count()
+/// The ledger: tool names, `/<command>`, and the shutdown entry.
+fn calls(directory: &Path) -> Vec<String> {
+    EffectLedger::new(directory.join("calls")).entries()
 }
 
 #[tokio::test]
@@ -97,10 +87,20 @@ async fn starts_lazily_dispatches_and_shuts_down_with_a_clean_environment() {
     let description = session.start(&cancellation).await.unwrap();
     assert_eq!(description.identity.name, "fake");
     assert_eq!(description.definitions[0].name, "ext__fake__echo");
+    let environment = environment(&directory.path().join("environment"));
     assert_eq!(
-        fs::read_to_string(directory.path().join("environment")).unwrap(),
-        format!("{}|from-chat|unset\n", directory.path().display())
+        environment
+            .get(OsStr::new("PWD"))
+            .map(|value| value.as_os_str()),
+        Some(directory.path().as_os_str())
     );
+    assert_eq!(
+        environment
+            .get(OsStr::new("CHAT_VALUE"))
+            .map(|value| value.as_os_str()),
+        Some(OsStr::new("from-chat"))
+    );
+    assert!(!environment.contains_key(OsStr::new("HOME")));
 
     let result = session
         .call_tool(
@@ -138,11 +138,8 @@ async fn starts_lazily_dispatches_and_shuts_down_with_a_clean_environment() {
     let pid = pids(directory.path())[0];
     session.shutdown().await;
     assert!(!alive(pid));
-    assert!(
-        fs::read_to_string(directory.path().join("calls"))
-            .unwrap()
-            .ends_with("shutdown\n")
-    );
+    // Requests refused as not advertised never reached the process.
+    assert_eq!(calls(directory.path()), ["echo", "/show", SHUTDOWN_ENTRY]);
     assert_eq!(pids(directory.path()).len(), 1);
 }
 
@@ -171,7 +168,7 @@ async fn refusal_happens_before_startup_or_dispatch() {
             .await,
         Err(ExtensionHostError::NotDispatched)
     ));
-    assert_eq!(calls(directory.path()), 0);
+    assert!(calls(directory.path()).is_empty());
 }
 
 #[tokio::test]
@@ -187,7 +184,7 @@ async fn lost_results_are_uncertain_and_replace_the_process() {
         assert!(error.effect_uncertain(), "{mode}: {error}");
         assert!(!session.is_running(), "{mode}");
         assert!(!alive(pids(directory.path())[0]), "{mode}");
-        assert_eq!(calls(directory.path()), 1, "{mode}");
+        assert_eq!(calls(directory.path()), ["echo"], "{mode}");
         session.start(&cancellation).await.unwrap();
         assert_eq!(pids(directory.path()).len(), 2, "{mode}");
         session.shutdown().await;
@@ -269,7 +266,7 @@ async fn cancelling_a_partial_write_retires_the_process() {
     // The next request must not be appended to the partial line.
     assert!(!session.is_running());
     assert!(!alive(pids(directory.path())[0]));
-    assert_eq!(calls(directory.path()), 0);
+    assert!(calls(directory.path()).is_empty());
 }
 
 #[tokio::test]
