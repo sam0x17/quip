@@ -1801,12 +1801,14 @@ version = "0.1.0-alpha.1"
 dependencies = [
  "quip-agent",
  "quip-models",
+ "quip-runtime",
  "quip-store",
  "quip-test-support",
  "quip-types",
  "serde",
  "serde_json",
  "sha2",
+ "tempfile",
  "uuid",
 ]
 

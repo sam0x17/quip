@@ -65,6 +65,22 @@ Sinks:
   projection benchmarks.
 - `SseScriptSink` turns each assistant message into the OpenAI
   chat-completions events a backend would stream, one nominal token per delta.
+- `StoreSink` writes through `Store::execute` with `CreateSession`,
+  `AppendNode` (with `expected_revision`), `ForkBranch`, `SendMail` and
+  `ArchiveSession`, plus `BeginRun` and `SetRunState` around interrupted
+  output, which the journal accepts only under its run's lease. Blobs go to
+  the `BlobStore` and must hash to the generator's references, and every node
+  must land on the parent the generator chose. Command IDs and times are
+  deterministic too. Sessions meant for turns get an environment snapshot
+  through `quip_runtime::EnvironmentStore` holding only
+  `PATH=/usr/bin:/bin:/usr/sbin:/sbin` and the fixture's `HOME`, never the
+  caller's environment. `Locations` turns a session's `CwdRef` into the
+  fixture's project directory or one of many other directories, which need
+  not exist.
+
+Child sessions are plain sessions with a parent and plain mailbox messages:
+coordinated agent records and `AgentMail` nodes need commands that the
+agent-communication work is still changing.
 
 Content per user turn follows the performance design's defaults (`Mix`):
 prompts of 30-600 bytes with occasional CJK text, emoji ZWJ sequences,

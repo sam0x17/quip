@@ -14,6 +14,7 @@ use std::fmt;
 #[derive(Debug)]
 pub enum Error {
     Store(quip_store::StoreError),
+    Runtime(quip_runtime::RuntimeError),
     Io(std::io::Error),
     Json(serde_json::Error),
     /// A profile or plan the generator cannot produce.
@@ -24,6 +25,7 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Error::Store(error) => write!(f, "journal: {error}"),
+            Error::Runtime(error) => write!(f, "runtime: {error}"),
             Error::Io(error) => write!(f, "I/O: {error}"),
             Error::Json(error) => write!(f, "JSON: {error}"),
             Error::Generation(message) => write!(f, "generation: {message}"),
@@ -35,6 +37,7 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Error::Store(error) => Some(error),
+            Error::Runtime(error) => Some(error),
             Error::Io(error) => Some(error),
             Error::Json(error) => Some(error),
             Error::Generation(_) => None,
@@ -45,6 +48,12 @@ impl std::error::Error for Error {
 impl From<quip_store::StoreError> for Error {
     fn from(error: quip_store::StoreError) -> Self {
         Error::Store(error)
+    }
+}
+
+impl From<quip_runtime::RuntimeError> for Error {
+    fn from(error: quip_runtime::RuntimeError) -> Self {
+        Error::Runtime(error)
     }
 }
 

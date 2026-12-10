@@ -19,6 +19,7 @@ mod png;
 mod rng;
 mod session;
 mod sink;
+mod store_sink;
 mod system;
 
 pub use clock::{EPOCH_MS, IdClock, NEWER_EPOCH_MS, NODE_STEP_MS, TAIL_EPOCH_MS};
@@ -29,6 +30,7 @@ pub use sink::{
     ArchiveSpec, AssistantScript, BlobSpec, CwdRef, Event, ForkSpec, MailSpec, MemorySink,
     NodeSpec, NullSink, ScriptedCall, SessionSpec, Sink, SseScriptSink, token_pieces,
 };
+pub use store_sink::{Locations, SNAPSHOT_PATH, StoreSink};
 pub use system::initial_patch;
 
 use crate::Error;
