@@ -7,6 +7,14 @@
 //! checkpoint. Turns at the conversation tier and the summary block go into
 //! the checkpoint's text.
 //!
+//! A chat keeps every node from `first_kept` to the head, so older turns are
+//! shown in full only when the anchor is: the planner runs with
+//! [`PlanInput::contiguous`] set, and a shortened anchor leaves all the room
+//! for older turns to the conversation tier. The checkpoint's fixed parts
+//! (wrapper, notices, the shown line, headings) are charged as the plan's
+//! tiered overhead, and the estimate reported is what the context holds once
+//! the checkpoint is appended.
+//!
 //! The result is one `Compaction` checkpoint appended under the end notice.
 //! Its summary starts with the start notice (the keep rule), then the
 //! shown/summarized line, the wrapped summary block, the conversation tier
@@ -18,13 +26,14 @@ use super::{
     extractive::{IndexEntry, SummaryInput, format_date, summary_block},
     import::{PreparedForeign, prior_label},
     ir::{Conversation, Item, Turn},
-    plan::{Plan, PlanInput, TieredPlan, TurnCosts, plan, plan_cost},
+    plan::{Plan, PlanInput, TieredPlan, TurnCosts, plan},
 };
 use crate::{
     compaction::{CompactionPolicy, FixedContextCosts},
     context::{
+        compaction_message,
         counters::{count_message, count_text},
-        notices::with_import_notices,
+        notices::{IMPORT_END_NOTICE, with_import_notices},
         project_native,
     },
     secrets::KnownSecrets,
@@ -102,6 +111,11 @@ pub enum FitError {
 
 /// Plans and renders the fit of a prepared import placed as `nodes` (its
 /// entries in order).
+///
+/// The reported estimate is what the chat's context holds after the
+/// checkpoint is appended: the checkpoint message plus every kept message.
+/// It is checked against the budget after rendering, and a fit that ends up
+/// over budget says so even when the plan did not expect it.
 pub fn fit_import(
     prepared: &PreparedForeign,
     nodes: &[ConversationNode],
@@ -118,7 +132,7 @@ pub fn fit_import(
         .as_ref()
         .map(|prior| format!("{}\n\n{}", prior_label(prior), prior.text));
     let projection = project_native(nodes)?;
-    // Node index -> projected message range.
+    // Node id -> projected message range.
     let mut messages: BTreeMap<NodeId, Range<usize>> = BTreeMap::new();
     let mut at = 0;
     for source in &projection.sources {
@@ -152,18 +166,28 @@ pub fn fit_import(
             _ => 0..0,
         }
     };
-    let sum = |range: Range<usize>| -> u64 { message_costs[range].iter().sum() };
+    let sum = |range: Range<usize>| -> u64 {
+        message_costs[range]
+            .iter()
+            .fold(0_u64, |total, cost| total.saturating_add(*cost))
+    };
+    let offset = prepared.indexed.len();
     let mut costs = Vec::new();
     let mut suffixes = Vec::new();
-    for turn in &conversation.turns {
+    let mut in_turns = 0_u64;
+    for (index, turn) in conversation.turns.iter().enumerate() {
         let range = turn_messages(turn);
         let full = sum(range.clone());
+        in_turns = in_turns.saturating_add(full);
         let prompt_text = turn
             .prompt
             .as_ref()
             .map_or("", |prompt| prompt.text.as_str());
         let copy_rest = count_text(counter, &format!("\n\n{LATEST_REQUEST_HEADING}\n\n"));
-        let copy = count_text(counter, prompt_text).saturating_add(copy_rest);
+        let copy = count_text(
+            counter,
+            &format!("\n\n{LATEST_REQUEST_HEADING}\n\n{prompt_text}"),
+        );
         // The latest group-aligned suffix within `limit`, and its cost.
         let suffix = |limit: u64| -> (usize, u64) {
             let mut best = (range.end, 0);
@@ -190,6 +214,7 @@ pub fn fit_import(
         let (tight_start, tight) = tier(TIGHT_SUFFIX_TOKENS);
         let (minimal_start, minimal) = tier(MINIMAL_SUFFIX_TOKENS);
         suffixes.push((tight_start, minimal_start));
+        let number = offset + index + 1;
         costs.push(
             TurnCosts {
                 verbatim: full,
@@ -198,20 +223,92 @@ pub fn fit_import(
                 minimal,
                 prompt_only: copy,
                 prompt_only_rest: copy_rest,
-                conversation: count_text(counter, &render_conversation_turn(turn, 0, secrets)),
+                conversation: count_text(
+                    counter,
+                    &format!("\n{}", render_conversation_turn(turn, number, secrets)),
+                ),
                 ..TurnCosts::default()
             }
             .normalized(),
         );
     }
+    // Messages outside every turn: the source's summary checkpoint, or the
+    // start notice when there is none.
+    let outside = sum(0..message_costs.len()).saturating_sub(in_turns);
+    let (prior_tokens, untiered_overhead) = if prior.is_some() {
+        (outside, 0)
+    } else {
+        (0, outside)
+    };
+    let start_notices: Vec<&str> = prepared.start_notice().into_iter().collect();
     let input = PlanInput {
         turns: &costs,
-        prior_tokens: prior.as_deref().map_or(0, |text| count_text(counter, text)),
+        prior_tokens,
+        untiered_overhead,
         unmaterialized: !prepared.indexed.is_empty(),
         budget,
         item_cap: capacity.item_cap.map(u64::from),
+        tiered_overhead: checkpoint_overhead(
+            prepared,
+            &start_notices,
+            offset + conversation.turns.len(),
+            counter,
+        ),
+        contiguous: true,
     };
     let chosen = plan(&input);
+    let (checkpoint, first_kept_message) = match &chosen {
+        Plan::Verbatim | Plan::AllFull => (None, Some(0)),
+        Plan::Tiered(tiered) => {
+            // Kept nodes run from `first_kept` to the head, so turns in full
+            // exist only beside an anchor in full (the planner's contiguity).
+            debug_assert!(tiered.anchor_tier == AnchorTier::Full || tiered.full.is_empty());
+            let anchor_start = tiered
+                .anchor
+                .map(|anchor| turn_messages(&conversation.turns[anchor]).start);
+            let first_kept_message = match tiered.anchor_tier {
+                AnchorTier::Full if !tiered.full.is_empty() => {
+                    Some(turn_messages(&conversation.turns[tiered.full.start]).start)
+                }
+                AnchorTier::Full => anchor_start,
+                AnchorTier::Tight => tiered.anchor.map(|anchor| suffixes[anchor].0),
+                AnchorTier::Minimal => tiered.anchor.map(|anchor| suffixes[anchor].1),
+                AnchorTier::PromptOnly | AnchorTier::PromptOnlyClipped => None,
+            }
+            .filter(|index| *index < projection.messages.len());
+            let first_kept =
+                first_kept_message.and_then(|index| projection.message_source_ids().nth(index));
+            let prompt_kept = anchor_start
+                .zip(first_kept_message)
+                .is_some_and(|(start, kept)| kept <= start);
+            let summary = render_checkpoint(&Render {
+                prepared,
+                conversation: &conversation,
+                plan: tiered,
+                prior: prior.as_deref(),
+                prompt_kept,
+                counter,
+                secrets,
+            });
+            (
+                Some(FitCheckpoint {
+                    summary,
+                    first_kept,
+                }),
+                first_kept_message,
+            )
+        }
+    };
+    // What the context holds after the fit.
+    let kept = first_kept_message.map_or(0, |index| sum(index..message_costs.len()));
+    let estimated_tokens = match &checkpoint {
+        Some(checkpoint) => kept.saturating_add(count_message(
+            counter,
+            &compaction_message(&checkpoint.summary),
+        )),
+        None => kept,
+    };
+    let over = estimated_tokens > budget;
     let outcome = match &chosen {
         Plan::Verbatim => FitOutcome::Verbatim,
         Plan::AllFull => FitOutcome::AllFull,
@@ -221,58 +318,67 @@ pub fn fit_import(
             conversation_turns: tiered.conversation.len() as u32,
             elided_turns: (tiered.elided.len() + prepared.indexed.len()) as u32,
             summary_tokens: tiered.summary_budget,
-            over_budget: tiered.over_budget,
+            over_budget: tiered.over_budget || over,
         },
     };
     let summary = FitSummary {
         budget_tokens: budget,
-        estimated_tokens: plan_cost(&chosen, &input),
+        estimated_tokens,
         counter,
         outcome,
-    };
-    let checkpoint = match &chosen {
-        Plan::Verbatim | Plan::AllFull => None,
-        Plan::Tiered(tiered) => {
-            let first_kept_message = match tiered.anchor_tier {
-                _ if !tiered.full.is_empty() => {
-                    Some(turn_messages(&conversation.turns[tiered.full.start]).start)
-                }
-                AnchorTier::Full => tiered
-                    .anchor
-                    .map(|anchor| turn_messages(&conversation.turns[anchor]).start),
-                AnchorTier::Tight => tiered.anchor.map(|anchor| suffixes[anchor].0),
-                AnchorTier::Minimal => tiered.anchor.map(|anchor| suffixes[anchor].1),
-                AnchorTier::PromptOnly | AnchorTier::PromptOnlyClipped => None,
-            };
-            let first_kept = first_kept_message.and_then(|index| {
-                projection
-                    .message_source_ids()
-                    .nth(index)
-                    .filter(|_| index < projection.messages.len())
-            });
-            let prompt_kept = tiered.anchor.is_some_and(|anchor| {
-                first_kept_message
-                    .is_some_and(|index| index <= turn_messages(&conversation.turns[anchor]).start)
-            });
-            Some(FitCheckpoint {
-                summary: render_checkpoint(&Render {
-                    prepared,
-                    conversation: &conversation,
-                    plan: tiered,
-                    prior: prior.as_deref(),
-                    prompt_kept,
-                    counter,
-                    secrets,
-                }),
-                first_kept,
-            })
-        }
     };
     Ok(QuipFit {
         plan: chosen,
         summary,
         checkpoint,
     })
+}
+
+/// An upper bound on what the checkpoint costs besides its summary block,
+/// conversation turns and copied request: the message wrapper, the kept
+/// start notices, the shown line with the largest turn numbers, the heading
+/// of the conversation tier, the end notice and the separators.
+fn checkpoint_overhead(
+    prepared: &PreparedForeign,
+    notices: &[&str],
+    total: usize,
+    counter: TokenCounter,
+) -> u64 {
+    let shown = shown_line(prepared, total, total, total, total, total);
+    let text = with_import_notices(
+        notices,
+        &format!("{shown}\n\n\n\n{RECENT_HEADING}\n\n\n{IMPORT_END_NOTICE}"),
+    );
+    count_message(counter, &compaction_message(&text))
+}
+
+/// `Shown: turns …` and where the complete history is.
+fn shown_line(
+    prepared: &PreparedForeign,
+    shown_start: usize,
+    total: usize,
+    full_count: usize,
+    conversation_count: usize,
+    elided_count: usize,
+) -> String {
+    let short_hash: String = prepared.source.sha256.chars().take(12).collect();
+    let mut line = format!(
+        "Shown: turns {shown_start}–{total} (the last {full_count} in full; {conversation_count} \
+         without tool activity)."
+    );
+    if elided_count > 0 {
+        let _ = write!(
+            line,
+            " Turns 1–{elided_count} are listed in the summary below (extractive index)."
+        );
+    }
+    let _ = write!(
+        line,
+        " The complete imported history is in this chat's tree (/tree) and in the stored copy of \
+         {} (sha256 {short_hash}).",
+        prepared.source.file_name
+    );
+    line
 }
 
 struct Render<'a> {
@@ -292,28 +398,14 @@ fn render_checkpoint(render: &Render<'_>) -> String {
     let offset = prepared.indexed.len();
     let total = offset + turns.len();
     let elided_count = offset + plan.elided.len();
-    let short_hash: String = prepared.source.sha256.chars().take(12).collect();
-    let pointers = format!(
-        "The complete imported history is in this chat's tree (/tree) and in the stored copy of \
-         {} (sha256 {short_hash}).",
-        prepared.source.file_name
+    let mut body = shown_line(
+        prepared,
+        offset + plan.conversation.start + 1,
+        total,
+        plan.full.len() + usize::from(plan.anchor.is_some()),
+        plan.conversation.len(),
+        elided_count,
     );
-    let mut body = String::new();
-    let shown_start = offset + plan.conversation.start + 1;
-    let full_count = plan.full.len() + usize::from(plan.anchor.is_some());
-    let _ = write!(
-        body,
-        "Shown: turns {shown_start}–{total} (the last {full_count} in full; {} without tool \
-         activity).",
-        plan.conversation.len()
-    );
-    if elided_count > 0 {
-        let _ = write!(
-            body,
-            " Turns 1–{elided_count} are listed in the summary below (extractive index)."
-        );
-    }
-    let _ = write!(body, " {pointers}");
     if plan.summary_budget > 0 {
         let mut index: Vec<IndexEntry> = prepared
             .indexed
@@ -355,11 +447,6 @@ fn render_checkpoint(render: &Render<'_>) -> String {
                     if result.text.starts_with("No result was recorded in"))
             })
             .count() as u32;
-        let overhead = count_text(render.counter, &body).saturating_add(
-            prepared
-                .start_notice()
-                .map_or(0, |notice| count_text(render.counter, notice)),
-        );
         let block = summary_block(&SummaryInput {
             source: prepared.source.agent.display_name(),
             covers: (elided_count > 0).then_some((1, elided_count)),
@@ -373,7 +460,7 @@ fn render_checkpoint(render: &Render<'_>) -> String {
             tool_errors,
             unknown_outcomes: unknown,
             pointers: None,
-            budget_tokens: plan.summary_budget.saturating_sub(overhead),
+            budget_tokens: plan.summary_budget,
             counter: render.counter,
             secrets: render.secrets,
         });

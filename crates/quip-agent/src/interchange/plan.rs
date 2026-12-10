@@ -19,6 +19,13 @@
 //!    which keeps the plan monotone in the budget.
 //! 4. With an item cap, the oldest full turn is demoted to the conversation
 //!    tier, then the oldest conversation turn is elided, until the items fit.
+//!
+//! A tiered plan also pays a fixed overhead for the notes and wrappers around
+//! its parts ([`PlanInput::tiered_overhead`]), taken off the budget before
+//! step 2. A destination that keeps everything from one node on
+//! ([`PlanInput::contiguous`], a Quip chat) can only show older turns in full
+//! when the anchor is shown in full too: anything kept before a shortened
+//! anchor would keep the whole anchor with it.
 
 use quip_types::AnchorTier;
 use std::ops::Range;
@@ -87,10 +94,20 @@ pub struct PlanInput<'a> {
     pub turns: &'a [TurnCosts],
     /// The cost of the source's own summary, when shown as is.
     pub prior_tokens: u64,
+    /// Tokens an untiered plan keeps besides the turns and the prior
+    /// summary, such as a notice kept as is.
+    pub untiered_overhead: u64,
     /// Some turns exist only as index lines.
     pub unmaterialized: bool,
     pub budget: u64,
     pub item_cap: Option<u64>,
+    /// Tokens a tiered plan costs besides its turns and summary: the notes
+    /// and wrappers around them. Untiered plans pay none of it.
+    pub tiered_overhead: u64,
+    /// Kept turns run contiguously up to the head, so no turn is shown in
+    /// full unless the anchor is: all room for older turns then goes to the
+    /// conversation tier.
+    pub contiguous: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -160,17 +177,20 @@ pub fn plan(input: &PlanInput<'_>) -> Plan {
             .is_none_or(|cap| items.saturating_add(ITEM_RESERVE) <= cap)
     };
     if !input.unmaterialized && !turns.is_empty() {
+        let kept = input.prior_tokens.saturating_add(input.untiered_overhead);
         let verbatim = saturating_sum(turns.iter().map(|turn| turn.verbatim));
         let items = saturating_sum(turns.iter().map(|turn| turn.items_verbatim));
-        if verbatim.saturating_add(input.prior_tokens) <= budget && fits_items(items) {
+        if verbatim.saturating_add(kept) <= budget && fits_items(items) {
             return Plan::Verbatim;
         }
         let full = saturating_sum(turns.iter().map(|turn| turn.full));
         let items = saturating_sum(turns.iter().map(|turn| turn.items_full));
-        if full.saturating_add(input.prior_tokens) <= budget && fits_items(items) {
+        if full.saturating_add(kept) <= budget && fits_items(items) {
             return Plan::AllFull;
         }
     }
+    // Everything below is tiered and pays the overhead first.
+    let budget = budget.saturating_sub(input.tiered_overhead);
     let Some(anchor) = turns.len().checked_sub(1) else {
         let needed = input.unmaterialized || input.prior_tokens > 0;
         return Plan::Tiered(TieredPlan {
@@ -218,7 +238,11 @@ pub fn plan(input: &PlanInput<'_>) -> Plan {
     };
     let (anchor_cost, anchor_items) = costs.anchor(anchor_tier);
     let room = budget.saturating_sub(summary.saturating_add(anchor_cost));
-    let full_pool = share(room, FULL_SHARE);
+    let full_pool = if input.contiguous && anchor_tier != AnchorTier::Full {
+        0
+    } else {
+        share(room, FULL_SHARE)
+    };
     let conversation_pool = room - full_pool;
     let mut full_start = anchor;
     let mut spent = 0_u64;
@@ -282,22 +306,20 @@ pub fn plan(input: &PlanInput<'_>) -> Plan {
 }
 
 /// The tokens a plan uses at most: kept turns at their tiers plus the
-/// summary budget (or the prior summary for the untiered plans).
+/// summary budget and the tiered overhead (or the prior summary and the
+/// untiered overhead for the untiered plans).
 pub fn plan_cost(plan: &Plan, input: &PlanInput<'_>) -> u64 {
     let turns = input.turns;
+    let kept = input.prior_tokens.saturating_add(input.untiered_overhead);
     match plan {
-        Plan::Verbatim => input
-            .prior_tokens
-            .saturating_add(saturating_sum(turns.iter().map(|t| t.verbatim))),
-        Plan::AllFull => input
-            .prior_tokens
-            .saturating_add(saturating_sum(turns.iter().map(|t| t.full))),
+        Plan::Verbatim => kept.saturating_add(saturating_sum(turns.iter().map(|t| t.verbatim))),
+        Plan::AllFull => kept.saturating_add(saturating_sum(turns.iter().map(|t| t.full))),
         Plan::Tiered(tiered) => {
             let anchor = tiered
                 .anchor
                 .map_or(0, |index| turns[index].anchor(tiered.anchor_tier).0);
             saturating_sum(
-                [anchor, tiered.summary_budget]
+                [anchor, tiered.summary_budget, input.tiered_overhead]
                     .into_iter()
                     .chain(turns[tiered.full.clone()].iter().map(|t| t.full))
                     .chain(

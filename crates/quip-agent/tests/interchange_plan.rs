@@ -86,10 +86,11 @@ fn check_properties(input: &PlanInput<'_>, chosen: &Plan) {
         }
         Plan::Tiered(tiered) => {
             // 1. Within budget unless over budget, and over budget exactly
-            //    when the cheapest anchor and the minimum summary do not fit.
+            //    when the cheapest anchor, the minimum summary and the
+            //    tiered overhead do not fit.
             assert_eq!(
                 tiered.over_budget,
-                min_anchor + SUMMARY_MIN > input.budget,
+                min_anchor + SUMMARY_MIN + input.tiered_overhead > input.budget,
                 "{tiered:?}"
             );
             if !tiered.over_budget {
@@ -108,6 +109,11 @@ fn check_properties(input: &PlanInput<'_>, chosen: &Plan) {
             assert_eq!(tiered.full.end, anchor);
             assert_eq!(tiered.conversation.end, tiered.full.start);
             assert_eq!(tiered.elided, 0..tiered.conversation.start);
+            // A contiguous destination shows older turns in full only
+            // beside a full anchor.
+            if input.contiguous && tiered.anchor_tier != AnchorTier::Full {
+                assert!(tiered.full.is_empty(), "{tiered:?}");
+            }
             // 4. Turns are whole: a turn's call and result share its tier.
         }
     }
@@ -123,9 +129,12 @@ fn plans_satisfy_their_properties_over_random_conversations() {
         let input = PlanInput {
             turns: &turns,
             prior_tokens: prior,
+            untiered_overhead: rng.below(2_000),
             unmaterialized,
             budget,
             item_cap,
+            tiered_overhead: [0, 300, 5_000][rng.below(3) as usize],
+            contiguous: rng.below(2) == 0,
         };
         check_properties(&input, &plan(&input));
     }
@@ -138,14 +147,19 @@ fn plans_are_monotone_in_the_budget_in_one_percent_steps() {
         let (turns, prior, unmaterialized) = random_conversation(&mut rng);
         let total: u64 = turns.iter().map(|turn| turn.verbatim).sum::<u64>() + prior;
         let ceiling = total.max(10_000) * 6 / 5;
+        let tiered_overhead = [0, 300, 5_000][rng.below(3) as usize];
+        let contiguous = rng.below(2) == 0;
         let mut previous: Option<(u8, usize, usize)> = None;
         for percent in 1..=100 {
             let input = PlanInput {
                 turns: &turns,
                 prior_tokens: prior,
+                untiered_overhead: 0,
                 unmaterialized,
                 budget: ceiling * percent / 100,
                 item_cap: None,
+                tiered_overhead,
+                contiguous,
             };
             let chosen = plan(&input);
             check_properties(&input, &chosen);
@@ -228,9 +242,12 @@ fn the_shared_pool_counterexample_is_monotone_here() {
         plan(&PlanInput {
             turns: &turns,
             prior_tokens: 0,
+            untiered_overhead: 0,
             unmaterialized: false,
             budget,
             item_cap: None,
+            tiered_overhead: 0,
+            contiguous: false,
         })
     };
     let (Plan::Tiered(before), Plan::Tiered(after)) = (at(low), at(high)) else {
@@ -274,9 +291,12 @@ fn the_item_cap_demotes_full_turns_then_elides_conversation_turns() {
     let uncapped = PlanInput {
         turns: &turns,
         prior_tokens: 0,
+        untiered_overhead: 0,
         unmaterialized: true,
         budget: 200_000,
         item_cap: None,
+        tiered_overhead: 0,
+        contiguous: false,
     };
     let Plan::Tiered(free) = plan(&uncapped) else {
         panic!()
@@ -307,6 +327,69 @@ fn the_item_cap_demotes_full_turns_then_elides_conversation_turns() {
 }
 
 #[test]
+fn a_contiguous_destination_keeps_no_full_turn_before_a_shortened_anchor() {
+    // Twenty small turns, then an anchor whose tool activity does not fit
+    // whole: the planner shortens the anchor.
+    let mut turns: Vec<TurnCosts> = (0..20)
+        .map(|_| {
+            TurnCosts {
+                verbatim: 500,
+                full: 500,
+                tight: 500,
+                minimal: 500,
+                prompt_only: 50,
+                prompt_only_rest: 10,
+                conversation: 120,
+                ..TurnCosts::default()
+            }
+            .normalized()
+        })
+        .collect();
+    turns.push(
+        TurnCosts {
+            verbatim: 230_000,
+            full: 230_000,
+            tight: 16_500,
+            minimal: 2_600,
+            prompt_only: 200,
+            prompt_only_rest: 30,
+            conversation: 900,
+            ..TurnCosts::default()
+        }
+        .normalized(),
+    );
+    let input = PlanInput {
+        turns: &turns,
+        prior_tokens: 0,
+        untiered_overhead: 0,
+        unmaterialized: false,
+        budget: 60_620,
+        item_cap: None,
+        tiered_overhead: 400,
+        contiguous: false,
+    };
+    let Plan::Tiered(loose) = plan(&input) else {
+        panic!()
+    };
+    assert_eq!(loose.anchor_tier, AnchorTier::Tight);
+    assert!(!loose.full.is_empty(), "{loose:?}");
+    let contiguous = PlanInput {
+        contiguous: true,
+        ..input
+    };
+    let chosen = plan(&contiguous);
+    let Plan::Tiered(tight) = &chosen else {
+        panic!()
+    };
+    assert_eq!(tight.anchor_tier, AnchorTier::Tight);
+    assert!(tight.full.is_empty(), "{tight:?}");
+    // The room the full tier would have used goes to the conversation tier.
+    assert_eq!(tight.conversation, 0..20);
+    assert!(plan_cost(&chosen, &contiguous) <= contiguous.budget);
+    check_properties(&contiguous, &chosen);
+}
+
+#[test]
 fn untiered_plans_leave_the_item_reserve_free() {
     // Ten turns of 399 items: 3,990 fit under 4,000 but not with the reserve.
     let turns: Vec<TurnCosts> = (0..10)
@@ -332,9 +415,12 @@ fn untiered_plans_leave_the_item_reserve_free() {
     let input = PlanInput {
         turns: &turns,
         prior_tokens: 0,
+        untiered_overhead: 0,
         unmaterialized: false,
         budget: 1_000_000,
         item_cap: Some(4_000),
+        tiered_overhead: 0,
+        contiguous: false,
     };
     let chosen = plan(&input);
     assert!(matches!(chosen, Plan::Tiered(_)), "{chosen:?}");
@@ -356,12 +442,15 @@ fn huge_budgets_neither_overflow_nor_panic() {
             let input = PlanInput {
                 turns: &turns,
                 prior_tokens: u64::MAX / 2,
+                untiered_overhead: 0,
                 unmaterialized,
                 budget,
                 item_cap: None,
+                tiered_overhead: 0,
+                contiguous: false,
             };
             let chosen = plan(&input);
-            assert!(plan_cost(&chosen, &input) <= u64::MAX);
+            assert!(plan_cost(&chosen, &input) > 0);
             if let Plan::Tiered(tiered) = &chosen {
                 assert_eq!(tiered.full.end, turns.len() - 1);
                 assert!(!tiered.over_budget);
@@ -386,9 +475,12 @@ fn an_anchor_that_cannot_fit_is_clipped_and_reported() {
     let input = PlanInput {
         turns: &turns,
         prior_tokens: 0,
+        untiered_overhead: 0,
         unmaterialized: false,
         budget: 50_000,
         item_cap: None,
+        tiered_overhead: 0,
+        contiguous: false,
     };
     let Plan::Tiered(plan) = plan(&input) else {
         panic!()

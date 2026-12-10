@@ -6,6 +6,7 @@ use quip_agent::{
     compaction::*,
     context::{
         IssueKind,
+        counters::count_message,
         notices::{IMPORT_BOUNDARY_KIND, IMPORT_END_NOTICE, IMPORT_NOTICE_PREFIX},
         project_native,
     },
@@ -669,8 +670,9 @@ fn a_large_import_fits_with_one_checkpoint_that_projects_cleanly() {
     assert!(projection.issues.is_empty());
     assert!(projection.tool_groups.iter().all(|group| group.complete));
     let tokens = estimate_messages(&projection.messages).tokens;
+    assert_eq!(tokens, fit.summary.estimated_tokens);
     assert!(
-        tokens <= fit.summary.budget_tokens + 2_000,
+        tokens <= fit.summary.budget_tokens,
         "{tokens} > {}",
         fit.summary.budget_tokens
     );
@@ -681,6 +683,227 @@ fn a_large_import_fits_with_one_checkpoint_that_projects_cleanly() {
         prepared.issue_counts.get(&IssueKind::IncompleteToolGroup),
         None
     );
+}
+
+/// What a chat's context costs: every projected message, images included.
+fn projected_tokens(nodes: &[ConversationNode], counter: TokenCounter, image_tokens: u64) -> u64 {
+    let projection = project_native(nodes).unwrap();
+    projection
+        .messages
+        .iter()
+        .map(|message| {
+            let images = message
+                .content
+                .iter()
+                .filter(|block| matches!(block, ContentBlock::Image { .. }))
+                .count() as u64;
+            count_message(counter, message) + images * image_tokens
+        })
+        .sum()
+}
+
+/// Fits `prepared`, appends the checkpoint and checks that the context holds
+/// exactly the reported estimate, within budget unless reported over it.
+fn fit_and_check(
+    prepared: &PreparedForeign,
+    capacity: &TargetCapacity,
+    policy: FitPolicy,
+    image_tokens: u64,
+) -> (quip_agent::interchange::fit::QuipFit, Vec<ConversationNode>) {
+    let mut nodes = place(prepared);
+    let fit = fit_import(
+        prepared,
+        &nodes,
+        capacity,
+        policy,
+        image_tokens,
+        &KnownSecrets::default(),
+    )
+    .unwrap();
+    if let Some(checkpoint) = fit.checkpoint.clone() {
+        let system = project_native(&nodes).unwrap().system.checkpoint();
+        append(&mut nodes, checkpoint.into_payload(1, system));
+    }
+    let projection = project_native(&nodes).unwrap();
+    assert!(projection.issues.is_empty(), "{:?}", projection.issues);
+    assert!(projection.tool_groups.iter().all(|group| group.complete));
+    let tokens = projected_tokens(&nodes, capacity.counter, image_tokens);
+    assert_eq!(tokens, fit.summary.estimated_tokens, "{:?}", fit.plan);
+    let over = matches!(
+        fit.summary.outcome,
+        FitOutcome::Tiered {
+            over_budget: true,
+            ..
+        }
+    );
+    assert!(
+        over || tokens <= fit.summary.budget_tokens,
+        "{tokens} > {} without over_budget: {:?}",
+        fit.summary.budget_tokens,
+        fit.plan
+    );
+    (fit, nodes)
+}
+
+fn default_local_capacity() -> TargetCapacity {
+    let policy = CompactionPolicy::for_capacity(184_320, 32_768).unwrap();
+    quip_capacity(
+        policy,
+        FixedContextCosts {
+            system_prompt: 9_000,
+            ..FixedContextCosts::default()
+        },
+        false,
+    )
+}
+
+/// `small` short turns, then a turn with `calls` Bash calls of `output`
+/// bytes each.
+fn long_anchor_import(small: usize, calls: usize, output: usize) -> PreparedForeign {
+    let mut lines = Vec::new();
+    for turn in 0..small {
+        lines.push(user(&format!("Small request {turn}.")));
+        lines.push(assistant(
+            &format!("msg_s{turn}"),
+            json!([{"type": "text", "text": format!("Small reply {turn}.")}]),
+        ));
+    }
+    lines.push(user("Run the whole suite and fix what fails."));
+    for call in 0..calls {
+        lines.push(assistant(
+            &format!("msg_c{call}"),
+            json!([{"type": "tool_use", "id": format!("toolu_c{call}"), "name": "Bash",
+                    "input": {"command": format!("cargo test -p crate{call}")}}]),
+        ));
+        lines.push(result(&format!("toolu_c{call}"), &"x".repeat(output)));
+    }
+    lines.push(assistant(
+        "msg_final",
+        json!([{"type": "text", "text": "All suites pass now."}]),
+    ));
+    import_claude(&chain(lines), &KnownSecrets::default()).0
+}
+
+#[test]
+fn a_shortened_anchor_keeps_no_earlier_turn_in_full() {
+    let prepared = long_anchor_import(20, 50, 4_000);
+    let capacity = default_local_capacity();
+    let (fit, nodes) = fit_and_check(&prepared, &capacity, FitPolicy::default(), 0);
+    let Plan::Tiered(plan) = &fit.plan else {
+        panic!("{:?}", fit.plan);
+    };
+    assert_eq!(plan.anchor_tier, AnchorTier::Tight);
+    assert!(plan.full.is_empty(), "{plan:?}");
+    assert!(!plan.over_budget);
+    // Every older turn is still shown, without tool activity.
+    assert_eq!(plan.conversation, 0..20);
+    assert_eq!(fit.summary.budget_tokens, 60_620);
+    assert!(fit.summary.estimated_tokens <= 60_620);
+    let context: String = project_native(&nodes)
+        .unwrap()
+        .messages
+        .iter()
+        .map(text)
+        .collect();
+    assert!(context.contains("User: Small request 0."));
+    assert!(context.contains("## Latest request (verbatim)"));
+    assert!(context.contains("Run the whole suite and fix what fails."));
+    // A smaller budget still holds.
+    let small = FitPolicy {
+        budget_tokens: Some(26_000),
+        ..FitPolicy::default()
+    };
+    fit_and_check(&prepared, &capacity, small, 0);
+}
+
+/// xorshift64*, so runs are reproducible without a dependency.
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        self.0.wrapping_mul(0x2545_f491_4f6c_dd1d)
+    }
+
+    fn below(&mut self, limit: u64) -> u64 {
+        self.next() % limit.max(1)
+    }
+}
+
+/// A synthetic Claude Code transcript with random sizes: short and long
+/// requests, parallel calls, large outputs and a sometimes very long final
+/// turn.
+fn random_import(rng: &mut Rng) -> PreparedForeign {
+    let turns = 1 + rng.below(30) as usize;
+    let mut lines = Vec::new();
+    let mut call = 0;
+    for turn in 0..turns {
+        let anchor = turn + 1 == turns;
+        let prompt_len = [12, 400, 3_000, 20_000][rng.below(4) as usize];
+        lines.push(user(&format!(
+            "Request {turn}: {}",
+            "please do it ".repeat(prompt_len / 13 + 1)
+        )));
+        let groups = if anchor && rng.below(2) == 0 {
+            20 + rng.below(60)
+        } else {
+            rng.below(6)
+        };
+        for group in 0..groups {
+            let width = 1 + rng.below(3);
+            let ids: Vec<String> = (0..width)
+                .map(|_| {
+                    call += 1;
+                    format!("toolu_r{call}")
+                })
+                .collect();
+            let uses: Vec<Value> = ids
+                .iter()
+                .map(|id| {
+                    json!({"type": "tool_use", "id": id, "name": "Bash",
+                           "input": {"command": format!("step {group}")}})
+                })
+                .collect();
+            lines.push(assistant(&format!("msg_g{turn}_{group}"), json!(uses)));
+            for id in &ids {
+                let size = [20, 1_500, 6_000, 30_000][rng.below(4) as usize];
+                lines.push(result(id, &"o".repeat(size)));
+            }
+        }
+        lines.push(assistant(
+            &format!("msg_f{turn}"),
+            json!([{"type": "text", "text": format!("Finished request {turn}.")}]),
+        ));
+    }
+    import_claude(&chain(lines), &KnownSecrets::default()).0
+}
+
+#[test]
+fn fits_of_random_imports_stay_within_budget_once_projected() {
+    let mut rng = Rng(0x5eed_0f17_0000_0001);
+    let local = default_local_capacity();
+    for round in 0..80 {
+        let prepared = random_import(&mut rng);
+        let mut capacity = local.clone();
+        capacity.counter = [
+            TokenCounter::QuipConservative,
+            TokenCounter::QuipExact,
+            TokenCounter::ClaudeEstimate,
+            TokenCounter::OpenAiEstimate,
+        ][rng.below(4) as usize];
+        let policy = FitPolicy {
+            budget_tokens: Some(2_000 + rng.below(120_000)),
+            ..FitPolicy::default()
+        };
+        let (fit, _) = fit_and_check(&prepared, &capacity, policy, 0);
+        if let Plan::Tiered(plan) = &fit.plan
+            && plan.anchor_tier != AnchorTier::Full
+        {
+            assert!(plan.full.is_empty(), "round {round}: {plan:?}");
+        }
+    }
 }
 
 #[test]
