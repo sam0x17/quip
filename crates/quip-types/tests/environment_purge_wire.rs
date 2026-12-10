@@ -34,6 +34,7 @@ fn a_purge_request_and_its_report_carry_ids_and_counts_only() {
         kept_referenced: 2,
         kept_recent: 3,
         skipped: 4,
+        failed: 5,
     };
     let value = serde_json::to_value(ServerResult::EnvironmentPurge(report.clone())).unwrap();
     assert_eq!(
@@ -47,6 +48,7 @@ fn a_purge_request_and_its_report_carry_ids_and_counts_only() {
                 "kept_referenced": 2,
                 "kept_recent": 3,
                 "skipped": 4,
+                "failed": 5,
             },
         })
     );

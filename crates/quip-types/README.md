@@ -97,8 +97,9 @@ newer daemon decodes as `Unknown`. Build errors with `ProtocolError::new` and
 `ClientAction::Environments` addresses the snapshot files as a whole.
 `EnvironmentAction::Purge` deletes those that no chat names once they are
 older than a grace period of at least `MIN_PURGE_GRACE_MS`, and its
-`PurgeReport` lists the deleted snapshot IDs and counts what was kept or
-skipped, never a file's contents or an unexpected file's name.
+`PurgeReport` lists the deleted snapshot IDs and counts what was kept,
+skipped or could not be deleted, never a file's contents or an unexpected
+file's name.
 
 Part of the [Quip workspace](https://github.com/sam0x17/quip). The protocol
 and product are under development; see the

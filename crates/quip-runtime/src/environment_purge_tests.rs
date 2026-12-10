@@ -124,6 +124,7 @@ fn only_old_snapshots_no_chat_names_and_old_temporary_files_go() {
         // future and the recent temporary file.
         kept_recent: 4,
         skipped: 6,
+        failed: 0,
     };
     let report = purge(&fixture.state, &references, GRACE_MS, true, now).unwrap();
     assert_eq!(report, expected(true));
@@ -193,7 +194,7 @@ fn a_file_touched_removed_or_replaced_after_the_listing_does_not_go() {
     fs::remove_file(fixture.path(&format!("{removed}.json"))).unwrap();
     fs::remove_file(&temporary).unwrap();
 
-    let report = apply(plan, &none).unwrap();
+    let report = apply(plan, &none, |path| fs::remove_file(path)).unwrap();
     assert_eq!(
         report,
         PurgeReport {
@@ -209,6 +210,64 @@ fn a_file_touched_removed_or_replaced_after_the_listing_does_not_go() {
     );
     assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
     assert!(elsewhere.exists());
+}
+
+#[test]
+fn a_file_that_cannot_be_deleted_is_counted_and_the_others_still_go() {
+    let fixture = Fixture::new();
+    let now = SystemTime::now();
+    let old = now - 2 * HOUR;
+    let mut ids: Vec<EnvironmentId> = (0..3).map(|_| EnvironmentId::new()).collect();
+    ids.sort();
+    let [first, stuck, last] = ids[..] else {
+        unreachable!()
+    };
+    for id in &ids {
+        fixture.file(&format!("{id}.json"), old);
+    }
+    fixture.file(&format!("{}.tmp", EnvironmentId::new()), old);
+    let stuck_path = fixture.path(&format!("{stuck}.json"));
+    let none = BTreeMap::new();
+    let listed = plan(&fixture.state, &none, GRACE_MS, false, now).unwrap();
+    // As unlinking a file made immutable fails.
+    let report = apply(listed, &none, |path| {
+        if path == stuck_path {
+            Err(io::Error::from(io::ErrorKind::PermissionDenied))
+        } else {
+            fs::remove_file(path)
+        }
+    })
+    .unwrap();
+    assert_eq!(
+        report,
+        PurgeReport {
+            deleted: vec![first, last],
+            temporaries_removed: 1,
+            failed: 1,
+            ..PurgeReport::default()
+        }
+    );
+    assert_eq!(fixture.names(), [format!("{stuck}.json")]);
+
+    // A purge that cannot check any file again deletes none.
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
+    fixture.file(&format!("{first}.json"), old);
+    let directory = fixture.state.join("environments");
+    let listed = plan(&fixture.state, &none, GRACE_MS, false, now).unwrap();
+    assert_eq!(listed.stale.len(), 2);
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o600)).unwrap();
+    let report = apply(listed, &none, |path| fs::remove_file(path));
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(
+        report.unwrap(),
+        PurgeReport {
+            failed: 2,
+            ..PurgeReport::default()
+        }
+    );
+    assert_eq!(fixture.names().len(), 2);
 }
 
 #[test]

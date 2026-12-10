@@ -33,7 +33,9 @@ snapshots chats name. --dry-run deletes nothing.
 Prints a JSON report: the IDs of the deleted snapshots, and how many \
 temporary files were removed and how many files were kept because a chat \
 names them, because they are recent, or because they are not private snapshot \
-files. No snapshot's contents and no other file's name are shown.";
+files. No snapshot's contents and no other file's name are shown. A file that \
+cannot be deleted is kept and counted as failed while the others go; the \
+command then exits 1 after the report.";
 
 /// What a command that needs the daemon reports when none runs.
 const NO_DAEMON: &str = "quip daemon is unavailable; start it, or run `quip env purge --offline`";
@@ -81,7 +83,24 @@ async fn purge(paths: &RuntimePaths, args: PurgeArgs) -> Result<()> {
         }
     };
     println!("{}", serde_json::to_string_pretty(&report)?);
-    Ok(())
+    match report.failed {
+        0 => Ok(()),
+        failed => Err(CliExit::new(ExitCode::Error, not_deleted(paths, failed)).into()),
+    }
+}
+
+/// Why a purge that deleted what it could exits 1.
+fn not_deleted(paths: &RuntimePaths, failed: u32) -> String {
+    let (files, verb) = if failed == 1 {
+        ("file", "was")
+    } else {
+        ("files", "were")
+    };
+    format!(
+        "{failed} {files} in {} could not be deleted and {verb} kept; check their permissions \
+         and flags, then purge again",
+        paths.state.join("environments").display()
+    )
 }
 
 /// Connect to the running daemon. With none running, the error also names

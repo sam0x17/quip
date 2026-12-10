@@ -653,6 +653,7 @@ async fn a_purge_deletes_only_old_snapshots_that_no_chat_names() {
         kept_referenced: 3,
         kept_recent: 1,
         skipped: 0,
+        failed: 0,
     };
     assert_eq!(
         purge(&mut client, DEFAULT_PURGE_GRACE_MS, true)

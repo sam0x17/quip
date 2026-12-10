@@ -41,4 +41,8 @@ pub struct PurgeReport {
     /// private regular file of this user, such as symbolic links. They are
     /// never deleted and never named.
     pub skipped: u32,
+    /// Snapshot and temporary files due to go that could not be checked
+    /// again or deleted, such as a file made immutable. They are kept, and
+    /// the purge went on with the others; a later purge tries them again.
+    pub failed: u32,
 }

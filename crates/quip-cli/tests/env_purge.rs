@@ -270,3 +270,47 @@ fn env_purge_deletes_unnamed_snapshots_through_the_daemon_and_offline() {
     let output = fixture.quip(&["session", "show", &chat.id.to_string()]);
     assert!(matches!(result(&output), ServerResult::Session(_)));
 }
+
+/// A file that cannot be deleted is counted while the others go, and the
+/// command prints its report and then exits 1.
+#[cfg(target_os = "macos")]
+#[test]
+fn env_purge_reports_a_file_it_cannot_delete_and_exits_1() {
+    let fixture = Fixture::new();
+    let _daemon = fixture.daemon();
+    fixture.create();
+    let mut strays = [fixture.stray(), fixture.stray()];
+    strays.sort();
+    for id in strays {
+        age(&fixture.snapshot(id), TWO_HOURS);
+    }
+    let flags = |flag: &str| {
+        let status = Process::new("/usr/bin/chflags")
+            .arg(flag)
+            .arg(fixture.snapshot(strays[0]))
+            .status()
+            .unwrap();
+        assert!(status.success());
+    };
+    flags("uchg");
+    let output = fixture.quip(&["env", "purge"]);
+    flags("nouchg");
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let report: PurgeReport = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        report,
+        PurgeReport {
+            deleted: vec![strays[1]],
+            kept_referenced: 1,
+            failed: 1,
+            ..PurgeReport::default()
+        }
+    );
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        stderr.contains("1 file in ") && stderr.contains("could not be deleted and was kept"),
+        "{stderr}"
+    );
+    assert!(fixture.snapshot(strays[0]).exists());
+    assert!(!fixture.snapshot(strays[1]).exists());
+}

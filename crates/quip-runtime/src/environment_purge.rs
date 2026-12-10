@@ -8,9 +8,10 @@
 //! and is kept. An older file that no chat names cannot be named again:
 //! forks and agents copy the ID their source already holds. The references
 //! are therefore read in one journal call and the files deleted after it,
-//! each checked again just before it goes. A running turn loaded its snapshot
-//! when it started and never reads the file again, so a file a refresh left
-//! behind can go while that turn runs.
+//! each checked again just before it goes; one that cannot be deleted is
+//! counted as failed while the others still go. A running turn loaded its
+//! snapshot when it started and never reads the file again, so a file a
+//! refresh left behind can go while that turn runs.
 //!
 //! Snapshot files are never opened here, and the report holds snapshot IDs
 //! and counts only; other names in the directory are counted, never shown.
@@ -152,7 +153,11 @@ pub(crate) fn purge(
     dry_run: bool,
     now: SystemTime,
 ) -> crate::Result<PurgeReport> {
-    apply(plan(state, references, grace_ms, dry_run, now)?, references)
+    apply(
+        plan(state, references, grace_ms, dry_run, now)?,
+        references,
+        |path| fs::remove_file(path),
+    )
 }
 
 /// What a purge found when it listed the directory, before it deleted
@@ -205,10 +210,14 @@ fn plan(
     Ok(plan)
 }
 
-/// Delete what `plan` found stale, or with `dry_run` only report it.
+/// Delete what `plan` found stale with `remove`, or with `dry_run` only
+/// report it. A file that cannot be checked again or deleted is counted as
+/// failed and the others still go, so the report names every snapshot
+/// deleted, and the directory is synced once anything went.
 fn apply(
     plan: Plan,
     references: &BTreeMap<EnvironmentId, EnvironmentReferences>,
+    mut remove: impl FnMut(&Path) -> io::Result<()>,
 ) -> crate::Result<PurgeReport> {
     let Plan {
         directory,
@@ -226,17 +235,24 @@ fn apply(
                 OsStr::new(&file.file_name()),
                 references,
                 cutoff,
-            )? {
-                Entry::Stale(again) if again == file => {}
-                other => {
+            ) {
+                Ok(Entry::Stale(again)) if again == file => {}
+                Ok(other) => {
                     count(&mut report, other);
                     continue;
                 }
+                Err(_) => {
+                    report.failed = report.failed.saturating_add(1);
+                    continue;
+                }
             }
-            match fs::remove_file(directory.join(file.file_name())) {
+            match remove(&directory.join(file.file_name())) {
                 Ok(()) => removed = true,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(error.into()),
+                Err(_) => {
+                    report.failed = report.failed.saturating_add(1);
+                    continue;
+                }
             }
         }
         match file {

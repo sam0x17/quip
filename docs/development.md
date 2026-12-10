@@ -2159,7 +2159,10 @@ so it exits 1 and deletes nothing until the journal is back.
 the snapshots deleted (or, with `--dry-run`, those that would be), the number
 of temporary files removed, and how many files were kept because a chat names
 them (`kept_referenced`), because they are recent (`kept_recent`), or because
-they are not private snapshot files (`skipped`). It never opens a snapshot. An
+they are not private snapshot files (`skipped`). It never opens a snapshot. A
+file that cannot be checked again or deleted, such as one made immutable, is
+kept and counted in `failed` while the others still go; the command then
+prints the report and exits 1, naming the directory to check. An
 `--older-than` under five minutes exits 2, and without a running daemon the
 command exits 8 and names `--offline`.
 
