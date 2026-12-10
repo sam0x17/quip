@@ -636,3 +636,44 @@ fn the_daemon_command_serves_a_copied_fixture_bound_to_its_new_location() {
     assert!(status.success(), "{status}");
     assert!(runtime.block_on(Client::connect(&paths)).is_err());
 }
+
+#[test]
+fn a_headless_client_attaches_through_the_daemon_and_draws_the_tail() {
+    struct Marker<'a>(&'a str, bool);
+    impl quip_tui::bench::Hooks for Marker<'_> {
+        fn before_worker(&mut self) {
+            self.1 = true;
+        }
+        fn after_frame(&mut self, chat: &quip_tui::bench::HeadlessChat) -> bool {
+            chat.screen_contains(self.0)
+        }
+    }
+    let cache = cache();
+    let fixture = cache.cache.fixture(Profile::Tail, 1).unwrap();
+    let target = fixture.manifest.target.clone();
+    let quip_perf = Path::new(env!("CARGO_BIN_EXE_quip-perf"));
+    let daemon = DaemonProcess::start(quip_perf, &fixture).unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut hooks = Marker(&target.marker, false);
+    let (chat, marks) = runtime
+        .block_on(quip_tui::bench::attach_headless(
+            daemon.paths().clone(),
+            target.session_id,
+            120,
+            40,
+            &mut hooks,
+            Duration::from_secs(30),
+        ))
+        .unwrap();
+    assert!(hooks.1);
+    assert_eq!(chat.size(), (120, 40));
+    let screen = chat.screen();
+    assert!(screen.contains(&target.marker), "{screen}");
+    // The footer names the fixture's project and the synthetic model.
+    assert!(screen.contains("project di"), "{screen}");
+    assert!(marks.frames >= 1 && marks.updates >= 1);
+    assert!(marks.first_frame.is_some_and(|first| first <= marks.done));
+}
