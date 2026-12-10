@@ -274,7 +274,7 @@ impl Executor {
                 Err(ExecutorError::Invariant(reason)) => return self.block(lease, reason).await,
                 Err(error) => return Err(error),
             };
-            self.begin_notice(&mut notice, &loaded);
+            self.begin_notice(&mut notice, &loaded).await?;
             let permissions = match self.current_permissions() {
                 Ok(permissions) => permissions,
                 // Nothing is patched while the settings cannot be read.

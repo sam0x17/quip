@@ -258,6 +258,9 @@ async fn a_restricted_chat_is_told_what_its_permissions_allow_and_what_restricts
 /// The note of a widening from research settings to full access.
 const WIDENED: &str = "[Quip] Agent permissions changed. Now allowed: file writes, shell commands.";
 
+/// The note of a narrowing from full access to settings without the shell.
+const NARROWED: &str = "[Quip] Agent permissions changed. No longer allowed: shell commands.";
+
 /// A streamed response with `thinking`, when given, and `calls`.
 fn calls_reply(thinking: Option<&str>, calls: &[(&str, &str, Value)]) -> Vec<u8> {
     let calls: Vec<_> = calls
@@ -313,13 +316,14 @@ fn notes_and_edits(fixture: &Fixture) -> (Vec<ConversationNode>, Vec<Conversatio
 
 /// Runs the fixture's turn against `script`, which plays the model.
 async fn run_turn<T>(fixture: &Fixture, script: impl Future<Output = T>) -> T {
+    run_leased(fixture, fixture.run.lease(), script).await
+}
+
+/// Runs the fixture's turn under `lease` against `script`, which plays the
+/// model, until it completes.
+async fn run_leased<T>(fixture: &Fixture, lease: RunLease, script: impl Future<Output = T>) -> T {
     let (outcome, result) = tokio::time::timeout(Duration::from_secs(10), async {
-        tokio::join!(
-            fixture
-                .executor
-                .execute(fixture.run.lease(), Cancellation::new()),
-            script
-        )
+        tokio::join!(fixture.executor.execute(lease, Cancellation::new()), script)
     })
     .await
     .unwrap();
@@ -495,10 +499,14 @@ async fn a_widening_during_a_final_answer_is_noted_after_the_next_user_message()
 #[tokio::test]
 async fn a_note_is_taken_back_when_the_permissions_return_before_the_request_is_sent() {
     let mut model = ScriptedModel::start(true).await;
-    // A chat that had every tool, now under settings without the shell.
+    // A chat that answered with every tool, now under settings without the
+    // shell.
     let mut fixture = Fixture::new(model.endpoint.clone());
     fixture.executor.permissions = Some(AgentPermissions::FULL);
     let ceiling = Ceiling::install(&mut fixture, NO_SHELL);
+    for (role, text) in [(Role::Assistant, "Ready."), (Role::User, "Go on.")] {
+        fixture.append(NodePayload::Message(Message::text(role, text)));
+    }
     let request = run_turn(&fixture, async {
         let (stream, counted) = model.next().await;
         assert!(is_count(&counted));
@@ -519,7 +527,7 @@ async fn a_note_is_taken_back_when_the_permissions_return_before_the_request_is_
     .await;
     assert!(!is_count(&request));
     assert!(tool_names(&request).contains("bash"));
-    assert_eq!(roles(&request), ["user"]);
+    assert_eq!(roles(&request), ["user", "assistant", "user"]);
     let (notes, edits) = notes_and_edits(&fixture);
     let [note] = notes.as_slice() else {
         panic!("expected the withdrawn note: {notes:?}");
@@ -534,4 +542,153 @@ async fn a_note_is_taken_back_when_the_permissions_return_before_the_request_is_
             replacement: None
         }
     );
+}
+
+/// Resumes the fixture's paused run, as the user does after a pause and the
+/// daemon after a restart, and returns its new lease.
+fn resume(fixture: &Fixture) -> RunLease {
+    let mut store = fixture.journal.store.lock().unwrap();
+    let paused = store.get_run(fixture.run.id).unwrap();
+    assert_eq!(paused.state, RunState::Paused);
+    let resumed = store
+        .execute(
+            &CommandRequest::new(Command::ResumeRun {
+                run_id: paused.id,
+                expected_epoch: paused.epoch,
+            }),
+            2_000,
+        )
+        .unwrap();
+    let CommandResult::Run(run) = resumed.result else {
+        panic!("resume must return the new run lease");
+    };
+    run.lease()
+}
+
+/// A widening during a tool call is patched into the context at the loop
+/// top, before the next request waits for its slot. A pause during that
+/// wait, as a restart would, leaves the patch unsent, so the request the
+/// resumed turn sends still notes the change.
+#[tokio::test]
+async fn a_widening_patched_before_a_pause_is_noted_when_the_turn_resumes() {
+    let mut model = ScriptedModel::start(false).await;
+    let (mut fixture, ceiling) = research_chat(&model);
+    let gate = Arc::new(InferenceProbe::default());
+    fixture.executor.inference_gate = Some(gate.clone());
+    let cancellation = Cancellation::new();
+    let script = async {
+        let (stream, _) = model.next().await;
+        gate.acquired.notified().await;
+        // Waits behind the request for the only slot, so it holds the slot
+        // when the turn asks for it again.
+        let mut slot = Box::pin(fixture.executor.admission.clone().acquire_owned());
+        tokio::select! {
+            biased;
+            _ = &mut slot => panic!("the request holds the slot"),
+            () = std::future::ready(()) => {}
+        }
+        ceiling.set(AgentPermissions::FULL);
+        let calls = [("look", "ls", json!({}))];
+        respond(stream, "text/event-stream", &calls_reply(None, &calls)).await;
+        let slot = slot.await.unwrap();
+        gate.acquired.notified().await;
+        cancellation.cancel();
+        slot
+    };
+    let (outcome, slot) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(
+            fixture
+                .executor
+                .execute(fixture.run.lease(), cancellation.clone()),
+            script
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        outcome.unwrap(),
+        TurnOutcome::Paused {
+            reason: "turn cancelled while waiting for model admission".into()
+        }
+    );
+    drop(slot);
+    let patches = system_patches(&fixture);
+    assert_eq!(section(patches.last().unwrap()), Some(None), "patched");
+
+    let lease = resume(&fixture);
+    let request = run_leased(&fixture, lease, async {
+        let (stream, request) = model.next().await;
+        say(stream, "Done.").await;
+        request
+    })
+    .await;
+    assert_eq!(roles(&request), ["user", "assistant", "tool"]);
+    assert_eq!(
+        messages(&request)[3]["content"],
+        format!("blobs/\n{WIDENED}")
+    );
+    assert_eq!(system_patches(&fixture).len(), patches.len());
+}
+
+/// A note put at the end of the context before a pause is the one the
+/// resumed turn sends: it is not put there again.
+#[tokio::test]
+async fn a_note_put_there_before_a_pause_is_sent_once_when_the_turn_resumes() {
+    let mut model = ScriptedModel::start(true).await;
+    // A chat that had every tool, now under settings without the shell.
+    let mut fixture = Fixture::new(model.endpoint.clone());
+    fixture.executor.permissions = Some(AgentPermissions::FULL);
+    let ceiling = Ceiling::install(&mut fixture, AgentPermissions::FULL);
+    let cancellation = Cancellation::new();
+    let script = async {
+        let (stream, counted) = model.next().await;
+        assert!(is_count(&counted));
+        count(stream).await;
+        let (stream, _) = model.next().await;
+        ceiling.set(NO_SHELL);
+        let calls = [("look", "ls", json!({}))];
+        respond(stream, "text/event-stream", &calls_reply(None, &calls)).await;
+        // The note is in the context while the next request is counted.
+        let (_stream, counted) = model.next().await;
+        assert!(is_count(&counted));
+        let last = messages(&counted).last().unwrap();
+        assert!(last["content"].to_string().contains(NARROWED), "{last}");
+        cancellation.cancel();
+    };
+    let (outcome, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(
+            fixture
+                .executor
+                .execute(fixture.run.lease(), cancellation.clone()),
+            script
+        )
+    })
+    .await
+    .unwrap();
+    assert!(
+        matches!(outcome.unwrap(), TurnOutcome::Paused { .. }),
+        "paused while counting"
+    );
+
+    let lease = resume(&fixture);
+    let request = run_leased(&fixture, lease, async {
+        let (stream, counted) = model.next().await;
+        assert!(is_count(&counted));
+        count(stream).await;
+        let (stream, request) = model.next().await;
+        say(stream, "Done.").await;
+        request
+    })
+    .await;
+    assert!(!tool_names(&request).contains("bash"));
+    let last = messages(&request).last().unwrap();
+    assert_eq!(last["role"], "tool");
+    assert_eq!(
+        last["content"].as_str().unwrap().matches(NARROWED).count(),
+        1,
+        "{last}"
+    );
+    let (notes, edits) = notes_and_edits(&fixture);
+    assert!(notes.is_empty());
+    assert_eq!(edits.len(), 1);
 }

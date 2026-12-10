@@ -13,9 +13,16 @@
 //! as a hidden custom message after the user's message when a turn starts.
 //! Agent mail at the end of the context leaves nothing to extend, so the
 //! note waits for the next request.
+//!
+//! What the model was last told is read from the journal when an execution
+//! starts: the system state as of the last message it wrote, or of a note
+//! it has yet to read. A change patched in before a pause or a restart, and
+//! not sent, is still noted.
 
 use super::*;
+use crate::context::SystemState;
 use quip_types::AgentCapability;
+use std::collections::HashSet;
 
 /// The system section that describes restricted permissions.
 pub(super) const SECTION: &str = "agent_permissions";
@@ -23,6 +30,14 @@ pub(super) const SECTION: &str = "agent_permissions";
 /// The kind of the hidden custom message that carries a note where no tool
 /// result can.
 pub const PERMISSIONS_NOTE: &str = "quip_permissions";
+
+/// How every note begins, so that one ending a tool result is told apart.
+const NOTE_START: &str = "[Quip] Agent permissions changed.";
+
+/// Whether `content`, a tool result's, ends with a note.
+fn ends_with_note(content: &[ContentBlock]) -> bool {
+    matches!(content.last(), Some(ContentBlock::Text { text }) if text.starts_with(NOTE_START))
+}
 
 /// The capabilities the section lists, in the order it lists them. Full
 /// access, which MCP and extension tools need, gets a sentence of its own.
@@ -84,7 +99,7 @@ impl Change {
                 .collect::<Vec<_>>()
                 .join(", ")
         };
-        let mut text = String::from("[Quip] Agent permissions changed.");
+        let mut text = String::from(NOTE_START);
         if !self.allowed.is_empty() {
             text.push_str(&format!(" Now allowed: {}.", labels(&self.allowed)));
         }
@@ -99,11 +114,11 @@ impl Change {
 /// next request tells it.
 #[derive(Default)]
 pub(super) struct Notice {
-    /// Whether `told` was read from the context the execution started with.
+    /// Whether `told` was read from the journal the execution started with.
     started: bool,
-    /// What the model was last told it may use: by its context when the
-    /// execution started, then by each request. `None` until a new chat's
-    /// first request, which needs no note.
+    /// What the model was last told it may use: by its last message or
+    /// note when the execution started, then by each request. `None` until
+    /// the model first wrote something, which needs no note before it.
     told: Option<View>,
     /// What the next request tells the model, or `None` while its note
     /// waits for a request it can go in.
@@ -294,18 +309,17 @@ impl Executor {
         text
     }
 
-    /// What `projection` tells the model it may use: its section, or for a
+    /// What `system` tells the model it may use: its section, or for a
     /// context without one, the tools it offers.
-    fn told_by(&self, projection: &NativeProjection) -> View {
-        projection
-            .system
+    fn told_by(&self, system: &SystemState) -> View {
+        system
             .sections
             .iter()
             .find(|(name, _)| name == SECTION)
             .and_then(|(_, text)| self.read_section(text))
             // A context without a section, or with one this build did not
             // write, says what is allowed by the tools it offers.
-            .unwrap_or_else(|| self.offered(&projection.system.tools))
+            .unwrap_or_else(|| self.offered(&system.tools))
     }
 
     /// The view whose section is `text`, among those this chat can be told.
@@ -342,13 +356,82 @@ impl Executor {
         )
     }
 
-    /// Reads, once, what the context the execution started with told the
-    /// model, before the execution patches it.
-    pub(super) fn begin_notice(&self, notice: &mut Notice, loaded: &LoadedContext) {
+    /// Reads, once, what the model was last told when the execution starts,
+    /// before it patches the context.
+    pub(super) async fn begin_notice(
+        &self,
+        notice: &mut Notice,
+        loaded: &LoadedContext,
+    ) -> Result<(), ExecutorError> {
         if !notice.started {
             notice.started = true;
-            notice.told = loaded.initialized.then(|| self.told_by(&loaded.projection));
+            if loaded.initialized {
+                notice.told = self
+                    .last_told(loaded.branch.id)
+                    .await?
+                    .map(|system| self.told_by(&system));
+            }
         }
+        Ok(())
+    }
+
+    /// The system state the model was last told by: as of the last message
+    /// it wrote, or of a note at the end of the context that it has yet to
+    /// read, whichever is later. Patches after that were written before a
+    /// pause or a restart and never sent. A compaction since then, which
+    /// follows a request's note, stands for both. `None` when the model
+    /// wrote nothing in this context and nothing was compacted.
+    async fn last_told(&self, branch: BranchId) -> Result<Option<SystemState>, ExecutorError> {
+        // Newest first: the patches older than the point the model was told
+        // at, back to the newest compaction.
+        let mut patches = Vec::new();
+        let mut edited = HashSet::new();
+        let mut told = false;
+        let mut before = None;
+        let checkpoint = 'pages: loop {
+            let page = self
+                .journal
+                .read_branch(branch, before, MAX_QUERY_ITEMS)
+                .await?;
+            let Some(last) = page.last() else {
+                break None;
+            };
+            before = Some(last.id);
+            for node in page {
+                match node.payload {
+                    NodePayload::Compaction {
+                        system_checkpoint, ..
+                    } => break 'pages Some(system_checkpoint),
+                    NodePayload::SystemPatch(patch) if told => patches.push(patch),
+                    NodePayload::Message(Message {
+                        role: Role::Assistant,
+                        ..
+                    }) => told = true,
+                    // A note taken back has a newer edit.
+                    NodePayload::CustomMessage { kind, .. }
+                        if kind == PERMISSIONS_NOTE && !edited.contains(&node.id) =>
+                    {
+                        told = true;
+                    }
+                    // The newest edit of a tool result is what it says.
+                    NodePayload::ContextEdit {
+                        target,
+                        replacement,
+                    } if !told && edited.insert(target) => {
+                        told = replacement.is_some_and(|content| ends_with_note(&content));
+                    }
+                    _ => {}
+                }
+            }
+        };
+        if !told && checkpoint.is_none() {
+            return Ok(None);
+        }
+        let mut system = SystemState::default();
+        for patch in checkpoint.iter().chain(patches.iter().rev()) {
+            system.apply(patch);
+        }
+        Ok(Some(system))
     }
 
     /// At the boundary before a model request, once its tools are patched

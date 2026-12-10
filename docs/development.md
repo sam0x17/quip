@@ -296,7 +296,9 @@ commands.` Mid-turn the line ends the last tool result, so no user message
 enters the turn and the model's replayed reasoning stays in its requests; at
 the start of a turn it follows your message as a hidden note. A final answer
 the model wrote while you changed them still ends its turn, so a child's result,
-`quip -p` and `/copy` keep that answer, and the next turn carries the note.
+`quip -p` and `/copy` keep that answer, and the next turn carries the note. A
+turn paused, or interrupted by a restart, before its next request was sent
+still sends the line when it resumes, once.
 
 Each turn reloads the skills its chat loaded whose files changed. A turn whose
 permissions allow no file reads offers no `load_skill` and reads no skill file:
