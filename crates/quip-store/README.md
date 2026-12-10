@@ -117,6 +117,16 @@ The first such intent activates schema 5. Settlement adds a success or failure
 flag. On restart, `recover_interrupted` marks outstanding intents unknown.
 `uncertain_ephemeral_effects` lists these IDs for manual reconciliation.
 
+`RefreshSessionEnvironment` binds a chat to a new environment snapshot.
+`SetSessionCwdOverride` records a directory that execution uses while the
+stored one is missing. Both refuse deleted chats and stale metadata revisions.
+With `descendants`, a refresh also rebinds the agent chats that still share the
+previous snapshot. With a new directory it moves the agent chats that work in
+the chat's own directory, and an override reaches the same chats. Worktree
+children keep their directory. The first such change advances the journal to
+schema 12 after a backup, so older builds refuse the journal instead of
+dropping the binding.
+
 Importing existing chats, projecting model context, and managing goal state remain
 outside this crate's current scope.
 

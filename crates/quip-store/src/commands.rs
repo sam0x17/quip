@@ -30,11 +30,7 @@ pub(super) fn create_session(
     } = creation;
     unused(c, "sessions", &id.to_string())?;
     unused(c, "branches", &branch_id.to_string())?;
-    if !Path::new(cwd).is_absolute() || cwd.len() > 16_384 || cwd.contains('\0') {
-        return Err(StoreError::Invalid(
-            "session cwd must be an absolute bounded path".into(),
-        ));
-    }
+    check_cwd(cwd)?;
     validate_name(name, true)?;
     let root_id = match parent_id {
         Some(parent) => writable_session(c, parent)?.root_id,
@@ -53,6 +49,7 @@ pub(super) fn create_session(
         created_at: now,
         updated_at: now,
         archived: false,
+        binding: None,
     };
     let branch = Branch {
         id: branch_id,
@@ -281,6 +278,36 @@ fn apply_with_waiting(
             revision(active.context_revision, *expected_context_revision)?;
             session_tree::set_label(c, &session, &active, *node_id, label.as_deref(), now)
         }
+        Command::RefreshSessionEnvironment {
+            session_id,
+            expected_revision,
+            environment,
+            cwd,
+            descendants,
+        } => environment_binding::refresh(
+            c,
+            environment_binding::Refresh {
+                session_id: *session_id,
+                expected_revision: *expected_revision,
+                environment: *environment,
+                cwd: cwd.as_deref(),
+                descendants: *descendants,
+            },
+            now,
+        ),
+        Command::SetSessionCwdOverride {
+            session_id,
+            expected_revision,
+            cwd,
+            descendants,
+        } => environment_binding::set_cwd_override(
+            c,
+            *session_id,
+            *expected_revision,
+            cwd.as_deref(),
+            *descendants,
+            now,
+        ),
         Command::ForkSession {
             source_session_id,
             expected_revision,
@@ -855,6 +882,17 @@ pub(super) fn begin_run(
     )?;
     emit(c, session_id, Event::RunChanged(run.clone()), now)?;
     Ok(run)
+}
+
+/// The syntax every stored or override directory must have. Whether it
+/// exists is the runtime's check, made before it sends the command.
+pub(super) fn check_cwd(cwd: &str) -> Result<()> {
+    if !Path::new(cwd).is_absolute() || cwd.len() > 16_384 || cwd.contains('\0') {
+        return Err(StoreError::Invalid(
+            "session cwd must be an absolute bounded path".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn validate_name(name: &str, empty_allowed: bool) -> Result<()> {

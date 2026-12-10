@@ -991,6 +991,16 @@ fn dispatch(
                     "goal continuation requires the goal scheduler".into(),
                 ));
             }
+            // The snapshot file and directory must be checked before these
+            // commit, which a plain journal command cannot do.
+            if matches!(
+                command.command,
+                Command::RefreshSessionEnvironment { .. } | Command::SetSessionCwdOverride { .. }
+            ) {
+                return Err(quip_store::StoreError::Invalid(
+                    "environment refreshes and directory overrides need the session environment request, which this daemon does not provide yet".into(),
+                ));
+            }
             if matches!(command.command, Command::ArchiveSession { .. }) {
                 return Ok(ServerResult::Command(Box::new(
                     crate::execution::goals::archive_session(store, blobs, &command)?,

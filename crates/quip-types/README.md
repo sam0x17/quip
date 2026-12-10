@@ -31,6 +31,14 @@ that reach its parent, and `load_skill` follows `read` and `bash`. Names match
 as in Pi: an entry is an exact name, or a pattern in which `*` matches any run
 of characters.
 
+`Session::binding` records the revision, time and source of a chat's
+environment snapshot. After Pi's "Continue in", it also holds a `cwd_override`
+that execution uses while the stored `cwd` stays the chat's identity. A chat
+without a binding is at revision 1, with a source derived from its parent.
+`RefreshSessionEnvironment` and `SetSessionCwdOverride` change the binding, and
+`SessionEnvironmentBound` and `SessionDirectoryChanged` record each change.
+None of these types holds environment names or values.
+
 Part of the [Quip workspace](https://github.com/sam0x17/quip). The protocol
 and product are under development; see the
 [implementation plan](https://github.com/sam0x17/quip/blob/main/docs/implementation-plan.md)

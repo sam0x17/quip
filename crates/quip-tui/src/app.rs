@@ -1949,6 +1949,7 @@ mod tests {
                 created_at: 1,
                 updated_at: 2,
                 archived: false,
+                binding: None,
             }),
             branch: Branch {
                 id: branch_id,

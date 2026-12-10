@@ -356,6 +356,16 @@ impl Store {
         }
         chat.environment = Some(environment);
         chat.cwd = cwd.to_owned();
+        // A chat refreshed online since its import keeps a revision record;
+        // the new directory also replaces any override it had.
+        if let Some(binding) = &chat.binding {
+            chat.binding = Some(SessionBinding {
+                environment_revision: increment(binding.environment_revision)?,
+                environment_bound_at: now,
+                environment_source: EnvironmentSource::Imported,
+                cwd_override: None,
+            });
+        }
         chat.metadata_revision = increment(chat.metadata_revision)?;
         chat.updated_at = chat.updated_at.max(now);
         put_session(&tx, &chat)?;
@@ -366,6 +376,7 @@ impl Store {
                 environment,
                 cwd: chat.cwd.clone(),
                 metadata_revision: chat.metadata_revision,
+                binding: chat.binding.clone(),
             },
             now,
         )?;
@@ -870,6 +881,7 @@ fn create_imported_session(
         created_at,
         updated_at: now,
         archived: false,
+        binding: None,
     };
     tx.execute(
         "INSERT INTO sessions(id,root_id,parent_id,active_branch,metadata_revision,updated_at,archived,record)

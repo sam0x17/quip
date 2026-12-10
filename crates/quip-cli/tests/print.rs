@@ -49,6 +49,7 @@ impl Fixture {
             created_at: 0,
             updated_at: 0,
             archived: false,
+            binding: None,
         };
         Self {
             directory,

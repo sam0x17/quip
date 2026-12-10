@@ -24,6 +24,7 @@ fn session() -> (Session, Branch) {
             created_at: 1,
             updated_at: 1,
             archived: false,
+            binding: None,
         },
         Branch {
             id: branch_id,

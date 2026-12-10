@@ -16,6 +16,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("pi_import/reconversion.sql"),
     include_str!("transfer/schema.sql"),
     include_str!("archive.sql"),
+    include_str!("environment_binding.sql"),
 ];
 pub const SCHEMA_VERSION: u32 = BASE_SCHEMA_VERSION + MIGRATIONS.len() as u32;
 pub(super) const PI_IMPORT_SCHEMA_VERSION: u32 = 2;
@@ -28,6 +29,9 @@ pub(super) const CHAT_MODELS_SCHEMA_VERSION: u32 = 8;
 pub(super) const PI_RECONVERSION_SCHEMA_VERSION: u32 = 9;
 pub(super) const SESSION_TRANSFER_SCHEMA_VERSION: u32 = 10;
 pub(super) const ARCHIVE_SCHEMA_VERSION: u32 = 11;
+/// Provisional: the number is assigned when the branch merges, after any
+/// migration that reached `main` first.
+pub(super) const ENVIRONMENT_BINDING_SCHEMA_VERSION: u32 = 12;
 const APPLICATION_ID: u32 = 0x5354_5250;
 const FORMAT: &str = "strapon-sqlite-journal";
 
@@ -136,6 +140,19 @@ pub(super) fn activate_archive(tx: &Transaction<'_>, path: Option<&Path>) -> Res
         path,
         validate(tx, SCHEMA_VERSION)?,
         ARCHIVE_SCHEMA_VERSION,
+        MIGRATIONS,
+    )
+}
+
+pub(super) fn activate_environment_binding(
+    tx: &Transaction<'_>,
+    path: Option<&Path>,
+) -> Result<()> {
+    apply_steps(
+        tx,
+        path,
+        validate(tx, SCHEMA_VERSION)?,
+        ENVIRONMENT_BINDING_SCHEMA_VERSION,
         MIGRATIONS,
     )
 }
@@ -577,6 +594,92 @@ mod tests {
             .unwrap();
         assert!(!applied);
         assert_eq!(again.id, imported.id);
+    }
+
+    /// A journal at the schema chat deletion ships (11) takes the binding
+    /// step on the first directory override, with one backup, and a schema 11
+    /// build then refuses it instead of dropping the binding from session
+    /// records it rewrites.
+    #[test]
+    fn the_first_binding_change_upgrades_a_schema_11_journal_once() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path = directory.path().join("journal.sqlite3");
+        let mut connection = Connection::open(&path).unwrap();
+        let released = (ARCHIVE_SCHEMA_VERSION - BASE_SCHEMA_VERSION) as usize;
+        initialize_with_migrations(&mut connection, Some(&path), &MIGRATIONS[..released]).unwrap();
+        let mut store = Store {
+            connection,
+            path: Some(path.clone()),
+        };
+        let id = SessionId::new();
+        store
+            .execute(
+                &CommandRequest::new(Command::CreateSession {
+                    id,
+                    branch_id: BranchId::new(),
+                    parent_id: None,
+                    cwd: "/project".into(),
+                    name: "Chat".into(),
+                    environment: Some(EnvironmentId::new()),
+                }),
+                1,
+            )
+            .unwrap();
+        assert_eq!(version(&store.connection).unwrap(), ARCHIVE_SCHEMA_VERSION);
+        let index = |store: &Store| -> bool {
+            store
+                .connection
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_schema
+                     WHERE type = 'index' AND name = 'sessions_environment')",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        };
+        assert!(!index(&store));
+        let backups = || -> Vec<String> {
+            std::fs::read_dir(directory.path())
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .filter(|name| name.contains(".pre-v"))
+                .collect()
+        };
+        for (revision, cwd) in [(0, Some("/elsewhere")), (1, None)] {
+            store
+                .execute(
+                    &CommandRequest::new(Command::SetSessionCwdOverride {
+                        session_id: id,
+                        expected_revision: revision,
+                        cwd: cwd.map(str::to_owned),
+                        descendants: true,
+                    }),
+                    2,
+                )
+                .unwrap();
+            assert_eq!(
+                version(&store.connection).unwrap(),
+                ENVIRONMENT_BINDING_SCHEMA_VERSION
+            );
+        }
+        assert!(index(&store));
+        let saved = backups();
+        assert_eq!(saved.len(), 1, "{saved:?}");
+        assert!(
+            saved[0].starts_with("journal.sqlite3.pre-v11-"),
+            "{saved:?}"
+        );
+        let backup = read_only(&directory.path().join(&saved[0])).unwrap();
+        assert_eq!(version(&backup).unwrap(), ARCHIVE_SCHEMA_VERSION);
+        assert!(matches!(
+            validate(&store.connection, ARCHIVE_SCHEMA_VERSION),
+            Err(StoreError::UnsupportedSchema {
+                found: ENVIRONMENT_BINDING_SCHEMA_VERSION,
+                supported: ARCHIVE_SCHEMA_VERSION,
+            })
+        ));
     }
 
     /// A refused deletion leaves the journal at its schema.

@@ -11,6 +11,7 @@ mod branch_summary;
 mod chat_models;
 mod commands;
 mod compact;
+mod environment_binding;
 mod ephemeral;
 mod error;
 mod goals;
@@ -183,6 +184,10 @@ impl Store {
             // A refused deletion rolls the step back with the rest.
             Command::ArchiveSession { .. } | Command::UnarchiveSession { .. } => {
                 schema::activate_archive(&tx, self.path.as_deref())?;
+            }
+            // As with deletion, a refused change rolls the step back.
+            Command::RefreshSessionEnvironment { .. } | Command::SetSessionCwdOverride { .. } => {
+                schema::activate_environment_binding(&tx, self.path.as_deref())?;
             }
             _ => {}
         }

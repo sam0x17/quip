@@ -1,0 +1,227 @@
+//! A chat's environment binding: which private snapshot its tools run with,
+//! that snapshot's revision and source, and the directory that execution uses
+//! when the stored one is missing.
+//!
+//! A refresh replaces the snapshot and can move the stored directory. A
+//! directory override keeps the stored directory as the chat's identity, as
+//! Pi's "Continue in" does, so clients can ask again on the next attach. Both
+//! can carry agent descendants along: those that still share the previous
+//! snapshot are rebound, and those that work in the chat's own directory
+//! (research and shared workspaces) move with it. Worktree children keep
+//! their own directory. The runtime applies a change from the next execution
+//! epoch; a running turn keeps what it loaded.
+//!
+//! Only IDs, paths and counters are stored here. Snapshot values never reach
+//! the journal.
+
+use crate::*;
+
+pub(super) struct Refresh<'a> {
+    pub session_id: SessionId,
+    pub expected_revision: Revision,
+    pub environment: EnvironmentId,
+    pub cwd: Option<&'a str>,
+    pub descendants: bool,
+}
+
+pub(super) fn refresh(
+    c: &Connection,
+    request: Refresh<'_>,
+    now: TimestampMs,
+) -> Result<CommandResult> {
+    let Refresh {
+        session_id,
+        expected_revision,
+        environment,
+        cwd,
+        descendants,
+    } = request;
+    let mut chat = changeable(c, session_id, "refreshing its environment")?;
+    commands::revision(chat.metadata_revision, expected_revision)?;
+    if let Some(cwd) = cwd {
+        commands::check_cwd(cwd)?;
+    }
+    let previous_environment = chat.environment;
+    let previous_cwd = chat.cwd.clone();
+    // An imported chat that was never bound cannot have run, so its first
+    // binding needs no idle check.
+    let source = if previous_environment.is_none() && pi_import::is_imported_session(c, chat.id)? {
+        EnvironmentSource::Imported
+    } else {
+        EnvironmentSource::Refreshed
+    };
+    let current = current_binding(&chat);
+    let binding = SessionBinding {
+        environment_revision: increment(current.environment_revision)?,
+        environment_bound_at: now,
+        environment_source: source,
+        cwd_override: if cwd.is_some() {
+            None
+        } else {
+            current.cwd_override
+        },
+    };
+    chat.environment = Some(environment);
+    if let Some(cwd) = cwd {
+        cwd.clone_into(&mut chat.cwd);
+    }
+    chat.binding = Some(binding.clone());
+    touch(&mut chat, now)?;
+    put_session(c, &chat)?;
+    emit(
+        c,
+        chat.id,
+        Event::SessionEnvironmentBound {
+            environment,
+            cwd: chat.cwd.clone(),
+            metadata_revision: chat.metadata_revision,
+            binding: Some(binding),
+        },
+        now,
+    )?;
+    let mut changed = Vec::new();
+    if descendants {
+        for mut child in agent_descendants(c, &chat)? {
+            let rebind = child.environment == previous_environment;
+            let moved = cwd.is_some() && child.cwd == previous_cwd;
+            if !rebind && !moved {
+                continue;
+            }
+            if moved {
+                chat.cwd.clone_into(&mut child.cwd);
+                if let Some(binding) = &mut child.binding {
+                    binding.cwd_override = None;
+                }
+            }
+            if rebind {
+                let current = current_binding(&child);
+                child.environment = Some(environment);
+                child.binding = Some(SessionBinding {
+                    environment_revision: increment(current.environment_revision)?,
+                    environment_bound_at: now,
+                    environment_source: EnvironmentSource::Inherited { from: chat.id },
+                    cwd_override: current.cwd_override,
+                });
+            }
+            touch(&mut child, now)?;
+            put_session(c, &child)?;
+            let event = if rebind {
+                Event::SessionEnvironmentBound {
+                    environment,
+                    cwd: child.cwd.clone(),
+                    metadata_revision: child.metadata_revision,
+                    binding: child.binding.clone(),
+                }
+            } else {
+                directory_changed(&child)
+            };
+            emit(c, child.id, event, now)?;
+            changed.push(child.id);
+        }
+    }
+    bound(c, chat, changed)
+}
+
+pub(super) fn set_cwd_override(
+    c: &Connection,
+    session_id: SessionId,
+    expected_revision: Revision,
+    cwd: Option<&str>,
+    descendants: bool,
+    now: TimestampMs,
+) -> Result<CommandResult> {
+    let mut chat = changeable(c, session_id, "changing its working directory")?;
+    commands::revision(chat.metadata_revision, expected_revision)?;
+    if let Some(cwd) = cwd {
+        commands::check_cwd(cwd)?;
+    }
+    let cwd_override = cwd.filter(|cwd| *cwd != chat.cwd).map(str::to_owned);
+    let mut binding = current_binding(&chat);
+    binding.cwd_override.clone_from(&cwd_override);
+    chat.binding = Some(binding);
+    touch(&mut chat, now)?;
+    put_session(c, &chat)?;
+    emit(c, chat.id, directory_changed(&chat), now)?;
+    let mut changed = Vec::new();
+    if descendants {
+        for mut child in agent_descendants(c, &chat)? {
+            if child.cwd != chat.cwd || current_override(&child) == cwd_override.as_deref() {
+                continue;
+            }
+            let mut binding = current_binding(&child);
+            binding.cwd_override.clone_from(&cwd_override);
+            child.binding = Some(binding);
+            touch(&mut child, now)?;
+            put_session(c, &child)?;
+            emit(c, child.id, directory_changed(&child), now)?;
+            changed.push(child.id);
+        }
+    }
+    bound(c, chat, changed)
+}
+
+/// The stored binding, or the one a chat has implicitly until its first
+/// refresh or override: revision 1, bound when the chat was created.
+fn current_binding(chat: &Session) -> SessionBinding {
+    chat.binding.clone().unwrap_or_else(|| SessionBinding {
+        environment_revision: chat.environment_revision(),
+        environment_bound_at: chat.created_at,
+        environment_source: chat.environment_source(),
+        cwd_override: None,
+    })
+}
+
+fn current_override(chat: &Session) -> Option<&str> {
+    chat.binding
+        .as_ref()
+        .and_then(|binding| binding.cwd_override.as_deref())
+}
+
+fn changeable(c: &Connection, id: SessionId, action: &str) -> Result<Session> {
+    let chat = session(c, id)?;
+    if chat.archived {
+        return Err(StoreError::Conflict(format!(
+            "restore this chat before {action}"
+        )));
+    }
+    Ok(chat)
+}
+
+fn touch(chat: &mut Session, now: TimestampMs) -> Result<()> {
+    chat.metadata_revision = increment(chat.metadata_revision)?;
+    chat.updated_at = chat.updated_at.max(now);
+    Ok(())
+}
+
+fn directory_changed(chat: &Session) -> Event {
+    Event::SessionDirectoryChanged {
+        cwd: chat.cwd.clone(),
+        cwd_override: current_override(chat).map(str::to_owned),
+        metadata_revision: chat.metadata_revision,
+    }
+}
+
+/// Unarchived agent chats below `chat` at any depth, in ID order.
+fn agent_descendants(c: &Connection, chat: &Session) -> Result<Vec<Session>> {
+    records(
+        c,
+        "WITH RECURSIVE tree(id) AS (
+             SELECT id FROM sessions WHERE root_id = ?1 AND parent_id = ?2
+             UNION ALL
+             SELECT s.id FROM sessions s JOIN tree t ON s.parent_id = t.id WHERE s.root_id = ?1
+         )
+         SELECT record FROM sessions WHERE id IN (SELECT id FROM tree) AND archived = 0
+         ORDER BY id",
+        params![chat.root_id.to_string(), chat.id.to_string()],
+    )
+}
+
+fn bound(c: &Connection, session: Session, descendants: Vec<SessionId>) -> Result<CommandResult> {
+    let live_run = commands::live_run(c, session.id)?
+        .is_some_and(|run| matches!(run.state, RunState::Running | RunState::Waiting));
+    Ok(CommandResult::EnvironmentBound {
+        session,
+        descendants,
+        live_run,
+    })
+}
