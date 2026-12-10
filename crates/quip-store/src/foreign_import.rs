@@ -264,6 +264,17 @@ impl Store {
         status(&self.connection, identity)
     }
 
+    /// The import of these exact bytes from this path, if there is one.
+    pub fn find_foreign_import(
+        &self,
+        identity: &ForeignSourceIdentity,
+    ) -> Result<Option<ForeignImportRevision>> {
+        if !schema_available(&self.connection)? {
+            return Ok(None);
+        }
+        unchanged(&self.connection, identity)
+    }
+
     /// Recover the outcome of a command that may already have committed.
     pub fn replay_foreign_import(
         &self,

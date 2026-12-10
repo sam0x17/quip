@@ -9,6 +9,7 @@
 use crate::{
     ephemeral::EphemeralChats,
     execution::{protocol, store_error},
+    interchange::{self, ForeignServices, ForeignStage},
     journal::JournalHandle,
     lifecycle::Activity,
     migration::{SessionImportError, prepare_pi_file},
@@ -70,27 +71,35 @@ pub(crate) struct TransferServices {
     pub(crate) blobs: Arc<BlobStore>,
     pub(crate) ephemeral: EphemeralChats,
     pub(crate) permits: Arc<Semaphore>,
+    pub(crate) foreign: ForeignServices,
 }
 
 /// A private file that is deleted when dropped.
-struct StagedFile {
+pub(crate) struct StagedFile {
+    id: String,
     path: PathBuf,
     file: File,
 }
 
 impl StagedFile {
     fn create(directory: &Path) -> std::io::Result<Self> {
-        let path = directory.join(format!("{}{STAGED_SUFFIX}", CommandId::new()));
+        let id = CommandId::new().to_string();
+        let path = directory.join(format!("{id}{STAGED_SUFFIX}"));
         let file = OpenOptions::new()
             .read(true)
             .write(true)
             .create_new(true)
             .mode(0o600)
             .open(&path)?;
-        Ok(Self { path, file })
+        Ok(Self { id, path, file })
     }
 
-    fn reader(&self) -> std::io::Result<BufReader<File>> {
+    /// A random name, unique to this staged file.
+    pub(crate) fn id(&self) -> &str {
+        &self.id
+    }
+
+    pub(crate) fn reader(&self) -> std::io::Result<BufReader<File>> {
         Ok(BufReader::with_capacity(
             256 * 1024,
             File::open(&self.path)?,
@@ -122,6 +131,8 @@ enum Staged {
         expected: u64,
         received: u64,
         verified: Option<Verified>,
+        /// A Claude Code or Codex upload after its first inspection.
+        foreign: Option<Box<ForeignStage>>,
     },
 }
 
@@ -151,7 +162,7 @@ fn transfer(result: SessionTransferResult) -> Reply<ServerResult> {
     Ok(ServerResult::SessionTransfer(Box::new(result)))
 }
 
-async fn blocking<T: Send + 'static>(
+pub(crate) async fn blocking<T: Send + 'static>(
     permits: &Arc<Semaphore>,
     work: impl FnOnce() -> Reply<T> + Send + 'static,
 ) -> Reply<T> {
@@ -177,6 +188,9 @@ fn detect(reader: impl BufRead) -> Reply<SessionImportFormat> {
         .map_err(internal)?;
     if is_session_export_header(&first) {
         return Ok(SessionImportFormat::Quip);
+    }
+    if let Some(agent) = quip_external_session::bundle::sniff(&first) {
+        return Ok(interchange::format_of(agent));
     }
     #[derive(serde::Deserialize)]
     struct PiHeader<'a> {
@@ -241,9 +255,7 @@ fn digest_reader(mut reader: impl BufRead) -> Reply<String> {
         .collect())
 }
 
-fn valid_cwd(cwd: &str) -> bool {
-    cwd.len() <= 16_384 && !cwd.contains('\0') && Path::new(cwd).is_absolute()
-}
+use interchange::valid_cwd;
 
 impl Transfer {
     /// How long the connection that owns this transfer may stay silent.
@@ -251,8 +263,23 @@ impl Transfer {
         match &self.0 {
             Some(Staged::Import {
                 verified: Some(_), ..
+            })
+            | Some(Staged::Import {
+                foreign: Some(_), ..
             }) => IDLE_STAGED_IMPORT,
             _ => IDLE_CLIENT,
+        }
+    }
+
+    /// Drops a cached foreign conversion, as a daemon restart would.
+    #[cfg(test)]
+    pub(crate) fn forget_conversion(&mut self) {
+        if let Some(Staged::Import {
+            foreign: Some(stage),
+            ..
+        }) = &mut self.0
+        {
+            stage.converted = None;
         }
     }
 
@@ -338,6 +365,7 @@ impl Transfer {
                     expected: length,
                     received: 0,
                     verified: None,
+                    foreign: None,
                 });
                 transfer(SessionTransferResult::Received { length: 0 })
             }
@@ -347,10 +375,12 @@ impl Transfer {
                     expected,
                     received,
                     verified,
+                    foreign,
                 }) = &mut self.0
                 else {
                     return Err(invalid("no import is staged on this connection"));
                 };
+                *foreign = None;
                 if offset != *received
                     || base64.is_empty()
                     || base64.len() > SESSION_TRANSFER_CHUNK_BYTES.div_ceil(3) * 4
@@ -380,6 +410,7 @@ impl Transfer {
                     expected,
                     received,
                     verified,
+                    ..
                 }) = &mut self.0
                 else {
                     return Err(invalid("no import is staged on this connection"));
@@ -415,7 +446,7 @@ impl Transfer {
                             Ok((pi_preview(&prepared, sha256), None))
                         }
                         SessionImportFormat::ClaudeCode | SessionImportFormat::Codex => {
-                            Err(foreign_unsupported())
+                            Err(foreign_action())
                         }
                     }
                 })
@@ -476,14 +507,70 @@ impl Transfer {
                         .await?
                     }
                     SessionImportFormat::ClaudeCode | SessionImportFormat::Codex => {
-                        return Err(foreign_unsupported());
+                        return Err(foreign_action());
                     }
                 };
                 self.0 = None;
                 transfer(SessionTransferResult::Imported(receipt))
             }
-            SessionTransferAction::InspectForeign(_) | SessionTransferAction::CommitForeign(_) => {
-                Err(foreign_unsupported())
+            SessionTransferAction::InspectForeign(request) => {
+                let Some(Staged::Import {
+                    file,
+                    expected,
+                    received,
+                    verified,
+                    foreign,
+                }) = &mut self.0
+                else {
+                    return Err(invalid("no import is staged on this connection"));
+                };
+                if received != expected {
+                    return Err(invalid("the import file has not been fully sent"));
+                }
+                *verified = None;
+                *foreign = None;
+                let (bundle_sha256, converted) =
+                    interchange::inspect(services, file.clone(), (*request).clone()).await?;
+                let preview = SessionImportPreview {
+                    format: match converted.preview.agent {
+                        ExternalAgent::ClaudeCode => SessionImportFormat::ClaudeCode,
+                        ExternalAgent::Codex => SessionImportFormat::Codex,
+                    },
+                    sha256: bundle_sha256.clone(),
+                    name: converted.preview.title.clone().unwrap_or_default(),
+                    cwd: converted.preview.recorded_cwd.clone(),
+                    branches: 1,
+                    nodes: converted.preview.entries,
+                    existing: match converted.preview.status {
+                        ReimportStatus::Unchanged { session } => Some(session),
+                        _ => None,
+                    },
+                    foreign: Some(Box::new(converted.preview.clone())),
+                };
+                *foreign = Some(Box::new(ForeignStage {
+                    inspect: *request,
+                    bundle_sha256,
+                    converted: Some(converted),
+                }));
+                transfer(SessionTransferResult::Inspected(preview))
+            }
+            SessionTransferAction::CommitForeign(commit) => {
+                let Some(Staged::Import {
+                    file,
+                    foreign: Some(stage),
+                    ..
+                }) = &mut self.0
+                else {
+                    return Err(invalid("inspect the import before committing it"));
+                };
+                let file = file.clone();
+                let converted =
+                    interchange::conversion_for_commit(services, file.clone(), stage, &commit)
+                        .await?;
+                let receipt =
+                    interchange::commit(services, file, converted, &commit, activity).await?;
+                self.0 = None;
+                transfer(SessionTransferResult::ImportedForeign(Box::new(receipt)))
             }
             SessionTransferAction::Close => {
                 self.0 = None;
@@ -506,8 +593,10 @@ fn pi_preview(prepared: &PreparedImport, sha256: String) -> SessionImportPreview
     }
 }
 
-fn foreign_unsupported() -> ProtocolError {
-    invalid("this daemon cannot import Claude Code or Codex sessions yet")
+fn foreign_action() -> ProtocolError {
+    invalid(
+        "a Claude Code or Codex upload is inspected and committed with the foreign import actions",
+    )
 }
 
 fn binding_required() -> ProtocolError {
@@ -752,7 +841,10 @@ pub fn render_session_file(input: &Path, output: &Path) -> crate::Result<crate::
             (session, header)
         }
         SessionImportFormat::ClaudeCode | SessionImportFormat::Codex => {
-            return Err(reply_error(foreign_unsupported()));
+            return Err(file_error(
+                input,
+                "a Claude Code or Codex upload bundle cannot be rendered; import the session with `quip session import --from` first",
+            ));
         }
     };
     let destination = std::path::absolute(output)?;
@@ -813,6 +905,7 @@ mod tests {
             expected: 2,
             received: 1,
             verified: None,
+            foreign: None,
         });
         assert_eq!(transfer.idle_timeout(), IDLE_CLIENT);
         transfer.0 = Some(Staged::Import {
@@ -824,6 +917,7 @@ mod tests {
                 sha256: "0".repeat(64),
                 native: None,
             }),
+            foreign: None,
         });
         assert_eq!(transfer.idle_timeout(), IDLE_STAGED_IMPORT);
         transfer.0 = Some(Staged::Export { file, length: 2 });
