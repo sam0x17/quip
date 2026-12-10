@@ -1,5 +1,6 @@
 //! Session-scoped textual resources. Filesystem discovery runs outside the
 //! journal worker and does not inherit the daemon's process environment.
+mod budget;
 
 use crate::{
     EnvironmentStore, ExecutionConfig, RuntimePaths, Settings, SettingsError, SettingsStore,
@@ -9,6 +10,7 @@ use crate::{
     journal::JournalHandle,
     preparation,
 };
+use budget::Omitted;
 use quip_tools::{
     native::Cancellation,
     resources::ProjectResources,
@@ -196,6 +198,12 @@ impl Inventory<'_> {
         let valid = self.settings.as_ref().ok().and_then(Option::as_ref);
         let resources = load(self.cwd, self.paths, self.environment, valid)?;
         let mut inventory = resources.manifest();
+        let discovered = resources.omitted_diagnostics();
+        let mut omitted = Omitted {
+            prompt: discovered.prompt,
+            context: discovered.context,
+            ..Omitted::default()
+        };
         if let Err(error) = &self.settings {
             let message = format!("settings.toml error: {error}");
             inventory.diagnostics.insert(0, message.clone());
@@ -215,7 +223,7 @@ impl Inventory<'_> {
             (None, Err(_)) => None,
         };
         if let Some(turn) = turn {
-            self.list_skills(&turn, &mut inventory)?;
+            omitted.skill_diagnostics = self.list_skills(&turn, &mut inventory)?;
         }
         if let Some(settings) = valid {
             inventory.extensions = extensions::discover(settings)
@@ -230,16 +238,18 @@ impl Inventory<'_> {
                 })
                 .collect();
         }
+        budget::fit(&mut inventory, omitted);
         Ok(inventory)
     }
 
-    /// Lists the skills a turn would offer. A problem that stops discovery,
-    /// which blocks the chat's turns, is a skill error.
+    /// Lists the skills a turn would offer and returns how many of their
+    /// warnings discovery left out. A problem that stops discovery, which
+    /// blocks the chat's turns, is a skill error.
     fn list_skills(
         &self,
         turn: &TurnSkills,
         inventory: &mut ResourceInventory,
-    ) -> Result<(), String> {
+    ) -> Result<usize, String> {
         let error = |message: String| ResourceDiagnostic {
             severity: DiagnosticSeverity::Error,
             path: None,
@@ -249,16 +259,16 @@ impl Inventory<'_> {
         // Turns run no discovery when skills are off, and have no global
         // sources without a captured HOME.
         if !turn.settings.enabled {
-            return Ok(());
+            return Ok(0);
         }
         let paths = match &turn.paths {
             Some(paths) => paths.clone(),
             None => match SkillPaths::from_environment_snapshot(self.environment) {
                 Ok(Some(paths)) => paths,
-                Ok(None) => return Ok(()),
+                Ok(None) => return Ok(0),
                 Err(problem) => {
                     inventory.skill_diagnostics.push(error(problem.to_string()));
-                    return Ok(());
+                    return Ok(0);
                 }
             },
         };
@@ -274,7 +284,7 @@ impl Inventory<'_> {
             }
             Err(problem) => {
                 inventory.skill_diagnostics.push(error(problem.to_string()));
-                return Ok(());
+                return Ok(0);
             }
         };
         inventory.skills = catalog
@@ -296,7 +306,7 @@ impl Inventory<'_> {
         inventory
             .skill_diagnostics
             .extend(catalog.diagnostics.iter().map(skill_diagnostic));
-        Ok(())
+        Ok(catalog.omitted_diagnostics)
     }
 }
 
@@ -327,7 +337,7 @@ fn skill_diagnostic(diagnostic: &SkillDiagnostic) -> ResourceDiagnostic {
 /// A skill description's first line, at most [`MAX_SKILL_DESCRIPTION_BYTES`].
 fn one_line(description: &str) -> String {
     let line = description.trim().lines().next().unwrap_or_default().trim();
-    crate::mcp::view::cut(line, MAX_SKILL_DESCRIPTION_BYTES)
+    budget::cut(line, MAX_SKILL_DESCRIPTION_BYTES)
 }
 
 pub(crate) struct ResourceRoots {

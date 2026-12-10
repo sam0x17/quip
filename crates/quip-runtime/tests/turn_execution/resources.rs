@@ -642,3 +642,27 @@ async fn a_daemon_without_inference_lists_the_skills_its_settings_file_names() {
     drop(client);
     daemon.stop().await;
 }
+
+#[tokio::test]
+async fn skill_warnings_past_discoverys_limit_are_counted() {
+    let f = Fixture::new();
+    let home = f.paths.config.parent().unwrap().join("home");
+    for index in 0..130 {
+        skill(
+            &home,
+            &format!(".codex/skills/broken-{index:03}"),
+            "name: broken",
+        );
+    }
+    let (daemon, mut client, _listener) = inference_daemon(&f).await;
+    let session = f
+        .session_with_environment(&mut client, vec![("HOME".into(), home.into())])
+        .await;
+    let resources = inventory(&mut client, session.id).await;
+    assert_eq!(resources.skill_diagnostics.len(), 129);
+    let note = resources.skill_diagnostics.last().unwrap();
+    assert_eq!(note.path, None);
+    assert_eq!(note.message, "2 more warnings were left out.");
+    drop(client);
+    daemon.stop().await;
+}
