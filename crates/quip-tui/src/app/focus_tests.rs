@@ -14,7 +14,7 @@ fn focused() -> App {
         item: Item::Tool("call_00".into()),
         from: None,
         row: 0,
-        reveal: false,
+        reveal: Reveal::No,
     });
     app
 }

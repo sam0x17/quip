@@ -6,10 +6,12 @@
 //! mail row, a tool box, a thinking run, a mail card, or a skill,
 //! compaction or branch-summary card. The focused item takes the
 //! `selectedBg` background. Up and Down move to the previous or next item,
-//! and in fullscreen the view scrolls to keep the focused one shown. Enter
-//! or Space shows one more level of it, as a click does. Esc or Alt+O
-//! leaves, and neither aborts a turn. Any other key, or a paste, leaves and
-//! is then handled as usual, so typed or pasted text reaches the editor.
+//! and in fullscreen the view scrolls to keep the focused one shown. Alt+O
+//! itself scrolls only when no row of the item is shown, so a view that
+//! follows output keeps following it. Enter or Space shows one more level of
+//! it, as a click does. Esc or Alt+O leaves, and neither aborts a turn. Any
+//! other key, or a paste, leaves and is then handled as usual, so typed or
+//! pasted text reaches the editor.
 //!
 //! In regular mode the rows above the rewind window are in scrollback,
 //! where any change takes a full reprint, so focus starts on and moves among
@@ -41,12 +43,35 @@ pub(super) struct Focus {
     /// The item's first row, counted from the transcript's first, near
     /// which focus stays when the item is gone.
     row: usize,
-    /// The next fullscreen frame scrolls to show the item.
-    reveal: bool,
+    /// How the next fullscreen frame scrolls to show the item.
+    reveal: Reveal,
+}
+
+/// How the next fullscreen frame scrolls to show the focused item.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Reveal {
+    /// It leaves the view where it is: regular mode, or a frame after the
+    /// one that showed the item.
+    No,
+    /// Only when no row of the item is shown, to its first row. Alt+O
+    /// focuses an item on screen, often the newest one, of which a view
+    /// that follows output may show only the tail; scrolling up to its
+    /// first row would stop the view following output.
+    Unseen,
+    /// To its first row, and as much after it as fits: a move or a toggle.
+    Start,
+}
+
+impl Reveal {
+    /// `reveal`, in fullscreen; in regular mode, which does not scroll,
+    /// none.
+    fn when(fullscreen: bool, reveal: Self) -> Self {
+        if fullscreen { reveal } else { Self::No }
+    }
 }
 
 impl Focus {
-    fn on(drawn: &Drawn<'_>, reveal: bool) -> Self {
+    fn on(drawn: &Drawn<'_>, reveal: Reveal) -> Self {
         Self {
             item: drawn.region.item.clone(),
             from: drawn.region.from.clone(),
@@ -95,7 +120,7 @@ impl App {
             .shown
             .end
             .saturating_sub(self.view.transcript.start);
-        let reveal = self.fullscreen;
+        let reveal = Reveal::when(self.fullscreen, Reveal::Unseen);
         let newest = self
             .transcript
             .drawn()
@@ -150,7 +175,7 @@ impl App {
         let Some(current) = self.resolve_focus() else {
             return;
         };
-        let reveal = self.fullscreen;
+        let reveal = Reveal::when(self.fullscreen, Reveal::Start);
         let mut items = self
             .transcript
             .drawn()
@@ -180,7 +205,7 @@ impl App {
         let Some(focus) = &mut self.focus else {
             return;
         };
-        focus.reveal = self.fullscreen;
+        focus.reveal = Reveal::when(self.fullscreen, Reveal::Start);
         let item = focus.item.clone();
         self.change_display(Change::Item(item));
     }
@@ -251,16 +276,24 @@ impl App {
     /// Scroll a fullscreen view `height` rows tall to show the focused item
     /// when a key asked for it: its first row, and as much after it as fits
     /// above the last row, where the jump button sits while the view does
-    /// not follow output.
+    /// not follow output. Alt+O asks only when no row of the item is shown.
     pub(super) fn reveal_focus(&mut self, height: usize) {
-        let Some(focus) = self.focus.as_mut().filter(|focus| focus.reveal) else {
+        let Some(focus) = self
+            .focus
+            .as_mut()
+            .filter(|focus| focus.reveal != Reveal::No)
+        else {
             return;
         };
-        focus.reveal = false;
+        let reveal = std::mem::replace(&mut focus.reveal, Reveal::No);
         let Some(rows) = self.view.focus.clone() else {
             return;
         };
         let top = self.scroll.top();
+        let shown = top..top + height.saturating_sub(usize::from(!self.scroll.following()));
+        if reveal == Reveal::Unseen && rows.start < shown.end && rows.end > shown.start {
+            return;
+        }
         if rows.start < top {
             self.scroll.scroll_to(rows.start, false);
         } else if rows.end >= top + height {

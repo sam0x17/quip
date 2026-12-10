@@ -190,6 +190,43 @@ fn item_focus_moves_between_items_and_keeps_the_focused_one_on_screen() {
     assert!(!app.scroll.following());
 }
 
+/// Alt+O on a view that follows output leaves it where it is when the
+/// newest item is on screen, even when only its tail is, so output that
+/// arrives after Esc still scrolls into view. Up then scrolls to show the
+/// previous item's first row, as a move does.
+#[test]
+fn alt_o_keeps_a_following_view_on_an_item_it_shows_in_part() {
+    let _palette = TestPalette::Dark.install();
+    let (width, height) = (80, 24);
+    let (actions, _sent) = mpsc::channel(16);
+    // The chat ends with the rerun's expanded box, taller than the screen.
+    let mut app = attached(TURN - 1);
+    screen_text(&mut app, width, height);
+    control(&mut app, &actions, 'o');
+    let before = screen_text(&mut app, width, height);
+    let top = app.scroll.top();
+    assert!(app.scroll.following());
+
+    alt_o(&mut app, &actions);
+    let shown = highlighted(&mut app, width, height);
+    let focus = app.view.focus.clone().expect("the box is focused");
+    assert!(focus.start < top && focus.end > top, "{focus:?} from {top}");
+    assert!(!shown.is_empty());
+    assert_eq!(app.scroll.top(), top);
+    assert!(app.scroll.following());
+    press(&mut app, &actions, KeyCode::Esc);
+    assert_eq!(screen_text(&mut app, width, height), before);
+    assert!(app.scroll.following());
+
+    alt_o(&mut app, &actions);
+    press(&mut app, &actions, KeyCode::Up);
+    assert!(!highlighted(&mut app, width, height).is_empty());
+    let previous = app.view.focus.clone().expect("an item is focused");
+    assert!(previous.end <= focus.start, "{previous:?} {focus:?}");
+    assert_eq!(app.scroll.top(), previous.start);
+    assert!(!app.scroll.following());
+}
+
 /// A group's row opens into Pi's collapsed boxes and keeps focus; Down
 /// moves into its boxes, Enter shows a read's file, and Up and Enter on the
 /// row close the group again.

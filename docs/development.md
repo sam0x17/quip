@@ -900,21 +900,23 @@ a single call's expanded box returns its row.
 
 Alt-O does what a click does from the keyboard, and in regular mode, which has
 no mouse, it is the only way to open one item. It focuses the newest item on
-screen, which while the view follows output is the newest item in the chat:
-an activity, change, agent or mail row, a tool box, a thinking block, a mail
+screen, which while the view follows output is the newest item in the chat: an
+activity, change, agent or mail row, a tool box, a thinking block, a mail
 card, or a skill, compaction or branch-summary card. The focused item takes
 the selection background over all its rows, a box's padding included, and the
 editor's cursor hides while it has focus. A terminal that reports no colors
 shows it in reverse video. Up and Down move to the previous or next item, and
 in fullscreen the view scrolls to keep the focused one shown, its last row
-above the jump button. Enter or Space shows one more level of it, as a click
-does, and focus follows a row into the box it becomes and back to the row.
-Esc or a second Alt-O leaves and interrupts nothing, so a running turn goes
-on until the next Esc. Any other key, or a paste, leaves and is then handled
-as usual: typed or pasted text reaches the editor, so the next Enter sends it,
-and Ctrl-O toggles every row. Opening a dialog, a selector or search, or
-switching chats also ends focus. Leaving keeps the view where focus scrolled
-it.
+above the jump button. Alt-O itself scrolls only when no row of the item is
+shown, so a view that follows output, showing only the tail of a tall item,
+stays put and keeps following. Enter or Space shows one more level of it, as a
+click does, and focus follows a row into the box it becomes and back to the
+row. Esc or a second Alt-O leaves and interrupts nothing, so a running turn
+goes on until the next Esc. Any other key, or a paste, leaves and is then
+handled as usual: typed or pasted text reaches the editor, so the next Enter
+sends it, and Ctrl-O toggles every row. Opening a dialog, a selector or
+search, or switching chats also ends focus. Leaving keeps the view where focus
+scrolled it.
 
 In regular mode, the rows above the ones the next frame can redraw are in
 scrollback, where any change takes a full reprint. So there Alt-O starts on,
@@ -1521,12 +1523,13 @@ The `focus-*` goldens draw Alt-O's item focus on the calc fix turn at 120x40
 and 80x24 (TX-11): the newest item focused, an edit's row, its diff box after
 Enter, and the failed command's box after Space. The tests in
 `crates/quip-tui/src/app/golden/focus.rs` also move focus through every item
-of a scrolled view, keeping each on screen, open a group into its boxes and
-move into them, leave with Esc during a turn and check that only the next Esc
-pauses it, leave on a typed character, Ctrl-O and Ctrl-Shift-F, leave on a
-paste so that the next Enter sends it, and on a pasted file path, find
-nothing to inspect, end focus when another chat attaches, and draw the focus
-in reverse video with the fallback palette. Unit tests in
+of a scrolled view, keeping each on screen, leave a view that follows output
+where it is when it shows only the tail of the focused box, open a group into
+its boxes and move into them, leave with Esc during a turn and check that only
+the next Esc pauses it, leave on a typed character, Ctrl-O and Ctrl-Shift-F,
+leave on a paste so that the next Enter sends it, and on a pasted file path,
+find nothing to inspect, end focus when another chat attaches, and draw the
+focus in reverse video with the fallback palette. Unit tests in
 `crates/quip-tui/src/app/focus_tests.rs` cover which keys focus takes.
 
 Regular mode has its own model test. The inline renderer plans each update
