@@ -1,9 +1,8 @@
 //! The transport one model request uses.
 
 use crate::{
-    AssistantResponse, CompletionRequest, CompletionStream, ErrorKind, ModelError, OpenAiProvider,
-    Result, TokenCount, catalog::ReasoningLevel, vision::ImageTokenProfile,
-    wire::anthropic::AnthropicProvider,
+    AssistantResponse, CompletionRequest, CompletionStream, OpenAiProvider, Result, TokenCount,
+    catalog::ReasoningLevel, vision::ImageTokenProfile, wire::anthropic::AnthropicProvider,
 };
 
 /// The provider behind a route. Each variant drives one wire protocol, so a
@@ -48,7 +47,10 @@ impl ModelProvider {
         }
     }
 
-    /// Whether [`Self::count_tokens`] can ask the backend for an exact count.
+    /// Whether the executor asks [`Self::count_tokens`] for an exact count
+    /// before every request. Never for Claude: its `count_tokens` is a round
+    /// trip that the external estimator makes only without a usage anchor
+    /// (EP §5.5, A23), through [`AnthropicProvider::counts_tokens`].
     pub fn supports_token_counting(&self) -> bool {
         match self {
             Self::OpenAiChat(provider) => provider.supports_token_counting(),
@@ -60,10 +62,7 @@ impl ModelProvider {
     pub async fn count_tokens(&self, request: &CompletionRequest) -> Result<TokenCount> {
         match self {
             Self::OpenAiChat(provider) => provider.count_tokens(request).await,
-            Self::Anthropic(_) => Err(ModelError::new(
-                ErrorKind::Unsupported,
-                "token counting is not available for this provider",
-            )),
+            Self::Anthropic(provider) => provider.count_tokens(request).await,
         }
     }
 

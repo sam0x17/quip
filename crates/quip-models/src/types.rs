@@ -314,6 +314,9 @@ pub enum TokenCountExactness {
     /// each image added the profile's vision-token estimate for its header
     /// dimensions. The image share has not been confirmed by a backend.
     BackendTextAndToolsWithEstimatedImages,
+    /// A hosted provider's own counting endpoint counted the whole request,
+    /// images included, such as Anthropic's `count_tokens`.
+    ProviderCounted,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

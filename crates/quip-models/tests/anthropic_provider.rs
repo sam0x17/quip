@@ -23,12 +23,14 @@ use quip_external_config::{
 };
 use quip_models::{
     AssistantPart, BlockKind, CompletionRequest, ErrorKind, FinishReason, ImageSource, ModelError,
-    ModelEvent, ModelProvider, RequestMessage, ToolCall, TransientCause, UserContent,
+    ModelEvent, ModelProvider, RequestMessage, TokenCountExactness, ToolCall, TransientCause,
+    UserContent,
     external::http::HttpPlan,
     vision::{ImageTokenProfile, read_image_dimensions, resized_size},
     wire::anthropic::{
         AnthropicProvider, AnthropicSettings, AnthropicStream,
-        memory::BetaQuery,
+        discovery::DiscoveredModel,
+        memory::{BetaQuery, CountTokensSupport},
         model::{ModelTraits, ThinkingDisplay},
     },
 };
@@ -1257,4 +1259,166 @@ async fn the_model_provider_streams_and_sizes_claude_requests() {
     private.complete(simple()).await.unwrap();
     let body = fake.requests().last().unwrap().json();
     assert!(body.get("cache_control").is_none());
+}
+
+#[tokio::test]
+async fn count_tokens_counts_the_messages_body_and_remembers_refusals() {
+    let fake = FakeAnthropic::start().await;
+    let provider = provider(&fake, settings(OPUS));
+    // A gateway that hasn't answered yet isn't asked by the estimator.
+    assert!(!provider.counts_tokens());
+    fake.push(Scripted::json(200, json!({"input_tokens": 1234})));
+    let count = provider.count_tokens(&simple()).await.unwrap();
+    assert_eq!(count.input_tokens, 1234);
+    assert_eq!(count.exactness, TokenCountExactness::ProviderCounted);
+    assert_eq!(count.backend_max_model_len, None);
+    assert!(provider.counts_tokens());
+    assert_eq!(
+        provider.memory().count_tokens(),
+        CountTokensSupport::Supported
+    );
+    let captured = &fake.requests()[0];
+    assert_eq!(captured.target, "/v1/messages/count_tokens");
+    assert_ne!(captured.header("accept"), Some("text/event-stream"));
+    let body = captured.json();
+    for field in ["max_tokens", "stream", "cache_control"] {
+        assert!(body.get(field).is_none(), "{field}");
+    }
+    assert_eq!(body["model"], OPUS);
+    assert_eq!(body["thinking"]["type"], "adaptive");
+    assert_eq!(body["system"][0]["text"], "You are Quip.");
+    assert_eq!(
+        captured.header("anthropic-beta"),
+        Some("context-management-2025-06-27,thinking-binding-controls-2026-08-01")
+    );
+
+    // Other failures are errors and change nothing.
+    fake.push(anthropic::error(529, "overloaded_error", "Overloaded"));
+    let error = provider.count_tokens(&simple()).await.unwrap_err();
+    assert_eq!(error.transient, Some(TransientCause::Overloaded));
+    assert!(provider.counts_tokens());
+
+    for status in [404, 405, 501] {
+        let fake = FakeAnthropic::start().await;
+        let provider = provider_at(&fake.base_url(), settings(OPUS));
+        fake.push(Scripted::json(status, json!({"error": "nope"})));
+        let error = provider.count_tokens(&simple()).await.unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Unsupported, "{status}");
+        assert_eq!(
+            provider.memory().count_tokens(),
+            CountTokensSupport::Unsupported
+        );
+        assert!(!provider.counts_tokens());
+        // Remembered: no second request, and no `?beta=true` probe either.
+        let error = provider.count_tokens(&simple()).await.unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Unsupported);
+        assert_eq!(fake.requests().len(), 1, "{status}");
+        assert_eq!(provider.memory().beta_query(), BetaQuery::Unknown);
+    }
+
+    // The first-party host is asked until it refuses (no request is sent).
+    let first_party = provider_at("https://api.anthropic.com", settings(OPUS));
+    assert!(first_party.counts_tokens());
+
+    // The executor's every-turn count stays off for Claude.
+    assert!(!ModelProvider::from(provider).supports_token_counting());
+}
+
+#[tokio::test]
+async fn count_tokens_sends_the_beta_query_the_messages_path_needed() {
+    let fake = FakeAnthropic::start().await;
+    let provider = provider(&fake, settings(OPUS));
+    fake.push(anthropic::error(404, "not_found_error", "Not Found"));
+    fake.push(anthropic::text(OPUS, "ok"));
+    let mut stream = provider.stream(simple()).await.unwrap();
+    drain(&mut stream).await;
+    assert_eq!(provider.memory().beta_query(), BetaQuery::Needed);
+    fake.push(Scripted::json(200, json!({"input_tokens": 7})));
+    provider.count_tokens(&simple()).await.unwrap();
+    assert_eq!(
+        fake.requests()[2].target,
+        "/v1/messages/count_tokens?beta=true"
+    );
+}
+
+fn listing() -> Value {
+    json!({
+        "data": [{
+            "id": "claude-opus-5-5",
+            "display_name": "Claude Opus 5.5",
+            "max_input_tokens": 1_000_000,
+            "max_tokens": 128_000,
+            "capabilities": {
+                "image_input": {"supported": true},
+                "thinking": {"supported": true, "types": {
+                    "enabled": {"supported": false}, "adaptive": {"supported": true}}},
+                "effort": {"supported": true, "low": {"supported": true},
+                           "medium": {"supported": true}, "high": {"supported": true},
+                           "xhigh": {"supported": true}, "max": {"supported": true}},
+                "context_management": {"clear_thinking_20251015": {"supported": true}}
+            }
+        }],
+        "has_more": false,
+        "first_id": "claude-opus-5-5",
+        "last_id": "claude-opus-5-5"
+    })
+}
+
+#[tokio::test]
+async fn discovery_lists_models_once_per_ten_minutes() {
+    let fake = FakeAnthropic::start().await;
+    let provider = provider(&fake, settings(OPUS));
+    fake.push(Scripted::json(200, listing()));
+    let models = provider.discover().await.unwrap().unwrap();
+    assert_eq!(models.len(), 1);
+    let found = DiscoveredModel::find(&models, OPUS).unwrap();
+    assert_eq!(found.max_input_tokens, Some(1_000_000));
+    assert_eq!(found.efforts, ["low", "medium", "high", "xhigh", "max"]);
+    let traits = ModelTraits::from_table(&resolved(OPUS)).with_discovery(found);
+    assert_eq!(traits, ModelTraits::from_table(&resolved(OPUS)));
+    // Cached: a clone sharing the memory sends nothing.
+    let again = provider
+        .with_settings(settings("claude-haiku-4-5"))
+        .discover()
+        .await
+        .unwrap();
+    assert_eq!(again, Some(models));
+    let requests = fake.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].method, "GET");
+    assert_eq!(requests[0].target, "/v1/models?limit=1000");
+    assert_eq!(requests[0].header("anthropic-version"), Some("2023-06-01"));
+    assert_eq!(requests[0].header("anthropic-beta"), None);
+    assert_eq!(
+        requests[0].header("x-api-key"),
+        Some("test-api-key-not-a-secret")
+    );
+    assert!(requests[0].body.is_empty());
+}
+
+#[tokio::test]
+async fn discovery_falls_back_on_a_gateway_without_the_models_api() {
+    for status in [401, 403, 404] {
+        let fake = FakeAnthropic::start().await;
+        let provider = provider(&fake, settings(OPUS));
+        fake.push(anthropic::error(status, "not_found_error", "nope"));
+        assert_eq!(provider.discover().await.unwrap(), None, "{status}");
+        // The fallback is cached too.
+        assert_eq!(provider.discover().await.unwrap(), None);
+        assert_eq!(fake.requests().len(), 1);
+    }
+    let fake = FakeAnthropic::start().await;
+    let provider = provider(&fake, settings(OPUS));
+    fake.push(anthropic::error(500, "api_error", "boom"));
+    fake.push(Scripted::json(200, listing()));
+    let error = provider.discover().await.unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Backend);
+    // A server error isn't cached: the next call asks again.
+    assert!(provider.discover().await.unwrap().is_some());
+    fake.push(Scripted::raw(200, "not json"));
+    let fresh = provider_at(&fake.base_url(), settings(OPUS));
+    assert_eq!(
+        fresh.discover().await.unwrap_err().kind,
+        ErrorKind::Protocol
+    );
 }

@@ -1,10 +1,11 @@
 //! What a Claude model supports, and the thinking a request asks for
 //! (EP §5.2.3, §5.6.1).
 
+use super::discovery::DiscoveredModel;
 use crate::vision::claude_image_tier;
 use quip_external_config::claude::{
     knobs::EffortKnob,
-    models::{self, ResolvedClaudeModel, ThinkingStyle},
+    models::{self, BUDGET_EFFORTS, ResolvedClaudeModel, ThinkingStyle},
 };
 use quip_types::ImageTier;
 
@@ -68,6 +69,46 @@ impl ModelTraits {
             image_tier: claude_image_tier(limits.image_tier),
             context_management: models::context_management(model),
             preserved_thinking: models::preserved_thinking(model),
+        }
+    }
+
+    /// The table's row with what the Models API reported in place of its
+    /// thinking, efforts, limits, images and context management (EP §5.6.1).
+    /// A capability the listing leaves out counts as unsupported. The
+    /// default effort (when still offered), the image tier and the
+    /// preserved-thinking set stay the table's.
+    pub fn with_discovery(self, discovered: &DiscoveredModel) -> Self {
+        let thinking = if discovered.adaptive_thinking {
+            ThinkingSupport::Adaptive
+        } else if discovered.budget_thinking {
+            ThinkingSupport::Budget
+        } else {
+            ThinkingSupport::None
+        };
+        let efforts: Vec<String> = match thinking {
+            ThinkingSupport::Adaptive => ADAPTIVE_LEVELS
+                .iter()
+                .filter(|level| discovered.efforts.iter().any(|effort| effort == *level))
+                .map(|level| (*level).to_owned())
+                .collect(),
+            ThinkingSupport::Budget => BUDGET_EFFORTS
+                .iter()
+                .map(|level| (*level).to_owned())
+                .collect(),
+            ThinkingSupport::None => Vec::new(),
+        };
+        let default_effort = self
+            .default_effort
+            .filter(|effort| efforts.iter().any(|offered| offered == effort));
+        Self {
+            thinking,
+            efforts,
+            default_effort,
+            max_output: discovered.max_tokens.unwrap_or(self.max_output),
+            api_window: discovered.max_input_tokens.or(self.api_window),
+            images: discovered.image_input,
+            context_management: discovered.clear_thinking,
+            ..self
         }
     }
 
@@ -163,5 +204,75 @@ impl ThinkingDisplay {
             Self::Summarized => "summarized",
             Self::Omitted => "omitted",
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use quip_external_config::claude::models::ModelSource;
+
+    fn table(id: &str) -> ModelTraits {
+        ModelTraits::from_table(&ResolvedClaudeModel {
+            id: id.into(),
+            alias_of: None,
+            one_m: false,
+            source: ModelSource::Requested,
+        })
+    }
+
+    #[test]
+    fn discovery_replaces_the_tables_capabilities_and_limits() {
+        let discovered = DiscoveredModel {
+            id: "claude-opus-5-5".into(),
+            max_input_tokens: Some(500_000),
+            max_tokens: Some(64_000),
+            adaptive_thinking: true,
+            // Listed out of order and without `medium`, the table's default.
+            efforts: vec!["max".into(), "low".into(), "high".into()],
+            image_input: false,
+            clear_thinking: false,
+            ..DiscoveredModel::default()
+        };
+        let traits = table("claude-opus-5-5").with_discovery(&discovered);
+        assert_eq!(traits.thinking, ThinkingSupport::Adaptive);
+        assert_eq!(traits.efforts, ["low", "high", "max"]);
+        assert_eq!(traits.default_effort, None);
+        assert_eq!(traits.max_output, 64_000);
+        assert_eq!(traits.api_window, Some(500_000));
+        assert!(!traits.images);
+        assert!(!traits.context_management);
+        // The table keeps the tier and the preserved-thinking set.
+        assert_eq!(traits.image_tier, ImageTier::AnthropicHighRes);
+        assert!(traits.preserved_thinking);
+        assert_eq!(
+            traits.thinking(None, None),
+            Thinking::Adaptive { effort: None }
+        );
+
+        // An unknown model the listing describes: budget thinking, its limits.
+        let budget = table("gateway-model").with_discovery(&DiscoveredModel {
+            id: "gateway-model".into(),
+            max_input_tokens: Some(200_000),
+            budget_thinking: true,
+            clear_thinking: true,
+            image_input: true,
+            ..DiscoveredModel::default()
+        });
+        assert_eq!(budget.thinking, ThinkingSupport::Budget);
+        assert_eq!(budget.efforts, BUDGET_EFFORTS);
+        assert_eq!(budget.api_window, Some(200_000));
+        assert_eq!(budget.max_output, table("gateway-model").max_output);
+        assert!(budget.context_management);
+
+        // Nothing listed: no thinking at all.
+        let bare = table("claude-haiku-4-5").with_discovery(&DiscoveredModel {
+            id: "claude-haiku-4-5".into(),
+            ..DiscoveredModel::default()
+        });
+        assert_eq!(bare.thinking, ThinkingSupport::None);
+        assert!(bare.efforts.is_empty());
+        assert_eq!(bare.thinking(Some("high"), None), Thinking::Off);
+        assert_eq!(bare.api_window, Some(200_000));
     }
 }

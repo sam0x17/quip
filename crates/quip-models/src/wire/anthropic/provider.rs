@@ -1,17 +1,20 @@
 //! The Anthropic Messages provider (EP §5.2, §9.1).
 
 use super::{
+    discovery::{DiscoveredModel, MAX_MODELS_BODY_BYTES, parse_models},
     error::{ApiError, ErrorContext},
-    memory::{BetaQuery, EndpointMemory},
+    memory::{BetaQuery, CountTokensSupport, EndpointMemory},
     model::{ModelTraits, Thinking, ThinkingDisplay},
     request::{ANTHROPIC_VERSION, MessagesRequest, RequestPlan, build},
     sse::EventMapper,
     stream::AnthropicStream,
 };
 use crate::{
-    CompletionRequest, ErrorKind, ModelError, Result, StreamLimits,
+    CompletionRequest, ErrorKind, ModelError, Result, StreamLimits, TokenCount,
+    TokenCountExactness,
     external::http::{
-        EndpointKey, ErrorResponse, HttpClient, HttpPlan, HttpRequest, HttpResponse, Sent,
+        EndpointKey, ErrorResponse, HttpClient, HttpPlan, HttpRequest, HttpResponse,
+        ResponseSignals, Sent,
     },
     vision::ImageTokenProfile,
 };
@@ -20,11 +23,20 @@ use quip_external_config::claude::{
     knobs::{CacheTtl, EffortKnob, request_max_tokens},
 };
 use reqwest::header::{HeaderName, HeaderValue};
-use std::{fmt, sync::Arc};
+use serde_json::Value;
+use std::{fmt, sync::Arc, time::Duration};
 
 /// The input window assumed for a model whose window is unknown (EP
 /// §5.6.1).
 pub const UNKNOWN_API_WINDOW: u64 = 200_000;
+
+/// The wait for a `count_tokens` answer (EP §5.5).
+pub const COUNT_TOKENS_TIMEOUT: Duration = Duration::from_secs(5);
+/// The wait for the Models API's answer, an assumption: the design gives
+/// none.
+pub const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(10);
+/// A `count_tokens` answer is one small object.
+const MAX_COUNT_BODY_BYTES: usize = 64 * 1024;
 
 /// The per-route choices a provider is built with.
 #[derive(Clone, Debug)]
@@ -285,6 +297,12 @@ impl AnthropicProvider {
         Ok(retried)
     }
 
+    /// The model error for an error response.
+    fn error(&self, failure: &ErrorResponse) -> ModelError {
+        self.note_signals(&failure.signals);
+        self.api_error(&ApiError::parse(failure.status, &failure.body), failure)
+    }
+
     fn api_error(&self, api: &ApiError, failure: &ErrorResponse) -> ModelError {
         let client = &self.shared.client;
         let scrub = |text: &str| client.scrub(text);
@@ -300,7 +318,7 @@ impl AnthropicProvider {
         )
     }
 
-    pub(crate) fn note_signals(&self, signals: &crate::external::http::ResponseSignals) {
+    pub(crate) fn note_signals(&self, signals: &ResponseSignals) {
         if signals.subscription {
             self.shared.memory.note_subscription();
         }
@@ -336,6 +354,116 @@ impl AnthropicProvider {
             }
             return Err(self.api_error(&api, &failure));
         }
+    }
+
+    /// Whether an estimator should ask this endpoint to count a request (EP
+    /// §5.5 item 3): an endpoint that has answered before, or the
+    /// first-party host until it refuses.
+    pub fn counts_tokens(&self) -> bool {
+        match self.shared.memory.count_tokens() {
+            CountTokensSupport::Supported => true,
+            CountTokensSupport::Unsupported => false,
+            CountTokensSupport::Unknown => self.shared.client.plan().base().is_first_party(),
+        }
+    }
+
+    /// Counts the request's input with `POST /v1/messages/count_tokens`:
+    /// the Messages body without `max_tokens`, `stream` or the top-level
+    /// cache breakpoint, within [`COUNT_TOKENS_TIMEOUT`]. A 404, 405 or 501
+    /// is remembered for the endpoint, and later calls answer
+    /// [`ErrorKind::Unsupported`] without a request. The call never probes
+    /// `?beta=true`; it sends the query when the Messages path needed it.
+    pub async fn count_tokens(&self, request: &CompletionRequest) -> Result<TokenCount> {
+        let memory = &self.shared.memory;
+        let unsupported = || {
+            ModelError::new(
+                ErrorKind::Unsupported,
+                format!(
+                    "{} doesn't count tokens",
+                    self.shared.client.plan().base().host
+                ),
+            )
+        };
+        if memory.count_tokens() == CountTokensSupport::Unsupported {
+            return Err(unsupported());
+        }
+        let built = self.build(request, &self.thinking(), false)?;
+        let body = built.count_tokens_body(&self.settings.limits)?;
+        let sent = self
+            .shared
+            .client
+            .send(HttpRequest {
+                query: (memory.beta_query() == BetaQuery::Needed).then(|| "beta=true".to_owned()),
+                headers: Self::headers(&built, false),
+                timeout: Some(COUNT_TOKENS_TIMEOUT),
+                ..HttpRequest::post_json("/v1/messages/count_tokens", body)
+            })
+            .await?;
+        let response = match sent {
+            Sent::Success(response) => response,
+            Sent::Failure(failure) if matches!(failure.status, 404 | 405 | 501) => {
+                self.note_signals(&failure.signals);
+                memory.set_count_tokens(CountTokensSupport::Unsupported);
+                return Err(unsupported());
+            }
+            Sent::Failure(failure) => return Err(self.error(&failure)),
+        };
+        self.note_signals(&response.signals);
+        let body = response.bytes(MAX_COUNT_BODY_BYTES).await?;
+        let input_tokens = serde_json::from_slice::<Value>(&body)
+            .ok()
+            .and_then(|value| value.get("input_tokens")?.as_u64())
+            .ok_or_else(|| {
+                ModelError::new(
+                    ErrorKind::Protocol,
+                    "count_tokens answered without input_tokens",
+                )
+            })?;
+        memory.set_count_tokens(CountTokensSupport::Supported);
+        Ok(TokenCount {
+            input_tokens,
+            backend_max_model_len: None,
+            exactness: TokenCountExactness::ProviderCounted,
+        })
+    }
+
+    /// The Models API listing (`GET /v1/models?limit=1000`), cached ten
+    /// minutes in the endpoint's memory (EP §5.6.1). `Ok(None)` when the
+    /// endpoint answers 401, 403 or 404: the normal gateway case, which
+    /// falls back to the table and is cached too. Other failures are errors
+    /// and are not cached.
+    pub async fn discover(&self) -> Result<Option<Vec<DiscoveredModel>>> {
+        let memory = &self.shared.memory;
+        if let Some(models) = memory.models() {
+            return Ok(models);
+        }
+        let sent = self
+            .shared
+            .client
+            .send(HttpRequest {
+                query: Some("limit=1000".into()),
+                headers: vec![(
+                    HeaderName::from_static("anthropic-version"),
+                    HeaderValue::from_static(ANTHROPIC_VERSION),
+                )],
+                timeout: Some(DISCOVERY_TIMEOUT),
+                ..HttpRequest::get("/v1/models")
+            })
+            .await?;
+        let models = match sent {
+            Sent::Success(response) => {
+                self.note_signals(&response.signals);
+                let body = response.bytes(MAX_MODELS_BODY_BYTES).await?;
+                Some(parse_models(&body)?)
+            }
+            Sent::Failure(failure) if matches!(failure.status, 401 | 403 | 404) => {
+                self.note_signals(&failure.signals);
+                None
+            }
+            Sent::Failure(failure) => return Err(self.error(&failure)),
+        };
+        memory.set_models(models.clone());
+        Ok(models)
     }
 
     async fn open(&self, response: HttpResponse, seals_stripped: bool) -> Result<AnthropicStream> {

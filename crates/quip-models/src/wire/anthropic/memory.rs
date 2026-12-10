@@ -6,7 +6,14 @@
 //! API's listing for ten minutes, and whether the endpoint sent a
 //! subscription signal not yet shown.
 
-use std::sync::Mutex;
+use super::discovery::DiscoveredModel;
+use std::{
+    sync::Mutex,
+    time::{Duration, Instant},
+};
+
+/// How long a Models API answer is reused.
+pub const MODELS_TTL: Duration = Duration::from_secs(600);
 
 /// Whether a custom base URL needs `?beta=true` on its Messages paths.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -30,10 +37,14 @@ pub enum CountTokensSupport {
     Unsupported,
 }
 
+/// A Models API answer: the listing, or `None` when the endpoint has none.
+type Listing = Option<Vec<DiscoveredModel>>;
+
 #[derive(Debug, Default)]
 struct State {
     beta: BetaQuery,
     count_tokens: CountTokensSupport,
+    models: Option<(Instant, Listing)>,
     subscription_seen: bool,
     subscription_shown: bool,
 }
@@ -61,6 +72,27 @@ impl EndpointMemory {
 
     pub fn count_tokens(&self) -> CountTokensSupport {
         self.state().count_tokens
+    }
+
+    /// Records a `count_tokens` answer. Once unsupported, the endpoint stays
+    /// so for the daemon's lifetime.
+    pub(crate) fn set_count_tokens(&self, value: CountTokensSupport) {
+        let mut state = self.state();
+        if state.count_tokens != CountTokensSupport::Unsupported {
+            state.count_tokens = value;
+        }
+    }
+
+    /// The cached Models API answer while it is fresh: `Some(None)` when the
+    /// endpoint has no Models API.
+    pub fn models(&self) -> Option<Listing> {
+        let state = self.state();
+        let (at, models) = state.models.as_ref()?;
+        (at.elapsed() < MODELS_TTL).then(|| models.clone())
+    }
+
+    pub(crate) fn set_models(&self, models: Listing) {
+        self.state().models = Some((Instant::now(), models));
     }
 
     pub(crate) fn note_subscription(&self) {
