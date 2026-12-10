@@ -242,12 +242,27 @@ impl CompactionPolicy {
     }
 
     /// Explain why this per-chat policy, lowered from `maximum`, cannot hold
-    /// the fixed system prompt and tool schemas below its compaction trigger,
-    /// naming the smallest ceiling that can. Compaction never removes those
-    /// costs, so such a chat cannot run until its ceiling is raised.
+    /// the fixed system prompt and tool schemas below its compaction trigger.
+    /// Compaction never removes those costs, so such a chat cannot run until
+    /// its ceiling is raised to the smallest one that holds them, which the
+    /// explanation names. When even `maximum`, the backend's limit, cannot
+    /// hold them, no chat ceiling helps: the explanation says to raise the
+    /// backend's limit or shorten the prompt.
     pub fn ceiling_shortfall(self, maximum: Self, fixed: FixedContextCosts) -> Option<String> {
         let needed = fixed.system_prompt.saturating_add(fixed.tool_schemas);
-        if self.context_window >= maximum.context_window || needed <= self.trigger_tokens() {
+        if needed <= self.trigger_tokens() {
+            return None;
+        }
+        if needed > maximum.trigger_tokens() {
+            return Some(format!(
+                "the backend's {}-token context limit cannot hold the chat's system prompt and \
+                 tool schemas (about {needed} tokens) below the compaction trigger; shorten the \
+                 system prompt or project instructions such as AGENTS.md, or raise the \
+                 backend's limit with a capacity measurement or a context_tokens setting",
+                maximum.context_window
+            ));
+        }
+        if self.context_window >= maximum.context_window {
             return None;
         }
         let suggested = smallest_ceiling(

@@ -361,10 +361,48 @@ fn ceiling_shortfalls_name_the_smallest_ceiling_that_holds_fixed_costs() {
              more in /model"
         )
     );
-    // The daemon's own window is not a chat choice; it compacts as before.
+    // At the backend's limit nothing is left to choose.
     assert_eq!(
-        maximum.ceiling_shortfall(maximum, fixed(900_000, 100_000, 0)),
+        maximum.ceiling_shortfall(maximum, fixed(900_000, 80_000, 0)),
         None
+    );
+    // When even the backend's limit cannot hold the fixed costs, the chat is
+    // told to raise that limit or shorten its prompt, at any ceiling.
+    let backend = "the backend's 1048576-token context limit cannot hold the chat's system \
+                   prompt and tool schemas (about 1000000 tokens) below the compaction trigger; \
+                   shorten the system prompt or project instructions such as AGENTS.md, or \
+                   raise the backend's limit with a capacity measurement or a context_tokens \
+                   setting";
+    for policy in [maximum, chat] {
+        assert_eq!(
+            policy
+                .ceiling_shortfall(maximum, fixed(900_000, 100_000, 0))
+                .as_deref(),
+            Some(backend)
+        );
+    }
+    // A generation limited to 32,768 tokens compacts at 24,576.
+    let generation = maximum.with_ceiling(Some(32_768)).unwrap();
+    assert_eq!(generation.trigger_tokens(), 24_576);
+    assert_eq!(
+        chat.ceiling_shortfall(generation, fixed(14_000, 10_000, 0))
+            .as_deref(),
+        Some(
+            "the chat's 16384-token context ceiling cannot hold its system prompt and tool \
+             schemas (about 24000 tokens) below the compaction trigger; choose 32768 tokens or \
+             more in /model"
+        )
+    );
+    let shortfall = generation
+        .ceiling_shortfall(generation, fixed(15_000, 10_000, 0))
+        .unwrap();
+    assert!(
+        shortfall.starts_with("the backend's 32768-token context limit cannot hold"),
+        "{shortfall}"
+    );
+    assert_eq!(
+        chat.ceiling_shortfall(generation, fixed(15_000, 10_000, 0)),
+        Some(shortfall)
     );
 }
 

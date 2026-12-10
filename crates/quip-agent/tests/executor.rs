@@ -1608,12 +1608,31 @@ async fn the_larger_choice_a_blocked_chat_is_offered_stays_within_the_generation
         unbounded.ends_with("choose 65536 tokens or more in /model"),
         "{unbounded}"
     );
-    // A generation limited to 32,768 tokens offers nothing larger.
-    let bounded = blocked_by_ceiling(1_000, 16_384, Some(32_768)).await;
+    // A 48K generation still holds them below its trigger at its limit.
+    let bounded = blocked_by_ceiling(1_000, 16_384, Some(49_152)).await;
     assert!(
-        bounded.ends_with("choose 32768 tokens or more in /model"),
+        bounded.ends_with("choose 49152 tokens or more in /model"),
         "{bounded}"
     );
+}
+
+#[tokio::test]
+async fn a_generation_limit_too_small_for_the_fixed_prompt_says_to_raise_it_at_any_ceiling() {
+    // About 27K estimated tokens of instructions exceed the 24,576-token
+    // trigger of a 32,768-token generation, Linux's unmeasured default. No
+    // chat ceiling helps, including the limit itself, and the turn is
+    // blocked before compaction with what can.
+    let backend = "the backend's 32768-token context limit cannot hold the chat's system prompt \
+                   and tool schemas";
+    let advice = "shorten the system prompt or project instructions such as AGENTS.md, or raise \
+                  the backend's limit with a capacity measurement or a context_tokens setting";
+    for ceiling in [16_384, 32_768] {
+        let reason = blocked_by_ceiling(1_000, ceiling, Some(32_768)).await;
+        assert!(
+            reason.starts_with(backend) && reason.ends_with(advice),
+            "{reason}"
+        );
+    }
 }
 
 #[tokio::test]

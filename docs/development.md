@@ -1051,7 +1051,10 @@ native and coordinated-agent tool schemas, and the output reserve. Project
 instructions, skills, browser and MCP tools add to that cost per chat. When a
 chosen ceiling cannot hold them, the turn stops before calling the model, and
 `/compact` fails before summarizing. Both name the smallest ceiling that fits.
-Choose it in `/model`, then use `/run-resume`. The last position, max, follows
+Choose it in `/model`, then use `/run-resume`. When even the backend's ceiling
+cannot hold them, as a long AGENTS.md can at Linux's unmeasured 32,768 tokens,
+they say so instead and ask for a shorter prompt or a larger backend limit from
+a capacity measurement or `context_tokens`. The last position, max, follows
 the backend ceiling when it changes. A smaller ceiling starts automatic
 compaction sooner in that chat and also bounds `/compact`. If the backend's
 ceiling later falls below a saved choice, the chat uses the ceiling until it
