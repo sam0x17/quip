@@ -694,7 +694,9 @@ links. The first system prompt on a branch appears with its available tools
 and their parameters, with a global `SYSTEM.md` in place of the built-in
 instructions it replaced; later system entries show the sections and tools
 they change. Tool calls are collapsible and show their results. A result pairs with
-the latest earlier call that has the same ID and no result yet. A checkbox
+the latest earlier call that has the same ID and no result yet. A failed model
+attempt ends with Pi's `Error:` line and the provider's diagnostic; other
+interrupted output ends with `Interrupted (not executed)` and its reason. A checkbox
 hides thinking, and images up to 8 MiB are embedded as data URIs. The header
 gives the chat's dates, directory, models, message and token counts, and how
 many entries are on the active branch. Quip escapes all recorded text, and the
@@ -1683,6 +1685,24 @@ Use `/compact [INSTRUCTIONS]` in an idle chat to summarize older context
 while keeping recent messages and the original transcript. Optional
 instructions guide the summary. Press Esc during compaction to cancel.
 
+A model request that fails shows as Pi shows a failed reply: whatever the model
+sent before the failure, then a red `Error:` line with the provider's
+diagnostic. A tool call the failed reply had started appears as a red tool box
+whose result is that diagnostic, without a separate `Error:` line; the call
+never runs. Interrupted output that is not a model failure, such as a reply cut
+off by Esc, keeps its "Interrupted assistant output (not executed)" header.
+While the daemon waits to retry a failed request, the row above the editor reads
+`Retrying (1/2) in 2s... (escape to cancel)` in Pi's words, with the spinner
+in the theme's warning color, and counts down from the delay the daemon
+scheduled. A client
+that attaches during the wait shows the seconds that remain. Esc cancels the
+wait as it interrupts any turn. When the retries end without an answer, Pi's
+`Error: Retry failed after 2 attempts: …` line follows, or `… Retry cancelled`
+after Esc. Like Pi's, that line is not saved, so only a client that watched the
+retry shows it. The resume picker marks a chat that waits to retry `retrying`.
+The daemon does not retry failed requests yet, so today only the `Error:`
+lines appear, and a failed request blocks the turn as before.
+
 Use `--tui-mode=regular` to keep the chat on the main terminal screen.
 The resume picker opens on that screen
 before entering the default fullscreen chat. `quip resume` opens the All view
@@ -1713,6 +1733,15 @@ output retrieves the full final text from stored blobs when needed.
 preview snapshots, and run end. Preview cursors and journal cursors are separate;
 each preview replaces the previous display snapshot for its lease. Partial tool
 arguments in a preview are display data only.
+A run in a `run_changed` event or the `run_end` record carries `model_retry`
+once a model request has failed transiently, even with retries off: the retry
+`attempt`, the policy's `max_attempts`, the latest failure's `cause` when it was
+transient, the sanitized `error`, and a `status` whose `state` is `scheduled`
+(with `delay_ms`, `scheduled_at` and `eligible_at` in Unix milliseconds),
+`requesting` (with `started_at`), `failed` (with `final_transient`),
+`cancelled` or `interrupted`. An accepted response
+clears it. A failed attempt in an `interrupted_assistant` node carries
+`failure` with the diagnostic, its cause and the retry it scheduled.
 Diagnostics go to stderr. `rpc` proxies the versioned request/response protocol
 as JSONL without adding human-readable text to stdout.
 
