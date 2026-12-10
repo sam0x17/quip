@@ -641,17 +641,15 @@ impl App {
             return (Vec::new(), None);
         };
         let mut lines = Vec::new();
-        // From `ExecutingTool` on, the committed message holds the text,
-        // thinking and calls, and the executor keeps only the running call
-        // in the preview, under its durable ID (P4).
-        let committed = matches!(
-            preview.phase,
-            TurnPhase::ExecutingTool
-                | TurnPhase::Completed
-                | TurnPhase::Paused
-                | TurnPhase::Blocked
-        );
-        if committed {
+        // Every generation starts by clearing the preview, and only a
+        // generating stream holds text no window row shows yet. In any other
+        // phase the text, thinking and calls are left over from a generation
+        // that has ended: the committed message, or a partial the next
+        // attempt replaces. That holds for `ExecutingTool`, and equally for
+        // `WaitingForModel`, `CountingTokens` and `Compacting` after a call
+        // settles. The executor keeps only the latest call in the preview,
+        // under its durable ID (P4).
+        if preview.phase != TurnPhase::Generating {
             if let Some(tool) = preview
                 .tools
                 .first()

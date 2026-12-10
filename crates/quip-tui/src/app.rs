@@ -4466,9 +4466,15 @@ mod tests {
         app.preview = Some(preview.clone());
         assert_eq!(count(&mut app, &mut terminal, "Streaming reply"), 1);
         assert_eq!(count(&mut app, &mut terminal, "$ make build"), 2);
-        // From `ExecutingTool` on, the committed message holds them.
+        // Once the generation ends, the committed message holds them: while
+        // the call runs, and after it settles while the executor waits for
+        // the model, counts tokens or compacts before the next generation
+        // clears the preview.
         for phase in [
             TurnPhase::ExecutingTool,
+            TurnPhase::WaitingForModel,
+            TurnPhase::CountingTokens,
+            TurnPhase::Compacting,
             TurnPhase::Completed,
             TurnPhase::Paused,
             TurnPhase::Blocked,
@@ -4488,5 +4494,35 @@ mod tests {
             app.preview = Some(preview.clone());
             assert_eq!(count(&mut app, &mut terminal, "$ make paged"), 1);
         }
+        // After the call settles, the executor loops back with the committed
+        // message's text, thinking and settled call still in the preview
+        // until the next generation clears it. None of it is drawn again.
+        let mut result = message(&app, Role::Tool, "built");
+        let NodePayload::Message(output) = &mut result.payload else {
+            unreachable!()
+        };
+        output.tool_call_id = Some("call_build".into());
+        app.transcript.append(&result);
+        for phase in [
+            TurnPhase::WaitingForModel,
+            TurnPhase::CountingTokens,
+            TurnPhase::Compacting,
+        ] {
+            preview.phase = phase;
+            preview.tools = vec![call("call_build", "make build")];
+            app.preview = Some(preview.clone());
+            assert_eq!(count(&mut app, &mut terminal, "Streaming reply"), 0);
+            assert_eq!(count(&mut app, &mut terminal, "Thinking"), 0);
+            assert_eq!(count(&mut app, &mut terminal, "$ make build"), 1);
+            assert_eq!(count(&mut app, &mut terminal, "built"), 1);
+        }
+        // The next generation starts from an empty preview and streams anew.
+        preview.phase = TurnPhase::Generating;
+        preview.text = "Next reply".into();
+        preview.thinking.clear();
+        preview.tools.clear();
+        app.preview = Some(preview);
+        assert_eq!(count(&mut app, &mut terminal, "Next reply"), 1);
+        assert_eq!(count(&mut app, &mut terminal, "$ make build"), 1);
     }
 }

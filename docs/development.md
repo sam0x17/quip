@@ -725,11 +725,14 @@ back a daemon that has accepted a goal.
 
 The terminal client displays the transcript, current model progress, run state,
 and input editor. Live previews are temporary snapshots; saved messages replace
-them when committed. Once a run is executing a tool, or has completed, paused
-or blocked, the saved message holds the preview's text, thinking and calls, so
-the preview draws none of them; it draws only the running call, and only when
-the transcript window lacks that call. Calls are matched by their durable ID,
-which the preview carries from that phase on. Oversized saved text shows a
+them when committed. Each generation starts from an empty preview, so only a
+generating preview holds text the transcript lacks. In every other phase,
+whether a tool runs, the executor waits for the model, counts tokens or
+compacts after a call, or the run has completed, paused or blocked, the saved
+message holds the preview's text, thinking and calls, and the preview draws
+none of them; it draws only its latest call, and only when the transcript
+window lacks that call. Calls are matched by their durable ID, which the
+preview carries once the generation ends. Oversized saved text shows a
 bounded preview and its blob reference. Full text remains stored for model
 replay and print output.
 
