@@ -2042,7 +2042,8 @@ chat, whose environment stays in the daemon's memory, `/env` says so and
 `/env refresh` is refused with `Environment refresh is unavailable for
 ephemeral chats.` `/env` is a hidden built-in, like `/pause`: autocomplete
 does not offer it, and a prompt template or extension command named `env` is
-not available. `.local/verification/env-refresh.py` creates a chat from one
+not available. Typing `/env ` does not offer `refresh` yet; that waits for the
+argument-completion hook that comes with `/mcp`. `.local/verification/env-refresh.py` creates a chat from one
 environment, opens it from a terminal where a variable differs and checks
 `/env`, `/env refresh` and a `!` command before and after, with temporary
 directories and a loopback stub endpoint that no request reaches.
