@@ -42,6 +42,17 @@ pub(super) enum LoadScript {
     Refuse(&'static str),
 }
 
+/// Loading progress the fake worker reports while a load runs, after the
+/// router's first 0% report.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ProgressScript {
+    pub interval: Duration,
+    /// Reports to send before the worker goes silent, still loading.
+    pub reports: u32,
+    /// Report the same value each time, which is not progress.
+    pub repeat: bool,
+}
+
 /// A `/proc` tree holding only the fake worker's `stat` and `status` files.
 pub(super) struct FakeProc {
     pub root: PathBuf,
@@ -61,6 +72,7 @@ pub(super) struct RouterState {
     pub load_delay: Duration,
     /// The `memory` object of the next `status_change` event for a load.
     pub memory: Option<Value>,
+    pub progress: Option<ProgressScript>,
     /// Close `GET /v1/models` connections without a response.
     pub drop_status: bool,
     pub model: Option<Child>,
@@ -83,6 +95,7 @@ impl Default for RouterState {
             load: LoadScript::Succeed,
             load_delay: Duration::from_millis(50),
             memory: None,
+            progress: None,
             drop_status: false,
             model: None,
             workers: Vec::new(),
@@ -188,6 +201,22 @@ impl FakeRouter {
     /// Send a raw `data:` payload to every open stream.
     pub fn raw_event(&self, payload: String) {
         let _ = self.events.send(payload);
+    }
+
+    /// A loading progress report of the text model, as the b13085 router
+    /// forwards it from the worker.
+    pub fn progress(&self, value: f64) {
+        self.event(
+            "status_change",
+            json!({
+                "status": "loading",
+                "progress": {
+                    "stages": ["text_model", "mmproj_model"],
+                    "current": "text_model",
+                    "value": value,
+                },
+            }),
+        );
     }
 
     /// Close every open `/models/sse` stream, as a router restart would.
@@ -370,10 +399,26 @@ impl FakeRouter {
         state.status = "loading";
         state.failed_exit = None;
         self.event("model_status", json!({"status": "loading"}));
-        self.event(
-            "status_change",
-            json!({"status": "loading", "progress": {"stage": "model"}}),
-        );
+        self.event("status_change", json!({"status": "loading"}));
+        self.progress(0.0);
+        if let Some(progress) = state.progress {
+            let (router, load) = (self.clone(), state.load_requests);
+            tokio::spawn(async move {
+                for report in 0..progress.reports {
+                    sleep(progress.interval).await;
+                    if router.with(|state| state.status != "loading" || state.load_requests != load)
+                    {
+                        return;
+                    }
+                    let report = f64::from(report);
+                    router.progress(if progress.repeat {
+                        0.5
+                    } else {
+                        (report + 1.0) / (report + 2.0)
+                    });
+                }
+            });
+        }
         let (script, delay, memory) = (state.load, state.load_delay, state.memory.clone());
         let router = self.clone();
         tokio::spawn(async move {

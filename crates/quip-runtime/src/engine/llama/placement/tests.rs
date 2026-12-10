@@ -197,18 +197,106 @@ fn only_status_changes_of_the_model_are_read() {
     let bare = status_change(MODEL, json!({"status": "loaded"}));
     assert_eq!(loaded(status_event(&bare, MODEL)), Some(None));
     // Loading and unloaded end the previous report.
-    for status in [
-        json!({"status": "loading", "progress": {"stage": "model"}}),
-        json!({"status": "unloaded", "exit_code": 1}),
-    ] {
-        assert!(matches!(
-            status_event(&status_change(MODEL, status), MODEL),
-            Some(Some(Status::Other))
-        ));
-    }
+    assert!(matches!(
+        status_event(
+            &status_change(
+                MODEL,
+                json!({"status": "loading", "progress": {"stage": "model"}})
+            ),
+            MODEL
+        ),
+        Some(Some(Status::Loading(None)))
+    ));
+    assert!(matches!(
+        status_event(
+            &status_change(MODEL, json!({"status": "unloaded", "exit_code": 1})),
+            MODEL
+        ),
+        Some(Some(Status::Other))
+    ));
     // A status change of the model that cannot be read is not ignored.
     let unreadable = status_change(MODEL, json!({"progress": 3}));
     assert!(matches!(status_event(&unreadable, MODEL), Some(None)));
+}
+
+fn progress(stages: serde_json::Value, current: &str, value: f64) -> Option<Progress> {
+    let event = status_change(
+        MODEL,
+        json!({"status": "loading", "progress": {"stages": stages, "current": current, "value": value}}),
+    );
+    match status_event(&event, MODEL) {
+        Some(Some(Status::Loading(progress))) => progress,
+        _ => panic!("a loading status change"),
+    }
+}
+
+#[test]
+fn loading_progress_is_read_as_a_stage_and_a_fraction() {
+    let stages = json!(["text_model", "mmproj_model"]);
+    assert_eq!(
+        progress(stages.clone(), "text_model", 0.25),
+        Some(Progress {
+            stage: 0,
+            value: 250_000
+        })
+    );
+    assert_eq!(
+        progress(stages.clone(), "mmproj_model", 1.0),
+        Some(Progress {
+            stage: 1,
+            value: 1_000_000
+        })
+    );
+    // A stage the list does not name is still a stage.
+    assert_eq!(
+        progress(stages.clone(), "spec_model", 0.5),
+        Some(Progress {
+            stage: u32::MAX,
+            value: 500_000
+        })
+    );
+    for value in [-0.1, 1.5] {
+        assert_eq!(progress(stages.clone(), "text_model", value), None);
+    }
+    for malformed in [
+        json!({"stages": ["text_model"], "value": 0.5}),
+        json!({"stages": ["text_model"], "current": "text_model", "value": "half"}),
+        json!(0.5),
+    ] {
+        let event = status_change(MODEL, json!({"status": "loading", "progress": malformed}));
+        assert!(matches!(
+            status_event(&event, MODEL),
+            Some(Some(Status::Loading(None)))
+        ));
+    }
+}
+
+#[test]
+fn only_changed_progress_counts_and_survives_reconnects() {
+    let reports = MemoryReports::new();
+    let at = |stage, value| Some(Progress { stage, value });
+    reports.connected();
+    reports.status(Some(Status::Loading(at(0, 0))));
+    assert_eq!(reports.advances(), 1);
+    reports.status(Some(Status::Loading(at(0, 0))));
+    reports.status(Some(Status::Loading(None)));
+    assert_eq!(reports.advances(), 1);
+    reports.status(Some(Status::Loading(at(0, 400_000))));
+    reports.status(Some(Status::Loading(at(1, 400_000))));
+    assert_eq!(reports.advances(), 3);
+    // A replayed event after a reconnect is not progress.
+    reports.disconnected();
+    reports.connected();
+    reports.status(Some(Status::Loading(at(1, 400_000))));
+    assert_eq!(reports.advances(), 3);
+    // A finished or ended load forgets its progress; the next load starts
+    // again from zero.
+    reports.status(Some(Status::Loaded(measured_full())));
+    reports.status(Some(Status::Loading(at(1, 400_000))));
+    assert_eq!(reports.advances(), 4);
+    reports.status(Some(Status::Other));
+    reports.status(Some(Status::Loading(at(1, 400_000))));
+    assert_eq!(reports.advances(), 5);
 }
 
 #[test]
@@ -367,6 +455,13 @@ async fn the_stream_reader_survives_reconnects() {
     );
     wait_until(|| reports.snapshot().loads == 1).await;
     assert_eq!(reports.snapshot().report, report(9, 4));
+
+    // Loading progress in the router's format.
+    fake.progress(0.0);
+    fake.progress(0.0);
+    fake.progress(0.3);
+    wait_until(|| reports.advances() == 2).await;
+    assert_eq!(reports.snapshot().report, None);
 }
 
 #[tokio::test]

@@ -21,8 +21,13 @@ use tokio::{
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct LoadTiming {
-    /// Cold loads read about 18.5 GB and took 71-80 s on the RTX 4090 host.
-    pub timeout: Duration,
+    /// A load that reports no progress for this long is stuck. Cold loads
+    /// read about 18.5 GB and took 71-80 s on the RTX 4090 host, and slower
+    /// storage can take much longer, so only a stall ends a load early.
+    pub stall: Duration,
+    /// The longest a progressing load may take, the provider's read timeout
+    /// that bounded loads started by a request.
+    pub limit: Duration,
     pub poll: Duration,
     /// The router waits 10 seconds for a requested unload before killing the
     /// worker.
@@ -32,7 +37,8 @@ pub(super) struct LoadTiming {
 }
 
 pub(super) const LOAD_TIMING: LoadTiming = LoadTiming {
-    timeout: Duration::from_secs(300),
+    stall: Duration::from_secs(300),
+    limit: Duration::from_secs(3600),
     poll: Duration::from_millis(250),
     unload_timeout: Duration::from_secs(30),
     unresponsive_polls: 12,
@@ -58,6 +64,8 @@ pub(super) enum LoadError {
     },
     #[error("llama.cpp stopped responding while loading {model}")]
     Unresponsive { model: String },
+    #[error("llama.cpp reported no progress loading {model} for {seconds} seconds")]
+    Stalled { model: String, seconds: u64 },
     #[error("llama.cpp did not finish loading {model} within {seconds} seconds")]
     Timeout { model: String, seconds: u64 },
     #[error("llama.cpp stopped loading {model} before it was ready")]
@@ -109,11 +117,20 @@ impl Loader {
         self.router.model_id.clone()
     }
 
+    /// Loading progress reported on the router's event stream, or nothing
+    /// without GPU offload.
+    fn progress(&self) -> u64 {
+        self.placement
+            .as_ref()
+            .map_or(0, PlacementCheck::load_progress)
+    }
+
     /// Make sure the model is loaded with verified placement. A model that is
     /// already loaded and verified sends nothing but a status read.
     pub async fn ensure_loaded(&self) -> Result<(), LoadError> {
         let mut verified = self.verified.lock().await;
-        let deadline = Instant::now() + self.timing.timeout;
+        let started = Instant::now();
+        let (mut progress, mut progressed) = (self.progress(), started);
         let mut requests = 0;
         let mut requested = false;
         let mut mark = None;
@@ -181,15 +198,27 @@ impl Loader {
                 }
                 Some(ModelState::Loading) | None => {}
             }
-            if Instant::now() >= deadline {
-                // The router kills a worker that is still loading.
-                let _ = self.unload().await;
-                return Err(LoadError::Timeout {
-                    model: self.model(),
-                    seconds: self.timing.timeout.as_secs(),
-                });
+            let (now, current) = (Instant::now(), self.progress());
+            if current != progress {
+                (progress, progressed) = (current, now);
             }
-            sleep(self.timing.poll).await;
+            let error = if now >= progressed + self.timing.stall {
+                LoadError::Stalled {
+                    model: self.model(),
+                    seconds: self.timing.stall.as_secs(),
+                }
+            } else if now >= started + self.timing.limit {
+                LoadError::Timeout {
+                    model: self.model(),
+                    seconds: self.timing.limit.as_secs(),
+                }
+            } else {
+                sleep(self.timing.poll).await;
+                continue;
+            };
+            // The router kills a worker that is still loading.
+            let _ = self.unload().await;
+            return Err(error);
         }
     }
 

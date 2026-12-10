@@ -2,7 +2,8 @@ use super::*;
 use crate::engine::llama::{
     LlamaGate,
     fake_router::{
-        FakeProc, FakeRouter, LoadScript, MODEL, ROUTER_PID, alive, full_offload_memory, memory,
+        FakeProc, FakeRouter, LoadScript, MODEL, ProgressScript, ROUTER_PID, alive,
+        full_offload_memory, memory,
     },
     idle,
     placement::{Evidence, MemoryReports, SseTask, WeightPlacement, watch_memory_reports},
@@ -22,7 +23,8 @@ const SPILLED_RSS_KIB: u64 = 16_462_643;
 
 fn timing() -> LoadTiming {
     LoadTiming {
-        timeout: Duration::from_secs(10),
+        stall: Duration::from_secs(10),
+        limit: Duration::from_secs(20),
         poll: Duration::from_millis(20),
         unload_timeout: Duration::from_secs(5),
         unresponsive_polls: 5,
@@ -47,6 +49,14 @@ impl Harness {
     /// GPU offload with the placement check, a fake `/proc` and the event
     /// stream reader.
     async fn gpu(rss_file_kib: u64, memory: Option<serde_json::Value>) -> Self {
+        Self::gpu_with(rss_file_kib, memory, timing()).await
+    }
+
+    async fn gpu_with(
+        rss_file_kib: u64,
+        memory: Option<serde_json::Value>,
+        timing: LoadTiming,
+    ) -> Self {
         let fake = FakeRouter::start().await;
         let proc = tempfile::tempdir().unwrap();
         fake.with(|state| {
@@ -66,7 +76,7 @@ impl Harness {
             CONTEXT,
             Some(placement),
             Some(Arc::new(|| Some(1_162))),
-            timing(),
+            timing,
         );
         Self::with_loader(fake, loader, Some(proc), Some(task))
     }
@@ -167,18 +177,94 @@ async fn a_dropped_status_connection_is_a_named_error() {
 }
 
 #[tokio::test]
-async fn a_load_stuck_past_the_timeout_is_unloaded_and_named() {
+async fn a_load_without_progress_is_unloaded_after_the_stall_timeout() {
     let fake = FakeRouter::start().await;
     fake.with(|state| state.load = LoadScript::Stuck);
     let timing = LoadTiming {
-        timeout: Duration::from_secs(1),
+        stall: Duration::from_secs(1),
         ..timing()
     };
+    // Without GPU offload there is no event stream, so no progress either.
     let loader = Loader::new(fake.router(true), ROUTER_PID, CONTEXT, None, None, timing);
     let harness = Harness::with_loader(fake, loader, None, None);
     assert_eq!(
         harness.dispatch().await.unwrap_err(),
-        "llama.cpp did not finish loading local-qwen4 within 1 seconds"
+        "llama.cpp reported no progress loading local-qwen4 for 1 seconds"
+    );
+    assert_eq!(harness.fake.unload_requests(), 1);
+    harness.fake.wait_for("unloaded").await;
+}
+
+/// GPU offload with a one-second stall timeout and a worker that reports
+/// loading progress every 100 ms.
+async fn progressing(reports: u32, repeat: bool, limit: Duration) -> Harness {
+    let timing = LoadTiming {
+        stall: Duration::from_secs(1),
+        limit,
+        ..timing()
+    };
+    let harness = Harness::gpu_with(FULL_RSS_KIB, Some(full_offload_memory()), timing).await;
+    harness.fake.with(|state| {
+        state.progress = Some(ProgressScript {
+            interval: Duration::from_millis(100),
+            reports,
+            repeat,
+        });
+    });
+    harness
+}
+
+#[tokio::test]
+async fn a_load_that_keeps_progressing_outlives_the_stall_timeout() {
+    let harness = progressing(u32::MAX, false, Duration::from_secs(20)).await;
+    // A cold read from slow storage: three stall timeouts long.
+    harness
+        .fake
+        .with(|state| state.load_delay = Duration::from_secs(3));
+    let started = Instant::now();
+    harness.dispatch().await.unwrap();
+    assert!(started.elapsed() >= Duration::from_secs(3));
+    assert_eq!(harness.fake.status(), "loaded");
+    assert_eq!(harness.fake.load_requests(), 1);
+    assert_eq!(harness.fake.unload_requests(), 0);
+}
+
+#[tokio::test]
+async fn a_load_whose_progress_stops_is_unloaded_after_the_stall_timeout() {
+    // Progress for 1.5 seconds, then silence while the model stays loading.
+    let harness = progressing(15, false, Duration::from_secs(20)).await;
+    harness.fake.with(|state| state.load = LoadScript::Stuck);
+    let started = Instant::now();
+    assert_eq!(
+        harness.dispatch().await.unwrap_err(),
+        "llama.cpp reported no progress loading local-qwen4 for 1 seconds"
+    );
+    // The stall is counted from the last report, not from the load request.
+    assert!(started.elapsed() >= Duration::from_millis(2_500));
+    assert_eq!(harness.fake.unload_requests(), 1);
+    harness.fake.wait_for("unloaded").await;
+}
+
+#[tokio::test]
+async fn a_repeated_progress_value_is_not_progress() {
+    let harness = progressing(u32::MAX, true, Duration::from_secs(20)).await;
+    harness.fake.with(|state| state.load = LoadScript::Stuck);
+    let started = Instant::now();
+    assert_eq!(
+        harness.dispatch().await.unwrap_err(),
+        "llama.cpp reported no progress loading local-qwen4 for 1 seconds"
+    );
+    assert!(started.elapsed() < Duration::from_millis(2_500));
+    assert_eq!(harness.fake.unload_requests(), 1);
+}
+
+#[tokio::test]
+async fn a_progressing_load_still_ends_at_the_limit() {
+    let harness = progressing(u32::MAX, false, Duration::from_secs(2)).await;
+    harness.fake.with(|state| state.load = LoadScript::Stuck);
+    assert_eq!(
+        harness.dispatch().await.unwrap_err(),
+        "llama.cpp did not finish loading local-qwen4 within 2 seconds"
     );
     assert_eq!(harness.fake.unload_requests(), 1);
     harness.fake.wait_for("unloaded").await;

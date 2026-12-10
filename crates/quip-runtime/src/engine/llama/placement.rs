@@ -313,6 +313,12 @@ impl PlacementCheck {
     pub async fn current_report(&self) -> Option<MemoryReport> {
         self.reports.current(self.grace).await
     }
+
+    /// How many times the router has reported loading progress. The count
+    /// changes only when a stage or its value changes.
+    pub fn load_progress(&self) -> u64 {
+        self.reports.advances()
+    }
 }
 
 fn find_start(proc_root: &Path, pid: u32) -> Option<u64> {
@@ -332,6 +338,19 @@ struct StreamState {
     loaded: bool,
     /// The memory report of that `loaded` event, if it carried a valid one.
     report: Option<MemoryReport>,
+    /// The latest loading progress of the model. Kept across reconnects, so
+    /// that a replayed event is not taken for progress.
+    progress: Option<Progress>,
+    /// Changes of `progress` on every connection, never reset.
+    advances: u64,
+}
+
+/// One loading progress report: the stage's position in the router's stage
+/// list and its completed fraction in millionths.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Progress {
+    stage: u32,
+    value: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -385,11 +404,17 @@ impl MemoryReports {
         state.loaded.then_some(state.report).flatten()
     }
 
+    fn advances(&self) -> u64 {
+        self.0.borrow().advances
+    }
+
     fn connected(&self) {
         self.0.send_modify(|state| {
             *state = StreamState {
                 connection: state.connection + 1,
                 connected: true,
+                progress: state.progress,
+                advances: state.advances,
                 ..StreamState::default()
             };
         });
@@ -399,6 +424,8 @@ impl MemoryReports {
         self.0.send_modify(|state| {
             *state = StreamState {
                 connection: state.connection,
+                progress: state.progress,
+                advances: state.advances,
                 ..StreamState::default()
             };
         });
@@ -410,12 +437,24 @@ impl MemoryReports {
                 state.loads += 1;
                 state.loaded = true;
                 state.report = report;
+                state.progress = None;
             }
-            // Loading, unloaded, sleeping, unknown or unreadable statuses all
-            // end the previous load's report.
+            // Loading ends the previous load's report. Only a changed stage
+            // or value counts as progress.
+            Some(Status::Loading(progress)) => {
+                state.loaded = false;
+                state.report = None;
+                if progress.is_some() && progress != state.progress {
+                    state.progress = progress;
+                    state.advances += 1;
+                }
+            }
+            // Unloaded, sleeping, unknown or unreadable statuses end the
+            // previous load's report and progress.
             Some(Status::Other) | None => {
                 state.loaded = false;
                 state.report = None;
+                state.progress = None;
             }
         });
     }
@@ -428,6 +467,8 @@ impl MemoryReports {
 
 enum Status {
     Loaded(Option<MemoryReport>),
+    /// A loading status, with its progress when the event carries a valid one.
+    Loading(Option<Progress>),
     Other,
 }
 
@@ -446,12 +487,14 @@ fn status_event(payload: &[u8], model_id: &str) -> Option<Option<Status>> {
     struct StatusChange {
         data: Data,
     }
-    // Other fields, such as `info` and `progress`, are skipped unread.
+    // Other fields, such as `info`, are skipped unread.
     #[derive(Deserialize)]
     struct Data {
         status: String,
         #[serde(default)]
         memory: Option<serde_json::Value>,
+        #[serde(default)]
+        progress: Option<serde_json::Value>,
     }
 
     let envelope: Envelope = serde_json::from_slice(payload).ok()?;
@@ -461,11 +504,37 @@ fn status_event(payload: &[u8], model_id: &str) -> Option<Option<Status>> {
     let Ok(change) = serde_json::from_slice::<StatusChange>(payload) else {
         return Some(None);
     };
-    Some(Some(if change.data.status == "loaded" {
-        Status::Loaded(change.data.memory.and_then(memory_report))
-    } else {
-        Status::Other
+    Some(Some(match change.data.status.as_str() {
+        "loaded" => Status::Loaded(change.data.memory.and_then(memory_report)),
+        "loading" => Status::Loading(change.data.progress.and_then(load_progress)),
+        _ => Status::Other,
     }))
+}
+
+/// The router forwards the worker's `{"stages", "current", "value"}` object,
+/// sent at most every 200 ms while the text model and projector load.
+fn load_progress(progress: serde_json::Value) -> Option<Progress> {
+    #[derive(Deserialize)]
+    struct LoadProgress {
+        #[serde(default)]
+        stages: Vec<String>,
+        current: String,
+        value: f64,
+    }
+
+    let progress: LoadProgress = serde_json::from_value(progress).ok()?;
+    if !(0.0..=1.0).contains(&progress.value) {
+        return None;
+    }
+    let stage = progress
+        .stages
+        .iter()
+        .position(|stage| *stage == progress.current)
+        .map_or(u32::MAX, |stage| u32::try_from(stage).unwrap_or(u32::MAX));
+    Some(Progress {
+        stage,
+        value: (progress.value * 1_000_000.0) as u32,
+    })
 }
 
 fn memory_report(memory: serde_json::Value) -> Option<MemoryReport> {
