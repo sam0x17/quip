@@ -117,10 +117,21 @@ pub(crate) async fn run(
         .as_ref()
         .ok()
         .and_then(|daemon| daemon.as_ref()?.context_tokens);
+    let gpu_wait = daemon
+        .as_ref()
+        .ok()
+        .and_then(|daemon| daemon.as_ref()?.gpu_wait.clone());
     let identity = report_daemon(
         &mut report,
         daemon.map(|daemon| daemon.map(|live| live.status)),
     );
+    if let Some(wait) = gpu_wait {
+        report.record(
+            "gpu_wait",
+            Status::Notice,
+            format!("A model dispatch waits for the GPU: {wait}"),
+        );
+    }
     let installed = report_service(&mut report, service);
     if cfg!(target_os = "linux") && installed {
         let home = env::var_os("HOME").map_or_else(|| PathBuf::from("/"), PathBuf::from);
@@ -225,15 +236,17 @@ fn check_tools(report: &mut Report, executable: &Path) {
     }
 }
 
-/// The running daemon's lifecycle status and, when it executes turns, the
-/// daemon-wide context ceiling it applied at startup.
+/// The running daemon's lifecycle status, when it executes turns the
+/// daemon-wide context ceiling it applied at startup, and why a model
+/// dispatch waits for the GPU while one does.
 struct LiveDaemon {
     status: LifecycleStatus,
     context_tokens: Option<u64>,
+    gpu_wait: Option<String>,
 }
 
 async fn inspect_daemon(paths: &RuntimePaths) -> Result<Option<LiveDaemon>, &'static str> {
-    tokio::time::timeout(Duration::from_secs(4), async {
+    let live = tokio::time::timeout(Duration::from_secs(4), async {
         let mut client = match Client::connect(paths).await {
             Ok(client) => client,
             Err(RuntimeError::Io(error))
@@ -256,13 +269,24 @@ async fn inspect_daemon(paths: &RuntimePaths) -> Result<Option<LiveDaemon>, &'st
             }
             _ => None,
         };
-        Ok(Some(LiveDaemon {
-            status,
-            context_tokens,
-        }))
+        Ok(Some((
+            client,
+            LiveDaemon {
+                status,
+                context_tokens,
+                gpu_wait: None,
+            },
+        )))
     })
     .await
-    .map_err(|_| "The daemon status request timed out.")?
+    .map_err(|_| "The daemon status request timed out.")??;
+    let Some((mut client, mut live)) = live else {
+        return Ok(None);
+    };
+    // The engine status has its own bound, so a slow backend never hides
+    // the daemon's status.
+    live.gpu_wait = crate::engine_gpu_wait(&mut client).await;
+    Ok(Some(live))
 }
 
 fn socket_error(error: RuntimeError) -> &'static str {

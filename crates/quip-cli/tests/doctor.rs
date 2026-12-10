@@ -73,6 +73,91 @@ fn doctor_reports_invalid_settings_without_copying_them_into_the_report() {
     assert!(!paths.state.exists());
 }
 
+/// Answer the doctor's requests on the daemon socket as a daemon whose
+/// model dispatch waits for the GPU.
+fn waiting_daemon(paths: &RuntimePaths, wait: &str) -> thread::JoinHandle<()> {
+    use quip_types::{
+        ClientAction, ClientRequest, CommandId, DaemonIdentity, EngineBackend, EngineStatus,
+        LifecycleStatus, ServerResponse, ServerResult,
+    };
+    use std::io::{BufRead, BufReader, Write};
+    std::fs::create_dir(&paths.state).unwrap();
+    std::fs::set_permissions(&paths.state, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let listener = std::os::unix::net::UnixListener::bind(paths.socket()).unwrap();
+    let identity = DaemonIdentity {
+        instance_id: CommandId::new(),
+        pid: 4242,
+        state_dir: paths.state.clone(),
+        config_dir: paths.config.clone(),
+        executable: "/usr/bin/quip".into(),
+        service_id: None,
+    };
+    let wait = wait.to_owned();
+    thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut writer = stream;
+        let mut line = String::new();
+        while {
+            line.clear();
+            reader.read_line(&mut line).unwrap() > 0
+        } {
+            let request: ClientRequest = serde_json::from_str(&line).unwrap();
+            let result = match request.action {
+                ClientAction::Lifecycle(_) => ServerResult::Lifecycle(LifecycleStatus {
+                    identity: identity.clone(),
+                    generation: 1,
+                    admission_open: true,
+                    operation: None,
+                }),
+                ClientAction::GetDisplayProfile => ServerResult::DisplayProfile(None),
+                ClientAction::Engine(_) => ServerResult::Engine(EngineStatus {
+                    backend: EngineBackend::LlamaCpp,
+                    inhibited: false,
+                    process_id: Some(4243),
+                    activity: None,
+                    affected_runs: Vec::new(),
+                    gpu_wait: Some(wait.clone()),
+                }),
+                other => panic!("unexpected doctor request {other:?}"),
+            };
+            let response = ServerResponse {
+                version: request.version,
+                request_id: request.request_id,
+                result: Ok(result),
+            };
+            let mut bytes = serde_json::to_vec(&response).unwrap();
+            bytes.push(b'\n');
+            writer.write_all(&bytes).unwrap();
+        }
+    })
+}
+
+#[test]
+fn doctor_reports_why_a_model_dispatch_waits_for_the_gpu() {
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    // The daemon reports the directories the CLI resolves.
+    let directory = root.path().canonicalize().unwrap();
+    let paths = RuntimePaths::new(directory.join("state"), directory.join("config")).unwrap();
+    let wait = "Another compute job is using the GPU. Process 48213 (python3) uses 600 MiB.";
+    let daemon = waiting_daemon(&paths, wait);
+    let output = doctor(&paths);
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(diagnostic(&report, "daemon"), "ok", "{report}");
+    let check = report["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|check| check["name"] == "gpu_wait")
+        .unwrap();
+    assert_eq!(check["status"], "notice");
+    assert_eq!(
+        check["detail"],
+        format!("A model dispatch waits for the GPU: {wait}")
+    );
+    daemon.join().unwrap();
+}
+
 struct Daemon(Child);
 
 impl Drop for Daemon {
