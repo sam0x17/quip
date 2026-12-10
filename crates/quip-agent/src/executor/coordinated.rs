@@ -188,7 +188,7 @@ impl ModelTool {
         };
         let mut definition = match self {
             Self::Spawn => schema(
-                "Start a child agent with an explicit objective. Omit workspace to use the configured default, select research for read-only analysis, worktree for isolated Git edits, or shared to use the current directory.",
+                "Start a child agent with an explicit objective. Omit workspace to use the configured default, select research for read-only analysis, worktree for isolated Git edits, or shared to use the current directory. Its messages, questions and result arrive automatically and wake you; do not poll.",
                 json!({"objective": text(), "name": text(), "model": text(),
                     "workspace": {"enum": ["worktree", "research", "shared"]},
                     "permissions": {"type": "object", "properties": {

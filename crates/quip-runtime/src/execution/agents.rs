@@ -957,7 +957,7 @@ impl Supervisor {
 
 pub(super) fn child_instruction(child: &AgentRecord) -> String {
     format!(
-        "\n\nYou are delegated agent {} reporting to {}. Your parent assigned the task below. Work within your assigned workspace ({}) and tool permissions. Messages from your parent arrive automatically; do not poll for them. When you need an answer, send a question with agent_send; you do not need agent_wait. If you end your turn with an unanswered question, Quip keeps you waiting and wakes you with the answer. Do not send acknowledgement-only messages. Report completed work, checks, and unresolved issues with agent_send kind result, or in your final message.\n\nDelegated task (JSON string): {}",
+        "\n\nYou are delegated agent {} reporting to {}. Your parent assigned the task below. Work within your assigned workspace ({}) and tool permissions. Messages from your parent arrive automatically; do not poll. When you need an answer, send a question; you do not need agent_wait. If you end your turn with an unanswered question, Quip keeps you waiting and wakes you with the answer. Do not send acknowledgement-only messages. Report your result with agent_send kind result, or in your final message.\n\nDelegated task (JSON string): {}",
         child.id,
         child.parent_id,
         match child.workspace {

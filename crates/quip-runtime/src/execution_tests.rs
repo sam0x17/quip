@@ -798,6 +798,27 @@ async fn reading_or_pausing_an_agent_that_is_not_a_direct_child_is_refused() {
     .expect("direct-child refusals must not hang");
 }
 
+/// A child learns that mail arrives by itself and how to report.
+#[tokio::test]
+async fn child_instruction_says_mail_arrives_by_itself() {
+    timeout(Duration::from_secs(10), async {
+        let mut fixture = Fixture::new().await;
+        let run = fixture.begin().await;
+        let child = coordinated_child(&fixture, &run).await;
+        let record = fixture
+            .journal
+            .call(move |store| store.get_agent(child))
+            .await
+            .unwrap();
+        assert!(agents::child_instruction(&record).contains(
+            "Messages from your parent arrive automatically; do not poll. When you need an answer, send a question; you do not need agent_wait. If you end your turn with an unanswered question, Quip keeps you waiting and wakes you with the answer. Do not send acknowledgement-only messages. Report your result with agent_send kind result, or in your final message."
+        ));
+        fixture.stop().await;
+    })
+    .await
+    .expect("the instruction must not hang");
+}
+
 /// agent_mail_read returns whole messages the session sent or received and
 /// refuses any other, through the daemon's own handler.
 #[tokio::test]
