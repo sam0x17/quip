@@ -487,37 +487,99 @@ fn failed_commands_fold_with_their_exit_and_last_line_unless_shell_is_off() {
     assert!(!rows.iter().any(|row| row.contains('⎿')));
 }
 
-/// The `⎿` line shows the command's own last line even when the preview cut
-/// its output at the node's byte limit or a resource block follows it.
+/// The `⎿` line shows a command's own last line, never a line the
+/// transcript adds: not past a resource block, and not past the preview's
+/// byte limit, which cuts a node's text from its end. Output the journal
+/// moved to a blob keeps only its head in the node, so its last line is
+/// unknown and left out.
 #[test]
-fn the_failure_line_is_the_last_output_line_past_the_preview_limit_and_resources() {
-    let long: String = (1..=4000)
-        .map(|line| format!("line {line} of the verbose test log\n"))
-        .chain(["test result: FAILED. 1 failed\n".into()])
-        .collect();
-    assert!(long.len() > MAX_NODE_BYTES);
+fn the_failure_line_is_the_last_output_line_or_left_out() {
+    let log = |lines: u64, verdict: &str| -> String {
+        (1..=lines)
+            .map(|line| format!("line {line} of the verbose test log\n"))
+            .chain([format!("{verdict}\n")])
+            .collect()
+    };
+    let resource = |description: &str| ContentBlock::Resource {
+        source: quip_types::BlobRef {
+            sha256: "ab".repeat(32),
+            byte_length: 190_000,
+            media_type: "application/octet-stream".into(),
+        },
+        description: description.into(),
+    };
+    let failed = |chat: &mut Chat, call_id: &str, content: Vec<ContentBlock>| {
+        let mut message = Message::text(Role::Tool, "Tool reported an error:");
+        message.content.extend(content);
+        message.tool_call_id = Some(call_id.into());
+        chat.push(NodePayload::Message(message));
+    };
     let mut chat = Chat::default();
     chat.user("Check.")
-        .assistant(vec![bash("l1", "cargo test")])
-        .result("l1", &long, true)
-        .assistant(vec![said("Next.")])
-        .assistant(vec![bash("r1", "make check"), bash("r2", "make lint")]);
-    let mut message = Message::text(Role::Tool, "Tool reported an error:\n");
-    message.content.extend([
-        ContentBlock::text("checking\n\x1b[31m2 problems\x1b[0m\n\n"),
-        ContentBlock::Resource {
-            source: quip_types::BlobRef {
-                sha256: "ab".repeat(32),
-                byte_length: 90_000,
-                media_type: "application/octet-stream".into(),
+        .assistant(vec![bash("l1", "cargo test")]);
+    // More than 16 KiB of output: the head in the node, the rest in a blob.
+    let output = log(4000, "test result: FAILED. 1 failed");
+    let mut head = 16 * 1024;
+    while !output.is_char_boundary(head) {
+        head -= 1;
+    }
+    failed(
+        &mut chat,
+        "l1",
+        vec![
+            ContentBlock::TextBlob {
+                source: quip_types::BlobRef {
+                    sha256: "cd".repeat(32),
+                    byte_length: output.len() as u64,
+                    media_type: "text/plain".into(),
+                },
+                preview: output[..head].into(),
+                kind: TextBlobKind::Text,
             },
-            description: "Full captured raw output; use read with this blob reference and offset/limit for additional text lines.".into(),
-        },
+            resource("Full captured raw output"),
+        ],
+    );
+    chat.assistant(vec![said("Next.")]).assistant(vec![
+        bash("r1", "make check"),
+        bash("r2", "make lint"),
+        bash("r3", "make docs"),
+        bash("r4", "cargo test"),
     ]);
-    message.tool_call_id = Some("r1".into());
-    chat.push(NodePayload::Message(message));
+    // The shell keeps the tail of a long output and names the rest.
+    failed(
+        &mut chat,
+        "r1",
+        vec![
+            ContentBlock::text("checking\n\x1b[31m2 problems\x1b[0m\n\n"),
+            resource("Full captured raw output"),
+        ],
+    );
     chat.result("r2", "\n  \n", true);
-    for (id, lines) in [("l1", 4001), ("r1", 2), ("r2", 0)] {
+    // Text just under 16 KiB, which the node holds whole and the preview
+    // cuts.
+    let docs = log(499, "docs: 3 warnings");
+    assert!(docs.len() <= 16 * 1024 && docs.len() > MAX_NODE_BYTES - TRUNCATED.len());
+    chat.result("r3", &docs, true);
+    failed(
+        &mut chat,
+        "r4",
+        vec![ContentBlock::TextBlob {
+            source: quip_types::BlobRef {
+                sha256: "ef".repeat(32),
+                byte_length: output.len() as u64,
+                media_type: "text/plain".into(),
+            },
+            preview: output[..head].into(),
+            kind: TextBlobKind::Text,
+        }],
+    );
+    for (id, lines) in [
+        ("l1", 4001),
+        ("r1", 2),
+        ("r2", 0),
+        ("r3", 500),
+        ("r4", 4001),
+    ] {
         chat.fact(ToolSummary {
             lines: Some(lines),
             exit_code: Some(1),
@@ -526,23 +588,35 @@ fn the_failure_line_is_the_last_output_line_past_the_preview_limit_and_resources
         });
     }
     let mut transcript = chat.transcript(Appearance::default());
+    let docs = transcript
+        .entries
+        .iter()
+        .find(|entry| matches!(&entry.kind, EntryKind::Tool { id: Some(id), .. } if id == "r3"))
+        .unwrap();
+    assert_eq!(
+        docs.sections.last().unwrap().body,
+        TRUNCATED.trim_start_matches('\n')
+    );
     let rows = shown(&mut transcript, 100, "Check.");
     assert_eq!(
         rows,
         [
             " Check.",
             " Ran cargo test (4001 lines) · exit 1",
-            "   ⎿  test result: FAILED. 1 failed",
+            "   ⎿  exit 1",
             " Next.",
-            " Ran 2 commands · 2 failed",
+            " Ran 4 commands · 4 failed",
             "   ⎿  make check · exit 1 · 2 lines · 2 problems",
             "   ⎿  make lint · exit 1",
+            "   ⎿  make docs · exit 1 · 500 lines · docs: 3 warnings",
+            "   ⎿  cargo test · exit 1 · 4001 lines",
         ]
     );
-    // The preview itself is still cut, as Pi's box shows it.
+    // The previews themselves are still cut, as Pi's box shows them.
     transcript.set_collapse(Collapse::none());
     let boxed = text(&mut transcript, 100);
     assert!(boxed.iter().any(|row| row.contains("[Preview truncated")));
+    assert!(boxed.iter().any(|row| row.contains("[Full saved text:")));
     assert!(
         boxed
             .iter()

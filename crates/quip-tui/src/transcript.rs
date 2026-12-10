@@ -1604,8 +1604,10 @@ fn fragment(text: &str) -> String {
 /// The last non-blank line of a failed result's output: its first text
 /// block, which a shell command fills with the tail of what it printed. It
 /// is read from the node, not the preview, so neither the preview's byte
-/// limit nor a resource block after the output hides it. Only the last
-/// `MAX_SCAN_BYTES` of the output are read, and the line is kept to 1 KiB.
+/// limit nor a resource block after the output hides it. Output over 16 KiB
+/// reaches the node as a text blob that holds only its head, so its last
+/// line is unknown. Only the last `MAX_SCAN_BYTES` of the output are read,
+/// and the line is kept to 1 KiB.
 fn last_output_line(blocks: &[ContentBlock]) -> Option<String> {
     const LIMIT: usize = 1024;
     let Some(ContentBlock::Text { text }) = blocks.first() else {

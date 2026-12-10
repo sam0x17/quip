@@ -825,8 +825,9 @@ out. An edit or write has a row of its own, `Edited src/calc.py (+6 -4)` or
 share one, `(+9 -5, 2 edits)`. A shell command that exits with a non-zero
 status folds too, marked `· exit 1`, or `· 2 failed` on a shared row, in the
 error color, with one `⎿` line per failed command giving its last line of
-output, or its exit when it printed nothing; that line outlasts the mark when
-the terminal is too narrow for it. Rows have no blank rows between them and one blank row around them.
+output. A command that printed nothing, or more than 16 KiB, whose history
+keeps only the head of the output, gets its exit there instead. The `⎿` line
+outlasts the mark when the terminal is too narrow for it. Rows have no blank rows between them and one blank row around them.
 Hidden thinking before visible text still shows `Thinking...`; thinking in a
 message that has only folded calls draws nothing. A run of rows ends at text,
 visible thinking, a box, a change row or a notice.
