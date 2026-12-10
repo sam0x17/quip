@@ -10,14 +10,18 @@
 //! [`SettingsStore::load_cached`] costs: a few metadata calls while the file
 //! is unchanged, and a read, hash and parse after a save. Run preparation
 //! pays that on the daemon loop, as it pays its environment load; lifecycle
-//! inspections and imports read on a blocking thread. `[goals]` is read once,
-//! by goal recovery when the daemon starts.
+//! inspections and imports read on a blocking thread. A run reads `[images]`
+//! again before each model request, on its own task, as it samples the agent
+//! permissions before each tool call. `[goals]` is read once, by goal
+//! recovery when the daemon starts.
 
 use super::{
     Settings, SettingsError, SettingsSnapshot, SettingsStamp, SettingsStore, SkillPreferences,
     apply::restart_pending,
 };
-use quip_types::{ContextPreferences, GoalPreferences, LiveSettingsStatus, ThinkingPreferences};
+use quip_types::{
+    ContextPreferences, GoalPreferences, ImagePreferences, LiveSettingsStatus, ThinkingPreferences,
+};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 /// What a daemon was started from. Restart reports compare saved settings
@@ -59,6 +63,9 @@ pub struct HotSettings {
     pub context: ContextPreferences,
     /// The default thinking level and the levels saved for each model.
     pub thinking: ThinkingPreferences,
+    /// Whether images reach the model. Runs read it before each model
+    /// request, not only when they start.
+    pub images: ImagePreferences,
 }
 
 pub struct LiveSettings {
@@ -96,6 +103,7 @@ impl LiveSettings {
             skills: effective.skills,
             context: effective.context,
             thinking: effective.thinking,
+            images: effective.images,
         };
         Self {
             store,
@@ -170,7 +178,8 @@ impl LiveState {
             let changed = settings.system_prompt != self.current.custom_system_prompt
                 || settings.skills != self.current.skills
                 || settings.context != self.current.context
-                || settings.thinking != self.current.thinking;
+                || settings.thinking != self.current.thinking
+                || settings.images != self.current.images;
             self.current = Arc::new(HotSettings {
                 generation: self.current.generation + u64::from(changed),
                 stamp: Some(snapshot.stamp.clone()),
@@ -178,6 +187,7 @@ impl LiveState {
                 skills: settings.skills.clone(),
                 context: settings.context,
                 thinking: settings.thinking.clone(),
+                images: settings.images,
             });
             self.seen = Some(snapshot.stamp.clone());
         }
@@ -285,6 +295,21 @@ mod tests {
         let hot = live.current();
         assert_eq!(hot.generation, 2);
         assert_eq!(hot.thinking.models["local-qwen4"], "max");
+        assert!(live.status().restart_pending.is_empty());
+    }
+
+    #[test]
+    fn a_saved_image_change_is_read_at_once() {
+        let (_root, store) = store();
+        let first = store.initialize(Settings::default()).unwrap();
+        let live = started(&store);
+        assert!(!live.current().images.block_images);
+        let mut settings = first.settings.clone();
+        settings.images.block_images = true;
+        store.update(&first.stamp, settings).unwrap();
+        let hot = live.current();
+        assert!(hot.images.block_images);
+        assert_eq!(hot.generation, 1);
         assert!(live.status().restart_pending.is_empty());
     }
 

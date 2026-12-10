@@ -63,7 +63,10 @@ pub const APPLY_CLASSES: &[(&str, ApplyClass)] = &[
     // restart the save waits for, so no restart is reported for it.
     ("goals", ApplyClass::NextUse),
     ("ui", ApplyClass::Unused),
-    ("images", ApplyClass::Unused),
+    // Runs read it before each model request.
+    ("images", ApplyClass::NextUse),
+    // Quip has no image resizer, so nothing reads it.
+    ("images.auto_resize", ApplyClass::Unused),
 ];
 
 /// The table entry for `path`, if one covers it.
@@ -429,7 +432,8 @@ command = "/bin/true"
         ("thinking", ApplyClass::NextTurn),
         ("goals", ApplyClass::NextUse),
         ("ui", ApplyClass::Unused),
-        ("images", ApplyClass::Unused),
+        ("images", ApplyClass::NextUse),
+        ("images.auto_resize", ApplyClass::Unused),
     ];
 
     #[test]
@@ -440,30 +444,41 @@ command = "/bin/true"
             .filter(|field| !matches!(*field, "schema_version" | "revision"))
             .collect();
         fields.sort_unstable();
+        // Nested rows, such as `images.auto_resize`, refine their field's.
+        let top = |path: &&str| !path.contains('.');
         let mut rows: Vec<&str> = APPLY_CLASSES.iter().map(|(path, _)| *path).collect();
         rows.sort_unstable();
-        assert_eq!(rows, fields, "every field needs exactly one row");
-        let mut documented: Vec<&str> = DOCUMENTED.iter().map(|(field, _)| *field).collect();
+        assert_eq!(
+            rows.iter().copied().filter(top).collect::<Vec<_>>(),
+            fields,
+            "every field needs exactly one row"
+        );
+        let mut documented: Vec<&str> = DOCUMENTED.iter().map(|(path, _)| *path).collect();
         documented.sort_unstable();
-        assert_eq!(documented, fields, "every field needs a documented class");
-        for (field, class) in DOCUMENTED {
-            assert_eq!(class_of(&[(*field).to_owned()]), *class, "{field}");
+        assert_eq!(documented, rows, "every row needs a documented class");
+        for (path, class) in DOCUMENTED {
+            let keys: Vec<String> = path.split('.').map(str::to_owned).collect();
+            assert_eq!(class_of(&keys), *class, "{path}");
         }
 
-        // `populated` changes every field, and each change has its field's
-        // class. No entry is nested yet, so a nested path has it too.
+        // `populated` changes every field, and each change has the class of
+        // the longest documented path that covers it.
         let changes = changes(&Settings::default(), &populated()).unwrap();
         let mut changed = Vec::new();
         for change in &changes {
             let keys = toml_edit::Key::parse(&change.path).unwrap();
-            let field = keys[0].get();
             let class = DOCUMENTED
                 .iter()
-                .find(|(name, _)| *name == field)
+                .filter(|(path, _)| {
+                    let prefix: Vec<&str> = path.split('.').collect();
+                    prefix.len() <= keys.len()
+                        && prefix.iter().zip(&keys).all(|(row, key)| *row == key.get())
+                })
+                .max_by_key(|(path, _)| path.split('.').count())
                 .unwrap()
                 .1;
             assert_eq!(change.class, class, "{}", change.path);
-            changed.push(field.to_owned());
+            changed.push(keys[0].get().to_owned());
         }
         changed.sort_unstable();
         changed.dedup();
@@ -480,6 +495,8 @@ command = "/bin/true"
             ApplyClass::NextUse
         );
         assert_eq!(class_of(&path("ui.tui_mode")), ApplyClass::Unused);
+        assert_eq!(class_of(&path("images.block_images")), ApplyClass::NextUse);
+        assert_eq!(class_of(&path("images.auto_resize")), ApplyClass::Unused);
         assert_eq!(
             class_of(&path("context.reserve_tokens")),
             ApplyClass::NextTurn
@@ -503,6 +520,31 @@ command = "/bin/true"
         assert!(ApplyClass::DaemonStart > ApplyClass::NextTurn);
         assert!(ApplyClass::NextTurn > ApplyClass::NextUse);
         assert!(ApplyClass::Client > ApplyClass::Unused);
+    }
+
+    #[test]
+    fn blocking_images_applies_at_the_next_request_and_auto_resize_is_only_saved() {
+        let before = Settings::default();
+        let mut after = before.clone();
+        after.images.block_images = true;
+        let found = changes(&before, &after).unwrap();
+        assert_eq!(
+            paths(&found),
+            [("images.block_images", ApplyClass::NextUse)]
+        );
+        assert_eq!(activation(&found), "next_use");
+        assert!(restart_pending(&before, &after).unwrap().is_empty());
+
+        after.images.auto_resize = false;
+        let found = changes(&before, &after).unwrap();
+        assert_eq!(
+            paths(&found),
+            [
+                ("images.auto_resize", ApplyClass::Unused),
+                ("images.block_images", ApplyClass::NextUse),
+            ]
+        );
+        assert!(restart_pending(&before, &after).unwrap().is_empty());
     }
 
     #[test]

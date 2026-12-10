@@ -830,6 +830,14 @@ impl Supervisor {
         }
     }
 
+    /// Whether a run's next model request blocks images, read from the saved
+    /// settings before each request. Without live settings the executor
+    /// keeps the value the daemon started with, in its request options.
+    fn image_policy(&self) -> Option<Arc<dyn Fn() -> bool + Send + Sync>> {
+        let live = self.live_settings.clone()?;
+        Some(Arc::new(move || live.current().images.block_images))
+    }
+
     /// The root of the skills shipped with Quip when `turn` offers them.
     /// They are written at most once per daemon, so a turn that turns them
     /// on after a start without them writes them first.
@@ -1022,7 +1030,7 @@ impl Supervisor {
             skill_catalog: None,
             permissions: Some(permissions),
             permission_ceiling: Some(Arc::new(move || coordination.settings().permissions)),
-            image_policy: None,
+            image_policy: self.image_policy(),
             coordinated,
             browser: self
                 .browsers

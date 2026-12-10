@@ -848,6 +848,7 @@ impl Settings {
         // keeps the values it started with.
         config.policy = config.policy.with_overrides(self.context.into());
         config.thinking = self.thinking.clone();
+        config.request_options.block_images = self.images.block_images;
         config.skill_settings = self.skills.skill_settings();
         config.lightpanda =
             self.lightpanda_executable

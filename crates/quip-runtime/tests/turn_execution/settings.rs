@@ -13,6 +13,11 @@ pub(super) fn stop() -> String {
 }
 
 pub(super) async fn turn(client: &mut Client, session: &Session, text: &str) -> Run {
+    begin(client, session, Message::text(Role::User, text)).await
+}
+
+/// Starts a turn with `message` as its user message.
+async fn begin(client: &mut Client, session: &Session, message: Message) -> Run {
     let ServerResult::Branch(branch) = ask(
         client,
         ClientAction::GetBranch {
@@ -24,10 +29,13 @@ pub(super) async fn turn(client: &mut Client, session: &Session, text: &str) -> 
         panic!("expected branch");
     };
     let mut request = prompt(session, branch.context_revision);
-    let Command::BeginTurn { message, .. } = &mut request.command else {
+    let Command::BeginTurn {
+        message: prompted, ..
+    } = &mut request.command
+    else {
         unreachable!()
     };
-    *message = Message::text(Role::User, text);
+    *prompted = message;
     receipt_run(&command(
         ask(client, ClientAction::StartTurn(Box::new(request))).await,
     ))
@@ -935,6 +943,141 @@ async fn launch_flags_without_a_level_keep_the_chat_level() {
     reply(&mut stream, &stop()).await;
     assert_eq!(
         finished_run(&mut client, run.id).await.state,
+        RunState::Completed
+    );
+    drop(client);
+    daemon.stop().await;
+}
+
+fn save_images(store: &SettingsStore, block_images: bool) {
+    let current = store.load().unwrap();
+    let mut settings = current.settings.clone();
+    settings.images.block_images = block_images;
+    store.update(&current.stamp, settings).unwrap();
+}
+
+/// Stores a PNG whose header declares 64 x 64 pixels. `seed` keeps copies
+/// distinct.
+async fn store_png(client: &mut Client, seed: u8) -> BlobRef {
+    use base64::Engine as _;
+    let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+    bytes.extend_from_slice(&13_u32.to_be_bytes());
+    bytes.extend_from_slice(b"IHDR");
+    bytes.extend_from_slice(&64_u32.to_be_bytes());
+    bytes.extend_from_slice(&64_u32.to_be_bytes());
+    bytes.extend_from_slice(&[8, 2, 0, 0, 0, 0, 0, 0, seed]);
+    let ServerResult::StoredBlob(reference) = ask(
+        client,
+        ClientAction::StoreImageBlob {
+            base64: base64::engine::general_purpose::STANDARD.encode(bytes),
+        },
+    )
+    .await
+    else {
+        panic!("expected a stored image");
+    };
+    reference
+}
+
+/// The images a request sends.
+fn image_parts(request: &Value) -> usize {
+    request["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|message| message["content"].as_array())
+        .flatten()
+        .filter(|part| part["type"] == "image_url")
+        .count()
+}
+
+/// The text parts of the newest user message in a request.
+fn prompt_parts(request: &Value) -> Vec<String> {
+    let messages = request["messages"].as_array().unwrap();
+    let prompt = messages
+        .iter()
+        .rev()
+        .find(|message| message["role"] == "user")
+        .unwrap();
+    prompt["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|part| part["text"].as_str().unwrap_or("<image>").to_owned())
+        .collect()
+}
+
+/// `[images].block_images` applies at the next model request, even in a
+/// running turn. Each image is sent as Pi's placeholder text, consecutive
+/// copies merge, and the chat keeps its images, so a turn after the setting
+/// is turned off sends them again.
+#[tokio::test]
+async fn a_saved_image_block_applies_at_the_next_model_request() {
+    let (listener, endpoint) = listener().await;
+    let fixture = Fixture::new();
+    let (daemon, mut client, store) = context_daemon(&fixture, &endpoint).await;
+    let session = fixture.session(&mut client).await;
+    let first_image = store_png(&mut client, 1).await;
+    let second_image = store_png(&mut client, 2).await;
+    let image = |source: &BlobRef| ContentBlock::Image {
+        source: source.clone(),
+    };
+    let mut message = Message::text(Role::User, "Compare these");
+    message.content.extend([
+        image(&first_image),
+        image(&second_image),
+        ContentBlock::text("with this"),
+        image(&first_image),
+    ]);
+    let first = begin(&mut client, &session, message.clone()).await;
+    let (mut stream, body) = request(&listener).await;
+    assert_eq!(image_parts(&body), 3);
+    assert_eq!(
+        prompt_parts(&body),
+        [
+            "Compare these",
+            "<image>",
+            "<image>",
+            "with this",
+            "<image>"
+        ]
+    );
+
+    // Saved while the turn runs: the turn's next request blocks the images.
+    save_images(&store, true);
+    reply(
+        &mut stream,
+        &tool("read-missing", "read", json!({"path":"absent.txt"})),
+    )
+    .await;
+    let (mut stream, body) = request(&listener).await;
+    assert_eq!(image_parts(&body), 0);
+    let placeholder = quip_agent::bridge::BLOCKED_IMAGE_TEXT;
+    assert_eq!(
+        prompt_parts(&body),
+        ["Compare these", placeholder, "with this", placeholder]
+    );
+    reply(&mut stream, &stop()).await;
+    assert_eq!(
+        finished_run(&mut client, first.id).await.state,
+        RunState::Completed
+    );
+    let kept = history(&mut client, session.active_branch).await;
+    assert!(
+        kept.iter()
+            .any(|node| node.payload == NodePayload::Message(message.clone())),
+        "the chat keeps the images"
+    );
+    let status = lifecycle_status(&mut client).await.unwrap();
+    assert!(status.settings.unwrap().restart_pending.is_empty());
+
+    save_images(&store, false);
+    let second = turn(&mut client, &session, "again").await;
+    let (mut stream, body) = request(&listener).await;
+    assert_eq!(image_parts(&body), 3);
+    reply(&mut stream, &stop()).await;
+    assert_eq!(
+        finished_run(&mut client, second.id).await.state,
         RunState::Completed
     );
     drop(client);
