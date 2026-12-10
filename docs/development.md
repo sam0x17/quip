@@ -826,7 +826,7 @@ the chat: its notices say so and they count as lossy. Before inspecting, the cli
 environment snapshot the new chat will bind, so the values of its credential
 variables are redacted from the history; `--dry-run` captures none and
 redacts token shapes only. Lines over 8 MiB are skipped with a notice, and a
-session over 250,000 entries or 64 MiB of lines imports its newest whole turns
+session over 75,000 entries or 64 MiB of lines imports its newest whole turns
 with a notice and lists the older prompts in the summary.
 
 `InspectForeign` converts once and caches the result on the connection under
@@ -841,12 +841,15 @@ The first foreign import migrates the journal to version 12 (after a backup,
 as other migrations do); journals that never import one stay at 11. The
 import ledger (`foreign_import_sources`, `_revisions`, `_entries` and
 `_receipts`) is append-only through triggers, and one transaction writes the
-chat, its nodes, both notices, any checkpoint and the ledger rows. Each entry
-records its source key, parent key, line number and SHA-256. The same bytes
-from the same file return the chat that holds them (`applied: false`), and the
-preview shows the folder that chat runs in, with a notice when another folder
-was asked for, since an existing chat keeps its folder; a grown
-or changed session creates a new chat whose notices name the earlier one
+chat, its nodes, both notices, any checkpoint and the ledger rows, 64 rows per
+statement. The transaction holds the journal, so an import is capped at
+150,000 nodes, which commit in under 2 seconds in an optimized build; the
+store's benchmark test checks that, and a coarser limit for unoptimized
+builds. Each entry records its source key, parent key, line number and
+SHA-256. The same bytes from the same file return the chat that holds them
+(`applied: false`), and the preview shows the folder that chat runs in, with a
+notice when another folder was asked for, since an existing chat keeps its
+folder; a grown or changed session creates a new chat whose notices name the earlier one
 (incremental re-import comes later); and a repeated command returns its
 receipt. Any structural finding makes the chat read-only, and a turn on a
 read-only branch is refused. A call the source never answered has a synthetic
@@ -891,7 +894,7 @@ live writer's partial line, and more than 1,000,000 lines is refused. Each
 reader takes two passes: the first reads only what classifies a line and never
 deserializes account fields, `base_instructions` or tool output; the second
 parses the lines that are kept. Every kept item carries its source line numbers
-and their SHA-256. The newest whole turns that fit 250,000 entries and 64 MiB
+and their SHA-256. The newest whole turns that fit 75,000 entries and 64 MiB
 are kept; older turns become index lines.
 
 - Claude Code: the head is the last-written leaf that is not a sidechain,

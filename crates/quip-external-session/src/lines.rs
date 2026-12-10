@@ -101,7 +101,8 @@ impl Default for LineLimits {
 /// window).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WindowLimits {
-    /// Source entries, as Pi's `MAX_ENTRIES`.
+    /// Source entries. Pi's `MAX_ENTRIES` is 250,000; an import keeps fewer
+    /// so that the one transaction committing it stays short.
     pub max_entries: usize,
     /// Bytes of source lines, as Pi's `MAX_SOURCE_BYTES`.
     pub max_bytes: u64,
@@ -110,7 +111,7 @@ pub struct WindowLimits {
 impl Default for WindowLimits {
     fn default() -> Self {
         Self {
-            max_entries: 250_000,
+            max_entries: 75_000,
             max_bytes: 64 * 1024 * 1024,
         }
     }

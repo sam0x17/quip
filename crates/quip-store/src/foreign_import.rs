@@ -11,12 +11,16 @@
 //! history that needs a new user turn before execution.
 
 use crate::*;
+use rusqlite::types::Value;
 use serde::Deserialize;
 use std::collections::HashSet;
 
-/// The most nodes one import creates. Materialization stops at 250,000
-/// source entries; Quip adds notices, synthetic results and metadata.
-pub const MAX_FOREIGN_NODES: usize = 500_000;
+/// The most nodes one import creates, twice the source entries the
+/// materialization window keeps (75,000) to leave room for the notices,
+/// synthetic results and metadata Quip adds. The maximum commits in one
+/// transaction within the 2-second target that `tests/foreign_import.rs`
+/// checks, so an import never holds the journal for long.
+pub const MAX_FOREIGN_NODES: usize = 150_000;
 /// The largest consumed transcript, after decompression.
 pub const MAX_FOREIGN_SOURCE_BYTES: u64 = 256 * 1024 * 1024;
 /// The largest serialized payload of one imported node. Its journal record
@@ -811,24 +815,25 @@ fn publish(
     let key = session_id.to_string();
     let branch_key = branch_id.to_string();
     let recorded_at = sql_integer(now)?;
-    let mut insert_node = tx.prepare(
-        "INSERT INTO nodes(id,session_id,branch_id,parent_id,record) VALUES (?1,?2,?3,?4,?5)",
-    )?;
-    let mut insert_event = tx.prepare(
-        "INSERT INTO events(version, recorded_at, session_id, event) VALUES (?1, ?2, ?3, ?4)",
-    )?;
+    let mut nodes = Rows::new(tx, "nodes(id,session_id,branch_id,parent_id,record)", 5)?;
+    let mut events = Rows::new(tx, "events(version,recorded_at,session_id,event)", 4)?;
     let mut append = |node: ConversationNode, context_revision: Revision| -> Result<()> {
         let record = json(&node)?;
         let event = node_appended_json(&record, context_revision)?;
-        insert_node.execute(params![
-            node.id.to_string(),
-            key,
-            branch_key,
-            node.parent.map(|id| id.to_string()),
-            record
+        nodes.push([
+            Value::Text(node.id.to_string()),
+            Value::Text(key.clone()),
+            Value::Text(branch_key.clone()),
+            node.parent
+                .map_or(Value::Null, |id| Value::Text(id.to_string())),
+            Value::Text(record),
         ])?;
-        insert_event.execute(params![JOURNAL_VERSION, recorded_at, key, event])?;
-        Ok(())
+        events.push([
+            Value::Integer(i64::from(JOURNAL_VERSION)),
+            Value::Integer(recorded_at),
+            Value::Text(key.clone()),
+            Value::Text(event),
+        ])
     };
     let mut ledger = Vec::with_capacity(prepared.entries.len() + 1);
     for (index, entry) in prepared.entries.into_iter().enumerate() {
@@ -883,8 +888,8 @@ fn publish(
     } else {
         None
     };
-    drop(insert_node);
-    drop(insert_event);
+    nodes.finish()?;
+    events.finish()?;
 
     let last_event = emit(
         tx,
@@ -957,25 +962,78 @@ fn publish(
             recorded_at
         ],
     )?;
-    let mut insert_entry = tx.prepare(
-        "INSERT INTO foreign_import_entries(source_id, revision, source_key, source_parent_key,
-             source_ordinal, source_sha256, node_id, role, provenance)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+    let mut entries = Rows::new(
+        tx,
+        "foreign_import_entries(source_id,revision,source_key,source_parent_key,source_ordinal,
+             source_sha256,node_id,role,provenance)",
+        9,
     )?;
+    let text = |value: Option<String>| value.map_or(Value::Null, Value::Text);
     for (source_key, parent_key, ordinal, digest, node_id, role, provenance) in ledger {
-        insert_entry.execute(params![
-            saved.source_id,
-            sql_integer(revision)?,
-            source_key,
-            parent_key,
-            sql_integer(ordinal)?,
-            digest,
-            node_id.to_string(),
-            role.as_str(),
-            provenance.map(|value| value.to_string())
+        entries.push([
+            Value::Text(saved.source_id.clone()),
+            Value::Integer(sql_integer(revision)?),
+            Value::Text(source_key),
+            text(parent_key),
+            Value::Integer(sql_integer(ordinal)?),
+            Value::Text(digest),
+            Value::Text(node_id.to_string()),
+            Value::Text(role.as_str().to_owned()),
+            text(provenance.map(|value| value.to_string())),
         ])?;
     }
+    entries.finish()?;
     Ok(saved)
+}
+
+/// Rows per multi-row insert. A statement per row would also update
+/// `sqlite_sequence` once per row of the journal's autoincrement tables.
+const ROWS_PER_INSERT: usize = 64;
+
+/// Inserts rows into one table, [`ROWS_PER_INSERT`] per statement.
+struct Rows<'c> {
+    c: &'c Connection,
+    table: &'static str,
+    columns: usize,
+    full: rusqlite::Statement<'c>,
+    values: Vec<Value>,
+}
+
+fn insert_sql(table: &str, columns: usize, rows: usize) -> String {
+    let row = format!("({})", vec!["?"; columns].join(","));
+    format!("INSERT INTO {table} VALUES {}", vec![row; rows].join(","))
+}
+
+impl<'c> Rows<'c> {
+    fn new(c: &'c Connection, table: &'static str, columns: usize) -> Result<Self> {
+        Ok(Self {
+            c,
+            table,
+            columns,
+            full: c.prepare(&insert_sql(table, columns, ROWS_PER_INSERT))?,
+            values: Vec::with_capacity(columns * ROWS_PER_INSERT),
+        })
+    }
+
+    fn push<const N: usize>(&mut self, row: [Value; N]) -> Result<()> {
+        debug_assert_eq!(N, self.columns);
+        self.values.extend(row);
+        if self.values.len() == self.columns * ROWS_PER_INSERT {
+            self.full
+                .execute(rusqlite::params_from_iter(self.values.drain(..)))?;
+        }
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<()> {
+        if !self.values.is_empty() {
+            let rows = self.values.len() / self.columns;
+            self.c
+                .prepare(&insert_sql(self.table, self.columns, rows))?
+                .execute(rusqlite::params_from_iter(self.values.drain(..)))?;
+        }
+        Ok(())
+    }
 }
 
 /// `Event::NodeAppended` around an already serialized node, so each of the

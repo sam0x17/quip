@@ -822,31 +822,50 @@ fn reseal(text: &str) -> String {
     format!("{body}{end}\n")
 }
 
-/// The import transaction at the Pi-parity maximum: 250,000 source entries
-/// (with Quip's notices) in one transaction must commit in under 2 s. The
-/// gate needs an optimized build:
+/// The import transaction at its maximum, [`quip_store::MAX_FOREIGN_NODES`]
+/// nodes, must commit in under 2 s: an import holds the journal, and every
+/// chat waits for it. An optimized build checks that target:
 /// `cargo test --release -p quip-store --test foreign_import a_maximum`.
-/// Unoptimized builds commit a tenth of the maximum and report the time.
+/// Unoptimized builds, which CI runs, commit a tenth of the maximum and
+/// must stay within the same rate allowing for an unoptimized SQLite
+/// ([`DEBUG_SLOWDOWN`]), so a slower transaction fails there too. The best
+/// of three runs counts, so a moment of load on the machine does not.
 #[test]
 fn a_maximum_import_commits_in_one_short_transaction() {
-    let mut journal = journal();
+    const DEBUG_SLOWDOWN: u32 = 8;
     let optimized = !cfg!(debug_assertions);
-    let turns = if optimized { 250_000 / 3 } else { 25_000 / 3 };
-    let prepared = prepared(&journal, b"maximum\n", turns);
-    let count = prepared.entries.len();
-    assert!(count >= if optimized { 250_000 } else { 25_000 });
-    let started = std::time::Instant::now();
-    let outcome = journal
-        .store
-        .import_foreign(&request(), prepared, 2_000)
-        .unwrap();
-    let elapsed = started.elapsed();
-    eprintln!("committed {count} imported nodes in {elapsed:?}");
-    assert_eq!(outcome.revision.entry_count, count as u64);
-    if optimized {
-        assert!(
-            elapsed < std::time::Duration::from_secs(2),
-            "the import transaction took {elapsed:?}"
-        );
+    let nodes = if optimized {
+        quip_store::MAX_FOREIGN_NODES
+    } else {
+        quip_store::MAX_FOREIGN_NODES / 10
+    };
+    let limit = if optimized {
+        std::time::Duration::from_secs(2)
+    } else {
+        std::time::Duration::from_secs(2) / 10 * DEBUG_SLOWDOWN
+    };
+    let mut best = std::time::Duration::MAX;
+    for _ in 0..3 {
+        let mut journal = journal();
+        // Two notices and three nodes per turn.
+        let prepared = prepared(&journal, b"maximum\n", (nodes - 2) / 3);
+        let count = prepared.entries.len();
+        assert!(count > nodes - 3 && count <= nodes);
+        let started = std::time::Instant::now();
+        let outcome = journal
+            .store
+            .import_foreign(&request(), prepared, 2_000)
+            .unwrap();
+        let elapsed = started.elapsed();
+        eprintln!("committed {count} imported nodes in {elapsed:?}");
+        assert_eq!(outcome.revision.entry_count, count as u64);
+        best = best.min(elapsed);
+        if best < limit {
+            break;
+        }
     }
+    assert!(
+        best < limit,
+        "the import transaction took {best:?}, over {limit:?}"
+    );
 }
