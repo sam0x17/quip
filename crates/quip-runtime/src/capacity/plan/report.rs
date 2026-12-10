@@ -418,16 +418,24 @@ impl ProbePlan {
             ));
         }
         line(String::new());
+        let current = if self.fallback.applies {
+            format!(
+                "{} tokens, which set this profile's ceiling until a probe measures it",
+                grouped(self.fallback.current)
+            )
+        } else {
+            format!("{} tokens", grouped(self.fallback.current))
+        };
+        let planned = if self.fallback.planned == self.fallback.current {
+            "the same as the planned conservative fallback".to_owned()
+        } else {
+            format!(
+                "a later release changes it to the conservative {}",
+                grouped(self.fallback.planned)
+            )
+        };
         line(format!(
-            "Fallback without a matching receipt: {} tokens now; the planned conservative \
-             fallback is {}{}.",
-            grouped(self.fallback.current),
-            grouped(self.fallback.planned),
-            if self.fallback.applies {
-                ", and the fallback sets this profile's ceiling until a probe measures it"
-            } else {
-                ""
-            }
+            "Fallback without a matching receipt: {current}; {planned}."
         ));
         line(format!("Duration: {}", self.duration.disruption));
         for note in &self.notes {
@@ -648,8 +656,8 @@ fn omlx_plan(context: &PlanContext<'_>, managed: &ManagedOmlxSettings) -> Option
         duration: PlanDuration {
             expected_seconds: MAC_EXPECTED_SECONDS,
             worst_seconds: MAC_WORST_SECONDS,
-            disruption: "a probe stops the model for about 8 minutes, at most 20; --plan stops \
-                         nothing"
+            disruption: "a probe stops the model for about 8 minutes, at most 20 minutes; --plan \
+                         stops nothing"
                 .into(),
         },
         notes: vec![
@@ -820,7 +828,7 @@ fn llama_plan(context: &PlanContext<'_>, managed: &ManagedLlamaSettings) -> Opti
             worst_seconds: LINUX_WORST_SECONDS,
             disruption: format!(
                 "a probe stops the model for about 2 minutes, {LINUX_COLD_LOAD_SECONDS} seconds \
-                 more if the weights are read from disk, at most 20; --plan stops nothing"
+                 more if the weights are read from disk, at most 20 minutes; --plan stops nothing"
             ),
         },
         notes,
