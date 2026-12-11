@@ -12,33 +12,33 @@ use std::{collections::BTreeMap, fs, io::Read, os::unix::fs::PermissionsExt};
 const FIXTURES: &[(&str, &str, &str)] = &[
     (
         "branches",
-        include_str!("../../../fixtures/legacy-sessions/branches-v3.input.jsonl"),
-        include_str!("../../../fixtures/legacy-sessions/branches-v3.expected.json"),
+        include_str!("../../../fixtures/baseline/branches-v3.input.jsonl"),
+        include_str!("../../../fixtures/baseline/branches-v3.expected.json"),
     ),
     (
         "compactions",
-        include_str!("../../../fixtures/legacy-sessions/compactions-v3.input.jsonl"),
-        include_str!("../../../fixtures/legacy-sessions/compactions-v3.expected.json"),
+        include_str!("../../../fixtures/baseline/compactions-v3.input.jsonl"),
+        include_str!("../../../fixtures/baseline/compactions-v3.expected.json"),
     ),
     (
         "unknown-and-null",
-        include_str!("../../../fixtures/legacy-sessions/unknown-and-null-v3.input.jsonl"),
-        include_str!("../../../fixtures/legacy-sessions/unknown-and-null-v3.expected.json"),
+        include_str!("../../../fixtures/baseline/unknown-and-null-v3.input.jsonl"),
+        include_str!("../../../fixtures/baseline/unknown-and-null-v3.expected.json"),
     ),
     (
         "fork-source",
-        include_str!("../../../fixtures/legacy-sessions/fork-source-v3.input.jsonl"),
-        include_str!("../../../fixtures/legacy-sessions/fork-source-v3.expected.json"),
+        include_str!("../../../fixtures/baseline/fork-source-v3.input.jsonl"),
+        include_str!("../../../fixtures/baseline/fork-source-v3.expected.json"),
     ),
     (
         "fork-extracted",
-        include_str!("../../../fixtures/legacy-sessions/fork-extracted-v3.input.jsonl"),
-        include_str!("../../../fixtures/legacy-sessions/fork-extracted-v3.expected.json"),
+        include_str!("../../../fixtures/baseline/fork-extracted-v3.input.jsonl"),
+        include_str!("../../../fixtures/baseline/fork-extracted-v3.expected.json"),
     ),
 ];
 
 #[test]
-fn prepared_nodes_reproduce_all_sixteen_pi_replay_cases() {
+fn prepared_nodes_reproduce_all_sixteen_replay_cases() {
     let (_temp, blobs) = fixture_store();
     let mut checked = 0;
     for (name, input, oracle) in FIXTURES {
@@ -288,7 +288,7 @@ fn empty_session_can_bind_missing_cwd_without_fabricating_history() {
 
 const TIME: &str = "2026-01-01T00:00:00Z";
 #[test]
-fn a_pi_custom_message_cannot_pose_as_an_import_notice() {
+fn a_session_custom_message_cannot_pose_as_an_import_notice() {
     let (_temp, blobs) = fixture_store();
     let notice = import_start_notice(ExternalAgent::ClaudeCode, "a.jsonl", "9f2c", "undated");
     let custom = json!({"type":"custom_message","id":"n","parentId":"root","timestamp":TIME,

@@ -642,8 +642,8 @@ impl Modal {
             Mode::Appearance if self.selected == 2 => {
                 let mut appearance = self.draft.appearance;
                 appearance.apply(match appearance.preset() {
-                    Some(TranscriptPreset::Compact) => TranscriptPreset::Pi,
-                    Some(TranscriptPreset::Pi) | None => TranscriptPreset::Compact,
+                    Some(TranscriptPreset::Compact) => TranscriptPreset::Full,
+                    Some(TranscriptPreset::Full) | None => TranscriptPreset::Compact,
                 });
                 self.draft.appearance.collapse = appearance.collapse;
                 if appearance.hide_thinking != self.shown.flag(Setting::HideThinking) {
@@ -1043,7 +1043,7 @@ impl Modal {
                 let collapse = appearance.collapse;
                 let preset = match appearance.preset() {
                     Some(TranscriptPreset::Compact) => "compact",
-                    Some(TranscriptPreset::Pi) => "full",
+                    Some(TranscriptPreset::Full) => "full",
                     None => "custom",
                 };
                 let mut page = page(
@@ -2015,7 +2015,7 @@ mod tests {
                 previous: "true".into(),
             }
         );
-        assert_eq!(modal.draft.appearance, Appearance::pi());
+        assert_eq!(modal.draft.appearance, Appearance::full());
         assert!(modal.original.appearance.collapse.reads);
         assert!(!modal.original.appearance.hide_thinking);
         assert!(
@@ -2657,7 +2657,7 @@ mod tests {
         assert_eq!(modal.draft.thinking_default, Some(ThinkingLevel::Xhigh));
         assert_eq!(option(&modal, MainRow::Thinking), "Default thinking: xhigh");
 
-        // A level only Pi has, such as an imported one, shows in Pi's order.
+        // A level only upstream has, such as an imported one, shows in the upstream order.
         modal.draft.thinking_default = Some(ThinkingLevel::Medium);
         select_row(&mut modal, MainRow::Thinking);
         assert_eq!(

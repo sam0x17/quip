@@ -1,4 +1,4 @@
-//! Prepare Pi source bytes and native records for a later journal transaction.
+//! Prepare version 3 session source bytes and native records for a later journal transaction.
 
 #[path = "legacy_convert/content.rs"]
 mod content;
@@ -42,13 +42,13 @@ impl Default for LegacyConversionOptions {
 
 #[derive(Debug, thiserror::Error)]
 pub enum LegacyConversionError {
-    #[error("Pi entry or source identity exceeds its limit")]
+    #[error("session entry or source identity exceeds its limit")]
     IdentityLimit,
     #[error("supplied native node IDs are not unique")]
     DuplicateNode,
     #[error("could not serialize a converted journal node")]
     Serialize(#[from] serde_json::Error),
-    #[error("could not preserve a Pi source artifact: {0}")]
+    #[error("could not preserve a session source artifact: {0}")]
     Store(#[from] StoreError),
 }
 
@@ -210,7 +210,7 @@ fn prepare_with_ids(
     for &index in &graph.order {
         let entry = &session.entries()[index];
         let opaque = || NodePayload::ImportedOpaque {
-            source_format: "pi-v3".into(),
+            source_format: quip_types::LEGACY_SOURCE_FORMAT.into(),
             // The transaction associates this ID with its exact line in the
             // source artifact. This record stays stable when a revision adds
             // later entries or changes whitespace between records.
@@ -250,7 +250,7 @@ fn prepare_with_ids(
             payload,
         });
     }
-    // Pi projection includes the whole source diagnostic list on every path.
+    // The source projection includes the whole source diagnostic list on every path.
     // Skip executable-context verification when the source already needs an
     // inspection-only import, without repeating that list for each leaf.
     let validation_limit_reached = issue_counts.is_empty()
@@ -387,7 +387,7 @@ fn validate_branches(
         path.reverse();
         match project_native(&path) {
             Ok(projection) => {
-                // Pi enumerates numeric section names before its other keys.
+                // The source enumerates numeric section names before its other keys.
                 // Compare the collapsed prompt and tool declarations instead of
                 // accepting a changed prompt as equivalent.
                 let matches_source = graph
@@ -422,17 +422,17 @@ fn validate_branches(
     false
 }
 
-/// Pi's optional JSON-schema sampling falls back to the ordinary function
+/// The source's optional JSON-schema sampling falls back to the ordinary function
 /// schema on a provider without strict tool decoding. The original declaration
 /// stays in the source blob. Conversion already checked every tool addition,
 /// including declarations that were subsequently removed or replaced.
-fn local_tools_match(mut pi: Vec<Value>, native: &[ToolDefinition]) -> bool {
-    for tool in &mut pi {
+fn local_tools_match(mut source: Vec<Value>, native: &[ToolDefinition]) -> bool {
+    for tool in &mut source {
         if let Some(fields) = tool.as_object_mut() {
             fields.remove("constrainedSampling");
         }
     }
-    serde_json::to_value(native).is_ok_and(|tools| tools == Value::Array(pi))
+    serde_json::to_value(native).is_ok_and(|tools| tools == Value::Array(source))
 }
 
 struct EntryConverter<'a> {
@@ -469,7 +469,8 @@ impl EntryConverter<'_> {
                     .map(str::to_owned),
             }),
             LegacyEntryKind::Usage => metadata(ImportedMetadata::Usage(
-                token_usage(&raw["usage"])?.ok_or(ContentError::Invalid("missing Pi usage"))?,
+                token_usage(&raw["usage"])?
+                    .ok_or(ContentError::Invalid("missing session usage"))?,
             )),
             LegacyEntryKind::BranchSummary => {
                 let summary =
@@ -541,7 +542,7 @@ impl EntryConverter<'_> {
                     replacement,
                 })
             }
-            LegacyEntryKind::Unknown(_) => Err(ContentError::Invalid("unsupported Pi entry")),
+            LegacyEntryKind::Unknown(_) => Err(ContentError::Invalid("unsupported session entry")),
         }
     }
 
@@ -556,7 +557,7 @@ impl EntryConverter<'_> {
                 let mut messages = replay::to_llm(std::slice::from_ref(raw));
                 let message = messages
                     .pop()
-                    .ok_or(ContentError::Invalid("unsupported Pi message"))?;
+                    .ok_or(ContentError::Invalid("unsupported session message"))?;
                 Ok(NodePayload::Message(self.content.message(&message)?))
             }
             _ => Ok(NodePayload::Message(self.content.message(raw)?)),
@@ -565,7 +566,7 @@ impl EntryConverter<'_> {
 
     fn custom(&self, raw: &Value) -> Result<NodePayload, ContentError> {
         Ok(NodePayload::CustomMessage {
-            // Pi never writes Quip's import notices; its kind is renamed.
+            // Session files never hold Quip's import notices; the kind is renamed.
             kind: quip_types::foreign_custom_kind(required(raw, "customType")?.into()),
             content: self.content.blocks(&raw["content"], Role::User, true)?,
             display: raw["display"].as_bool().unwrap_or(false),
@@ -576,13 +577,13 @@ impl EntryConverter<'_> {
 fn required<'a>(raw: &'a Value, field: &str) -> Result<&'a str, ContentError> {
     optional(raw, field)?
         .filter(|value| !value.is_empty())
-        .ok_or(ContentError::Invalid("missing Pi field"))
+        .ok_or(ContentError::Invalid("missing session field"))
 }
 
 fn optional<'a>(raw: &'a Value, field: &str) -> Result<Option<&'a str>, ContentError> {
     match raw.get(field) {
         Some(Value::String(value)) => Ok(Some(value)),
         Some(Value::Null) | None => Ok(None),
-        Some(_) => Err(ContentError::Invalid("invalid Pi field")),
+        Some(_) => Err(ContentError::Invalid("invalid session field")),
     }
 }

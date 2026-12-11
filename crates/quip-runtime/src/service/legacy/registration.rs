@@ -71,6 +71,7 @@ struct LaunchAgent {
 struct Environment {
     #[serde(rename = "PATH")]
     path: String,
+    // The earlier launcher's runtime variable, as its launch agent wrote it.
     #[serde(rename = "QWEN_PI_HOME")]
     legacy_home: Option<PathBuf>,
     #[serde(rename = "PYTHONUNBUFFERED")]
@@ -309,7 +310,7 @@ fn same_contents(first: &Metadata, second: &Metadata) -> bool {
 }
 
 fn ownership(problem: &str) -> ServiceError {
-    ServiceError::Ownership(format!("legacy qwen-pi registration {problem}"))
+    ServiceError::Ownership(format!("registration of your previous setup {problem}"))
 }
 
 #[cfg(test)]
@@ -346,7 +347,7 @@ if __name__ == "__main__":
         fn new(historical: bool) -> Self {
             let root = tempfile::tempdir().unwrap();
             let canonical = root.path().join("qwen4-abliterated-harness");
-            let alias = root.path().join("qwen-pi");
+            let alias = root.path().join("previous-runtime");
             let runtime = if historical { &canonical } else { &alias };
             let workdir = if historical {
                 root.path().join("harness-checkout")
@@ -376,7 +377,7 @@ if __name__ == "__main__":
             let label = if historical {
                 "com.sam.qwen4-abliterated-harness"
             } else {
-                "dev.qwen-pi.omlx"
+                super::super::LABELS[0]
             };
             let program = runtime.join("venv/bin/python");
             let script = workdir.join("scripts/serve.py");
@@ -390,7 +391,7 @@ if __name__ == "__main__":
             environment["PATH"] = if historical {
                 json!(format!("{display}/venv/bin:{SYSTEM_PATH}"))
             } else {
-                environment["QWEN_PI_HOME"] = json!(runtime);
+                environment[crate::migration::RUNTIME_VARS[0]] = json!(runtime);
                 json!(format!("{display}/venv/bin:{display}/bin:{SYSTEM_PATH}"))
             };
             let plist = json!({

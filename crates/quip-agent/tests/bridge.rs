@@ -247,7 +247,7 @@ fn sent(message: &RequestMessage) -> Vec<String> {
 }
 
 #[test]
-fn blocked_images_are_sent_as_pi_placeholder_text_and_never_read() {
+fn blocked_images_are_sent_as_placeholder_text_and_never_read() {
     let fixture = Fixture::new();
     let stored = fixture
         .blobs
@@ -313,7 +313,7 @@ fn blocked_images_are_sent_as_pi_placeholder_text_and_never_read() {
             Some("read-1"),
         ),
         answer("They match."),
-        // Pi drops the placeholder text itself after another copy, in a
+        // The placeholder text itself is dropped after another copy, in a
         // message that has images.
         message(
             Role::User,
@@ -471,7 +471,7 @@ fn empty_blocks_and_message_vectors_are_charged_before_cloning() {
 }
 
 #[test]
-fn tool_text_and_reasoning_blocks_keep_pi_separators() {
+fn tool_text_and_reasoning_blocks_keep_their_separators() {
     let fixture = Fixture::new();
     let mut assistant = assistant_message(response(), "local-qwen4".into()).unwrap();
     assistant.content.insert(

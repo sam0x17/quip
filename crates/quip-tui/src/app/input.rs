@@ -1,4 +1,4 @@
-//! Pi 1.8.0 keyboard actions and editor dispatch.
+//! Upstream 1.8.0 keyboard actions and editor dispatch.
 
 use super::{
     Action, App, QueuedInputKind, Screen, completion::Menu, patches::Change, search, tree,
@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 const DOUBLE_INTERRUPT: Duration = Duration::from_millis(500);
-/// Pi scrolls a fullscreen page by the viewport height less this overlap.
+/// Upstream scrolls a fullscreen page by the viewport height less this overlap.
 const PAGE_OVERLAP: usize = 4;
 const REGULAR_PAGE: isize = 12;
 
@@ -22,7 +22,7 @@ pub(super) struct Input {
     pub(super) close_hint_until: Option<Instant>,
     jump_forward: Option<bool>,
     /// The idle Escape on an empty editor that a second one within
-    /// [`DOUBLE_INTERRUPT`] completes. Pi's `lastEscapeTime`.
+    /// [`DOUBLE_INTERRUPT`] completes. The upstream `lastEscapeTime`.
     last_escape: Option<Instant>,
 }
 
@@ -67,8 +67,8 @@ impl App {
         if other {
             return false;
         }
-        // pi-tui's global debug key comes before search, modals and the focused component. Pi's
-        // `--resume` selector sets no debug handler, and Pi has no screen without a session, so
+        // The upstream TUI's global debug key comes before search, modals and the focused component. Upstream's
+        // `--resume` selector sets no debug handler, and upstream has no screen without a session, so
         // without an attached chat the key does nothing.
         if super::debug::is_key(&key, &self.keymap.platform()) {
             if self.session.is_some() {
@@ -90,7 +90,7 @@ impl App {
                 self.toggle_search();
                 return false;
             }
-            // Only the fullscreen viewport binds it; Pi's editor ignores
+            // Only the fullscreen viewport binds it; the upstream editor ignores
             // Ctrl+Shift+F, while Ctrl+F still moves the cursor.
             if shift {
                 return false;
@@ -204,8 +204,8 @@ impl App {
             }
             return false;
         }
-        // Pi's fullscreen viewport sees these keys before the editor, except
-        // while the completion menu is open: like Pi's
+        // The upstream fullscreen viewport sees these keys before the editor, except
+        // while the completion menu is open: like the upstream
         // `Editor.capturesViewportInput`, the menu keeps PageUp/PageDown.
         if !self.input.menu.open() && self.viewport_key(key) {
             return false;
@@ -260,7 +260,7 @@ impl App {
             KeyCode::Esc if self.editor.text().trim().is_empty() => {
                 self.double_escape(Instant::now(), actions);
             }
-            // As in Pi, Escape does nothing in an idle editor with a draft.
+            // As upstream does, Escape does nothing in an idle editor with a draft.
             KeyCode::Esc => {}
             KeyCode::BackTab if !control && !alt => {
                 self.request_chat_model(actions, super::models::Request::CycleThinking);
@@ -313,7 +313,7 @@ impl App {
             }
             KeyCode::Enter if shift => self.insert("\n"),
             KeyCode::Char('j') if control && !alt => self.insert("\n"),
-            // Pi accepts backslash + Enter when the terminal can't report Shift+Enter.
+            // Upstream accepts backslash + Enter when the terminal can't report Shift+Enter.
             KeyCode::Enter
                 if !alt && self.editor.text()[..self.editor.cursor()].ends_with('\\') =>
             {
@@ -376,10 +376,10 @@ impl App {
         false
     }
 
-    /// Pi's double Escape: on an idle, empty editor, a second Escape within
+    /// The upstream double Escape: on an idle, empty editor, a second Escape within
     /// [`DOUBLE_INTERRUPT`] of the first runs `[ui].double_escape_action`,
     /// `/tree` or `/fork`, and starts the count again. Other keys leave the
-    /// first Escape's time alone, as in Pi.
+    /// first Escape's time alone, as upstream does.
     fn double_escape(&mut self, now: Instant, actions: &mpsc::Sender<Action>) {
         let mode = match self.preferences.ui.double_escape_action {
             DoubleEscapeAction::None => return,
@@ -399,7 +399,7 @@ impl App {
         !(self.screen == Screen::Picker && self.session.is_none())
     }
 
-    /// Ctrl+O, which Pi's questions in a chat pass on too.
+    /// Ctrl+O, which the upstream questions in a chat pass on too.
     pub(super) fn toggle_tool_output(&mut self) {
         // A second Ctrl+O while the first waits for patches leaves the
         // transcript as it is.
@@ -417,7 +417,7 @@ impl App {
         };
     }
 
-    /// While search is open, Pi routes navigation and viewport keys first and
+    /// While search is open, upstream routes navigation and viewport keys first and
     /// gives every other key to the search input, never to the chat draft.
     fn search_key(&mut self, key: KeyEvent) {
         match search::command(key) {
@@ -436,7 +436,7 @@ impl App {
         }
     }
 
-    /// Pi 1.8.0 `tui.altScreen` page, top/bottom and prompt keys. Plain
+    /// Upstream 1.8.0 `tui.altScreen` page, top/bottom and prompt keys. Plain
     /// Home/End and Ctrl+PageUp/PageDown stay with the editor.
     fn viewport_key(&mut self, key: KeyEvent) -> bool {
         if !self.fullscreen {
@@ -457,7 +457,7 @@ impl App {
     }
 
     /// Scroll the nearest prompt above or below the top row to the top, as
-    /// Pi's `scrollToPrompt` does with OSC 133 marks. A prompt on the last
+    /// the upstream `scrollToPrompt` does with OSC 133 marks. A prompt on the last
     /// page lands there and follows output again.
     fn jump_to_prompt(&mut self, direction: search::Direction) {
         let top = self.scroll.top();
@@ -608,7 +608,7 @@ mod double_escape_tests {
         app.double_escape(first + 900 * MS, &actions);
         assert!(opened(&app, &mut receiver) == Some(tree::Mode::Tree));
 
-        // Pi compares `now - lastEscapeTime < 500`.
+        // Upstream compares `now - lastEscapeTime < 500`.
         let mut app = attached();
         app.double_escape(first, &actions);
         app.double_escape(first + 500 * MS, &actions);
@@ -640,7 +640,7 @@ mod double_escape_tests {
         let (actions, mut receiver) = mpsc::channel(4);
         let mut app = attached();
         escape(&mut app, &actions);
-        // Other keys leave the first Escape armed, as in Pi.
+        // Other keys leave the first Escape armed, as upstream does.
         assert!(!app.key(key(KeyCode::Left, KeyModifiers::NONE), &actions));
         escape(&mut app, &actions);
         assert!(opened(&app, &mut receiver) == Some(tree::Mode::Tree));

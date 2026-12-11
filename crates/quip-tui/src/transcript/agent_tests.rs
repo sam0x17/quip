@@ -264,7 +264,7 @@ fn spawns_are_a_launch_block_or_tree_that_never_changes() {
             &agent_record(family.reviewer, SPAWNER, "pending"),
             false,
         );
-    for appearance in [Appearance::default(), Appearance::pi()] {
+    for appearance in [Appearance::default(), Appearance::full()] {
         let mut transcript = chat.transcript(appearance, &family.names);
         assert_eq!(
             shown(&mut transcript, 120, "⏺"),
@@ -324,7 +324,7 @@ fn spawns_are_a_launch_block_or_tree_that_never_changes() {
         ]
     );
 
-    // Hidden thinking between two spawns is Pi's `Thinking...` row, which
+    // Hidden thinking between two spawns is the `Thinking...` row, which
     // ends the run: each spawn is a launch block.
     let mut chat = Chat::default();
     chat.user("Review and test the store.")
@@ -610,13 +610,13 @@ fn each_agent_tool_is_one_row_with_names_and_no_ids() {
     for id in [family.main, family.reviewer, family.tester] {
         assert!(rows.iter().all(|row| !row.contains(&id.to_string())));
     }
-    // The same rows in the Pi preset: no switch governs agent tools.
-    let mut pi = chat.transcript(Appearance::pi(), &family.names);
-    assert_eq!(shown(&mut pi, 120, "⏺"), rows);
+    // The same rows in the full preset: no switch governs agent tools.
+    let mut full = chat.transcript(Appearance::full(), &family.names);
+    assert_eq!(shown(&mut full, 120, "⏺"), rows);
 }
 
 /// `agent_list` and `agent_result` fold into activity rows with `reads`,
-/// and are readable Pi boxes without it.
+/// and are readable full boxes without it.
 #[test]
 fn agent_list_and_result_fold_into_activity_rows() {
     let family = Family::new();
@@ -655,9 +655,9 @@ fn agent_list_and_result_fold_into_activity_rows() {
         "{rows:#?}"
     );
 
-    let mut pi = chat.transcript(Appearance::pi(), &family.names);
-    pi.set_visibility(true, true);
-    let rows = text(&mut pi, 120);
+    let mut full = chat.transcript(Appearance::full(), &family.names);
+    full.set_visibility(true, true);
+    let rows = text(&mut full, 120);
     for expected in [
         format!(" Reviewer · running · {REVIEW}"),
         format!(" Tester · complete · {TEST}"),
@@ -702,9 +702,9 @@ fn agent_list_and_result_fold_into_activity_rows() {
         );
     }
     // States read as sentences.
-    let mut pi = chat.transcript(Appearance::pi(), &family.names);
-    pi.set_visibility(true, true);
-    let rows = text(&mut pi, 120);
+    let mut full = chat.transcript(Appearance::full(), &family.names);
+    full.set_visibility(true, true);
+    let rows = text(&mut full, 120);
     for expected in [" Tester failed: boom", " Reviewer was cancelled"] {
         assert!(
             rows.contains(&expected.to_owned()),
@@ -761,7 +761,7 @@ fn mail_reads_fold_with_reads_and_name_or_count_their_messages() {
         "{rows:#?}"
     );
 
-    // With `reads` off it is Pi's box, titled with the messages it names.
+    // With `reads` off it is the full box, titled with the messages it names.
     let no_reads = Appearance {
         collapse: Collapse {
             reads: false,
@@ -785,7 +785,7 @@ fn mail_reads_fold_with_reads_and_name_or_count_their_messages() {
     assert!(rows.iter().all(|row| !row.contains('{')), "{rows:#?}");
 }
 
-/// AR-03 and 3.10: Ctrl+O, or a click, opens an agent row into a Pi box
+/// AR-03 and 3.10: Ctrl+O, or a click, opens an agent row into a full box
 /// that says what was asked and what was done, never raw JSON; a second
 /// Ctrl+O returns the rows exactly.
 #[test]
@@ -831,7 +831,7 @@ fn opened_agent_rows_are_readable_boxes_without_raw_json() {
     );
     transcript.set_visibility(false, false);
     assert_eq!(text(&mut transcript, 120), compact);
-    // A click opens one row into its box at Pi's collapsed level, then its
+    // A click opens one row into its box at the collapsed level, then its
     // expanded box, then returns to the row.
     click(&mut transcript, 120, "Sent Tester an update");
     let rows = shown(&mut transcript, 120, "agent_send");
@@ -878,9 +878,9 @@ fn a_send_box_names_its_mail_and_any_hold() {
     }
 }
 
-/// The rows of a transcript of the Pi preset, Ctrl+O on or off.
+/// The rows of a transcript of the full preset, Ctrl+O on or off.
 fn legacy_rows(chat: &Chat, names: &AgentNames, expanded: bool) -> Vec<String> {
-    let mut transcript = chat.transcript(Appearance::pi(), names);
+    let mut transcript = chat.transcript(Appearance::full(), names);
     transcript.set_visibility(true, expanded);
     text(&mut transcript, 120)
 }
@@ -937,7 +937,7 @@ fn large_receipts_are_cut_and_keep_checks_and_unresolved_items() {
         }),
         _ => true,
     }));
-    let transcript = chat.transcript(Appearance::pi(), &family.names);
+    let transcript = chat.transcript(Appearance::full(), &family.names);
     assert!(
         transcript
             .entries
@@ -1046,7 +1046,7 @@ fn receipts_fit_their_share_and_count_what_they_leave_out() {
 
 /// An agent call's result that is not a receipt, such as a result over
 /// 16 KiB that the executor saved as a blob, shows its stored text with
-/// Pi's fallback caps, as a tool without a renderer does, so the box is
+/// the fallback caps, as a tool without a renderer does, so the box is
 /// never empty.
 #[test]
 fn agent_boxes_fall_back_to_the_stored_result() {
@@ -1108,16 +1108,16 @@ fn agent_boxes_fall_back_to_the_stored_result() {
     );
 }
 
-/// A refused or failed agent call is Pi's error box with the refusal text,
+/// A refused or failed agent call is an error box with the refusal text,
 /// whatever the switches say.
 #[test]
-fn failed_agent_calls_are_pi_error_boxes() {
+fn failed_agent_calls_are_error_boxes() {
     let family = Family::new();
     let mut chat = Chat::default();
     chat.user("Start one.")
         .assistant(vec![spawn("s1", "Reviewer", REVIEW)])
         .result("s1", "Spawning agents is not allowed in this chat.", true);
-    for appearance in [Appearance::default(), Appearance::pi()] {
+    for appearance in [Appearance::default(), Appearance::full()] {
         let mut transcript = chat.transcript(appearance, &family.names);
         let rows = shown(&mut transcript, 120, "agent_spawn");
         assert_eq!(
@@ -1136,9 +1136,9 @@ fn failed_agent_calls_are_pi_error_boxes() {
     }
 }
 
-/// Hidden thinking before an agent row keeps Pi's `Thinking...` row: only a
+/// Hidden thinking before an agent row keeps its `Thinking...` row: only a
 /// message of folded calls absorbs it (design 3.3, D7), and an agent row is
-/// not folded. With every switch off nothing is absorbed, as in Pi, and
+/// not folded. With every switch off nothing is absorbed, and
 /// Ctrl+O does not change thinking.
 #[test]
 fn hidden_thinking_before_an_agent_row_keeps_its_label() {
@@ -1160,7 +1160,7 @@ fn hidden_thinking_before_an_agent_row_keeps_its_label() {
             call("b1", "bash", json!({ "command": "true" })),
         ])
         .result("b1", "", false);
-    let mut custom = Appearance::pi();
+    let mut custom = Appearance::full();
     custom.hide_thinking = true;
     for (appearance, last) in [(custom, " $ true"), (Appearance::default(), " Ran true")] {
         let mut transcript = chat.transcript(appearance, &family.names);
@@ -1171,7 +1171,7 @@ fn hidden_thinking_before_an_agent_row_keeps_its_label() {
             "{appearance:?}"
         );
         let expected: &[&str] = if appearance.collapse == Collapse::none() {
-            // Pi's box of a command that printed nothing says so.
+            // The full box of a command that printed nothing says so.
             &[" Thinking...", last, " (no output)"]
         } else {
             // The command's message has only a folded call, which absorbs it.
@@ -1216,7 +1216,7 @@ fn with_live(transcript: &mut Transcript, width: u16) -> Vec<String> {
 }
 
 /// While pending, an agent call is a live row in the present tense, in
-/// every preset; Ctrl+O shows Pi's pending box instead.
+/// every preset; Ctrl+O shows a pending box instead.
 #[test]
 fn pending_agent_calls_are_live_rows() {
     let family = Family::new();
@@ -1345,7 +1345,7 @@ fn plan_rows_state_the_outcome_and_open_into_the_grant() {
         chat.user("Plan it.")
             .assistant(vec![plan(children.clone())])
             .result("plan", result, failed);
-        for appearance in [Appearance::default(), Appearance::pi()] {
+        for appearance in [Appearance::default(), Appearance::full()] {
             let mut transcript = chat.transcript(appearance, &family.names);
             assert_eq!(shown(&mut transcript, 120, "⏺"), [row], "{appearance:?}");
         }
@@ -1385,7 +1385,7 @@ fn plan_rows_state_the_outcome_and_open_into_the_grant() {
 }
 
 /// AR-04 for main's kinds: an update, result or answer is one row; a
-/// question shows its body up to ten lines and Pi's hint; a parent's
+/// question shows its body up to ten lines and the expand hint; a parent's
 /// redirect and the user's own message show the whole body.
 #[test]
 fn mail_rows_name_the_sender_and_show_questions_and_instructions() {
@@ -1452,8 +1452,8 @@ fn mail_rows_name_the_sender_and_show_questions_and_instructions() {
     assert!(rows[first..].iter().all(|row| !row.is_empty()), "{rows:#?}");
 }
 
-/// AR-04 and 3.2: with `mail` off, as in the Pi preset, each message is
-/// Pi's custom card titled `Agent activity` with its origin, kind, sender
+/// AR-04 and 3.2: with `mail` off, as in the full preset, each message is
+/// a custom card titled `Agent activity` with its origin, kind, sender
 /// and short ID; with it on, Ctrl+O or a click opens a row into that card.
 #[test]
 fn mail_cards_show_origin_kind_sender_and_short_id() {
@@ -1476,10 +1476,10 @@ fn mail_cards_show_origin_kind_sender_and_short_id() {
         format!(" Legacy result from Reviewer · {}", short(legacy)),
         " Done.".to_owned(),
     ];
-    let mut pi = chat.transcript(Appearance::pi(), &family.names);
-    assert_eq!(shown(&mut pi, 80, "Agent activity"), card);
+    let mut full = chat.transcript(Appearance::full(), &family.names);
+    assert_eq!(shown(&mut full, 80, "Agent activity"), card);
     assert!(
-        pi.regions()
+        full.regions()
             .iter()
             .all(|region| !matches!(region.item, Item::Mail { .. }))
     );
@@ -1560,7 +1560,7 @@ fn agent_rows_read_the_same_on_replay_and_piece_by_piece() {
         Some(AgentMailOrigin::Agent),
     );
 
-    for appearance in [Appearance::default(), Appearance::pi()] {
+    for appearance in [Appearance::default(), Appearance::full()] {
         for width in [20, 80, 120] {
             let mut fresh = chat.transcript(appearance, &names);
             let rows = fresh.rows(width).to_vec();
@@ -1656,7 +1656,7 @@ fn drawn_agent_rows_never_change_as_nodes_arrive() {
         )])
         .result("m1", &delivered(MailId::new()), false)
         .assistant(vec![ContentBlock::text("All started.")]);
-    for appearance in [Appearance::default(), Appearance::pi()] {
+    for appearance in [Appearance::default(), Appearance::full()] {
         for width in [40, 120] {
             let mut transcript = Transcript::new();
             transcript.set_visibility(!appearance.hide_thinking, false);

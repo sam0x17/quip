@@ -1,6 +1,6 @@
-//! Keybinding files: `<config>/keybindings.toml` or `<config>/keybindings.json`, else Pi's
-//! `<agent dir>/keybindings.json`. Each maps action IDs to a key or a list of keys, as Pi's
-//! `KeybindingsManager.loadFromFile` reads them, and Quip reports what Pi silently ignores.
+//! Keybinding files: `<config>/keybindings.toml` or `<config>/keybindings.json`, else the compatible
+//! `<agent dir>/keybindings.json`. Each maps action IDs to a key or a list of keys, as the upstream
+//! `KeybindingsManager.loadFromFile` reads them, and Quip reports what upstream silently ignores.
 
 use super::{Action, KeyId};
 use std::{
@@ -28,8 +28,8 @@ pub(crate) struct Located {
 }
 
 /// Find the keybinding file. The first that exists wins, and files are never merged:
-/// `<config>/keybindings.toml`, `<config>/keybindings.json`, then Pi's
-/// `<pi agent dir>/keybindings.json` as the whole configuration.
+/// `<config>/keybindings.toml`, `<config>/keybindings.json`, then the compatible
+/// `<agent dir>/keybindings.json` as the whole configuration.
 pub(crate) fn locate(config: &Path, compat_agent_dir: Option<&Path>) -> Located {
     let exists = |path: &Path| fs::metadata(path).is_ok();
     let toml = config.join("keybindings.toml");
@@ -234,10 +234,10 @@ fn position(text: &str, offset: usize) -> (usize, usize) {
     )
 }
 
-/// Pi's resolution, with an issue for each entry Pi ignores:
+/// The upstream resolution, with an issue for each entry upstream ignores:
 /// - `$schema` is ignored;
 /// - a legacy name stands for its action unless the file also names the action's ID;
-/// - an unknown name, a value that is not a key or a list of keys, or a key that fails Pi's
+/// - an unknown name, a value that is not a key or a list of keys, or a key that fails the
 ///   grammar leaves the action at its default.
 fn resolve(entries: Entries) -> Bindings {
     let mut bindings = Bindings::default();
@@ -324,7 +324,7 @@ editor = { undo = "alt+z" }
     }
 
     #[test]
-    fn reads_pi_json_with_a_byte_order_mark() {
+    fn reads_compatible_json_with_a_byte_order_mark() {
         let read = bindings(
             "\u{feff}{\"$schema\": \"https://example.invalid/keybindings.schema.json\", \
              \"app.model.select\": \"alt+l\", \"app.interrupt\": [\"escape\", \"alt+c\"]}",
@@ -338,7 +338,7 @@ editor = { undo = "alt+z" }
             ]
         );
         assert!(read.issues.is_empty());
-        // One byte order mark is ignored, as Pi's stripBom does; a second is not.
+        // One byte order mark is ignored, as the upstream stripBom does; a second is not.
         assert!(parse("\u{feff}\u{feff}{}", Format::Json).is_err());
         assert!(parse("\u{feff}\"a\" = \"b\"", Format::Toml).is_ok());
     }
@@ -383,7 +383,7 @@ editor = { undo = "alt+z" }
     }
 
     #[test]
-    fn reports_entries_pi_ignores() {
+    fn reports_entries_upstream_ignores() {
         let read = bindings(
             r#"{
                 "app.sesion.new": "ctrl+n",
@@ -575,16 +575,19 @@ editor = { undo = "alt+z" }
     }
 
     #[test]
-    fn locates_the_toml_file_then_json_then_pi() {
+    fn locates_the_toml_file_then_json_then_the_compatible_file() {
         let config = tempfile::tempdir().unwrap();
-        let pi = tempfile::tempdir().unwrap();
+        let agent_dir = tempfile::tempdir().unwrap();
         let config_path = config.path();
-        assert_eq!(locate(config_path, Some(pi.path())), Located::default());
+        assert_eq!(
+            locate(config_path, Some(agent_dir.path())),
+            Located::default()
+        );
 
-        let compat_file = pi.path().join("keybindings.json");
+        let compat_file = agent_dir.path().join("keybindings.json");
         fs::write(&compat_file, "{}").unwrap();
         assert_eq!(
-            locate(config_path, Some(pi.path())).source,
+            locate(config_path, Some(agent_dir.path())).source,
             Some((compat_file.clone(), Format::Json))
         );
         assert_eq!(locate(config_path, None), Located::default());
@@ -592,7 +595,7 @@ editor = { undo = "alt+z" }
         let json = config_path.join("keybindings.json");
         fs::write(&json, "{}").unwrap();
         assert_eq!(
-            locate(config_path, Some(pi.path())),
+            locate(config_path, Some(agent_dir.path())),
             Located {
                 source: Some((json.clone(), Format::Json)),
                 ignored_json: false,
@@ -602,7 +605,7 @@ editor = { undo = "alt+z" }
         let toml = config_path.join("keybindings.toml");
         fs::write(&toml, "").unwrap();
         assert_eq!(
-            locate(config_path, Some(pi.path())),
+            locate(config_path, Some(agent_dir.path())),
             Located {
                 source: Some((toml.clone(), Format::Toml)),
                 ignored_json: true,
@@ -610,7 +613,7 @@ editor = { undo = "alt+z" }
         );
         fs::remove_file(&json).unwrap();
         assert_eq!(
-            locate(config_path, Some(pi.path())),
+            locate(config_path, Some(agent_dir.path())),
             Located {
                 source: Some((toml, Format::Toml)),
                 ignored_json: false,

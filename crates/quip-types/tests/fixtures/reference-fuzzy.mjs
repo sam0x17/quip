@@ -1,13 +1,20 @@
-// Regenerates oracle-fuzzy.json from an installed Pi 1.8 package:
-//   HOME="$(mktemp -d)" node oracle-fuzzy.mjs <pi-coding-agent directory> > oracle-fuzzy.json
-// The cases are synthetic; nothing is read from Pi's configuration.
+// Regenerates reference-fuzzy.json from an installed upstream 1.8 coding agent package:
+//   HOME="$(mktemp -d)" node reference-fuzzy.mjs <coding agent directory> > reference-fuzzy.json
+// The cases are synthetic; nothing is read from the agent's configuration.
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 
 const root = process.argv[2];
-const tui = join(root, "node_modules/@earendil-works/pi-tui");
+// Sibling packages share the agent package's scope and the first word of its name. Recorded
+// package names write that word as `<name>`.
+const agentName = JSON.parse(readFileSync(join(root, "package.json"), "utf8")).name;
+const [scope, agentBase] = agentName.split("/");
+const prefix = agentBase.slice(0, agentBase.indexOf("-") + 1);
+const sibling = (suffix) => join(root, "node_modules", scope, prefix + suffix);
+const neutral = (name) => name.replace(`/${prefix}`, "/<name>-");
+const tui = sibling("tui");
 const source = join(tui, "dist/fuzzy.js");
 const { fuzzyMatch, fuzzyFilter } = await import(pathToFileURL(source).href);
 
@@ -107,10 +114,10 @@ const queries = [
 const filters = queries.map((query) => ({ query, items: catalog, expected: fuzzyFilter(catalog, query, (item) => item) }));
 
 const sha256 = (path) => createHash("sha256").update(readFileSync(path)).digest("hex");
-const version = JSON.parse(readFileSync(join(tui, "package.json"), "utf8")).version;
+const { name, version } = JSON.parse(readFileSync(join(tui, "package.json"), "utf8"));
 console.log(JSON.stringify({
-  generator: "oracle-fuzzy.mjs",
-  source: { package: "@earendil-works/pi-tui", version, file: "dist/fuzzy.js", sha256: sha256(source) },
+  generator: "reference-fuzzy.mjs",
+  source: { package: neutral(name), version, file: "dist/fuzzy.js", sha256: sha256(source) },
   node: process.version,
   matches,
   filters,

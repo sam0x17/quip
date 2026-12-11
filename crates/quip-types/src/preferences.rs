@@ -72,8 +72,8 @@ impl ContextPreferences {
 }
 
 /// `[thinking]`: the default reasoning level for new chats and per-model
-/// levels. `default` is any of Pi's seven levels, stored as requested and
-/// clamped to each model's levels where it applies, as Pi stores
+/// levels. `default` is any of the seven [`ThinkingLevel`]s, stored as requested
+/// and clamped to each model's levels where it applies, like the upstream
 /// `defaultThinkingLevel`. Quip's own four levels have the same spelling.
 /// `models` maps a model ID to a level or provider effort name, kept as a
 /// string so external providers' efforts fit; a value a model does not
@@ -145,7 +145,7 @@ impl GoalPreferences {
     }
 }
 
-/// The terminal layout. Pi's `tuiMode`.
+/// The terminal layout. Upstream `tuiMode`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum TuiMode {
@@ -154,7 +154,7 @@ pub enum TuiMode {
     Regular,
 }
 
-/// What two Escapes on an idle, empty editor open. Pi's `doubleEscapeAction`.
+/// What two Escapes on an idle, empty editor open. Upstream `doubleEscapeAction`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum DoubleEscapeAction {
@@ -164,7 +164,7 @@ pub enum DoubleEscapeAction {
     None,
 }
 
-/// The filter `/tree` opens with. Pi's `treeFilterMode`.
+/// The filter `/tree` opens with. Upstream `treeFilterMode`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum TreeFilterMode {
@@ -176,7 +176,7 @@ pub enum TreeFilterMode {
     All,
 }
 
-/// Pi's `quietStartup`: `false`, `"header"` or `true` in TOML.
+/// Upstream `quietStartup`: `false`, `"header"` or `true` in TOML.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum QuietStartup {
     /// The full startup header and resource listing.

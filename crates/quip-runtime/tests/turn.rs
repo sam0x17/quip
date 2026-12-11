@@ -404,7 +404,7 @@ fn with_override(mut chat: Session, cwd_override: &Path) -> Session {
     chat
 }
 
-/// Pi refuses a chat whose stored directory is gone before the flags change
+/// A chat whose stored directory is gone is refused before the flags change
 /// it. A directory override that exists stands in for it, and an ephemeral
 /// chat has no stored directory to check.
 #[tokio::test]

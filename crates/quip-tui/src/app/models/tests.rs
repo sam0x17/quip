@@ -95,7 +95,7 @@ fn the_thinking_selector_names_its_keys_and_marks_the_saved_default() {
         hint.to_string(),
         "  Enter to select · Ctrl+S to set as default in /settings · Escape/Ctrl+C to cancel"
     );
-    // Pi draws the hint with theme.fg("dim"), which is fainter than muted.
+    // Upstream draws the hint with theme.fg("dim"), which is fainter than muted.
     assert_ne!(role("dim"), role("muted"));
     assert_eq!(hint.style, role("dim"));
     let marked: Vec<_> = text
@@ -103,7 +103,7 @@ fn the_thinking_selector_names_its_keys_and_marks_the_saved_default() {
         .filter(|row| row.ends_with(" · default"))
         .collect();
     assert_eq!(marked, ["    xhigh  Extra-high reasoning · default"]);
-    // The search reads the marker, as Pi's filter reads the description.
+    // The search reads the marker, as the upstream filter reads the description.
     app.key(key(KeyCode::Char('d'), KeyModifiers::NONE), &actions);
     app.key(key(KeyCode::Char('e'), KeyModifiers::NONE), &actions);
     app.key(key(KeyCode::Char('f'), KeyModifiers::NONE), &actions);

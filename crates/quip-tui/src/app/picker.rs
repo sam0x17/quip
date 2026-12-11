@@ -79,7 +79,7 @@ impl App {
                 }
             }
             KeyCode::Char('d') if control => self.start_picker_delete(),
-            // Pi's non-invasive alias deletes only while the query is empty.
+            // The upstream non-invasive alias deletes only while the query is empty.
             KeyCode::Backspace if control && self.editor.is_empty() => self.start_picker_delete(),
             KeyCode::Up => self.selected = self.selected.saturating_sub(1),
             KeyCode::Down => self.move_picker_down(1),

@@ -30,7 +30,7 @@ impl ContentConverter<'_> {
             }
         };
         let tool_call_id = if role == Role::Tool {
-            // Pi retains this flag in transcript metadata. The OpenAI request
+            // The source retains this flag in transcript metadata. The OpenAI request
             // contains the result content and correlation ID.
             if !raw["isError"].is_null() && !raw["isError"].is_boolean() {
                 return Err(ContentError::Invalid(

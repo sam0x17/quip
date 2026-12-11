@@ -1,7 +1,7 @@
 {
- "generator": "oracle-model-resolution.mjs",
+ "generator": "reference-model-resolution.mjs",
  "source": {
-  "package": "@earendil-works/pi-coding-agent",
+  "package": "@earendil-works/<name>-coding-agent",
   "version": "1.8.0",
   "file": "dist/core/model-resolver.js",
   "sha256": "052b5b3dcfdcbb6c5de0c71e299b2494578ada2f45ddd2222891dcbebd2ac06d"

@@ -622,7 +622,7 @@ impl<'a> Builder<'a> {
     }
 
     /// Prompt or assistant text: inline up to the preview limit, else a
-    /// text blob with a preview, as the Pi importer stores long text.
+    /// text blob with a preview, as the legacy session importer stores long text.
     fn text_block(&self, text: &str) -> Result<ContentBlock, ImportError> {
         Ok(text_or_blob(
             self.blobs,
@@ -653,7 +653,7 @@ impl<'a> Builder<'a> {
         ])
     }
 
-    /// Admits an image as the Pi importer does; a rejected one leaves a
+    /// Admits an image as the legacy session importer does; a rejected one leaves a
     /// placeholder instead of failing the import.
     fn image(&mut self, media_type: &str, data: &str) -> Result<ContentBlock, ImportError> {
         match admit_image(self.blobs, media_type, data, self.options.max_image_bytes)? {

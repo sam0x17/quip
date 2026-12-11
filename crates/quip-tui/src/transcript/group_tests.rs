@@ -381,10 +381,10 @@ fn hidden_thinking_inside_a_folded_run_draws_no_row() {
     );
 }
 
-/// TX-07: `changes = false` alone puts edits in Pi's box with its diff while
+/// TX-07: `changes = false` alone puts edits in the full box with its diff while
 /// the other kinds stay rows.
 #[test]
-fn with_changes_off_edits_and_writes_are_pi_boxes_and_other_calls_stay_rows() {
+fn with_changes_off_edits_and_writes_are_full_boxes_and_other_calls_stay_rows() {
     let appearance = Appearance {
         collapse: Collapse {
             changes: false,
@@ -417,7 +417,7 @@ fn with_changes_off_edits_and_writes_are_pi_boxes_and_other_calls_stay_rows() {
 }
 
 /// TX-14 (U5): a failed command folds with its exit and its last output
-/// line; two in a group are counted; with `shell` off each is Pi's error box.
+/// line; two in a group are counted; with `shell` off each is an error box.
 #[test]
 fn failed_commands_fold_with_their_exit_and_last_line_unless_shell_is_off() {
     let mut chat = Chat::default();
@@ -614,7 +614,7 @@ fn the_failure_line_is_the_last_output_line_or_left_out() {
             "   ⎿  cargo test · exit 1 · 4001 lines",
         ]
     );
-    // The previews themselves are still cut, as Pi's box shows them.
+    // The previews themselves are still cut, as the full box shows them.
     transcript.set_collapse(Collapse::none());
     let boxed = text(&mut transcript, 100);
     assert!(boxed.iter().any(|row| row.contains("[Preview truncated")));
@@ -628,7 +628,7 @@ fn the_failure_line_is_the_last_output_line_or_left_out() {
 
 /// TX-09 and TX-13: without facts, from an older invocation or an older
 /// daemon, rows name their targets and leave out what they cannot know. A
-/// failed command whose exit is unknown keeps Pi's error box.
+/// failed command whose exit is unknown keeps its error box.
 #[test]
 fn rows_without_facts_leave_out_counts_and_unknown_exits_stay_boxes() {
     let mut chat = calc();
@@ -710,11 +710,11 @@ fn a_command_moved_to_the_background_has_a_row_naming_its_job() {
         shown(&mut transcript, 20, "Moved cargo")[0],
         " Moved cargo build…"
     );
-    // A click opens it into Pi's box, which shows the provisional result.
+    // A click opens it into the full box, which shows the provisional result.
     click(&mut transcript, 120, "Moved cargo build");
     let rows = text(&mut transcript, 120);
     assert!(rows.contains(&" $ cargo build".into()), "{rows:#?}");
-    // With `shell` off it is Pi's box, as Pi draws any command.
+    // With `shell` off it is the full box, as any command is drawn.
     let shell_off = Appearance {
         collapse: Collapse {
             shell: false,
@@ -728,7 +728,7 @@ fn a_command_moved_to_the_background_has_a_row_naming_its_job() {
 }
 
 /// TX-10: failures, refusals, cancellations, unknown outcomes and
-/// interrupted output are Pi's error boxes and lines with every switch on.
+/// interrupted output are error boxes and lines with every switch on.
 /// An unknown outcome says how to settle it: in an ephemeral chat whose call
 /// is still unknown, with the command that does; otherwise by checking it.
 #[test]
@@ -836,13 +836,13 @@ fn failures_and_unknown_outcomes_stay_visible_with_every_switch_on() {
     assert_eq!(title.style, error);
 }
 
-/// Pi draws a failed call's result with its tool's own renderer, so a
+/// A failed call's result is drawn with its tool's own renderer, so a
 /// collapsed error box takes that tool's cap: the last 5 lines of a
 /// command, the first 15 of grep, 20 of find and ls and 10 of read, all of
-/// an edit's or a write's error, and Pi's ten-line fallback for a tool
+/// an edit's or a write's error, and the ten-line fallback for a tool
 /// without a renderer.
 #[test]
-fn failed_calls_take_their_tools_pi_cap_when_collapsed() {
+fn failed_calls_take_their_tools_cap_when_collapsed() {
     let lines = |name: &str| -> String {
         (1..=30)
             .map(|line| format!("{name} line {line}\n"))
@@ -882,7 +882,7 @@ fn failed_calls_take_their_tools_pi_cap_when_collapsed() {
             });
     }
     chat.assistant(vec![said("Done.")]);
-    let mut transcript = chat.transcript(Appearance::pi());
+    let mut transcript = chat.transcript(Appearance::full());
     let rows = shown(&mut transcript, 120, "Go.");
     let body = |title: &str| -> Vec<String> {
         let at = rows
@@ -910,7 +910,7 @@ fn failed_calls_take_their_tools_pi_cap_when_collapsed() {
         }
         expected
     };
-    // A command's box ends with Pi's exit status, two blank lines below
+    // A command's box ends with its exit status, two blank lines below
     // output that ends with a line break, so its last five lines hold two
     // of the output's.
     let last: Vec<String> = [" ... (28 earlier lines, ctrl+o to expand)".to_owned()]
@@ -935,7 +935,7 @@ fn failed_calls_take_their_tools_pi_cap_when_collapsed() {
     );
 }
 
-/// Pi's box of a settled command (`bash.js`): its output trimmed at both
+/// The full box of a settled command (`bash.js`): its output trimmed at both
 /// ends, or `(no output)`, then after a non-zero exit a blank line and
 /// `Command exited with code N`, which follows output ending with a line
 /// break by two blank lines. The exit needs the call's facts; without them
@@ -981,7 +981,7 @@ fn command_boxes_end_with_pis_exit_status_and_say_when_nothing_was_printed() {
         body
     };
 
-    let mut without_facts = chat.transcript(Appearance::pi());
+    let mut without_facts = chat.transcript(Appearance::full());
     let rows = text(&mut without_facts, 100);
     assert_eq!(
         body(&rows, " $ make check"),
@@ -990,7 +990,7 @@ fn command_boxes_end_with_pis_exit_status_and_say_when_nothing_was_printed() {
     assert_eq!(body(&rows, " $ test -f out.bin"), [" (no output)"]);
 
     facts(&mut chat);
-    let mut transcript = chat.transcript(Appearance::pi());
+    let mut transcript = chat.transcript(Appearance::full());
     let rows = text(&mut transcript, 100);
     assert_eq!(
         body(&rows, " $ make check"),
@@ -1027,11 +1027,11 @@ fn command_boxes_end_with_pis_exit_status_and_say_when_nothing_was_printed() {
     );
 }
 
-/// With every switch off the boxes are Pi 1.8's, which has no unknown
-/// outcome: the facts change nothing, so a call without a result is Pi's
+/// With every switch off the boxes are the full transcript's, which has no unknown
+/// outcome: the facts change nothing, so a call without a result is the
 /// pending box and no line follows a box.
 #[test]
-fn unknown_outcomes_are_pi_boxes_with_every_switch_off() {
+fn unknown_outcomes_are_full_boxes_with_every_switch_off() {
     let mut chat = Chat::default();
     chat.user("Go.")
         .assistant(vec![bash("t1", "make release")])
@@ -1054,18 +1054,18 @@ fn unknown_outcomes_are_pi_boxes_with_every_switch_off() {
         tool_error: Style::new().bg(Color::Red),
         ..TranscriptTheme::default()
     };
-    let mut pi = chat.transcript(Appearance::pi());
+    let mut full = chat.transcript(Appearance::full());
     let mut without_facts = Chat {
         nodes: chat.nodes.clone(),
         summaries: HashMap::new(),
     }
-    .transcript(Appearance::pi());
+    .transcript(Appearance::full());
     for ephemeral in [false, true] {
-        for transcript in [&mut pi, &mut without_facts] {
+        for transcript in [&mut full, &mut without_facts] {
             transcript.set_ephemeral(ephemeral);
             transcript.set_theme(theme);
         }
-        let rows = pi.rows(120).to_vec();
+        let rows = full.rows(120).to_vec();
         assert_eq!(rows, without_facts.rows(120));
         assert!(!rows.iter().any(|row| row.to_string().contains("Outcome")));
         let title = |command: &str| {
@@ -1262,8 +1262,8 @@ fn click(transcript: &mut Transcript, width: u16, on: &str) {
     );
 }
 
-/// TX-02 (D9): Ctrl+O opens every row into Pi's boxes at Pi's expanded
-/// level, a group under its row; reads stay at Pi's collapsed header while
+/// TX-02 (D9): Ctrl+O opens every row into full boxes at their expanded
+/// level, a group under its row; reads stay at their collapsed header while
 /// `reads` is on. A second Ctrl+O returns the rows exactly.
 #[test]
 fn ctrl_o_opens_rows_into_expanded_boxes_and_keeps_reads_at_their_header() {
@@ -1281,10 +1281,10 @@ fn ctrl_o_opens_rows_into_expanded_boxes_and_keeps_reads_at_their_header() {
     assert_eq!(rows[header + 5], " read src/calc.py");
     assert_eq!(rows[header + 6], " read README.md");
     assert!(!rows.iter().any(|row| row.contains("def mean")));
-    // A failed command is Pi's expanded error box, every line of it.
+    // A failed command is an expanded error box, every line of it.
     assert!(at(" $ python3 tests/run_tests.py").is_some());
     assert!(at(" [001] check 1").is_some() && at(" 56 checks, 4 failed").is_some());
-    // The edit and write are Pi's boxes; the write shows every line.
+    // The edit and write are full boxes; the write shows every line.
     assert!(at(" edit src/calc.py").is_some() && at(" write tests/test_edge.py").is_some());
     assert!(at(" Ran 1 command, read 2 files").is_some());
     assert!(
@@ -1296,7 +1296,7 @@ fn ctrl_o_opens_rows_into_expanded_boxes_and_keeps_reads_at_their_header() {
     transcript.set_visibility(false, false);
     assert_eq!(text(&mut transcript, 120), compact);
 
-    // With `reads` off, Ctrl+O shows a read's whole file, as Pi does.
+    // With `reads` off, Ctrl+O shows a read's whole file.
     let mut transcript = chat.transcript(Appearance {
         expand_tool_output: true,
         collapse: Collapse {
@@ -1308,23 +1308,23 @@ fn ctrl_o_opens_rows_into_expanded_boxes_and_keeps_reads_at_their_header() {
     let rows = text(&mut transcript, 120);
     assert!(rows.contains(&" def mean(values):".into()), "{rows:#?}");
 
-    // The Pi 1.8 preset's Ctrl+O is Pi's: every box expanded, no rows.
+    // The full preset's Ctrl+O expands every box and shows no rows.
     let mut transcript = chat.transcript(Appearance {
         expand_tool_output: true,
-        ..Appearance::pi()
+        ..Appearance::full()
     });
     let rows = text(&mut transcript, 120);
     assert!(rows.contains(&" def mean(values):".into()));
     assert!(!rows.iter().any(|row| row.starts_with(" Ran ")));
 }
 
-/// Tools without a Pi renderer of their own, web_fetch and MCP tools among
-/// them, show Pi's fallback at Pi's collapsed level: the first ten lines of
+/// Tools without a renderer of their own, web_fetch and MCP tools among
+/// them, show the fallback at the collapsed level: the first ten lines of
 /// their output and the more-lines hint. So does a web_fetch under Ctrl+O,
 /// which keeps it at that level while `reads` is on (D9), a group a click
-/// opens, and the `Pi 1.8` preset.
+/// opens, and the `full` preset.
 #[test]
-fn tools_without_a_pi_renderer_show_pis_ten_line_fallback_when_collapsed() {
+fn tools_without_a_renderer_show_the_ten_line_fallback_when_collapsed() {
     let lines = |name: &str| -> String {
         (1..=30)
             .map(|line| format!("{name} line {line}\n"))
@@ -1361,31 +1361,31 @@ fn tools_without_a_pi_renderer_show_pis_ten_line_fallback_when_collapsed() {
         assert_eq!(rows[at + 1..at + 12], expected[..], "{rows:#?}");
     };
 
-    // Ctrl+O: the fetch stays at Pi's collapsed level, the MCP call expands.
+    // Ctrl+O: the fetch stays at the collapsed level, the MCP call expands.
     let mut transcript = chat.transcript(Appearance::default());
     transcript.set_visibility(false, true);
     let rows = shown(&mut transcript, 120, "Look it up.");
     fallback(&rows, " web_fetch https://example.com/a", "page");
     assert!(rows.contains(&" mcp line 30".to_owned()), "{rows:#?}");
 
-    // A click opens the group into both boxes at Pi's collapsed level.
+    // A click opens the group into both boxes at the collapsed level.
     let mut transcript = chat.transcript(Appearance::default());
     click(&mut transcript, 120, "Fetched 1 page, called 1 tool");
     let rows = shown(&mut transcript, 120, "Look it up.");
     fallback(&rows, " web_fetch https://example.com/a", "page");
     fallback(&rows, " mcp__github__get_issue", "mcp");
 
-    // The Pi 1.8 preset draws both as Pi does.
-    let mut transcript = chat.transcript(Appearance::pi());
+    // The full preset draws both the same way.
+    let mut transcript = chat.transcript(Appearance::full());
     let rows = shown(&mut transcript, 120, "Look it up.");
     fallback(&rows, " web_fetch https://example.com/a", "page");
     fallback(&rows, " mcp__github__get_issue", "mcp");
     assert!(!rows.contains(&" mcp line 11".to_owned()), "{rows:#?}");
 }
 
-/// TX-03 (D10): a click shows one more level. A group row opens into Pi's
+/// TX-03 (D10): a click shows one more level. A group row opens into
 /// collapsed boxes under it, and a click on its row closes it again; a box
-/// in it toggles as Pi's does. A single call's row goes to its collapsed
+/// in it toggles as any box does. A single call's row goes to its collapsed
 /// box, then its expanded box, then back to the row; an edit's row toggles
 /// with its diff box. Ctrl+O clears every click.
 #[test]
@@ -1423,7 +1423,7 @@ fn a_click_shows_one_more_level_of_a_row() {
     let mut transcript = chat.transcript(Appearance::default());
     let compact = text(&mut transcript, 120);
 
-    // The group opens into Pi's collapsed boxes: the command's last lines
+    // The group opens into collapsed boxes: the command's last lines
     // and the reads' headers, no file line.
     click(&mut transcript, 120, "Ran 1 command, read 2 files");
     let rows = shown(&mut transcript, 120, "Ran 1 command, read 2 files");
@@ -1460,7 +1460,7 @@ fn a_click_shows_one_more_level_of_a_row() {
     click(&mut transcript, 120, "$ sleep 3");
     assert_eq!(text(&mut transcript, 120), compact);
 
-    // A failed command's row opens into Pi's collapsed error box: its last
+    // A failed command's row opens into a collapsed error box: its last
     // 10 lines.
     click(&mut transcript, 120, "Ran python3 tests/run_tests.py");
     let rows = shown(&mut transcript, 120, "$ python3 tests/run_tests.py");
@@ -1489,7 +1489,7 @@ fn a_click_shows_one_more_level_of_a_row() {
     assert!(transcript.overrides.is_empty());
 
     // Under Ctrl+O a click closes an open group, and opening it again by a
-    // click starts its boxes at Pi's collapsed level.
+    // click starts its boxes at the collapsed level.
     transcript.set_visibility(false, true);
     click(&mut transcript, 120, "Ran 1 command, read 2 files");
     let rows = shown(&mut transcript, 120, "Ran 1 command, read 2 files");
@@ -1507,7 +1507,7 @@ fn a_click_shows_one_more_level_of_a_row() {
 }
 
 /// Opening a group shows the hidden thinking it absorbed, between the boxes,
-/// as Pi draws each message; closing it absorbs the thinking again.
+/// as each message is drawn; closing it absorbs the thinking again.
 #[test]
 fn an_open_group_shows_the_thinking_it_absorbed() {
     let mut chat = Chat::default();
@@ -1667,7 +1667,7 @@ fn a_silent_failure_keeps_its_failure_line_at_every_width() {
 #[test]
 fn incremental_rows_equal_rows_drawn_from_scratch() {
     let chat = calc();
-    for appearance in [Appearance::default(), Appearance::pi()] {
+    for appearance in [Appearance::default(), Appearance::full()] {
         for width in [20, 80, 120, 200] {
             let mut incremental = Transcript::new();
             incremental.set_visibility(!appearance.hide_thinking, false);
@@ -1721,7 +1721,7 @@ fn pieces_past_the_row_limit_are_not_drawn() {
             .assistant(vec![thinking("Look."), bash(&id, "make")])
             .result(&id, &output, false);
     }
-    for appearance in [Appearance::default(), Appearance::pi()] {
+    for appearance in [Appearance::default(), Appearance::full()] {
         let appearance = Appearance {
             expand_tool_output: true,
             ..appearance
@@ -1929,9 +1929,9 @@ fn a_running_call_is_a_live_row_that_joins_the_row_above_when_it_settles() {
 }
 
 /// With the kind's switch off, under Ctrl+O, and once no run is live, a
-/// call that has not settled is Pi's pending box.
+/// call that has not settled is a pending box.
 #[test]
-fn a_running_call_is_pi_pending_box_when_its_switch_is_off_or_ctrl_o_is_on() {
+fn a_running_call_is_a_pending_box_when_its_switch_is_off_or_ctrl_o_is_on() {
     let chat = running();
     // The title, then the box's bottom padding.
     let pending = [" $ cargo test", ""];
@@ -1955,7 +1955,7 @@ fn a_running_call_is_pi_pending_box_when_its_switch_is_off_or_ctrl_o_is_on() {
     let rows = shown_live(&mut transcript, 80, "Thinking...", Duration::from_secs(3));
     assert_eq!(rows[rows.len() - 2..], pending, "{rows:#?}");
 
-    // Without a live run, the call is the pending box Pi draws for a call
+    // Without a live run, the call is the pending box drawn for a call
     // the history left unanswered.
     let mut transcript = chat.transcript(Appearance::default());
     let rows = shown(&mut transcript, 80, "Thinking...");
@@ -2092,12 +2092,12 @@ fn a_click_opens_a_live_row_into_its_pending_box() {
     assert!(rows.contains(&" read src/lib.rs".to_owned()), "{rows:#?}");
 }
 
-/// With the `changes` switch off, as in the `Pi 1.8` preset, a running
-/// write is Pi's pending box with Pi's preview of its content: the first
+/// With the `changes` switch off, as in the `full` preset, a running
+/// write is a pending box with a preview of its content: the first
 /// 10 lines without the empty ones at the end, then how many more of how
 /// many in all; expanded, every line (TX-06).
 #[test]
-fn a_pending_write_previews_its_content_as_pi_does() {
+fn a_pending_write_previews_its_content() {
     let content: String = (1..=25).map(|line| format!("line {line}\n")).collect();
     let mut chat = Chat::default();
     chat.user("Write the notes.").assistant(vec![call(
@@ -2105,7 +2105,7 @@ fn a_pending_write_previews_its_content_as_pi_does() {
         "write",
         serde_json::json!({ "path": "NOTES.md", "content": format!("{content}\n\n") }),
     )]);
-    let mut transcript = chat.transcript(Appearance::pi());
+    let mut transcript = chat.transcript(Appearance::full());
     transcript.set_live(true);
     let rows: Vec<String> = shown_live(&mut transcript, 80, "write NOTES.md", Duration::ZERO)
         .into_iter()

@@ -14,13 +14,13 @@ use std::{io::Write, path::PathBuf};
 pub enum MigrationAction {
     /// List the chats, settings files, and model directories available for import.
     Inventory(SourceArgs),
-    /// Stop Quip and restore the qwen-pi service recorded during cutover.
+    /// Stop Quip and restore the service of your previous setup recorded during cutover.
     Rollback,
-    /// Import one reviewed Pi v3 session while the destination daemon is stopped.
+    /// Import one reviewed version 3 session while the destination daemon is stopped.
     ImportSession {
         #[command(flatten)]
         source: SourceArgs,
-        /// A path from the inventory, relative to pi/sessions in the source runtime.
+        /// A path from the inventory, relative to the sessions folder in the source runtime.
         path: PathBuf,
         /// The session SHA-256 from the inventory.
         #[arg(long)]
@@ -59,7 +59,7 @@ pub enum MigrationAction {
         #[arg(long, default_value_t = 100)]
         limit: u32,
     },
-    /// Write an import revision's original Pi JSONL to standard output.
+    /// Write an import revision's original session JSONL to standard output.
     ExportOriginal {
         source_identity: String,
         revision: Revision,
@@ -68,10 +68,10 @@ pub enum MigrationAction {
 
 #[derive(Args)]
 pub struct SourceArgs {
-    /// Override the source qwen-pi runtime directory.
+    /// Override the runtime directory of your previous setup.
     #[arg(long)]
     source_runtime: Option<PathBuf>,
-    /// Override the source qwen-pi configuration directory.
+    /// Override the configuration directory of your previous setup.
     #[arg(long)]
     source_config: Option<PathBuf>,
 }

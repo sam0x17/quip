@@ -1,5 +1,5 @@
 use super::{
-    CapturedSession, InventoryError, LegacySource, SourceDigest, changed_source,
+    CapturedSession, FILE_PREFIX, InventoryError, LegacySource, SourceDigest, changed_source,
     import_destination, parse_capture,
 };
 use crate::{EnvironmentStore, RuntimeError, RuntimePaths, StateGuard, now_ms};
@@ -20,7 +20,7 @@ use std::{
 
 #[derive(Debug)]
 pub struct ImportSessionRequest<'a> {
-    /// Relative to the source runtime's pi/sessions directory.
+    /// Relative to `sessions` in the source runtime's [`super::AGENT_DIR`].
     pub path: &'a Path,
     /// Digest selected in the inventory.
     pub sha256: &'a str,
@@ -43,23 +43,25 @@ pub enum SessionImportError {
     Conversion(#[from] LegacyConversionError),
     #[error(transparent)]
     Io(#[from] io::Error),
-    #[error("could not serialize Pi compatibility findings: {0}")]
+    #[error("could not serialize session compatibility findings: {0}")]
     Findings(#[from] serde_json::Error),
-    #[error("saved Pi source exceeds the size limit or cannot be parsed as a Pi v3 session")]
+    #[error(
+        "saved session source exceeds the size limit or cannot be parsed as a version 3 session"
+    )]
     InvalidSavedSource,
     #[error("choose a lowercase SHA-256 digest from quip migration inventory")]
     InvalidDigest,
-    #[error("Quip state and config must be outside both qwen-pi source directories")]
+    #[error("Quip state and config must be outside both directories of your previous setup")]
     OverlappingSource,
     #[error("working directory must be an existing UTF-8 directory: {0:?}")]
     InvalidWorkingDirectory(PathBuf),
-    #[error("chat {0:?} and its SHA-256 must match a reviewed qwen-pi session")]
+    #[error("chat {0:?} and its SHA-256 must match a reviewed session from your previous setup")]
     UnreviewedChat(PathBuf),
     #[error("chat {0:?} already selects this source revision")]
     DuplicateChat(PathBuf),
     #[error("pending chat import has an invalid source, path, or position")]
     InvalidChatBatch,
-    #[error("the file is not a valid Pi v3 session{}", line.map_or(String::new(), |line| format!(" (line {line})")))]
+    #[error("the file is not a valid version 3 session{}", line.map_or(String::new(), |line| format!(" (line {line})")))]
     InvalidLegacyFile { line: Option<usize> },
 }
 
@@ -191,7 +193,7 @@ pub fn reconvert_imported_session(
 }
 
 /// Bind an imported chat to a directory and the environment of the invoking
-/// client. The source environment is never inferred from saved Pi history.
+/// client. The source environment is never inferred from saved session history.
 pub fn bind_imported_session(
     paths: &RuntimePaths,
     id: SessionId,
@@ -217,10 +219,10 @@ pub fn list_imported_branches(
     limit: u32,
 ) -> Result<Vec<LegacyImportBranch>, SessionImportError> {
     let guard = StateGuard::acquire(paths)?;
-    Ok(open_existing(&guard)?.pi_import_branches(source_identity, revision, after, limit)?)
+    Ok(open_existing(&guard)?.legacy_import_branches(source_identity, revision, after, limit)?)
 }
 
-/// Write the original Pi JSONL for one immutable import revision.
+/// Write the original session JSONL for one immutable import revision.
 pub fn write_imported_jsonl(
     paths: &RuntimePaths,
     source_identity: &str,
@@ -236,10 +238,10 @@ pub fn write_imported_jsonl(
     Ok(())
 }
 
-/// Convert one Pi v3 file that a client sent to the daemon. Its identity is
+/// Convert one version 3 session file that a client sent to the daemon. Its identity is
 /// the file digest: the same bytes always reach the same chat, and a changed
 /// file becomes another chat. `quip migration` remains the way to follow one
-/// qwen-pi session across revisions. Original bytes and attachments are stored
+/// session of the earlier install across revisions. Original bytes and attachments are stored
 /// in `blobs`; nothing in the file is executed.
 pub(crate) fn prepare_legacy_file(
     bytes: &[u8],
@@ -254,15 +256,16 @@ pub(crate) fn prepare_legacy_file(
     let text = std::str::from_utf8(bytes)
         .map_err(|_| SessionImportError::InvalidLegacyFile { line: None })?;
     // Parser errors can quote source text. Report only the location.
-    let session = LegacySession::parse_with_limits("pi-file", text, limits).map_err(|error| {
-        SessionImportError::InvalidLegacyFile {
-            line: match error {
-                quip_agent::context::ProjectionError::InvalidImport { line, .. } => Some(line),
-                _ => None,
-            },
-        }
-    })?;
-    let session = session.with_source_identity(format!("pi-file:{sha256}"));
+    let session =
+        LegacySession::parse_with_limits("unidentified", text, limits).map_err(|error| {
+            SessionImportError::InvalidLegacyFile {
+                line: match error {
+                    quip_agent::context::ProjectionError::InvalidImport { line, .. } => Some(line),
+                    _ => None,
+                },
+            }
+        })?;
+    let session = session.with_source_identity(format!("{FILE_PREFIX}{sha256}"));
     let prepared = prepare_incremental_legacy_import(
         &session,
         blobs,
@@ -374,7 +377,7 @@ mod tests {
             .import_legacy(&first_command, older, 1)
             .unwrap()
             .revision;
-        let alternate = store.pi_import_branches(identity, 1, None, 10).unwrap()[1].clone();
+        let alternate = store.legacy_import_branches(identity, 1, None, 10).unwrap()[1].clone();
         let chat = store.get_session(initial.session_id).unwrap();
         store
             .execute(
@@ -405,7 +408,7 @@ mod tests {
         let mut store = Store::open(paths.database()).unwrap();
         assert_eq!(store.get_legacy_import(identity, 1).unwrap(), initial);
         let active = store.get_session(chat.id).unwrap().active_branch;
-        let new_alternate = store.pi_import_branches(identity, 2, None, 10).unwrap()[1].clone();
+        let new_alternate = store.legacy_import_branches(identity, 2, None, 10).unwrap()[1].clone();
         assert_eq!(active, new_alternate.branch_id);
         assert_ne!(active, alternate.branch_id);
         assert_eq!(
@@ -417,7 +420,7 @@ mod tests {
         );
         assert_eq!(store.read_branch(active, None, 100).unwrap().len(), 1);
         assert_eq!(
-            store.pi_import_branches(identity, 1, None, 10).unwrap()[1],
+            store.legacy_import_branches(identity, 1, None, 10).unwrap()[1],
             alternate
         );
         let append = |branch_id| {

@@ -1,11 +1,12 @@
-//! Pi's `SYSTEM.md` and `APPEND_SYSTEM.md` prompt files.
+//! The `SYSTEM.md` and `APPEND_SYSTEM.md` prompt files.
 //!
-//! The global files come from the Quip config directory, then the Pi agent
+//! The global files come from the Quip config directory, then the compatible agent
 //! directory; the first candidate that exists and loads is the only one used.
 //! A project may add an `APPEND_SYSTEM.md`, read like any other project
 //! instruction file. A project `SYSTEM.md` is never used: it would replace
 //! Quip's product policy, so discovery reports it instead.
 use super::read_text;
+use quip_types::compat;
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -51,7 +52,7 @@ impl SystemPromptFiles {
         let globals: Vec<&Path> = std::iter::once(config).chain(compat_agent_dir).collect();
         // With the home directory as cwd, `<cwd>/.quip` is the config
         // directory. Its files are global and are not read twice.
-        let projects: Vec<PathBuf> = [cwd.join(".quip"), cwd.join(".pi")]
+        let projects: Vec<PathBuf> = [cwd.join(".quip"), cwd.join(compat::PROJECT_DIR)]
             .into_iter()
             .filter(|dir| !globals.iter().any(|global| same_directory(dir, global)))
             .collect();
@@ -59,8 +60,8 @@ impl SystemPromptFiles {
         files.system = files.first(globals.iter().map(|dir| dir.join("SYSTEM.md")));
         files.append = files.first(globals.iter().map(|dir| dir.join("APPEND_SYSTEM.md")));
         files.project_append = files.first(projects.iter().map(|dir| dir.join("APPEND_SYSTEM.md")));
-        // Any entry Pi's `existsSync` would find is reported, including a
-        // directory or another non-regular file that Pi would try to read.
+        // Any entry that `existsSync` would find is reported, including a
+        // directory or another non-regular file that a read would be tried on.
         for path in projects.iter().map(|dir| dir.join("SYSTEM.md")) {
             if fs::metadata(&path).is_ok() {
                 files.warn(&path, PROJECT_SYSTEM);

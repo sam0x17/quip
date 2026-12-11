@@ -64,7 +64,7 @@ pub struct SessionBinding {
     pub environment_revision: u64,
     pub environment_bound_at: TimestampMs,
     pub environment_source: EnvironmentSource,
-    /// Pi's "Continue in" choice: execution runs here while `cwd` stays the
+    /// The "Continue in" choice: execution runs here while `cwd` stays the
     /// stored identity, so the next attach asks again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd_override: Option<String>,

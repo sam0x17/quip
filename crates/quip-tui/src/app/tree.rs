@@ -623,7 +623,7 @@ impl App {
             },
         );
         if self.pending {
-            // Like Pi's `/tree`, the tree opens with `[ui].tree_filter_mode`.
+            // Like the upstream `/tree`, the tree opens with `[ui].tree_filter_mode`.
             // The fork selector lists user messages and has no filter.
             let filter = match mode {
                 Mode::Tree => self.preferences.ui.tree_filter_mode.into(),
@@ -646,7 +646,7 @@ impl App {
             && tree.next.is_none()
             && after.is_none()
             // A saved filter that hides every entry still opens the tree,
-            // as in Pi, where only an empty session closes it.
+            // as upstream does, where only an empty session closes it.
             && (tree.filter == Filter::Default || tree.entries.is_empty())
         {
             let message = if tree.mode == Mode::Fork {
@@ -655,7 +655,7 @@ impl App {
                 "No entries in session"
             };
             self.tree = None;
-            // Pi shows these with `showStatus`, so a repeated attempt updates
+            // Upstream shows these with `showStatus`, so a repeated attempt updates
             // the last status line instead of adding another.
             self.transcript.add_notice(message.into(), true);
         }
@@ -1057,7 +1057,7 @@ mod tests {
                 app.tree_page(empty, None);
                 assert!(app.tree.is_none());
             }
-            // Pi's `showStatus` updates its last status line in place.
+            // The upstream `showStatus` updates its last status line in place.
             let shown: Vec<String> = app
                 .transcript
                 .rows(100)

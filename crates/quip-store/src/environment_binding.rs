@@ -4,7 +4,7 @@
 //!
 //! A refresh replaces the snapshot and can move the stored directory. A
 //! directory override keeps the stored directory as the chat's identity, as
-//! Pi's "Continue in" does, so clients can ask again on the next attach. Both
+//! the "Continue in" choice does, so clients can ask again on the next attach. Both
 //! can carry agent descendants along: those that still share the previous
 //! snapshot are rebound, and those that work in the chat's own directory
 //! (research and shared workspaces) move with it. Worktree children keep

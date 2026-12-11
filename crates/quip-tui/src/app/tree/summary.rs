@@ -343,7 +343,7 @@ impl App {
     }
 }
 
-/// Pi's status indicator: a spinner in its role, then muted text.
+/// The upstream status indicator: a spinner in its role, then muted text.
 pub(in crate::app) fn progress_row(
     spinner: char,
     spinner_role: &str,

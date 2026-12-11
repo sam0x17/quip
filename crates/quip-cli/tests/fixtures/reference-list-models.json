@@ -1,7 +1,7 @@
 {
-  "generator": "oracle-list-models.mjs",
+  "generator": "reference-list-models.mjs",
   "source": {
-    "package": "@earendil-works/pi-coding-agent",
+    "package": "@earendil-works/<name>-coding-agent",
     "version": "1.8.0",
     "file": "dist/cli/list-models.js",
     "sha256": "ba0582acb959f52e79859993910ed44517d20b99384187da606b61336d1cc1b0"
@@ -1378,13 +1378,13 @@
       "name": "no models",
       "search": null,
       "models": [],
-      "output": "No models available. Use /login to log into a provider via OAuth or API key. See:\n  <pi>/docs/providers.md\n  <pi>/docs/models.md\n"
+      "output": "No models available. Use /login to log into a provider via OAuth or API key. See:\n  <agent>/docs/providers.md\n  <agent>/docs/models.md\n"
     },
     {
       "name": "no models and a search",
       "search": "qwen",
       "models": [],
-      "output": "No models available. Use /login to log into a provider via OAuth or API key. See:\n  <pi>/docs/providers.md\n  <pi>/docs/models.md\n"
+      "output": "No models available. Use /login to log into a provider via OAuth or API key. See:\n  <agent>/docs/providers.md\n  <agent>/docs/models.md\n"
     }
   ]
 }

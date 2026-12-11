@@ -184,8 +184,8 @@ fn the_selector_follows_the_thinking_selector_rows() {
         );
     }
     // The last row is each selector's hint. The thinking selector's is
-    // Pi's, which also names Ctrl+S to save the level as the default, in
-    // Pi's dim color; this one keeps its own hint, whose text is checked
+    // the upstream one, which also names Ctrl+S to save the level as the default, in
+    // the upstream dim color; this one keeps its own hint, whose text is checked
     // above, in the muted color of both selectors' context row.
     assert!(
         thinking_text[last].contains("to set as default"),
@@ -530,7 +530,7 @@ fn warnings(app: &mut App) -> Vec<Line<'static>> {
 
 /// T27: a root chat opened while the permissions are restricted shows one
 /// warning line. Under full permissions the screen is the one a client
-/// without settings draws, Pi's startup capture.
+/// without settings draws, the upstream startup capture.
 #[test]
 fn attaching_warns_once_only_while_restricted() {
     let mut app = attached();

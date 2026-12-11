@@ -1,4 +1,4 @@
-//! Pi's user-entered bash command card, shared by the live view and journal.
+//! The user-entered bash command card, shared by the live view and journal.
 
 use super::{MAX_NODE_BYTES, MAX_SCAN_BYTES, Rows, sanitize};
 use crate::palette::role;

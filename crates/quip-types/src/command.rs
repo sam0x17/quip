@@ -115,7 +115,7 @@ pub enum Command {
         descendants: bool,
     },
     /// Run a chat in another directory while its stored one stays its
-    /// identity, as Pi's "Continue in" does. Accepted only through the runtime.
+    /// identity, as the "Continue in" choice does. Accepted only through the runtime.
     SetSessionCwdOverride {
         session_id: SessionId,
         expected_revision: Revision,
@@ -148,7 +148,7 @@ pub enum Command {
         user_node_id: NodeId,
         message: Message,
         /// Cancel this paused or interrupted one-off run and start the turn
-        /// in its place, as Pi does after an abort. Refused until the store
+        /// in its place, as after an abort. Refused until the store
         /// implements it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         supersede: Option<RunLease>,

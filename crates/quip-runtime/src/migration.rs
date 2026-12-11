@@ -1,4 +1,4 @@
-//! Inventory and offline import of qwen-pi migration sources.
+//! Inventory and offline import of the earlier install's chats and settings.
 
 mod apply;
 mod batch;
@@ -33,6 +33,27 @@ use std::{
 
 const MAX_SETTINGS_FILE: usize = 8 * 1024 * 1024;
 
+// Names the earlier install wrote, and identities that journals keep. Inventory
+// and import read them as they are, and nothing shows them.
+/// The earlier install's runtime directory, under the home directory.
+const RUNTIME_DIR: &str = ".local/share/qwen-pi";
+/// The earlier install's configuration directory, under the home directory.
+const CONFIG_DIR: &str = ".qwen-pi";
+/// The variables the earlier launcher read for its runtime directory, in order.
+pub(crate) const RUNTIME_VARS: [&str; 3] =
+    ["QWEN_PI_HOME", "QWEN4_HARNESS_HOME", "HARNESS_RUNTIME_DIR"];
+/// The variable the earlier launcher read for its configuration directory.
+const CONFIG_VAR: &str = "QWEN_PI_CONFIG_HOME";
+/// The runtime directory's agent folder, which holds `sessions` and
+/// `settings.json`.
+pub const AGENT_DIR: &str = "pi";
+/// The start of a reviewed session's source identity.
+pub(crate) const SOURCE_PREFIX: &str = "qwen-pi:";
+/// Hashed first into a reviewed session's source identity.
+const SOURCE_DOMAIN: &[u8] = b"strapon:qwen-pi-source:v1\0";
+/// The start of the source identity of a session file that a client sent.
+pub(crate) const FILE_PREFIX: &str = "pi-file:";
+
 /// Location hints. Inventory follows a source root alias once, then opens
 /// each session directory and file relative to that pinned root.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -54,7 +75,7 @@ pub struct LegacySource {
 pub struct InventoryLimits {
     pub max_directory_entries: usize,
     pub max_total_bytes: usize,
-    pub pi: LegacyImportLimits,
+    pub session: LegacyImportLimits,
 }
 
 impl Default for InventoryLimits {
@@ -62,7 +83,7 @@ impl Default for InventoryLimits {
         Self {
             max_directory_entries: 32_768,
             max_total_bytes: 1024 * 1024 * 1024,
-            pi: LegacyImportLimits::default(),
+            session: LegacyImportLimits::default(),
         }
     }
 }
@@ -71,7 +92,7 @@ impl Default for InventoryLimits {
 pub struct ImportInventory {
     #[serde(serialize_with = "serialize_path")]
     pub runtime: PathBuf,
-    /// Relative paths are rooted at `runtime/pi/sessions`.
+    /// Relative paths are rooted at `sessions` in the runtime's [`AGENT_DIR`].
     pub sessions: Vec<SessionSource>,
     pub rejected_sessions: Vec<RejectedSession>,
     /// Equal digests are aliases. A collision with distinct digests needs an
@@ -125,8 +146,20 @@ pub struct SettingsSource {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SettingsSourceKind {
-    QwenPi,
-    Pi,
+    /// The earlier launcher's `settings.toml`.
+    Launcher,
+    /// The earlier agent's `settings.json`, in the runtime's [`AGENT_DIR`].
+    Agent,
+}
+
+impl SettingsSourceKind {
+    /// The settings file of this kind.
+    pub fn file_name(self) -> &'static str {
+        match self {
+            Self::Launcher => "settings.toml",
+            Self::Agent => "settings.json",
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -157,7 +190,7 @@ pub enum SourceProblem {
     TotalByteLimit,
     #[error("source file is not UTF-8")]
     InvalidUtf8,
-    #[error("source file is not a supported Pi session")]
+    #[error("source file is not a supported version 3 session")]
     InvalidSession { line: Option<usize> },
     #[error("source session ID is invalid")]
     InvalidIdentity,
@@ -171,7 +204,7 @@ pub enum InventoryError {
         #[source]
         error: io::Error,
     },
-    #[error("invalid relative Pi session path {0:?}")]
+    #[error("invalid relative session path {0:?}")]
     InvalidSessionPath(PathBuf),
     #[error("could not capture migration source {path:?}: {problem}")]
     Source {
@@ -182,27 +215,27 @@ pub enum InventoryError {
 }
 
 impl LegacySource {
-    /// Read the same location overrides as the qwen-pi launcher. Explicit
+    /// Read the same location overrides as the earlier launcher. Explicit
     /// arguments take precedence over environment overrides.
     pub fn from_environment(runtime: Option<&Path>, config: Option<&Path>) -> io::Result<Self> {
         let home = env::var_os("HOME")
             .map(PathBuf::from)
             .filter(|path| path.is_absolute());
         let runtime = runtime.map(Path::to_owned).or_else(|| {
-            ["QWEN_PI_HOME", "QWEN4_HARNESS_HOME", "HARNESS_RUNTIME_DIR"]
+            RUNTIME_VARS
                 .into_iter()
                 .filter_map(env::var_os)
                 .find(|value| !value.is_empty())
                 .map(PathBuf::from)
         });
         let config = config.map(Path::to_owned).or_else(|| {
-            env::var_os("QWEN_PI_CONFIG_HOME")
+            env::var_os(CONFIG_VAR)
                 .filter(|value| !value.is_empty())
                 .map(PathBuf::from)
         });
         Ok(Self {
-            runtime: resolve_hint(runtime, home.as_deref(), ".local/share/qwen-pi")?,
-            config: resolve_hint(config, home.as_deref(), ".qwen-pi")?,
+            runtime: resolve_hint(runtime, home.as_deref(), RUNTIME_DIR)?,
+            config: resolve_hint(config, home.as_deref(), CONFIG_DIR)?,
         })
     }
 
@@ -219,10 +252,10 @@ impl LegacySource {
             models: Vec::new(),
         };
         if let Some(root) = optional_root(&report.runtime)?
-            && let Some(pi) = optional_directory(&root, "pi", &report.runtime)?
+            && let Some(agent) = optional_directory(&root, AGENT_DIR, &report.runtime)?
         {
-            let legacy_path = report.runtime.join("pi");
-            if let Some(sessions) = optional_directory(&pi, "sessions", &legacy_path)? {
+            let legacy_path = report.runtime.join(AGENT_DIR);
+            if let Some(sessions) = optional_directory(&agent, "sessions", &legacy_path)? {
                 let sessions_path = legacy_path.join("sessions");
                 for (name, kind) in access(
                     &sessions_path,
@@ -245,7 +278,7 @@ impl LegacySource {
                                         &directory,
                                         Path::new(&name).join(file),
                                         kind,
-                                        limits.pi,
+                                        limits.session,
                                         &mut remaining_bytes,
                                     )?;
                                 }
@@ -256,7 +289,7 @@ impl LegacySource {
                             &sessions,
                             PathBuf::from(name),
                             kind,
-                            limits.pi,
+                            limits.session,
                             &mut remaining_bytes,
                         )?,
                         _ => {}
@@ -264,10 +297,10 @@ impl LegacySource {
                 }
             }
             if let Some(settings) = inventory_settings(
-                &pi,
+                &agent,
                 &legacy_path,
                 "settings.json",
-                SettingsSourceKind::Pi,
+                SettingsSourceKind::Agent,
                 &mut remaining_bytes,
             )? {
                 report.settings.push(settings);
@@ -280,7 +313,7 @@ impl LegacySource {
                     &directory,
                     &config,
                     "settings.toml",
-                    SettingsSourceKind::QwenPi,
+                    SettingsSourceKind::Launcher,
                     &mut remaining_bytes,
                 )? {
                     report.settings.push(settings);
@@ -312,17 +345,19 @@ impl LegacySource {
 
     fn capture_settings(&self, reviewed: &SettingsSource) -> Result<Vec<u8>, InventoryError> {
         let (parent, name, directory) = match reviewed.kind {
-            SettingsSourceKind::QwenPi => {
+            SettingsSourceKind::Launcher => {
                 let config = canonicalize(&self.config)?;
                 let directory = access(&config, source_fs::open_root(&config))?;
                 (config, "settings.toml", directory)
             }
-            SettingsSourceKind::Pi => {
+            SettingsSourceKind::Agent => {
                 let runtime = canonicalize(&self.runtime)?;
                 let root = access(&runtime, source_fs::open_root(&runtime))?;
-                let parent = runtime.join("pi");
-                let directory =
-                    access(&parent, source_fs::open_directory(&root, OsStr::new("pi")))?;
+                let parent = runtime.join(AGENT_DIR);
+                let directory = access(
+                    &parent,
+                    source_fs::open_directory(&root, OsStr::new(AGENT_DIR)),
+                )?;
                 (parent, "settings.json", directory)
             }
         };
@@ -392,14 +427,14 @@ impl LegacySource {
             .ok_or_else(|| InventoryError::InvalidSessionPath(path.to_owned()))?;
         let runtime = canonicalize(&self.runtime)?;
         let root = access(&runtime, source_fs::open_root(&runtime))?;
-        let pi = access(
-            &runtime.join("pi"),
-            source_fs::open_directory(&root, OsStr::new("pi")),
+        let agent = access(
+            &runtime.join(AGENT_DIR),
+            source_fs::open_directory(&root, OsStr::new(AGENT_DIR)),
         )?;
-        let sessions_path = runtime.join("pi/sessions");
+        let sessions_path = runtime.join(AGENT_DIR).join("sessions");
         let mut directory = access(
             &sessions_path,
-            source_fs::open_directory(&pi, OsStr::new("sessions")),
+            source_fs::open_directory(&agent, OsStr::new("sessions")),
         )?;
         if let Some(child) = child {
             directory = access(
@@ -593,27 +628,28 @@ fn parse_capture(
     limits: LegacyImportLimits,
 ) -> Result<CapturedSession, SourceProblem> {
     let input = std::str::from_utf8(bytes).map_err(|_| SourceProblem::InvalidUtf8)?;
-    let session = LegacySession::parse_with_limits("qwen-pi", input, limits).map_err(|error| {
-        // Parser failures can include source text. The inventory exposes only
-        // the location and error category.
-        let line = match error {
-            ProjectionError::InvalidImport { line, .. } => Some(line),
-            _ => None,
-        };
-        SourceProblem::InvalidSession { line }
-    })?;
+    let session =
+        LegacySession::parse_with_limits("unidentified", input, limits).map_err(|error| {
+            // Parser failures can include source text. The inventory exposes only
+            // the location and error category.
+            let line = match error {
+                ProjectionError::InvalidImport { line, .. } => Some(line),
+                _ => None,
+            };
+            SourceProblem::InvalidSession { line }
+        })?;
     let id = session.header()["id"]
         .as_str()
-        .expect("Pi parser requires a string ID");
+        .expect("the session parser requires a string ID");
     if id.len() > 256 || id.chars().any(char::is_control) {
         return Err(SourceProblem::InvalidIdentity);
     }
     let mut identity = Sha256::new();
-    identity.update(b"strapon:qwen-pi-source:v1\0");
+    identity.update(SOURCE_DOMAIN);
     identity.update(root.as_os_str().as_bytes());
     identity.update(b"\0");
     identity.update(id.as_bytes());
-    let source_identity = format!("qwen-pi:{}", digest_hex(&identity.finalize()));
+    let source_identity = format!("{SOURCE_PREFIX}{}", digest_hex(&identity.finalize()));
     let mut issue_counts = BTreeMap::new();
     for issue in session.import_issues() {
         *issue_counts.entry(issue.kind).or_insert(0) += 1;
@@ -843,7 +879,7 @@ mod tests {
             &pinned,
             &config,
             "settings.toml",
-            SettingsSourceKind::QwenPi,
+            SettingsSourceKind::Launcher,
             &mut limit,
         )
         .unwrap()

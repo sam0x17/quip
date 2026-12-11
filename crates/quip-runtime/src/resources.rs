@@ -8,7 +8,7 @@ use crate::{
     preparation,
 };
 use quip_tools::{native::Cancellation, resources::ProjectResources};
-use quip_types::*;
+use quip_types::{compat, *};
 use std::{
     ffi::{OsStr, OsString},
     path::{Path, PathBuf},
@@ -69,8 +69,9 @@ impl SessionResources {
                 Err(SettingsError::Missing) => Vec::new(),
                 Err(error) => return Err(error.to_string()),
             };
-            let resources = ProjectResources::load(cwd, &paths.config, roots.pi.as_deref(), &extra)
-                .map_err(|e| e.to_string())?;
+            let resources =
+                ProjectResources::load(cwd, &paths.config, roots.agent.as_deref(), &extra)
+                    .map_err(|e| e.to_string())?;
             match input {
                 Some(input) => resources
                     .expand(&input)
@@ -86,7 +87,7 @@ impl SessionResources {
 }
 
 pub(crate) struct ResourceRoots {
-    pi: Option<PathBuf>,
+    agent: Option<PathBuf>,
     home: Option<PathBuf>,
 }
 
@@ -100,10 +101,15 @@ impl ResourceRoots {
                 .filter(|v| !v.is_empty())
         };
         let home = get("HOME").map(PathBuf::from);
-        let mut roots = Self { pi: None, home };
-        roots.pi = get("PI_CODING_AGENT_DIR")
+        let mut roots = Self { agent: None, home };
+        roots.agent = get(compat::AGENT_DIR_VAR)
             .map(|path| roots.expand(Path::new(path)))
-            .or_else(|| roots.home.as_ref().map(|home| home.join(".pi/agent")));
+            .or_else(|| {
+                roots
+                    .home
+                    .as_ref()
+                    .map(|home| home.join(compat::HOME_AGENT_DIR))
+            });
         roots
     }
 
@@ -119,7 +125,7 @@ impl ResourceRoots {
 
     /// The system prompt files and project instructions for one execution.
     pub fn prompt_resources(&self, cwd: &Path, config: &Path) -> Result<ProjectResources, String> {
-        ProjectResources::load_instructions(cwd, config, self.pi.as_deref())
+        ProjectResources::load_instructions(cwd, config, self.agent.as_deref())
             .map_err(|e| e.to_string())
     }
 }

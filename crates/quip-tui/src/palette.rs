@@ -16,7 +16,7 @@ use std::{
 };
 
 pub(crate) type Rgb = [u8; 3];
-/// One style per Pi theme token, indexed by [`role_index`]. Slot 0 is unused.
+/// One style per theme token, indexed by [`role_index`]. Slot 0 is unused.
 pub(crate) type StyleTable = [Style; ROLE_COUNT];
 pub(crate) const ROLE_COUNT: usize = system::ROLE_COUNT;
 
@@ -32,13 +32,13 @@ const ALL_REPLIES: u32 = (1 << 18) - 1;
 pub(crate) struct ActiveStyles {
     /// A theme file's styles. When present, every role comes from it.
     table: Option<Arc<StyleTable>>,
-    /// Pi's system theme, once the terminal has reported its background.
+    /// The system theme, once the terminal has reported its background.
     system: Option<system::Styles>,
     logo: [Style; 2],
 }
 
 impl ActiveStyles {
-    /// Pi's generated `system` theme for the terminal's reports. Before the terminal reports
+    /// The generated `system` theme for the terminal's reports. Before the terminal reports
     /// its background, each role uses its ANSI fallback.
     pub(crate) fn system(reports: &Reports, truecolor: bool) -> Self {
         Self {
@@ -157,7 +157,7 @@ pub(crate) fn with_styles<R>(styles: ActiveStyles, draw: impl FnOnce() -> R) -> 
     draw()
 }
 
-/// The style of a Pi theme token: the active theme's, else the system theme's, else its ANSI
+/// The style of a theme token: the active theme's, else the system theme's, else its ANSI
 /// fallback.
 pub(crate) fn role(name: &str) -> Style {
     let Some(index) = system::index(name) else {
@@ -167,7 +167,7 @@ pub(crate) fn role(name: &str) -> Style {
         .unwrap_or_else(|| system::fallback(index))
 }
 
-/// The slot of a Pi theme token in a [`StyleTable`].
+/// The slot of a theme token in a [`StyleTable`].
 pub(crate) fn role_index(name: &str) -> Option<usize> {
     system::index(name)
 }
@@ -185,7 +185,7 @@ pub(crate) enum TestPalette {
     /// Solved from the color replies of the PTY harness's terminal: a dark
     /// background, xterm's 16 colors and truecolor.
     Dark,
-    /// A terminal that answers no color query: Pi's ANSI fallback.
+    /// A terminal that answers no color query: the ANSI fallback.
     Fallback,
 }
 
@@ -291,9 +291,9 @@ pub(crate) fn editor_border(thinking: &str) -> Style {
     })
 }
 
-/// Pi's `detectTerminalTheme`: the reported background decides, classified as the system theme
+/// The upstream `detectTerminalTheme`: the reported background decides, classified as the system theme
 /// classifies it. Without one, `COLORFGBG` decides, then dark. Quip never asks for the
-/// terminal's own light or dark report (DEC mode 2031), so that step of Pi's never applies.
+/// terminal's own light or dark report (DEC mode 2031), so that upstream step never applies.
 // The theme controller resolves `light/dark` settings with it once a theme can be selected.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn detect_appearance(reports: &Reports, colorfgbg: Option<&str>) -> Appearance {
@@ -328,7 +328,7 @@ impl Reports {
         Some(1 << bit)
     }
 
-    /// These replies over `previous`, as Pi's `applyTerminalColors` merges them: a reported
+    /// These replies over `previous`, as the upstream `applyTerminalColors` merges them: a reported
     /// foreground or background replaces the previous one, and the palette is one field that
     /// replaces the previous palette only when all 16 colors were reported.
     fn over(&self, previous: &Self) -> Self {
@@ -415,7 +415,7 @@ impl Probe {
     }
 
     /// Ask again, keeping the previous foreground or background when the terminal does not report
-    /// it this time, and the previous palette unless it reports all 16 colors, as Pi's
+    /// it this time, and the previous palette unless it reports all 16 colors, as the upstream
     /// `applyTerminalColors` does. With no reply the reports stay as they were.
     // `/reload` re-queries the terminal once it reloads themes.
     #[allow(dead_code)]
@@ -453,7 +453,7 @@ impl Probe {
         }
     }
 
-    /// Whether the terminal renders 24-bit color, by Pi's environment checks.
+    /// Whether the terminal renders 24-bit color, by the upstream environment checks.
     pub(crate) fn truecolor(&self) -> bool {
         self.truecolor
     }
@@ -642,7 +642,7 @@ fn supports_truecolor() -> bool {
         .any(|name| std::env::var_os(name).is_some())
 }
 
-/// Pi's `rgbToAnsi256` when the terminal lacks truecolor.
+/// The upstream `rgbToAnsi256` when the terminal lacks truecolor.
 pub(crate) fn display_color(rgb: Rgb, truecolor: bool) -> Color {
     if truecolor {
         let [r, g, b] = rgb;
@@ -689,7 +689,7 @@ pub(crate) fn display_color(rgb: Rgb, truecolor: bool) -> Color {
     )
 }
 
-/// Terminal reports for tests, from the terminals Pi's system theme tests use.
+/// Terminal reports for tests, from the terminals the upstream system theme tests use.
 #[cfg(test)]
 pub(crate) mod fixtures {
     use super::*;
@@ -731,7 +731,7 @@ pub(crate) mod fixtures {
     }
 
     /// A theme file that gives every token its own palette index, so each token's use can be
-    /// told apart, unlike in Pi's themes, where several tokens share a color.
+    /// told apart, unlike in the upstream themes, where several tokens share a color.
     pub(crate) fn distinct() -> ActiveStyles {
         use crate::theme::tokens::{Slot, TOKENS};
         let mut table = [Style::default(); ROLE_COUNT];
@@ -803,8 +803,8 @@ mod tests {
     }
 
     #[test]
-    fn colors_match_pi_system_theme_for_dark_light_and_relaxed_surfaces() {
-        // These values come from Pi 1.8.0 generateSystemThemeColors.
+    fn colors_match_upstream_system_theme_for_dark_light_and_relaxed_surfaces() {
+        // These values come from upstream 1.8.0 generateSystemThemeColors.
         let dark = system::solve(&fixtures::dark(), true).unwrap();
         assert_style(&dark, "accent", Some([228, 91, 226]), None);
         assert_style(&dark, "thinkingHigh", Some([213, 29, 212]), None);
@@ -938,7 +938,7 @@ mod tests {
 
     #[test]
     fn a_partial_palette_reply_keeps_the_previous_palette_whole() {
-        // Pi's applyTerminalColors takes the palette as one field, which a query reports only
+        // The upstream applyTerminalColors takes the palette as one field, which a query reports only
         // once all 16 colors arrive.
         let dark = fixtures::dark();
         let mut replies = fixtures::reports(None, Some([243; 3]));

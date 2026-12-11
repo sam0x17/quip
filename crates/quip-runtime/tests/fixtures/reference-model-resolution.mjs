@@ -1,14 +1,18 @@
-// Regenerates oracle-model-resolution.json from an installed Pi 1.8 package:
-//   HOME="$(mktemp -d)" PI_CODING_AGENT_DIR="$HOME" LANG=en_US.UTF-8 \
-//     node oracle-model-resolution.mjs <pi-coding-agent directory> > oracle-model-resolution.json
+// Regenerates reference-model-resolution.json from an installed upstream 1.8 coding agent package:
+//   HOME="$(mktemp -d)" LANG=en_US.UTF-8 \
+//     node reference-model-resolution.mjs <coding agent directory> > reference-model-resolution.json
 // The catalog is synthetic, every provider counts as authenticated (Quip has
-// no unusable models), and nothing reads Pi's configuration or a network.
+// no unusable models), and nothing reads the agent's configuration or a network.
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 
+for (const name of Object.keys(process.env)) if (name.endsWith("_CODING_AGENT_DIR")) delete process.env[name];
 const root = process.argv[2];
+// The agent package's name, with the first word of its name written as `<name>`.
+const [scope, agentBase] = JSON.parse(readFileSync(join(root, "package.json"), "utf8")).name.split("/");
+const agentPackage = `${scope}/<name>-${agentBase.slice(agentBase.indexOf("-") + 1)}`;
 const source = join(root, "dist/core/model-resolver.js");
 const { resolveCliModel, resolveModelReference } = await import(pathToFileURL(source).href);
 
@@ -164,8 +168,8 @@ for (const a of collation) for (const b of collation) comparisons.push(Math.sign
 const sha256 = (path) => createHash("sha256").update(readFileSync(path)).digest("hex");
 const version = JSON.parse(readFileSync(join(root, "package.json"), "utf8")).version;
 console.log(JSON.stringify({
-  generator: "oracle-model-resolution.mjs",
-  source: { package: "@earendil-works/pi-coding-agent", version, file: "dist/core/model-resolver.js", sha256: sha256(source) },
+  generator: "reference-model-resolution.mjs",
+  source: { package: agentPackage, version, file: "dist/core/model-resolver.js", sha256: sha256(source) },
   node: process.version,
   icu: process.versions.icu,
   collator_locale: Intl.Collator().resolvedOptions().locale,

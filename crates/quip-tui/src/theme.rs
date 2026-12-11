@@ -1,5 +1,5 @@
-//! Pi-compatible color themes: Pi's built-in `dark` and `light` themes as data, a reader for Pi's
-//! theme JSON schema, and Pi's theme settings (see the crate's UPSTREAM-LICENSE).
+//! Upstream-compatible color themes: the upstream built-in `dark` and `light` themes as data, a reader for the upstream
+//! theme JSON schema, and the upstream theme settings (see the crate's UPSTREAM-LICENSE).
 //!
 //! Themes belong to the client. Nothing here crosses IPC or reaches the daemon.
 
@@ -23,7 +23,7 @@ pub(crate) enum Appearance {
     Light,
 }
 
-/// The two built-in theme files, copied verbatim from Pi 1.8.0 (see `theme/builtin/README`).
+/// The two built-in theme files, copied from upstream 1.8.0 (see `theme/builtin/README`).
 /// `system` is generated from the terminal's colors and has no file.
 pub(crate) const BUILTINS: [(&str, &str); 2] = [
     ("dark", include_str!("theme/builtin/dark.json")),

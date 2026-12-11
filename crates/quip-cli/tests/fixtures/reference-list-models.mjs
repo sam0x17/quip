@@ -1,16 +1,20 @@
-// Regenerates oracle-list-models.json from an installed Pi 1.8 package:
-//   HOME="$(mktemp -d)" PI_CODING_AGENT_DIR="$HOME" LANG=en_US.UTF-8 \
-//     node oracle-list-models.mjs <pi-coding-agent directory> > oracle-list-models.json
+// Regenerates reference-list-models.json from an installed upstream 1.8 coding agent package:
+//   HOME="$(mktemp -d)" LANG=en_US.UTF-8 \
+//     node reference-list-models.mjs <coding agent directory> > reference-list-models.json
 // The catalogs are synthetic and every model counts as available, so nothing
-// reads Pi's configuration, credentials or a network. Pi's own listModels
-// prints each table; console.log is captured as it would format it.
+// reads the agent's configuration, credentials or a network. The upstream
+// listModels prints each table; console.log is captured as it would format it.
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { format } from "node:util";
 
+for (const name of Object.keys(process.env)) if (name.endsWith("_CODING_AGENT_DIR")) delete process.env[name];
 const root = process.argv[2];
+// The agent package's name, with the first word of its name written as `<name>`.
+const [scope, agentBase] = JSON.parse(readFileSync(join(root, "package.json"), "utf8")).name.split("/");
+const agentPackage = `${scope}/<name>-${agentBase.slice(agentBase.indexOf("-") + 1)}`;
 const source = join(root, "dist/cli/list-models.js");
 const { listModels } = await import(pathToFileURL(source).href);
 
@@ -60,9 +64,9 @@ const output = async (models, search) => {
   } finally {
     console.log = log;
   }
-  // Pi's login help names its installed documentation; the package
+  // The upstream login help names its installed documentation; the package
   // directory is not recorded.
-  return lines.map((line) => `${line.replaceAll(root, "<pi>")}\n`).join("");
+  return lines.map((line) => `${line.replaceAll(root, "<agent>")}\n`).join("");
 };
 
 const sha256 = (path) => createHash("sha256").update(readFileSync(path)).digest("hex");
@@ -79,8 +83,8 @@ for (const [name, models, search] of cases) {
   });
 }
 console.log(JSON.stringify({
-  generator: "oracle-list-models.mjs",
-  source: { package: "@earendil-works/pi-coding-agent", version, file: "dist/cli/list-models.js", sha256: sha256(source) },
+  generator: "reference-list-models.mjs",
+  source: { package: agentPackage, version, file: "dist/cli/list-models.js", sha256: sha256(source) },
   node: process.version,
   icu: process.versions.icu,
   cases: results,

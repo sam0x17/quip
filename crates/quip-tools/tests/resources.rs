@@ -1,6 +1,7 @@
 #![cfg(feature = "native")]
 
 use quip_tools::resources::{MAX_SYSTEM_FILE_BYTES, ProjectResources};
+use quip_types::compat;
 use std::{
     fs,
     os::unix::fs::symlink,
@@ -11,28 +12,28 @@ struct Fixture {
     _root: tempfile::TempDir,
     project: PathBuf,
     config: PathBuf,
-    pi: PathBuf,
+    agent: PathBuf,
 }
 
 impl Fixture {
     fn new() -> Self {
         let root = tempfile::tempdir_in("/tmp").unwrap();
         let config = root.path().join("quip home");
-        let pi = root.path().join("pi agent");
+        let agent = root.path().join("compatible agent");
         let project = root.path().join("project 🦀");
-        for dir in [&config, &pi, &project] {
+        for dir in [&config, &agent, &project] {
             fs::create_dir_all(dir).unwrap();
         }
         Self {
             _root: root,
             project,
             config,
-            pi,
+            agent,
         }
     }
 
     fn load(&self, cwd: &Path, extra: &[PathBuf]) -> ProjectResources {
-        ProjectResources::load(cwd, &self.config, Some(&self.pi), extra).unwrap()
+        ProjectResources::load(cwd, &self.config, Some(&self.agent), extra).unwrap()
     }
 }
 
@@ -45,7 +46,7 @@ fn put(path: PathBuf, contents: &str) -> PathBuf {
 #[test]
 fn global_and_ancestor_instructions_are_ordered_and_do_not_include_templates() {
     let f = Fixture::new();
-    let pi = put(f.pi.join("CLAUDE.md"), "pi instructions");
+    let agent = put(f.agent.join("CLAUDE.md"), "agent instructions");
     let quip = put(f.config.join("AGENTS.md"), "quip instructions");
     let project = put(
         f.project.join("AGENTS.override.md"),
@@ -64,10 +65,10 @@ fn global_and_ancestor_instructions_are_ordered_and_do_not_include_templates() {
     assert!(
         inventory
             .instructions
-            .ends_with(&[pi, quip, project, child].map(|p| p.to_str().unwrap().to_owned()))
+            .ends_with(&[agent, quip, project, child].map(|p| p.to_str().unwrap().to_owned()))
     );
     let prompt = resources.instruction_prompt();
-    assert!(prompt.find("pi instructions").unwrap() < prompt.find("quip instructions").unwrap());
+    assert!(prompt.find("agent instructions").unwrap() < prompt.find("quip instructions").unwrap());
     assert!(
         prompt.find("specific instructions").unwrap()
             < prompt.find("working directory instructions").unwrap()
@@ -97,14 +98,16 @@ fn project_templates_precede_global_templates_and_cli_paths_fill_missing_names()
         "---\r\ndescription: Code review\r\nargument-hint: '[file]'\r\n---\r\nReview $1: ${@:2}!",
     );
     for loser in [
-        f.project.join(".pi/prompts/review.md"),
+        f.project
+            .join(compat::PROJECT_DIR)
+            .join("prompts/review.md"),
         f.config.join("prompts/review.md"),
-        f.pi.join("prompts/review.md"),
+        f.agent.join("prompts/review.md"),
         extras.join("review.md"),
     ] {
         put(loser, "wrong body");
     }
-    let global = put(f.pi.join("prompts/global.md"), "global body");
+    let global = put(f.agent.join("prompts/global.md"), "global body");
     put(f.config.join("prompts/nested/missing.md"), "nested");
     put(f.config.join("prompts/.hidden.md"), "hidden");
     put(f.config.join("prompts/ignored.md"), "ignored");
@@ -114,7 +117,11 @@ fn project_templates_precede_global_templates_and_cli_paths_fill_missing_names()
         "explicit directory includes dotfiles",
     );
     let explicit = put(f.project.join("one file.md"), "explicit file");
-    symlink(&global, f.project.join(".pi/prompts/link.md")).unwrap();
+    symlink(
+        &global,
+        f.project.join(compat::PROJECT_DIR).join("prompts/link.md"),
+    )
+    .unwrap();
     let resources = f.load(&f.project, &[PathBuf::from("other prompts"), explicit]);
     let inventory = resources.manifest();
     let info = inventory
@@ -265,19 +272,19 @@ fn text(path: &Path) -> String {
 fn system_files_use_the_first_global_candidate_and_list_before_project_instructions() {
     let f = Fixture::new();
     let system = put(f.config.join("SYSTEM.md"), "\u{feff}quip system");
-    put(f.pi.join("SYSTEM.md"), "pi system loses");
-    let append = put(f.pi.join("APPEND_SYSTEM.md"), "pi append");
+    put(f.agent.join("SYSTEM.md"), "agent system loses");
+    let append = put(f.agent.join("APPEND_SYSTEM.md"), "agent append");
     let project_append = put(f.project.join(".quip/APPEND_SYSTEM.md"), "project append");
     put(
-        f.project.join(".pi/APPEND_SYSTEM.md"),
-        "pi project append loses",
+        f.project.join(compat::PROJECT_DIR).join("APPEND_SYSTEM.md"),
+        "agent project append loses",
     );
-    let compat_rules = put(f.pi.join("CLAUDE.md"), "pi rules");
+    let compat_rules = put(f.agent.join("CLAUDE.md"), "agent rules");
     let rules = put(f.project.join("AGENTS.md"), "project rules");
     let resources = f.load(&f.project, &[]);
     assert_eq!(resources.system_prompt(), Some("quip system"));
-    assert_eq!(resources.append_prompt(), Some("pi append"));
-    // Pi's [Context] order: SYSTEM.md, the global addendum, then the project files.
+    assert_eq!(resources.append_prompt(), Some("agent append"));
+    // The [Context] order: SYSTEM.md, the global addendum, then the project files.
     assert_eq!(
         listed(&resources),
         [&system, &append, &project_append, &compat_rules, &rules].map(|path| text(path))
@@ -290,21 +297,21 @@ fn system_files_use_the_first_global_candidate_and_list_before_project_instructi
         )),
         "{prompt}"
     );
-    assert!(prompt.find("pi rules").unwrap() < prompt.find("project rules").unwrap());
-    for excluded in ["quip system", "pi append", "loses", "\u{feff}"] {
+    assert!(prompt.find("agent rules").unwrap() < prompt.find("project rules").unwrap());
+    for excluded in ["quip system", "agent append", "loses", "\u{feff}"] {
         assert!(!prompt.contains(excluded), "{excluded}");
     }
     assert!(resources.manifest().diagnostics.is_empty());
 
-    // The Pi agent directory supplies a file Quip's config directory lacks.
+    // The compatible agent directory supplies a file Quip's config directory lacks.
     fs::remove_file(&system).unwrap();
     fs::remove_file(&project_append).unwrap();
     let resources = f.load(&f.project, &[]);
-    assert_eq!(resources.system_prompt(), Some("pi system loses"));
+    assert_eq!(resources.system_prompt(), Some("agent system loses"));
     assert!(
         resources
             .instruction_prompt()
-            .contains("pi project append loses")
+            .contains("agent project append loses")
     );
 }
 
@@ -315,23 +322,26 @@ fn unusable_system_files_fall_through_to_the_next_candidate_with_diagnostics() {
         f.config.join("SYSTEM.md"),
         &"x".repeat(MAX_SYSTEM_FILE_BYTES + 1),
     );
-    put(f.pi.join("SYSTEM.md"), &"y".repeat(MAX_SYSTEM_FILE_BYTES));
+    put(
+        f.agent.join("SYSTEM.md"),
+        &"y".repeat(MAX_SYSTEM_FILE_BYTES),
+    );
     let binary = f.config.join("APPEND_SYSTEM.md");
     fs::write(&binary, b"not \xff UTF-8").unwrap();
-    put(f.pi.join("APPEND_SYSTEM.md"), "pi append");
+    put(f.agent.join("APPEND_SYSTEM.md"), "agent append");
     let nul = put(f.project.join(".quip/APPEND_SYSTEM.md"), "nul\0byte");
     put(
-        f.project.join(".pi/APPEND_SYSTEM.md"),
+        f.project.join(compat::PROJECT_DIR).join("APPEND_SYSTEM.md"),
         "fallback project append",
     );
-    let directory = f.project.join(".pi/SYSTEM.md");
+    let directory = f.project.join(compat::PROJECT_DIR).join("SYSTEM.md");
     fs::create_dir_all(&directory).unwrap();
     let resources = f.load(&f.project, &[]);
     assert_eq!(
         resources.system_prompt(),
         Some("y".repeat(MAX_SYSTEM_FILE_BYTES).as_str())
     );
-    assert_eq!(resources.append_prompt(), Some("pi append"));
+    assert_eq!(resources.append_prompt(), Some("agent append"));
     assert!(
         resources
             .instruction_prompt()
@@ -348,7 +358,7 @@ fn unusable_system_files_fall_through_to_the_next_candidate_with_diagnostics() {
             "{diagnostics:?}"
         );
     }
-    // Pi's `existsSync` finds a directory, so it is reported like a file.
+    // `existsSync` finds a directory, so it is reported like a file.
     assert!(
         diagnostics.contains(&format!(
             "{}: a project SYSTEM.md is not used; put project guidance in AGENTS.md or APPEND_SYSTEM.md",
@@ -358,7 +368,7 @@ fn unusable_system_files_fall_through_to_the_next_candidate_with_diagnostics() {
     );
     assert_eq!(diagnostics.len(), 4, "{diagnostics:?}");
 
-    // A dangling link does not exist for Pi either, so it is not reported.
+    // A dangling link does not exist for `existsSync` either, so it is not reported.
     fs::remove_dir(&directory).unwrap();
     symlink(f.project.join("missing"), &directory).unwrap();
     let diagnostics = f.load(&f.project, &[]).manifest().diagnostics;
@@ -375,14 +385,17 @@ fn unusable_system_files_fall_through_to_the_next_candidate_with_diagnostics() {
 fn a_project_system_file_is_reported_and_never_used() {
     let f = Fixture::new();
     let quip = put(f.project.join(".quip/SYSTEM.md"), "project quip system");
-    let pi = put(f.project.join(".pi/SYSTEM.md"), "project pi system");
+    let agent = put(
+        f.project.join(compat::PROJECT_DIR).join("SYSTEM.md"),
+        "project agent system",
+    );
     let resources = f.load(&f.project, &[]);
     assert_eq!(resources.system_prompt(), None);
     assert!(listed(&resources).is_empty());
     assert!(!resources.instruction_prompt().contains("project"));
     assert_eq!(
         resources.manifest().diagnostics,
-        [&quip, &pi].map(|path| format!(
+        [&quip, &agent].map(|path| format!(
             "{}: a project SYSTEM.md is not used; put project guidance in AGENTS.md or APPEND_SYSTEM.md",
             path.display()
         ))
@@ -393,13 +406,13 @@ fn a_project_system_file_is_reported_and_never_used() {
 fn blank_system_files_contribute_nothing_but_still_shadow_later_candidates() {
     let f = Fixture::new();
     let system = put(f.config.join("SYSTEM.md"), " \n\t\n");
-    put(f.pi.join("SYSTEM.md"), "pi system is shadowed");
+    put(f.agent.join("SYSTEM.md"), "agent system is shadowed");
     let append = put(f.config.join("APPEND_SYSTEM.md"), "");
-    put(f.pi.join("APPEND_SYSTEM.md"), "pi append is shadowed");
+    put(f.agent.join("APPEND_SYSTEM.md"), "agent append is shadowed");
     let project_append = put(f.project.join(".quip/APPEND_SYSTEM.md"), "\n");
     put(
-        f.project.join(".pi/APPEND_SYSTEM.md"),
-        "pi project append is shadowed",
+        f.project.join(compat::PROJECT_DIR).join("APPEND_SYSTEM.md"),
+        "agent project append is shadowed",
     );
     let resources = f.load(&f.project, &[]);
     assert_eq!(resources.system_prompt(), None);
@@ -416,13 +429,17 @@ fn home_as_the_working_directory_reads_its_quip_files_once_as_global_files() {
     let root = tempfile::tempdir_in("/tmp").unwrap();
     let home = fs::canonicalize(root.path()).unwrap();
     let config = home.join(".quip");
-    let pi = home.join(".pi/agent");
-    fs::create_dir_all(&pi).unwrap();
+    let agent = home.join(compat::HOME_AGENT_DIR);
+    fs::create_dir_all(&agent).unwrap();
     let system = put(config.join("SYSTEM.md"), "home system");
     let append = put(config.join("APPEND_SYSTEM.md"), "home append");
-    // Pi reads `<cwd>/.pi/APPEND_SYSTEM.md` as the project file, apart from its agent directory.
-    let project_append = put(home.join(".pi/APPEND_SYSTEM.md"), "home project append");
-    let resources = ProjectResources::load(&home, &config, Some(&pi), &[]).unwrap();
+    // The project's `APPEND_SYSTEM.md` in the compatible project directory is the
+    // project file, apart from the agent directory.
+    let project_append = put(
+        home.join(compat::PROJECT_DIR).join("APPEND_SYSTEM.md"),
+        "home project append",
+    );
+    let resources = ProjectResources::load(&home, &config, Some(&agent), &[]).unwrap();
     assert_eq!(resources.system_prompt(), Some("home system"));
     assert_eq!(resources.append_prompt(), Some("home append"));
     assert_eq!(
@@ -434,8 +451,9 @@ fn home_as_the_working_directory_reads_its_quip_files_once_as_global_files() {
     assert!(!prompt.contains("home append\n"));
     assert!(resources.manifest().diagnostics.is_empty());
 
-    // The same holds when the Pi agent directory is `<cwd>/.pi`.
-    let resources = ProjectResources::load(&home, &config, Some(&home.join(".pi")), &[]).unwrap();
+    // The same holds when the agent directory is the compatible project directory.
+    let resources =
+        ProjectResources::load(&home, &config, Some(&home.join(compat::PROJECT_DIR)), &[]).unwrap();
     assert_eq!(resources.append_prompt(), Some("home append"));
     assert_eq!(resources.instruction_prompt(), "");
     assert_eq!(

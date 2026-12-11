@@ -588,10 +588,10 @@ impl Editor {
     }
 
     /// [`Editor::display`] for a caller that keeps one more column after
-    /// `width` for the cursor, as Pi's editor keeps its right padding or a
+    /// `width` for the cursor, as the upstream editor keeps its right padding or a
     /// reserved last column. A cursor at the end of a line that exactly
     /// fills `width` stands in that column, at `width`, instead of opening
-    /// a row, and the arrow keys treat it as on that row, as Pi's
+    /// a row, and the arrow keys treat it as on that row, as the upstream
     /// `layoutText` and visual line map do.
     pub fn display_with_cursor_column(&self, width: u16, height: u16) -> EditorView {
         self.view(width, height, true)
@@ -1061,12 +1061,12 @@ mod tests {
     #[test]
     fn typed_word_undo_and_yank_preserve_grapheme_boundaries() {
         let mut editor = Editor::new();
-        for ch in "pi café\u{301}".chars() {
+        for ch in "qu café\u{301}".chars() {
             editor.type_character(ch).unwrap();
         }
-        assert_eq!(editor.text(), "pi café\u{301}");
+        assert_eq!(editor.text(), "qu café\u{301}");
         editor.undo();
-        assert_eq!(editor.text(), "pi");
+        assert_eq!(editor.text(), "qu");
         editor.undo();
         assert!(editor.is_empty());
 
@@ -1307,7 +1307,7 @@ mod tests {
         let mut editor = Editor::new();
         editor.set_text("abcdefgh").unwrap();
         editor.display_with_cursor_column(4, 3);
-        // As in Pi, a row that continues on the next one takes at most its
+        // As upstream does, a row that continues on the next one takes at most its
         // last character's column.
         editor.navigate_up(editor.layout_width());
         assert_eq!(editor.cursor, 3);

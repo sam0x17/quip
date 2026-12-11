@@ -142,7 +142,7 @@ pub(crate) enum Action {
     /// that records a directory missing here waits for [`Action::CommitImport`].
     Import {
         path: PathBuf,
-        /// The path as typed, which Pi repeats in its messages.
+        /// The path as typed, which upstream repeats in its messages.
         display: String,
     },
     /// Create the chat for the staged import in the current directory.
@@ -333,9 +333,9 @@ pub(crate) enum Update {
         draft: Option<String>,
     },
     Status(String),
-    /// An export or import finished; Pi reports this as a status line.
+    /// An export or import finished; upstream reports this as a status line.
     Transferred(String),
-    /// An export or import failed; Pi reports this as an error line.
+    /// An export or import failed; upstream reports this as an error line.
     TransferFailed(String),
     /// A verified import records a working directory that does not exist
     /// here. The worker keeps it staged until the user chooses.
@@ -353,10 +353,10 @@ pub(crate) enum Update {
     /// A chat about to be shown has no directory to run in. It is shown
     /// only after the user's choice.
     DirectoryMissing(Box<DirectoryQuestion>),
-    /// Pi's status line after the chat a choice opened is shown.
+    /// The upstream status line after the chat a choice opened is shown.
     StatusNotice(String),
     /// No choice could be made. In a chat the message is the status; at
-    /// launch the client exits 1 and prints it in red, as Pi does.
+    /// launch the client exits 1 and prints it in red, as upstream does.
     DirectoryFailed {
         message: String,
         startup: bool,
@@ -618,7 +618,7 @@ struct Worker {
     directory: directory::State,
 }
 
-/// The directory Pi offers for an import whose recorded one is missing.
+/// The directory upstream offers for an import whose recorded one is missing.
 fn current_directory() -> PathBuf {
     std::env::current_dir()
         .map(|cwd| cwd.canonicalize().unwrap_or(cwd))
@@ -1020,7 +1020,7 @@ impl Worker {
                 }
                 .await;
                 self.emit(match exported {
-                    // Pi prints an HTML destination as given and a JSONL one resolved.
+                    // Upstream prints an HTML destination as given and a JSONL one resolved.
                     Ok(exported) => Update::Transferred(format!(
                         "Session exported to: {}",
                         match format {
@@ -1854,7 +1854,7 @@ impl Worker {
             self.emit(Update::Status(warning.into())).await;
         }
         if let Some(error) = setup_error {
-            // As in Pi, the launch message goes only to the model the flags
+            // As upstream does, the launch message goes only to the model the flags
             // chose. When they did not apply, it waits in the editor.
             match self
                 .deferred_prompt

@@ -27,7 +27,7 @@ pub enum SessionExportFormat {
 }
 
 impl SessionExportFormat {
-    /// Pi selects JSONL only for a destination ending in `.jsonl` (exact case);
+    /// Selects JSONL only for a destination ending in `.jsonl` (exact case);
     /// anything else is HTML.
     pub fn for_path(path: &std::path::Path) -> Self {
         if path

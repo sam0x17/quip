@@ -407,15 +407,15 @@ async fn reimporting_a_deleted_chats_file_returns_it_still_deleted() {
 }
 
 #[tokio::test]
-async fn pi_sessions_import_once_and_invalid_files_create_nothing() {
+async fn legacy_sessions_import_once_and_invalid_files_create_nothing() {
     let fixture = Fixture::new();
     let (daemon, mut client) = fixture.start().await;
-    let pi = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../fixtures/legacy-sessions/branches-v3.input.jsonl");
+    let legacy = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/baseline/branches-v3.input.jsonl");
     let receipt = bounded(import_session(
         &mut client,
         &fixture.paths,
-        &pi,
+        &legacy,
         Some(&fixture.work()),
     ))
     .await
@@ -441,7 +441,7 @@ async fn pi_sessions_import_once_and_invalid_files_create_nothing() {
             })
     )));
     assert!(!format!("{payloads:?}").contains("Base fixture instructions."));
-    let again = bounded(import_session(&mut client, &fixture.paths, &pi, None))
+    let again = bounded(import_session(&mut client, &fixture.paths, &legacy, None))
         .await
         .unwrap();
     assert!(!again.applied);
@@ -450,12 +450,18 @@ async fn pi_sessions_import_once_and_invalid_files_create_nothing() {
         &mut client,
         receipt.session.id,
         SessionExportFormat::Jsonl,
-        &fixture.directory.path().join("pi.jsonl"),
+        &fixture.directory.path().join("legacy.jsonl"),
     ))
     .await
     .unwrap();
     let text = fs::read_to_string(&exported.path).unwrap();
-    assert!(text.contains("\"type\":\"legacy_revision\""));
+    // The export carries the import's revision record, the one record type
+    // whose name ends so.
+    assert!(text.lines().any(|line| {
+        serde_json::from_str::<serde_json::Value>(line).unwrap()["type"]
+            .as_str()
+            .is_some_and(|kind| kind.ends_with("_revision"))
+    }));
 
     let before = sessions(&mut client).await;
     let bogus = fixture.directory.path().join("bogus.jsonl");
@@ -501,11 +507,11 @@ async fn a_new_import_whose_snapshot_disappeared_is_refused_before_it_commits() 
     ))
     .await
     .unwrap();
-    let pi = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../fixtures/legacy-sessions/branches-v3.input.jsonl");
+    let legacy = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/baseline/branches-v3.input.jsonl");
     let work = fixture.work();
     let store = EnvironmentStore::open(&fixture.paths.state).unwrap();
-    for source in [&native, &pi] {
+    for source in [&native, &legacy] {
         let before = sessions(&mut client).await;
         let gone = store
             .save([(OsString::from("PATH"), OsString::from("/bin"))])
@@ -560,7 +566,7 @@ async fn no_staged_files(fixture: &Fixture) {
 }
 
 #[tokio::test]
-async fn staged_imports_wait_for_a_directory_and_report_missing_files_like_pi() {
+async fn staged_imports_wait_for_a_directory_and_report_missing_files() {
     let fixture = Fixture::new();
     let (daemon, mut client) = fixture.start().await;
     let missing = fixture.directory.path().join("absent.jsonl");
@@ -570,13 +576,13 @@ async fn staged_imports_wait_for_a_directory_and_report_missing_files_like_pi() 
         "{failed:?}"
     );
 
-    // The Pi fixture records a directory that does not exist here. The
+    // The session fixture records a directory that does not exist here. The
     // verified file stays staged until the client commits or disconnects.
-    let pi = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../fixtures/legacy-sessions/branches-v3.input.jsonl");
+    let legacy = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/baseline/branches-v3.input.jsonl");
     let before = sessions(&mut client).await;
     let mut staging = bounded(Client::connect(&fixture.paths)).await.unwrap();
-    let preview = bounded(stage_import(&mut staging, &pi)).await.unwrap();
+    let preview = bounded(stage_import(&mut staging, &legacy)).await.unwrap();
     assert_eq!(preview.format, SessionImportFormat::LegacyV3);
     assert_eq!(
         missing_import_directory(&preview),
@@ -587,7 +593,7 @@ async fn staged_imports_wait_for_a_directory_and_report_missing_files_like_pi() 
     no_staged_files(&fixture).await;
     assert_eq!(sessions(&mut client).await, before);
 
-    let preview = bounded(stage_import(&mut client, &pi)).await.unwrap();
+    let preview = bounded(stage_import(&mut client, &legacy)).await.unwrap();
     let receipt = bounded(commit_import(
         &mut client,
         &fixture.paths,
@@ -600,7 +606,7 @@ async fn staged_imports_wait_for_a_directory_and_report_missing_files_like_pi() 
     assert_eq!(receipt.session.cwd, fixture.work().to_str().unwrap());
 
     // A repeated file names its chat and needs no directory.
-    let preview = bounded(stage_import(&mut client, &pi)).await.unwrap();
+    let preview = bounded(stage_import(&mut client, &legacy)).await.unwrap();
     assert_eq!(preview.existing, Some(receipt.session.id));
     assert_eq!(missing_import_directory(&preview), None);
     let again = bounded(commit_import(&mut client, &fixture.paths, &preview, None))
@@ -666,12 +672,12 @@ async fn offline_render_names_the_recorded_session() {
 }
 
 #[test]
-fn offline_render_accepts_quip_exports_and_pi_sessions() {
+fn offline_render_accepts_quip_exports_and_legacy_sessions() {
     let directory = tempfile::tempdir().unwrap();
-    let pi = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../fixtures/legacy-sessions/branches-v3.input.jsonl");
-    let output = directory.path().join("pi.html");
-    let exported = render_session_file(&pi, &output).unwrap();
+    let legacy = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/baseline/branches-v3.input.jsonl");
+    let output = directory.path().join("legacy.html");
+    let exported = render_session_file(&legacy, &output).unwrap();
     assert_eq!(exported.path, output);
     let page = fs::read_to_string(&exported.path).unwrap();
     assert!(page.starts_with("<!DOCTYPE html>"));

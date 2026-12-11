@@ -1,5 +1,5 @@
-//! Pi's named keybinding actions (`KEYBINDINGS` in `core/keybindings.js`, with pi-tui's
-//! `TUI_KEYBINDINGS`), in Pi's order, followed by the actions only Quip has.
+//! The upstream named keybinding actions (`KEYBINDINGS` in `core/keybindings.js`, with the upstream TUI's
+//! `TUI_KEYBINDINGS`), in upstream order, followed by the actions only Quip has.
 
 use std::{ffi::OsString, sync::OnceLock};
 
@@ -7,15 +7,15 @@ use std::{ffi::OsString, sync::OnceLock};
 /// the conflict surfaces (`keymap/conflicts.rs`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Context {
-    /// The multi-line editor (pi-tui `Editor`).
+    /// The multi-line editor (upstream TUI `Editor`).
     Editor,
-    /// Line input shared by the editor and single-line fields (pi-tui `Input`).
+    /// Line input shared by the editor and single-line fields (upstream TUI `Input`).
     Input,
-    /// Selection lists, menus and dialogs (pi-tui `SelectList`).
+    /// Selection lists, menus and dialogs (upstream TUI `SelectList`).
     Select,
-    /// The fullscreen transcript viewport (pi-tui `tui-alt-screen.js`).
+    /// The fullscreen transcript viewport (upstream TUI `tui-alt-screen.js`).
     AltScreen,
-    /// The chat's own actions (Pi's custom editor and `onAction` handlers).
+    /// The chat's own actions (the upstream custom editor and `onAction` handlers).
     App,
     /// The resume picker.
     SessionPicker,
@@ -35,7 +35,7 @@ pub(crate) enum Context {
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Defaults {
     All(&'static [&'static str]),
-    /// Pi picks different keys on macOS, and on WSL, where it uses its Windows keys.
+    /// Upstream picks different keys on macOS, and on WSL, where it uses its Windows keys.
     Platform {
         unix: &'static [&'static str],
         darwin: &'static [&'static str],
@@ -63,13 +63,13 @@ pub(crate) struct ActionInfo {
     pub context: Context,
 }
 
-/// What Pi's key handling depends on besides the keys themselves. Detected once from the
+/// What the upstream key handling depends on besides the keys themselves. Detected once from the
 /// environment, and passed explicitly so tests can choose it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Platform {
-    /// macOS: Pi lists `alt` before `ctrl` in two tree bindings and shows `alt` as `option`.
+    /// macOS: upstream lists `alt` before `ctrl` in two tree bindings and shows `alt` as `option`.
     pub darwin: bool,
-    /// Windows Subsystem for Linux, where Pi 1.8.0 uses its Windows default keys because those
+    /// Windows Subsystem for Linux, where upstream 1.8.0 uses its Windows default keys because those
     /// terminals intercept Ctrl+Shift+F and Ctrl+Shift+Up/Down.
     pub wsl: bool,
     /// A Windows Terminal session outside SSH, where a legacy 0x08 byte is Ctrl+Backspace rather
@@ -90,7 +90,7 @@ impl Platform {
         })
     }
 
-    /// Pi's `isWSL` and `isWindowsTerminalSession`: a variable counts when it is set and
+    /// The upstream `isWSL` and `isWindowsTerminalSession`: a variable counts when it is set and
     /// non-empty. WSL shells set one of the WSL variables; services and some terminals reveal it
     /// only in the kernel release.
     pub(crate) fn from_environment(
@@ -127,7 +127,7 @@ macro_rules! actions {
         }
 
         impl Action {
-            /// Every action: Pi's in Pi's order, then Quip's.
+            /// Every action: the upstream ones in upstream order, then Quip's.
             pub(crate) const ALL: &'static [Action] = &[$(Action::$variant,)*];
         }
 
@@ -144,7 +144,7 @@ const fn all(keys: &'static [&'static str]) -> Defaults {
     Defaults::All(keys)
 }
 
-/// Pi's Windows keys apply on WSL; macOS and Linux share the rest.
+/// The upstream Windows keys apply on WSL; macOS and Linux share the rest.
 const fn windows(unix: &'static [&'static str], wsl: &'static [&'static str]) -> Defaults {
     Defaults::Platform {
         unix,
@@ -153,7 +153,7 @@ const fn windows(unix: &'static [&'static str], wsl: &'static [&'static str]) ->
     }
 }
 
-/// Pi lists `alt` first on macOS.
+/// Upstream lists `alt` first on macOS.
 const fn mac(unix: &'static [&'static str], darwin: &'static [&'static str]) -> Defaults {
     Defaults::Platform {
         unix,
@@ -253,16 +253,16 @@ actions! {
     AppTreeFilterAll "app.tree.filter.all" TreeFilter all(&["ctrl+a"]), "Tree filter: show all entries";
     AppTreeFilterCycleForward "app.tree.filter.cycleForward" TreeFilter all(&["ctrl+o"]), "Tree filter: cycle forward";
     AppTreeFilterCycleBackward "app.tree.filter.cycleBackward" TreeFilter all(&["shift+ctrl+o"]), "Tree filter: cycle backward";
-    // Quip's own actions. Pi 1.8 binds none of these keys in its app and editor tables.
+    // Quip's own actions. Upstream 1.8 binds none of these keys in its app and editor tables.
     AppAgentsFocus "app.agents.focus" App all(&["down"]), "Focus the agents panel";
     AppItemsInspect "app.items.inspect" App all(&["alt+o"]), "Inspect transcript items";
     AppAgentsApproval "app.agents.approval" App all(&["alt+a"]), "Review a waiting approval";
 }
 
-/// The number of Pi's actions, which come first in [`Action::ALL`].
+/// The number of upstream actions, which come first in [`Action::ALL`].
 pub(crate) const UPSTREAM_ACTIONS: usize = 90;
 
-/// Pi's `KEYBINDING_NAME_MIGRATIONS`: names that Pi's keybinding files used before action IDs.
+/// The upstream `KEYBINDING_NAME_MIGRATIONS`: names that upstream keybinding files used before action IDs.
 /// A file may still use them; when it also names the action's ID, the ID wins.
 pub(crate) const LEGACY_NAMES: &[(&str, Action)] = &[
     ("cursorUp", Action::TuiEditorCursorUp),
@@ -365,7 +365,7 @@ impl Action {
         self.info().defaults.keys(platform)
     }
 
-    /// Whether Pi has this action. Quip's own actions follow Pi's.
+    /// Whether upstream has this action. Quip's own actions follow the upstream ones.
     pub(crate) fn is_upstream(self) -> bool {
         self.index() < UPSTREAM_ACTIONS
     }
@@ -411,7 +411,7 @@ mod tests {
     }
 
     #[test]
-    fn platform_detection_follows_pi() {
+    fn platform_detection_follows_upstream() {
         let env = |pairs: &'static [(&'static str, &'static str)]| {
             move |name: &str| {
                 pairs

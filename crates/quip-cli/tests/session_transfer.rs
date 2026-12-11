@@ -160,13 +160,13 @@ fn session_export_and_import_round_trip_without_environment_values() {
 }
 
 #[test]
-fn top_level_export_renders_session_files_like_pi() {
+fn top_level_export_renders_version_3_session_files() {
     let fixture = Fixture::new();
     let work = fixture.work();
-    let pi = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../fixtures/legacy-sessions/branches-v3.input.jsonl");
-    std::fs::copy(&pi, work.join("branches.jsonl")).unwrap();
-    // Pi prints the destination as given; the default is relative.
+    let legacy = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/baseline/branches-v3.input.jsonl");
+    std::fs::copy(&legacy, work.join("branches.jsonl")).unwrap();
+    // The destination prints as given; the default is relative.
     let output = fixture.run(&["--export", "branches.jsonl"]);
     assert!(output.status.success(), "{output:?}");
     assert_eq!(
@@ -184,7 +184,7 @@ fn top_level_export_renders_session_files_like_pi() {
     );
     assert!(work.join("named.html").exists());
 
-    // `~/` and `file://` expand as in Pi, against a private home directory.
+    // `~/` and `file://` expand against a private home directory.
     let home = fixture.root.path().join("home");
     std::fs::create_dir(&home).unwrap();
     let input = format!(

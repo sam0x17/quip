@@ -33,7 +33,7 @@ fn read(layout: &Layout) -> ServiceResult<Option<Cutover>> {
         && (record.version != 1 || record.service_id != layout.identity.service_id)
     {
         return Err(ServiceError::Ownership(
-            "qwen-pi cutover belongs to a different service".into(),
+            "the takeover of your previous setup belongs to a different service".into(),
         ));
     }
     Ok(record)
@@ -46,7 +46,7 @@ pub(super) fn is_rolling_back(layout: &Layout) -> ServiceResult<bool> {
 pub(super) fn require_no_rollback(layout: &Layout) -> ServiceResult<()> {
     if is_rolling_back(layout)? {
         return Err(ServiceError::Degraded(
-            "rerun quip migration rollback to finish restoring qwen-pi".into(),
+            "rerun quip migration rollback to finish restoring your previous setup".into(),
         ));
     }
     Ok(())
@@ -61,7 +61,7 @@ impl ServiceManager {
         self.verify_cutover(layout).await?;
         if was_rolled_back(layout)? && saved_legacy_port(layout)? {
             return Err(ServiceError::Invalid(
-                "qwen-pi has been restored. Run quip setup to configure a separate port, or use --cutover to take over the legacy service again".into(),
+                "your previous setup has been restored. Run quip setup to configure a separate port, or use --cutover to take over the legacy service again".into(),
             ));
         }
         Ok(())
@@ -79,7 +79,7 @@ impl ServiceManager {
         };
         match cutover.phase {
             Phase::RollingBack => Err(ServiceError::Degraded(
-                "rerun quip migration rollback to finish restoring qwen-pi".into(),
+                "rerun quip migration rollback to finish restoring your previous setup".into(),
             )),
             Phase::RolledBack => Ok(false),
             Phase::Active => {
@@ -87,7 +87,7 @@ impl ServiceManager {
                     && !cutover.legacy.is_same_source(source)?
                 {
                     return Err(ServiceError::Invalid(
-                        "roll back the current qwen-pi cutover before selecting another source"
+                        "roll back the current takeover of your previous setup before selecting another source"
                             .into(),
                     ));
                 }
@@ -108,7 +108,7 @@ impl ServiceManager {
             && (current.phase != Phase::Active || &current.legacy != legacy)
         {
             return Err(ServiceError::Ownership(
-                "a different qwen-pi cutover is already recorded".into(),
+                "a different takeover of your previous setup is already recorded".into(),
             ));
         }
         ownership::save_cutover(
@@ -131,7 +131,7 @@ impl ServiceManager {
             Some(current) if current.phase == Phase::Active && &current.legacy == legacy => true,
             Some(current) if current.phase != Phase::RolledBack => {
                 return Err(ServiceError::Ownership(
-                    "setup recovery found a different qwen-pi cutover".into(),
+                    "setup recovery found a different takeover of your previous setup".into(),
                 ));
             }
             _ => false,
@@ -143,7 +143,7 @@ impl ServiceManager {
         Ok(())
     }
 
-    /// Restore the recorded qwen-pi service. Keep Quip's journal, settings, and
+    /// Restore the recorded service of the earlier install. Keep Quip's journal, settings, and
     /// executable registrations available and inhibit its daemon.
     pub async fn rollback_legacy_cutover(&self) -> ServiceResult<MigrationRollbackReport> {
         let layout = ownership::paths(&self.spec, false)?;
@@ -152,7 +152,9 @@ impl ServiceManager {
         setup::require_no_setup(&layout)?;
         chat_import::require_no_chat_import(&layout)?;
         let mut cutover = read(&layout)?.ok_or_else(|| {
-            ServiceError::Invalid("no qwen-pi service cutover was recorded".into())
+            ServiceError::Invalid(
+                "no takeover of your previous setup's service was recorded".into(),
+            )
         })?;
         if cutover.phase != Phase::RolledBack {
             let _source_lock = cutover.legacy.lock(&layout)?;

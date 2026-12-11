@@ -1,5 +1,5 @@
 //! The fuzzy matcher and thinking-level clamp against outputs captured from
-//! Pi 1.8. The fixtures' generators sit next to them and name the source
+//! the upstream 1.8 code. The fixtures' generators sit next to them and name the source
 //! files and hashes they ran.
 
 use quip_types::{
@@ -36,9 +36,9 @@ struct FilterCase {
 }
 
 #[test]
-fn fuzzy_scores_are_bit_identical_to_pi() {
+fn fuzzy_scores_are_bit_identical_to_the_oracle() {
     let fixture: FuzzyFixture =
-        serde_json::from_str(include_str!("fixtures/oracle-fuzzy.json")).unwrap();
+        serde_json::from_str(include_str!("fixtures/reference-fuzzy.json")).unwrap();
     assert_eq!(fixture.source.version, "1.8.0");
     assert!(fixture.matches.len() > 40);
     for case in &fixture.matches {
@@ -47,7 +47,7 @@ fn fuzzy_scores_are_bit_identical_to_pi() {
         assert_eq!(
             (found.matches, found.score.to_bits()),
             (case.matches, bits),
-            "{:?} in {:?}: Quip scored {} where Pi scored {}",
+            "{:?} in {:?}: Quip scored {} where the oracle scored {}",
             case.query,
             case.text,
             found.score,
@@ -57,9 +57,9 @@ fn fuzzy_scores_are_bit_identical_to_pi() {
 }
 
 #[test]
-fn fuzzy_filters_keep_pi_order() {
+fn fuzzy_filters_keep_the_oracle_order() {
     let fixture: FuzzyFixture =
-        serde_json::from_str(include_str!("fixtures/oracle-fuzzy.json")).unwrap();
+        serde_json::from_str(include_str!("fixtures/reference-fuzzy.json")).unwrap();
     for case in &fixture.filters {
         let filtered = fuzzy_filter(case.items.clone(), &case.query, |item| item.clone());
         assert_eq!(filtered, case.expected, "query {:?}", case.query);
@@ -85,15 +85,15 @@ fn reasoning(level: &str) -> ReasoningLevel {
 
 fn clamp_fixture() -> ClampFixture {
     let fixture: ClampFixture =
-        serde_json::from_str(include_str!("fixtures/oracle-thinking-clamp.json")).unwrap();
+        serde_json::from_str(include_str!("fixtures/reference-thinking-clamp.json")).unwrap();
     assert_eq!(fixture.source.version, "1.8.0");
-    // Every subset of Pi's seven levels, and Pi's model without reasoning.
+    // Every subset of the seven levels, and the model without reasoning.
     assert_eq!(fixture.cases.len(), 7 * ((1 << 7) + 1));
     fixture
 }
 
 #[test]
-fn thinking_levels_clamp_upward_first_then_downward_as_pi_does() {
+fn thinking_levels_clamp_upward_first_then_downward() {
     let mut checked = 0;
     for case in &clamp_fixture().cases {
         let Some(offered) = case
@@ -106,7 +106,7 @@ fn thinking_levels_clamp_upward_first_then_downward_as_pi_does() {
             continue;
         };
         let requested = ThinkingLevel::parse(&case.requested).unwrap();
-        // Pi answers "off" for a model with no levels at all; such a Quip
+        // The oracle answers "off" for a model with no levels at all; such a Quip
         // model has no thinking setting.
         let expected = Some(reasoning(&case.clamped)).filter(|level| offered.contains(level));
         assert_eq!(
@@ -122,12 +122,12 @@ fn thinking_levels_clamp_upward_first_then_downward_as_pi_does() {
     assert_eq!(checked, 7 * ((1 << 4) + 1));
 }
 
-/// An external model's efforts can be any of Pi's levels, so the clamp over
+/// An external model's efforts can be any of the seven levels, so the clamp over
 /// arbitrary settings is checked against every subset.
 #[test]
-fn settings_named_by_pi_levels_clamp_as_pi_does() {
+fn settings_named_by_thinking_levels_clamp_like_the_levels() {
     for case in &clamp_fixture().cases {
-        // Settings that stand for no Pi level are skipped wherever they sit.
+        // Settings that stand for no thinking level are skipped wherever they sit.
         let offered: Vec<(&str, Option<ThinkingLevel>)> = case
             .levels
             .iter()
@@ -166,7 +166,7 @@ fn settings_named_by_pi_levels_clamp_as_pi_does() {
 }
 
 #[test]
-fn thinking_levels_parse_only_pi_spellings() {
+fn thinking_levels_parse_only_exact_spellings() {
     for level in ThinkingLevel::ALL {
         assert_eq!(ThinkingLevel::parse(level.as_str()), Some(level));
         assert_eq!(level.as_str().parse(), Ok(level));

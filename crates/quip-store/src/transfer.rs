@@ -1,8 +1,8 @@
 //! Portable chat archives and readable HTML exports.
 //!
 //! A native export is one JSONL envelope: a header, every branch, every node
-//! in its original order, any reviewed Pi import provenance (including the
-//! original Pi bytes), metadata about any Claude Code or Codex import (never
+//! in its original order, any reviewed version 3 session import provenance (including the
+//! original session bytes), metadata about any Claude Code or Codex import (never
 //! its source), the attachments those records reference, and a trailing
 //! SHA-256 of all preceding bytes. Runs, tool invocations, goals, agents, mail
 //! cursors, queued input, model preferences, and environment snapshots stay on
@@ -32,7 +32,7 @@ use std::{
 
 /// Largest number of conversation nodes in one export.
 pub const MAX_EXPORT_NODES: u64 = 1_000_000;
-/// Largest number of branches in one export. Reviewed Pi imports add branches
+/// Largest number of branches in one export. Reviewed session imports add branches
 /// for every revision, so a chat can hold more branches than nodes.
 pub const MAX_EXPORT_BRANCHES: u64 = 1_000_000;
 /// Largest number of distinct attachments in one export.
@@ -538,7 +538,9 @@ fn walk(reader: impl BufRead, visitor: &mut impl Visitor) -> Result<(Header, Str
                 advance(Section::LegacyRevisions, &mut section)?;
                 seen.legacy_revisions += 1;
                 if seen.legacy_revisions > header.counts.legacy_revisions {
-                    return Err(invalid("the export has more Pi revisions than it declares"));
+                    return Err(invalid(
+                        "the export has more legacy import revisions than it declares",
+                    ));
                 }
                 referenced.add(&revision.source)?;
                 visitor.legacy_revision(*revision)?;
@@ -547,7 +549,9 @@ fn walk(reader: impl BufRead, visitor: &mut impl Visitor) -> Result<(Header, Str
                 advance(Section::LegacyEntries, &mut section)?;
                 seen.legacy_entries += 1;
                 if seen.legacy_entries > header.counts.legacy_entries {
-                    return Err(invalid("the export has more Pi entries than it declares"));
+                    return Err(invalid(
+                        "the export has more legacy import entries than it declares",
+                    ));
                 }
                 visitor.legacy_entry(entry)?;
             }
@@ -555,7 +559,9 @@ fn walk(reader: impl BufRead, visitor: &mut impl Visitor) -> Result<(Header, Str
                 advance(Section::LegacyBranches, &mut section)?;
                 seen.legacy_branches += 1;
                 if seen.legacy_branches > header.counts.legacy_branches {
-                    return Err(invalid("the export has more Pi branches than it declares"));
+                    return Err(invalid(
+                        "the export has more legacy import branches than it declares",
+                    ));
                 }
                 visitor.legacy_branch(branch)?;
             }
@@ -707,7 +713,7 @@ struct Graph {
     legacy_positions: HashSet<(Revision, u64)>,
 }
 
-/// Uniqueness of Pi entry provenance within the revision being read. Entries
+/// Uniqueness of legacy entry provenance within the revision being read. Entries
 /// arrive grouped by revision, so only one revision is held at a time.
 #[derive(Default)]
 struct RevisionEntries {
@@ -799,7 +805,7 @@ impl Graph {
                 revision.converter_version,
             ))
         {
-            return Err(invalid("an imported Pi revision is invalid"));
+            return Err(invalid("an imported legacy revision is invalid"));
         }
         sql_integer(revision.revision)?;
         self.revisions.push(revision.revision);
@@ -817,11 +823,11 @@ impl Graph {
             || entry.source_line < 2
             || !valid_digest(&entry.source_sha256)
         {
-            return Err(invalid("an imported Pi entry is invalid"));
+            return Err(invalid("an imported legacy entry is invalid"));
         }
         sql_integer(entry.source_line)?;
         if !self.nodes.contains(&entry.node) {
-            return Err(invalid("an imported Pi entry refers to a missing node"));
+            return Err(invalid("an imported legacy entry refers to a missing node"));
         }
         if entry.revision > self.entries.revision {
             self.entries = RevisionEntries {
@@ -840,7 +846,7 @@ impl Graph {
             || !entries.nodes.insert(entry.node)
         {
             return Err(invalid(
-                "an imported Pi entry repeats or misses its provenance",
+                "an imported legacy entry repeats or misses its provenance",
             ));
         }
         Ok(())
@@ -848,7 +854,7 @@ impl Graph {
 
     fn legacy_branch(&mut self, record: &LegacyBranchRecord) -> Result<()> {
         if !self.known_revision(record.revision) {
-            return Err(invalid("an imported Pi branch has no revision"));
+            return Err(invalid("an imported legacy branch has no revision"));
         }
         sql_integer(record.position)?;
         if !self.branches.contains_key(&record.branch)
@@ -856,14 +862,16 @@ impl Graph {
                 .imported_head
                 .is_some_and(|head| !self.nodes.contains(&head))
         {
-            return Err(invalid("an imported Pi branch refers to missing history"));
+            return Err(invalid(
+                "an imported legacy branch refers to missing history",
+            ));
         }
         if !self.legacy_branches.insert(record.branch)
             || !self
                 .legacy_positions
                 .insert((record.revision, record.position))
         {
-            return Err(invalid("an imported Pi branch is repeated"));
+            return Err(invalid("an imported legacy branch is repeated"));
         }
         Ok(())
     }

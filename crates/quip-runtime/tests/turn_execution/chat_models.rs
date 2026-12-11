@@ -389,7 +389,7 @@ async fn scoped_thinking_levels_must_lie_in_the_resulting_scope() {
     }
     assert_eq!(state(&mut client, session.id).await, initial);
 
-    // Pi's levels are stored as requested, including ones these models lack.
+    // Thinking levels are stored as requested, including ones these models lack.
     let scoped = change(
         &mut client,
         &initial,

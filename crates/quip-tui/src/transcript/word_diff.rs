@@ -1,4 +1,4 @@
-//! A port of jsdiff 8.0.4's `diffWords`, which Pi 1.8 uses to highlight the
+//! A port of jsdiff 8.0.4's `diffWords`, which upstream 1.8 uses to highlight the
 //! words a one-line edit changed. Tokens, their equality, Myers' search with
 //! jsdiff's tie-breaks and the whitespace clean-up all follow jsdiff, so the
 //! same words are highlighted. Whitespace is JavaScript's `\s`.

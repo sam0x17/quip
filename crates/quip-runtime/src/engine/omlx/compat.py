@@ -1,4 +1,4 @@
-# Copyright (c) 2026 sam0x17. Adapted from qwen-pi (MIT, see crate LICENSE).
+# Copyright (c) 2026 sam0x17. Adapted from the earlier install (MIT, see crate LICENSE).
 """Run the pinned oMLX release with the Qwen4 prefill cache fix."""
 from functools import wraps
 from importlib.metadata import version

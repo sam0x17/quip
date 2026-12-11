@@ -11,7 +11,7 @@
 use super::*;
 use std::time::Duration;
 
-/// The reason a run pauses when its backoff is cancelled (Pi's `finalError`).
+/// The reason a run pauses when its backoff is cancelled (upstream `finalError`).
 pub const RETRY_CANCELLED_REASON: &str = "Retry cancelled";
 
 /// The reason a run blocks when the journal refuses a retry because a tool of
@@ -19,7 +19,7 @@ pub const RETRY_CANCELLED_REASON: &str = "Retry cancelled";
 const UNSETTLED_TOOL_REASON: &str =
     "a model retry cannot be scheduled while a tool of this run is unsettled";
 
-/// Pi's agent-level `retry.*` settings.
+/// The agent-level `retry.*` settings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RetryPolicy {
     pub enabled: bool,
@@ -32,7 +32,7 @@ pub struct RetryPolicy {
 }
 
 impl RetryPolicy {
-    /// The qwen-pi baseline: two retries, after 2 s and 4 s.
+    /// The baseline of the earlier install: two retries, after 2 s and 4 s.
     pub const BASELINE: Self = Self {
         enabled: true,
         max_retries: 2,
@@ -47,7 +47,7 @@ impl RetryPolicy {
         ..Self::BASELINE
     };
 
-    /// Retries this policy allows for one request (Pi's `maxAttempts`).
+    /// Retries this policy allows for one request (upstream `maxAttempts`).
     pub fn ceiling(&self) -> u32 {
         if self.enabled {
             self.max_retries.min(MAX_MODEL_RETRIES)
@@ -56,7 +56,7 @@ impl RetryPolicy {
         }
     }
 
-    /// Pi's `retryDelayMs`, `min(base * 2^(attempt - 1), max)`, raised to the
+    /// The upstream `retryDelayMs`, `min(base * 2^(attempt - 1), max)`, raised to the
     /// server's `Retry-After` and capped at `max_delay_ms` and the journal's
     /// ten minutes. It saturates instead of overflowing.
     pub fn delay_ms(&self, attempt: u32, retry_after_ms: Option<u64>) -> u64 {
@@ -132,7 +132,7 @@ pub(super) struct ModelFailure {
 }
 
 impl Executor {
-    /// The live policy, sampled at each failure as Pi reads its settings.
+    /// The live policy, sampled at each failure, as settings are read.
     pub(super) fn sample_retry_policy(&self) -> RetryPolicy {
         self.retry_policy
             .as_ref()

@@ -1,4 +1,4 @@
-//! Chat-local model controls based on Pi 1.8.0's selectors and shortcuts.
+//! Chat-local model controls based on the upstream 1.8.0 selectors and shortcuts.
 //! See ../../UPSTREAM-LICENSE for the upstream MIT notice.
 //!
 //! `/model` opens one panel for the model, its reasoning effort, and the
@@ -614,7 +614,7 @@ impl Panel {
             changes.push(ChatModelChange::Model(model.id.clone()));
         }
         // A model switch without a level takes the level saved for the new
-        // model, as in Pi, so a level the user chose on a model that offers a
+        // model, as upstream does, so a level the user chose on a model that offers a
         // choice goes with the switch even when it matches the chat's own.
         // Otherwise a level the daemon would choose anyway needs no change.
         let chosen = switching && model.thinking_levels.len() > 1;
@@ -756,7 +756,7 @@ impl Modal {
             Mode::Thinking => thinking_levels(state)
                 .iter()
                 .map(|level| {
-                    // Pi marks the global default, which the daemon reports.
+                    // Upstream marks the global default, which the daemon reports.
                     let mut description = level_description(*level).to_owned();
                     if state.thinking_default.as_deref() == Some(level.as_str()) {
                         description.push_str(" · default");

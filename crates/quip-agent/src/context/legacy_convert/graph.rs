@@ -83,10 +83,9 @@ impl<'a> Graph<'a> {
         self.parents[index]
     }
     pub fn resolve(&self, id: &str) -> Result<usize, ContentError> {
-        self.by_id
-            .get(id)
-            .copied()
-            .ok_or(ContentError::Invalid("Pi entry reference does not exist"))
+        self.by_id.get(id).copied().ok_or(ContentError::Invalid(
+            "session entry reference does not exist",
+        ))
     }
     pub fn is_ancestor(&self, ancestor: usize, descendant: usize) -> bool {
         (self.positions[ancestor] + 1..self.ends[ancestor]).contains(&self.positions[descendant])

@@ -85,7 +85,7 @@ pub(super) struct OperationLock {
 }
 
 impl OperationLock {
-    /// Holds a flock already taken on `file`, such as the legacy qwen-pi
+    /// Holds a flock already taken on `file`, such as the earlier install's
     /// setup lock, and releases it the same way.
     pub(super) fn held(file: File) -> Self {
         Self { file }
@@ -399,7 +399,7 @@ pub(super) fn save_cutover(layout: &Layout, cutover: &cutover::Cutover) -> Servi
     let bytes = serde_json::to_vec(cutover)?;
     if bytes.len() > MAX_MANIFEST_BYTES {
         return Err(ServiceError::Invalid(
-            "qwen-pi cutover record exceeds size limit".into(),
+            "the takeover record exceeds its size limit".into(),
         ));
     }
     atomic_write(&layout.directory.join("cutover.json"), &bytes, false)

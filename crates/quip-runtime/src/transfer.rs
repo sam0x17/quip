@@ -13,7 +13,7 @@ use crate::{
     interchange_render,
     journal::JournalHandle,
     lifecycle::Activity,
-    migration::{SessionImportError, prepare_legacy_file},
+    migration::{FILE_PREFIX, SessionImportError, prepare_legacy_file},
     now_ms,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -39,7 +39,7 @@ const STAGED_SUFFIX: &str = ".transfer";
 /// How long the daemon waits for a client's next frame.
 const IDLE_CLIENT: std::time::Duration = std::time::Duration::from_secs(60);
 /// A client holding a verified import may be waiting for its user to choose a
-/// directory, as Pi asks when the recorded one is missing.
+/// directory, as it is asked when the recorded one is missing.
 const IDLE_STAGED_IMPORT: std::time::Duration = std::time::Duration::from_secs(60 * 60);
 
 /// Create the private staging directory and discard files a crash left behind.
@@ -215,10 +215,10 @@ fn detect(reader: impl BufRead) -> Reply<SessionImportFormat> {
         Ok(LegacyHeader {
             kind: "session", ..
         }) => Err(invalid(
-            "only Pi v3 session files can be imported; open the session in Pi 1.8 to upgrade it",
+            "only version 3 session files can be imported; open the session in the agent that wrote it to upgrade it",
         )),
         _ => Err(invalid(
-            "the file is neither a Quip session export nor a Pi v3 session",
+            "the file is neither a Quip session export nor a version 3 session",
         )),
     }
 }
@@ -229,7 +229,7 @@ fn read_legacy(file: &StagedFile, length: u64) -> Reply<Vec<u8>> {
 
 fn read_legacy_bytes(reader: impl Read, length: u64) -> Reply<Vec<u8>> {
     if length > MAX_LEGACY_FILE_BYTES {
-        return Err(invalid("a Pi session file can be at most 64 MiB"));
+        return Err(invalid("a session file can be at most 64 MiB"));
     }
     let mut bytes = Vec::with_capacity(length as usize);
     reader
@@ -237,7 +237,7 @@ fn read_legacy_bytes(reader: impl Read, length: u64) -> Reply<Vec<u8>> {
         .read_to_end(&mut bytes)
         .map_err(internal)?;
     if bytes.len() as u64 > MAX_LEGACY_FILE_BYTES {
-        return Err(invalid("a Pi session file can be at most 64 MiB"));
+        return Err(invalid("a session file can be at most 64 MiB"));
     }
     Ok(bytes)
 }
@@ -467,7 +467,7 @@ impl Transfer {
                     .call(move |store| match format {
                         SessionImportFormat::Quip => store.session_import(&sha256),
                         SessionImportFormat::LegacyV3 => Ok(store
-                            .latest_legacy_import(&format!("pi-file:{sha256}"))?
+                            .latest_legacy_import(&format!("{FILE_PREFIX}{sha256}"))?
                             .map(|revision| revision.session_id)),
                         SessionImportFormat::ClaudeCode | SessionImportFormat::Codex => Ok(None),
                     })
@@ -691,7 +691,7 @@ async fn commit_legacy(
     binding: Option<(EnvironmentId, String)>,
     activity: Option<Activity>,
 ) -> Reply<SessionImportReceipt> {
-    let identity = format!("pi-file:{}", verified.sha256);
+    let identity = format!("{FILE_PREFIX}{}", verified.sha256);
     let lookup = identity.clone();
     let existing = services
         .journal
@@ -808,8 +808,8 @@ fn reply_error(error: ProtocolError) -> crate::RuntimeError {
     crate::RuntimeError::State(error.message)
 }
 
-/// Render a Quip export or Pi v3 session file as HTML without a daemon, as
-/// Pi's `--export` does. The file is imported into a private scratch journal
+/// Render a Quip export or version 3 session file as HTML without a daemon, as
+/// `--export` does. The file is imported into a private scratch journal
 /// that is deleted afterwards; nothing in it runs. The page names the session
 /// recorded in the file. The returned path is `output` as given.
 pub fn render_session_file(input: &Path, output: &Path) -> crate::Result<crate::ExportedSession> {
@@ -867,7 +867,7 @@ pub fn render_session_file(input: &Path, output: &Path) -> crate::Result<crate::
             let sha256 = digest_reader(&bytes[..]).map_err(reply_error)?;
             let prepared = prepare_legacy_file(&bytes, &sha256, &blobs)
                 .map_err(|error| crate::RuntimeError::State(error.to_string()))?;
-            // Pi's export names the session recorded in its header.
+            // The export names the session recorded in its header.
             let header = HtmlHeader {
                 session_id: prepared.original_session_id.clone(),
                 updated_at: None,

@@ -3,7 +3,7 @@
 //! A clipboard tool can take up to its five-second timeout. Copies therefore run in a task of
 //! their own, so a fullscreen selection's copy never holds the worker. One task takes every copy
 //! in turn, since two that ran side by side could finish in either order and leave the older
-//! text on the clipboard. Pi's darwin copies land in order too: each goes through the native
+//! text on the clipboard. The upstream darwin copies land in order too: each goes through the native
 //! clipboard first.
 
 use super::{Update, Worker};

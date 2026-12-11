@@ -1,9 +1,9 @@
 #![cfg(feature = "client")]
-//! Model resolution against outputs captured from Pi 1.8's
+//! Model resolution against outputs captured from the upstream 1.8
 //! `model-resolver.js` over a synthetic catalog. The generator sits next to
 //! the fixture and names the source file and hash it ran. Quip's three
-//! documented differences are applied to Pi's expected messages here, so the
-//! fixture stays Pi's own output.
+//! documented differences are applied to the expected messages here, so the
+//! fixture stays the oracle's own output.
 
 use quip_runtime::model_select::{
     NO_MODELS, Reference, Status, Suffix, locale_compare, resolve_cli_model,
@@ -70,7 +70,7 @@ struct Collation {
 
 fn fixture() -> Fixture {
     let fixture: Fixture =
-        serde_json::from_str(include_str!("fixtures/oracle-model-resolution.json")).unwrap();
+        serde_json::from_str(include_str!("fixtures/reference-model-resolution.json")).unwrap();
     assert_eq!(fixture.source.version, "1.8.0");
     assert_eq!(fixture.collator_locale, "en-US");
     fixture
@@ -103,7 +103,7 @@ fn level(text: &Option<String>) -> Option<ThinkingLevel> {
         .map(|text| ThinkingLevel::parse(text).unwrap())
 }
 
-/// Pi builds a custom model where Quip, which routes only configured models,
+/// Upstream builds a custom model where Quip, which routes only configured models,
 /// reports the reference as not found; Quip's ambiguity omits the sentence
 /// about authenticated providers; and an empty catalog points to setup.
 fn quip_expectation(case: &CliCase) -> Result<Option<(String, Option<String>)>, String> {
@@ -135,7 +135,7 @@ fn quip_expectation(case: &CliCase) -> Result<Option<(String, Option<String>)>, 
 }
 
 #[test]
-fn cli_models_resolve_as_pi_resolves_them() {
+fn cli_models_resolve_as_the_oracle_resolves_them() {
     let fixture = fixture();
     let models = catalog(&fixture);
     let mut rewritten = 0;
@@ -159,12 +159,12 @@ fn cli_models_resolve_as_pi_resolves_them() {
             case.provider, case.model, case.thinking
         );
     }
-    // Pi's custom-model fallbacks, its ambiguity hints and its empty catalog.
+    // The upstream custom-model fallbacks, its ambiguity hints and its empty catalog.
     assert!(rewritten >= 10, "{rewritten}");
 }
 
 #[test]
-fn every_suffix_rule_matches_pi() {
+fn every_suffix_rule_matches_the_oracle() {
     let fixture = fixture();
     let models = catalog(&fixture);
     for case in &fixture.references {
@@ -193,7 +193,7 @@ fn every_suffix_rule_matches_pi() {
                 assert_eq!(names, case.candidates, "{context}");
             }
             (Status::NotFound, "not-found") => {}
-            (status, expected) => panic!("{context}: {status:?} where Pi was {expected}"),
+            (status, expected) => panic!("{context}: {status:?} where the oracle was {expected}"),
         }
         assert_eq!(
             resolution.thinking,

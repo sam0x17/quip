@@ -1,4 +1,5 @@
 use super::*;
+use crate::legacy_import::{BRANCHES, ENTRIES, REVISIONS, SOURCES};
 
 /// The chat created by an import receives new IDs and this local binding.
 /// The recorded source directory and environment are never reused implicitly.
@@ -181,7 +182,7 @@ pub const IMPORTED_SYSTEM_PROMPT: &str = "imported system prompt (not used)";
 /// machine's from being applied. They are kept only as inert markers, and a
 /// compaction keeps its summary without the system state it recorded, so the
 /// first native turn applies the local system prompt and tools. Native and
-/// Pi file imports both apply this.
+/// version 3 session file imports both apply this.
 pub fn without_system_prompt(payload: NodePayload) -> NodePayload {
     match payload {
         NodePayload::SystemPatch(_)
@@ -523,9 +524,9 @@ impl Visitor for Importer<'_> {
         let number = sql_integer(revision.revision)?;
         self.c
             .execute(
-                "INSERT INTO pi_import_sources(identity, original_session_id, session_id, latest_revision)
+                &format!("INSERT INTO {SOURCES}(identity, original_session_id, session_id, latest_revision)
                  VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT(identity) DO UPDATE SET latest_revision = excluded.latest_revision",
+                 ON CONFLICT(identity) DO UPDATE SET latest_revision = excluded.latest_revision"),
                 params![
                     self.identity,
                     revision.original_session_id,
@@ -536,8 +537,8 @@ impl Visitor for Importer<'_> {
             .map_err(inconsistent)?;
         self.c
             .execute(
-                "INSERT INTO pi_import_revisions(identity, revision, source_sha256, format_version, read_only, record)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                &format!("INSERT INTO {REVISIONS}(identity, revision, source_sha256, format_version, read_only, record)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)"),
                 params![
                     self.identity,
                     number,
@@ -556,8 +557,8 @@ impl Visitor for Importer<'_> {
         let node = self.node_id(entry.node);
         self.c
             .execute(
-                "INSERT INTO pi_import_entries(identity, revision, source_id, source_parent_id, source_line, source_sha256, node_id)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                &format!("INSERT INTO {ENTRIES}(identity, revision, source_id, source_parent_id, source_line, source_sha256, node_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)"),
                 params![
                     self.identity,
                     sql_integer(entry.revision)?,
@@ -578,8 +579,10 @@ impl Visitor for Importer<'_> {
         let head = record.imported_head.map(|head| self.node_id(head));
         self.c
             .execute(
-                "INSERT INTO pi_import_branches(identity, revision, branch_id, imported_head, position)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                &format!(
+                    "INSERT INTO {BRANCHES}(identity, revision, branch_id, imported_head, position)
+                 VALUES (?1, ?2, ?3, ?4, ?5)"
+                ),
                 params![
                     self.identity,
                     sql_integer(record.revision)?,

@@ -1,10 +1,10 @@
-// Regenerates oracle-theme.json from an installed Pi 1.8.0 package:
-//   HOME="$(mktemp -d)" node oracle-theme.mjs <pi-coding-agent directory> > oracle-theme.json
+// Regenerates reference-theme.json from an installed upstream 1.8.0 coding agent package:
+//   HOME="$(mktemp -d)" node reference-theme.mjs <coding agent directory> > reference-theme.json
 // The committed file was captured with Node v26.14.0 (its `node` field). The script needs
 // module.registerHooks, which arrived in Node 22.15 and 23.5.
 // Every case is synthetic. Theme documents are written to a temporary directory, loaded through
-// Pi's own file loader with Pi's validator installed, and removed again. Nothing is read from Pi's
-// configuration, and the environment variables that steer terminal detection are cleared first.
+// the upstream file loader with its validator installed, and removed again. Nothing is read from the
+// agent's configuration, and the environment variables that steer terminal detection are cleared first.
 import { createHash } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import * as nodeModule from "node:module";
@@ -13,7 +13,7 @@ import { join, relative } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 if (typeof nodeModule.registerHooks !== "function") {
-  throw new Error(`oracle-theme.mjs needs module.registerHooks (Node 22.15, 23.5 or later); this is Node ${process.version}`);
+  throw new Error(`reference-theme.mjs needs module.registerHooks (Node 22.15, 23.5 or later); this is Node ${process.version}`);
 }
 const loaded = [];
 nodeModule.registerHooks({
@@ -23,16 +23,25 @@ nodeModule.registerHooks({
   },
 });
 
-for (const name of ["COLORFGBG", "COLORTERM", "PI_CODING_AGENT_DIR", "TERM_PROGRAM", "WT_SESSION"]) {
+const agentDirs = Object.keys(process.env).filter((name) => name.endsWith("_CODING_AGENT_DIR"));
+for (const name of ["COLORFGBG", "COLORTERM", ...agentDirs, "TERM_PROGRAM", "WT_SESSION"]) {
   delete process.env[name];
 }
 
 const root = process.argv[2];
-const tui = join(root, "node_modules/@earendil-works/pi-tui");
+// Sibling packages share the agent package's scope and the first word of its name. Recorded
+// paths and package names write that word as `<name>`.
+const agentName = JSON.parse(readFileSync(join(root, "package.json"), "utf8")).name;
+const [scope, agentBase] = agentName.split("/");
+const prefix = agentBase.slice(0, agentBase.indexOf("-") + 1);
+const sibling = (suffix) => join(root, "node_modules", scope, prefix + suffix);
+const neutral = (path) =>
+  path.split("/").map((part) => (part.startsWith(prefix) ? `<name>-${part.slice(prefix.length)}` : part)).join("/");
+const tui = sibling("tui");
 const themeDir = join(root, "dist/modes/interactive/theme");
 const packageVersion = (dir) => JSON.parse(readFileSync(join(dir, "package.json"), "utf8")).version;
 for (const dir of [root, tui]) {
-  if (packageVersion(dir) !== "1.8.0") throw new Error(`expected Pi 1.8.0 in ${dir}`);
+  if (packageVersion(dir) !== "1.8.0") throw new Error(`expected version 1.8.0 in ${dir}`);
 }
 
 const load = (path) => import(pathToFileURL(path).href);
@@ -120,7 +129,8 @@ const builtins = Object.fromEntries(
     return [
       name,
       {
-        source: readFileSync(path, "utf8"),
+        // The `$schema` line names the upstream site, so it is left out here and in Quip's copies.
+        source: readFileSync(path, "utf8").replace(/^\t"\$schema": .*\n/m, ""),
         ...resolved,
         hex: themes.getResolvedThemeColors(name),
         export: themes.getThemeExportColors(name),
@@ -129,7 +139,7 @@ const builtins = Object.fromEntries(
   }),
 );
 
-// Theme documents loaded from files through Pi's loader, so the BOM, JSON parsing, schema
+// Theme documents loaded from files through the upstream loader, so the BOM, JSON parsing, schema
 // validation, variable resolution and color parsing all run as they do at startup.
 const base = {
   name: "fixture",
@@ -147,7 +157,7 @@ const json = (value) => JSON.stringify(value);
 const documents = [
   ["valid-minimal", json(base)],
   ["valid-bom", `﻿${json(base)}`],
-  ["valid-full", json(withColors({ scrollbarTrack: "#101010", scrollbarThumb: "#202020", searchMatchBg: 52, searchMatchText: "#ffffff", thinkingMax: "okhsl(20 99% 63%)" }, { $schema: "https://pi.dev/schemas/theme.schema.json", appearance: "light" }))],
+  ["valid-full", json(withColors({ scrollbarTrack: "#101010", scrollbarThumb: "#202020", searchMatchBg: 52, searchMatchText: "#ffffff", thinkingMax: "okhsl(20 99% 63%)" }, { $schema: "https://example.invalid/theme.schema.json", appearance: "light" }))],
   ["valid-mixed", json(withColors({ accent: "oklch(0.7 0.15 300)", text: "", userMessageBg: "", selectedBg: "#334", muted: "okhsl(229 6% 67%)", dim: 244, error: 1, warning: "warn", success: "good" }, { vars: { warn: "#c90", good: "ok", ok: "okhsl(159 59% 67%)" } }))],
   ["float-var", json(withColors({}, { vars: { unused: 300.5 } }))],
   ["valid-dark-detected", json(withColors({ userMessageBg: "#101010", toolPendingBg: "#202020", toolSuccessBg: "#102010", toolErrorBg: "#201010", selectedBg: "#101020", customMessageBg: "#201020", text: "#e0e0e0", accent: "#c0a0ff" }))],
@@ -245,7 +255,7 @@ const documents = [
   ["parse-not-json", "name: x"],
   ["parse-bom-twice", `﻿﻿${json(base)}`],
   // JSON that JSON.parse reads and serde_json refuses: a lone surrogate escape, a number beyond
-  // f64, and nesting deeper than 128. Pi accepts the surrogate in any string, and the other two
+  // f64, and nesting deeper than 128. Upstream accepts the surrogate in any string, and the other two
   // where the schema leaves the value unchecked; elsewhere it reports a schema error.
   ["quip-parse-surrogate", `{"$schema":"a\\ud800b","name":"x","colors":${json(base.colors)}}`],
   ["quip-parse-huge-number", `{"name":"x","vars":{"a\\nb":1e400},"colors":${json(base.colors)}}`],
@@ -253,7 +263,7 @@ const documents = [
   ["quip-parse-deep", `{"name":"x","vars":{"a\\nb":${"[".repeat(200)}${"]".repeat(200)}},"colors":${json(base.colors)}}`],
   ["quip-parse-deep-checked", `{"$schema":${"[".repeat(200)}${"]".repeat(200)},"name":"x","colors":${json(base.colors)}}`],
 ];
-const tmp = mkdtempSync(join(tmpdir(), "oracle-theme-"));
+const tmp = mkdtempSync(join(tmpdir(), "reference-theme-"));
 const documentResults = documents.map(([label, source]) => {
   const file = `${label}.json`;
   const path = join(tmp, file);
@@ -294,7 +304,7 @@ const colorFgBg = colorFgBgCases.map((value) => ({
 }));
 
 // detectTerminalTheme over reported background and foreground colors, with and without COLORFGBG.
-// Pi's own light/dark report (DEC mode 2031) is left out, since Quip never asks for it.
+// The upstream light/dark report (DEC mode 2031) is left out, since Quip never asks for it.
 const rgb = (hex) =>
   hex === null ? undefined : { r: parseInt(hex.slice(1, 3), 16), g: parseInt(hex.slice(3, 5), 16), b: parseInt(hex.slice(5, 7), 16) };
 const terminalCases = [
@@ -318,20 +328,20 @@ const terminal = terminalCases.map(([background, foreground, colorfgbg]) => ({
   ),
 }));
 
-// Provenance: SHA-256 of every Pi module that ran, and an aggregate digest per third-party package.
+// Provenance: SHA-256 of every agent module that ran, and an aggregate digest per third-party package.
 const sha256 = (path) => createHash("sha256").update(readFileSync(path)).digest("hex");
 const sources = {};
 const packages = {};
 for (const path of [...new Set(loaded)].sort()) {
   const inside = relative(root, path);
-  const packageModule = /^(?:dist\/|node_modules\/@earendil-works\/pi-tui\/dist\/)/.test(inside);
+  const packageModule = inside.startsWith("dist/") || relative(tui, path).startsWith("dist/");
   if (packageModule) {
-    sources[inside] = sha256(path);
+    sources[neutral(inside)] = sha256(path);
     continue;
   }
   const match = /^(.*\/node_modules\/((?:@[^/]+\/)?[^/]+))\//.exec(path);
   if (!match) throw new Error(`unexpected module ${path}`);
-  const entry = (packages[match[2]] ??= { version: packageVersion(match[1]), files: 0, hash: createHash("sha256") });
+  const entry = (packages[neutral(match[2])] ??= { version: packageVersion(match[1]), files: 0, hash: createHash("sha256") });
   entry.files += 1;
   entry.hash.update(`${relative(match[1], path)}\0${sha256(path)}\n`);
 }
@@ -346,7 +356,7 @@ const dependencies = Object.fromEntries(
 console.log(
   JSON.stringify(
     {
-      generator: "oracle-theme.mjs",
+      generator: "reference-theme.mjs",
       oracle_version: "1.8.0",
       node: process.version,
       sources,

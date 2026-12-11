@@ -16,7 +16,7 @@ use tempfile::TempDir;
 
 const PNG: &[u8] = b"\x89PNG\r\n\x1a\nsynthetic image bytes";
 const LEGACY_SOURCE: &str = concat!(
-    "{\"type\":\"session\",\"version\":3,\"id\":\"pi-source\",\"cwd\":\"/pi/project\"}\n",
+    "{\"type\":\"session\",\"version\":3,\"id\":\"legacy-source\",\"cwd\":\"/legacy/project\"}\n",
     "{\"type\":\"message\",\"id\":\"a1\",\"parentId\":null,\"message\":{\"role\":\"user\",\"content\":\"hello  \\u00e9\"}}\n",
 );
 
@@ -532,7 +532,7 @@ fn references_between_entries_point_into_the_copy() {
 }
 
 #[test]
-fn every_revision_of_a_followed_pi_import_round_trips() {
+fn every_revision_of_a_followed_legacy_import_round_trips() {
     let mut source = journal();
     let original = legacy_revisions(&mut source);
     let chat = source.store.get_session(original.session_id).unwrap();
@@ -589,7 +589,7 @@ fn every_revision_of_a_followed_pi_import_round_trips() {
         }
         let branches = target
             .store
-            .pi_import_branches(&identity, revision, None, 10)
+            .legacy_import_branches(&identity, revision, None, 10)
             .unwrap();
         assert_eq!(branches.len(), 2);
     }
@@ -1042,7 +1042,7 @@ fn bounded_failed_attempts_import_with_their_classification() {
 }
 
 #[test]
-fn html_ends_a_failed_attempt_with_pi_error_line() {
+fn html_ends_a_failed_attempt_with_an_error_line() {
     let mut source = journal();
     let chat = rich_chat(&mut source, EnvironmentId::new());
     let exported = export(&source, chat.id);
@@ -1085,7 +1085,7 @@ fn html_ends_a_failed_attempt_with_pi_error_line() {
     assert!(!body.contains("Error: "), "{body}");
 
     // The calls a failed attempt had started, as the executor saves them,
-    // precede the error as Pi's boxes for calls without a result.
+    // precede the error as boxes for calls without a result.
     let mut target = journal();
     let started = rewrite(
         &failed_attempt(
@@ -1318,18 +1318,18 @@ fn legacy_import(journal: &mut Journal, read_only: bool) -> LegacyImportRevision
     let mut payload = NodePayload::Message(Message::text(Role::User, "hello  é"));
     if read_only {
         payload = NodePayload::ImportedOpaque {
-            source_format: "pi-v3".into(),
+            source_format: quip_types::LEGACY_SOURCE_FORMAT.into(),
             original: json!({"type": "unknown", "value": 1.5e300}),
         };
     }
     let prepared = PreparedImport {
-        source_identity: "qwen-pi:transfer-fixture".into(),
+        source_identity: "legacy:transfer-fixture".into(),
         format_version: 3,
         converter_version: 1,
         source,
-        original_session_id: "pi-source".into(),
-        name: Some("Pi chat".into()),
-        source_cwd: Some("/pi/project".into()),
+        original_session_id: "legacy-source".into(),
+        name: Some("Imported chat".into()),
+        source_cwd: Some("/legacy/project".into()),
         parent_session: None,
         created_at: Some(7),
         entries: vec![PreparedImportEntry {
@@ -1362,7 +1362,7 @@ fn legacy_import(journal: &mut Journal, read_only: bool) -> LegacyImportRevision
         .revision
 }
 
-/// A Pi chat followed across four revisions of a growing source file. Each
+/// An imported chat followed across four revisions of a growing source file. Each
 /// revision keeps two leaves and adds one entry, reusing earlier nodes.
 fn legacy_revisions(journal: &mut Journal) -> LegacyImportRevision {
     // (source ID, parent position)
@@ -1381,7 +1381,7 @@ fn legacy_revisions(journal: &mut Journal) -> LegacyImportRevision {
     let mut latest: Option<LegacyImportRevision> = None;
     for (number, (count, leaves)) in REVISIONS.into_iter().enumerate() {
         let mut text = String::from(
-            "{\"type\":\"session\",\"version\":3,\"id\":\"pi-grown\",\"cwd\":\"/pi/project\"}\n",
+            "{\"type\":\"session\",\"version\":3,\"id\":\"legacy-grown\",\"cwd\":\"/legacy/project\"}\n",
         );
         for (name, _) in &SHAPE[..count] {
             text.push_str(&format!("{{\"type\":\"message\",\"id\":\"{name}\"}}\n"));
@@ -1412,13 +1412,13 @@ fn legacy_revisions(journal: &mut Journal) -> LegacyImportRevision {
             })
             .collect();
         let prepared = PreparedImport {
-            source_identity: "qwen-pi:followed".into(),
+            source_identity: "legacy:followed".into(),
             format_version: 3,
             converter_version: 1,
             source,
-            original_session_id: "pi-grown".into(),
-            name: Some("Followed Pi chat".into()),
-            source_cwd: Some("/pi/project".into()),
+            original_session_id: "legacy-grown".into(),
+            name: Some("Followed imported chat".into()),
+            source_cwd: Some("/legacy/project".into()),
             parent_session: None,
             created_at: Some(7),
             entries,
@@ -1445,7 +1445,7 @@ fn legacy_revisions(journal: &mut Journal) -> LegacyImportRevision {
 }
 
 #[test]
-fn original_pi_sources_pass_through_byte_for_byte() {
+fn original_legacy_sources_pass_through_byte_for_byte() {
     for read_only in [false, true] {
         let mut source = journal();
         let original = legacy_import(&mut source, read_only);
@@ -1456,7 +1456,7 @@ fn original_pi_sources_pass_through_byte_for_byte() {
         assert_eq!(copied.source, original.source);
         assert_eq!(copied.read_only, read_only);
         assert_eq!(copied.format_version, 3);
-        assert_eq!(copied.original_session_id, "pi-source");
+        assert_eq!(copied.original_session_id, "legacy-source");
         assert_eq!(copied.session_id, imported.id);
         assert_eq!(copied.source_identity, format!("transfer:{}", imported.id));
         let mut restored = Vec::new();
@@ -1489,7 +1489,7 @@ fn original_pi_sources_pass_through_byte_for_byte() {
                 .session_stats(original.session_id, &source.blobs)
                 .unwrap()
         );
-        // A read-only Pi verdict survives the transfer, so the copy cannot run.
+        // A read-only import verdict survives the transfer, so the copy cannot run.
         let revision = target
             .store
             .get_branch(imported.active_branch)
@@ -1554,7 +1554,7 @@ fn html_escapes_recorded_text_and_shows_every_branch_in_a_tree() {
     assert!(page.contains("data:image/png;base64,"));
     assert!(page.contains("class=\"tool-execution success\""));
 
-    // The tree lists every entry, with Pi's filters and the label.
+    // The tree lists every entry, with the tree filters and the label.
     let entries = source
         .store
         .read_session_tree(chat.id, None, 100)

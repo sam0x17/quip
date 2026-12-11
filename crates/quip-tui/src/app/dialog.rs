@@ -1,5 +1,5 @@
-//! Pi 1.8.0's extension selector
-//! (`modes/interactive/components/extension-selector.js`), which Pi uses for
+//! The upstream 1.8.0 extension selector
+//! (`modes/interactive/components/extension-selector.js`), which upstream uses for
 //! its own questions too: `/import`'s confirmation and the missing working
 //! directory choice. Rendering is pure; the caller owns the dock and routes
 //! keys here. mcp-reload's framed menus and select lists join this module.
@@ -16,9 +16,9 @@ use ratatui::{
 };
 use std::ops::Range;
 
-/// pi-tui's default `tui.select.confirm` keys, shown until keymaps load from settings.
+/// The upstream TUI's default `tui.select.confirm` keys, shown until keymaps load from settings.
 pub(crate) const CONFIRM_KEY: &str = "enter";
-/// pi-tui's default `tui.select.cancel` keys.
+/// The upstream TUI's default `tui.select.cancel` keys.
 pub(crate) const CANCEL_KEY: &str = "escape/ctrl+c";
 /// The extension selector's visible rows.
 const SELECTOR_ROWS: usize = 10;
@@ -34,16 +34,16 @@ pub(crate) enum SelectorKey {
     Confirm,
     /// Escape or Ctrl+C.
     Cancel,
-    /// Ctrl+O, which Pi's selector in a chat passes on to expand tool output.
+    /// Ctrl+O, which the upstream selector in a chat passes on to expand tool output.
     ToggleTools,
 }
 
-/// Pi's selector: a title over a list of options. Long titles and options
-/// wrap as pi-tui's `Text` wraps them, at word boundaries with one column of
+/// The upstream selector: a title over a list of options. Long titles and options
+/// wrap as the upstream TUI's `Text` wraps them, at word boundaries with one column of
 /// padding, continuing at the padding column; a line break in the title
-/// starts a new row, as in Pi's confirmations.
+/// starts a new row, as in the upstream confirmations.
 ///
-/// mcp-reload §3.9 specifies this selector with "no wrap", but Pi 1.8.0
+/// mcp-reload §3.9 specifies this selector with "no wrap", but upstream 1.8.0
 /// wraps both, as `.local/verification/env-missing-cwd-*.py` show at 50
 /// columns. The wrapping stays when the rest of §3.9 joins this module.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -66,7 +66,7 @@ impl Selector {
         self.selected
     }
 
-    /// Pi's keys: Up or `k` and Down or `j` stop at the list ends, Enter or a
+    /// The upstream keys: Up or `k` and Down or `j` stop at the list ends, Enter or a
     /// line feed confirms, Escape or Ctrl+C cancels.
     pub(crate) fn key(&mut self, key: KeyEvent) -> SelectorKey {
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
@@ -83,7 +83,7 @@ impl Selector {
                 SelectorKey::Moved
             }
             KeyCode::Enter if plain && !self.options.is_empty() => SelectorKey::Confirm,
-            // A line feed, which Pi also accepts.
+            // A line feed, which upstream also accepts.
             KeyCode::Char('j') if control && !alt && !self.options.is_empty() => {
                 SelectorKey::Confirm
             }
@@ -94,7 +94,7 @@ impl Selector {
     }
 
     /// The window of options shown: ten rows centered on the selection and
-    /// clamped to the list, as Pi's `updateList`.
+    /// clamped to the list, as the upstream `updateList`.
     fn visible(&self) -> Range<usize> {
         let count = self.options.len();
         let start = self
@@ -138,7 +138,7 @@ impl Selector {
             ));
         }
         lines.push(Line::raw(""));
-        // Pi's `keyHint`: each key in `dim`, its label in `muted`.
+        // The upstream `keyHint`: each key in `dim`, its label in `muted`.
         let (dim, muted) = (role("dim"), role("muted"));
         lines.extend(span_rows(
             &[
@@ -185,7 +185,7 @@ mod tests {
     }
 
     #[test]
-    fn the_missing_directory_question_wraps_like_pi_text_at_each_width() {
+    fn the_missing_directory_question_wraps_like_text_components_at_each_width() {
         let selector = missing_directory("/Users/sam/work/quip");
         let rule = |width| "─".repeat(width);
         assert_eq!(
@@ -249,7 +249,7 @@ mod tests {
     }
 
     #[test]
-    fn rows_use_pi_roles_for_borders_title_selection_and_hints() {
+    fn rows_use_upstream_roles_for_borders_title_selection_and_hints() {
         let selector = missing_directory("/here");
         let lines = selector.render(80);
         assert_eq!(lines[0].style, role("border"));
@@ -332,7 +332,7 @@ mod tests {
     }
 
     #[test]
-    fn keys_move_stop_at_the_ends_confirm_and_cancel_as_in_pi() {
+    fn keys_move_stop_at_the_ends_confirm_and_cancel_as_upstream_does() {
         let mut selector = missing_directory("/here");
         let none = KeyModifiers::NONE;
         assert_eq!(selector.key(press(KeyCode::Up, none)), SelectorKey::Moved);

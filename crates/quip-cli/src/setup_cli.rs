@@ -16,8 +16,8 @@ use quip_models::{
 use quip_runtime::{
     RuntimePaths,
     migration::{
-        ChatImportSelection, InventoryLimits, LegacyPreferences, LegacySource, ReviewedChatBatch,
-        SettingsImportReview,
+        AGENT_DIR, ChatImportSelection, InventoryLimits, LegacyPreferences, LegacySource,
+        ReviewedChatBatch, SettingsImportReview,
     },
     service::{ChatImportReport, Linger, ServiceManager, ServiceSpec, SystemCommandRunner},
     settings::{ExecutionSettings, Settings, SettingsError, SettingsStore},
@@ -56,22 +56,22 @@ pub(crate) struct SetupArgs {
     /// Prepare and activate this model. Defaults to the saved model.
     #[arg(long, value_parser = PossibleValuesParser::new(MODEL_CATALOG.map(|entry| entry.id)))]
     model: Option<String>,
-    /// Review qwen-pi settings and apply compatible preferences during setup.
+    /// Review the settings of your previous setup and apply compatible preferences during setup.
     #[arg(long)]
-    import_previous_setup: bool,
+    import_legacy: bool,
     /// Hand control of the legacy oMLX port to Quip after verifying the old service is idle.
-    #[arg(long, requires = "import_previous_setup")]
+    #[arg(long, requires = "import_legacy")]
     cutover: bool,
     /// Select a reviewed legacy chat. Repeat to import multiple chats after setup.
     #[arg(
         long = "import-chat",
         value_name = "PATH=SHA256[:EXPECTED_REVISION]",
-        requires = "import_previous_setup",
+        requires = "import_legacy",
         value_parser = OsStringValueParser::new().try_map(parse_chat_argument)
     )]
     import_chats: Vec<ChatImportArgument>,
     /// Print the import review and exit without installing or saving anything.
-    #[arg(long, requires = "import_previous_setup")]
+    #[arg(long, requires = "import_legacy")]
     review_import: bool,
     #[command(flatten)]
     source: SourceArgs,
@@ -150,7 +150,10 @@ pub(crate) async fn preflight(args: &SetupArgs) -> Result<()> {
     }
     if cfg!(target_os = "linux") {
         if args.cutover {
-            return Err("qwen-pi service cutover requires the macOS oMLX controller".into());
+            return Err(
+                "the service cutover from your previous setup requires the macOS oMLX controller"
+                    .into(),
+            );
         }
         if !args.linux_candidate {
             return Err("managed Linux inference is in hardware qualification; use quip setup --linux-candidate to install the RTX 4090 candidate".into());
@@ -174,7 +177,7 @@ pub(crate) async fn run(paths: RuntimePaths, args: SetupArgs) -> Result<()> {
         return finish_chat_import(&report);
     }
     let source = args.source.resolve()?;
-    let (paths, imported) = if args.import_previous_setup {
+    let (paths, imported) = if args.import_legacy {
         let imported = {
             let source = source.clone();
             let chats = args.import_chats.clone();
@@ -198,7 +201,9 @@ pub(crate) async fn run(paths: RuntimePaths, args: SetupArgs) -> Result<()> {
             && preferences.review.inventory.sessions.is_empty()
             && preferences.review.inventory.models.is_empty()
         {
-            return Err("no qwen-pi settings, chats, or model directories were found".into());
+            return Err(
+                "no settings, chats, or model directories of a previous setup were found".into(),
+            );
         }
         preferences.verify_sources(&source)?;
         (paths, Some(imported))
@@ -295,10 +300,11 @@ async fn run_setup(
     if let Some(imported) = imported {
         imported.apply_global(&mut settings)?;
     } else if settings.execution.managed_model().is_none()
-        && (source.config.join("settings.toml").is_file() || source.runtime.join("pi").is_dir())
+        && (source.config.join("settings.toml").is_file()
+            || source.runtime.join(AGENT_DIR).is_dir())
     {
         eprintln!(
-            "Found qwen-pi data. Run `quip setup --import-qwen-pi --review-import` to review its settings and chats."
+            "Found data from your previous setup. Run `quip setup --import-legacy --review-import` to review its settings and chats."
         );
     }
     let model = selected_model(
@@ -366,7 +372,7 @@ async fn run_setup(
             .activate_setup_cutover(expected, settings, &source.runtime)
             .await?;
         eprintln!(
-            "Quip now manages the legacy oMLX port. To restore qwen-pi, run `quip migration rollback`."
+            "Quip now manages the legacy oMLX port. To restore your previous setup, run `quip migration rollback`."
         );
         activated
     } else {
@@ -559,13 +565,15 @@ async fn prepare_model(
             {
                 Ok(directory) => {
                     eprintln!(
-                        "Using verified qwen-pi model files in {}",
+                        "Using verified model files from your previous setup in {}",
                         directory.display()
                     );
                     return Ok(Some(directory));
                 }
                 Err(error) if token.is_cancelled() => return Err(error),
-                Err(error) => eprintln!("Could not verify the existing qwen-pi model: {error}"),
+                Err(error) => {
+                    eprintln!("Could not verify the model of your previous setup: {error}")
+                }
             }
         }
     }

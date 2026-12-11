@@ -31,7 +31,7 @@ fn text(line: &Line<'_>) -> String {
         .collect()
 }
 
-/// Pi's `AltScreenSearchComponent.render` footer and button geometry.
+/// The upstream `AltScreenSearchComponent.render` footer and button geometry.
 fn reference_footer(width: usize) -> (String, Option<(usize, usize, usize, usize)>) {
     let inner = width - 2;
     let (mut previous, mut next, mut separator) = ("↑ Shift+Enter", "↓ Enter", " · ");
@@ -61,7 +61,7 @@ fn reference_footer(width: usize) -> (String, Option<(usize, usize, usize, usize
 }
 
 #[test]
-fn panel_geometry_matches_pi_at_wide_and_narrow_widths() {
+fn panel_geometry_matches_upstream_at_wide_and_narrow_widths() {
     let wide = overlay_rect(Rect::new(0, 0, 100, 32)).unwrap();
     assert_eq!(wide, Rect::new(59, 1, 40, 3));
     let narrow = overlay_rect(Rect::new(0, 0, 28, 19)).unwrap();
@@ -261,7 +261,7 @@ fn reveals_hidden_matches_a_third_down_and_leaves_visible_ones_alone() {
     assert!(!search.refresh(&document, &mut viewport));
     assert_eq!(search.selected, Some(2));
     assert_eq!(viewport.top(), 41);
-    // A match near the end clamps to the last page and, like Pi's
+    // A match near the end clamps to the last page and, like the upstream
     // `disableFollow`, holds the view there instead of following output.
     let mut text = vec![" filler"; 30];
     text[29] = " target";
@@ -408,7 +408,7 @@ fn navigation_labels_hover_and_click_while_wheel_events_fall_through() {
     assert_eq!(search.mode, Mode::Next);
     assert_eq!(search.mouse(at(MouseEventKind::Moved, 60)), (false, true));
     assert_eq!(search.hover, None);
-    // Losing focus drops the underline, as Pi's focus-out does.
+    // Losing focus drops the underline, as the upstream focus-out does.
     assert!(!search.clear_hover());
     search.mouse(at(MouseEventKind::Moved, 90));
     assert!(search.clear_hover());

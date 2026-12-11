@@ -107,7 +107,8 @@ pub async fn run(paths: RuntimePaths, options: PrintOptions) -> Result<()> {
         result = turn::select_session(&mut client, &paths, options.selection, &options.setup, true) => result.map_err(|error| selection_error(&paths, error))?,
         _ = interrupts.recv() => return Err(before_turn_interrupt()),
     };
-    // Pi cannot record such a choice, so this case has no Pi text.
+    // The upstream session format cannot record such a choice, so this case
+    // has no upstream text.
     if !ephemeral && let turn::Directory::Override(cwd_override) = turn::directory(&session) {
         eprintln!(
             "Using working directory {} (stored directory is missing)",
@@ -216,7 +217,7 @@ pub async fn run(paths: RuntimePaths, options: PrintOptions) -> Result<()> {
     }
 }
 
-/// Pi's error for a chat whose stored directory `cwd` no longer exists. The
+/// The upstream error for a chat whose stored directory `cwd` no longer exists. The
 /// session file line names the journal, as `/session` does.
 fn missing_directory(paths: &RuntimePaths, cwd: &str) -> Box<dyn Error> {
     match crate::process_cwd() {
@@ -230,7 +231,7 @@ fn missing_directory(paths: &RuntimePaths, cwd: &str) -> Box<dyn Error> {
     }
 }
 
-/// A selection's error, with Pi's text for a missing stored directory.
+/// A selection's error, with the upstream text for a missing stored directory.
 fn selection_error(paths: &RuntimePaths, error: RuntimeError) -> Box<dyn Error> {
     match error {
         RuntimeError::MissingStoredDirectory { cwd, .. } => missing_directory(paths, &cwd),
@@ -238,8 +239,8 @@ fn selection_error(paths: &RuntimePaths, error: RuntimeError) -> Box<dyn Error> 
     }
 }
 
-/// Pi checks the stored directory of a chat it resumes before it resolves
-/// the model flags. When those fail, print mode looks the chat up and
+/// The stored directory of a resumed chat is checked before
+/// the model flags resolve. When those fail, print mode looks the chat up and
 /// reports a missing stored directory with no usable override in their
 /// place. A chat that cannot be looked up, or that could run, leaves the
 /// flags' error to be reported.

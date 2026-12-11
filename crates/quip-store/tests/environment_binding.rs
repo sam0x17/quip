@@ -419,7 +419,7 @@ fn an_imported_chat_that_was_never_bound_takes_its_first_binding_as_imported() {
                 cwd_override: None,
             },
             PreparedImport {
-                source_identity: "qwen-pi:binding".into(),
+                source_identity: "legacy:binding".into(),
                 format_version: 3,
                 converter_version: 1,
                 source: BlobRef {
@@ -427,9 +427,9 @@ fn an_imported_chat_that_was_never_bound_takes_its_first_binding_as_imported() {
                     byte_length: 64,
                     media_type: "application/x-ndjson".into(),
                 },
-                original_session_id: "pi-binding".into(),
+                original_session_id: "legacy-binding".into(),
                 name: Some("Imported chat".into()),
-                source_cwd: Some("/pi/project".into()),
+                source_cwd: Some("/legacy/project".into()),
                 parent_session: None,
                 created_at: Some(2),
                 entries: Vec::new(),
@@ -501,7 +501,7 @@ fn import_unbound(store: &mut Store, label: &str, now: TimestampMs) -> Session {
                 cwd_override: None,
             },
             PreparedImport {
-                source_identity: format!("qwen-pi:{label}"),
+                source_identity: format!("legacy:{label}"),
                 format_version: 3,
                 converter_version: 1,
                 source: BlobRef {
@@ -509,9 +509,9 @@ fn import_unbound(store: &mut Store, label: &str, now: TimestampMs) -> Session {
                     byte_length: 64,
                     media_type: "application/x-ndjson".into(),
                 },
-                original_session_id: format!("pi-{label}"),
+                original_session_id: format!("legacy-{label}"),
                 name: Some("Imported chat".into()),
-                source_cwd: Some("/pi/project".into()),
+                source_cwd: Some("/legacy/project".into()),
                 parent_session: None,
                 created_at: Some(now),
                 entries: Vec::new(),
@@ -1042,7 +1042,7 @@ fn an_imported_chat_that_was_never_bound_forks_only_with_a_snapshot() {
                 cwd_override: None,
             },
             PreparedImport {
-                source_identity: "qwen-pi:fork".into(),
+                source_identity: "legacy:fork".into(),
                 format_version: 3,
                 converter_version: 1,
                 source: BlobRef {
@@ -1050,9 +1050,9 @@ fn an_imported_chat_that_was_never_bound_forks_only_with_a_snapshot() {
                     byte_length: 64,
                     media_type: "application/x-ndjson".into(),
                 },
-                original_session_id: "pi-fork".into(),
+                original_session_id: "legacy-fork".into(),
                 name: Some("Imported chat".into()),
-                source_cwd: Some("/pi/project".into()),
+                source_cwd: Some("/legacy/project".into()),
                 parent_session: None,
                 created_at: Some(2),
                 entries: vec![quip_store::PreparedImportEntry {
@@ -1174,7 +1174,7 @@ fn every_chat_that_names_a_snapshot_counts_as_a_reference() {
                 cwd_override: None,
             },
             PreparedImport {
-                source_identity: "qwen-pi:references".into(),
+                source_identity: "legacy:references".into(),
                 format_version: 3,
                 converter_version: 1,
                 source: BlobRef {
@@ -1182,7 +1182,7 @@ fn every_chat_that_names_a_snapshot_counts_as_a_reference() {
                     byte_length: 64,
                     media_type: "application/x-ndjson".into(),
                 },
-                original_session_id: "pi-references".into(),
+                original_session_id: "legacy-references".into(),
                 name: None,
                 source_cwd: None,
                 parent_session: None,

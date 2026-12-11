@@ -1,20 +1,21 @@
 {
   "fixture_format": 1,
   "generated_utc_date": "2026-12-08",
+  "names": "Package names and paths write the first word of the upstream package names as <name>.",
   "packages": [
     {
-      "name": "@earendil-works/pi-coding-agent",
+      "name": "@earendil-works/<name>-coding-agent",
       "version": "1.8.0",
       "license": "MIT"
     },
     {
-      "name": "@earendil-works/pi-ai",
+      "name": "@earendil-works/<name>-ai",
       "version": "1.8.0",
       "license": "MIT"
     }
   ],
   "npm_registry_metadata": {
-    "tarball": "https://registry.npmjs.org/@earendil-works/pi-coding-agent/-/pi-coding-agent-1.8.0.tgz",
+    "tarball": "https://registry.npmjs.org/@earendil-works/<name>-coding-agent/-/<name>-coding-agent-1.8.0.tgz",
     "integrity": "sha512-0ZsEDc+/Gl/ag6TNpPGecIWfC0DGsaVJonAT/8erGfBbSBwd8y/MQHZ+27uKT6SdWRsNjORQgcOz+dBILLep5g==",
     "shasum": "510c76f32e26bfffe91f18b82f3dd3c036504b63",
     "note": "Registry-advertised metadata fetched at capture time. Installed source hashes below identify the executed oracle; a whole-tarball-to-installation comparison was not performed."
@@ -44,15 +45,15 @@
       "sha256": "4dc1befb84d59716cfa561a52c3208cd7b9805409258ae296ecf507c3128e7c6"
     },
     {
-      "package_relative_path": "node_modules/@earendil-works/pi-ai/package.json",
+      "package_relative_path": "node_modules/@earendil-works/<name>-ai/package.json",
       "sha256": "135df2ea836bf1727215f5dba13f2095129f58c2e38b687c51b9f9aa314924e8"
     },
     {
-      "package_relative_path": "node_modules/@earendil-works/pi-ai/dist/utils/transcript.js",
+      "package_relative_path": "node_modules/@earendil-works/<name>-ai/dist/utils/transcript.js",
       "sha256": "f01f0d0350ad47b6b91ce5ff788a3321deb40f3a7ac657cce360a91e1590f74d"
     },
     {
-      "package_relative_path": "node_modules/@earendil-works/pi-ai/dist/utils/text.js",
+      "package_relative_path": "node_modules/@earendil-works/<name>-ai/dist/utils/text.js",
       "sha256": "f27664e8761b986b64adc7c5aedf98449f68aa6b6b94e9fae43aa05b0a73aa52"
     }
   ],
@@ -96,9 +97,9 @@
     {
       "name": "unknown-and-null-v3",
       "input": "unknown-and-null-v3.input.jsonl",
-      "input_sha256": "40402b841b398a7765619aa5f6282a0df29fb54b8759ee20f2297541fd7c34ef",
+      "input_sha256": "267143b72f194ccb7e9d02ff05ad0f72fa2069ddd0e72bd1a201874ecf9b9673",
       "expected": "unknown-and-null-v3.expected.json",
-      "expected_sha256": "1b62467b5b82639ed42b4a52cdc56f481716fb27f4c889d58b0413954a2365c4",
+      "expected_sha256": "db1e8b017a3e17b14553154872124df296c17f27e82a462801e0a38bf0244aa4",
       "cases": 2
     },
     {

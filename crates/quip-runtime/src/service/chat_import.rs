@@ -1,4 +1,4 @@
-//! Import reviewed Pi chats after setup has committed the new service.
+//! Import reviewed chats of the earlier install after setup has committed the new service.
 
 use super::*;
 use crate::migration::ReviewedChatBatch;

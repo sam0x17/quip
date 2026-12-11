@@ -10,33 +10,33 @@ use std::collections::BTreeMap;
 const FIXTURES: &[(&str, &str, &str)] = &[
     (
         "branches-v3",
-        include_str!("../../../fixtures/legacy-sessions/branches-v3.input.jsonl"),
-        include_str!("../../../fixtures/legacy-sessions/branches-v3.expected.json"),
+        include_str!("../../../fixtures/baseline/branches-v3.input.jsonl"),
+        include_str!("../../../fixtures/baseline/branches-v3.expected.json"),
     ),
     (
         "compactions-v3",
-        include_str!("../../../fixtures/legacy-sessions/compactions-v3.input.jsonl"),
-        include_str!("../../../fixtures/legacy-sessions/compactions-v3.expected.json"),
+        include_str!("../../../fixtures/baseline/compactions-v3.input.jsonl"),
+        include_str!("../../../fixtures/baseline/compactions-v3.expected.json"),
     ),
     (
         "unknown-and-null-v3",
-        include_str!("../../../fixtures/legacy-sessions/unknown-and-null-v3.input.jsonl"),
-        include_str!("../../../fixtures/legacy-sessions/unknown-and-null-v3.expected.json"),
+        include_str!("../../../fixtures/baseline/unknown-and-null-v3.input.jsonl"),
+        include_str!("../../../fixtures/baseline/unknown-and-null-v3.expected.json"),
     ),
     (
         "fork-source-v3",
-        include_str!("../../../fixtures/legacy-sessions/fork-source-v3.input.jsonl"),
-        include_str!("../../../fixtures/legacy-sessions/fork-source-v3.expected.json"),
+        include_str!("../../../fixtures/baseline/fork-source-v3.input.jsonl"),
+        include_str!("../../../fixtures/baseline/fork-source-v3.expected.json"),
     ),
     (
         "fork-extracted-v3",
-        include_str!("../../../fixtures/legacy-sessions/fork-extracted-v3.input.jsonl"),
-        include_str!("../../../fixtures/legacy-sessions/fork-extracted-v3.expected.json"),
+        include_str!("../../../fixtures/baseline/fork-extracted-v3.input.jsonl"),
+        include_str!("../../../fixtures/baseline/fork-extracted-v3.expected.json"),
     ),
 ];
 
 #[test]
-fn all_sixteen_captured_pi_projections_match_without_changing_imported_records() {
+fn all_sixteen_captured_projections_match_without_changing_imported_records() {
     let mut case_count = 0;
     for (name, input, oracle) in FIXTURES {
         let expected: Value = serde_json::from_str(oracle).unwrap();
@@ -675,7 +675,7 @@ fn unsupported_edited_content_is_preserved_and_blocks_the_import_even_before_its
 }
 
 #[test]
-fn malformed_pi_content_and_summaries_never_look_ready_for_execution() {
+fn malformed_session_content_and_summaries_never_look_ready_for_execution() {
     for entry in [
         json!({"type":"message", "message":{"role":"user", "content":[{"type":"text"}]}}),
         json!({"type":"message", "message":{"role":"system", "content":"instructions with no timestamp"}}),

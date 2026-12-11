@@ -3,7 +3,7 @@ mod system_files;
 mod template;
 
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
-use quip_types::{MAX_STORED_TEXT_BYTES, PromptTemplateInfo, ResourceInventory};
+use quip_types::{MAX_STORED_TEXT_BYTES, PromptTemplateInfo, ResourceInventory, compat};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, OpenOptions},
@@ -57,19 +57,19 @@ impl ProjectResources {
             ));
         }
         let mut resources = Self::load_instructions(cwd, config, compat_agent_dir)?;
-        let pi = compat_agent_dir.map(|dir| cwd.join(dir));
+        let agent_dir = compat_agent_dir.map(|dir| cwd.join(dir));
         let mut budget = Budget {
             entries: MAX_ENTRIES,
             bytes: MAX_TEMPLATE_CATALOG_BYTES,
             metadata: 1024 * 1024,
         };
-        // Pi's package-manager rank places project auto-discovery before user auto-discovery.
+        // The upstream package-manager rank places project auto-discovery before user auto-discovery.
         // The resource loader appends additional CLI template paths after those ranked entries.
         let roots = [
             Some(cwd.join(".quip/prompts")),
-            Some(cwd.join(".pi/prompts")),
+            Some(cwd.join(compat::PROJECT_DIR).join("prompts")),
             Some(config.join("prompts")),
-            pi.map(|p| p.join("prompts")),
+            agent_dir.map(|p| p.join("prompts")),
         ];
         let mut seen = BTreeSet::new();
         for (path, explicit) in roots
@@ -112,13 +112,13 @@ impl ProjectResources {
         if ancestors.len() > 128 {
             return Err(ResourceError("session path has too many ancestors"));
         }
-        // Pi's agent dir may be relative to the captured cwd. Never consult the daemon's HOME.
-        let pi = compat_agent_dir.map(|dir| cwd.join(dir));
-        let system_files = SystemPromptFiles::discover(cwd, config, pi.as_deref());
+        // The compatible agent directory may be relative to the captured cwd. Never consult the daemon's HOME.
+        let agent_dir = compat_agent_dir.map(|dir| cwd.join(dir));
+        let system_files = SystemPromptFiles::discover(cwd, config, agent_dir.as_deref());
         for message in &system_files.diagnostics {
             resources.diagnostic(message.clone());
         }
-        // Pi lists the system prompt files first, in the order the prompt uses them.
+        // The system prompt files are listed first, in the order the prompt uses them.
         for loaded in [&system_files.system, &system_files.append]
             .into_iter()
             .flatten()
@@ -140,7 +140,7 @@ impl ProjectResources {
                     .push(loaded.path.to_string_lossy().into_owned()),
             }
         }
-        for directory in pi
+        for directory in agent_dir
             .as_deref()
             .into_iter()
             .chain([config])

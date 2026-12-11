@@ -1,5 +1,5 @@
-//! Pi's chat flags, accepted for a new chat and after `resume` and
-//! `continue`. A repeated flag's last value wins, as in Pi.
+//! The upstream chat flags, accepted for a new chat and after `resume` and
+//! `continue`. A repeated flag's last value wins.
 
 use clap::{ArgAction, Args};
 use quip_runtime::chat_setup::{ChatSetup, Diagnostic, ModelRequest};
@@ -17,7 +17,7 @@ pub struct ChatFlags {
     pub provider: Option<String>,
     /// The model pattern or ID, which may name its provider and end with a
     /// thinking level.
-    // Pi's help text, which rustdoc would read as an HTML tag.
+    // The upstream help text, which rustdoc would read as an HTML tag.
     #[arg(
         long,
         value_name = "PATTERN",
@@ -27,8 +27,8 @@ pub struct ChatFlags {
     )]
     pub model: Option<String>,
     /// Set thinking level: off, minimal, low, medium, high, xhigh, max
-    // Every occurrence is kept: Pi warns about each invalid level and keeps
-    // the last valid one.
+    // Every occurrence is kept: each invalid level is warned about, and the
+    // last valid one is kept.
     #[arg(
         long,
         value_name = "LEVEL",
@@ -37,7 +37,7 @@ pub struct ChatFlags {
     )]
     pub thinking: Vec<String>,
     /// List available models (with optional fuzzy search)
-    // Pi takes the next argument as the search unless it starts with `-` or
+    // The next argument is the search unless it starts with `-` or
     // `@`; the argument normalizer attaches it with `=` before clap parses.
     #[arg(
         long = "list-models",
@@ -65,7 +65,7 @@ impl ChatFlags {
         }
     }
 
-    /// The chat setup the flags ask for, with Pi's argument diagnostics: an
+    /// The chat setup the flags ask for, with the upstream argument diagnostics: an
     /// unknown thinking level is a warning, and that occurrence is ignored.
     pub fn setup(&self) -> (ChatSetup, Vec<Diagnostic>) {
         let mut diagnostics = Vec::new();
@@ -126,7 +126,7 @@ mod tests {
     }
 
     #[test]
-    fn values_may_start_with_a_dash_as_pi_takes_the_next_argument() {
+    fn values_may_start_with_a_dash_as_the_next_argument_is_taken() {
         let flags = parse(&["--model", "-x", "--provider", "--print"]);
         assert_eq!(flags.model.as_deref(), Some("-x"));
         assert_eq!(flags.provider.as_deref(), Some("--print"));

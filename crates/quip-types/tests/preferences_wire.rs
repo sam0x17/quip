@@ -39,7 +39,7 @@ fn default_tables_serialize_empty_and_missing_keys_take_defaults() {
 }
 
 #[test]
-fn non_default_values_round_trip_with_pi_spellings() {
+fn non_default_values_round_trip_with_their_spellings() {
     let ui = UiPreferences {
         tui_mode: TuiMode::Regular,
         double_escape_action: DoubleEscapeAction::None,
@@ -102,12 +102,12 @@ fn non_default_values_round_trip_with_pi_spellings() {
     assert_eq!(decode::<ThinkingPreferences>(value).unwrap(), thinking);
 }
 
-/// The saved default takes any of Pi's seven levels. Quip's four levels are
+/// The saved default takes any of the seven thinking levels. Quip's four levels are
 /// written exactly as `ReasoningLevel` writes them, so files saved before
-/// the default took Pi's levels load unchanged and an older build reads a
+/// the default took all seven levels load unchanged and an older build reads a
 /// file that uses only those four.
 #[test]
-fn the_default_level_takes_pi_spellings_and_keeps_quip_spellings() {
+fn the_default_level_takes_all_seven_spellings_and_keeps_quip_spellings() {
     for level in ThinkingLevel::ALL {
         let value = json!({"default": level.as_str()});
         let thinking: ThinkingPreferences = decode(value.clone()).unwrap();

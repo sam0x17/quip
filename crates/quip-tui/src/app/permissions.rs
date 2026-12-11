@@ -1,9 +1,9 @@
 //! `/permissions`: a Quip command that sets the agent permissions in the
 //! global settings at once. With no argument it opens a selector laid out as
-//! Pi 1.8.0's thinking selector (`/thinking`), whose rows it follows.
+//! the upstream 1.8.0 thinking selector (`/thinking`), whose rows it follows.
 //! See ../../UPSTREAM-LICENSE for the upstream MIT notice.
 //!
-//! Pi has no permission UI, so nothing here appears unless the user asks
+//! Upstream has no permission UI, so nothing here appears unless the user asks
 //! for it or the permissions are restricted.
 
 use super::{App, completion::match_score, input::dialog_key};
@@ -387,7 +387,7 @@ impl App {
     /// under as it opens the chat. A root chat opened while they are
     /// restricted, or while settings.toml keeps them from applying as it
     /// says, gets one warning line; under full permissions nothing is shown,
-    /// so the screen stays Pi's.
+    /// so the screen stays as upstream draws it.
     pub(super) fn permissions_attached(&mut self) {
         self.permissions.stamp = self.paths.as_ref().map(stamp);
         let saved = self.agent_permissions();
@@ -515,7 +515,7 @@ impl App {
         now == Some(AgentPermissions::FULL) && self.permissions_now_full()
     }
 
-    /// Reports a finished write in the status line, as Pi reports a
+    /// Reports a finished write in the status line, as upstream reports a
     /// thinking level: `Agent permissions: full`, followed by what keeps
     /// the file from applying as written, and what a narrowing or file
     /// writes without the shell mean. Returns whether anything changed on

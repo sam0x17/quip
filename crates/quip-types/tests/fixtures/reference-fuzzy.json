@@ -1,7 +1,7 @@
 {
- "generator": "oracle-fuzzy.mjs",
+ "generator": "reference-fuzzy.mjs",
  "source": {
-  "package": "@earendil-works/pi-tui",
+  "package": "@earendil-works/<name>-tui",
   "version": "1.8.0",
   "file": "dist/fuzzy.js",
   "sha256": "52cb2831cee3b36cdeb3daadcb9f65a9045cfdcd1711e27657eab1fb4aeb8e13"

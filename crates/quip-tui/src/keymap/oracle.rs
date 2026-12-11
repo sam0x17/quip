@@ -1,5 +1,5 @@
-//! Parity with Pi 1.8.0, checked against `tests/fixtures/oracle-keys.json`, which
-//! `tests/fixtures/oracle-keys.mjs` captures from Pi's own keybinding code.
+//! Parity with upstream 1.8.0, checked against `tests/fixtures/reference-keys.json`, which
+//! `tests/fixtures/reference-keys.mjs` captures from the upstream keybinding code.
 
 use super::{
     Action, KeyId, Keymap, Platform,
@@ -14,7 +14,7 @@ use std::{collections::BTreeSet, sync::OnceLock};
 fn oracle() -> &'static Value {
     static ORACLE: OnceLock<Value> = OnceLock::new();
     ORACLE.get_or_init(|| {
-        serde_json::from_str(include_str!("../../tests/fixtures/oracle-keys.json")).unwrap()
+        serde_json::from_str(include_str!("../../tests/fixtures/reference-keys.json")).unwrap()
     })
 }
 
@@ -75,7 +75,7 @@ fn oracle_holds_every_documented_case() {
 }
 
 #[test]
-fn oracle_was_captured_from_pi_1_8_0() {
+fn oracle_was_captured_from_upstream_1_8_0() {
     let oracle = oracle();
     assert_eq!(oracle["oracle_version"], "1.8.0");
     for path in [
@@ -84,15 +84,15 @@ fn oracle_was_captured_from_pi_1_8_0() {
         "dist/modes/interactive/components/keybinding-hints.js",
         "dist/modes/interactive/interactive-mode.js",
         "dist/utils/wsl.js",
-        "node_modules/@earendil-works/pi-tui/dist/keybindings.js",
-        "node_modules/@earendil-works/pi-tui/dist/keys.js",
+        "node_modules/@earendil-works/<name>-tui/dist/keybindings.js",
+        "node_modules/@earendil-works/<name>-tui/dist/keys.js",
     ] {
         assert!(oracle["sources"][path].is_string(), "{path}");
     }
 }
 
 #[test]
-fn actions_match_pi_on_every_platform() {
+fn actions_match_upstream_on_every_platform() {
     for (name, platform) in platforms() {
         let expected = array(&oracle()["keybindings"][name]);
         let keymap = Keymap::defaults(platform);
@@ -118,10 +118,12 @@ fn actions_match_pi_on_every_platform() {
                 info.id
             );
         }
-        // Quip's own actions follow Pi's and use IDs Pi does not have.
+        // Quip's own actions follow the upstream ones and use IDs upstream does not have.
         for action in &Action::ALL[UPSTREAM_ACTIONS..] {
             assert!(
-                expected.iter().all(|pi| pi["id"] != action.id()),
+                expected
+                    .iter()
+                    .all(|upstream| upstream["id"] != action.id()),
                 "{}",
                 action.id()
             );
@@ -131,7 +133,7 @@ fn actions_match_pi_on_every_platform() {
 }
 
 #[test]
-fn legacy_names_match_pi() {
+fn legacy_names_match_upstream() {
     let expected = array(&oracle()["migrations"]);
     assert_eq!(expected.len(), LEGACY_NAMES.len());
     for ((name, action), expected) in LEGACY_NAMES.iter().zip(expected) {
@@ -141,7 +143,7 @@ fn legacy_names_match_pi() {
 }
 
 #[test]
-fn key_grammar_matches_pi() {
+fn key_grammar_matches_upstream() {
     for case in array(&oracle()["grammar"]) {
         let Some(text) = case["value"].as_str() else {
             continue;
@@ -155,8 +157,8 @@ fn key_grammar_matches_pi() {
 }
 
 #[test]
-fn key_values_in_files_match_pi() {
-    // Values that are not strings only arise in files: Pi drops the entry unless it is a key
+fn key_values_in_files_match_upstream() {
+    // Values that are not strings only arise in files: upstream drops the entry unless it is a key
     // or a list of keys that all follow the grammar.
     for case in array(&oracle()["grammar"]) {
         let document = serde_json::json!({ "app.session.new": case["value"] }).to_string();
@@ -171,14 +173,14 @@ fn key_values_in_files_match_pi() {
 }
 
 #[test]
-fn keybinding_files_resolve_as_pi_does() {
+fn keybinding_files_resolve_as_upstream_does() {
     for (name, platform) in platforms() {
         let defaults = array(&oracle()["keybindings"][name]);
         for case in array(&oracle()["files"][name]) {
             let label = format!("{name} {}", case["label"].as_str().unwrap());
             let source = case["source"].as_str().unwrap();
             let changed = case["changed"].as_object().unwrap();
-            // Pi keeps the entries it accepts under their action IDs, before normalizing.
+            // Upstream keeps the entries it accepts under their action IDs, before normalizing.
             let accepted: BTreeSet<&str> = case["user"]
                 .as_object()
                 .unwrap()
@@ -189,7 +191,7 @@ fn keybinding_files_resolve_as_pi_does() {
             let read = match file::parse(source, Format::Json) {
                 Ok(read) => read,
                 Err(error) => {
-                    // Pi ignores a file it cannot parse, or whose root is not an object.
+                    // Upstream ignores a file it cannot parse, or whose root is not an object.
                     assert!(
                         changed.is_empty() && accepted.is_empty(),
                         "{label}: {error}"
@@ -204,8 +206,8 @@ fn keybinding_files_resolve_as_pi_does() {
                 .collect();
             assert_eq!(overridden, accepted, "{label}");
             let keymap = Keymap::new(platform, read.overrides);
-            for (action, pi) in Action::ALL[..UPSTREAM_ACTIONS].iter().zip(defaults) {
-                let expected = changed.get(action.id()).unwrap_or(&pi["defaults"]);
+            for (action, upstream) in Action::ALL[..UPSTREAM_ACTIONS].iter().zip(defaults) {
+                let expected = changed.get(action.id()).unwrap_or(&upstream["defaults"]);
                 let keys: Vec<&str> = keymap.keys(*action).iter().map(KeyId::raw).collect();
                 assert_eq!(keys, strings(expected), "{label} {}", action.id());
                 assert_eq!(
@@ -220,7 +222,7 @@ fn keybinding_files_resolve_as_pi_does() {
 }
 
 #[test]
-fn key_text_matches_pi() {
+fn key_text_matches_upstream() {
     for (name, darwin) in [("linux", false), ("darwin", true)] {
         for case in array(&oracle()["keytext"][name]) {
             let key = case["key"].as_str().unwrap();
@@ -290,10 +292,10 @@ fn legacy_event(label: &str) -> KeyEvent {
 }
 
 /// crossterm cannot tell a row's legacy bytes from its CSI-u sequence, so Quip matches every key
-/// Pi matches for either. The one addition is Quip's own: a shifted symbol also matches without
+/// upstream matches for either. The one addition is Quip's own: a shifted symbol also matches without
 /// Shift.
 #[test]
-fn legacy_input_matches_what_pi_matches_for_either_encoding() {
+fn legacy_input_matches_what_upstream_matches_for_either_encoding() {
     let legacy = &oracle()["legacy"];
     let keys: Vec<KeyId> = strings(&legacy["keys"])
         .into_iter()

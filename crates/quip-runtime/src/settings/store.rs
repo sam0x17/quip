@@ -1664,9 +1664,12 @@ mod cache_tests {
         assert_eq!(padded.trim_end(), base.trim_end(), "{padded}");
 
         // The user's comment keeps an emptied table and its comment.
-        let commented = "schema_version = 1\nrevision = 2\n\n[execution]\nmode = \"journal_only\"\n\n# Pi levels\n[thinking.models]\n\"qwen3.5\" = \"low\"\n";
+        let commented = "schema_version = 1\nrevision = 2\n\n[execution]\nmode = \"journal_only\"\n\n# Agent levels\n[thinking.models]\n\"qwen3.5\" = \"low\"\n";
         let kept = set_leaf(commented, "thinking.models.\"qwen3.5\"", None).unwrap();
-        assert!(kept.ends_with("# Pi levels\n[thinking.models]\n"), "{kept}");
+        assert!(
+            kept.ends_with("# Agent levels\n[thinking.models]\n"),
+            "{kept}"
+        );
     }
 
     /// A misspelled key is refused even when its path runs through an empty

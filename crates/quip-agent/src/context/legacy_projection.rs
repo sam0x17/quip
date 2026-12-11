@@ -20,7 +20,7 @@ pub struct LegacySourceContribution {
     pub count: usize,
 }
 
-/// Compatibility snapshots retain heterogeneous Pi messages verbatim where
+/// Compatibility snapshots retain heterogeneous session messages verbatim where
 /// possible, including provider metadata, signatures, images, and usage fields.
 /// They are not native `Message`s and must not be sent to a provider unchanged.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -43,7 +43,7 @@ pub struct LegacyProjection {
     /// These ranges index `context.collapsed_system_messages`.
     pub tool_groups: Vec<MessageGroup>,
     /// Unknown semantics anywhere in the source keep the imported session
-    /// read-only, even when Pi omits that entry from this selected branch.
+    /// read-only, even when the source projection omits that entry from this selected branch.
     pub issues: Vec<ProjectionIssue>,
 }
 
@@ -323,7 +323,7 @@ fn entry_messages(entry: &LegacyEntry, issues: &mut Vec<ProjectionIssue>) -> Vec
                     issues,
                     entry,
                     IssueKind::UnknownMessageRole,
-                    "unsupported Pi runtime message role; raw message retained",
+                    "unsupported session runtime message role; raw message retained",
                 );
             }
             if message.get("content").is_none_or(Value::is_null) {
@@ -509,7 +509,7 @@ fn validate_message(message: &Value, entry: &LegacyEntry, issues: &mut Vec<Proje
             issues,
             entry,
             IssueKind::UnknownMessageRole,
-            "unsupported Pi runtime message role; raw message retained",
+            "unsupported session runtime message role; raw message retained",
         );
     }
     if let Some(content) = message.get("content") {
@@ -536,7 +536,7 @@ fn validate_message(message: &Value, entry: &LegacyEntry, issues: &mut Vec<Proje
                             issues,
                             entry,
                             IssueKind::UnknownContentBlock,
-                            "unsupported Pi content block; raw block retained",
+                            "unsupported session content block; raw block retained",
                         );
                         continue;
                     }
@@ -571,7 +571,7 @@ fn validate_message(message: &Value, entry: &LegacyEntry, issues: &mut Vec<Proje
                 issues,
                 entry,
                 IssueKind::InvalidContent,
-                "system message needs a timestamp for lossless Pi prompt replay",
+                "system message needs a timestamp for lossless session prompt replay",
             );
         }
         if let Some(sections) = message.get("sections")

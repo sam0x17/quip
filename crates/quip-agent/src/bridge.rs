@@ -35,7 +35,7 @@ pub enum BridgeError {
     Io(#[from] std::io::Error),
 }
 
-/// The text a blocked image is sent as, Pi's `blockImages` placeholder.
+/// The text a blocked image is sent as, the upstream `blockImages` placeholder.
 pub const BLOCKED_IMAGE_TEXT: &str = "Image reading is disabled.";
 
 /// Request construction has a separate memory bound from the model's token
@@ -48,7 +48,7 @@ pub struct RequestOptions {
     /// complete historical message remains in storage.
     pub replay_thinking: bool,
     /// Send each image in user input and tool results as
-    /// [`BLOCKED_IMAGE_TEXT`], merging consecutive copies, as Pi does with
+    /// [`BLOCKED_IMAGE_TEXT`], merging consecutive copies, as upstream does with
     /// `images.blockImages`. Images are not read, and the stored messages
     /// keep them.
     pub block_images: bool,
@@ -588,10 +588,10 @@ pub fn blocked_image_placeholders(message: &Message) -> usize {
     })
 }
 
-/// Pi's `blockImages` rewrite of one user or tool message, block by block
+/// The upstream `blockImages` rewrite of one user or tool message, block by block
 /// (`sdk.js:161-190`): each image becomes [`BLOCKED_IMAGE_TEXT`], and that
 /// text right after the same text is dropped, so consecutive copies merge.
-/// Pi rewrites only messages that have images.
+/// Only messages that have images are rewritten.
 struct BlockedImages {
     /// The previous block was, or became, the placeholder text.
     after_placeholder: bool,

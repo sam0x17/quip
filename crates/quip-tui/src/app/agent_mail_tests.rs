@@ -1,4 +1,4 @@
-//! The pending area's agent lines, below Pi's queued-input lines.
+//! The pending area's agent lines, below the upstream queued-input lines.
 
 use super::*;
 use ratatui::{Terminal, backend::TestBackend};
@@ -76,7 +76,7 @@ fn queue_block(screen: &[String]) -> Vec<String> {
 }
 
 #[test]
-fn pending_area_shows_an_agent_question_below_the_pi_queue() {
+fn pending_area_shows_an_agent_question_below_the_input_queue() {
     let mut app = super::tests::attached();
     queue(&mut app);
     mailbox(
@@ -104,7 +104,7 @@ fn pending_area_shows_an_agent_question_below_the_pi_queue() {
 }
 
 #[test]
-fn pi_queue_lines_and_alt_up_hint_are_unchanged() {
+fn queue_lines_and_alt_up_hint_are_unchanged() {
     let mut app = super::tests::attached();
     queue(&mut app);
     let before = screen(&mut app);

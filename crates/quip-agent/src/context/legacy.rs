@@ -1,6 +1,6 @@
-//! Lossless Pi v3 intermediate representation and compatibility projection.
+//! Lossless intermediate representation of version 3 session files and compatibility projection.
 //!
-//! Parsing rejects malformed graphs instead of adopting Pi's silent truncation or
+//! Parsing rejects malformed graphs instead of adopting the upstream silent truncation or
 //! fallback behavior. Unknown semantic entries remain available in `entries` and
 //! make the import read-only. No filesystem access, ID rewriting, environment
 //! binding, attachment decoding, or database transaction happens here.
@@ -139,7 +139,7 @@ impl LegacySession {
         limits: LegacyImportLimits,
     ) -> Result<Self, ProjectionError> {
         if input.len() > limits.max_source_bytes {
-            return Err(ProjectionError::LimitExceeded("Pi source byte limit"));
+            return Err(ProjectionError::LimitExceeded("session source byte limit"));
         }
         let mut header = None;
         let mut entries = Vec::new();
@@ -151,7 +151,7 @@ impl LegacySession {
                 continue;
             }
             if line.len() > limits.max_entry_bytes {
-                return Err(ProjectionError::LimitExceeded("Pi entry byte limit"));
+                return Err(ProjectionError::LimitExceeded("session entry byte limit"));
             }
             let raw: Value = serde_json::from_str(line).map_err(|_| {
                 invalid(source_line, "invalid JSON; no lines were silently skipped")
@@ -162,7 +162,7 @@ impl LegacySession {
                 if name != "session" || raw["version"].as_u64() != Some(3) {
                     return Err(invalid(
                         source_line,
-                        "the first record must be a Pi v3 session header",
+                        "the first record must be a version 3 session header",
                     ));
                 }
                 if string(&raw, "id").is_none_or(str::is_empty) {
@@ -175,7 +175,7 @@ impl LegacySession {
                 return Err(invalid(source_line, "multiple session headers"));
             }
             if entries.len() >= limits.max_entries {
-                return Err(ProjectionError::LimitExceeded("Pi entry count limit"));
+                return Err(ProjectionError::LimitExceeded("session entry count limit"));
             }
             let id = string(&raw, "id")
                 .filter(|id| !id.is_empty())
@@ -207,7 +207,7 @@ impl LegacySession {
                 issues.push(ProjectionIssue::new(
                     IssueKind::UnknownEntry,
                     Some(id.clone()),
-                    format!("unsupported Pi entry type {name}; raw entry retained"),
+                    format!("unsupported session entry type {name}; raw entry retained"),
                 ));
             }
             by_id.insert(id.clone(), entries.len());
@@ -220,7 +220,7 @@ impl LegacySession {
                 raw,
             });
         }
-        let header = header.ok_or_else(|| invalid(1, "missing Pi v3 session header"))?;
+        let header = header.ok_or_else(|| invalid(1, "missing version 3 session header"))?;
         validate_graph(&entries, &by_id)?;
         if string(&header, "cwd").is_none_or(|cwd| !std::path::Path::new(cwd).is_absolute()) {
             issues.push(ProjectionIssue::new(
@@ -311,7 +311,7 @@ impl LegacySession {
             LegacyLeaf::Empty => None,
             LegacyLeaf::Last => self.entries.len().checked_sub(1),
             LegacyLeaf::Entry(id) => Some(*self.by_id.get(id).ok_or_else(|| {
-                ProjectionError::InvalidPath("requested Pi leaf does not exist".into())
+                ProjectionError::InvalidPath("requested session leaf does not exist".into())
             })?),
         };
         let mut path = Vec::new();

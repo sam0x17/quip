@@ -1,5 +1,5 @@
-//! Applies a process's model flags and chat name to the chats it opens, as
-//! Pi applies `--provider`, `--model`, `--thinking` and `--name` to a new
+//! Applies a process's model flags and chat name to the chats it opens:
+//! `--provider`, `--model`, `--thinking` and `--name` apply to a new
 //! session.
 //!
 //! The flags resolve once against the daemon's catalog, before any chat
@@ -27,7 +27,7 @@ pub struct ModelRequest {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ChatSetup {
     pub models: ModelRequest,
-    /// Applied once, to the first chat, as Pi applies `--name`.
+    /// Applied once, to the first chat, as `--name` is.
     pub name: Option<String>,
 }
 
@@ -37,7 +37,7 @@ pub enum DiagnosticKind {
     Error,
 }
 
-/// A message for stderr or a notice, printed as Pi prints it.
+/// A message for stderr or a notice, printed as it is.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Diagnostic {
     pub kind: DiagnosticKind,
@@ -78,7 +78,7 @@ pub struct ModelChoice {
 }
 
 impl ModelRequest {
-    /// Chooses a model and level from the daemon's catalog, as Pi's
+    /// Chooses a model and level from the daemon's catalog, as the upstream
     /// `buildSessionOptions` does without `--models`: `--provider` needs
     /// `--model`, a `:<level>` suffix supplies the level, and `--thinking`
     /// overrides it. A `--thinking` without a model applies to the chat's
@@ -130,11 +130,11 @@ impl ChatSetup {
 impl ModelChoice {
     /// The change that gives a chat this choice, or `None` when its saved
     /// preferences already match. The level is clamped to the chosen model,
-    /// or to the chat's current one without a choice, as Pi clamps it; a
+    /// or to the chat's current one without a choice; a
     /// model without levels takes none. A model change carries the level
     /// even when the chat has it, because a model switch without one takes
     /// the saved level for the new model. Without a chosen level it carries
-    /// the chat's own, as Pi keeps a resumed session's level when
+    /// the chat's own, as a resumed session keeps its level when
     /// `--model` gives none; a chat without one follows the saved levels.
     pub fn change(&self, state: &ChatModelState) -> Option<ChatModelChange> {
         let mut changes = Vec::new();
@@ -162,7 +162,7 @@ impl ModelChoice {
     }
 }
 
-/// The change that applies Pi's `level` to the chat once `model` is
+/// The change that applies the thinking `level` to the chat once `model` is
 /// selected, clamped to the levels that model offers, or `None` when it
 /// offers none or, without a model switch, the chat already has the
 /// clamped level.
@@ -376,7 +376,7 @@ mod tests {
     }
 
     #[test]
-    fn thinking_flags_beat_the_suffix_and_errors_use_pi_text() {
+    fn thinking_flags_beat_the_suffix_and_errors_use_the_upstream_text() {
         let catalog = catalog();
         let resolve =
             |provider, model, thinking| request(provider, model, thinking).resolve(&catalog);
@@ -427,7 +427,7 @@ mod tests {
             request(None, Some("qwen"), None).resolve(&[]).1,
             [Diagnostic::error(model_select::NO_MODELS)]
         );
-        // An empty --model chooses nothing, as in Pi.
+        // An empty --model chooses nothing.
         assert_eq!(
             resolve(None, Some(""), None),
             (ModelChoice::default(), Vec::new())
@@ -526,7 +526,7 @@ mod tests {
         );
     }
 
-    /// Pi keeps a resumed session's own level when `--model` gives none, so
+    /// A resumed session keeps its own level when `--model` gives none, so
     /// a model switch without a chosen level carries the chat's own level,
     /// clamped to the new model, and a saved level does not replace it.
     #[test]
@@ -557,7 +557,7 @@ mod tests {
                 ChatModelChange::Thinking(ReasoningLevel::Low),
             ]))
         );
-        // Clamped as Pi clamps it; a model without levels takes none.
+        // Clamped to the model's levels; a model without levels takes none.
         assert_eq!(
             choice("off-only").change(&state(own(None, ReasoningLevel::Xhigh))),
             Some(ChatModelChange::Batch(vec![

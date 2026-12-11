@@ -944,7 +944,7 @@ async fn tool_round_trip_persists_file_effects_results_and_final_answer() {
 }
 
 impl Fixture {
-    /// Give the chat a directory override, as Pi's "Continue in" does, and
+    /// Give the chat a directory override, as the "Continue in" choice does, and
     /// return the override directory.
     fn override_directory(&self) -> std::path::PathBuf {
         let moved = self.root.path().join("moved");

@@ -1,5 +1,6 @@
-//! Atomic publication of converted Pi histories. Callers retain the source
-//! bytes in the blob store and prepare payloads before entering this layer.
+//! Atomic publication of converted version 3 session histories. Callers
+//! retain the source bytes in the blob store and prepare payloads before
+//! entering this layer.
 
 mod graph;
 
@@ -11,6 +12,18 @@ use std::collections::BTreeMap;
 const MAX_ENTRIES: usize = 250_000;
 const MAX_SOURCE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_ID_BYTES: usize = 1024;
+
+// The tables of the first import schema. Journals keep the names they were
+// created with, so every query names them as they are.
+pub(crate) const SOURCES: &str = "pi_import_sources";
+pub(crate) const REVISIONS: &str = "pi_import_revisions";
+pub(crate) const ENTRIES: &str = "pi_import_entries";
+pub(crate) const BRANCHES: &str = "pi_import_branches";
+pub(crate) const RECEIPTS: &str = "pi_import_receipts";
+
+/// Hashed before a reconversion request. Receipts keep the hashes this made,
+/// so a replayed request still matches.
+const RECONVERT_DOMAIN: &[u8] = b"quip:reconvert-pi:";
 
 #[derive(Clone, Debug)]
 pub struct LegacyImportRequest {
@@ -33,7 +46,7 @@ pub struct PreparedImport {
     pub source_cwd: Option<String>,
     pub parent_session: Option<String>,
     pub created_at: Option<TimestampMs>,
-    /// Parent-first order. Source lines and the reopened head preserve Pi's
+    /// Parent-first order. Source lines and the reopened head preserve the source's
     /// independent serialization order.
     pub entries: Vec<PreparedImportEntry>,
     pub reopened_head: Option<NodeId>,
@@ -190,7 +203,7 @@ impl Store {
                 || latest.format_version != input.format_version
             {
                 return Err(StoreError::Conflict(
-                    "source import identity belongs to a different Pi session or format".into(),
+                    "source import identity belongs to a different session or format".into(),
                 ));
             }
             if commands::live_run(&tx, latest.session_id)?
@@ -226,8 +239,8 @@ impl Store {
     pub fn session_legacy_import(&self, id: SessionId) -> Result<LegacyImportRevision> {
         if schema_available(&self.connection)? {
             let record: Option<String> = self.connection.query_row(
-                "SELECT r.record FROM pi_import_sources s JOIN pi_import_revisions r
-                 ON r.identity = s.identity AND r.revision = s.latest_revision WHERE s.session_id = ?1",
+                &format!("SELECT r.record FROM {SOURCES} s JOIN {REVISIONS} r
+                 ON r.identity = s.identity AND r.revision = s.latest_revision WHERE s.session_id = ?1"),
                 [id.to_string()], |row| row.get(0),
             ).optional()?;
             if let Some(record) = record {
@@ -235,7 +248,7 @@ impl Store {
             }
         }
         Err(StoreError::NotFound {
-            kind: "Pi import for session",
+            kind: "legacy import for session",
             id: id.to_string(),
         })
     }
@@ -286,7 +299,7 @@ impl Store {
         entry_mappings(&self.connection, identity, revision)
     }
 
-    pub fn pi_import_branches(
+    pub fn legacy_import_branches(
         &self,
         identity: &str,
         revision: Revision,
@@ -295,11 +308,11 @@ impl Store {
     ) -> Result<Vec<LegacyImportBranch>> {
         query_limit(limit)?;
         get_revision(&self.connection, identity, revision)?;
-        let mut statement = self.connection.prepare(
-            "SELECT position, branch_id, imported_head FROM pi_import_branches
+        let mut statement = self.connection.prepare(&format!(
+            "SELECT position, branch_id, imported_head FROM {BRANCHES}
              WHERE identity = ?1 AND revision = ?2 AND position > ?3
-             ORDER BY position LIMIT ?4",
-        )?;
+             ORDER BY position LIMIT ?4"
+        ))?;
         let rows = statement.query_map(
             params![
                 identity,
@@ -425,23 +438,25 @@ pub(super) fn require_editable(connection: &Connection, branch: &Branch) -> Resu
     // fork at an imported node may proceed only if some compatible revision
     // contains that exact node and its immutable ancestry.
     let read_only: bool = connection.query_row(
-        "SELECT COALESCE(
+        &format!(
+            "SELECT COALESCE(
             (SELECT r.read_only
-             FROM pi_import_branches b
-             JOIN pi_import_revisions r USING (identity, revision)
+             FROM {BRANCHES} b
+             JOIN {REVISIONS} r USING (identity, revision)
              WHERE b.branch_id = ?1),
             (SELECT MIN(r.read_only)
-             FROM pi_import_entries e
-             JOIN pi_import_revisions r USING (identity, revision)
+             FROM {ENTRIES} e
+             JOIN {REVISIONS} r USING (identity, revision)
              WHERE e.node_id = ?2),
             0
-        )",
+        )"
+        ),
         params![branch.id.to_string(), branch.head.map(|id| id.to_string())],
         |row| row.get(0),
     )?;
     if read_only {
         return Err(StoreError::Conflict(
-            "branch contains unresolved read-only Pi history".into(),
+            "branch contains unresolved read-only imported history".into(),
         ));
     }
     if foreign_import::is_read_only_branch(connection, branch)?
@@ -454,7 +469,7 @@ pub(super) fn require_editable(connection: &Connection, branch: &Branch) -> Resu
     Ok(())
 }
 
-/// Whether a chat holds history recorded elsewhere: a reviewed Pi import, a
+/// Whether a chat holds history recorded elsewhere: a reviewed version 3 session import, a
 /// Claude Code or Codex import, or a native export from another journal. Such
 /// history never runs as pending work.
 pub(super) fn is_imported_session(connection: &Connection, id: SessionId) -> Result<bool> {
@@ -467,7 +482,7 @@ pub(super) fn is_imported_session(connection: &Connection, id: SessionId) -> Res
         return Ok(true);
     }
     Ok(connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM pi_import_sources WHERE session_id = ?1)",
+        &format!("SELECT EXISTS(SELECT 1 FROM {SOURCES} WHERE session_id = ?1)"),
         [id.to_string()],
         |row| row.get(0),
     )?)
@@ -489,11 +504,13 @@ fn select_reconverted_branch(
     // branches differently. A native or advanced branch has no matching row.
     let source_id: Option<Option<String>> = connection
         .query_row(
-            "SELECT e.source_id FROM pi_import_branches b
+            &format!(
+                "SELECT e.source_id FROM {BRANCHES} b
          JOIN branches active ON active.id = b.branch_id AND active.head IS b.imported_head
-         LEFT JOIN pi_import_entries e ON e.identity = b.identity
+         LEFT JOIN {ENTRIES} e ON e.identity = b.identity
              AND e.revision = b.revision AND e.node_id = b.imported_head
-         WHERE b.branch_id = ?1 AND b.revision = ?2",
+         WHERE b.branch_id = ?1 AND b.revision = ?2"
+            ),
             params![
                 chat.active_branch.to_string(),
                 sql_integer(previous.revision)?
@@ -529,19 +546,19 @@ fn get_revision(
 ) -> Result<LegacyImportRevision> {
     if !schema_available(connection)? {
         return Err(StoreError::NotFound {
-            kind: "Pi import revision",
+            kind: "legacy import revision",
             id: revision.to_string(),
         });
     }
     let row: Option<String> = connection
         .query_row(
-            "SELECT record FROM pi_import_revisions WHERE identity = ?1 AND revision = ?2",
+            &format!("SELECT record FROM {REVISIONS} WHERE identity = ?1 AND revision = ?2"),
             params![identity, sql_integer(revision)?],
             |row| row.get(0),
         )
         .optional()?;
     let record = row.ok_or_else(|| StoreError::NotFound {
-        kind: "Pi import revision",
+        kind: "legacy import revision",
         id: revision.to_string(),
     })?;
     Ok(serde_json::from_str(&record)?)
@@ -553,9 +570,11 @@ fn latest_revision(
 ) -> Result<Option<LegacyImportRevision>> {
     let row: Option<String> = connection
         .query_row(
-            "SELECT r.record FROM pi_import_sources s
-         JOIN pi_import_revisions r ON r.identity = s.identity AND r.revision = s.latest_revision
-         WHERE s.identity = ?1",
+            &format!(
+                "SELECT r.record FROM {SOURCES} s
+         JOIN {REVISIONS} r ON r.identity = s.identity AND r.revision = s.latest_revision
+         WHERE s.identity = ?1"
+            ),
             [identity],
             |row| row.get(0),
         )
@@ -569,7 +588,7 @@ fn digest_revision(
     source: &PreparedImport,
 ) -> Result<Option<LegacyImportRevision>> {
     let row: Option<String> = connection.query_row(
-        "SELECT record FROM pi_import_revisions WHERE identity = ?1 AND source_sha256 = ?2 AND format_version = ?3 ORDER BY revision DESC LIMIT 1",
+        &format!("SELECT record FROM {REVISIONS} WHERE identity = ?1 AND source_sha256 = ?2 AND format_version = ?3 ORDER BY revision DESC LIMIT 1"),
         params![source.source_identity, source.source.sha256, source.format_version],
         |row| row.get(0),
     ).optional()?;
@@ -603,7 +622,7 @@ fn recorded_receipt(
 ) -> Result<Option<(String, LegacyImportRevision)>> {
     let receipt: Option<(String, String, u64)> = connection
         .query_row(
-            "SELECT request_hash, identity, revision FROM pi_import_receipts WHERE id = ?1",
+            &format!("SELECT request_hash, identity, revision FROM {RECEIPTS} WHERE id = ?1"),
             [id.to_string()],
             |row| Ok((row.get(0)?, row.get(1)?, read_u64(row, 2)?)),
         )
@@ -622,8 +641,15 @@ fn insert_receipt(
     imported: &LegacyImportRevision,
 ) -> Result<()> {
     connection.execute(
-        "INSERT INTO pi_import_receipts (id, request_hash, identity, revision) VALUES (?1, ?2, ?3, ?4)",
-        params![id.to_string(), request_hash, imported.source_identity, sql_integer(imported.revision)?],
+        &format!(
+            "INSERT INTO {RECEIPTS} (id, request_hash, identity, revision) VALUES (?1, ?2, ?3, ?4)"
+        ),
+        params![
+            id.to_string(),
+            request_hash,
+            imported.source_identity,
+            sql_integer(imported.revision)?
+        ],
     )?;
     Ok(())
 }
@@ -633,10 +659,10 @@ fn entry_mappings(
     identity: &str,
     revision: Revision,
 ) -> Result<Vec<LegacyImportEntryMapping>> {
-    let mut statement = connection.prepare(
+    let mut statement = connection.prepare(&format!(
         "SELECT source_id, source_parent_id, source_line, source_sha256, node_id
-         FROM pi_import_entries WHERE identity = ?1 AND revision = ?2 ORDER BY source_line",
-    )?;
+         FROM {ENTRIES} WHERE identity = ?1 AND revision = ?2 ORDER BY source_line"
+    ))?;
     let rows = statement.query_map(params![identity, sql_integer(revision)?], |row| {
         Ok((
             row.get(0)?,
@@ -652,7 +678,7 @@ fn entry_mappings(
             source_id,
             source_parent_id,
             source_line: usize::try_from(source_line)
-                .map_err(|_| StoreError::Corrupt("invalid Pi source line".into()))?,
+                .map_err(|_| StoreError::Corrupt("invalid session source line".into()))?,
             source_sha256,
             node_id: parse_id(&id)?,
         })
@@ -676,7 +702,7 @@ fn import_request_hash(
     ))?;
     let mut hash = Sha256::new();
     if reconvert {
-        hash.update(b"quip:reconvert-pi:");
+        hash.update(RECONVERT_DOMAIN);
     }
     hash.update(bytes);
     Ok(hash
@@ -754,7 +780,7 @@ fn valid_digest(digest: &str) -> bool {
 fn parse_id<T: std::str::FromStr>(value: &str) -> Result<T> {
     value
         .parse()
-        .map_err(|_| StoreError::Corrupt("invalid Pi import ledger ID".into()))
+        .map_err(|_| StoreError::Corrupt("invalid legacy import ledger ID".into()))
 }
 
 fn invalid(message: &str) -> StoreError {
@@ -932,8 +958,10 @@ fn verify_existing_node(
         Err(error) => return Err(error),
     };
     let source_matches: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM pi_import_entries WHERE node_id=?1 AND identity=?2
-          AND source_id=?3 AND source_sha256=?4 AND source_parent_id IS ?5)",
+        &format!(
+            "SELECT EXISTS(SELECT 1 FROM {ENTRIES} WHERE node_id=?1 AND identity=?2
+          AND source_id=?3 AND source_sha256=?4 AND source_parent_id IS ?5)"
+        ),
         params![
             entry.id.to_string(),
             identity,
@@ -950,7 +978,7 @@ fn verify_existing_node(
         || loaded.payload != entry.payload
     {
         return Err(StoreError::Conflict(
-            "reused Pi node does not match its immutable source mapping and payload".into(),
+            "reused imported node does not match its immutable source mapping and payload".into(),
         ));
     }
     Ok(true)
@@ -964,9 +992,11 @@ fn save_revision(
 ) -> Result<()> {
     let revision = sql_integer(imported.revision)?;
     tx.execute(
-        "INSERT INTO pi_import_sources(identity,original_session_id,session_id,latest_revision)
+        &format!(
+            "INSERT INTO {SOURCES}(identity,original_session_id,session_id,latest_revision)
          VALUES (?1,?2,?3,?4)
-         ON CONFLICT(identity) DO UPDATE SET latest_revision=excluded.latest_revision",
+         ON CONFLICT(identity) DO UPDATE SET latest_revision=excluded.latest_revision"
+        ),
         params![
             imported.source_identity,
             imported.original_session_id,
@@ -975,13 +1005,13 @@ fn save_revision(
         ],
     )?;
     tx.execute(
-        "INSERT INTO pi_import_revisions(identity,revision,source_sha256,format_version,read_only,record)
-         VALUES (?1,?2,?3,?4,?5,?6)",
+        &format!("INSERT INTO {REVISIONS}(identity,revision,source_sha256,format_version,read_only,record)
+         VALUES (?1,?2,?3,?4,?5,?6)"),
         params![imported.source_identity, revision, imported.source.sha256, imported.format_version, imported.read_only, json(imported)?],
     )?;
     let mut insert_entry = tx.prepare(
-        "INSERT INTO pi_import_entries(identity,revision,source_id,source_parent_id,source_line,source_sha256,node_id)
-         VALUES (?1,?2,?3,?4,?5,?6,?7)",
+        &format!("INSERT INTO {ENTRIES}(identity,revision,source_id,source_parent_id,source_line,source_sha256,node_id)
+         VALUES (?1,?2,?3,?4,?5,?6,?7)"),
     )?;
     for entry in entries {
         insert_entry.execute(params![
@@ -994,10 +1024,10 @@ fn save_revision(
             entry.id.to_string()
         ])?;
     }
-    let mut insert_branch = tx.prepare(
-        "INSERT INTO pi_import_branches(identity,revision,branch_id,imported_head,position)
-         VALUES (?1,?2,?3,?4,?5)",
-    )?;
+    let mut insert_branch = tx.prepare(&format!(
+        "INSERT INTO {BRANCHES}(identity,revision,branch_id,imported_head,position)
+         VALUES (?1,?2,?3,?4,?5)"
+    ))?;
     for (position, branch) in branches.iter().enumerate() {
         insert_branch.execute(params![
             imported.source_identity,

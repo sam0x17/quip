@@ -3,7 +3,7 @@ use quip_types::*;
 use rusqlite::{Connection, OpenFlags};
 use std::collections::BTreeMap;
 
-const IDENTITY: &str = "qwen-pi:synthetic";
+const IDENTITY: &str = "legacy:synthetic";
 
 fn request(expected_revision: Option<Revision>) -> LegacyImportRequest {
     LegacyImportRequest {
@@ -247,13 +247,15 @@ fn import_preserves_tree_serialization_order_and_receipts_after_reopen() {
             .collect::<Vec<_>>(),
         [child, sibling, root]
     );
-    let branches = store.pi_import_branches(IDENTITY, 1, None, 10).unwrap();
+    let branches = store.legacy_import_branches(IDENTITY, 1, None, 10).unwrap();
     let heads: Vec<_> = branches
         .iter()
         .map(|branch| store.get_branch(branch.branch_id).unwrap().head)
         .collect();
     assert_eq!(heads, [Some(root), Some(child), Some(sibling)]);
-    let continuation = store.pi_import_branches(IDENTITY, 1, Some(0), 1).unwrap();
+    let continuation = store
+        .legacy_import_branches(IDENTITY, 1, Some(0), 1)
+        .unwrap();
     assert_eq!(continuation, branches[1..2]);
     let nodes = store.read_branch(branches[1].branch_id, None, 10).unwrap();
     assert_eq!(
@@ -332,7 +334,7 @@ fn later_revision_preserves_native_branch_and_reuses_verified_ancestor() {
     assert_eq!(original.reopened_head, Some(root));
     assert_eq!(second.reopened_head, Some(child));
     assert_eq!(
-        store.pi_import_branches(IDENTITY, 1, None, 1).unwrap()[0].imported_head,
+        store.legacy_import_branches(IDENTITY, 1, None, 1).unwrap()[0].imported_head,
         Some(root)
     );
     let nodes = store.read_branch(second.reopened_branch, None, 10).unwrap();
@@ -479,7 +481,7 @@ fn imported_run_needs_environment_and_can_resume_after_an_unrelated_read_only_re
     let node = NodeId::new();
     let mut unknown = entry(node, "opaque", 2, None);
     unknown.payload = NodePayload::ImportedOpaque {
-        source_format: "pi-v3".into(),
+        source_format: quip_types::LEGACY_SOURCE_FORMAT.into(),
         original: serde_json::json!({"type":"unknown-executable-history"}),
     };
     let mut unsupported = prepared("bb", vec![unknown], Some(node), vec![node]);
@@ -527,7 +529,7 @@ fn incompatible_revision_and_forks_from_unvetted_nodes_are_read_only() {
         .bind_imported_environment(first.session_id, 0, "/tmp", EnvironmentId::new(), 71)
         .unwrap();
 
-    // An issue can make a Pi revision read-only without producing an opaque
+    // An issue can make a legacy revision read-only without producing an opaque
     // node. A fork must keep that verdict until its exact node is verified.
     let unvetted = NodeId::new();
     let mut reused = entry(shared, "shared", 2, None);
@@ -660,7 +662,7 @@ fn import_refuses_cross_branch_edits_and_forged_executable_opaque_history() {
 
     let mut opaque = entry(other, "other", 2, None);
     opaque.payload = NodePayload::ImportedOpaque {
-        source_format: "pi-v3".into(),
+        source_format: quip_types::LEGACY_SOURCE_FORMAT.into(),
         original: serde_json::json!({"type":"unknown"}),
     };
     let claimed_compatible = prepared("aa", vec![opaque], Some(other), vec![other]);
@@ -883,7 +885,7 @@ fn stats_use_original_entries_once_across_revisions_and_copied_sessions() {
 }
 
 #[test]
-fn reconversion_counts_each_original_pi_record_once_as_the_source_grows() {
+fn reconversion_counts_each_original_record_once_as_the_source_grows() {
     use quip_store::BlobStore;
     let blobs = BlobStore::in_memory();
     let mut store = Store::in_memory().unwrap();
@@ -948,7 +950,7 @@ fn reconversion_counts_each_original_pi_record_once_as_the_source_grows() {
         )
         .unwrap();
     assert_eq!(totals(&store), (2, 8));
-    // A different source record with the same Pi entry ID is distinct history.
+    // A different source record with the same session entry ID is distinct history.
     store
         .import_legacy(
             &request(Some(3)),

@@ -738,7 +738,7 @@ pub fn import_report(
 
 /// Whether a file given to `quip session import FILE` is a Claude Code
 /// session or a Codex rollout, judged from its name and first lines. `None`
-/// leaves it to the Quip and Pi importers.
+/// leaves it to the Quip and version 3 session importers.
 pub fn sniff_transcript(path: &Path) -> io::Result<Option<ExternalAgent>> {
     let name = path
         .file_name()

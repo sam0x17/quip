@@ -73,7 +73,7 @@ fn schema_one_documents_load_with_and_without_the_preference_tables() {
         );
     }
 
-    // The saved default takes Pi's levels that Quip's models lack, too.
+    // The saved default takes the levels that Quip's models lack, too.
     for level in ["minimal", "medium", "max"] {
         let document = format!("{COMMENTED}\n[thinking]\ndefault = \"{level}\"\n");
         let settings = Settings::from_toml(&document).unwrap();
@@ -166,7 +166,7 @@ fn typed_updates_write_only_changed_preference_leaves_and_keep_comments() {
     // A commented value returned to its default loses only its key.
     let commented = changed.toml.replace(
         "tui_mode = \"regular\"",
-        "# Regular scrollback for this terminal.\ntui_mode = \"regular\" # Pi's name",
+        "# Regular scrollback for this terminal.\ntui_mode = \"regular\" # Upstream name",
     );
     let commented = store.update_document(&changed.stamp, &commented).unwrap();
     let mut settings = commented.settings.clone();
@@ -178,7 +178,7 @@ fn typed_updates_write_only_changed_preference_leaves_and_keep_comments() {
             .toml
             .contains("# Regular scrollback for this terminal.")
     );
-    assert!(restored.toml.contains("# Pi's name"));
+    assert!(restored.toml.contains("# Upstream name"));
     assert!(restored.toml.contains("keep_recent_tokens = 4096"));
     assert!(restored.settings.ui.is_default());
 }

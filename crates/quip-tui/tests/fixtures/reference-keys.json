@@ -1,5 +1,5 @@
 {
- "generator": "oracle-keys.mjs",
+ "generator": "reference-keys.mjs",
  "oracle_version": "1.8.0",
  "node": "v26.14.0",
  "sources": {
@@ -48,8 +48,8 @@
   "dist/core/nested-tool-calls.js": "62a69500b63b1967e350305aa5f6762345ceb397fe5c5e7f6e6ca6c8fc16c034",
   "dist/core/output-guard.js": "e860db94650c57e07582c300983671737bf9e796682193b498f75e3dd72e9024",
   "dist/core/package-manager.js": "db92df3588310524b388517bf90966eeaf60a3b60a98e63ae1dec7c1c387917b",
-  "dist/core/pi-ai-schemas.js": "1bb7c31c57b5af6282b406679c5bc2b10f1d5009b62491fb72f3c069cec98874",
-  "dist/core/pi-manifest.js": "8dafb501cc0bba5482cfb8c5c90a4fa3b534acdd08abd4c8dc5df0c94d85e876",
+  "dist/core/<name>-ai-schemas.js": "1bb7c31c57b5af6282b406679c5bc2b10f1d5009b62491fb72f3c069cec98874",
+  "dist/core/<name>-manifest.js": "8dafb501cc0bba5482cfb8c5c90a4fa3b534acdd08abd4c8dc5df0c94d85e876",
   "dist/core/preferred-providers.js": "e2eeb5937c2a347fbaba57dfcce83e9f6bdaa2a1955f327b014c6f2ffdf50bd4",
   "dist/core/prompt-templates.js": "b99a3882ebdefd5b61b7d91a1a77b1a110baf60a8ed204e008e267e604a18b2d",
   "dist/core/provider-composer.js": "b12d8250a2cc2b7da2690ba5de590eaed130b260e14875280143f1a60f81aee2",
@@ -126,7 +126,7 @@
   "dist/modes/interactive/components/mermaid.js": "df058761d3c3c016cd1427dd39f76d40b3939991980ba731797857cbc360b2b5",
   "dist/modes/interactive/components/model-selector.js": "540e1aa66416ad2677977f061c4dc96fe6a42f0cdc364d559c0695080abaae56",
   "dist/modes/interactive/components/oauth-selector.js": "25b50788f0302b42bd9492b7e409bb691ac45dd917adca8f07ad4ef33a3aba4b",
-  "dist/modes/interactive/components/pi-logo.js": "10b6164c7a4bf4d94bb9a3975f82131ab02f294b3d60ed7ee225c7c5bf3bdae2",
+  "dist/modes/interactive/components/<name>-logo.js": "10b6164c7a4bf4d94bb9a3975f82131ab02f294b3d60ed7ee225c7c5bf3bdae2",
   "dist/modes/interactive/components/provider-brand.js": "a1d715649899078e8b26c2e9ddb46e7f1f2b0a4fc00954261f2854ca7a32fa10",
   "dist/modes/interactive/components/radius-login-selector.js": "33a69c8d03d77239af7ce94858b1d146e3ca9ff04b717c0ed60062da9897a00d",
   "dist/modes/interactive/components/scoped-models-selector.js": "4a2bdac5ac710294c3bc69dc51be6364e5f3a16b8dff8900e2dd8b8f44e45ea4",
@@ -180,7 +180,7 @@
   "dist/utils/output-files.js": "96ec855bc21e3008b5c7f8ba37636a3f6c5e7bed262671f1cb8d0b90a5385a7c",
   "dist/utils/paths.js": "1ec599ce7dc000d4684d66dfe0a1a17159fd8fcf04261a1c8aab5c33cb856043",
   "dist/utils/photon.js": "37ec7989cc2a54a8498099c6b20c10c29c5455129b92222f492472c42e612406",
-  "dist/utils/pi-user-agent.js": "75f80240d4a3c63d4ac37e4a6cdef16d4d384667fcfb769897ad4359003f404f",
+  "dist/utils/<name>-user-agent.js": "75f80240d4a3c63d4ac37e4a6cdef16d4d384667fcfb769897ad4359003f404f",
   "dist/utils/shell.js": "f5f6faae864413571da1afdae91325b0307decc53d08c9cc6fa2e3941a28a660",
   "dist/utils/sleep.js": "927f6c162c69ca902c8ab3d35b96f8cef831448de364cf4d8054d32fec310de4",
   "dist/utils/syntax-highlight.js": "e940f704f8527a3ed8f32f7c0882b6c86fefc1d47815c1104841eb9943df6ca4",
@@ -191,75 +191,75 @@
   "dist/utils/web-url.js": "fe03de0d966bc763aa3727aa2c8dbba82e81fe3356689cc02462c93f2da785c1",
   "dist/utils/wsl.js": "f0ed090a430096fea969cc743c4a373106ef10fe18b2d6ad1102169c78a6f701",
   "dist/utils/zip.js": "1ce5cceedf15c981717527cef36a530b4ffc40bba700a317e5c96a1d483e8744",
-  "node_modules/@earendil-works/pi-tui/dist/alt-screen-search.js": "4ad2383b4a7480584d22ffcd6b472a7556fa54fd4516d9ab8ba16a846fe16cd0",
-  "node_modules/@earendil-works/pi-tui/dist/autocomplete.js": "b42e20a04df31aebdf16cc43e72cbe8bf3ae05f717cf9f75a50130622a9fcb5f",
-  "node_modules/@earendil-works/pi-tui/dist/colors.js": "330cc45db7f9d6f2987ec939075f9142fdad58bc77989e2d0b2204389c5e0370",
-  "node_modules/@earendil-works/pi-tui/dist/components/alt-screen-flash.js": "6ca2016101ca570a94fdaa18bfe8edbc6734243cb5363d21110e809fcd47db12",
-  "node_modules/@earendil-works/pi-tui/dist/components/box.js": "f5681f49c319f85a85ccd4b9d67d6fe9b968b43f493e85f59cc23b492097b3cc",
-  "node_modules/@earendil-works/pi-tui/dist/components/cancellable-loader.js": "9fcffa6a7faeafe4686d1b78f375d3b03c465552faaf308ee9a44169580b3467",
-  "node_modules/@earendil-works/pi-tui/dist/components/editor.js": "f53dbde3af597d2a071f1c9b4da8e3f9019b1a5da42a5b063d3ec1356ed30d49",
-  "node_modules/@earendil-works/pi-tui/dist/components/h-stack.js": "b4cf1819879bcbbf20f2cfd3a5d5960b92c7f69308310d2ad44f0dbae4ed9c0f",
-  "node_modules/@earendil-works/pi-tui/dist/components/image.js": "918d93b63767fd67543dc23c20709da6a621cd627b52f43e2f87d3b73ab0a9f2",
-  "node_modules/@earendil-works/pi-tui/dist/components/input.js": "8b83d00139955e370e2975fe1bf619a2693b75128ad328bec2e9b4c343d2bb5e",
-  "node_modules/@earendil-works/pi-tui/dist/components/loader.js": "3bafc056e7161caa1a6ba684116345fdd8ba276a4f3774146642442b65dd49d6",
-  "node_modules/@earendil-works/pi-tui/dist/components/markdown.js": "8691c7a974a30df5df65c5763f4f4851a3b98002836246d319248ef3dae01c2e",
-  "node_modules/@earendil-works/pi-tui/dist/components/mouse-region.js": "944855dfb436b93905056157deb5c056e25a838529cc60d4987654aefa47cd26",
-  "node_modules/@earendil-works/pi-tui/dist/components/scroll-view.js": "601b994d4700c9825b178bbdbc32344dc090be01e2f372282d0e4b67e8aa87cf",
-  "node_modules/@earendil-works/pi-tui/dist/components/select-list.js": "873255a3376c3cf3ee16e14b535b701fb582adab0acc1949867b8f0810447cbd",
-  "node_modules/@earendil-works/pi-tui/dist/components/settings-list.js": "1ed556c29fa4106c4d76b75ce0a148bb46d5ebc364065c7d3c1882d8ffe082ef",
-  "node_modules/@earendil-works/pi-tui/dist/components/spacer.js": "72b1bc30e7f2b34ca548b0e5f3a4b596d47538d53be02877fb1686595a107bc3",
-  "node_modules/@earendil-works/pi-tui/dist/components/stack.js": "02b4dafebc728f1c0e8d01b5cc330f82eb760c58bc71c5cc9bff6d98bf34dbf3",
-  "node_modules/@earendil-works/pi-tui/dist/components/text.js": "3d20f9aec7870f17728dfc7bd26b215b5cb3b0a84ab3df2a275d0da438fb4269",
-  "node_modules/@earendil-works/pi-tui/dist/components/truncated-text.js": "32c182d7faf44306d4e6937a0324a1f88b1acabbbe3fa8f385ef99ed9d9e090d",
-  "node_modules/@earendil-works/pi-tui/dist/components/v-stack.js": "7b6e6f6e1fbb037f33a8238ab02ec9e6e5f65fe49029bb430acd59c40148bfa4",
-  "node_modules/@earendil-works/pi-tui/dist/fuzzy.js": "52cb2831cee3b36cdeb3daadcb9f65a9045cfdcd1711e27657eab1fb4aeb8e13",
-  "node_modules/@earendil-works/pi-tui/dist/index.js": "c9593f63f212838d882618b8d1a32be13bc14cbaa53b162c10f9b5448579fbf5",
-  "node_modules/@earendil-works/pi-tui/dist/keybindings.js": "ba6cc18783005dd8e0146af56185012f57a49924879b0452d81c206e5ce08450",
-  "node_modules/@earendil-works/pi-tui/dist/keys.js": "4682464c38e80897a200562219d2fbd25d6d373cdca751ce282eccd6cd80eb95",
-  "node_modules/@earendil-works/pi-tui/dist/kill-ring.js": "52212d532f2c5b85ed8977b0f4431f43998c6dc7746d26efc81eb7975b119122",
-  "node_modules/@earendil-works/pi-tui/dist/latex.js": "9a2055efaee483b038b2f0f663588eb4128153bedaa3c8c314248da00807c5bf",
-  "node_modules/@earendil-works/pi-tui/dist/layout-node.js": "73c3942b68d52ed29072f1f78184c99d405f9259bb4e24a1b6b0e3688381f7f5",
-  "node_modules/@earendil-works/pi-tui/dist/layout.js": "d5d545335d3bd1bcb1b693a3fd00389519e045a2199b3890569601097e205a6b",
-  "node_modules/@earendil-works/pi-tui/dist/native-modifiers.js": "8ec9b2e44a2fb2f7f020f5a72be195742da2da148c91d93d359d829e6c0e07a4",
-  "node_modules/@earendil-works/pi-tui/dist/native-module-path.js": "3f7c149d50329f897f5c84326e3054a0d5df4c9444250a6839ebe1a4b19db056",
-  "node_modules/@earendil-works/pi-tui/dist/native-platform.js": "bd3deaa60d547941511128f7bcf40083cff0130a836bd3baf168baee370ccdf2",
-  "node_modules/@earendil-works/pi-tui/dist/oklab.js": "9aa1e62e9770e7f6f81b204c9d0f039d5f0b5cef017920f6d3e5368520428bfe",
-  "node_modules/@earendil-works/pi-tui/dist/program-resume.js": "04baa9e233f6a8a32b67df808c88517938a639d4a9db0ba0c435c5cbaee846f4",
-  "node_modules/@earendil-works/pi-tui/dist/program-status.js": "b1b2e70b8b4b41f79470cd6f616e92507395311d769f1bba2d45b7b6710132fe",
-  "node_modules/@earendil-works/pi-tui/dist/stdin-buffer.js": "98bce9f37c16024be0630db7ce125a49592ab1788fa5fd2fbb881398ca3d4701",
-  "node_modules/@earendil-works/pi-tui/dist/terminal-colors.js": "ea51c6eb2eb2101b7f57895936e22b72b6caa8e86125dfa024c0312c285faeaa",
-  "node_modules/@earendil-works/pi-tui/dist/terminal-image.js": "bf79a35af08aefc4a39b217aaaca96acbb555f066b2ac8b3466b539d52444e66",
-  "node_modules/@earendil-works/pi-tui/dist/terminal.js": "9c20cce6eecc0f2b386d805b7b8a4de532c27451c0b46098a9d5f96d51f46461",
-  "node_modules/@earendil-works/pi-tui/dist/tui-alt-screen.js": "7c3074e2f083e65664d50375c472aa5fa7df611356d937f8076cebdc8db8e303",
-  "node_modules/@earendil-works/pi-tui/dist/tui-main-screen.js": "fef3ed227841de68e28dba8467c7514a47189a9748b49aaac96f0e57d1ef3456",
-  "node_modules/@earendil-works/pi-tui/dist/tui.js": "de38710a983e5f67d81ad47fa60cdb80971e9944c32e0899fcadb4fe314d3a5e",
-  "node_modules/@earendil-works/pi-tui/dist/undo-stack.js": "7fbb318db3521aa1fa6804ffe50245c18d9e9f210a85a48e175fae6a629259cb",
-  "node_modules/@earendil-works/pi-tui/dist/utils.js": "953a1d6eb4000642469db59d10d3d602b10db88f23b6d1db309dcdb8a2ca0018",
-  "node_modules/@earendil-works/pi-tui/dist/wheel-scroll.js": "8d4eb2d65ec42e97399ff827246bc938cf1c49d887d05a8fa47852ca958dfdeb",
-  "node_modules/@earendil-works/pi-tui/dist/word-navigation.js": "72618be2d05d6c20d9987d0d74de487335056fa0a00a145687f6106a6ae6b9d0"
+  "node_modules/@earendil-works/<name>-tui/dist/alt-screen-search.js": "4ad2383b4a7480584d22ffcd6b472a7556fa54fd4516d9ab8ba16a846fe16cd0",
+  "node_modules/@earendil-works/<name>-tui/dist/autocomplete.js": "b42e20a04df31aebdf16cc43e72cbe8bf3ae05f717cf9f75a50130622a9fcb5f",
+  "node_modules/@earendil-works/<name>-tui/dist/colors.js": "330cc45db7f9d6f2987ec939075f9142fdad58bc77989e2d0b2204389c5e0370",
+  "node_modules/@earendil-works/<name>-tui/dist/components/alt-screen-flash.js": "6ca2016101ca570a94fdaa18bfe8edbc6734243cb5363d21110e809fcd47db12",
+  "node_modules/@earendil-works/<name>-tui/dist/components/box.js": "f5681f49c319f85a85ccd4b9d67d6fe9b968b43f493e85f59cc23b492097b3cc",
+  "node_modules/@earendil-works/<name>-tui/dist/components/cancellable-loader.js": "9fcffa6a7faeafe4686d1b78f375d3b03c465552faaf308ee9a44169580b3467",
+  "node_modules/@earendil-works/<name>-tui/dist/components/editor.js": "f53dbde3af597d2a071f1c9b4da8e3f9019b1a5da42a5b063d3ec1356ed30d49",
+  "node_modules/@earendil-works/<name>-tui/dist/components/h-stack.js": "b4cf1819879bcbbf20f2cfd3a5d5960b92c7f69308310d2ad44f0dbae4ed9c0f",
+  "node_modules/@earendil-works/<name>-tui/dist/components/image.js": "918d93b63767fd67543dc23c20709da6a621cd627b52f43e2f87d3b73ab0a9f2",
+  "node_modules/@earendil-works/<name>-tui/dist/components/input.js": "8b83d00139955e370e2975fe1bf619a2693b75128ad328bec2e9b4c343d2bb5e",
+  "node_modules/@earendil-works/<name>-tui/dist/components/loader.js": "3bafc056e7161caa1a6ba684116345fdd8ba276a4f3774146642442b65dd49d6",
+  "node_modules/@earendil-works/<name>-tui/dist/components/markdown.js": "8691c7a974a30df5df65c5763f4f4851a3b98002836246d319248ef3dae01c2e",
+  "node_modules/@earendil-works/<name>-tui/dist/components/mouse-region.js": "944855dfb436b93905056157deb5c056e25a838529cc60d4987654aefa47cd26",
+  "node_modules/@earendil-works/<name>-tui/dist/components/scroll-view.js": "601b994d4700c9825b178bbdbc32344dc090be01e2f372282d0e4b67e8aa87cf",
+  "node_modules/@earendil-works/<name>-tui/dist/components/select-list.js": "873255a3376c3cf3ee16e14b535b701fb582adab0acc1949867b8f0810447cbd",
+  "node_modules/@earendil-works/<name>-tui/dist/components/settings-list.js": "1ed556c29fa4106c4d76b75ce0a148bb46d5ebc364065c7d3c1882d8ffe082ef",
+  "node_modules/@earendil-works/<name>-tui/dist/components/spacer.js": "72b1bc30e7f2b34ca548b0e5f3a4b596d47538d53be02877fb1686595a107bc3",
+  "node_modules/@earendil-works/<name>-tui/dist/components/stack.js": "02b4dafebc728f1c0e8d01b5cc330f82eb760c58bc71c5cc9bff6d98bf34dbf3",
+  "node_modules/@earendil-works/<name>-tui/dist/components/text.js": "3d20f9aec7870f17728dfc7bd26b215b5cb3b0a84ab3df2a275d0da438fb4269",
+  "node_modules/@earendil-works/<name>-tui/dist/components/truncated-text.js": "32c182d7faf44306d4e6937a0324a1f88b1acabbbe3fa8f385ef99ed9d9e090d",
+  "node_modules/@earendil-works/<name>-tui/dist/components/v-stack.js": "7b6e6f6e1fbb037f33a8238ab02ec9e6e5f65fe49029bb430acd59c40148bfa4",
+  "node_modules/@earendil-works/<name>-tui/dist/fuzzy.js": "52cb2831cee3b36cdeb3daadcb9f65a9045cfdcd1711e27657eab1fb4aeb8e13",
+  "node_modules/@earendil-works/<name>-tui/dist/index.js": "c9593f63f212838d882618b8d1a32be13bc14cbaa53b162c10f9b5448579fbf5",
+  "node_modules/@earendil-works/<name>-tui/dist/keybindings.js": "ba6cc18783005dd8e0146af56185012f57a49924879b0452d81c206e5ce08450",
+  "node_modules/@earendil-works/<name>-tui/dist/keys.js": "4682464c38e80897a200562219d2fbd25d6d373cdca751ce282eccd6cd80eb95",
+  "node_modules/@earendil-works/<name>-tui/dist/kill-ring.js": "52212d532f2c5b85ed8977b0f4431f43998c6dc7746d26efc81eb7975b119122",
+  "node_modules/@earendil-works/<name>-tui/dist/latex.js": "9a2055efaee483b038b2f0f663588eb4128153bedaa3c8c314248da00807c5bf",
+  "node_modules/@earendil-works/<name>-tui/dist/layout-node.js": "73c3942b68d52ed29072f1f78184c99d405f9259bb4e24a1b6b0e3688381f7f5",
+  "node_modules/@earendil-works/<name>-tui/dist/layout.js": "d5d545335d3bd1bcb1b693a3fd00389519e045a2199b3890569601097e205a6b",
+  "node_modules/@earendil-works/<name>-tui/dist/native-modifiers.js": "8ec9b2e44a2fb2f7f020f5a72be195742da2da148c91d93d359d829e6c0e07a4",
+  "node_modules/@earendil-works/<name>-tui/dist/native-module-path.js": "3f7c149d50329f897f5c84326e3054a0d5df4c9444250a6839ebe1a4b19db056",
+  "node_modules/@earendil-works/<name>-tui/dist/native-platform.js": "bd3deaa60d547941511128f7bcf40083cff0130a836bd3baf168baee370ccdf2",
+  "node_modules/@earendil-works/<name>-tui/dist/oklab.js": "9aa1e62e9770e7f6f81b204c9d0f039d5f0b5cef017920f6d3e5368520428bfe",
+  "node_modules/@earendil-works/<name>-tui/dist/program-resume.js": "04baa9e233f6a8a32b67df808c88517938a639d4a9db0ba0c435c5cbaee846f4",
+  "node_modules/@earendil-works/<name>-tui/dist/program-status.js": "b1b2e70b8b4b41f79470cd6f616e92507395311d769f1bba2d45b7b6710132fe",
+  "node_modules/@earendil-works/<name>-tui/dist/stdin-buffer.js": "98bce9f37c16024be0630db7ce125a49592ab1788fa5fd2fbb881398ca3d4701",
+  "node_modules/@earendil-works/<name>-tui/dist/terminal-colors.js": "ea51c6eb2eb2101b7f57895936e22b72b6caa8e86125dfa024c0312c285faeaa",
+  "node_modules/@earendil-works/<name>-tui/dist/terminal-image.js": "bf79a35af08aefc4a39b217aaaca96acbb555f066b2ac8b3466b539d52444e66",
+  "node_modules/@earendil-works/<name>-tui/dist/terminal.js": "9c20cce6eecc0f2b386d805b7b8a4de532c27451c0b46098a9d5f96d51f46461",
+  "node_modules/@earendil-works/<name>-tui/dist/tui-alt-screen.js": "7c3074e2f083e65664d50375c472aa5fa7df611356d937f8076cebdc8db8e303",
+  "node_modules/@earendil-works/<name>-tui/dist/tui-main-screen.js": "fef3ed227841de68e28dba8467c7514a47189a9748b49aaac96f0e57d1ef3456",
+  "node_modules/@earendil-works/<name>-tui/dist/tui.js": "de38710a983e5f67d81ad47fa60cdb80971e9944c32e0899fcadb4fe314d3a5e",
+  "node_modules/@earendil-works/<name>-tui/dist/undo-stack.js": "7fbb318db3521aa1fa6804ffe50245c18d9e9f210a85a48e175fae6a629259cb",
+  "node_modules/@earendil-works/<name>-tui/dist/utils.js": "953a1d6eb4000642469db59d10d3d602b10db88f23b6d1db309dcdb8a2ca0018",
+  "node_modules/@earendil-works/<name>-tui/dist/wheel-scroll.js": "8d4eb2d65ec42e97399ff827246bc938cf1c49d887d05a8fa47852ca958dfdeb",
+  "node_modules/@earendil-works/<name>-tui/dist/word-navigation.js": "72618be2d05d6c20d9987d0d74de487335056fa0a00a145687f6106a6ae6b9d0"
  },
  "dependencies": {
-  "@earendil-works/pi-agent-core": {
+  "@earendil-works/<name>-agent-core": {
    "version": "1.8.0",
    "files": 6,
    "sha256": "a9dbdfe10c2552d26f4e87f5ebbb7ec785aaf9da728c2cd6e2a091bc79ead826"
   },
-  "@earendil-works/pi-ai": {
+  "@earendil-works/<name>-ai": {
    "version": "1.8.0",
    "files": 198,
    "sha256": "2936c54e7b35f421d9d8f8e00a001194ce17a12a3dd4372b462d5885344b62e5"
   },
-  "@earendil-works/pi-mcp": {
+  "@earendil-works/<name>-mcp": {
    "version": "1.8.0",
    "files": 18,
    "sha256": "489c27cb5fb7c21657a28901f7428a163944878baec0b53c2d6b038085526e92"
   },
-  "@earendil-works/pi-schema": {
+  "@earendil-works/<name>-schema": {
    "version": "1.8.0",
    "files": 41,
    "sha256": "0b0bbe930c91a16b7d69d70a9eee7b5def9eb3614f80c9e6384421c15fa2c38a"
   },
-  "@earendil-works/pi-telemetry": {
+  "@earendil-works/<name>-telemetry": {
    "version": "1.8.0",
    "files": 4,
    "sha256": "0666c911a9c323dd9416323b56011bd061dfdfdd81247daf6e4b5d4140b8ba26"
@@ -4008,7 +4008,7 @@
   "linux": [
    {
     "label": "fixture",
-    "source": "{\"$schema\":\"https://raw.githubusercontent.com/earendil-works/pi/main/packages/coding-agent/schemas/keybindings.schema.json\",\"tui.editor.cursorUp\":[\"up\",\"ctrl+p\"],\"app.tools.expand\":\"ctrl+e\",\"tui.editor.cursorLineEnd\":[],\"app.message.dequeue\":[],\"selectModel\":\"alt+m\",\"expandTools\":\"ctrl+y\",\"app.interrupt\":[\"escape\",\"escape\",\"alt+c\"],\"tui.input.submit\":\"Enter\",\"app.unknown\":\"ctrl+u\",\"app.suspend\":5,\"app.thinking.cycle\":[\"shift+tab\",\"esc\"]}",
+    "source": "{\"$schema\":\"https://example.invalid/keybindings.schema.json\",\"tui.editor.cursorUp\":[\"up\",\"ctrl+p\"],\"app.tools.expand\":\"ctrl+e\",\"tui.editor.cursorLineEnd\":[],\"app.message.dequeue\":[],\"selectModel\":\"alt+m\",\"expandTools\":\"ctrl+y\",\"app.interrupt\":[\"escape\",\"escape\",\"alt+c\"],\"tui.input.submit\":\"Enter\",\"app.unknown\":\"ctrl+u\",\"app.suspend\":5,\"app.thinking.cycle\":[\"shift+tab\",\"esc\"]}",
     "user": {
      "tui.editor.cursorUp": [
       "up",
@@ -4310,7 +4310,7 @@
   "darwin": [
    {
     "label": "fixture",
-    "source": "{\"$schema\":\"https://raw.githubusercontent.com/earendil-works/pi/main/packages/coding-agent/schemas/keybindings.schema.json\",\"tui.editor.cursorUp\":[\"up\",\"ctrl+p\"],\"app.tools.expand\":\"ctrl+e\",\"tui.editor.cursorLineEnd\":[],\"app.message.dequeue\":[],\"selectModel\":\"alt+m\",\"expandTools\":\"ctrl+y\",\"app.interrupt\":[\"escape\",\"escape\",\"alt+c\"],\"tui.input.submit\":\"Enter\",\"app.unknown\":\"ctrl+u\",\"app.suspend\":5,\"app.thinking.cycle\":[\"shift+tab\",\"esc\"]}",
+    "source": "{\"$schema\":\"https://example.invalid/keybindings.schema.json\",\"tui.editor.cursorUp\":[\"up\",\"ctrl+p\"],\"app.tools.expand\":\"ctrl+e\",\"tui.editor.cursorLineEnd\":[],\"app.message.dequeue\":[],\"selectModel\":\"alt+m\",\"expandTools\":\"ctrl+y\",\"app.interrupt\":[\"escape\",\"escape\",\"alt+c\"],\"tui.input.submit\":\"Enter\",\"app.unknown\":\"ctrl+u\",\"app.suspend\":5,\"app.thinking.cycle\":[\"shift+tab\",\"esc\"]}",
     "user": {
      "tui.editor.cursorUp": [
       "up",
@@ -4612,7 +4612,7 @@
   "wsl": [
    {
     "label": "fixture",
-    "source": "{\"$schema\":\"https://raw.githubusercontent.com/earendil-works/pi/main/packages/coding-agent/schemas/keybindings.schema.json\",\"tui.editor.cursorUp\":[\"up\",\"ctrl+p\"],\"app.tools.expand\":\"ctrl+e\",\"tui.editor.cursorLineEnd\":[],\"app.message.dequeue\":[],\"selectModel\":\"alt+m\",\"expandTools\":\"ctrl+y\",\"app.interrupt\":[\"escape\",\"escape\",\"alt+c\"],\"tui.input.submit\":\"Enter\",\"app.unknown\":\"ctrl+u\",\"app.suspend\":5,\"app.thinking.cycle\":[\"shift+tab\",\"esc\"]}",
+    "source": "{\"$schema\":\"https://example.invalid/keybindings.schema.json\",\"tui.editor.cursorUp\":[\"up\",\"ctrl+p\"],\"app.tools.expand\":\"ctrl+e\",\"tui.editor.cursorLineEnd\":[],\"app.message.dequeue\":[],\"selectModel\":\"alt+m\",\"expandTools\":\"ctrl+y\",\"app.interrupt\":[\"escape\",\"escape\",\"alt+c\"],\"tui.input.submit\":\"Enter\",\"app.unknown\":\"ctrl+u\",\"app.suspend\":5,\"app.thinking.cycle\":[\"shift+tab\",\"esc\"]}",
     "user": {
      "tui.editor.cursorUp": [
       "up",

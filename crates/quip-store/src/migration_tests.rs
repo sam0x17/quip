@@ -150,7 +150,7 @@ fn a_new_journal_uses_the_current_schema_without_producing_a_backup() {
 }
 
 #[test]
-fn goal_schema_upgrade_retains_existing_pi_records_and_receipts() {
+fn goal_schema_upgrade_retains_existing_legacy_records_and_receipts() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("journal.sqlite3");
     let mut connection = Connection::open(&path).unwrap();
@@ -168,7 +168,7 @@ fn goal_schema_upgrade_retains_existing_pi_records_and_receipts() {
     };
     let (session, request) = create_session();
     let receipt = original.execute(&request, 1).unwrap();
-    let source_identity = "qwen-pi:goal-migration-fixture";
+    let source_identity = "legacy:goal-migration-fixture";
     let legacy_request = LegacyImportRequest {
         command_id: CommandId::new(),
         expected_revision: None,
@@ -183,7 +183,7 @@ fn goal_schema_upgrade_retains_existing_pi_records_and_receipts() {
             byte_length: 64,
             media_type: "application/x-ndjson".into(),
         },
-        original_session_id: "pi-fixture".into(),
+        original_session_id: "legacy-fixture".into(),
         name: Some("Imported before goals".into()),
         source_cwd: Some("/tmp".into()),
         parent_session: None,
@@ -269,7 +269,10 @@ fn first_goal_that_rolls_back_does_not_activate_schema_three() {
     assert_eq!(reopened.last_event_sequence().unwrap(), before);
     assert!(reopened.active_goal(session).unwrap().is_none());
     assert!(!table_exists(&reopened.connection, "goal_heads"));
-    assert!(!table_exists(&reopened.connection, "pi_import_sources"));
+    assert!(!table_exists(
+        &reopened.connection,
+        crate::legacy_import::SOURCES
+    ));
     assert_eq!(backups(directory.path()).len(), 1);
 }
 

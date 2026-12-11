@@ -293,7 +293,7 @@ pub(super) fn fork(c: &Connection, fork: Fork<'_>, now: TimestampMs) -> Result<C
             branch_id,
             parent_id: None,
             // A chat running under an override is copied where the user has
-            // been working, as Pi forks from its runtime directory.
+            // been working, as a fork from the runtime directory would be.
             cwd: cwd.unwrap_or(source.effective_cwd()),
             name: &name,
             environment: environment.or(source.environment),

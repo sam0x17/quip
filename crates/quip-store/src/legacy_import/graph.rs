@@ -28,7 +28,7 @@ impl ImportGraph {
                 || !source_lines.insert(entry.source_line)
             {
                 return Err(invalid(
-                    "Pi import entry identity, source line, or digest is invalid",
+                    "legacy import entry identity, source line, or digest is invalid",
                 ));
             }
             let previous = match (&entry.source_parent_id, entry.parent) {
@@ -38,18 +38,18 @@ impl ImportGraph {
                 }
                 (Some(source), Some(native)) => {
                     let Some(&p): Option<&usize> = by_id.get(&native) else {
-                        return Err(invalid("Pi import parent must precede its child"));
+                        return Err(invalid("legacy import parent must precede its child"));
                     };
                     if input.entries[p].source_id != *source {
-                        return Err(invalid("Pi import native and source parents disagree"));
+                        return Err(invalid("legacy import native and source parents disagree"));
                     }
                     children[p].push(index);
                     Some(p)
                 }
-                _ => return Err(invalid("Pi import native and source parents disagree")),
+                _ => return Err(invalid("legacy import native and source parents disagree")),
             };
             if by_id.insert(entry.id, index).is_some() {
-                return Err(invalid("Pi import entry node IDs must be unique"));
+                return Err(invalid("legacy import entry node IDs must be unique"));
             }
             parent.push(previous);
             depth.push(previous.map_or(1, |p| depth[p] + 1));
@@ -58,7 +58,9 @@ impl ImportGraph {
             }
         }
         if last_line.map(|(_, id)| id) != input.reopened_head {
-            return Err(invalid("Pi import must reopen its last serialized entry"));
+            return Err(invalid(
+                "legacy import must reopen its last serialized entry",
+            ));
         }
         let leaves = input
             .entries
@@ -70,7 +72,9 @@ impl ImportGraph {
         if input.heads.len() != leaves.len()
             || input.heads.iter().copied().collect::<BTreeSet<_>>() != leaves
         {
-            return Err(invalid("Pi import branch heads must cover every tree leaf"));
+            return Err(invalid(
+                "legacy import branch heads must cover every tree leaf",
+            ));
         }
         let intervals = ancestry_intervals(&roots, &children);
         for (index, entry) in input.entries.iter().enumerate() {
@@ -140,14 +144,14 @@ fn validate_payload(
         by_id
             .get(&id)
             .copied()
-            .ok_or_else(|| invalid("Pi import node refers outside its source tree"))
+            .ok_or_else(|| invalid("legacy import node refers outside its source tree"))
     };
     let ancestor = |id: NodeId| {
         let target = resolve(id)?;
         let (start, end) = intervals[target];
         if target == index || !(start..end).contains(&intervals[index].0) {
             return Err(invalid(
-                "Pi import edit or checkpoint must refer to an ancestor",
+                "legacy import edit or checkpoint must refer to an ancestor",
             ));
         }
         Ok(target)
@@ -163,7 +167,7 @@ fn validate_payload(
                 }) | NodePayload::CustomMessage { .. }
             ) {
                 return Err(invalid(
-                    "Pi import edit must target a conversational message",
+                    "legacy import edit must target a conversational message",
                 ));
             }
         }
@@ -178,11 +182,13 @@ fn validate_payload(
         }
         NodePayload::InterruptedAssistant { .. } => {
             return Err(invalid(
-                "Pi import cannot attach diagnostic history to a native run",
+                "legacy import cannot attach diagnostic history to a native run",
             ));
         }
         NodePayload::ImportedOpaque { .. } if !input.read_only => {
-            return Err(invalid("opaque Pi history requires a read-only import"));
+            return Err(invalid(
+                "opaque imported history requires a read-only import",
+            ));
         }
         _ => {}
     }

@@ -609,7 +609,7 @@ fn picker_ctrl_d_confirms_with_y_and_cancels_on_any_other_key() {
     // picker does not repeat it.
     let text = screen(&mut app, 100, 30);
     assert_eq!(text.matches("Deleted chat Old plans.").count(), 1, "{text}");
-    // It expires as Pi's header status does.
+    // It expires as the upstream header status does.
     app.picker_flash.as_mut().unwrap().until = Some(std::time::Instant::now());
     assert!(app.poll_flash());
     let text = screen(&mut app, 100, 30);

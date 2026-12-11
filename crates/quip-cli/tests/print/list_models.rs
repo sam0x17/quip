@@ -1,5 +1,5 @@
 //! `--list-models` against a scripted daemon, and from the saved settings
-//! when no daemon answers. It prints Pi's table, the model flags'
+//! when no daemon answers. It prints the upstream table, the model flags'
 //! diagnostics first, and exits 0 before any input is read.
 
 use super::*;
@@ -147,7 +147,7 @@ fn print_mode_lists_the_models_without_reading_stdin() {
         .read_to_string(&mut stderr)
         .unwrap();
     assert!(status.success());
-    // Pi gives stdout to the answer in print mode, so the table goes to
+    // Stdout belongs to the answer in print mode, so the table goes to
     // stderr, as it does with --json.
     assert!(stdout.is_empty(), "{stdout}");
     assert_eq!(

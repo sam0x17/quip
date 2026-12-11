@@ -1,10 +1,11 @@
-// Regenerates oracle-keys.json from an installed Pi 1.8.0 package:
-//   HOME="$(mktemp -d)" node oracle-keys.mjs <pi-coding-agent directory> > oracle-keys.json
+// Regenerates reference-keys.json from an installed upstream 1.8.0 coding agent package:
+//   HOME="$(mktemp -d)" node reference-keys.mjs <coding agent directory> > reference-keys.json
 // The committed file was captured with Node v26.14.0 (its `node` field). The script needs
 // module.registerHooks, which arrived in Node 22.15 and 23.5.
 // Every case is synthetic. Keybinding documents are written to a temporary directory, loaded
-// through Pi's own file loader, and removed again. Nothing is read from Pi's configuration, and
-// the environment variables that steer platform and terminal detection are cleared first. Pi
+// through the upstream file loader, and removed again. Nothing is read from the agent's
+// configuration, and the environment variables that steer platform and terminal detection are
+// cleared first. Upstream
 // computes its default keys when its keybindings module loads, so the module is loaded once per
 // platform with `process.platform` and the WSL variables set for that platform.
 import { createHash } from "node:crypto";
@@ -15,7 +16,7 @@ import { join, relative } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 if (typeof nodeModule.registerHooks !== "function") {
-  throw new Error(`oracle-keys.mjs needs module.registerHooks (Node 22.15, 23.5 or later); this is Node ${process.version}`);
+  throw new Error(`reference-keys.mjs needs module.registerHooks (Node 22.15, 23.5 or later); this is Node ${process.version}`);
 }
 const loaded = [];
 nodeModule.registerHooks({
@@ -26,16 +27,24 @@ nodeModule.registerHooks({
 });
 
 const steering = [
-  "PI_CODING_AGENT_DIR", "SSH_CLIENT", "SSH_CONNECTION", "SSH_TTY", "TERM_PROGRAM", "WSLENV", "WSL_DISTRO_NAME",
+  ...Object.keys(process.env).filter((name) => name.endsWith("_CODING_AGENT_DIR")), "SSH_CLIENT", "SSH_CONNECTION", "SSH_TTY", "TERM_PROGRAM", "WSLENV", "WSL_DISTRO_NAME",
   "WSL_INTEROP", "WT_SESSION",
 ];
 for (const name of steering) delete process.env[name];
 
 const root = process.argv[2];
-const tuiRoot = join(root, "node_modules/@earendil-works/pi-tui");
+// Sibling packages share the agent package's scope and the first word of its name. Recorded
+// paths and package names write that word as `<name>`.
+const agentName = JSON.parse(readFileSync(join(root, "package.json"), "utf8")).name;
+const [scope, agentBase] = agentName.split("/");
+const prefix = agentBase.slice(0, agentBase.indexOf("-") + 1);
+const sibling = (suffix) => join(root, "node_modules", scope, prefix + suffix);
+const neutral = (path) =>
+  path.split("/").map((part) => (part.startsWith(prefix) ? `<name>-${part.slice(prefix.length)}` : part)).join("/");
+const tuiRoot = sibling("tui");
 const packageVersion = (dir) => JSON.parse(readFileSync(join(dir, "package.json"), "utf8")).version;
 for (const dir of [root, tuiRoot]) {
-  if (packageVersion(dir) !== "1.8.0") throw new Error(`expected Pi 1.8.0 in ${dir}`);
+  if (packageVersion(dir) !== "1.8.0") throw new Error(`expected version 1.8.0 in ${dir}`);
 }
 
 const url = (path) => pathToFileURL(path).href;
@@ -47,8 +56,8 @@ const keybindingsPath = join(root, "dist/core/keybindings.js");
 const realPlatform = process.platform;
 const setPlatform = (platform) => Object.defineProperty(process, "platform", { value: platform, configurable: true });
 const platforms = { linux: ["linux", {}], darwin: ["darwin", {}], wsl: ["linux", { WSL_DISTRO_NAME: "Ubuntu" }] };
-// Run `body` with Pi's keybindings module evaluated for one platform. A query string gives each
-// platform its own module instance; Pi's other modules read the platform when they are called.
+// Run `body` with the upstream keybindings module evaluated for one platform. A query string gives
+// each platform its own module instance; the other modules read the platform when they are called.
 const withPlatform = async (name, body) => {
   const [platform, env] = platforms[name];
   setPlatform(platform);
@@ -63,17 +72,17 @@ const withPlatform = async (name, body) => {
 };
 const keyList = (keys) => (keys === undefined ? [] : Array.isArray(keys) ? keys : [keys]);
 
-// Pi's legacy keybinding names. The table is private to Pi's module, so it is read from the
-// module's source (hashed below) and each row is then checked through Pi's own migration.
+// The upstream legacy keybinding names. The table is private to the module, so it is read from
+// the module's source (hashed below) and each row is then checked through the module's own migration.
 const keybindingsSource = readFileSync(keybindingsPath, "utf8");
 const migrationBlock = /const KEYBINDING_NAME_MIGRATIONS = \{([\s\S]*?)\n\};/.exec(keybindingsSource);
 if (!migrationBlock) throw new Error("KEYBINDING_NAME_MIGRATIONS not found");
 const migrations = [...migrationBlock[1].matchAll(/^\s*(\w+): "([^"]+)",$/gm)].map(([, legacy, id]) => [legacy, id]);
 
-// Keybinding documents, loaded through Pi's file loader. `user` is what Pi keeps from the file,
-// in Pi's order, and `changed` lists every action whose keys then differ from its defaults.
+// Keybinding documents, loaded through the upstream file loader. `user` is what upstream keeps
+// from the file, in upstream order, and `changed` lists every action whose keys then differ from its defaults.
 const fixture = {
-  $schema: "https://raw.githubusercontent.com/earendil-works/pi/main/packages/coding-agent/schemas/keybindings.schema.json",
+  $schema: "https://example.invalid/keybindings.schema.json",
   "tui.editor.cursorUp": ["up", "ctrl+p"],
   "app.tools.expand": "ctrl+e",
   "tui.editor.cursorLineEnd": [],
@@ -117,7 +126,7 @@ const documents = [
   ["user-conflict", json({ "app.session.new": "ctrl+l", "app.model.select": "ctrl+l" })],
   ["four-modifiers", json({ "app.session.new": "ctrl+shift+alt+super+n" })],
 ];
-const tmp = mkdtempSync(join(tmpdir(), "oracle-keys-"));
+const tmp = mkdtempSync(join(tmpdir(), "reference-keys-"));
 let counter = 0;
 const loadDocument = (Manager, source) => {
   const path = join(tmp, `keybindings-${counter++}.json`);
@@ -135,7 +144,7 @@ const resolveDocument = (module, source) => {
   return { user, changed };
 };
 
-// Values checked against Pi's keybinding schema, through the same file loader: Pi keeps a value
+// Values checked against the upstream keybinding schema, through the same file loader: a value is kept
 // for an action only when the schema accepts it.
 const grammarCases = [
   "a", "z", "0", "9", "ctrl+a", "shift+ctrl+alt+super+a", "super+alt+shift+ctrl+0", "escape", "esc", "enter", "return",
@@ -156,7 +165,7 @@ const grammar = await withPlatform("linux", (module) =>
   })),
 );
 
-// formatKeyText over key lists, as Pi's hints and /hotkeys show them.
+// formatKeyText over key lists, as the upstream hints and /hotkeys show them.
 const keyTextCases = [
   "ctrl+c", "alt+enter", "shift+alt+x", "alt+shift+x", "ctrl+/", "ctrl++", "alt+/", "alt+", "alt", "Alt+x", "ALT+x",
   "super+k", "escape/ctrl+c", "pageUp", "ctrl+pageDown", "f1", "", "/", "+", "++", "//", "alt+alt", "ctrl+shift+f/alt+f",
@@ -175,7 +184,7 @@ for (const platform of ["linux", "darwin"]) {
 }
 setPlatform(realPlatform);
 
-// Pi's /hotkeys Markdown, captured from handleHotkeysCommand with a stand-in for the interactive
+// The upstream /hotkeys Markdown, captured from handleHotkeysCommand with a stand-in for the interactive
 // mode that records what it adds to the chat.
 const hotkeysFor = (manager) => {
   tui.setKeybindings(manager);
@@ -200,7 +209,7 @@ for (const platform of Object.keys(platforms)) {
   await withPlatform(platform, async (module) => {
     const manager = new module.KeybindingsManager({});
     tui.setKeybindings(manager);
-    // Every action in Pi's order, with its default keys and the hint text Pi derives from them.
+    // Every action in upstream order, with its default keys and the hint text derived from them.
     keybindings[platform] = Object.entries(module.KEYBINDINGS).map(([id, definition]) => ({
       id,
       defaults: keyList(definition.defaultKeys),
@@ -228,7 +237,7 @@ rmSync(tmp, { recursive: true });
 
 // Legacy terminal input. Each row is input that crossterm reads as one key event, written as the
 // legacy bytes a terminal without CSI-u sends and as the CSI-u sequence for the same event; either
-// may be absent. Pi matches the legacy bytes with its CSI-u protocol off and the CSI-u sequence
+// may be absent. Upstream matches the legacy bytes with its CSI-u protocol off and the CSI-u sequence
 // with it on, each with and without a Windows Terminal session.
 const legacyKeys = [
   "backspace", "shift+backspace", "ctrl+backspace", "alt+backspace", "ctrl+alt+backspace", "h", "shift+h", "ctrl+h",
@@ -301,19 +310,19 @@ const legacy = {
   })),
 };
 
-// Provenance: SHA-256 of every Pi module that ran, and an aggregate digest per third-party package.
+// Provenance: SHA-256 of every agent module that ran, and an aggregate digest per third-party package.
 const sha256 = (path) => createHash("sha256").update(readFileSync(path)).digest("hex");
 const sources = {};
 const packages = {};
 for (const path of [...new Set(loaded)].sort()) {
   const inside = relative(root, path);
-  if (/^(?:dist\/|node_modules\/@earendil-works\/pi-tui\/dist\/)/.test(inside)) {
-    sources[inside] = sha256(path);
+  if (inside.startsWith("dist/") || relative(tuiRoot, path).startsWith("dist/")) {
+    sources[neutral(inside)] = sha256(path);
     continue;
   }
   const match = /^(.*\/node_modules\/((?:@[^/]+\/)?[^/]+))\//.exec(path);
   if (!match) throw new Error(`unexpected module ${path}`);
-  const entry = (packages[match[2]] ??= { version: packageVersion(match[1]), files: 0, hash: createHash("sha256") });
+  const entry = (packages[neutral(match[2])] ??= { version: packageVersion(match[1]), files: 0, hash: createHash("sha256") });
   entry.files += 1;
   entry.hash.update(`${relative(match[1], path)}\0${sha256(path)}\n`);
 }
@@ -326,7 +335,7 @@ const dependencies = Object.fromEntries(
 console.log(
   JSON.stringify(
     {
-      generator: "oracle-keys.mjs",
+      generator: "reference-keys.mjs",
       oracle_version: "1.8.0",
       node: process.version,
       sources,

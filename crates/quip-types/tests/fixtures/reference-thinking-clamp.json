@@ -1,7 +1,7 @@
 {
- "generator": "oracle-thinking-clamp.mjs",
+ "generator": "reference-thinking-clamp.mjs",
  "source": {
-  "package": "@earendil-works/pi-ai",
+  "package": "@earendil-works/<name>-ai",
   "version": "1.8.0",
   "file": "dist/models.js",
   "sha256": "9ae4c0e59640369a510d9c88875808db3bf0502719c490848a5f5f0dd5197ee5"

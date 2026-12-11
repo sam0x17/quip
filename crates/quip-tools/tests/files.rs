@@ -561,7 +561,7 @@ async fn edit_display_counts_the_whole_patch_when_its_text_is_cut() {
 }
 
 /// The file facts count lines as `str::lines` does, after the edit and its
-/// line-ending normalization, so a client can number the patch as Pi does.
+/// line-ending normalization, so a client can number the patch.
 #[tokio::test]
 async fn edit_display_records_the_files_lines_and_final_break() {
     let fixture = Fixture::new();

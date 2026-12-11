@@ -140,7 +140,7 @@ impl ReviewedChatBatch {
                 || check_digest(&row.sha256).is_err()
                 || row
                     .source_identity
-                    .strip_prefix("qwen-pi:")
+                    .strip_prefix(super::SOURCE_PREFIX)
                     .is_none_or(|digest| check_digest(digest).is_err())
                 || !paths.insert(&row.path)
                 || !receipts.insert(row.command_id)

@@ -1,4 +1,4 @@
-//! Slash commands from native extensions, following Pi's extension command UI.
+//! Slash commands from native extensions, following the upstream extension command UI.
 //! See ../UPSTREAM-LICENSE for the upstream MIT notice.
 
 use super::{App, completion};
@@ -10,7 +10,7 @@ use quip_types::{
 use tokio::sync::mpsc;
 
 impl App {
-    /// Built-ins keep their names. Pi skips a colliding extension command in
+    /// Built-ins keep their names. Upstream skips a colliding extension command in
     /// autocomplete and reports it instead of letting it shadow the built-in.
     /// A list the client could not fetch is recorded under `[Extension issues]`
     /// without replacing the status line.
@@ -217,7 +217,7 @@ mod tests {
             }),
         });
         assert_eq!(app.extension_commands, [hello()]);
-        // Pi's wording for a command that collides with a built-in.
+        // The upstream wording for a command that collides with a built-in.
         assert_eq!(
             app.status,
             "Extension command '/reload' conflicts with built-in interactive command. Skipping in autocomplete."

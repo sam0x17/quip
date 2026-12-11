@@ -1391,7 +1391,7 @@ fn print_mode_sends_the_global_system_file_in_place_of_the_built_in_prompt() {
             .arg(root.path().join("config"))
             .current_dir(&work)
             .env("HOME", &home)
-            .env_remove("PI_CODING_AGENT_DIR")
+            .env_remove(compat::AGENT_DIR_VAR)
             .env_remove("CODEX_HOME")
             .env_remove("CLAUDE_CONFIG_DIR")
             .stdin(Stdio::null());
@@ -1610,7 +1610,7 @@ fn cleared(command_id: CommandId, session: &Session) -> ServerResult {
 }
 
 /// Once the stored directory exists again, print mode clears the override
-/// that an earlier "Continue in" left and runs there silently, as Pi does,
+/// that an earlier "Continue in" left and runs there silently,
 /// whether or not the override still exists.
 #[test]
 fn print_mode_clears_a_stale_override_and_runs_in_the_stored_directory() {

@@ -1,4 +1,5 @@
-//! Verify and park the two shipped qwen-pi launch agents without editing their files.
+//! Verify and park the two launch agents the earlier install shipped, without
+//! editing their files.
 
 mod registration;
 
@@ -23,6 +24,8 @@ use std::{
 use tokio::time::{Instant, sleep};
 
 pub(super) const PORT: NonZeroU16 = NonZeroU16::new(8000).unwrap();
+/// The launch agent labels the earlier install shipped, the later one first.
+/// launchd knows its jobs by these names.
 const LABELS: [&str; 2] = ["dev.qwen-pi.omlx", "com.sam.qwen4-abliterated-harness"];
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
 const STOP_TIMEOUT: Duration = Duration::from_secs(60);
@@ -77,7 +80,7 @@ impl LegacySnapshot {
     fn verify_source(&self, layout: &Layout) -> ServiceResult<()> {
         if layout.identity.platform != ServicePlatform::Launchd {
             return Err(ServiceError::Invalid(
-                "the qwen-pi service cutover requires launchd".into(),
+                "taking over your previous setup's service requires launchd".into(),
             ));
         }
         if owned_directory(&self.runtime, layout.identity.uid)? != self.runtime {
@@ -116,7 +119,7 @@ impl ServiceManager {
     ) -> ServiceResult<(LegacySnapshot, OperationLock)> {
         if layout.identity.platform != ServicePlatform::Launchd {
             return Err(ServiceError::Invalid(
-                "the qwen-pi service cutover requires launchd".into(),
+                "taking over your previous setup's service requires launchd".into(),
             ));
         }
         let runtime = owned_directory(source_runtime, layout.identity.uid)?;
@@ -133,10 +136,10 @@ impl ServiceManager {
             .into_iter()
             .map(|job| {
                 // RunAtLoad cannot reproduce an enabled, loaded but stopped job
-                // on rollback. Shipped qwen-pi stop unloads its registration.
+                // on rollback. The earlier install's stop unloads its registration.
                 if job.state == ManagerState::Stopped || job.pid.is_some() && !job.enabled {
                     return Err(ServiceError::Busy(
-                        "qwen-pi launch state cannot be restored. Start it normally or stop it before retrying".into(),
+                        "the launch state of your previous setup cannot be restored. Start it normally or stop it before retrying".into(),
                     ));
                 }
                 Ok(LegacyJob {
@@ -185,7 +188,7 @@ impl ServiceManager {
             if current.enabled {
                 self.checked(
                     layout,
-                    "disable qwen-pi",
+                    "disable your previous setup",
                     vec![
                         "disable".into(),
                         target(layout, &job.registration.label).into(),
@@ -207,7 +210,7 @@ impl ServiceManager {
             if current.state != ManagerState::Unloaded {
                 self.checked(
                     layout,
-                    "unload qwen-pi",
+                    "unload your previous setup",
                     vec![
                         "bootout".into(),
                         target(layout, &job.registration.label).into(),
@@ -290,7 +293,7 @@ impl ServiceManager {
                 };
                 self.checked(
                     layout,
-                    "restore qwen-pi enablement",
+                    "restore your previous setup's enablement",
                     vec![
                         operation.into(),
                         target(layout, &original.registration.label).into(),
@@ -302,7 +305,7 @@ impl ServiceManager {
                 (Some(_), ManagerState::Unloaded) => {
                     self.checked(
                         layout,
-                        "bootstrap qwen-pi",
+                        "bootstrap your previous setup",
                         vec![
                             "bootstrap".into(),
                             domain(layout).into(),
@@ -315,7 +318,7 @@ impl ServiceManager {
                     require_port_free()?;
                     self.checked(
                         layout,
-                        "start qwen-pi",
+                        "start your previous setup",
                         vec![
                             "kickstart".into(),
                             target(layout, &original.registration.label).into(),
@@ -361,7 +364,9 @@ impl ServiceManager {
             }
             if original.pid.is_some() {
                 let pid = current.pid.ok_or_else(|| {
-                    ServiceError::ManagerTransition("waiting for the original qwen-pi job".into())
+                    ServiceError::ManagerTransition(
+                        "waiting for the original job of your previous setup".into(),
+                    )
                 })?;
                 self.legacy_status(layout, snapshot, pid).await?;
             }
@@ -469,7 +474,7 @@ impl ServiceManager {
     ) -> ServiceResult<()> {
         if !self.legacy_status(layout, snapshot, pid).await?.is_idle() {
             return Err(ServiceError::Busy(
-                "qwen-pi is handling or queuing a request or loading a model".into(),
+                "your previous setup is handling or queuing a request or loading a model".into(),
             ));
         }
         Ok(())
@@ -488,7 +493,7 @@ impl ServiceManager {
             Ok(status) => Ok(status),
             Err(OmlxError::Starting | OmlxError::Unreachable) => {
                 Err(ServiceError::ManagerTransition(
-                    "the original qwen-pi listener is unavailable".into(),
+                    "the original listener of your previous setup is unavailable".into(),
                 ))
             }
             Err(_) => Err(ownership(
@@ -505,7 +510,7 @@ fn check_initial_job(current: &ObservedJob, original: &LegacyJob) -> ServiceResu
         || original.pid.is_some() && current.pid.is_none() && current.enabled
     {
         return Err(ServiceError::Busy(
-            "qwen-pi launch state changed after review".into(),
+            "the launch state of your previous setup changed after review".into(),
         ));
     }
     Ok(())
@@ -596,7 +601,7 @@ fn lock_existing(runtime: &Path, uid: u32) -> ServiceResult<(OperationLock, Leas
     }
     fs2::FileExt::try_lock_exclusive(&file).map_err(|error| {
         if error.kind() == io::ErrorKind::WouldBlock {
-            ServiceError::Busy("qwen-pi setup or settings application is in progress".into())
+            ServiceError::Busy("your previous setup is applying its setup or settings".into())
         } else {
             error.into()
         }
@@ -611,7 +616,7 @@ fn lock_existing(runtime: &Path, uid: u32) -> ServiceResult<(OperationLock, Leas
 fn lease_at(path: &Path, uid: u32) -> ServiceResult<LeaseIdentity> {
     let metadata = fs::symlink_metadata(path).map_err(|error| {
         if error.kind() == io::ErrorKind::NotFound {
-            ownership("the existing qwen-pi setup lock is missing")
+            ownership("the setup lock of your previous setup is missing")
         } else {
             error.into()
         }
@@ -634,7 +639,7 @@ fn lease_metadata(metadata: &Metadata, uid: u32) -> ServiceResult<LeaseIdentity>
 }
 
 fn ownership(problem: &str) -> ServiceError {
-    ServiceError::Ownership(format!("legacy qwen-pi service: {problem}"))
+    ServiceError::Ownership(format!("service of your previous setup: {problem}"))
 }
 
 #[cfg(test)]
@@ -672,7 +677,7 @@ mod tests {
     /// A process that another thread starts while the lease is held shares
     /// its open file description until the process execs. A duplicate
     /// descriptor stands in for that child's copy: dropping the lock lets
-    /// qwen-pi or the next operation take it anyway.
+    /// the earlier install or the next operation take it anyway.
     #[test]
     fn a_dropped_legacy_lease_is_free_while_a_starting_process_shares_it() {
         let source = tempfile::tempdir().unwrap();
@@ -706,7 +711,7 @@ mod tests {
         fs::write(&settings, wrong_address.to_string()).unwrap();
         assert_eq!(
             legacy_api_key(source.path(), uid).unwrap_err().to_string(),
-            "service ownership check failed: legacy qwen-pi service: oMLX settings do not use the legacy loopback address"
+            "service ownership check failed: service of your previous setup: oMLX settings do not use the legacy loopback address"
         );
         fs::write(&settings, b"fixture-key").unwrap();
         assert!(

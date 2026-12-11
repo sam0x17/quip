@@ -44,7 +44,7 @@ pub enum TransientCause {
 pub struct ModelRetry {
     /// Retries scheduled for the current request; 0 when none were scheduled.
     pub attempt: u32,
-    /// Policy ceiling sampled at the latest update (Pi's `maxAttempts`). A
+    /// Policy ceiling sampled at the latest update (upstream `maxAttempts`). A
     /// final failure may record a ceiling below `attempt` when the policy was
     /// lowered or disabled during the retried request.
     pub max_attempts: u32,
@@ -124,7 +124,7 @@ pub struct AttemptFailure {
     pub message: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cause: Option<TransientCause>,
-    /// The retry this failure scheduled, if any (Pi's `auto_retry_start.attempt`).
+    /// The retry this failure scheduled, if any (upstream `auto_retry_start.attempt`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_attempt: Option<u32>,
 }

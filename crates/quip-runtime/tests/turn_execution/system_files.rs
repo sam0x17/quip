@@ -87,13 +87,13 @@ async fn system_files_shape_the_request_and_edits_apply_at_the_next_execution() 
     let home = f.paths.config.parent().unwrap().join("fake home");
     let system = f.paths.config.join("SYSTEM.md");
     write(&system, "user-system-file");
-    let append = home.join(".pi/agent/APPEND_SYSTEM.md");
-    write(&append, "pi-append-file");
+    let append = home.join(compat::HOME_AGENT_DIR).join("APPEND_SYSTEM.md");
+    write(&append, "agent-append-file");
     let project_append = f.cwd.join(".quip/APPEND_SYSTEM.md");
     write(&project_append, "project-append-file");
     let agents = f.cwd.join("AGENTS.md");
     write(&agents, "project-agents-rule");
-    let project_system = f.cwd.join(".pi/SYSTEM.md");
+    let project_system = f.cwd.join(compat::PROJECT_DIR).join("SYSTEM.md");
     write(&project_system, "project-system-file");
     let (daemon, mut client) = f.start_config(Some(config(&endpoint))).await;
     let session = f
@@ -110,7 +110,7 @@ async fn system_files_shape_the_request_and_edits_apply_at_the_next_execution() 
     else {
         panic!("expected resource inventory");
     };
-    // The daemon resolves its config directory; the Pi directory comes from the captured HOME.
+    // The daemon resolves its config directory; the agent directory comes from the captured HOME.
     let listed_system = fs::canonicalize(&f.paths.config).unwrap().join("SYSTEM.md");
     let display = |path: &Path| path.to_str().unwrap().to_owned();
     assert_eq!(
@@ -126,7 +126,7 @@ async fn system_files_shape_the_request_and_edits_apply_at_the_next_execution() 
     // addendum, the project addendum and AGENTS.md follow in that order.
     let (body, nodes) = turn(&mut client, &listener, &session).await;
     let expected = format!(
-        "user-system-file\n\ncustom-global-prompt\n\npi-append-file\n\nProject-specific instructions and guidelines:\n\n<project_instructions path=\"{}\">\nproject-append-file\n</project_instructions>\n\n<project_instructions path=\"{}\">\nproject-agents-rule\n</project_instructions>",
+        "user-system-file\n\ncustom-global-prompt\n\nagent-append-file\n\nProject-specific instructions and guidelines:\n\n<project_instructions path=\"{}\">\nproject-append-file\n</project_instructions>\n\n<project_instructions path=\"{}\">\nproject-agents-rule\n</project_instructions>",
         project_append.display(),
         agents.display()
     );
@@ -174,7 +174,8 @@ async fn system_files_shape_the_request_and_edits_apply_at_the_next_execution() 
     fs::remove_file(&system).unwrap();
     let (body, nodes) = turn(&mut client, &listener, &session).await;
     assert!(
-        system_text(&body).starts_with("product-policy\n\ncustom-global-prompt\n\npi-append-file"),
+        system_text(&body)
+            .starts_with("product-policy\n\ncustom-global-prompt\n\nagent-append-file"),
         "{body}"
     );
     assert!(!body.to_string().contains("edited-system-file"));
