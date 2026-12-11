@@ -24,7 +24,11 @@
 //!   they are; images in tool results go on stdin unchanged;
 //! - the slash escape on stdin only (§6.5): when the final message's last
 //!   text block starts with `/`, an empty text block follows it, which
-//!   Claude Code removes.
+//!   Claude Code removes;
+//! - each number of a tool call's input as JavaScript holds it
+//!   ([`super::audit::js_normalized`]): Claude Code reads the file with
+//!   `JSON.parse`, so it would send an integer beyond ±2^53 rounded
+//!   anyway, and the file says so.
 //!
 //! Each message becomes one session entry, every assistant entry stamped
 //! with the request model (§6.1), and the calibrated context lines open the
@@ -413,7 +417,7 @@ fn assistant_block(block: &Value) -> Result<AssistantBlock> {
         Some("tool_use") => Ok(AssistantBlock::ToolUse {
             id: text(block, "id")?,
             name: text(block, "name")?,
-            input: block["input"].clone(),
+            input: super::audit::js_normalized(&block["input"]),
         }),
         _ => Err(unexpected("an assistant block")),
     }
@@ -898,6 +902,45 @@ mod tests {
         )
         .unwrap();
         assert_eq!(bare.request_messages(), bare.messages);
+    }
+
+    /// A tool call's numbers go in the file as Claude Code's `JSON.parse`
+    /// holds them, so the request it sends and digests is the file's: an
+    /// integer beyond 2^53 rounded, an integral float without its fraction.
+    #[test]
+    fn tool_call_numbers_are_written_as_javascript_holds_them() {
+        let key = endpoint();
+        let limits = StreamLimits::default();
+        let pinned = pinned();
+        let request = CompletionRequest {
+            messages: vec![
+                RequestMessage::user("What changed since then?"),
+                RequestMessage::Assistant {
+                    parts: vec![AssistantPart::tool_call(ToolCall {
+                        id: "toolu_01".into(),
+                        name: "changes".into(),
+                        arguments: json!({"since_ns": 1_765_400_000_000_000_001_u64,
+                            "scale": 1.0, "ratio": 0.25, "limit": 20}),
+                    })],
+                },
+                RequestMessage::Tool {
+                    call_id: "toolu_01".into(),
+                    content: "none".into(),
+                    images: Vec::new(),
+                },
+            ],
+            ..CompletionRequest::default()
+        };
+        let encoded = encode(&request, &plan(&key, &pinned, &limits)).unwrap();
+        let held = json!({"since_ns": 1_765_400_000_000_000_000_u64, "scale": 1,
+            "ratio": 0.25, "limit": 20});
+        assert_eq!(
+            lines(&encoded.session)[4]["message"]["content"][0]["input"],
+            held
+        );
+        assert_eq!(encoded.messages[1]["content"][0]["input"], held);
+        let text = String::from_utf8(encoded.session.bytes.clone()).unwrap();
+        assert!(text.contains(r#""since_ns":1765400000000000000"#), "{text}");
     }
 
     /// The projection goldens (CT §6): for each canary round (an image in

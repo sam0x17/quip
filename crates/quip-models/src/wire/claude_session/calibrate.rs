@@ -19,7 +19,9 @@
 //! 2. **Canary.** Three rounds of [`canary_requests`] with the pinned lines:
 //!    a first message with an image, which goes from the file (CT §6.4);
 //!    signed and redacted thinking with
-//!    parallel tool calls and mixed `is_error` results; a turn of another
+//!    parallel tool calls and mixed `is_error` results, one call's input
+//!    holding an integer beyond 2^53 and a tool's schema an integral float
+//!    and `u64::MAX`, which `JSON.parse` changes; a turn of another
 //!    model with its reasoning, a mapped call id, an image tool result, a
 //!    later system note and a final message starting with `/clear`. Each
 //!    round must make exactly one request, carrying the billing block,
@@ -40,7 +42,7 @@
 
 use super::{
     ClaudeSessionHost, ClaudeSessionProvider, ClaudeSessionSettings, Profile,
-    audit::AuditReport,
+    audit::{AuditReport, js_normalized},
     context::{Templates, pinned_lines, utc_date},
     loopback::{Loopback, Reply},
     step::private_dir,
@@ -341,10 +343,13 @@ pub fn canary_tools() -> Vec<ToolDefinition> {
             parameters: json!({"type": "object", "properties": {"tz": {"type": "string"}},
                 "required": ["tz"]}),
         },
+        // Numbers Claude Code reads with `JSON.parse`: an integral float,
+        // as schemars writes `minimum`, and an integer beyond 2^53.
         ToolDefinition {
             name: "calibration_probe".into(),
             description: "Never called.".into(),
-            parameters: json!({"type": "object", "properties": {}}),
+            parameters: json!({"type": "object", "properties": {"count":
+                {"type": "integer", "minimum": 0.0, "maximum": u64::MAX}}}),
         },
     ]
 }
@@ -421,10 +426,11 @@ pub fn canary_requests(model: &str, endpoint: &EndpointKey) -> Vec<CompletionReq
                     ),
                 },
                 AssistantPart::text("A blue square. Checking two clocks."),
+                // An integer beyond 2^53, which Claude Code reads rounded.
                 AssistantPart::tool_call(ToolCall {
                     id: "toolu_calibration_01".into(),
                     name: "get_time".into(),
-                    arguments: json!({"tz": "Asia/Tokyo"}),
+                    arguments: json!({"tz": "Asia/Tokyo", "since_ns": 1_765_400_000_000_000_001_u64}),
                 }),
                 AssistantPart::tool_call(ToolCall {
                     id: "toolu_calibration_02".into(),
@@ -822,7 +828,8 @@ fn compare(
         .iter()
         .map(|tool| json!({"name": tool.name, "description": tool.description, "input_schema": tool.parameters}))
         .collect();
-    if without_cache_control(&body["tools"]) != Value::Array(tools) {
+    if js_normalized(&without_cache_control(&body["tools"])) != js_normalized(&Value::Array(tools))
+    {
         failures.push("tools".to_owned());
     }
     let effort = body["output_config"]["effort"].as_str();

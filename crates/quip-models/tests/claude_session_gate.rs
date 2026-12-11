@@ -17,7 +17,7 @@ use quip_external_config::{
 };
 use quip_models::{
     AssistantPart, CompletionRequest, ErrorKind, ImageSource, ModelError, ModelEvent,
-    RequestMessage, TransientCause, UserContent,
+    RequestMessage, ToolCall, TransientCause, UserContent,
     external::http::EndpointKey,
     wire::{
         anthropic::model::ModelTraits,
@@ -29,7 +29,7 @@ use quip_models::{
         },
     },
 };
-use quip_types::{ReasoningSeal, SealFamily, SealKind};
+use quip_types::{ReasoningSeal, SealFamily, SealKind, ToolDefinition};
 use serde_json::{Value, json};
 use std::{os::unix::fs::PermissionsExt, path::PathBuf, sync::Arc, time::Duration};
 use support::fake_providers::{FakeAnthropic, anthropic};
@@ -885,6 +885,58 @@ async fn only_seals_of_the_endpoint_and_model_are_replayed() {
             {"type": "text", "text": "Noon."},
         ])
     );
+}
+
+/// Numbers reach Claude Code through `JSON.parse` (CT §12.1): a tool call's
+/// integer beyond 2^53 and a tool schema's integral float and `u64::MAX`
+/// are sent as JavaScript holds them, which the file says and the audit
+/// expects, so no step fails for them. Before, the digest of the call's
+/// message never matched, the step was retried after a recalibration and
+/// the binary then blocked, and the schema blocked it at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn numbers_are_audited_as_claude_code_holds_them() {
+    let rig = Rig::new().await;
+    let mut request = conversation();
+    request.messages[2] = RequestMessage::Assistant {
+        parts: vec![
+            AssistantPart::text("Checking."),
+            AssistantPart::tool_call(ToolCall {
+                id: "toolu_01".into(),
+                name: "changes".into(),
+                arguments: json!({"since_ns": 1_765_400_000_000_000_001_u64, "scale": 1.0}),
+            }),
+        ],
+    };
+    request.messages.insert(
+        3,
+        RequestMessage::Tool {
+            call_id: "toolu_01".into(),
+            content: "none".into(),
+            images: Vec::new(),
+        },
+    );
+    request.tools = vec![ToolDefinition {
+        name: "changes".into(),
+        description: "What changed since a time.".into(),
+        parameters: json!({"type": "object", "properties": {"since_ns":
+            {"type": "integer", "minimum": 0.0, "maximum": u64::MAX}}}),
+    }];
+    for _ in 0..2 {
+        rig.fake.push(anthropic::text(MODEL, "Nothing."));
+        let step = run_request(&rig.provider("text"), request.clone()).await;
+        assert!(step.result.is_ok(), "{:?}", step.result);
+        assert_eq!(step.report.audit.unwrap().findings, []);
+    }
+    let body = rig.fake.requests()[0].json();
+    assert_eq!(
+        body["messages"][2]["content"][1]["input"],
+        json!({"since_ns": 1_765_400_000_000_000_000_u64, "scale": 1})
+    );
+    assert_eq!(
+        body["tools"][0]["input_schema"]["properties"]["since_ns"]["minimum"],
+        json!(0)
+    );
+    assert!(rig.records()[0].1.passed);
 }
 
 /// A final user message with an image goes from the file (CT §6.4):

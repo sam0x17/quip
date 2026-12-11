@@ -67,6 +67,10 @@
 //!   billing block with `cc_version=<version>`, the SDK identity line,
 //!   Quip's prompt, `context_management`, and the 1M beta for a `[1m]`
 //!   model of 4.6; the suffix itself is dropped.
+//! - **Numbers.** It reads the session, the stdin message and Quip's tool
+//!   list as `JSON.parse` does: each number becomes the nearest double,
+//!   written back as JavaScript writes it, so an integer beyond ±2^53 is
+//!   rounded and `1.0` is `1`, in the request and in the digests.
 //! - **Records.** As 2.1.341 does, unless `--debug-file` is given, it
 //!   appends `api-request-route`, `api-request-shape`, an
 //!   `api-request-blob` per system message and an `api-request` (params,
@@ -498,7 +502,59 @@ fn check_files(invocation: &Invocation) -> Result<Vec<Value>, String> {
     if !resumed.is_some_and(|index| index + 2 >= lines.len()) {
         return Err("--resume-session-at is not the last line or the one before".into());
     }
-    Ok(lines)
+    Ok(lines.iter().map(js_parse).collect())
+}
+
+/// `value` as `JSON.parse` holds it, written back as `JSON.stringify` writes
+/// it and read again: every number the nearest double.
+fn js_parse(value: &Value) -> Value {
+    match value {
+        Value::Number(number) => {
+            let double = number.as_f64().unwrap_or_default();
+            serde_json::from_str(&js_to_string(double)).unwrap_or(Value::Null)
+        }
+        Value::Array(items) => Value::Array(items.iter().map(js_parse).collect()),
+        Value::Object(fields) => Value::Object(
+            fields
+                .iter()
+                .map(|(name, value)| (name.clone(), js_parse(value)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+/// ECMAScript's `Number::toString(x)` for a finite double, step by step:
+/// the fewest digits `s` (`k` of them) with `s × 10^(n−k) = x`, then the
+/// layout `n` picks.
+fn js_to_string(x: f64) -> String {
+    if x == 0.0 {
+        return "0".into();
+    }
+    if x < 0.0 {
+        return format!("-{}", js_to_string(-x));
+    }
+    // Rust's `{:e}` gives the shortest digits that read back as `x`.
+    let scientific = format!("{x:e}");
+    let (mantissa, exponent) = scientific.split_once('e').unwrap_or((&scientific, "0"));
+    let digits: String = mantissa.chars().filter(char::is_ascii_digit).collect();
+    let k = digits.len() as i64;
+    let n = exponent.parse::<i64>().unwrap_or(0) + 1;
+    if k <= n && n <= 21 {
+        format!("{digits}{}", "0".repeat((n - k) as usize))
+    } else if 0 < n && n <= 21 {
+        format!("{}.{}", &digits[..n as usize], &digits[n as usize..])
+    } else if -6 < n && n <= 0 {
+        format!("0.{}{digits}", "0".repeat((-n) as usize))
+    } else {
+        let sign = if n - 1 < 0 { '-' } else { '+' };
+        let rest = if k == 1 {
+            String::new()
+        } else {
+            format!(".{}", &digits[1..])
+        };
+        format!("{}{rest}e{sign}{}", &digits[..1], (n - 1).abs())
+    }
 }
 
 /// Appends this run's record: names, never values.
@@ -765,7 +821,7 @@ fn run(invocation: &Invocation, scenario: &str, session: Vec<Value>) -> ! {
         let listed = mcp(&mut inbox, &mut counter, "tools/list", json!({}), false);
         tools = listed["result"]["tools"]
             .as_array()
-            .cloned()
+            .map(|tools| tools.iter().map(js_parse).collect())
             .unwrap_or_default();
     }
     let names: Vec<Value> = tools.iter().map(|tool| tool["name"].clone()).collect();
@@ -778,7 +834,7 @@ fn run(invocation: &Invocation, scenario: &str, session: Vec<Value>) -> ! {
     );
     let user = loop {
         match inbox.next() {
-            Event::Stdin(frame) if frame["type"] == "user" => break frame,
+            Event::Stdin(frame) if frame["type"] == "user" => break js_parse(&frame),
             Event::Stdin(_) => {}
             _ => finish(0),
         }
@@ -1490,6 +1546,7 @@ fn canonical(value: &Value) -> String {
             "[{}]",
             items.iter().map(canonical).collect::<Vec<_>>().join(",")
         ),
+        Value::Number(number) => js_to_string(number.as_f64().unwrap_or_default()),
         other => other.to_string(),
     }
 }

@@ -23,7 +23,7 @@
 use super::{
     Audit, ClaudeSessionHost, Controls, Launch, LaunchError, Limits, POST_STOP_GRACE, Profile,
     StepError,
-    audit::Expectations,
+    audit::{Expectations, js_normalized},
     context::{pinned_date, pinned_lines, utc_date},
     encode::{Encoded, SessionPlan, encode},
     gate::ClaudeSessionGate,
@@ -506,12 +506,13 @@ impl ClaudeSessionProvider {
             context_management: calibrated.context_management,
             sdk_line: calibrated.sdk_line,
             system_prompt: encoded.system_prompt.clone(),
+            // As Claude Code holds them after reading the MCP server's list.
             tools: encoded
                 .tools
                 .iter()
                 .map(|tool| {
                     json!({"name": tool.name, "description": tool.description,
-                        "input_schema": tool.parameters})
+                        "input_schema": js_normalized(&tool.parameters)})
                 })
                 .collect(),
             messages: encoded.request_messages(),

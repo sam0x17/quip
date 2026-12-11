@@ -78,7 +78,7 @@ mod sweep;
 
 pub use audit::{
     AuditReport, Expectations, Finding, RESEND_LINE, Records, RequestRecord, STRIP_LINE, Verdict,
-    audit, audit_on, digest, scan_debug_log,
+    audit, audit_on, digest, js_normalized, scan_debug_log,
 };
 pub use calibrate::{
     BinaryIdentity, CALIBRATION_DIR, CALIBRATION_LIMIT, CALIBRATION_PROMPT, Calibration,

@@ -29,7 +29,11 @@
 //! digest Claude Code computes ([`digest`]: SHA-256 of `{role, content}`
 //! without `cache_control`, keys sorted, compact, numbers as JavaScript
 //! prints them) or, for the system message, through its blob; and the
-//! credential label. Each difference is a [`Finding`], named, never with
+//! credential label. Claude Code reads the session file and Quip's tools
+//! with `JSON.parse`, which holds every number as a double, so an integer
+//! beyond ±2^53 reaches the API, and its digest, rounded:
+//! [`js_normalized`] gives what Claude Code holds, which the encoder writes
+//! and the expectations compare. Each difference is a [`Finding`], named, never with
 //! content; [`AuditReport::verdict`] is the drift response (CT §12.4).
 //!
 //! With `audit = "debug-log"`, only the two hidden-resend lines of Claude
@@ -403,7 +407,8 @@ pub fn audit_on(records: &Records, expected: &Expectations, today: &str) -> Audi
             if !system_matches(&shape["system"], expected) {
                 findings.push(Finding::SystemChanged);
             }
-            if shape["tools"].as_array().map_or(&[][..], Vec::as_slice) != expected.tools.as_slice()
+            if js_normalized(&shape["tools"])
+                != js_normalized(&Value::Array(expected.tools.clone()))
             {
                 findings.push(Finding::ToolsChanged);
             }
@@ -603,14 +608,49 @@ fn canonical(value: &Value, out: &mut String) {
     }
 }
 
-/// A number as JavaScript's `Number.prototype.toString` writes it: an
-/// integral value without a fraction, exponents below 1e-6 and from 1e21.
-fn js_number(number: &serde_json::Number) -> String {
-    if let Some(integer) = number.as_i64() {
-        return integer.to_string();
+/// The largest integer every smaller one of which a double holds exactly.
+const JS_EXACT: u64 = 1 << 53;
+
+/// `value` as Claude Code holds it after `JSON.parse`, in the form
+/// `serde_json` reads from what JavaScript writes: every number the double
+/// nearest to it, as JavaScript prints that double, read back. An integer
+/// beyond ±2^53 is rounded, and an integral float becomes an integer, so
+/// `1.0` reads as `1` and `1765400000000000001` as `1765400000000000000`.
+pub fn js_normalized(value: &Value) -> Value {
+    match value {
+        Value::Number(number) => Value::Number(js_value(number)),
+        Value::Array(items) => Value::Array(items.iter().map(js_normalized).collect()),
+        Value::Object(fields) => Value::Object(
+            fields
+                .iter()
+                .map(|(name, value)| (name.clone(), js_normalized(value)))
+                .collect(),
+        ),
+        other => other.clone(),
     }
-    if let Some(integer) = number.as_u64() {
-        return integer.to_string();
+}
+
+fn js_value(number: &serde_json::Number) -> serde_json::Number {
+    if exact_integer(number) {
+        return number.clone();
+    }
+    js_number(number).parse().unwrap_or_else(|_| number.clone())
+}
+
+/// Whether `number` is an integer a double holds exactly.
+fn exact_integer(number: &serde_json::Number) -> bool {
+    number.as_u64().is_some_and(|integer| integer <= JS_EXACT)
+        || number
+            .as_i64()
+            .is_some_and(|integer| integer.unsigned_abs() <= JS_EXACT)
+}
+
+/// A number as JavaScript's `Number.prototype.toString` writes the double
+/// nearest to it: an integral value without a fraction, exponents below
+/// 1e-6 and from 1e21, and an integer beyond ±2^53 rounded.
+fn js_number(number: &serde_json::Number) -> String {
+    if exact_integer(number) {
+        return number.to_string();
     }
     let Some(float) = number.as_f64() else {
         return number.to_string();
@@ -757,6 +797,84 @@ mod tests {
         let hash = Sha256::digest(python_style.as_bytes());
         let hex: String = hash.iter().map(|byte| format!("{byte:02x}")).collect();
         assert_eq!(digest(&message), hex);
+    }
+
+    /// JavaScript holds every number as a double: an integer beyond ±2^53
+    /// is rounded and printed as that double, an integral float has no
+    /// fraction, and the digest is of what Claude Code holds.
+    #[test]
+    fn numbers_are_what_javascript_holds() {
+        let cases = [
+            (
+                json!(9_007_199_254_740_992_u64),
+                json!(9_007_199_254_740_992_u64),
+            ),
+            (
+                json!(9_007_199_254_740_993_u64),
+                json!(9_007_199_254_740_992_u64),
+            ),
+            (
+                json!(1_765_400_000_000_000_001_u64),
+                json!(1_765_400_000_000_000_000_u64),
+            ),
+            (
+                json!(1_152_921_504_606_846_976_u64),
+                json!(1_152_921_504_606_847_000_u64),
+            ),
+            (
+                json!(-9_007_199_254_740_993_i64),
+                json!(-9_007_199_254_740_992_i64),
+            ),
+            (json!(u64::MAX), json!(18_446_744_073_709_552_000.0)),
+            (json!(0.0), json!(0)),
+            (json!(-0.0), json!(0)),
+            (json!(1.0), json!(1)),
+            (json!(0.1), json!(0.1)),
+            (json!(1e21), json!(1e21)),
+        ];
+        for (number, held) in cases {
+            assert_eq!(js_normalized(&number), held, "{number}");
+        }
+        let mut text = String::new();
+        canonical(
+            &json!([
+                1_765_400_000_000_000_001_u64,
+                1_152_921_504_606_846_976_u64,
+                u64::MAX
+            ]),
+            &mut text,
+        );
+        assert_eq!(
+            text,
+            "[1765400000000000000,1152921504606847000,18446744073709552000]"
+        );
+        let sent = json!({"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_1",
+            "name": "since", "input": {"since_ns": 1_765_400_000_000_000_001_u64, "scale": 1.0}}]});
+        let held = json!({"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_1",
+            "name": "since", "input": {"since_ns": 1_765_400_000_000_000_000_u64, "scale": 1}}]});
+        assert_eq!(js_normalized(&sent), held);
+        assert_eq!(digest(&sent), digest(&held));
+        // `JSON.stringify` of the message node parses, sorted.
+        let javascript = r#"{"content":[{"id":"toolu_1","input":{"scale":1,"since_ns":1765400000000000000},"name":"since","type":"tool_use"}],"role":"assistant"}"#;
+        let hash = Sha256::digest(javascript.as_bytes());
+        let hex: String = hash.iter().map(|byte| format!("{byte:02x}")).collect();
+        assert_eq!(digest(&sent), hex);
+    }
+
+    /// A tool schema with an integral float, as schemars writes `minimum`
+    /// for unsigned fields, or an integer beyond 2^53: Claude Code sends
+    /// them as JavaScript holds them, which is no changed tool.
+    #[test]
+    fn tool_schemas_compare_as_javascript_holds_them() {
+        let mut expected = expectations();
+        expected.tools[0]["input_schema"] =
+            json!({"type": "object", "properties": {"n": {"minimum": 0.0, "maximum": u64::MAX}}});
+        let mut lines = clean();
+        lines[2]["shape"]["tools"][0]["input_schema"] = serde_json::from_str(
+            r#"{"type":"object","properties":{"n":{"minimum":0,"maximum":18446744073709552000}}}"#,
+        )
+        .unwrap();
+        assert_eq!(report(&lines, &expected).findings, []);
     }
 
     #[test]
