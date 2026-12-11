@@ -82,9 +82,6 @@ ALLOWED = {
     "crates/quip-runtime/src/service/legacy/registration.rs": {
         _("QWEN_", NAME.upper(), "_HOME"): "Variable name in the earlier install's launch agent plist.",
     },
-    "crates/quip-runtime/src/engine/omlx/provision/pins.rs": {
-        _("Py", NAME.upper()): "The Python Package Index, whose name splits into Py and the reference name.",
-    },
 }
 
 
