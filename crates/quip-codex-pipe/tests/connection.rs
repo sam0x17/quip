@@ -136,7 +136,7 @@ async fn connects_on_the_root_path_and_initializes_as_quip() {
         .iter()
         .map(|m| (*m).to_owned())
         .collect();
-    assert_eq!(fake.opt_out(), opted_out);
+    assert_eq!(fake.opt_outs(), [opted_out]);
 
     let info = connection.info();
     assert_eq!(info.codex_version().unwrap().to_string(), "0.175.0");
@@ -324,22 +324,28 @@ fn codex_rejects_quip_names_unencoded() {
 }
 
 #[tokio::test]
-async fn opted_out_notifications_never_arrive_and_used_ones_do() {
+async fn opted_out_notifications_never_leave_the_daemon_and_used_ones_do() {
     let fake = FakeDaemon::start(Script::default()).await;
     let connection = connect(&fake).await;
     let (_, mut route) = connection.thread_start(start_params()).await.unwrap();
 
+    // The fake filters as Codex does, so nothing it sends shows that the
+    // client opted out, not just that the router dropped it.
     for method in OPTED_OUT_NOTIFICATIONS {
-        fake.notify(
+        let sent = fake.notify(
             method,
             json!({"threadId": "thr-1", "thread": {"preview": "sentinel"}}),
         );
+        assert!(sent.is_empty(), "{method} went to {sent:?}");
     }
-    fake.notify("item/agentMessage/delta", delta("thr-1", "kept"));
+    assert_eq!(
+        fake.notify("item/agentMessage/delta", delta("thr-1", "kept")),
+        [0]
+    );
     assert_eq!(delta_text(next(&mut route).await), "kept");
 
     // With no opt-outs, the daemon sends them all and the router drops what
-    // it doesn't use.
+    // it doesn't use: anything it passed on would arrive before "after".
     let options = ConnectOptions {
         opt_out: Vec::new(),
         ..ConnectOptions::new("0.1.0")
@@ -347,23 +353,21 @@ async fn opted_out_notifications_never_arrive_and_used_ones_do() {
     let second = fake.connect(options).await.unwrap();
     let (_, mut other) = second.thread_start(start_params()).await.unwrap();
     for method in OPTED_OUT_NOTIFICATIONS {
-        fake.notify(
+        let sent = fake.notify(
             method,
             json!({"threadId": "thr-2", "turnId": "turn-1", "item": {}}),
         );
+        assert_eq!(sent, [1], "{method}");
     }
     fake.notify("item/agentMessage/delta", delta("thr-2", "after"));
     assert_eq!(delta_text(next(&mut other).await), "after");
-    // The first connection still opts out.
-    for method in OPTED_OUT_NOTIFICATIONS {
-        fake.notify(
-            method,
-            json!({"threadId": "thr-1", "turnId": "turn-1", "item": {}}),
-        );
-    }
-    fake.notify("item/agentMessage/delta", delta("thr-1", "last"));
-    assert_eq!(delta_text(next(&mut route).await), "last");
     assert!(route.try_recv().is_none());
+
+    let opted_out: HashSet<String> = OPTED_OUT_NOTIFICATIONS
+        .iter()
+        .map(|m| (*m).to_owned())
+        .collect();
+    assert_eq!(fake.opt_outs(), [opted_out, HashSet::new()]);
 }
 
 #[tokio::test]

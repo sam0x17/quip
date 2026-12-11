@@ -10,7 +10,7 @@
 //! frame the client sends, and records as a violation any method outside the
 //! pipe's allowlist, an `account/read` that doesn't say
 //! `refreshToken: false`, a `jsonrpc` field, or a `thread/start` without the
-//! pipe's constants. Notifications honour the client's
+//! pipe's constants. Notifications honour each connection's
 //! `optOutNotificationMethods` by exact name, as Codex's transport does;
 //! the daemon's requests are never filtered.
 #![allow(dead_code)]
@@ -85,8 +85,8 @@ struct State {
     upgrade_paths: Vec<String>,
     frames: Vec<Value>,
     violations: Vec<String>,
-    /// The opt-outs the latest connection asked for.
-    opt_out: HashSet<String>,
+    /// The opt-outs each connection asked for, in connection order.
+    opt_outs: Vec<HashSet<String>>,
     clients: Vec<Client>,
     threads: u32,
     turns: u32,
@@ -228,18 +228,23 @@ impl FakeDaemon {
         self.state.lock().unwrap().violations.clone()
     }
 
-    pub fn opt_out(&self) -> HashSet<String> {
-        self.state.lock().unwrap().opt_out.clone()
+    /// The opt-outs each connection asked for, in connection order.
+    pub fn opt_outs(&self) -> Vec<HashSet<String>> {
+        self.state.lock().unwrap().opt_outs.clone()
     }
 
     /// Sends a notification to every client that hasn't opted out of it.
-    pub fn notify(&self, method: &str, params: Value) {
+    /// Returns the connections it went to, by index.
+    pub fn notify(&self, method: &str, params: Value) -> Vec<usize> {
         let text = json!({"method": method, "params": params, "emittedAtMs": 1}).to_string();
-        for client in &self.state.lock().unwrap().clients {
+        let mut sent = Vec::new();
+        for (index, client) in self.state.lock().unwrap().clients.iter().enumerate() {
             if !client.opt_out.contains(method) {
                 let _ = client.sender.send(Message::text(text.clone()));
+                sent.push(index);
             }
         }
+        sent
     }
 
     /// Sends a request from the daemon. Requests are never filtered.
@@ -409,7 +414,7 @@ async fn handle(
             if let Some(client) = state.clients.get_mut(index) {
                 client.opt_out = opt_out.clone();
             }
-            state.opt_out = opt_out;
+            state.opt_outs.push(opt_out);
             drop(state);
             reply(json!({
                 "userAgent": script.user_agent,
