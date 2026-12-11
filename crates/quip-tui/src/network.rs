@@ -304,6 +304,9 @@ pub(crate) enum Update {
         recorded: String,
         fallback: String,
     },
+    /// A `/skill:` command names a skill the daemon could not read. Pi
+    /// reports it as an error line and then sends the command as typed.
+    SkillLoadFailed(String),
 }
 
 /// A verified import waiting for the user's choice of directory. The daemon
@@ -710,13 +713,30 @@ impl Worker {
         else {
             return Ok(None);
         };
-        match self
-            .ask(ClientAction::ExpandPromptTemplate {
-                session_id,
-                input: input.to_owned(),
-            })
-            .await?
-        {
+        // Pi sends a `/skill:` command as typed when no skill has its name,
+        // and after reporting a skill it could not read. The daemon runs
+        // skill discovery for the command, which can take as long as an
+        // inventory read.
+        let skill = skill_block::split_skill_command(input).map(|(name, _)| name);
+        let action = ClientAction::ExpandPromptTemplate {
+            session_id,
+            input: input.to_owned(),
+        };
+        let result = match skill {
+            Some(_) => self.ask_within(action, resources::REPLY_TIMEOUT).await,
+            None => self.ask(action).await,
+        };
+        let result = match (skill, result) {
+            (Some(name), Err(TuiError::Runtime(RuntimeError::Remote(error))))
+                if error.code == ErrorCode::InvalidRequest
+                    && skill_block::is_skill_load_error(name, &error.message) =>
+            {
+                self.emit(Update::SkillLoadFailed(error.message)).await;
+                return Ok(None);
+            }
+            (_, result) => result?,
+        };
+        match result {
             ServerResult::ExpandedPrompt(Some(text))
                 if text.len()
                     <= MAX_STORED_TEXT_BYTES.saturating_sub(prompt.input_prefix().len())
@@ -727,7 +747,7 @@ impl Worker {
             ServerResult::ExpandedPrompt(Some(_)) => Err(TuiError::Message(
                 "Expanded template is empty or exceeds 4 MiB.".into(),
             )),
-            ServerResult::ExpandedPrompt(None) if !required => Ok(None),
+            ServerResult::ExpandedPrompt(None) if !required || skill.is_some() => Ok(None),
             ServerResult::ExpandedPrompt(None) => Err(TuiError::Message(
                 "This template is no longer available. Use /reload to refresh commands.".into(),
             )),

@@ -3638,3 +3638,291 @@ async fn mcp_subcommands_skip_a_pending_receipt_and_say_when_the_daemon_is_gone(
     .await
     .unwrap();
 }
+
+/// Sends `action`, typed as `typed`, against a daemon that answers its
+/// expansion with `answer` after `delay`, and returns the chat command the
+/// worker sent next, if any, with the updates it emitted. The daemon refuses
+/// that command, so nothing retries it.
+async fn expand_then_send(
+    action: impl FnOnce(Session, Branch) -> Action,
+    typed: &'static str,
+    answer: Result<ServerResult, ProtocolError>,
+    delay: Duration,
+) -> (Option<ClientAction>, Vec<Update>) {
+    let (_directory, paths, listener) = fixture();
+    let (session, branch) = session();
+    let id = session.id;
+    let server = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut stream = BufReader::new(socket);
+        let request = read_request(&mut stream).await;
+        assert!(matches!(
+            &request.action,
+            ClientAction::ExpandPromptTemplate { session_id, input }
+                if *session_id == id && input == typed
+        ));
+        tokio::time::sleep(delay).await;
+        reply_result(&mut stream, &request, answer).await;
+        let mut line = String::new();
+        if stream.read_line(&mut line).await.unwrap() == 0 {
+            return None;
+        }
+        let request: ClientRequest = serde_json::from_str(&line).unwrap();
+        let refusal = ProtocolError {
+            code: ErrorCode::Conflict,
+            message: "fixture refusal".into(),
+        };
+        reply_result(&mut stream, &request, Err(refusal)).await;
+        Some(request.action)
+    });
+    let mut worker = worker(paths);
+    let (updates, mut rx) = mpsc::channel(16);
+    worker.updates = updates;
+    worker.attached = Some(session.clone());
+    worker.branch = Some(branch.clone());
+    worker.handle(action(session, branch)).await.unwrap();
+    drop(worker);
+    let sent = server.await.unwrap();
+    let mut emitted = Vec::new();
+    while let Ok(update) = rx.try_recv() {
+        emitted.push(update);
+    }
+    (sent, emitted)
+}
+
+fn submit(typed: &'static str) -> impl FnOnce(Session, Branch) -> Action {
+    move |session, branch| Action::Submit {
+        session,
+        branch,
+        text: typed.into(),
+        attachments: Vec::new(),
+    }
+}
+
+/// The user text of the turn `sent` starts.
+fn turn_text(sent: Option<ClientAction>) -> String {
+    let Some(ClientAction::StartTurn(request)) = sent else {
+        panic!("expected the turn to start");
+    };
+    let Command::BeginTurn { message, .. } = request.command else {
+        panic!("expected a new turn");
+    };
+    let [ContentBlock::Text { text }] = message.content.as_slice() else {
+        panic!("expected inline text");
+    };
+    text.clone()
+}
+
+fn load_failures(updates: &[Update]) -> Vec<&str> {
+    updates
+        .iter()
+        .filter_map(|update| match update {
+            Update::SkillLoadFailed(message) => Some(message.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn skill_commands_send_the_daemons_block_or_the_typed_text() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let block = "<skill name=\"fixture\" location=\"/s/SKILL.md\">\nReferences are relative to /s.\n\nBody\n</skill>\n\ngo";
+        let (sent, updates) = expand_then_send(
+            submit("/skill:fixture go"),
+            "/skill:fixture go",
+            Ok(ServerResult::ExpandedPrompt(Some(block.into()))),
+            Duration::ZERO,
+        )
+        .await;
+        assert_eq!(turn_text(sent), block);
+        assert!(load_failures(&updates).is_empty());
+
+        // No skill has the name: Pi sends the command as typed.
+        let (sent, updates) = expand_then_send(
+            submit("/skill:missing go"),
+            "/skill:missing go",
+            Ok(ServerResult::ExpandedPrompt(None)),
+            Duration::ZERO,
+        )
+        .await;
+        assert_eq!(turn_text(sent), "/skill:missing go");
+        assert!(load_failures(&updates).is_empty());
+
+        // A skill the daemon could not read is reported, then sent as typed.
+        let message = skill_block::skill_load_error("broken", "skill body is not UTF-8");
+        let (sent, updates) = expand_then_send(
+            submit("/skill:broken go"),
+            "/skill:broken go",
+            Err(ProtocolError {
+                code: ErrorCode::InvalidRequest,
+                message: message.clone(),
+            }),
+            Duration::ZERO,
+        )
+        .await;
+        assert_eq!(turn_text(sent), "/skill:broken go");
+        assert_eq!(load_failures(&updates), [message.as_str()]);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn other_skill_command_failures_keep_the_draft() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        // A load error for another skill, an error of another kind, and an
+        // oversized block are not Pi's read error.
+        for (typed, error) in [
+            (
+                "/skill:edit go",
+                ProtocolError {
+                    code: ErrorCode::InvalidRequest,
+                    message: skill_block::skill_load_error("other", "reason"),
+                },
+            ),
+            (
+                "/skill:edit go",
+                ProtocolError {
+                    code: ErrorCode::Busy,
+                    message: skill_block::skill_load_error("edit", "reason"),
+                },
+            ),
+            (
+                "/skill:edit go",
+                ProtocolError {
+                    code: ErrorCode::InvalidRequest,
+                    message: "expanded skill command exceeds its byte limit".into(),
+                },
+            ),
+        ] {
+            let (sent, updates) =
+                expand_then_send(submit(typed), typed, Err(error), Duration::ZERO).await;
+            assert!(sent.is_none());
+            assert!(load_failures(&updates).is_empty());
+            assert!(matches!(
+                updates.as_slice(),
+                [Update::Error { draft: Some(draft), .. }] if draft == typed
+            ));
+        }
+        // A template still needs to exist, and a load error's wording does
+        // not make a template's refusal one.
+        let (sent, updates) = expand_then_send(
+            submit("/review go"),
+            "/review go",
+            Ok(ServerResult::ExpandedPrompt(None)),
+            Duration::ZERO,
+        )
+        .await;
+        assert!(sent.is_none());
+        assert!(matches!(
+            updates.as_slice(),
+            [Update::Error { message, draft: Some(draft) }]
+                if draft == "/review go" && message.contains("no longer available")
+        ));
+        let (sent, updates) = expand_then_send(
+            submit("/review go"),
+            "/review go",
+            Err(ProtocolError {
+                code: ErrorCode::InvalidRequest,
+                message: skill_block::skill_load_error("review", "reason"),
+            }),
+            Duration::ZERO,
+        )
+        .await;
+        assert!(sent.is_none());
+        assert!(load_failures(&updates).is_empty());
+        assert!(matches!(
+            updates.as_slice(),
+            [Update::Error { draft: Some(draft), .. }] if draft == "/review go"
+        ));
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn queued_skill_commands_freeze_the_block_or_the_typed_text() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let queue = |typed: &'static str| {
+            move |session: Session, branch: Branch| Action::QueueInput {
+                session_id: session.id,
+                branch_id: branch.id,
+                lease: RunLease {
+                    run_id: RunId::new(),
+                    epoch: 1,
+                },
+                kind: QueuedInputKind::Steering,
+                text: typed.into(),
+                attachments: Vec::new(),
+            }
+        };
+        let queued = |sent: Option<ClientAction>| {
+            let Some(ClientAction::Execute(request)) = sent else {
+                panic!("expected the input to be queued");
+            };
+            let Command::QueueInput { input, .. } = request.command else {
+                panic!("expected queued input");
+            };
+            (input.text, input.expanded)
+        };
+        let block = "<skill name=\"fixture\" location=\"/s/SKILL.md\">\nReferences are relative to /s.\n\nBody\n</skill>";
+        let (sent, _) = expand_then_send(
+            queue("/skill:fixture"),
+            "/skill:fixture",
+            Ok(ServerResult::ExpandedPrompt(Some(block.into()))),
+            Duration::ZERO,
+        )
+        .await;
+        assert_eq!(
+            queued(sent),
+            ("/skill:fixture".into(), Some(block.into()))
+        );
+        let (sent, _) = expand_then_send(
+            queue("/skill:missing"),
+            "/skill:missing",
+            Ok(ServerResult::ExpandedPrompt(None)),
+            Duration::ZERO,
+        )
+        .await;
+        assert_eq!(queued(sent), ("/skill:missing".into(), None));
+        let message = skill_block::skill_load_error("broken", "reason");
+        let (sent, updates) = expand_then_send(
+            queue("/skill:broken"),
+            "/skill:broken",
+            Err(ProtocolError {
+                code: ErrorCode::InvalidRequest,
+                message: message.clone(),
+            }),
+            Duration::ZERO,
+        )
+        .await;
+        assert_eq!(queued(sent), ("/skill:broken".into(), None));
+        assert_eq!(load_failures(&updates), [message.as_str()]);
+    })
+    .await
+    .unwrap();
+}
+
+/// The daemon discovers skills to expand a `/skill:` command, which can take
+/// longer than the worker's usual two-second wait. Timing out would drop
+/// the connection, and with it an ephemeral chat that holds no running work.
+#[tokio::test]
+async fn a_skill_command_waits_for_a_slow_expansion_on_the_same_connection() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let (sent, updates) = expand_then_send(
+            submit("/skill:fixture"),
+            "/skill:fixture",
+            Ok(ServerResult::ExpandedPrompt(Some("expanded".into()))),
+            Duration::from_millis(2500),
+        )
+        .await;
+        assert_eq!(turn_text(sent), "expanded");
+        // Only the daemon's refusal of the turn is an error.
+        assert!(matches!(
+            updates.as_slice(),
+            [Update::Error { message, .. }] if message.ends_with("fixture refusal")
+        ));
+    })
+    .await
+    .unwrap();
+}

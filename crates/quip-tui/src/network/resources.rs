@@ -24,9 +24,10 @@ use super::*;
 use std::sync::Arc;
 use tokio::{sync::Mutex, task::JoinSet};
 
-/// The daemon bounds skill discovery by its limits, and a read may first wait
-/// for one of the daemon's four resource workers.
-const REPLY_TIMEOUT: Duration = Duration::from_secs(30);
+/// The daemon bounds skill discovery by its limits, and a read, or the
+/// expansion of a `/skill:` command, which discovers skills too, may first
+/// wait for one of the daemon's four resource workers.
+pub(super) const REPLY_TIMEOUT: Duration = Duration::from_secs(30);
 /// Why a reload failed when the daemon took longer than [`REPLY_TIMEOUT`].
 pub(crate) const RELOAD_TIMED_OUT: &str = "the daemon did not answer within 30 seconds";
 /// Why a read failed when the daemon took longer than [`REPLY_TIMEOUT`].

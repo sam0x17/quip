@@ -1231,6 +1231,7 @@ impl App {
                 }
             }
             Update::Status(status) => self.status = safe_text(&status),
+            Update::SkillLoadFailed(message) => self.transcript.add_error(message),
             Update::Transferred(message) => {
                 self.pending = false;
                 self.switching = false;
@@ -1540,11 +1541,15 @@ impl App {
             if let Some((extension, command, arguments)) = self.extension_command(input) {
                 return self.run_extension_command(extension, command, arguments, actions);
             }
+            // Pi sends every `/skill:` command for expansion, also one for a
+            // skill the listing does not have.
             let template = crate::prompt_template_name(input).is_some_and(|name| {
-                self.resources
-                    .templates
-                    .iter()
-                    .any(|template| template.name == name)
+                name.starts_with("skill:")
+                    || self
+                        .resources
+                        .templates
+                        .iter()
+                        .any(|template| template.name == name)
             });
             if !template {
                 return self.command(input, actions);
@@ -3020,6 +3025,38 @@ mod tests {
         app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
         assert!(app.status.contains("Unknown command"));
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn skill_commands_go_to_the_daemon_without_a_listed_skill() {
+        let mut app = attached();
+        let (tx, mut rx) = mpsc::channel(2);
+        // The listing has no skills, and Pi still expands or sends the
+        // command, while a turn runs too.
+        app.editor.set_text("/skill:fixture go").unwrap();
+        app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+        assert!(
+            matches!(rx.try_recv().unwrap(), Action::Submit { text, .. } if text == "/skill:fixture go")
+        );
+        app.update(Update::Accepted);
+        app.run = Some(running(&app));
+        app.editor.set_text("/skill:").unwrap();
+        app.key(key(KeyCode::Enter, KeyModifiers::ALT), &tx);
+        assert!(
+            matches!(rx.try_recv().unwrap(), Action::QueueInput {kind: QueuedInputKind::FollowUp, text, ..} if text == "/skill:")
+        );
+        // Pi's error line for a skill that could not be read stays in the
+        // transcript after the command is accepted.
+        let message = "Skill \"fixture\" could not be loaded: skill body is not UTF-8";
+        app.update(Update::SkillLoadFailed(message.into()));
+        app.update(Update::Accepted);
+        assert!(app.status.is_empty());
+        let rows: Vec<String> = app
+            .inline_document(100, 40)
+            .iter()
+            .map(|line| line.to_string().trim_end().to_owned())
+            .collect();
+        assert!(rows.contains(&format!(" {message}")), "{rows:#?}");
     }
 
     #[test]
