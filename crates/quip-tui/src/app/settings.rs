@@ -282,7 +282,7 @@ impl Modal {
     }
 
     /// The daemon's display profile has not arrived yet.
-    pub(super) fn refreshing(&self) -> bool {
+    fn refreshing(&self) -> bool {
         self.live.refresh.is_some()
     }
 
@@ -295,8 +295,19 @@ impl Modal {
         (self.draft.appearance != self.original.appearance).then_some(self.draft.appearance)
     }
 
+    /// Whether a save is in flight. Its outcome closes the panel or shows
+    /// why it did not save.
     pub(super) fn pending(&self) -> bool {
         self.result.is_some()
+    }
+
+    /// Whether the app polls the panel while it draws: for a save, and for
+    /// the daemon's profile while a chat is `attached`. A chat deleted in
+    /// another client asks with none attached, so only a save keeps the
+    /// panel over the picker; nothing would close a panel kept there for
+    /// the profile.
+    pub(super) fn polling(&self, attached: bool) -> bool {
+        self.pending() || attached && self.refreshing()
     }
 
     /// Whether a save's progress or the daemon's profile changed what the
@@ -2195,6 +2206,43 @@ mod tests {
                 usize::from(discarded),
                 "{text}"
             );
+        }
+    }
+
+    /// A chat deleted in another client while the panel waits only for the
+    /// daemon's profile closes the panel, which nothing would close over
+    /// the picker. A save in flight keeps it until the save finishes.
+    #[tokio::test]
+    async fn a_deleted_chat_closes_a_panel_that_waits_only_for_the_daemon() {
+        let (actions, _) = tokio::sync::mpsc::channel(4);
+        for saving in [false, true] {
+            let mut app = crate::app::tests::attached();
+            let mut modal = test_modal();
+            modal.follow_daemon(None, Box::pin(std::future::pending()));
+            if saving {
+                modal.draft.codex_skills = false;
+                select_row(&mut modal, MainRow::Save);
+            }
+            app.settings = Some(modal);
+            // The refresh still keeps the panel drawing until it arrives.
+            assert!(app.settings_pending());
+            let mut session = app.session.clone().unwrap();
+            session.archived = true;
+            session.metadata_revision += 1;
+            app.update(crate::network::Update::Session(session));
+            assert!(app.session.is_none());
+            assert_eq!(app.settings.is_some(), saving);
+            if saving {
+                tokio::time::timeout(std::time::Duration::from_secs(1), async {
+                    while app.settings.is_some() {
+                        app.poll_settings(&actions);
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .unwrap();
+            }
+            assert!(!app.settings_pending());
         }
     }
 }

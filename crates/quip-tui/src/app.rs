@@ -551,9 +551,10 @@ impl App {
     }
 
     fn settings_pending(&self) -> bool {
+        let attached = self.session.is_some();
         self.settings
             .as_ref()
-            .is_some_and(|modal| modal.pending() || modal.refreshing())
+            .is_some_and(|modal| modal.polling(attached))
             || self.models.writing_default()
     }
 
