@@ -314,11 +314,14 @@ automatic sizing. The page's first lines give the daemon's effective limit,
 where compaction starts and the counted or estimated tokens of the system
 prompt and tools, read from the running daemon when the panel opens; they
 describe the saved values, so a budget changed in the draft shows only its
-number until it is saved. **Default thinking** opens the list titled
-`Default thinking level for new chats`: Quip's levels with their descriptions,
-a level only Pi has when one is saved, such as an imported `medium`, and
-**Use backend default**, which removes `[thinking].default`. The draft's
-choice is marked `(current)`. **Resume goals after restart** is
+number until it is saved. **Default thinking** shows the chosen level, or
+`backend default (LEVEL)` with the backend's default level that the chat's
+model state reports, as `/thinking` marks it ` · default`; a draft that drops a
+saved default reads `backend default` until it is saved. It opens the list
+titled `Default thinking level for new chats`: Quip's levels with their
+descriptions, a level only Pi has when one is saved, such as an imported
+`medium`, and **Use backend default**, which removes `[thinking].default`. The
+draft's choice is marked `(current)`. **Resume goals after restart** is
 `[goals].resume_after_restart`. A save of context or thinking settings reports
 `Settings saved. New turns use them.` and reads the daemon's display profile
 again, so the footer's ` (auto)` follows at once; a save of only the goals
