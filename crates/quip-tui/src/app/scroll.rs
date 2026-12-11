@@ -98,6 +98,14 @@ impl Scroll {
         self.suppressed = false;
     }
 
+    /// Show the first row and stop following, whatever the rows become
+    /// before the next layout, which follows again only if they all fit.
+    pub fn hold_start(&mut self) {
+        self.top = 0;
+        self.following = false;
+        self.suppressed = false;
+    }
+
     /// The upstream `scrollToEnd`: follow output again.
     pub fn scroll_to_end(&mut self) {
         self.top = self.end();

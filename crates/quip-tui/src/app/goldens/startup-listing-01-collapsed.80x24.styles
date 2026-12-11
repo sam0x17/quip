@@ -10,12 +10,11 @@ cursor hidden
 2 53..54 fg=#7f7f7f
 2 54..66 fg=#9d9d9d
 2 66..67 fg=#7f7f7f
-2 67..75 fg=#9d9d9d
-2 75..80 fg=#7f7f7f
+2 67..72 fg=#9d9d9d
 3 1..61 fg=#7f7f7f
-5 1..80 fg=#7f7f7f
-6 1..11 fg=#7f7f7f
-8 1..76 fg=#7f7f7f
+5 1..77 fg=#7f7f7f
+6 1..13 fg=#7f7f7f
+8 1..59 fg=#7f7f7f
 9 1..71 fg=#7f7f7f
 19 0..80 fg=#d51dd4
 20 0..1 reversed

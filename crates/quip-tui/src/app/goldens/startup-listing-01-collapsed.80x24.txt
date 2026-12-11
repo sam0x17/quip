@@ -1,13 +1,13 @@
 
  ▟▀▀▙  v<version>
- ▜▄▄▚▖ escape interrupt · ctrl+c/ctrl+d clear/exit · / commands · ! bash · ctrl+
+ ▜▄▄▚▖ escape interrupt · ctrl+c/ctrl+d clear/exit · / commands · ! bash
  Press ctrl+o to show full startup help and loaded resources.
 
- Quip can explain its own features and look up its docs. Ask it how to use or ex
- tend Quip.
+ Quip can explain its own features and look up its docs. Ask it how to use or
+ extend Quip.
 
- Loaded 31 skills, 4 prompts, 2 extensions, 3 context files · ctrl+o to list
- 2 skill names found twice; the first copy is used · ctrl+o for details
+ Loaded 31 skills, 4 prompts, 2 extensions, 3 context files
+ 2 skills have differing copies; first copies used · ctrl+o for details
 
 
 

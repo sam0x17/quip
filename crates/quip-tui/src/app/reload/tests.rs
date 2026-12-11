@@ -1275,7 +1275,7 @@ fn theme_conflicts(root: &Path, cli: &[PathBuf]) -> Vec<String> {
     let load = client_load_with(root, None, &options, &[]);
     let mut app = attached();
     app.client_resources = load.resources;
-    app.tools = true;
+    app.startup_expanded = true;
     let rows = text(app.loaded_resources(200));
     let start = rows
         .iter()
@@ -1378,7 +1378,7 @@ fn a_reload_replaces_the_theme_conflicts_in_the_listing() {
     let count = " 1 problem loading themes · ctrl+o for details";
     let rows = text(app.loaded_resources(200));
     assert!(rows.iter().any(|row| row == count), "{rows:#?}");
-    app.tools = true;
+    app.startup_expanded = true;
     let rows = text(app.loaded_resources(200));
     let section = rows
         .iter()
@@ -1393,7 +1393,7 @@ fn a_reload_replaces_the_theme_conflicts_in_the_listing() {
     answer(&mut app);
     assert!(app.poll_reload(&tx));
     for expanded in [true, false] {
-        app.tools = expanded;
+        app.startup_expanded = expanded;
         assert!(
             !text(app.loaded_resources(200))
                 .iter()

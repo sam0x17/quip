@@ -1,37 +1,37 @@
-    /work/fixture/home/.codex/skills/json-schema/SKILL.md
-    /work/fixture/home/.codex/skills/kubernetes/SKILL.md
-    /work/fixture/home/.codex/skills/migrations/SKILL.md
-    /work/fixture/home/.codex/skills/perf-audit/SKILL.md
-    /work/fixture/home/.codex/skills/postgres/SKILL.md
-    /work/fixture/home/.codex/skills/python-tests/SKILL.md
-    /work/fixture/home/.codex/skills/release/SKILL.md
-    /work/fixture/home/.codex/skills/rust-async/SKILL.md
-    /work/fixture/home/.codex/skills/sandbox/SKILL.md
-    /work/fixture/home/.codex/skills/security-review/SKILL.md
-
-[Prompts]
-  project
-    /fix
-    /review
-  user
-    /standup
-    /summarize
-
-[Extensions]
-  user
-    /work/fixture/home/bin/lint-extension
-    /work/fixture/home/bin/notes-extension
-
-[Skill warnings]
-  "docs-style" collision:
-    ✓ user /work/fixture/home/.codex/skills/docs-style/SKILL.md
-    ✗ /work/fixture/home/.claude/skills/docs-style/SKILL.md (skipped)
-  "release" collision:
-    ✓ user /work/fixture/home/.codex/skills/release/SKILL.md
-    ✗ /work/fixture/home/.claude/skills/release/SKILL.md (skipped)
-
-
- Tool output: expanded
+  ⣠⣤⣤⣤⣤⣄⡀                                                                                                              █
+ ⣾⣿⠋⠉⠉⠙⢿⣿⡄   v<version>                                                                                                    █
+ ⣿⣿  ⢤⣤⣌⠻⡇   escape to interrupt                                                                                       █
+ ⠻⢿⣷⣶⣶⣿⣿⣷⡀    ctrl+c to clear                                                                                          █
+   ⠉⠉⠉⠉⠉⠛⠛⠂   ctrl+c twice to exit                                                                                     █
+ ctrl+d to exit (empty)                                                                                                █
+ ctrl+z to suspend                                                                                                     █
+ ctrl+k to delete to end                                                                                               █
+ shift+tab to cycle thinking level                                                                                     █
+ ctrl+p/shift+ctrl+p to cycle models                                                                                   █
+ ctrl+l to select model                                                                                                █
+ ctrl+o to expand tools                                                                                                █
+ ctrl+t to expand thinking                                                                                             █
+ ctrl+g for external editor                                                                                            █
+ / for commands                                                                                                        │
+ ! to run bash                                                                                                         │
+ !! to run bash (no context)                                                                                           │
+ option+enter to queue follow-up                                                                                       │
+ option+up to edit all queued messages                                                                                 │
+ ctrl+v to paste files on macOS, images, or text                                                                       │
+ drop files to attach                                                                                                  │
+                                                                                                                       │
+ Quip can explain its own features and look up its docs. Ask it how to use or extend Quip.                             │
+                                                                                                                       │
+                                                                                                                       │
+[Context]                                                                                                              │
+  /work/fixture/home/.quip/AGENTS.md                                                                                   │
+  /work/fixture/project/AGENTS.md                                                                                      │
+  /work/fixture/project/docs/AGENTS.md                                                                                 │
+                                                                                                                       │
+[Skills]                                                                                                               │
+  user                                                                                                                 │
+    /work/fixture/home/.claude/skills/sql-tuning/SKILL.md                                                              │
+    /work/fixture/home/.claude/skills/ter ↓ Jump to latest message · Ctrl+End                                          │
 
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 

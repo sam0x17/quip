@@ -21,7 +21,7 @@ cursor hidden
 4 3..7 fg=#a178ff bold
 4 7..11 fg=#49a7ff bold
 5 1..90 fg=#7f7f7f
-7 1..76 fg=#7f7f7f
+7 1..59 fg=#7f7f7f
 8 1..71 fg=#7f7f7f
 35 0..120 fg=#d51dd4
 36 0..1 reversed

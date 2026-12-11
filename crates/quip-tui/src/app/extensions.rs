@@ -52,7 +52,13 @@ impl App {
         if !quiet && let Some(issue) = self.extension_issues.first() {
             self.status = match self.extension_issues.len() {
                 1 => issue.clone(),
-                count => format!("{issue} ({} more; ctrl+o for details)", count - 1),
+                // The section is at the top of the transcript, and Ctrl+O
+                // lists it.
+                count => format!(
+                    "{issue} ({} more under [Extension issues]; {} shows them)",
+                    count - 1,
+                    super::listing::EXPAND_KEY
+                ),
             };
         }
     }
@@ -360,7 +366,7 @@ mod tests {
         });
         assert_eq!(
             app.status,
-            "Extension broken: extension could not start: NotFound (1 more; ctrl+o for details)"
+            "Extension broken: extension could not start: NotFound (1 more under [Extension issues]; ctrl+o shows them)"
         );
         assert_eq!(app.extension_issues.len(), 2);
     }

@@ -123,14 +123,14 @@ fn fixture() -> ResourceInventory {
                 Project,
                 None,
             ),
-            skill("Beta", "/opt/skills/beta/SKILL.md", User, None),
+            skill("beta", "/opt/skills/beta/SKILL.md", User, None),
             skill(
                 "docs",
                 "/home/u/.claude/plugins/cache/x/skills/docs/SKILL.md",
                 User,
                 Some("plugin:x"),
             ),
-            skill("cli", "/tmp/cli-skill/SKILL.md", Path, None),
+            skill("cli-skill", "/tmp/cli-skill/SKILL.md", Path, None),
         ],
         skill_diagnostics: vec![
             collision(
@@ -258,17 +258,18 @@ fn fixture_rows(width: u16, expanded: bool) -> Vec<Line<'static>> {
 
 /// Collapsed, the listing counts what loaded in one row and each diagnostic
 /// section's problems in another: problems in the warning color, or the error
-/// color when one is an error, and names found more than once dimmed. A part
-/// that does not fit starts a new row, a column in from the edge.
+/// color when one is an error, and names with later copies dimmed. The last
+/// row names the key that lists the details. A part that does not fit starts
+/// a new row, a column in from the edge.
 #[test]
 fn collapsed_listing_counts_what_loaded_and_each_section_s_problems() {
     assert_rows(&fixture_rows(60, false), COLLAPSED_60);
     assert_eq!(
         text(&fixture_rows(120, false)),
         [
-            " Loaded 5 skills, 4 prompts, 1 extension, 4 context files · ctrl+o to list",
-            " 2 problems loading skills · 2 skill names found more than once; the first copy is used · ctrl+o for details",
-            " 1 prompt name found twice; the first copy is used · ctrl+o for details",
+            " Loaded 5 skills, 4 prompts, 1 extension, 4 context files",
+            " 2 problems loading skills · 2 skills have differing copies; first copies used",
+            " 1 prompt has a differing copy; first copy used",
             " 1 problem loading extensions · ctrl+o for details",
             "",
         ]
@@ -276,7 +277,8 @@ fn collapsed_listing_counts_what_loaded_and_each_section_s_problems() {
 }
 
 /// Kinds with nothing loaded are left out, one of a kind is singular, and the
-/// kinds come in a fixed order whatever the inventory holds.
+/// kinds come in a fixed order whatever the inventory holds. With nothing to
+/// report, the count row names the key that lists what loaded.
 #[test]
 fn the_count_row_names_only_what_loaded() {
     let one = ResourceInventory {
@@ -317,8 +319,8 @@ fn the_count_row_names_only_what_loaded() {
 }
 
 /// Each diagnostic section collapses to one row of counts, in the sections'
-/// order, and expands to the full section. Names found twice are counted by
-/// name, and a name with more skipped copies is found more than once.
+/// order, and expands to the full section. Names with later copies are
+/// counted once each, however many copies they have.
 #[test]
 fn diagnostics_collapse_to_counts_and_expand_in_full() {
     let issues = vec![
@@ -336,6 +338,11 @@ fn diagnostics_collapse_to_counts_and_expand_in_full() {
                 "b",
                 "/home/u/.codex/skills/b/SKILL.md",
                 "/home/u/.claude/skills/b/SKILL.md",
+            ),
+            collision(
+                "b",
+                "/home/u/.codex/skills/b/SKILL.md",
+                "/home/u/.agents/skills/b/SKILL.md",
             ),
         ],
         prompt_diagnostics: vec![diagnostic(
@@ -392,6 +399,7 @@ fn diagnostics_collapse_to_counts_and_expand_in_full() {
             "  \"b\" collision:",
             "    ✓ ~/.codex/skills/b/SKILL.md",
             "    ✗ ~/.claude/skills/b/SKILL.md (skipped)",
+            "    ✗ ~/.agents/skills/b/SKILL.md (skipped)",
             "",
             "[Prompt conflicts]",
             "  ~/proj/.quip/prompts/bad.md",
@@ -434,12 +442,101 @@ fn diagnostics_collapse_to_counts_and_expand_in_full() {
     assert_rows(&quiet(&loaded, false), DIAGNOSTICS_COLLAPSED);
     assert_eq!(text(&quiet(&loaded, true)), expanded);
     let mut listed = text(&listing(&loaded, &issues, &client).rows(120, false));
-    assert_eq!(listed.remove(0), " Loaded 5 skills · ctrl+o to list");
+    assert_eq!(listed.remove(0), " Loaded 5 skills");
     assert_eq!(listed, text(&quiet(&loaded, false)));
+    // With only the count of what loaded to show, a quiet startup shows
+    // nothing.
+    let only_loaded = ResourceInventory {
+        skills: fixture().skills,
+        ..Default::default()
+    };
+    assert!(
+        Listing {
+            quiet: true,
+            ..listing(&only_loaded, &[], &NO_CLIENT)
+        }
+        .rows(120, false)
+        .is_empty()
+    );
+}
+
+/// When the daemon shortens a long inventory, it ends a list with a note of
+/// what it left out. Skills left out loaded all the same, so the count row
+/// counts them and the note is no problem; warnings left out are counted as
+/// not listed. Expanded, the notes show as they are.
+#[test]
+fn the_daemon_s_notes_of_what_it_left_out_are_counted_not_reported() {
+    let mut skill_diagnostics: Vec<ResourceDiagnostic> = (0..128)
+        .map(|index| {
+            collision(
+                &format!("s{index}"),
+                &format!("/home/u/.codex/skills/s{index}/SKILL.md"),
+                &format!("/home/u/.claude/skills/s{index}/SKILL.md"),
+            )
+        })
+        .collect();
+    skill_diagnostics.push(OmissionNote::Skills(9).diagnostic());
+    skill_diagnostics.push(OmissionNote::Warnings(70).diagnostic());
+    let inventory = ResourceInventory {
+        skills: vec![
+            skill(
+                "s",
+                "/home/u/.quip/skills/s/SKILL.md",
+                ResourceScope::User,
+                None
+            );
+            3
+        ],
+        skill_diagnostics,
+        context_diagnostics: vec![OmissionNote::Warnings(1).diagnostic()],
+        ..Default::default()
+    };
+    let rows = listing(&inventory, &[], &NO_CLIENT).rows(200, false);
+    assert_rows(
+        &rows,
+        &[
+            &[("default", " "), ("dim", "Loaded 12 skills")],
+            &[
+                ("default", " "),
+                (
+                    "dim",
+                    "128 skills have differing copies; first copies used · ",
+                ),
+                ("warning", "70 more warnings not listed"),
+            ],
+            &[
+                ("default", " "),
+                ("warning", "1 more warning not listed"),
+                ("dim", " · ctrl+o for details"),
+            ],
+            &[],
+        ],
+    );
+    let expanded = text(&listing(&inventory, &[], &NO_CLIENT).rows(200, true));
+    for note in [
+        "  9 more skills were left out of the listing.",
+        "  70 more warnings were left out.",
+        "[Resource diagnostics]",
+        "  1 more warning was left out.",
+    ] {
+        assert!(expanded.contains(&note.to_owned()), "{note} {expanded:#?}");
+    }
+
+    // A note of skills alone adds a row to nothing but the count.
+    let unlisted = ResourceInventory {
+        skill_diagnostics: vec![OmissionNote::Skills(1).diagnostic()],
+        ..Default::default()
+    };
+    assert_eq!(
+        text(&listing(&unlisted, &[], &NO_CLIENT).rows(100, false)),
+        [" Loaded 1 skill · ctrl+o to list", ""]
+    );
 }
 
 /// At 80 columns and narrower, the count rows break between their counts
-/// and phrases rather than inside them, each row a column in.
+/// and phrases rather than inside them, each row a column in. The owner's
+/// case, a count row and a row of skills with differing copies, takes two
+/// rows at 80 columns.
 #[test]
 fn count_rows_wrap_between_their_parts() {
     let inventory = ResourceInventory {
@@ -480,8 +577,8 @@ fn count_rows_wrap_between_their_parts() {
     assert_eq!(
         rows(80),
         [
-            " Loaded 128 skills, 256 prompts, 3 extensions, 12 context files · ctrl+o to list",
-            " 1 problem loading skills · 1 skill name found twice; the first copy is used",
+            " Loaded 128 skills, 256 prompts, 3 extensions, 12 context files",
+            " 1 problem loading skills · 1 skill has a differing copy; first copy used",
             " ctrl+o for details",
             "",
         ]
@@ -491,23 +588,63 @@ fn count_rows_wrap_between_their_parts() {
         [
             " Loaded 128 skills, 256 prompts,",
             " 3 extensions, 12 context files",
-            " ctrl+o to list",
             " 1 problem loading skills",
-            " 1 skill name found twice;",
-            " the first copy is used",
-            " ctrl+o for details",
+            " 1 skill has a differing copy;",
+            " first copy used · ctrl+o for details",
             "",
         ]
     );
     // A phrase wider than a row wraps at its spaces, and no row is wider than
-    // the screen.
-    assert_eq!(rows(20)[5..7], [" 1 problem loading", " skills"]);
-    for width in [1, 2, 8, 20, 30, 80] {
+    // the screen, which a one-column screen draws without the indent.
+    let narrow = rows(20);
+    let problem = narrow
+        .iter()
+        .position(|row| row == " 1 problem loading")
+        .unwrap_or_else(|| panic!("{narrow:#?}"));
+    assert_eq!(narrow[problem + 1], " skills");
+    for width in [1, 2, 3, 8, 20, 30, 80] {
         let rows = listing(&inventory, &[], &NO_CLIENT).rows(width, false);
         for row in &rows {
-            assert!(row.width() <= usize::from(width).max(2), "{width}: {row:?}");
+            assert!(row.width() <= usize::from(width), "{width}: {row:?}");
         }
     }
+    assert_eq!(rows(1)[..3], ["L", "o", "a"]);
+    assert_eq!(rows(2)[..3], [" L", " o", " a"]);
+
+    // Twelve skills with differing copies still fit in one row at 80
+    // columns.
+    let owner = ResourceInventory {
+        instructions: vec!["/home/u/proj/AGENTS.md".into(); 3],
+        templates: vec![template("t", "/home/u/.quip/prompts/t.md"); 4],
+        skills: vec![
+            skill(
+                "s",
+                "/home/u/.quip/skills/s/SKILL.md",
+                ResourceScope::User,
+                None
+            );
+            31
+        ],
+        extensions: inventory.extensions[..2].to_vec(),
+        skill_diagnostics: (0..12)
+            .map(|index| {
+                collision(
+                    &format!("s{index}"),
+                    &format!("/home/u/.codex/skills/s{index}/SKILL.md"),
+                    &format!("/home/u/.claude/skills/s{index}/SKILL.md"),
+                )
+            })
+            .collect(),
+        ..Default::default()
+    };
+    assert_eq!(
+        text(&listing(&owner, &[], &NO_CLIENT).rows(80, false)),
+        [
+            " Loaded 31 skills, 4 prompts, 2 extensions, 3 context files",
+            " 12 skills have differing copies; first copies used · ctrl+o for details",
+            "",
+        ]
+    );
 }
 
 #[test]
@@ -751,6 +888,10 @@ fn theme_text_gives_the_listing_s_theme_conflicts_rows() {
     assert!(shown.conflicts(&NO_CLIENT).is_empty());
 }
 
+/// An older daemon sends its prompt and context file warnings only as
+/// strings. Collapsed, its template collisions count as names found more than
+/// once, since it reports every later template of a loaded name, and its
+/// other warnings as problems.
 #[test]
 fn an_older_daemon_lists_its_warnings_under_resource_diagnostics() {
     let legacy = ResourceInventory {
@@ -769,12 +910,45 @@ fn an_older_daemon_lists_its_warnings_under_resource_diagnostics() {
         ]
     );
     assert_eq!(rows[1].spans[0].style, role("warning"));
-    let rows = listing(&legacy, &[], &NO_CLIENT).rows(100, false);
-    assert_eq!(
-        text(&rows),
-        [" 1 problem loading resources · ctrl+o for details", ""]
+    assert_rows(
+        &listing(&legacy, &[], &NO_CLIENT).rows(100, false),
+        &[
+            &[
+                ("default", " "),
+                (
+                    "dim",
+                    "1 prompt is found more than once; first copy used · ctrl+o for details",
+                ),
+            ],
+            &[],
+        ],
     );
-    assert_eq!(rows[0].spans[1].style, role("warning"));
+    let mixed = ResourceInventory {
+        diagnostics: vec![
+            "/home/u/b.md: prompt /fix already loaded from /home/u/a.md".into(),
+            "/home/u/c.md: prompt /fix already loaded from /home/u/a.md".into(),
+            "/home/u/d.md: prompt /draft already loaded from /home/u/e.md".into(),
+            "/home/u/AGENTS.md: resource exceeds its byte limit".into(),
+        ],
+        ..Default::default()
+    };
+    assert_rows(
+        &listing(&mixed, &[], &NO_CLIENT).rows(200, false),
+        &[
+            &[
+                ("default", " "),
+                (
+                    "warning",
+                    "1 problem loading prompts, context files or settings",
+                ),
+                (
+                    "dim",
+                    " · 2 prompts are found more than once; first copies used · ctrl+o for details",
+                ),
+            ],
+            &[],
+        ],
+    );
 
     // A daemon that sends the structured lists also sends the strings for
     // older clients; the listing draws only the structured lists.
@@ -857,7 +1031,7 @@ fn a_template_lists_in_the_group_the_daemon_sends() {
 }
 
 #[test]
-fn extensions_are_counted_collapsed_and_listed_by_path_expanded() {
+fn extensions_are_counted_collapsed_and_listed_by_path_and_name_expanded() {
     let extension = |name: &str, path: &str, scope| ExtensionInfo {
         name: name.into(),
         path: path.into(),
@@ -887,6 +1061,35 @@ fn extensions_are_counted_collapsed_and_listed_by_path_expanded() {
         [" Loaded 8 extensions · ctrl+o to list", ""]
     );
     assert_rows(&rows(true), EXTENSIONS_EXPANDED);
+}
+
+/// Expanded, a skill shows its name after its path when its frontmatter
+/// names it otherwise than its directory, or than its file for a skill that
+/// is not a `SKILL.md`.
+#[test]
+fn a_skill_named_otherwise_than_its_path_shows_its_name() {
+    use ResourceScope::User;
+    let inventory = ResourceInventory {
+        skills: vec![
+            skill("tidy", "/home/u/.quip/skills/tidy/SKILL.md", User, None),
+            skill("Review", "/home/u/.quip/skills/review/SKILL.md", User, None),
+            skill("notes", "/home/u/more/notes.md", User, None),
+            skill("draft", "/home/u/more/writing.md", User, None),
+        ],
+        ..Default::default()
+    };
+    assert_eq!(
+        text(&listing(&inventory, &[], &NO_CLIENT).rows(100, true)),
+        [
+            "[Skills]",
+            "  user",
+            "    ~/.quip/skills/review/SKILL.md (Review)",
+            "    ~/.quip/skills/tidy/SKILL.md",
+            "    ~/more/notes.md",
+            "    ~/more/writing.md (draft)",
+            "",
+        ]
+    );
 }
 
 #[test]
@@ -965,7 +1168,7 @@ fn listing_text_is_terminal_safe() {
     assert!(rows.contains(&"  ~/proj/AGENTS.md".to_owned()), "{rows:?}");
     assert!(rows.contains(&"    plugin:x".to_owned()), "{rows:?}");
     assert!(
-        rows.contains(&"      /opt/skill/SKILL.md".to_owned()),
+        rows.contains(&"      /opt/skill/SKILL.md (evil)".to_owned()),
         "{rows:?}"
     );
     assert!(
@@ -1035,14 +1238,14 @@ fn the_listing_is_drawn_again_only_when_an_input_changes() {
         diagnostic: diagnostic(DiagnosticSeverity::Error, None, "unknown action"),
     });
     let collapsed = strings(&[
-        " Loaded 1 prompt · ctrl+o to list",
-        " 1 problem loading extensions · ctrl+o for details",
+        " Loaded 1 prompt",
+        " 1 problem loading extensions",
         " 1 problem loading keybindings · ctrl+o for details",
         "",
     ]);
     assert_eq!(draw(&mut app, 60), (collapsed.clone(), 3));
     assert_eq!(draw(&mut app, 60), (collapsed, 3));
-    app.tools = true;
+    app.startup_expanded = true;
     let (rows, draws) = draw(&mut app, 60);
     assert_eq!(
         (&rows[..4], draws),
@@ -1089,7 +1292,7 @@ fn the_listing_follows_the_directory_a_chat_continues_in() {
         text(app.loaded_resources(60)),
         strings(&[" Loaded 1 prompt, 1 context file · ctrl+o to list", ""])
     );
-    app.tools = true;
+    app.startup_expanded = true;
     let rows = text(app.loaded_resources(60));
     assert_eq!(
         &rows[4..8],
@@ -1130,7 +1333,7 @@ fn listing_follows_the_header_and_ctrl_o() {
         collapsed[intro + 1..intro + 5],
         [
             "",
-            " Loaded 1 prompt, 1 context file · ctrl+o to list",
+            " Loaded 1 prompt, 1 context file",
             " 1 problem loading extensions · ctrl+o for details",
             "",
         ]
@@ -1187,21 +1390,16 @@ const COLLAPSED_60: Expected = &[
             "Loaded 5 skills, 4 prompts, 1 extension, 4 context files",
         ),
     ],
-    &[("default", " "), ("dim", "ctrl+o to list")],
-    &[("default", " "), ("error", "2 problems loading skills")],
     &[
         ("default", " "),
-        (
-            "dim",
-            "2 skill names found more than once; the first copy is used",
-        ),
+        ("error", "2 problems loading skills"),
+        ("dim", " · 2 skills have differing copies;"),
     ],
-    &[("default", " "), ("dim", "ctrl+o for details")],
+    &[("default", " "), ("dim", "first copies used")],
     &[
         ("default", " "),
-        ("dim", "1 prompt name found twice; the first copy is used"),
+        ("dim", "1 prompt has a differing copy; first copy used"),
     ],
-    &[("default", " "), ("dim", "ctrl+o for details")],
     &[
         ("default", " "),
         ("warning", "1 problem loading extensions"),
@@ -1214,37 +1412,22 @@ const COLLAPSED_60: Expected = &[
 const DIAGNOSTICS_COLLAPSED: Expected = &[
     &[
         ("default", " "),
-        (
-            "dim",
-            "2 skill names found twice; the first copy is used · ctrl+o for details",
-        ),
+        ("dim", "2 skills have differing copies; first copies used"),
     ],
-    &[
-        ("default", " "),
-        ("warning", "1 problem loading prompts"),
-        ("dim", " · ctrl+o for details"),
-    ],
+    &[("default", " "), ("warning", "1 problem loading prompts")],
     &[
         ("default", " "),
         ("warning", "2 problems loading extensions"),
-        ("dim", " · ctrl+o for details"),
     ],
     &[
         ("default", " "),
         ("warning", "1 problem loading themes"),
-        (
-            "dim",
-            " · 1 theme name found twice; the first copy is used · ctrl+o for details",
-        ),
+        ("dim", " · 1 theme is found more than once; first copy used"),
     ],
+    &[("default", " "), ("error", "1 problem loading keybindings")],
     &[
         ("default", " "),
-        ("error", "1 problem loading keybindings"),
-        ("dim", " · ctrl+o for details"),
-    ],
-    &[
-        ("default", " "),
-        ("error", "1 problem loading resources"),
+        ("error", "1 problem loading context files or settings"),
         ("dim", " · ctrl+o for details"),
     ],
     &[],
@@ -1467,21 +1650,22 @@ const WRAPPED_30: Expected = &[
 ];
 
 /// The rows for the extensions of
-/// `extensions_are_counted_collapsed_and_listed_by_path_expanded`: the
-/// reference agent's display paths in scope groups, so two that run one
-/// interpreter both show.
+/// `extensions_are_counted_collapsed_and_listed_by_path_and_name_expanded`:
+/// the reference agent's display paths in scope groups, each followed by
+/// the extension's name when the path does not end in it, so two that run
+/// one interpreter can be told apart.
 const EXTENSIONS_EXPANDED: Expected = &[
     &[("mdHeading", "[Extensions]")],
     &[("default", "  "), ("accent", "project")],
     &[("dim", "    ~/proj/.quip/extensions/lint")],
     &[("default", "  "), ("accent", "user")],
-    &[("dim", "    ~")],
-    &[("dim", "    ~/a\\b")],
+    &[("dim", "    ~ (home)")],
+    &[("dim", "    ~/a\\b (slash)")],
     &[("dim", "    ~/bin/notes")],
-    &[("dim", "    /opt/tools/bin/notes")],
-    &[("dim", "    /srv/ext")],
-    &[("dim", "    /usr/bin/python3")],
-    &[("dim", "    /usr/bin/python3")],
+    &[("dim", "    /opt/tools/bin/notes (notes-two)")],
+    &[("dim", "    /srv/ext (node)")],
+    &[("dim", "    /usr/bin/python3 (py-a)")],
+    &[("dim", "    /usr/bin/python3 (py-b)")],
     &[],
 ];
 

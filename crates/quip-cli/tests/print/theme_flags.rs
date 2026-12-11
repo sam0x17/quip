@@ -116,8 +116,11 @@ fn a_terminal_launch_loads_and_applies_the_theme_flags() {
     std::fs::create_dir_all(root.join("config/themes")).unwrap();
     std::fs::write(root.join("config/themes/broken.json"), "{").unwrap();
     let (controller, terminal) = terminal();
+    // Ctrl+O shows an empty fullscreen chat from its header, whose full help
+    // takes about twenty rows, so the screen is tall enough to hold the
+    // section below it.
     let size = rustix::termios::Winsize {
-        ws_row: 30,
+        ws_row: 50,
         ws_col: 120,
         ws_xpixel: 0,
         ws_ypixel: 0,

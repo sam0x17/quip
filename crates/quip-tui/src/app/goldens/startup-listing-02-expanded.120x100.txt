@@ -72,8 +72,8 @@
 
 [Extensions]
   user
-    /work/fixture/home/bin/lint-extension
-    /work/fixture/home/bin/notes-extension
+    /work/fixture/home/bin/lint-extension (lint)
+    /work/fixture/home/bin/notes-extension (notes)
 
 [Skill warnings]
   "docs-style" collision:

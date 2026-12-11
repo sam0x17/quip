@@ -5,15 +5,16 @@
 //! header off the screen. Ctrl+O, which expands the header, draws the
 //! sections in full as the reference agent 1.8.0 draws them
 //! (`interactive-mode.js` `showLoadedResources`, `formatScopeGroups` and
-//! `formatDiagnostics`). The reference agent lists names when collapsed and
-//! always shows its diagnostics in full; Quip departs from it at the owner's
+//! `formatDiagnostics`), with the name of a skill or extension that its path
+//! does not give. The reference agent lists names when collapsed and always
+//! shows its diagnostics in full; Quip departs from it at the owner's
 //! request. The upstream MIT notice is the license file in this crate's `src`
 //! directory.
 
 use super::{App, collate::locale_compare};
 use crate::transcript::safe_text;
 use quip_types::{
-    DiagnosticSeverity, PromptTemplateInfo, ResourceCollision, ResourceDiagnostic,
+    DiagnosticSeverity, OmissionNote, PromptTemplateInfo, ResourceCollision, ResourceDiagnostic,
     ResourceInventory, ResourceScope, compat,
 };
 use ratatui::{
@@ -36,6 +37,12 @@ use tests::role;
 
 #[cfg(test)]
 mod tests;
+
+/// The key that expands the header and the listing, as the collapsed rows
+/// name it. Key handling binds Ctrl+O itself: the keymap's
+/// `app.tools.expand` does not reach it yet, so a keybinding file cannot
+/// move it and the rows name it as the header does.
+pub(super) const EXPAND_KEY: &str = "ctrl+o";
 
 /// The roles the listing draws with.
 const ROLES: [&str; 7] = [
@@ -110,7 +117,7 @@ impl App {
             agent: agent.as_deref(),
             quiet: self.preferences.quiet_startup != quip_types::QuietStartup::Off,
         };
-        self.listing.rows(listing, width, self.tools)
+        self.listing.rows(listing, width, self.startup_expanded)
     }
 }
 
@@ -294,11 +301,22 @@ impl Listing<'_> {
 
     /// The collapsed listing: a row that counts what loaded, which a quiet
     /// startup leaves out, then a row for each diagnostic section with its
-    /// counts, and a blank row after them.
+    /// counts, the last row ending with the key that expands them, and a
+    /// blank row after them.
     fn summary(&self, out: &mut Rows) {
         let inventory = self.inventory;
+        // Skills the daemon left out of a long inventory still loaded.
+        let unlisted: usize = inventory
+            .skill_diagnostics
+            .iter()
+            .filter_map(OmissionNote::parse)
+            .map(|note| match note {
+                OmissionNote::Skills(count) => count,
+                OmissionNote::Warnings(_) => 0,
+            })
+            .sum();
         let loaded: Vec<String> = [
-            (inventory.skills.len(), "skill"),
+            (inventory.skills.len() + unlisted, "skill"),
             (inventory.templates.len(), "prompt"),
             (inventory.extensions.len(), "extension"),
             (inventory.instructions.len(), "context file"),
@@ -307,27 +325,41 @@ impl Listing<'_> {
         .filter(|(count, _)| *count > 0)
         .map(|(count, noun)| counted(count, noun))
         .collect();
+        let mut rows: Vec<Vec<Unit>> = Vec::new();
         if !self.quiet && !loaded.is_empty() {
             let last = loaded.len() - 1;
-            let mut units: Vec<Unit> = loaded
-                .into_iter()
-                .enumerate()
-                .map(|(index, count)| {
-                    let (joint, text) = match index {
-                        0 => ("", format!("Loaded {count}")),
-                        _ => (" ", count),
-                    };
-                    let comma = if index < last { "," } else { "" };
-                    (joint, Span::styled(format!("{text}{comma}"), role("dim")))
-                })
-                .collect();
-            units.push((" · ", Span::styled("ctrl+o to list", role("dim"))));
-            out.summary(units);
+            rows.push(
+                loaded
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, count)| {
+                        let (joint, text) = match index {
+                            0 => ("", format!("Loaded {count}")),
+                            _ => (" ", count),
+                        };
+                        let comma = if index < last { "," } else { "" };
+                        (joint, Span::styled(format!("{text}{comma}"), role("dim")))
+                    })
+                    .collect(),
+            );
         }
-        for section in self.diagnostic_sections() {
-            if let Some(parts) = section.counts() {
-                out.summary(parts);
-            }
+        let listed = rows.len();
+        rows.extend(
+            self.diagnostic_sections()
+                .iter()
+                .filter_map(Section::counts),
+        );
+        let what = if rows.len() > listed {
+            "for details"
+        } else {
+            "to list"
+        };
+        if let Some(last) = rows.last_mut() {
+            let hint = format!("{EXPAND_KEY} {what}");
+            last.push((" · ", Span::styled(hint, role("dim"))));
+        }
+        for units in rows {
+            out.summary(units);
         }
         if !out.rows.is_empty() {
             out.blank();
@@ -358,7 +390,14 @@ impl Listing<'_> {
                         path: &skill.path,
                         scope: skill.scope,
                         package: skill.package.as_deref(),
-                        label: self.display(&skill.path),
+                        label: named(self.display(&skill.path), &skill.name, |path| {
+                            let file = path.file_name()?;
+                            if file == "SKILL.md" {
+                                path.parent()?.file_name()
+                            } else {
+                                path.file_stem()
+                            }
+                        }),
                     })
                     .collect(),
             );
@@ -388,7 +427,11 @@ impl Listing<'_> {
                         path: &extension.path,
                         scope: extension.scope,
                         package: None,
-                        label: self.extension_display(&extension.path),
+                        label: named(
+                            self.extension_display(&extension.path),
+                            &extension.name,
+                            Path::file_name,
+                        ),
                     })
                     .collect(),
             );
@@ -401,7 +444,9 @@ impl Listing<'_> {
         for section in self.diagnostic_sections() {
             let lines = match section.entries {
                 Entries::Structured(diagnostics) => sources.diagnostics(diagnostics.into_iter()),
-                Entries::Plain(diagnostics) => self.plain(diagnostics),
+                Entries::Plain(diagnostics) | Entries::Legacy(diagnostics) => {
+                    self.plain(diagnostics)
+                }
             };
             if !lines.is_empty() {
                 out.section(section.title, role("warning"), lines);
@@ -426,43 +471,68 @@ impl Listing<'_> {
         };
         let legacy =
             inventory.prompt_diagnostics.is_empty() && inventory.context_diagnostics.is_empty();
+        // The daemon reports a later copy of a skill or template only when
+        // it differs from the one that loaded; the terminal reports every
+        // theme or keybinding name it finds again.
+        let differing = |one, many| Copies {
+            one,
+            many,
+            verb: ("has a differing copy", "have differing copies"),
+        };
+        let repeated = |one, many| Copies {
+            one,
+            many,
+            verb: ("is found more than once", "are found more than once"),
+        };
         [
             Section {
                 title: "[Skill warnings]",
-                things: ("skill", "skills"),
+                loading: "skills",
+                copies: differing("skill", "skills"),
                 entries: Entries::Structured(inventory.skill_diagnostics.iter().collect()),
             },
             Section {
                 title: "[Prompt conflicts]",
-                things: ("prompt", "prompts"),
+                loading: "prompts",
+                copies: differing("prompt", "prompts"),
                 entries: Entries::Structured(inventory.prompt_diagnostics.iter().collect()),
             },
             Section {
                 title: "[Extension issues]",
-                things: ("extension", "extensions"),
+                loading: "extensions",
+                copies: repeated("extension", "extensions"),
                 entries: Entries::Plain(self.extension_issues),
             },
             Section {
                 title: "[Theme conflicts]",
-                things: ("theme", "themes"),
+                loading: "themes",
+                copies: repeated("theme", "themes"),
                 entries: client(ClientSection::ThemeConflicts),
             },
             Section {
                 title: "[Keybinding issues]",
-                things: ("keybinding", "keybindings"),
+                loading: "keybindings",
+                copies: repeated("keybinding", "keybindings"),
                 entries: client(ClientSection::KeybindingIssues),
             },
-            // Quip's own section for context file warnings. A daemon that
-            // predates the structured lists sends them, with prompt
-            // warnings, only as `<path>: <message>` strings.
-            Section {
-                title: "[Resource diagnostics]",
-                things: ("resource", "resources"),
-                entries: if legacy {
-                    Entries::Plain(&inventory.diagnostics)
-                } else {
-                    Entries::Structured(inventory.context_diagnostics.iter().collect())
-                },
+            // Quip's own section for context file and settings warnings. A
+            // daemon that predates the structured lists sends them, with
+            // prompt warnings, only as `<path>: <message>` strings, and
+            // reports every later template of a loaded name.
+            if legacy {
+                Section {
+                    title: "[Resource diagnostics]",
+                    loading: "prompts, context files or settings",
+                    copies: repeated("prompt", "prompts"),
+                    entries: Entries::Legacy(&inventory.diagnostics),
+                }
+            } else {
+                Section {
+                    title: "[Resource diagnostics]",
+                    loading: "context files or settings",
+                    copies: repeated("context file", "context files"),
+                    entries: Entries::Structured(inventory.context_diagnostics.iter().collect()),
+                }
             },
         ]
     }
@@ -640,10 +710,20 @@ enum Label<'a> {
 /// A diagnostic section of the listing.
 struct Section<'a> {
     title: &'static str,
-    /// What its diagnostics are about, one and many, as its collapsed row
-    /// names them: `skill name` and `loading skills`.
-    things: (&'static str, &'static str),
+    /// What its problems are about, as its collapsed row says:
+    /// `N problems loading <loading>`.
+    loading: &'static str,
+    /// How its collapsed row counts names found more than once.
+    copies: Copies,
     entries: Entries<'a>,
+}
+
+/// How a collapsed row counts names found more than once: `1 <one> <verb>`
+/// or `N <many> <verb>`, such as `2 skills have differing copies`.
+struct Copies {
+    one: &'static str,
+    many: &'static str,
+    verb: (&'static str, &'static str),
 }
 
 /// A diagnostic section's entries.
@@ -651,6 +731,10 @@ enum Entries<'a> {
     Structured(Vec<&'a ResourceDiagnostic>),
     /// Plain strings, which carry no path or severity and draw as warnings.
     Plain(&'a [String]),
+    /// The plain strings of a daemon that predates the structured lists,
+    /// among them its template collisions,
+    /// `<path>: prompt /<name> already loaded from <path>`.
+    Legacy(&'a [String]),
 }
 
 /// A piece of a collapsed listing row that stays on one row where it fits,
@@ -660,55 +744,75 @@ type Unit = (&'static str, Span<'static>);
 impl Section<'_> {
     /// The section's collapsed row, or `None` when it has nothing to report:
     /// how many problems it has, in the warning color, or the error color
-    /// when one is an error; how many names were found more than once, which
-    /// the first copy settles, dimmed; then where the details are.
+    /// when one is an error; how many names have later copies, which the
+    /// first copy settles, dimmed; and how many warnings the daemon left out
+    /// of a long list, in the warning color. A note of skills left out
+    /// counts nothing here: they loaded, and the count row counts them.
     fn counts(&self) -> Option<Vec<Unit>> {
-        let (one, many) = self.things;
-        let (problems, error, collisions) = match &self.entries {
-            Entries::Plain(diagnostics) => (diagnostics.len(), false, Vec::new()),
+        let mut problems = 0;
+        let mut error = false;
+        let mut unlisted = 0;
+        // The names found more than once, each counted once.
+        let mut names: Vec<&str> = Vec::new();
+        match &self.entries {
+            Entries::Plain(diagnostics) => problems = diagnostics.len(),
+            Entries::Legacy(diagnostics) => {
+                for diagnostic in diagnostics.iter() {
+                    match legacy_collision(diagnostic) {
+                        Some(found) => names.push(found),
+                        None => problems += 1,
+                    }
+                }
+            }
             Entries::Structured(diagnostics) => {
-                let mut copies: Vec<(&str, usize)> = Vec::new();
-                let (mut problems, mut error) = (0, false);
                 for diagnostic in diagnostics {
-                    match &diagnostic.collision {
-                        Some(collision) => {
-                            match copies.iter_mut().find(|(name, _)| *name == collision.name) {
-                                Some((_, skipped)) => *skipped += 1,
-                                None => copies.push((&collision.name, 1)),
-                            }
-                        }
+                    if let Some(collision) = &diagnostic.collision {
+                        names.push(&collision.name);
+                        continue;
+                    }
+                    match OmissionNote::parse(diagnostic) {
+                        Some(OmissionNote::Skills(_)) => {}
+                        Some(OmissionNote::Warnings(count)) => unlisted += count,
                         None => {
                             problems += 1;
                             error |= diagnostic.severity == DiagnosticSeverity::Error;
                         }
                     }
                 }
-                (problems, error, copies)
             }
-        };
+        }
+        names.sort_unstable();
+        names.dedup();
         let mut units: Vec<Unit> = Vec::new();
         let joint = |units: &Vec<Unit>| if units.is_empty() { "" } else { " · " };
         if problems > 0 {
             let style = role(if error { "error" } else { "warning" });
-            let text = format!("{} loading {many}", counted(problems, "problem"));
+            let text = format!("{} loading {}", counted(problems, "problem"), self.loading);
             units.push((joint(&units), Span::styled(text, style)));
         }
-        if !collisions.is_empty() {
-            let twice = collisions.iter().all(|(_, skipped)| *skipped == 1);
-            let text = format!(
-                "{} found {};",
-                counted(collisions.len(), &format!("{one} name")),
-                if twice { "twice" } else { "more than once" }
-            );
+        if !names.is_empty() {
+            let Copies { one, many, verb } = &self.copies;
+            let (text, used) = match names.len() {
+                1 => (format!("1 {one} {};", verb.0), "first copy used"),
+                count => (format!("{count} {many} {};", verb.1), "first copies used"),
+            };
             units.push((joint(&units), Span::styled(text, role("dim"))));
-            units.push((" ", Span::styled("the first copy is used", role("dim"))));
+            units.push((" ", Span::styled(used, role("dim"))));
         }
-        if units.is_empty() {
-            return None;
+        if unlisted > 0 {
+            let text = format!("{} not listed", counted(unlisted, "more warning"));
+            units.push((joint(&units), Span::styled(text, role("warning"))));
         }
-        units.push((" · ", Span::styled("ctrl+o for details", role("dim"))));
-        Some(units)
+        (!units.is_empty()).then_some(units)
     }
+}
+
+/// The template name of an older daemon's collision string,
+/// `<path>: prompt /<name> already loaded from <path>`.
+fn legacy_collision(text: &str) -> Option<&str> {
+    let (_, rest) = text.split_once(": prompt /")?;
+    let (name, _) = rest.split_once(" already loaded from ")?;
+    Some(name)
 }
 
 /// `count` and `noun`, with an `s` unless `count` is one.
@@ -717,6 +821,22 @@ fn counted(count: usize, noun: &str) -> String {
         format!("1 {noun}")
     } else {
         format!("{count} {noun}s")
+    }
+}
+
+/// `label`, a path as the listing shows it, followed by `(name)` when the
+/// name that `named_by` takes from the path, such as a skill's directory, is
+/// not `name`: a skill whose frontmatter names it otherwise, or an extension
+/// whose command, such as an interpreter, others may share.
+fn named(
+    label: String,
+    name: &str,
+    named_by: impl Fn(&Path) -> Option<&std::ffi::OsStr>,
+) -> String {
+    if named_by(Path::new(&label)).is_some_and(|given| given == name) {
+        label
+    } else {
+        format!("{label} ({name})")
     }
 }
 
@@ -917,11 +1037,13 @@ impl Rows {
     }
 
     /// A collapsed listing row, a column in from the edge as the header's
-    /// intro is. A unit that does not fit after the others starts a new row
-    /// without the text that would have joined it, and one wider than a row
-    /// wraps at its spaces, its last row taking what follows.
+    /// intro is, unless the screen is one column wide. A unit that does not
+    /// fit after the others starts a new row without the text that would
+    /// have joined it, and one wider than a row wraps at its spaces, its last
+    /// row taking what follows.
     fn summary(&mut self, units: Vec<Unit>) {
-        let width = self.width.saturating_sub(1).max(1);
+        let indent = usize::from(self.width > 1);
+        let width = self.width - indent;
         let mut row: Spans = Vec::new();
         let mut used = 0;
         for (joint, unit) in units {
@@ -937,7 +1059,7 @@ impl Rows {
                     row.push(Span::styled(joint, style));
                     used += joint.width();
                 } else {
-                    self.indented(std::mem::take(&mut row));
+                    self.indented(std::mem::take(&mut row), indent);
                     used = 0;
                 }
             }
@@ -949,18 +1071,20 @@ impl Rows {
             let mut pieces = wrap(&[unit], width, Style::default());
             let last = pieces.pop().unwrap_or_default();
             for piece in pieces {
-                self.indented(piece.spans);
+                self.indented(piece.spans, indent);
             }
             used = last.width();
             row = last.spans;
         }
         if !row.is_empty() {
-            self.indented(row);
+            self.indented(row, indent);
         }
     }
 
-    fn indented(&mut self, mut spans: Spans) {
-        spans.insert(0, Span::raw(" "));
+    fn indented(&mut self, mut spans: Spans, indent: usize) {
+        if indent > 0 {
+            spans.insert(0, Span::raw(" "));
+        }
         self.rows.push(Line::from(spans));
     }
 
@@ -1001,7 +1125,7 @@ impl Rows {
 /// still open where the line ends: the default when every color closes there,
 /// or a span's style when the line ends at a newline inside it. Rows lose their
 /// trailing spaces.
-fn wrap(spans: &[Span<'static>], width: usize, end: Style) -> Vec<Line<'static>> {
+pub(super) fn wrap(spans: &[Span<'static>], width: usize, end: Style) -> Vec<Line<'static>> {
     let graphemes: Vec<(&str, usize, Style)> = spans
         .iter()
         .flat_map(|span| {

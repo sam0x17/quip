@@ -4,9 +4,10 @@
 //! different text, which it reports as collisions. Collapsed, the listing is
 //! a row that counts what loaded and a row for the collisions, so the header
 //! and logo stay on a 120x40 and an 80x24 screen; Ctrl+O lists every skill and
-//! collision.
+//! collision, from the top of the screen.
 
 use super::{super::*, Goldens};
+use crate::app::listing::{ClientDiagnostic, ClientSection};
 use crate::{app::render::Clock, palette::TestPalette};
 use quip_types::{
     DiagnosticSeverity, ExtensionInfo, PromptTemplateInfo, ResourceCollision, ResourceDiagnostic,
@@ -212,7 +213,9 @@ fn screen(app: &mut App, width: u16, height: u16) -> Vec<String> {
 
 /// Whether the header's version row and its hints are on the screen, in
 /// fullscreen and in regular mode, where the terminal shows the last
-/// `height - 1` rows of the document and the editor below it.
+/// `height - 1` rows of the document and the editor below it. In regular
+/// mode, a row above the screen must be blank: at 80 columns the header
+/// starts with a blank row, beside which the wide logo would start.
 fn header_on_screen(app: &mut App, width: u16, height: u16) -> bool {
     let version = format!("v{}", env!("CARGO_PKG_VERSION"));
     let shown = screen(app, width, height);
@@ -226,8 +229,9 @@ fn header_on_screen(app: &mut App, width: u16, height: u16) -> bool {
         .collect();
     app.fullscreen = true;
     let first = document.len().saturating_sub(usize::from(height) - 1);
-    let regular = document[first..].iter().any(|row| row.contains(&version));
-    fullscreen && regular && first == 0
+    let regular = document[first..].iter().any(|row| row.contains(&version))
+        && document[..first].iter().all(|row| row.trim().is_empty());
+    fullscreen && regular
 }
 
 /// The daemon reports only the two skills whose copies differ, and the
@@ -245,15 +249,28 @@ fn many_skills_keep_the_startup_header_on_screen() {
             header_on_screen(&mut app, width, height),
             "{width}x{height}"
         );
-        let rows = screen(&mut app, width, height);
+        // Expanded and collapsed again, it still is, below the notice
+        // Ctrl+O adds.
+        let (actions, _received) = mpsc::channel(4);
+        let ctrl_o = crossterm::event::KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL);
+        let mut again = attached(inventory(&DIFFERENT));
+        again.key(ctrl_o, &actions);
+        again.key(ctrl_o, &actions);
         assert!(
-            rows.iter().any(|row| row
-                == " Loaded 31 skills, 4 prompts, 2 extensions, 3 context files · ctrl+o to list"),
-            "{rows:#?}"
+            header_on_screen(&mut again, width, height),
+            "{width}x{height}"
         );
-        assert!(
-            rows.iter().any(|row| row
-                == " 2 skill names found twice; the first copy is used · ctrl+o for details"),
+        let rows = screen(&mut app, width, height);
+        let listing = rows
+            .iter()
+            .position(|row| row == " Loaded 31 skills, 4 prompts, 2 extensions, 3 context files")
+            .unwrap_or_else(|| panic!("{rows:#?}"));
+        assert_eq!(
+            rows[listing + 1..listing + 3],
+            [
+                " 2 skills have differing copies; first copies used · ctrl+o for details",
+                ""
+            ],
             "{rows:#?}"
         );
     }
@@ -263,6 +280,8 @@ fn many_skills_keep_the_startup_header_on_screen() {
         crossterm::event::KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL),
         &actions,
     );
+    // The view starts at the top, with the header and the start of the
+    // listing, rather than following the end of the listing.
     goldens.check("startup-listing-02-expanded", &mut app, 120, 40);
     // A tall screen shows the expanded header and the whole listing.
     goldens.check("startup-listing-02-expanded", &mut app, 120, 100);
@@ -285,8 +304,117 @@ fn every_collision_still_fits_below_the_header() {
         let rows = screen(&mut app, width, height);
         assert!(
             rows.iter().any(|row| row
-                == " 14 skill names found twice; the first copy is used · ctrl+o for details"),
+                == " 14 skills have differing copies; first copies used · ctrl+o for details"),
             "{rows:#?}"
+        );
+    }
+}
+
+/// With `expand_tool_output` on, the header and the listing still start
+/// collapsed, so the header stays on screen. The first Ctrl+O expands them
+/// and leaves the tool output expanded; the next collapses both.
+#[test]
+fn expanded_tool_output_leaves_the_startup_listing_collapsed() {
+    let _palette = TestPalette::Dark.install();
+    for (width, height) in SIZES {
+        let mut app = attached(inventory(&DIFFERENT));
+        app.apply_appearance(quip_types::Appearance {
+            expand_tool_output: true,
+            ..quip_types::Appearance::default()
+        });
+        assert!(app.tools && !app.startup_expanded);
+        assert!(
+            header_on_screen(&mut app, width, height),
+            "{width}x{height}"
+        );
+        let rows = screen(&mut app, width, height);
+        assert!(!rows.iter().any(|row| row == "[Skills]"), "{rows:#?}");
+        let (actions, _received) = mpsc::channel(4);
+        let ctrl_o = crossterm::event::KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL);
+        app.key(ctrl_o, &actions);
+        assert!(app.tools && app.startup_expanded);
+        let rows: Vec<String> = app
+            .inline_document(width, height)
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert!(rows.iter().any(|row| row == "[Skills]"), "{rows:#?}");
+        app.key(ctrl_o, &actions);
+        assert!(!app.tools && !app.startup_expanded);
+        assert!(
+            header_on_screen(&mut app, width, height),
+            "{width}x{height}"
+        );
+    }
+}
+
+/// Every diagnostic section reporting, with a problem and a collision where
+/// a section can have both, still leaves the header on an 80x24 screen,
+/// before Ctrl+O and after a second Ctrl+O adds its notice.
+#[test]
+fn every_section_reporting_fits_below_the_header() {
+    let _palette = TestPalette::Dark.install();
+    let warning = |path: &str, message: &str| ResourceDiagnostic {
+        severity: DiagnosticSeverity::Warning,
+        path: Some(path.into()),
+        message: message.into(),
+        collision: None,
+    };
+    let collision = |name: &str, root: &str| ResourceDiagnostic {
+        severity: DiagnosticSeverity::Warning,
+        path: Some(format!("{root}/b/{name}")),
+        message: format!("name \"{name}\" collision"),
+        collision: Some(ResourceCollision {
+            name: name.into(),
+            winner_path: format!("{root}/a/{name}"),
+            loser_path: format!("{root}/b/{name}"),
+        }),
+    };
+    let mut resources = inventory(&DIFFERENT);
+    resources.skill_diagnostics.push(warning(
+        &skill_path("claude", "bad"),
+        "description is missing",
+    ));
+    resources.prompt_diagnostics = vec![
+        collision("fix.md", PROJECT),
+        warning(
+            &format!("{HOME}/.quip/prompts/x.md"),
+            "resource is not valid UTF-8",
+        ),
+    ];
+    resources.context_diagnostics = vec![warning(
+        &format!("{PROJECT}/AGENTS.md"),
+        "resource exceeds its byte limit",
+    )];
+    for (width, height) in SIZES {
+        let mut app = attached(resources.clone());
+        app.extension_issues = vec!["Extension broken: extension could not start".into()];
+        app.client_resources.diagnostics = vec![
+            ClientDiagnostic {
+                section: ClientSection::ThemeConflicts,
+                diagnostic: collision("ocean.json", HOME),
+            },
+            ClientDiagnostic {
+                section: ClientSection::ThemeConflicts,
+                diagnostic: warning(&format!("{HOME}/.quip/themes/bad.json"), "Invalid theme"),
+            },
+            ClientDiagnostic {
+                section: ClientSection::KeybindingIssues,
+                diagnostic: warning(&format!("{HOME}/.quip/keybindings.toml"), "unknown action"),
+            },
+        ];
+        assert!(
+            header_on_screen(&mut app, width, height),
+            "{width}x{height}"
+        );
+        let (actions, _received) = mpsc::channel(4);
+        let ctrl_o = crossterm::event::KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL);
+        app.key(ctrl_o, &actions);
+        app.key(ctrl_o, &actions);
+        assert!(
+            header_on_screen(&mut app, width, height),
+            "{width}x{height}: {:#?}",
+            screen(&mut app, width, height)
         );
     }
 }
