@@ -1185,6 +1185,34 @@ an already loaded body. Configure discovery in the `[skills]` table using
 startup listing shows the same skills under `[Skills]`, and a skill whose
 name an earlier source took under `[Skill warnings]`.
 
+Enter `/skill:name args` to send a skill's instructions yourself, as in Pi.
+The name runs to the first space. The daemon looks the name up among the
+skills the chat's next turn would find, reads that skill's file again, and
+replaces the command with Pi's block:
+
+```text
+<skill name="name" location="/path/where/discovery/found/SKILL.md">
+References are relative to /path/where/discovery/found.
+
+The file's text without its frontmatter
+</skill>
+
+args
+```
+
+The block names the file where discovery found it, before symlinks are
+resolved, and the arguments follow only when there are any. A skill marked
+`disable-model-invocation: true` can be sent this way too. When no skill has
+the name, including while skills are off or the skill is listed in
+`disabled_skills`, the command reaches the prompt templates, so a template
+named `skill:name` still expands; otherwise the text is sent as typed. If the
+skill's file cannot be read, for example because it changed since discovery,
+the terminal shows `Skill "name" could not be loaded: <reason>` and sends the
+command as typed, as Pi does; print mode and `session prompt` write that
+message to stderr. Queued commands keep the expanded block if the file
+changes later, and editor history keeps the command as typed. The slash menu
+does not list skills yet.
+
 ### Project instructions and prompt templates
 
 Quip reads instructions when a turn starts or resumes. It puts the custom
