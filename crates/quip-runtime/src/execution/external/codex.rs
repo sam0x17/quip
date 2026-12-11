@@ -197,7 +197,9 @@ struct PipeFacts {
     /// The pipe, whose plan usage the status shows.
     pipe: Option<Arc<CodexPipe>>,
     /// The login must be read through the pipe before the transport is
-    /// known: the chat's next listing or request reads it.
+    /// known. The models are listed meanwhile as a ChatGPT login lists
+    /// them, without connecting; the chat's next request for one of them
+    /// reads the login, and its route carries the one-time notice.
     login_pending: bool,
     /// `CODEX_HOME`'s label.
     home_label: String,
@@ -286,7 +288,14 @@ impl CodexResolution {
                 status.endpoint = ready.host.clone();
             }
         }
-        if let Some(kind) = self.pipe.kind {
+        if self.pipe.login_pending && status.state == ProviderState::Ready {
+            status.transport = Some(ProviderTransport {
+                transport: "codex-pipe".into(),
+                kind: PENDING_KIND.into(),
+                login: PENDING_LOGIN.into(),
+                plan_usage: None,
+            });
+        } else if let Some(kind) = self.pipe.kind {
             status.transport = Some(ProviderTransport {
                 transport: "codex-pipe".into(),
                 kind: kind.key().into(),
@@ -778,9 +787,20 @@ impl ExternalProviders {
                     };
                 }
                 Login::Pending => {
-                    facts.pipe = Some(pipe);
+                    // Listing never connects to the daemon (CP §3.1, §3.4):
+                    // Codex's models are listed as a ChatGPT login lists
+                    // them, and the first request for one reads the login.
                     facts.login_pending = true;
-                    return verdict_state(settings, &selection.resolved.verdict, None);
+                    let provider_id = selection.resolved.provider.id.clone();
+                    return self.pipe_endpoint(
+                        config,
+                        view,
+                        settings,
+                        home,
+                        &provider_id,
+                        PipeKind::Chatgpt,
+                        facts,
+                    );
                 }
             }
         }
@@ -958,7 +978,9 @@ impl ExternalProviders {
 
     /// Reads the Codex login through the pipe when the chat's resolution
     /// waits on it (CP §3.1), then resolves again at the next look. Called
-    /// before a chat's models are listed or routed.
+    /// only before a request for one of the chat's Codex models, never to
+    /// list them, so Quip connects to the daemon only for a chat that uses
+    /// a Codex model, whose route carries the one-time notice.
     pub(crate) async fn prepare_codex(
         &self,
         environment: &ChatEnvironment,
@@ -990,6 +1012,16 @@ impl ExternalProviders {
                     .unwrap_or_else(|| "provider_unavailable: codex".into()),
             );
         };
+        // The request's own read of the login didn't settle it: the models
+        // were listed only on the chance of a ChatGPT login.
+        if resolution.pipe.login_pending {
+            return Routing::Blocked(format!(
+                "provider_unavailable: {}. Quip hasn't read Codex's login through the Codex \
+                 daemon for {} yet; try again.",
+                quip_external_config::guidance::CODEX_NEEDS_CODEX_LOGIN.code,
+                resolution.pipe.home_label
+            ));
+        }
         let ceiling = model.ceiling(preferences);
         let Some(policy) = model.policy(ceiling) else {
             return Routing::Blocked(format!(
@@ -1114,6 +1146,28 @@ impl ExternalProviders {
         permit(&self.codex_permits, size)
     }
 }
+
+#[cfg(test)]
+impl ExternalProviders {
+    /// Makes the user's Codex daemon look as `presence` has it, and its
+    /// login as `login` has it, without one; `None` leaves each to the
+    /// files and the pipe.
+    pub(crate) fn fake_codex_daemon(
+        &self,
+        presence: Option<quip_models::wire::codex_pipe::DaemonPresence>,
+        login: Option<Login>,
+    ) {
+        let mut fake = lock(&self.pipes.fake);
+        fake.presence = presence;
+        fake.login = login;
+    }
+}
+
+/// The transport kind a status names while the login is still to read.
+const PENDING_KIND: &str = "codex_login";
+
+/// The login a status names while it is still to read.
+const PENDING_LOGIN: &str = "Codex's own login, read at the first request";
 
 /// The state a verdict that isn't ready gives, with the transport's hint
 /// after its guidance.
@@ -1397,10 +1451,7 @@ mod tests {
         login: Option<Login>,
     ) -> ExternalProviders {
         let providers = ExternalProviders::with_state(state);
-        let mut fake = lock(&providers.pipes.fake);
-        fake.presence = presence;
-        fake.login = login;
-        drop(fake);
+        providers.fake_codex_daemon(presence, login);
         providers
     }
 
@@ -1683,7 +1734,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_login_still_to_read_is_read_before_listing_and_a_failed_read_names_the_daemon() {
+    async fn a_login_still_to_read_lists_without_connecting_and_a_failed_read_names_the_daemon() {
         let root = tempfile::tempdir().unwrap();
         let state = root.path().join("state");
         let environment = configured(root.path(), "model = \"gpt-5.5\"\n", &chatgpt_catalog());
@@ -1691,9 +1742,37 @@ mod tests {
         // home: the read fails before any connect.
         let providers = piped(&state, Some(DaemonPresence::Running), None);
         let settings = enabled(ProviderEnabled::On);
+        // Listed as a ChatGPT login lists them, without reading the login,
+        // so without the notice; nothing routes until it is read.
         let waiting = providers.codex(&environment, &settings, 0);
-        assert_eq!(waiting.status().code, "codex.needs_codex_login");
+        let status = waiting.status();
+        assert_eq!(status.state, ProviderState::Ready, "{status:?}");
+        assert_eq!(status.auth(), None);
+        let transport = status.transport.unwrap();
+        assert_eq!(transport.kind, "codex_login");
+        assert_eq!(
+            transport.login,
+            "Codex's own login, read at the first request"
+        );
+        assert_eq!(
+            ids(&waiting),
+            ["codex/gpt-5.5", "codex/gpt-chat-only", "codex/gpt-lite"]
+        );
         assert!(waiting.pending_login().is_some());
+        let model = waiting.model("codex/gpt-5.5").unwrap();
+        let Routing::Blocked(reason) = providers.route_codex(
+            &environment,
+            SessionId::new(),
+            &waiting,
+            model,
+            &ChatModelPreferences::default(),
+        ) else {
+            panic!("a login still to read routes nothing");
+        };
+        assert!(
+            reason.starts_with("provider_unavailable: codex.needs_codex_login."),
+            "{reason}"
+        );
         providers.prepare_codex(&environment, &settings, 0).await;
         let failed = providers.codex(&environment, &settings, 0);
         let status = failed.status();

@@ -7,11 +7,13 @@
 //! Here the daemon's presence is probed from files only, at most once every
 //! [`PRESENCE_TTL`] per home (CP §3.3), and a provider that needs the Codex
 //! login is refined through the pipe with `account/read {refreshToken:
-//! false}` (CP §3.1): the chat's next model listing or request reads it, at
-//! most [`LOGIN_WAIT`] long, before it resolves again. The answer is the
-//! pipe's, kept per connection; while no connection is open the last one
-//! read for the home stands, so an idle pipe isn't reopened just to read
-//! it. A failed read stands for [`LOGIN_RETRY`].
+//! false}` (CP §3.1). Listing never connects: until the login is read, the
+//! models are listed as a ChatGPT login lists them, and the chat's first
+//! request for one of them reads it, at most [`LOGIN_WAIT`] long, before it
+//! resolves again; that request's route carries the one-time notice. The
+//! answer is the pipe's, kept per connection; while no connection is open
+//! the last one read for the home stands, so an idle pipe isn't reopened
+//! just to read it. A failed read stands for [`LOGIN_RETRY`].
 //!
 //! Every setting comes from Quip's user settings, the only layer that holds
 //! `[providers]` (EP §4.2.3).
@@ -41,7 +43,7 @@ const PRESENCE_TTL: Duration = Duration::from_secs(10);
 /// How long a failed login read stands before the next one.
 const LOGIN_RETRY: Duration = Duration::from_secs(10);
 
-/// The longest a chat's listing or request waits for the login read.
+/// The longest a chat's request waits for the login read.
 pub(crate) const LOGIN_WAIT: Duration = Duration::from_secs(5);
 
 /// The first-use notice's version (CP §3.4): a new one shows again.
@@ -97,7 +99,7 @@ pub(crate) enum Login {
         code: &'static str,
         text: String,
     },
-    /// Not read yet: the chat's next listing or request reads it.
+    /// Not read yet: the chat's next request for a Codex model reads it.
     Pending,
 }
 

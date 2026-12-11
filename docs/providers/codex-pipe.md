@@ -16,7 +16,7 @@ transport then follows the login:
 | --- | --- |
 | A credential Quip can send itself: an `env_key`, a bearer token, `CODEX_API_KEY`, an `[auth]` command, a gateway such as codex-lb, a provider without auth | Direct to the provider's endpoint; the pipe is never used |
 | Codex's own login, which only Codex can use: a ChatGPT sign-in, an API key in Codex's store, an access-token login | The Codex pipe, while the daemon runs |
-| Codex's default provider with no credential Quip can see | Quip reads the login through the daemon (`account/read`, which never refreshes a token), then decides as above |
+| Codex's default provider with no credential Quip can see | Codex's models are listed as a ChatGPT login lists them, without connecting; the chat's first request for one reads the login through the daemon (`account/read`, which never refreshes a token), then Quip decides as above |
 | Signed out, Amazon Bedrock or Google Cloud, a ChatGPT-hosted backend | Not used; `quip provider check codex` says why |
 
 Every step also passes two gates: a Codex version Quip hasn't tested is calibrated once against a private
@@ -67,7 +67,12 @@ service_tier     = "default"  # default | inherit | fast | flex
 
 Quip writes nothing under `CODEX_HOME` and never edits Codex's configuration. Each step runs on an ephemeral
 thread that leaves no rollout, history line or thread-list entry; Codex's own log database keeps a few rows per
-thread with no content, and prunes them after 10 days. While Quip uses the pipe:
+thread with no content, and prunes them after 10 days.
+
+Quip connects to the daemon only when a chat sends a request to a Codex model (the first such request that
+goes through the pipe carries the one-time notice), when you run `quip provider check codex`, `quip provider doctor codex` or `/login`'s
+Recheck, and when the Quip daemon starts while threads an earlier Quip left are still leased. Listing models,
+attaching a chat and requests to other models never connect. Once Quip has connected:
 
 - your other Codex clients may see Quip's threads start and close (with empty previews);
 - your own Codex requests may carry `(quip; <version>)` in their user agent until another client connects;
