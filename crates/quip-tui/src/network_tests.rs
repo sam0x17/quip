@@ -4786,6 +4786,18 @@ impl DirectoryDaemon {
                 else {
                     return Err(missing());
                 };
+                // As the store, which allows one unfinished turn per chat,
+                // on whichever branch.
+                if self
+                    .runs
+                    .iter()
+                    .any(|run| run.session_id == *session_id && !run.state.is_terminal())
+                {
+                    return Err(ProtocolError::new(
+                        ErrorCode::Busy,
+                        "session already has a live run",
+                    ));
+                }
                 self.turns.push((*session_id, message.clone()));
                 let run = Run {
                     id: *id,

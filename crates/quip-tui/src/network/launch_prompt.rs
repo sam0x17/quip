@@ -1,10 +1,10 @@
 //! The prompt a command line gives with `--continue`, `--session` or
 //! `--resume`, sent to the chat the launch opens once it is shown.
 
-use super::{Update, Worker, prompt_pending};
+use super::{OTHER_BRANCH_RUN, Update, Worker, prompt_pending};
 use crate::TuiError;
 use quip_runtime::prompt::UserPrompt;
-use quip_types::{RunState, Session};
+use quip_types::{Run, RunState, Session};
 
 /// The status when the command line's prompt finds its chat paused or
 /// blocked mid-turn, as when the same prompt is typed there.
@@ -17,18 +17,22 @@ pub(super) const LAUNCH_PROMPT_WHILE_WORKING: &str = "This chat is still working
 impl Worker {
     /// Sends the command line's prompt to the chat just shown, as if it was
     /// typed there: to a sub-agent's chat as guidance, and to any other
-    /// chat as a new turn. A chat with a turn it has not finished cannot
-    /// start one, so the prompt waits in the editor, with the reason in the
-    /// status.
+    /// chat as a new turn. A chat with a turn it has not finished,
+    /// `unfinished`, cannot start one, as the daemon allows one per chat on
+    /// whichever branch, so the prompt waits in the editor, with the reason
+    /// in the status.
     pub(super) async fn send_launch_prompt(
         &mut self,
         session: Session,
         prompt: UserPrompt,
+        unfinished: Option<Run>,
     ) -> Result<(), TuiError> {
         let agent = self.agent_card.is_some();
-        if !agent && let Some(run) = self.run.as_ref().filter(|run| !run.state.is_terminal()) {
+        if !agent && let Some(run) = unfinished.filter(|run| !run.state.is_terminal()) {
             let working = matches!(run.state, RunState::Running | RunState::Waiting);
-            let message = if working && !run.pause_requested {
+            let message = if run.branch_id != session.active_branch {
+                OTHER_BRANCH_RUN
+            } else if working && !run.pause_requested {
                 LAUNCH_PROMPT_WHILE_WORKING
             } else {
                 LAUNCH_PROMPT_WHILE_UNFINISHED

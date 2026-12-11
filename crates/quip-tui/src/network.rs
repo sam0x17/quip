@@ -34,6 +34,9 @@ use tokio::sync::mpsc;
 
 const GOAL_REFRESH_INTERVAL: Duration = Duration::from_secs(2);
 const TRANSFER_TIMEOUT: Duration = Duration::from_secs(600);
+/// The status while the attached chat has a turn it has not finished on a
+/// branch other than its active one.
+const OTHER_BRANCH_RUN: &str = "An unfinished turn belongs to another branch of this chat. Select that branch before resuming it.";
 
 pub(crate) enum Action {
     New {
@@ -1914,7 +1917,7 @@ impl Worker {
         self.mailbox = None;
         self.preview = None;
         self.viewing_older = false;
-        self.refresh_runs().await?;
+        let unfinished = self.refresh_runs().await?;
         let summaries = self.summaries_for(id, &nodes).await;
         let names = self.names_for(&session, &nodes).await;
         self.pending_attach = None;
@@ -1993,7 +1996,7 @@ impl Worker {
             && let Some((_, prompt)) = self.deferred_prompt.take()
         {
             self.stage_launch_prompt(id, &prompt).await;
-            self.send_launch_prompt(session, prompt).await?;
+            self.send_launch_prompt(session, prompt, unfinished).await?;
         }
         Ok(())
     }
@@ -2012,18 +2015,21 @@ impl Worker {
         }
     }
 
-    async fn refresh_runs(&mut self) -> Result<(), TuiError> {
+    /// Reads the attached chat's unfinished run, which the client shows
+    /// when it is on the active branch, and returns it on whichever branch:
+    /// the daemon allows one per chat.
+    async fn refresh_runs(&mut self) -> Result<Option<Run>, TuiError> {
         let Some(session) = &self.attached else {
-            return Ok(());
+            return Ok(None);
         };
         let id = session.id;
         let branch_id = session.active_branch;
         let run = self.active_run(id).await?;
         if run.as_ref().is_some_and(|run| run.branch_id != branch_id) {
-            self.emit(Update::Status("An unfinished turn belongs to another branch of this chat. Select that branch before resuming it.".into())).await;
+            self.emit(Update::Status(OTHER_BRANCH_RUN.into())).await;
         }
-        self.run = run.filter(|run| run.branch_id == branch_id);
-        Ok(())
+        self.run = run.clone().filter(|run| run.branch_id == branch_id);
+        Ok(run)
     }
 
     /// Report a delete. Only leaving the attached chat reloads the picker; a

@@ -86,6 +86,27 @@ impl Launched {
     }
 }
 
+/// A turn the chat `session_id` has not finished, on the branch `branch_id`.
+fn unfinished(
+    session_id: SessionId,
+    branch_id: BranchId,
+    state: RunState,
+    pause_requested: bool,
+) -> Run {
+    Run {
+        id: RunId::new(),
+        session_id,
+        branch_id,
+        epoch: 1,
+        state,
+        reason: None,
+        pause_requested,
+        pause_reason: None,
+        final_response: None,
+        model_retry: None,
+    }
+}
+
 fn started(update: &Update) -> bool {
     matches!(update, Update::Run(Some(_)))
 }
@@ -274,18 +295,7 @@ async fn a_chat_with_an_unfinished_turn_keeps_the_prompt_in_the_editor() {
             let daemon = SharedDaemon::default();
             {
                 let mut daemon = daemon.lock().unwrap();
-                daemon.runs = vec![Run {
-                    id: RunId::new(),
-                    session_id: id,
-                    branch_id: branch.id,
-                    epoch: 1,
-                    state,
-                    reason: None,
-                    pause_requested,
-                    pause_reason: None,
-                    final_response: None,
-                    model_retry: None,
-                }];
+                daemon.runs = vec![unfinished(id, branch.id, state, pause_requested)];
                 daemon.chats = vec![(chat, branch)];
                 daemon.accept_turns = true;
             }
@@ -301,6 +311,69 @@ async fn a_chat_with_an_unfinished_turn_keeps_the_prompt_in_the_editor() {
             let updates = client.stop().await;
             assert_eq!(errors(&updates), [(status, Some("hello"))], "{state:?}");
             assert!(shown(&updates).is_some());
+            assert!(
+                !drain_seen(&mut seen)
+                    .iter()
+                    .any(|action| matches!(action, ClientAction::StartTurn(_)))
+            );
+            assert!(daemon.lock().unwrap().turns.is_empty());
+        }
+    })
+    .await
+    .unwrap();
+}
+
+/// The daemon allows one unfinished turn per chat, on whichever branch, so
+/// a turn paused or working on another branch keeps the prompt in the editor
+/// too, and the status says to select that branch. A turn sent anyway would
+/// be refused until that turn ends, and hold every later action meanwhile.
+#[tokio::test]
+async fn an_unfinished_turn_on_another_branch_keeps_the_prompt_in_the_editor() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        for state in [RunState::Paused, RunState::Blocked, RunState::Running] {
+            let (directory, paths, listener) = fixture();
+            let (chat, branch) = new_chat(SessionId::new(), BranchId::new(), "/", "busy");
+            let id = chat.id;
+            let daemon = SharedDaemon::default();
+            {
+                let mut daemon = daemon.lock().unwrap();
+                daemon.runs = vec![unfinished(id, BranchId::new(), state, false)];
+                daemon.chats = vec![(chat, branch)];
+                daemon.accept_turns = true;
+            }
+            let mut seen = serve_directory(listener, daemon.clone());
+            let mode = LaunchMode::Resume {
+                session: Some(id),
+                initial_prompt: Some(hello()),
+            };
+            let mut client = launch(paths, mode, PreparedSetup::default());
+            client
+                .until(|update| match update {
+                    Update::Error { .. } => true,
+                    Update::Status(status) => status.contains("receipt pending"),
+                    _ => false,
+                })
+                .await;
+            // The user's next action goes ahead.
+            client
+                .send(Action::New {
+                    cwd: directory.path().to_owned(),
+                    prompt: None,
+                })
+                .await;
+            client
+                .until(|update| match update {
+                    Update::Attached { session, .. } => session.id != id,
+                    Update::Error { .. } => true,
+                    _ => false,
+                })
+                .await;
+            let updates = client.stop().await;
+            assert_eq!(
+                errors(&updates),
+                [(OTHER_BRANCH_RUN, Some("hello"))],
+                "{state:?}"
+            );
             assert!(
                 !drain_seen(&mut seen)
                     .iter()
