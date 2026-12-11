@@ -38,12 +38,14 @@ pub(super) struct Context {
     jobs: AtomicU64,
 }
 
-/// Runs a connection with a slot for its current request, when tracing.
-pub(crate) async fn connection<T>(future: impl Future<Output = T>) -> T {
+/// Runs the connection `start` begins with a slot for its current request,
+/// when tracing. As with `quip_agent::perf`'s wrappers, starting the work
+/// here holds its future once, where taking the future would hold it twice.
+pub(crate) async fn connection<F: Future>(start: impl FnOnce() -> F) -> F::Output {
     if get().is_some() {
-        REQUEST.scope(RefCell::new(None), future).await
+        REQUEST.scope(RefCell::new(None), start()).await
     } else {
-        future.await
+        start().await
     }
 }
 
@@ -71,11 +73,11 @@ impl Caller {
         Self(handling())
     }
 
-    /// Runs `future` as the caller's work.
-    pub(crate) async fn scope<T>(self, future: impl Future<Output = T>) -> T {
+    /// Runs the work `start` begins as the caller's.
+    pub(crate) async fn scope<F: Future>(self, start: impl FnOnce() -> F) -> F::Output {
         match self.0 {
-            Some(context) => REQUEST.scope(RefCell::new(Some(context)), future).await,
-            None => future.await,
+            Some(context) => REQUEST.scope(RefCell::new(Some(context)), start()).await,
+            None => start().await,
         }
     }
 }

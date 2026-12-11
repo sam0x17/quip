@@ -439,7 +439,7 @@ async fn daemon_requests_count_the_record_bytes_of_the_jobs_they_wait_for() {
         })
         .await;
     // A connection of an untraced process runs as it did.
-    assert_eq!(connection(async { 7 }).await, 7);
+    assert_eq!(connection(|| async { 7 }).await, 7);
     Job::run(Some(Job::begin_with(trace)), || read(&store));
     trace.finish();
 
@@ -480,6 +480,33 @@ async fn daemon_requests_count_the_record_bytes_of_the_jobs_they_wait_for() {
     assert!(ipc.decode_us.is_some() && ipc.handle_us.is_some() && ipc.encode_us.is_some());
     assert_eq!(ipc.rtt_us, None);
     assert_eq!(written.last(), Some(&Record::End { dropped: 0 }));
+}
+
+/// A connection and a control request hold their work once, whether or
+/// not the process traces: `serve` wraps every connection's future.
+#[cfg(feature = "server")]
+#[test]
+fn daemon_scopes_hold_their_work_once() {
+    use std::{hint::black_box, mem::size_of_val};
+
+    async fn large() -> usize {
+        let buffer = black_box([1_u8; 10_240]);
+        tokio::task::yield_now().await;
+        buffer.iter().map(|byte| usize::from(*byte)).sum()
+    }
+    let work = size_of_val(&large());
+    for (scope, size) in [
+        ("connection", size_of_val(&daemon::connection(large))),
+        (
+            "caller",
+            size_of_val(&daemon::Caller::default().scope(large)),
+        ),
+    ] {
+        assert!(
+            size <= work + 256,
+            "{scope} takes {size} bytes for {work} bytes of work"
+        );
+    }
 }
 
 /// Names the directory of [`served_attach_helper`]'s daemon.

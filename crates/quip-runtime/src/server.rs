@@ -369,7 +369,7 @@ async fn serve_inner(
                             if !matches!(action.as_ref(), CompactionAction::Start(_)));
                     if !admission.is_open() && !may_drain {
                         let _ = control.reply.send(Err(protocol(ErrorCode::Busy, "daemon admission is closed for shutdown")));
-                    } else if let Some(supervisor) = &mut supervisor { control.caller.clone().scope(supervisor.handle(control)).await; }
+                    } else if let Some(supervisor) = &mut supervisor { control.caller.clone().scope(|| supervisor.handle(control)).await; }
                 },
                 Some(completion) = async { supervisor.as_mut().expect("enabled supervisor").next_completion().await },
                     if supervisor.as_ref().is_some_and(Supervisor::has_tasks) => {
@@ -405,7 +405,7 @@ async fn serve_inner(
                         },
                     };
                     clients.spawn(async move {
-                        let _ = crate::perf_trace::daemon::connection(connection(stream, services)).await;
+                        let _ = crate::perf_trace::daemon::connection(|| connection(stream, services)).await;
                     });
                 }
             }
