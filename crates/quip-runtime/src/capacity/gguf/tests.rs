@@ -678,18 +678,36 @@ fn blocks_sum_their_tensors_and_attention_blocks_hold_kv() {
         .tensor("blk.1.ssm_a", GgmlType::F32, &[4])
         .tensor("blk.2.attn_k.bias", GgmlType::F32, &[4])
         .tensor("blk.3.attn_k.weight", GgmlType::F16, &[8, 2])
-        .tensor("blk.4.attn_k.weight", GgmlType::F16, &[8])
         .tensor("blk.x.attn_k.weight", GgmlType::F16, &[8]);
     let layout = read(&file).unwrap();
     assert_eq!(layout.block_bytes, [64 + 32, 32 + 16, 16, 32]);
     // An `attn_k` tensor marks a block that holds KV cache; `attn_k_norm`
     // alone does not, and the prediction block blk.3 holds none.
     assert_eq!(layout.attention_blocks, [0, 2]);
-    // Tensors outside the declared blocks belong to no block.
-    assert_eq!(layout.output_bytes, 32 + 16 + 16);
+    assert_eq!(layout.mtp_bytes, 32);
+    // A tensor whose name has no block number belongs to no block.
+    assert_eq!(layout.output_bytes, 32 + 16);
     assert_eq!(
         layout.block_bytes.iter().sum::<u64>() + layout.output_bytes,
         layout.gpu_resident_bytes
+    );
+
+    // A block past the declared count is one llama.cpp's loader refuses,
+    // so the header is refused too, wherever its tensor is placed.
+    for name in ["blk.4.attn_k.weight", "blk.17.ffn_up.weight"] {
+        let past = file.clone().tensor(name, GgmlType::F16, &[8]);
+        let block = name.split('.').nth(1).unwrap();
+        assert_eq!(
+            invalid_message(read(&past)),
+            format!("tensor {name} is in block {block}, but the header declares 4 blocks")
+        );
+    }
+    let last = file
+        .clone()
+        .tensor("blk.3.ffn_up.weight", GgmlType::F16, &[8]);
+    assert_eq!(
+        read(&last).unwrap().block_bytes,
+        [64 + 32, 32 + 16, 16, 32 + 16]
     );
 
     // Without a block count no tensor belongs to a block.

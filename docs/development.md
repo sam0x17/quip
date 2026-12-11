@@ -2318,7 +2318,9 @@ whose tier pins a layer layout are also refused when a block's GPU-resident
 bytes, the blocks that hold KV cache or the output layer's bytes differ from
 it. The header read is bounded: at most 64 MiB, 65,536 tensors or blocks and
 4,096 metadata entries
-([capacity planning](linux-feasibility.md#capacity-planning)).
+([capacity planning](linux-feasibility.md#capacity-planning)). A header with a
+`blk.<n>.` tensor at or past its block count is refused as invalid, since
+llama.cpp's loader refuses such a file too.
 
 After the local engine steps and before the hardware measurement, setup
 lists the external models it found, as

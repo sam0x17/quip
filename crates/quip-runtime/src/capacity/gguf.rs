@@ -17,6 +17,11 @@
 //! without loading a model. A layout also sums the GPU-resident bytes of
 //! each block and of the output layer, and lists the blocks that hold KV
 //! cache: what a layer split across several GPUs places on each device.
+//! A `blk.<n>.` tensor at or past the header's block count is refused as an
+//! invalid header: llama.cpp's loader creates tensors for the declared
+//! blocks only and refuses a file with any other, so such a file never
+//! loads, and its bytes belong to no block, the output layer or the
+//! prediction blocks.
 
 use quip_models::catalog::LLAMA_CPP_CANDIDATE_REVISION;
 use std::{
@@ -414,6 +419,16 @@ impl GgufLayout {
             }
             expected_offset = pad(tensor.offset + tensor.bytes, alignment)
                 .ok_or_else(|| invalid(format!("tensor {} overflows its padding", tensor.name)))?;
+            let block = block_tensor(&tensor.name);
+            if let Some((index, _)) = block
+                && let Some(count) = block_count
+                && index >= count
+            {
+                return Err(invalid(format!(
+                    "tensor {} is in block {index}, but the header declares {count} blocks",
+                    tensor.name
+                )));
+            }
 
             layout.tensor_bytes += tensor.bytes;
             *layout.type_bytes.entry(tensor.ggml_type).or_default() += tensor.bytes;
@@ -422,8 +437,8 @@ impl GgufLayout {
                 continue;
             }
             layout.gpu_resident_bytes += tensor.bytes;
-            let block = block_tensor(&tensor.name)
-                .filter(|(block, _)| *block < layout.block_bytes.len() as u64);
+            // Without a block count no tensor belongs to a block.
+            let block = block.filter(|_| block_count.is_some());
             let Some((block, rest)) = block else {
                 layout.output_bytes += tensor.bytes;
                 continue;
