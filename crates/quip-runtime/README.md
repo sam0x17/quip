@@ -108,9 +108,10 @@ file. `load_agents`, `load_mcp` and `load_extensions`, which the permission
 checks, the agent policies and mail views, and the MCP and extension tools
 call, do it for their own tables. Given a `SettingsBaseline` in
 `ServeOptions`, the daemon's `LiveSettings` gives each run it prepares,
-including a child run, the saved custom prompt and skill settings, keeps the
-last valid values when the file is invalid, and reports both applied revisions
-in lifecycle inspections, which read the file on a blocking thread.
+including a child run, the saved custom prompt and skill settings, and
+`[security]` before each of the run's model requests and tool calls. It keeps
+the last valid values when the file is invalid, and reports both applied
+revisions in lifecycle inspections, which read the file on a blocking thread.
 
 Part of the [Quip workspace](https://github.com/sam0x17/quip). See the
 [development guide](https://github.com/sam0x17/quip/blob/main/docs/development.md)

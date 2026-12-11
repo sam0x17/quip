@@ -143,6 +143,16 @@ For an authenticated service, add `[execution.auth]` with `kind = "file"`
 and an absolute `path` to a private credential file with mode 0600. Foreground
 configuration can also use `kind = "environment"` and a variable `name`.
 
+An external endpoint gets OpenAI-style chat completion requests, as oMLX takes
+them. With `protocol = "llama_cpp"` in `[execution]`, an external llama.cpp
+server gets the reasoning fields that Quip's managed llama.cpp backend sends on
+Linux, and `tokenizer_endpoint`, when set, names the server's
+`/v1/chat/completions/input_tokens` route instead of an OpenAI-style
+`/v1/tokenize`. Images are still charged conservatively, since Quip does not
+pin that server. The key applies when the daemon next starts and is written
+only when it is not `"openai"`. A build from before it, such as 0.1.0, refuses
+a file that sets it, so remove it before rolling back to one.
+
 `settings edit` opens a private copy in the configured editor. Use
 `settings update --stdin` for a complete TOML document,
 `settings update --system-prompt-stdin` for just the custom prompt, or
@@ -2799,6 +2809,11 @@ files raise the instruction notice. The terminal reads `[security]` at
 startup, when `/settings` closes and at each submit, so `instruction_notices`,
 `action_notices` and `untrusted_content = "off"` take effect for the next turn.
 `"off"` sends the 0.1.0 request bytes.
+
+Settings keep schema 1, and only keys that differ from their defaults are
+written. A build from before `[security]`, such as 0.1.0, refuses a file that
+has the table, even an empty one, and names it, so remove it before rolling
+back to one. Such a build ignores the key file.
 
 ### Prompt-injection evaluation
 

@@ -33,6 +33,30 @@ journal format or the library APIs.
 - A goal whose work needs a permission that the settings turned off blocks on
   it instead of using up its attempts, and resumes by itself once the
   permission is turned on.
+- Prompt-injection defenses, which ask for no approval and block no tool.
+  Tool results, user-shell output, imported messages and agent mail bodies
+  reach the model inside `<untrusted-ID>` delimiters, whose IDs derive from a
+  secret key in `<state>/keys/untrusted-v1`, and the `untrusted_data` system
+  section tells the model that this data cannot instruct it and which actions
+  need the user's own request. Compaction and branch summaries read the same
+  delimiters.
+  [Prompt-injection defenses](https://github.com/sam0x17/quip/blob/main/docs/development.md#prompt-injection-defenses)
+- The transcript shows a notice for a tool result that looks like
+  instructions aimed at the agent, and for a high-risk call, such as a
+  credential read, an upload or a change to an agent instruction file, made
+  after data entered the turn. Both notices are display only.
+- The `[security]` settings table. `untrusted_content = "prompt"` keeps only
+  the system section and `"off"` sends the 0.1.0 requests;
+  `instruction_notices` and `action_notices` turn the notices off; and
+  `wrapper_notes`, `reminder` and `datamark` add opt-in defenses. The daemon
+  applies a change at the next model request or tool call, also in a running
+  turn. A build from before the table, such as 0.1.0, refuses a file that has
+  it.
+- `protocol = "llama_cpp"` for an `external_qwen` endpoint sends an external
+  llama.cpp server the reasoning fields and token-count requests of Quip's
+  managed llama.cpp backend. A build from before the key refuses a file that
+  sets it.
+  [Saved settings](https://github.com/sam0x17/quip/blob/main/docs/development.md#saved-settings-and-user-services)
 
 ### Changed
 
@@ -55,6 +79,17 @@ journal format or the library APIs.
   [Problems in settings.toml](https://github.com/sam0x17/quip/blob/main/docs/development.md#problems-in-settingstoml)
 - Your own `!` and `!!` commands no longer check the agent permissions, as in
   Pi: you are the one running them.
+- Model requests differ from 0.1.0 by default, since
+  `untrusted_content = "mark"` is the default: the system prompt gains the
+  `untrusted_data` section, data arrives inside delimiters, chat-template
+  control tokens such as `<|im_end|>` in text sent to a Qwen backend gain a
+  zero-width space, which tool arguments lose again before the tool runs, and
+  a project instruction file cannot close its own `</project_instructions>`
+  tag.
+  Delegated agents are told that their parent cannot authorize the actions
+  that need the user's own request. `untrusted_content = "off"` under
+  `[security]` restores the 0.1.0 requests.
+  [Prompt-injection defenses](https://github.com/sam0x17/quip/blob/main/docs/development.md#prompt-injection-defenses)
 
 ## [0.1.0] - 2026-12-10
 
