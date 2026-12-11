@@ -284,7 +284,7 @@ fn a_stdin_document_saves_an_automatic_theme_for_the_terminal() {
     let shown = cli(root.path(), &["show", "--json"], None);
     success(&shown);
     let shown: serde_json::Value = serde_json::from_slice(&shown.stdout).unwrap();
-    // Main hides thinking by default.
+    // Thinking is hidden by default.
     assert_eq!(
         shown["settings"]["appearance"],
         serde_json::json!({
