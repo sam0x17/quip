@@ -1,3 +1,4 @@
+use super::sessions::rebound;
 use super::*;
 use quip_runtime::chat_setup::ModelChoice;
 
@@ -141,12 +142,14 @@ async fn without_a_keepalive_a_host_that_stops_reading_loses_the_ephemeral_chat(
     // its creation makes it again, with a later creation time, which the
     // process recognises and lets go.
     let mut lost = false;
+    let mut disconnected = false;
     let mut answered = 0;
     while answered < 4 || !lost {
         let record = host.next().await;
         match record["type"].as_str() {
             Some("response") => answered += 1,
             Some("resync") if record["reason"] == "session_lost" => lost = true,
+            Some("connection_state") if record["state"] == "lost" => disconnected = true,
             _ => {}
         }
     }
@@ -159,6 +162,39 @@ async fn without_a_keepalive_a_host_that_stops_reading_loses_the_ephemeral_chat(
         .call_among_events(json!({"id": "ping", "type": "ping"}))
         .await;
     assert_eq!(data(&ping)["daemonPid"], std::process::id());
+
+    // A new chat binds the process again, and the event stream follows it.
+    let (response, mut records) = host
+        .call_among_events(json!({"id": "new", "type": "new_session"}))
+        .await;
+    let second = rebound(&response, &records, true);
+    assert_ne!(second, id);
+    let (state, more) = host
+        .call_among_events(json!({"id": "again", "type": "get_state"}))
+        .await;
+    assert_eq!(data(&state)["sessionId"], second.to_string());
+    records.extend(more);
+    let (rename, more) = host
+        .call_among_events(json!({"id": "rename", "type": "set_session_name", "name": "found"}))
+        .await;
+    data(&rename);
+    assert!(
+        more.iter()
+            .any(|record| record["type"] == "session_info_changed" && record["name"] == "found"),
+        "{more:?}"
+    );
+    records.extend(more);
+    for record in &records {
+        assert_ne!(record["reason"], "session_lost", "{record}");
+    }
+    if disconnected {
+        assert!(
+            records
+                .iter()
+                .any(|record| record["type"] == "connection_state" && record["state"] == "restored"),
+            "{records:?}"
+        );
+    }
 
     assert_eq!(host.close().await, RpcExit::InputClosed);
     daemon.stop().await;

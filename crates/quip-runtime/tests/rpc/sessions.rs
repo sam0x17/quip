@@ -14,7 +14,7 @@ async fn bound_to(fixture: &Fixture, session: SessionId) -> Host {
 /// Checks that a command that bound another chat wrote `resync {reason:
 /// "session_changed"}` and then `session_bound` before its response, and
 /// returns the chat it bound.
-fn rebound(response: &Value, before: &[Value], ephemeral: bool) -> SessionId {
+pub(crate) fn rebound(response: &Value, before: &[Value], ephemeral: bool) -> SessionId {
     let answer = data(response);
     assert_eq!(answer["cancelled"], false, "{response}");
     let id = answer["sessionId"].as_str().unwrap();
@@ -428,6 +428,108 @@ async fn switch_session_imports_a_file_once_and_binds_its_chat() {
     let message = failure(&response, "invalid_request");
     assert!(message.starts_with("File not found: "), "{message}");
     assert_eq!(state(&mut host).await, (imported, 2));
+    host.close().await;
+    daemon.stop().await;
+}
+
+/// The environment snapshots in the state directory.
+fn snapshots(fixture: &Fixture) -> Vec<String> {
+    let mut names: Vec<_> = fs::read_dir(fixture.paths.state.join("environments"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+/// A Claude Code transcript of one exchange recorded in `cwd`, named as
+/// Claude Code names a session's file.
+fn claude_transcript(cwd: &std::path::Path) -> (String, String) {
+    let session = "5b0e8c1e-0000-4000-8000-000000000000";
+    let messages = [
+        json!({"role": "user", "content": "List the files."}),
+        json!({"role": "assistant", "id": "msg_1", "model": "claude-test",
+            "content": [{"type": "text", "text": "There are two files."}]}),
+    ];
+    let mut lines = String::new();
+    for (index, message) in messages.iter().enumerate() {
+        let line = json!({
+            "type": message["role"],
+            "uuid": format!("00000000-0000-4000-8000-{:012}", index + 1),
+            "parentUuid": (index > 0).then(|| format!("00000000-0000-4000-8000-{index:012}")),
+            "sessionId": session,
+            "cwd": cwd.to_str().unwrap(),
+            "timestamp": format!("2026-12-01T10:0{index}:00.000Z"),
+            "message": message,
+        });
+        lines.push_str(&format!("{line}\n"));
+    }
+    (format!("{session}.jsonl"), lines)
+}
+
+#[tokio::test]
+async fn switch_session_imports_a_claude_transcript_once_with_the_snapshot_of_its_chat() {
+    let (_listener, endpoint) = listener().await;
+    let fixture = Fixture::new();
+    let (daemon, mut client) = fixture.start(&endpoint, None).await;
+    let session = fixture.session(&mut client, "native").await;
+    let mut host = bound_to(&fixture, session.id).await;
+    let (name, transcript) = claude_transcript(&fixture.cwd);
+    fs::write(fixture.cwd.join(&name), transcript).unwrap();
+    let before = snapshots(&fixture);
+
+    // A Claude Code transcript goes through the interchange importer, and
+    // its chat keeps the environment captured for it.
+    let (response, records) = host
+        .call_among_events(json!({"id": "import", "type": "switch_session", "sessionPath": name}))
+        .await;
+    let imported = rebound(&response, &records, false);
+    assert_ne!(imported, session.id);
+    assert_eq!(data(&response)["imported"], true);
+    let ServerResult::Session(chat) = ask(
+        &mut client,
+        ClientAction::GetSession {
+            session_id: imported,
+        },
+    )
+    .await
+    else {
+        panic!("expected the chat");
+    };
+    let environment = chat.environment.expect("an imported chat has a snapshot");
+    let after = snapshots(&fixture);
+    assert_eq!(after.len(), before.len() + 1, "{after:?}");
+    assert!(after.contains(&format!("{environment}.json")), "{after:?}");
+    let messages = call(&mut host, json!({"id": "messages", "type": "get_messages"})).await;
+    let messages = data(&messages)["messages"].to_string();
+    assert!(messages.contains("There are two files."), "{messages}");
+
+    call(
+        &mut host,
+        json!({"id": "back", "type": "switch_session", "sessionId": session.id.to_string()}),
+    )
+    .await;
+    // The same transcript again binds the chat its first import made, and
+    // the snapshot captured for the second import is removed.
+    let (response, records) = host
+        .call_among_events(json!({
+            "id": "again", "type": "switch_session",
+            "sessionPath": fixture.cwd.join(&name).to_str().unwrap()
+        }))
+        .await;
+    assert_eq!(rebound(&response, &records, false), imported);
+    assert_eq!(data(&response)["imported"], false);
+    assert_eq!(snapshots(&fixture), after);
+    let ServerResult::Sessions(chats) =
+        ask(&mut client, ClientAction::ListSessions { limit: 10 }).await
+    else {
+        panic!("expected chats");
+    };
+    let mut ids: Vec<_> = chats.iter().map(|chat| chat.id).collect();
+    ids.sort();
+    let mut expected = vec![session.id, imported];
+    expected.sort();
+    assert_eq!(ids, expected);
     host.close().await;
     daemon.stop().await;
 }
