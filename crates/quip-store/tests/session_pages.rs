@@ -261,3 +261,62 @@ fn a_rescan_finds_sessions_that_move_above_an_in_progress_cursor() {
         [store.get_session(middle.id).unwrap(), newest, oldest]
     );
 }
+
+/// A command line names a chat by its whole ID or by the start of it. The
+/// whole ID finds the chat even once it is deleted; the start of one finds
+/// the most recently updated chat left, one stored in the given directory
+/// before any other.
+#[test]
+fn a_reference_names_a_chat_by_its_id_or_the_start_of_it() {
+    let mut store = Store::in_memory().unwrap();
+    let id = |high: u128, low: u128| (high << 112) | low;
+    let older_here = create(&mut store, id(0xabc1, 1), 5, "/here");
+    let elsewhere = create(&mut store, id(0xabc2, 2), 9, "/elsewhere");
+    let here = create(&mut store, id(0xabc3, 3), 7, "/here");
+    fn found(store: &Store, reference: &str, cwd: &str) -> Option<SessionId> {
+        store
+            .resolve_session(reference, cwd)
+            .unwrap()
+            .map(|session| session.id)
+    }
+    assert_eq!(found(&store, "abc", "/here"), Some(here.id));
+    assert_eq!(found(&store, "abc", "/elsewhere"), Some(elsewhere.id));
+    assert_eq!(found(&store, "abc", "/nowhere"), Some(elsewhere.id));
+    assert_eq!(found(&store, "ABC1", "/elsewhere"), Some(older_here.id));
+    assert_eq!(found(&store, "abc30000-0", "/elsewhere"), Some(here.id));
+    assert_eq!(
+        found(&store, &elsewhere.id.to_string().to_uppercase(), "/here"),
+        Some(elsewhere.id)
+    );
+    // Nothing else can be the start of an ID.
+    for none in [
+        "",
+        "def",
+        "abc*",
+        "abc%",
+        "abc_",
+        "g",
+        " abc",
+        &"a".repeat(37),
+    ] {
+        assert_eq!(found(&store, none, "/here"), None, "{none:?}");
+    }
+
+    store
+        .execute(
+            &CommandRequest::new(Command::ArchiveSession {
+                session_id: here.id,
+                expected_revision: here.metadata_revision,
+            }),
+            10,
+        )
+        .unwrap();
+    assert_eq!(found(&store, "abc", "/here"), Some(older_here.id));
+    assert_eq!(found(&store, "abc3", "/here"), None);
+    let deleted = store
+        .resolve_session(&here.id.to_string(), "/elsewhere")
+        .unwrap()
+        .unwrap();
+    assert_eq!(deleted.id, here.id);
+    assert!(deleted.archived);
+}

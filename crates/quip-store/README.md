@@ -178,6 +178,12 @@ writes no binding and takes no schema step. A deleted chat can be copied too,
 as it can be exported: the copy is a new chat, and the deleted one stays as it
 is.
 
+`resolve_session` finds the chat a command line names by its ID or the start
+of it, ignoring case: the chat with that ID, deleted or not, else the most
+recently updated chat that is not deleted and whose ID starts with it, one
+stored in the given directory before any other. A reference with a character
+no ID has names none.
+
 `SetChatTools` saves a chat's tool flags (`ToolFlags`: Pi's `--tools`,
 `--exclude-tools`, `--no-tools`, `--no-builtin-tools` and `--no-mcp`) under
 the revision of its tool flag record, which starts at 0 and is separate from

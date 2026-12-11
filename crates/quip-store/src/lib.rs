@@ -334,6 +334,55 @@ impl Store {
         }
     }
 
+    /// The chat `reference` names, as a command line names a chat by its
+    /// ID: the chat whose ID it is, deleted or not, and otherwise the most
+    /// recently updated chat that is not deleted and whose ID starts with
+    /// it, a chat stored in `cwd` before any other. Case does not matter.
+    /// A reference that cannot be the start of an ID, such as an empty one
+    /// or one with a character no ID has, names none.
+    pub fn resolve_session(&self, reference: &str, cwd: &str) -> Result<Option<Session>> {
+        const ID_LENGTH: usize = 36;
+        let reference = reference.to_ascii_lowercase();
+        if reference.is_empty()
+            || reference.len() > ID_LENGTH
+            || !reference
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
+        {
+            return Ok(None);
+        }
+        let exact = self
+            .connection
+            .query_row(
+                "SELECT record FROM sessions WHERE id = ?1",
+                [&reference],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        // The pattern holds only hex digits and hyphens, so `*` is its one
+        // wildcard and the primary key's index serves the prefix.
+        let record = match exact {
+            Some(record) => Some(record),
+            None => self
+                .connection
+                .query_row(
+                    "SELECT record FROM sessions
+                     WHERE id GLOB ?1 AND archived = 0
+                     ORDER BY json_extract(record, '$.cwd') = ?2 DESC, updated_at DESC, id DESC
+                     LIMIT 1",
+                    params![format!("{reference}*"), cwd],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?,
+        };
+        record
+            .map(|record| {
+                check_record(&record)?;
+                Ok(serde_json::from_str(&record)?)
+            })
+            .transpose()
+    }
+
     /// Lists all run states in ascending UUID order, optionally within a session.
     /// The cursor is exclusive; UUID order does not guarantee chronological order.
     /// Pages are not a snapshot: concurrent inserts below the cursor may be omitted.

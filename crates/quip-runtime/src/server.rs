@@ -665,6 +665,14 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
             }
         } else if matches!(request.action, ClientAction::ListEphemeral) {
             ephemeral_chats.list().await
+        } else if let ClientAction::ResolveSession { reference, cwd } = request.action {
+            // Persistent chats only, even from a connection bound to an
+            // ephemeral chat.
+            durable
+                .call(move |store| store.resolve_session(&reference, &cwd))
+                .await
+                .map(ServerResult::SessionMatch)
+                .map_err(store_error)
         } else if let ClientAction::GetSessionCard { session_id } = request.action
             && let Some(chat) = ephemeral_chats.active(session_id).await
         {
@@ -1437,6 +1445,9 @@ fn dispatch(
         }
         ClientAction::GetChatTools { session_id } => {
             ServerResult::ChatTools(store.chat_tools(session_id)?)
+        }
+        ClientAction::ResolveSession { reference, cwd } => {
+            ServerResult::SessionMatch(store.resolve_session(&reference, &cwd)?)
         }
         ClientAction::GetBranch { branch_id } => ServerResult::Branch(store.get_branch(branch_id)?),
         ClientAction::ReadBranch {

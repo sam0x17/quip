@@ -97,7 +97,9 @@ as in Pi: an entry is an exact name, or a pattern in which `*` matches any run
 of characters. `ClientAction::GetChatTools` answers with a `ChatToolsState`:
 the chat's own `ToolFlagRecord`, whose revision `SetChatTools` expects, and the
 saved flags of each ancestor, the parent first and `None` for one without a
-selection.
+selection. `ClientAction::ResolveSession` names a persistent chat by its ID or
+the start of it, as a command line does, and answers with
+`ServerResult::SessionMatch`, `None` when no chat matches.
 
 `Session::binding` records the revision, time and source of a chat's
 environment snapshot. After Pi's "Continue in", it also holds a `cwd_override`

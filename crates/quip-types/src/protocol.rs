@@ -687,6 +687,16 @@ pub enum ClientAction {
     GetChatTools {
         session_id: SessionId,
     },
+    /// The persistent chat a command line names by its ID or the start of
+    /// it, as `--session` and `--fork` do: the chat with this ID, deleted or
+    /// not, else the most recently updated chat that is not deleted and
+    /// whose ID starts with it, one stored in `cwd` first. Case does not
+    /// matter. An ephemeral chat is never found, also from a connection
+    /// bound to one. A journal read that a daemon without a model answers.
+    ResolveSession {
+        reference: String,
+        cwd: String,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -796,6 +806,8 @@ pub enum ServerResult {
     EnvironmentList(EnvironmentPage),
     // cli-flags
     ChatTools(ChatToolsState),
+    /// The chat a [`ClientAction::ResolveSession`] reference names, if any.
+    SessionMatch(Option<Session>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]

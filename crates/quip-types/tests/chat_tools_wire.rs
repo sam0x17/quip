@@ -186,3 +186,28 @@ fn a_chats_tool_state_names_its_record_and_each_ancestor() {
         ServerResult::ChatTools(read) if read == state
     ));
 }
+
+/// A command line's chat reference is a request with a result of its own:
+/// the chat it names, or `null` when it names none.
+#[test]
+fn a_chat_reference_resolves_to_a_chat_or_none() {
+    let action = serde_json::to_value(ClientAction::ResolveSession {
+        reference: "3f2a".into(),
+        cwd: "/project".into(),
+    })
+    .unwrap();
+    assert_eq!(
+        action,
+        json!({"type": "resolve_session", "data": {"reference": "3f2a", "cwd": "/project"}})
+    );
+    assert!(matches!(
+        serde_json::from_value::<ClientAction>(action).unwrap(),
+        ClientAction::ResolveSession { reference, cwd } if reference == "3f2a" && cwd == "/project"
+    ));
+    let none = serde_json::to_value(ServerResult::SessionMatch(None)).unwrap();
+    assert_eq!(none, json!({"type": "session_match", "data": null}));
+    assert!(matches!(
+        serde_json::from_value::<ServerResult>(none).unwrap(),
+        ServerResult::SessionMatch(None)
+    ));
+}

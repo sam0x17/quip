@@ -76,7 +76,9 @@ model uses. A daemon without an inference backend returns an empty catalog.
 `SetChatTools` expects, and the selections of the ancestors that cap it. It is
 a journal read, like `GetSession`: a daemon without an inference backend
 answers it, and a connection bound to an ephemeral chat reads that chat's
-journal.
+journal. `ResolveSession` finds the chat that `--session` or `--fork` names by
+its ID or the start of it. It always reads the persistent journal, so an
+ephemeral chat is never found, also from a connection bound to one.
 
 Clients resolve model flags with `model_select`, a port of Pi 1.8's
 `resolveCliModel` over the daemon's catalog: an exact id without case, then a
