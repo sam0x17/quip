@@ -1969,31 +1969,32 @@ over the chat's providers, with Pi's search, keys and status suffixes:
 `✓ env: ANTHROPIC_API_KEY` for a key from the shell, `✓ configured` for one
 from settings, a helper or a Codex provider, `• not configured`, `• off in
 settings`, or a short reason Quip can't use it, such as `• ChatGPT login
-can't be used by Quip`. When the two providers authenticate
-differently, each row carries Pi's tag: `[API key]`, `[account]` for a
-helper, `ant` profile or Codex auth command, or `[subscription]`. Enter opens
-the provider's panel, Pi's dialog for a provider configured outside it: the
-status, then, once its first check finishes, `quip provider show`'s fields
-and `quip provider check`'s lines, and the full reason for an unusable
-provider. Opening a panel for the first time in a chat checks the provider;
-Enter rechecks. A provider that is off in settings is not checked until
-Enter, which its panel offers as "check anyway", since the check runs its
-credential command and sends a request. The daemon drops the chat's cached resolution, resolves the
-provider again from the chat's environment snapshot and directory, and runs
+can't be used by Quip`. When the two providers authenticate differently,
+each row carries Pi's tag: `[API key]`, `[account]` for a helper, `ant`
+profile or Codex auth command, or `[subscription]` for a Claude
+subscription, a ChatGPT login or a Codex provider that needs Codex's own
+login. Enter opens the provider's panel, Pi's dialog for a provider
+configured outside it: the status, then, once its first check finishes,
+`quip provider show`'s fields and `quip provider check`'s lines, and the
+full reason for an unusable provider. Opening a panel for the first time in
+a chat checks the provider; Enter rechecks. A provider that is off in
+settings is not checked until Enter, which its panel offers as "check
+anyway", since the check runs its credential command and sends a request.
+The daemon drops the chat's cached resolution, resolves the provider again
+from the chat's environment snapshot and directory, and runs
 `claude --version` and `claude auth status --json`, or `codex --version`,
 `codex debug models --bundled` and `codex login status`, plus the free
-reachability request, with any credential command run through the
-daemon's credential cache, so the check probes with the value the chat
-sends. The daemon
-keeps the login answer for the chat until its next Recheck: when Quip found
-no credential it can use, the chat's rows, `/model` and a blocked turn then
-give the narrower reason, such as `codex.chatgpt` for a ChatGPT login, and
-the selector shows it. Escape goes
-back to the selector. `/login claude` or `/login codex` opens that panel,
-and Escape then closes it, as Pi's does; any other argument starts the
-search. Quip never signs in, and the panel
-shows labels, never a credential. An older daemon refuses the check and the
-panel says to run `quip restart`. `/logout` says, as Pi does with nothing
+reachability request, with any credential command run through the daemon's
+credential cache, so the check probes with the value the chat sends. The
+daemon keeps the login answer for the chat until its next Recheck: when
+Quip found no credential it can use, the chat's rows, `/model` and a
+blocked turn then give the narrower reason, such as `codex.chatgpt` for a
+ChatGPT login, and the selector shows it. Escape goes back to the selector
+the panel was opened from. `/login claude` or `/login codex` opens that
+panel directly, and Escape then closes it, as Pi's does; any other argument
+starts the search. Quip never signs in, and the panel shows labels, never a
+credential. An older daemon refuses the check and the panel says to run
+`quip restart`. `/logout` says, as Pi does with nothing
 stored, that there are no stored credentials to remove, and points to
 `claude auth logout` and `codex logout`. `/changelog` shows the
 installed version and source revision with a link to the commit history.
