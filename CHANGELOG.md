@@ -181,6 +181,12 @@ journal format or the library APIs.
   should stay stopped, and continue only chats whose images may reach the
   model.
 
+### Removed
+
+- The `/qwen-settings` alias of `/settings`, and the other `-settings` alias,
+  which opened `/appearance` in 0.1.0. Both now say `Unknown command`. Use
+  `/settings`, which also holds the rows that save at once, or `/appearance`.
+
 ### Fixed
 
 - At the shipped 32,768-token context with the Lightpanda browser on, a long
