@@ -848,8 +848,9 @@ flag, and after `--` the arguments are the prompt. A `--tools` list that mixes
 names with `+name` or `-name` entries, or puts a `*` in such an entry, prints
 `Error: --tools: tool names cannot be mixed with +name or -name entries` (or
 `Error: -t: ...` after `-t`) in red on stderr and exits 1 before any chat
-opens or the terminal changes, in every mode. Every list is checked, also one
-that a later list would replace, and these errors and the `--thinking`
+opens or the terminal changes, in every mode, and instead of the help or the
+version when `--help` or `--version` is given too. Every list is checked, also
+one that a later list would replace, and these errors and the `--thinking`
 warnings print in the order of the command line. Unknown tool names are
 accepted and match nothing.
 

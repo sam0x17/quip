@@ -516,8 +516,22 @@ fn install_tls_provider() {
 }
 
 fn launch() -> Result<(), Box<dyn std::error::Error>> {
-    let arguments =
-        Arguments::parse_from(argv::normalize(std::env::args_os(), Arguments::command()));
+    let argv = argv::normalize(std::env::args_os(), Arguments::command());
+    let arguments = match Arguments::try_parse_from(&argv) {
+        Ok(arguments) => arguments,
+        Err(error) => {
+            // The chat flags are checked before the help or the version is
+            // printed, and an error among them exits 1 instead.
+            if matches!(
+                error.kind(),
+                clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion
+            ) && let Some(flag_diagnostics) = diagnostics_beside_help(&argv)
+            {
+                diagnostics::report(flag_diagnostics)?;
+            }
+            error.exit()
+        }
+    };
     #[cfg(target_os = "macos")]
     if let Some(Action::ClipboardRead { name }) = &arguments.command {
         quip_tui::write_macos_clipboard(name.as_deref())?;
@@ -551,6 +565,42 @@ fn launch() -> Result<(), Box<dyn std::error::Error>> {
         .enable_all()
         .build()?
         .block_on(run(arguments))
+}
+
+/// The chat flag diagnostics of a chat command line that asks for help or
+/// the version, which clap answers as soon as it reads `--help` or
+/// `--version`. The command line is read again with those as plain
+/// switches, so every chat flag is checked wherever it stands. A command
+/// line for another command, or one that still does not parse, has none.
+fn diagnostics_beside_help(argv: &[std::ffi::OsString]) -> Option<Vec<chat_setup::Diagnostic>> {
+    use clap::{Arg, ArgAction, FromArgMatches};
+    let plain = |command: clap::Command| {
+        command
+            .disable_help_flag(true)
+            .disable_version_flag(true)
+            .arg(
+                Arg::new("plain_help")
+                    .short('h')
+                    .long("help")
+                    .action(ArgAction::SetTrue),
+            )
+            .arg(
+                Arg::new("plain_version")
+                    .short('V')
+                    .long("version")
+                    .action(ArgAction::SetTrue),
+            )
+    };
+    let command = plain(Arguments::command())
+        .mut_subcommand("resume", plain)
+        .mut_subcommand("continue", plain);
+    let mut matches = command.try_get_matches_from(argv).ok()?;
+    let arguments = Arguments::from_arg_matches_mut(&mut matches).ok()?;
+    matches!(
+        arguments.command,
+        None | Some(Action::Resume { .. } | Action::Continue { .. })
+    )
+    .then(|| arguments.chat_flags().setup().1)
 }
 
 async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {

@@ -342,6 +342,24 @@ fn a_refused_tool_list_exits_1_before_the_daemon_is_asked() {
             "Error: -t: tool names cannot be mixed with +name or -name entries\n\
              Warning: Invalid thinking level \"bogus\". Valid values: off, minimal, low, medium, high, xhigh, max\n",
         ),
+        // The flags are checked before the help or the version is printed,
+        // wherever they stand.
+        (
+            &["--tools", "read,+grep", "--help"],
+            "Error: --tools: tool names cannot be mixed with +name or -name entries\n",
+        ),
+        (
+            &["-h", "-t", "read,+grep"],
+            "Error: -t: tool names cannot be mixed with +name or -name entries\n",
+        ),
+        (
+            &["resume", "--help", "--tools", "read,+grep"],
+            "Error: --tools: tool names cannot be mixed with +name or -name entries\n",
+        ),
+        (
+            &["--version", "-t", "+gr*p"],
+            "Error: -t: +name and -name entries take exact tool names, not patterns: +gr*p\n",
+        ),
     ] {
         let fixture = Fixture::new();
         let output = fixture.base_command().args(arguments).output().unwrap();
@@ -358,6 +376,33 @@ fn a_refused_tool_list_exits_1_before_the_daemon_is_asked() {
             "{arguments:?}"
         );
     }
+}
+
+/// Valid chat flags leave the help as it is, and their warnings come
+/// before it.
+#[test]
+fn the_help_follows_the_flags_warnings() {
+    let fixture = Fixture::new();
+    let output = fixture
+        .base_command()
+        .args(["--tools", "read", "--help"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    let help = String::from_utf8(output.stdout).unwrap();
+    assert!(help.contains("--exclude-tools <TOOLS>"), "{help}");
+    let output = fixture
+        .base_command()
+        .args(["--help", "--thinking", "bogus"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        String::from_utf8(output.stderr).unwrap(),
+        "Warning: Invalid thinking level \"bogus\". Valid values: off, minimal, low, medium, high, xhigh, max\n"
+    );
+    assert_eq!(String::from_utf8(output.stdout).unwrap(), help);
 }
 
 /// After `--`, a short tool flag is the prompt, and the chat keeps its
