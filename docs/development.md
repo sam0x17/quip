@@ -1088,20 +1088,20 @@ legacy project directory's `mcp.json`, and the daemon starts one only while a
 server takes the place of the global server of the same name in that chat,
 under the same full-access rule, and its tools keep the server's name; while
 the project server is pending, the global one serves. Before each model request
-the daemon scans the chat's folder again: a server whose definition,
-executable or referenced project files changed since the decision leaves that
-request's tools, its connection closes, and nothing starts it again until a
-new decision covers it. Before each call the daemon reads the saved decisions
-again, so a decision saved elsewhere, such as by another terminal or the CLI,
-refuses the next call with `MCP tool configuration changed or access was
-disabled.` and drops the tool from the next request. Each start checks the
-executable and the referenced files against the decision once more. The
-`/mcp` manager still lists global servers only. `quip mcp status` also lists
-the project servers found in the folders of chats with MCP servers in use,
-each with `"source": "project"` and its `project_root`, enabled while a
+the daemon scans the chat's folder again: a server whose definition, executable
+or referenced project files changed since the decision leaves that request's
+tools, its connection closes, and nothing starts it again until a new decision
+covers it. A file saved again with the same bytes, as a checkout or a build may
+do, has not changed, and the server keeps running. Before each call the daemon
+reads the saved decisions again, so a decision saved elsewhere, such as by
+another terminal or the CLI, refuses the next call with `MCP tool configuration
+changed or access was disabled.` and drops the tool from the next request. Each
+start checks the executable and the referenced files against the decision once
+more. The `/mcp` manager still lists global servers only. `quip mcp status`
+also lists the project servers found in the folders of chats with MCP servers
+in use, each with `"source": "project"` and its `project_root`, enabled while a
 decision admits it for one of those chats. `quip mcp status notes` prints a
-list of every row named `notes`: the global server's and each project
-folder's.
+list of every row named `notes`: the global server's and each project folder's.
 
 The local protocol has a per-chat MCP request, which the `/mcp` manager sends.
 Each answer is the chat's view after the request:

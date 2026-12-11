@@ -46,6 +46,14 @@ fn edit_server(folder: &Path) {
     fs::rename(edited, folder.join("server.sh")).unwrap();
 }
 
+/// Saves the server script again as a new file with the same bytes, as a
+/// checkout or a build might.
+fn resave_server(folder: &Path) {
+    let saved = folder.join("server.sh.saved");
+    fs::write(&saved, PROJECT_SERVER).unwrap();
+    fs::rename(saved, folder.join("server.sh")).unwrap();
+}
+
 fn lines(path: &Path) -> Vec<String> {
     fs::read_to_string(path)
         .unwrap_or_default()
@@ -319,6 +327,34 @@ async fn an_edited_server_stops_until_it_is_trusted_again() {
     let pids = super::mcp::pids(&fixture);
     assert_eq!(pids.len(), 2);
     assert_ne!(pids[1], first);
+    daemon.stop().await;
+}
+
+/// A decision binds the server's files by path and content, so a file
+/// saved again with the same bytes keeps the running server.
+#[tokio::test]
+async fn a_server_saved_again_with_the_same_bytes_keeps_running() {
+    let fixture = Fixture::new();
+    write_project(&fixture.cwd);
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let session = project_chat(&fixture, &mut client, &fixture.cwd).await;
+    let view = trust_view(&mut client, session.id).await;
+    choose(&mut client, &view, ProjectTrustChoice::Trust).await;
+    assert!(model_saw(
+        &call_notes(&listener, &mut client, &session).await,
+        PROJECT
+    ));
+    let [first] = super::mcp::pids(&fixture).try_into().unwrap();
+
+    resave_server(&fixture.cwd);
+    assert!(model_saw(
+        &call_notes(&listener, &mut client, &session).await,
+        PROJECT
+    ));
+    assert_eq!(lines(&fixture.cwd.join("project-calls")), ["call", "call"]);
+    assert_eq!(super::mcp::pids(&fixture), std::slice::from_ref(&first));
+    assert!(super::mcp::alive(&first));
     daemon.stop().await;
 }
 

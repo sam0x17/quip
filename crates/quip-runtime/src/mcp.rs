@@ -201,6 +201,44 @@ fn admitted_servers(scanned: &Scanned, evaluation: &Evaluation) -> BTreeMap<Stri
         .collect()
 }
 
+/// Whether two endpoints start the same server. The files a stdio launch
+/// verifies count by path, size and content, not by their status, so a file
+/// touched, linked again or saved again with the same bytes keeps the
+/// session; a spawn reads a file whose status changed again.
+fn same_endpoint(left: &McpEndpoint, right: &McpEndpoint) -> bool {
+    match (left, right) {
+        (
+            McpEndpoint::Stdio {
+                executable,
+                args,
+                cwd,
+                environment,
+                verify,
+            },
+            McpEndpoint::Stdio {
+                executable: other_executable,
+                args: other_args,
+                cwd: other_cwd,
+                environment: other_environment,
+                verify: other_verify,
+            },
+        ) => {
+            executable == other_executable
+                && args == other_args
+                && cwd == other_cwd
+                && environment == other_environment
+                && verify.len() == other_verify.len()
+                && verify.iter().zip(other_verify).all(|(file, other)| {
+                    file.path == other.path
+                        && file.identity.path == other.identity.path
+                        && file.identity.size == other.identity.size
+                        && file.identity.sha256 == other.identity.sha256
+                })
+        }
+        _ => left == right,
+    }
+}
+
 /// The project MCP servers a decision admits for the chat now, from its
 /// latest scan; none without one.
 fn admitted_now(trust: &ProjectTrust, chat: &Chat) -> BTreeMap<String, ProjectServer> {
@@ -1205,7 +1243,8 @@ impl McpServers {
                     admitted
                         .and_then(|servers| servers.get(name))
                         .is_some_and(|server| {
-                            server.key == entry.config && server.endpoint == entry.endpoint
+                            server.key == entry.config
+                                && same_endpoint(&server.endpoint, &entry.endpoint)
                         });
                 let close = !still_admitted || (!turn_running && (!alive || idle(entry.last_used)));
                 let connected = !close && alive;
@@ -1718,10 +1757,9 @@ impl TurnTools {
             _ = cancellation.cancelled() => return Ok(Vec::new()),
             open = slot.open.lock() => open,
         };
-        if !open
-            .as_ref()
-            .is_some_and(|entry| entry.config == *config && entry.endpoint == endpoint)
-        {
+        if !open.as_ref().is_some_and(|entry| {
+            entry.config == *config && same_endpoint(&entry.endpoint, &endpoint)
+        }) {
             if let Some(previous) = open.take() {
                 slot.clear();
                 tokio::task::spawn_blocking(move || drop(previous))
@@ -1876,7 +1914,8 @@ impl TurnTools {
             .and_then(|entry| entry.resolved())
             .is_some_and(|resolved| {
                 resolved.entry_digest == key.entry_digest
-                    && matches!(&resolved.launch, ProjectLaunch::Mcp(live) if live == endpoint)
+                    && matches!(&resolved.launch,
+                        ProjectLaunch::Mcp(live) if same_endpoint(live, endpoint))
             });
         self.allowed()
             && scanned_now
