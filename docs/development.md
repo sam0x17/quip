@@ -1806,11 +1806,19 @@ a fresh one (`ThreadUse::Replaced` says why). Without a key, with
 Over the cap, the least recently used idle session goes first, then the oldest
 held one; a parked session unused for `idle_ttl` (10 min) is released, and
 once nothing lives the connection closes after `connection_idle` (60 s), by a
-background task holding only a weak reference to the pipe. Releasing a thread
-interrupts its open turn, waits at most `cancel_wait` (2 s) for the turn to
-end, then unsubscribes and deletes the lease; a turn that didn't end, or a
-connection that failed, keeps the lease. A cancel or a dropped stream releases
-the thread. Every daemon request has `rpc_watchdog` (10 s), after which the
+background task holding only a weak reference to the pipe; a sweep counts as a
+step, so a connection opened only to sweep closes the same way. A response
+holding an output item of a type Quip doesn't replay, such as `compaction`, is
+never parked. Releasing a thread interrupts its open turn, waits at most
+`cancel_wait` (2 s) for the turn to end, then unsubscribes and deletes the
+lease. Only Codex's `thread not found`, `invalid thread id` and `no active
+turn to interrupt` refusals (-32600) and `notLoaded` mean nothing is left to
+release; a request refused as overloaded (-32001) is sent again up to three
+more times, 250 ms apart with jitter, and a turn that didn't end, any other
+refusal or a connection that failed keeps the lease. A turn the thread
+reported with `turn/started` goes in the lease before the release, even when
+`turn/start`'s answer never came. A cancel or a dropped stream releases the
+thread. Every daemon request has `rpc_watchdog` (10 s), after which the
 connection is closed at once, and the stream fails a step whose events stop
 for `stream_idle` (the direct path's 300 s). Leases are owner-only JSON files
 in `$QUIP_STATE/codex-pipe/leases/` (mode 0700) naming the home's key, the
@@ -1819,8 +1827,8 @@ an exclusive `flock` on its own file in `leases/owners/`, so a lease whose
 owner's lock can be taken belongs to a dead Quip. On every new connection,
 before any step uses it, the sweep sends `turn/interrupt` for the lease's
 turn and `thread/unsubscribe` for each lease of this home that a dead owner
-left or that this pipe kept from an earlier connection, and deletes it; Codex
-errors for unknown threads count as done. `CodexPipe::sweep` runs it on
+left or that this pipe kept from an earlier connection, and deletes it, with
+the release's rules for refusals and retries. `CodexPipe::sweep` runs it on
 demand and `has_leftovers` checks for leftovers without creating anything.
 
 Its tests (`crates/quip-models/tests/codex_pipe.rs` for steps,
@@ -1836,16 +1844,19 @@ them), a custom provider with its retries on, an impure catalog or one
 without the thread's model, input on `turn/start`. It counts the answers to
 held calls and the calls Codex would execute itself, which it answers itself
 and then samples again, as Codex does; it queues items injected during a
-turn, reports every item it records on a turn, and unloads a thread once
-nobody subscribes and no turn runs, on unsubscribe, at turn end or when its
-subscriber disconnects, while a busy thread stays loaded. It plays scripted
+turn, reports every item it records on a turn, refuses `turn/interrupt` with
+0.175's -32600 messages for a thread that isn't loaded, no active turn or
+another active turn, and unloads a thread once nobody subscribes and no turn
+runs, on unsubscribe, at turn end or when its subscriber disconnects, while a
+busy thread stays loaded. It plays scripted
 responses (`text`, `reasoning`, `tool_calls`, `codex_tool`,
 `undeclared_tool`, `mixed_undeclared_tool`, `follow_up`, `follow_up_retry`,
 `upstream_unauthorized`, `config_error`, `thread_start_drift`,
 `mcp_startup_status`, `mcp_startup_late`, `mcp_startup_after_turn`,
 `no_echoes`, `slow_inject`, `unresponsive_turn_start`, `stall`, `silent`,
-`slow_interrupt`) instead of calling an upstream, and closes every connection
-on `drop`. The crash test runs this test binary's ignored `crash_child` as a
+`slow_interrupt`, `overloaded_interrupt`, `overloaded_unsubscribe`,
+`turn_start_answer_lost`, `unknown_item`) instead of calling an upstream, and
+closes every connection on `drop`. The crash test runs this test binary's ignored `crash_child` as a
 child process, kills it with `SIGKILL` while it holds a held session thread
 and an unleased idle thread, and checks that the idle thread unloaded with
 the connection and that a new pipe's sweep releases the busy one. The error

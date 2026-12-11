@@ -16,15 +16,14 @@
 //! [`LiveThread`] owns a thread while Quip holds it: its connection, its
 //! event route and its lease. Releasing it (CP §14.1) interrupts its open
 //! turn and waits, at most [`PipeOptions::cancel_wait`], for the turn to
-//! end, then unsubscribes and deletes the lease. A turn that doesn't end in
-//! time, an interrupt or unsubscribe the daemon refuses, or a connection
-//! that fails meanwhile, keeps the lease for the sweep. A turn the thread
-//! reported started goes in the lease first, even when `turn/start`'s
-//! answer never came (CP §8.1). Only Codex's
-//! refusals for a thread it doesn't have or a turn that isn't running mean
-//! there is nothing to release; one refused as overloaded is sent again, at
-//! most [`OVERLOAD_RETRIES`] more times (CP §11.1). Dropping a `LiveThread`
-//! releases it in the background.
+//! end, then unsubscribes and deletes the lease. A turn the thread reported
+//! started goes in the lease first, even when `turn/start`'s answer never
+//! came (CP §8.1). Only Codex's refusals for a thread it doesn't have or a
+//! turn that isn't running mean there is nothing to release; a request
+//! refused as overloaded is sent again, at most [`OVERLOAD_RETRIES`] more
+//! times (CP §11.1). A turn that doesn't end in time, any other refusal,
+//! or a connection that fails meanwhile, keeps the lease for the sweep.
+//! Dropping a `LiveThread` releases it in the background.
 
 use super::{
     lease::Lease,
