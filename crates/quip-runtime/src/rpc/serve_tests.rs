@@ -29,7 +29,7 @@ async fn shared(fixture: &Fixture, stdout: DuplexStream) -> Arc<Shared> {
         response_bytes: 1024,
         ..OutputLimits::default()
     };
-    let (output, _writer) = Output::start(stdout, b"{\"type\":\"rpc_ready\"}".to_vec(), limits);
+    let (output, _writer) = Output::start(stdout, b"{\"type\":\"rpc_ready\"}".to_vec(), limits, 0);
     Arc::new(Shared {
         pool,
         requests: Arc::default(),

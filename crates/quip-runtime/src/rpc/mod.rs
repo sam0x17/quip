@@ -287,7 +287,7 @@ pub async fn serve_rpc(
     let first = serde_json::to_vec(&ready).expect("rpc_ready serializes");
     let pool = Pool::new(paths.clone(), tuning, binding, control);
     let keepalive = pool.keep_alive();
-    let (output, writer) = Output::start(stdout, first, OutputLimits::default());
+    let (output, writer) = Output::start(stdout, first, OutputLimits::default(), cursor);
     let shared = Arc::new(Shared {
         pool,
         requests: Arc::default(),

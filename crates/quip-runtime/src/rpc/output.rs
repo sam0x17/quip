@@ -7,12 +7,22 @@
 //! budget may still enter an empty queue. A response larger than the record
 //! limit is replaced by a `too_large` failure. When stdout fails, as when the
 //! host closed it, the writer stops and the process detaches.
+//!
+//! The event stream follows each page of event records with a cursor marker,
+//! which takes no room. When the writer reaches a marker, every event record
+//! up to that journal cursor is written, and it publishes the cursor. A
+//! response that waits for the events its command caused queues only once
+//! the published cursor reaches them, or after [`OutputLimits::barrier`],
+//! when it is written with `eventsPending`.
 
-use quip_types::rpc::{
-    MAX_RPC_OUTPUT_RECORD_BYTES, RPC_EVENT_QUEUE_BYTES, RPC_EVENT_QUEUE_RECORDS,
-    RPC_RESPONSE_QUEUE_BYTES, RpcError, RpcErrorCode, RpcResponse,
+use quip_types::{
+    EventSequence,
+    rpc::{
+        MAX_RPC_OUTPUT_RECORD_BYTES, RPC_BARRIER_TIMEOUT, RPC_EVENT_QUEUE_BYTES,
+        RPC_EVENT_QUEUE_RECORDS, RPC_RESPONSE_QUEUE_BYTES, RpcError, RpcErrorCode, RpcResponse,
+    },
 };
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncWrite, AsyncWriteExt},
     sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch},
@@ -26,6 +36,8 @@ pub(crate) struct OutputLimits {
     pub response_bytes: usize,
     pub event_records: usize,
     pub event_bytes: usize,
+    /// How long a response waits for the event records it follows.
+    pub barrier: Duration,
 }
 
 impl Default for OutputLimits {
@@ -35,14 +47,18 @@ impl Default for OutputLimits {
             response_bytes: RPC_RESPONSE_QUEUE_BYTES,
             event_records: RPC_EVENT_QUEUE_RECORDS,
             event_bytes: RPC_EVENT_QUEUE_BYTES,
+            barrier: RPC_BARRIER_TIMEOUT,
         }
     }
 }
 
-/// A serialized record and the queue room it holds until it is written.
+/// A serialized record and the queue room it holds until it is written, or a
+/// cursor marker, which has no line and holds no room.
 struct Record {
     line: Vec<u8>,
     _room: Vec<OwnedSemaphorePermit>,
+    /// For a marker, the journal cursor every event record before it reaches.
+    cursor: Option<EventSequence>,
 }
 
 /// A budget of serialized bytes in which one record larger than the whole
@@ -84,6 +100,8 @@ struct Shared {
     event_slots: Budget,
     event_room: Budget,
     closed: watch::Receiver<bool>,
+    /// The journal cursor of the last marker the writer reached.
+    written: watch::Receiver<EventSequence>,
 }
 
 /// The writer task, which ends once every [`Output`] is dropped and the
@@ -106,17 +124,24 @@ impl Writer {
 
 impl Output {
     /// Starts the writer. `first`, a record's JSON text, is written before
-    /// anything else, as `rpc_ready` must be.
+    /// anything else, as `rpc_ready` must be. `cursor` is the journal cursor
+    /// the event stream starts from, which counts as written.
     pub fn start(
         writer: impl AsyncWrite + Unpin + Send + 'static,
         mut first: Vec<u8>,
         limits: OutputLimits,
+        cursor: EventSequence,
     ) -> (Self, Writer) {
         first.push(b'\n');
         let (responses, response_queue) = mpsc::unbounded_channel();
         let (events, event_queue) = mpsc::unbounded_channel();
         let (closing, closed) = watch::channel(false);
-        let task = tokio::spawn(write(writer, first, response_queue, event_queue, closing));
+        let (marking, written) = watch::channel(cursor);
+        let queues = Queues {
+            responses: response_queue,
+            events: event_queue,
+        };
+        let task = tokio::spawn(write(writer, first, queues, closing, marking));
         let output = Self {
             shared: Arc::new(Shared {
                 limits,
@@ -126,6 +151,7 @@ impl Output {
                 event_slots: Budget::new(limits.event_records),
                 event_room: Budget::new(limits.event_bytes),
                 closed,
+                written,
             }),
         };
         (output, Writer(task))
@@ -134,6 +160,32 @@ impl Output {
     /// Queues a response, waiting for room. `raw` is the JSON text of its
     /// `data`, for results too deep to build as a value.
     pub async fn respond(&self, response: RpcResponse, raw: Option<String>) {
+        self.respond_after(response, raw, None).await;
+    }
+
+    /// Queues a response as [`Output::respond`] does, once every event
+    /// record up to journal cursor `through` is written, so the host reads
+    /// the events a command caused before its answer. After
+    /// [`OutputLimits::barrier`] the response is queued anyway, with
+    /// `eventsPending`.
+    pub async fn respond_after(
+        &self,
+        mut response: RpcResponse,
+        raw: Option<String>,
+        through: Option<EventSequence>,
+    ) {
+        if let Some(through) = through {
+            let mut written = self.shared.written.clone();
+            let reached = tokio::time::timeout(
+                self.shared.limits.barrier,
+                written.wait_for(|written| *written >= through),
+            )
+            .await
+            .is_ok_and(|reached| reached.is_ok());
+            // A writer that stopped never reaches the cursor; the response is
+            // dropped with the rest of the output.
+            response.events_pending = !reached;
+        }
         let mut line = serialize(&response, raw.as_deref());
         if line.len() > self.shared.limits.max_record {
             let failure = RpcResponse::failure(
@@ -154,6 +206,7 @@ impl Output {
         let _ = self.shared.responses.send(Record {
             line,
             _room: vec![room],
+            cursor: None,
         });
     }
 
@@ -169,7 +222,45 @@ impl Output {
         let _ = self.shared.events.send(Record {
             line,
             _room: vec![slot, room],
+            cursor: None,
         });
+    }
+
+    /// Queues a marker that publishes `cursor` once the writer has written
+    /// every event record queued before it. Markers take no room.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the event stream is the queue's only writer")
+    )]
+    pub fn mark(&self, cursor: EventSequence) {
+        let _ = self.shared.events.send(Record {
+            line: Vec::new(),
+            _room: Vec::new(),
+            cursor: Some(cursor),
+        });
+    }
+
+    /// Waits until the event queue has room for at least one record, and
+    /// returns how many records it has room for.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the event stream is the queue's only writer")
+    )]
+    pub async fn event_room(&self) -> usize {
+        let slots = &self.shared.event_slots.room;
+        let one = slots
+            .acquire()
+            .await
+            .expect("output budgets are never closed");
+        let free = slots.available_permits() + 1;
+        drop(one);
+        free
+    }
+
+    /// The journal cursor of the last marker written.
+    #[cfg(test)]
+    pub fn written(&self) -> EventSequence {
+        *self.shared.written.borrow()
     }
 
     /// Resolves once stdout has failed.
@@ -192,13 +283,22 @@ fn serialize(response: &RpcResponse, raw: Option<&str>) -> Vec<u8> {
     line
 }
 
+struct Queues {
+    responses: mpsc::UnboundedReceiver<Record>,
+    events: mpsc::UnboundedReceiver<Record>,
+}
+
 async fn write(
     mut writer: impl AsyncWrite + Unpin,
     first: Vec<u8>,
-    mut responses: mpsc::UnboundedReceiver<Record>,
-    mut events: mpsc::UnboundedReceiver<Record>,
+    queues: Queues,
     closing: watch::Sender<bool>,
+    marking: watch::Sender<EventSequence>,
 ) {
+    let Queues {
+        mut responses,
+        mut events,
+    } = queues;
     let result = async {
         // One write per record, its LF included.
         writer.write_all(&first).await?;
@@ -210,7 +310,14 @@ async fn write(
                 Some(record) = events.recv() => record,
                 else => break,
             };
-            writer.write_all(&record.line).await?;
+            match record.cursor {
+                // Every event record before the marker is written. A rewound
+                // stream publishes an earlier cursor.
+                Some(cursor) => {
+                    marking.send_replace(cursor);
+                }
+                None => writer.write_all(&record.line).await?,
+            }
             drop(record);
             if responses.is_empty() && events.is_empty() {
                 writer.flush().await?;
@@ -237,6 +344,7 @@ mod tests {
             response_bytes: 256,
             event_records: 2,
             event_bytes: 128,
+            barrier: Duration::from_millis(200),
         }
     }
 
@@ -264,7 +372,7 @@ mod tests {
     async fn the_first_record_precedes_every_response_and_event() {
         let (stdout, host) = tokio::io::duplex(1 << 16);
         let (output, writer) =
-            Output::start(stdout, b"{\"type\":\"rpc_ready\"}".to_vec(), limits());
+            Output::start(stdout, b"{\"type\":\"rpc_ready\"}".to_vec(), limits(), 0);
         output.respond(response("r1", json!({})), None).await;
         output.event(b"{\"type\":\"notice\"}".to_vec()).await;
         drop(output);
@@ -278,7 +386,7 @@ mod tests {
     #[tokio::test]
     async fn raw_data_is_written_as_the_responses_data() {
         let (stdout, host) = tokio::io::duplex(1 << 16);
-        let (output, writer) = Output::start(stdout, b"{}".to_vec(), limits());
+        let (output, writer) = Output::start(stdout, b"{}".to_vec(), limits(), 0);
         let response = RpcResponse::success(Some("t".into()), "get_tree", None);
         output
             .respond(response, Some("{\"tree\":[],\"leafId\":null}".into()))
@@ -297,7 +405,7 @@ mod tests {
     #[tokio::test]
     async fn responses_over_the_record_limit_become_too_large_failures() {
         let (stdout, host) = tokio::io::duplex(1 << 16);
-        let (output, writer) = Output::start(stdout, b"{}".to_vec(), limits());
+        let (output, writer) = Output::start(stdout, b"{}".to_vec(), limits(), 0);
         output
             .respond(response("big", json!({"text": "x".repeat(2000)})), None)
             .await;
@@ -323,7 +431,7 @@ mod tests {
     async fn a_stalled_host_fills_the_response_budget_and_then_holds_senders() {
         // The duplex holds 64 bytes, so the writer blocks on the second line.
         let (stdout, host) = tokio::io::duplex(64);
-        let (output, writer) = Output::start(stdout, b"{}".to_vec(), limits());
+        let (output, writer) = Output::start(stdout, b"{}".to_vec(), limits(), 0);
         let data = json!({});
         // Each response is 75 bytes: the first is taken by the blocked
         // writer, and three of them fit the 256-byte budget.
@@ -354,7 +462,7 @@ mod tests {
     #[tokio::test]
     async fn one_response_larger_than_the_budget_enters_an_empty_queue() {
         let (stdout, host) = tokio::io::duplex(1 << 16);
-        let (output, writer) = Output::start(stdout, b"{}".to_vec(), limits());
+        let (output, writer) = Output::start(stdout, b"{}".to_vec(), limits(), 0);
         // 600 bytes is over the 256-byte budget but under the record limit.
         output
             .respond(response("wide", json!({"pad": "z".repeat(560)})), None)
@@ -369,7 +477,7 @@ mod tests {
     #[tokio::test]
     async fn the_event_queue_is_bounded_by_records_and_by_bytes() {
         let (stdout, host) = tokio::io::duplex(16);
-        let (output, writer) = Output::start(stdout, b"{}".to_vec(), limits());
+        let (output, writer) = Output::start(stdout, b"{}".to_vec(), limits(), 0);
         let event = |n: usize| format!("{{\"type\":\"e\",\"n\":{n}}}").into_bytes();
         // The first event is taken by the blocked writer and keeps its slot
         // until written; the second fills the other slot.
@@ -394,10 +502,97 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_response_follows_the_event_records_its_command_caused() {
+        let (stdout, host) = tokio::io::duplex(1 << 16);
+        let (output, writer) = Output::start(stdout, b"{}".to_vec(), limits(), 3);
+        // Events up to the start cursor count as written.
+        output
+            .respond_after(response("old", json!({})), None, Some(3))
+            .await;
+        let waiting = tokio::spawn({
+            let output = output.clone();
+            async move {
+                output
+                    .respond_after(response("new", json!({})), None, Some(5))
+                    .await;
+            }
+        });
+        // Not before the marker that covers its events.
+        output.event(b"{\"type\":\"e\",\"n\":4}".to_vec()).await;
+        output.mark(4);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!waiting.is_finished());
+        output.event(b"{\"type\":\"e\",\"n\":5}".to_vec()).await;
+        output.mark(5);
+        waiting.await.unwrap();
+        assert_eq!(output.written(), 5);
+        drop(output);
+        writer.finish(Duration::from_secs(5)).await;
+        let mut host = BufReader::new(host);
+        read_line(&mut host).await;
+        let old = read_line(&mut host).await;
+        assert_eq!(old["id"], "old");
+        assert!(old.get("eventsPending").is_none());
+        assert_eq!(read_line(&mut host).await["n"], 4);
+        assert_eq!(read_line(&mut host).await["n"], 5);
+        let new = read_line(&mut host).await;
+        assert_eq!(new["id"], "new");
+        assert!(new.get("eventsPending").is_none(), "{new}");
+    }
+
+    #[tokio::test]
+    async fn a_response_whose_events_never_arrive_is_written_with_events_pending() {
+        let (stdout, host) = tokio::io::duplex(1 << 16);
+        let (output, writer) = Output::start(stdout, b"{}".to_vec(), limits(), 0);
+        let started = tokio::time::Instant::now();
+        output
+            .respond_after(response("late", json!({})), None, Some(9))
+            .await;
+        assert!(started.elapsed() >= limits().barrier);
+        drop(output);
+        writer.finish(Duration::from_secs(5)).await;
+        let mut host = BufReader::new(host);
+        read_line(&mut host).await;
+        let late = read_line(&mut host).await;
+        assert_eq!(late["id"], "late");
+        assert_eq!(late["eventsPending"], true);
+    }
+
+    #[tokio::test]
+    async fn markers_take_no_room_and_the_stream_reports_its_free_records() {
+        let (stdout, host) = tokio::io::duplex(16);
+        let (output, writer) = Output::start(stdout, b"{}".to_vec(), limits(), 0);
+        assert_eq!(output.event_room().await, 2);
+        for cursor in 1..=100 {
+            output.mark(cursor);
+        }
+        // Each event is 16 bytes: the writer blocks on the first, which
+        // keeps its slot until written, and the second fills the queue.
+        let event = |n: usize| format!("{{\"n\":{n},\"pad\":1}}").into_bytes();
+        output.event(event(0)).await;
+        output.event(event(1)).await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while output.written() != 100 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the writer passes the markers without writing them");
+        assert!(stalls(output.event_room()).await);
+        let mut host = BufReader::new(host);
+        read_line(&mut host).await;
+        assert_eq!(read_line(&mut host).await["n"], 0);
+        assert_eq!(read_line(&mut host).await["n"], 1);
+        assert_eq!(output.event_room().await, 2);
+        drop(output);
+        writer.finish(Duration::from_secs(5)).await;
+    }
+
+    #[tokio::test]
     async fn a_closed_stdout_reports_that_the_host_left() {
         let (stdout, host) = tokio::io::duplex(64);
         drop(host);
-        let (output, writer) = Output::start(stdout, b"{}".to_vec(), limits());
+        let (output, writer) = Output::start(stdout, b"{}".to_vec(), limits(), 0);
         tokio::time::timeout(Duration::from_secs(5), output.closed())
             .await
             .expect("the writer notices the closed pipe");
