@@ -16,6 +16,7 @@ include = [
     "tests/**",
     # Tests that read the repository's shared fixtures/ need the workspace;
     # they run in CI, not from the package.
+    "!tests/environment_privacy.rs",
     "!tests/external_export.rs",
     "!tests/foreign_import.rs",
     "!tests/resume_gates.rs",
