@@ -31,11 +31,7 @@ use quip_store::{BlobStore, CommandDisposition};
 use quip_tools::skills::{self, DiscoveryLimits, SkillPaths, SkillSettings};
 use quip_tools::{ToolError, native::*};
 use quip_types::*;
-use std::{
-    collections::{HashMap, HashSet},
-    path::PathBuf,
-    sync::Arc,
-};
+use std::{collections::HashMap, path::PathBuf, sync::Arc};
 use tokio::{
     sync::{Semaphore, mpsc, oneshot},
     task::{Id, JoinError, JoinSet},
@@ -380,7 +376,7 @@ pub(crate) struct Supervisor {
     binding_recheck_at: Option<TimestampMs>,
     /// The root chats whose wake the agent scheduler skipped because the chat
     /// could not run, by chat and problem kind, each logged once.
-    binding_skips: HashSet<(SessionId, &'static str)>,
+    binding_skips: std::collections::HashSet<(SessionId, &'static str)>,
     tasks: JoinSet<(RunLease, std::result::Result<(), String>)>,
     branch_summaries: branch_summary::BranchSummaries,
     user_shells: user_shell::UserShells,
@@ -495,7 +491,7 @@ impl Supervisor {
             agent_wake_at: None,
             agent_notice_at: None,
             binding_recheck_at: None,
-            binding_skips: HashSet::new(),
+            binding_skips: std::collections::HashSet::new(),
             tasks: JoinSet::new(),
             branch_summaries: branch_summary::BranchSummaries::default(),
             user_shells: Default::default(),
