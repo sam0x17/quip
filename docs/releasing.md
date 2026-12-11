@@ -119,6 +119,15 @@ it builds against the published `quip-tools` SDK like any other extension.
    Cargo's "ignoring test ... is not included in the published package" for
    each test that a crate's `include` list leaves out.
 
+   The dry run unpacks the packages under `~/.cargo/registry/src/`, in a
+   directory whose name Cargo derives from the target directory's path, and a
+   later dry run in the same target directory reuses those sources even when
+   the packages changed since. It can then fail to build a crate against an
+   older copy of its dependency. Run the dry run in a target directory that no
+   earlier dry run used, as with
+   `CARGO_TARGET_DIR="$(mktemp -d)" cargo publish --workspace --dry-run --locked`,
+   or first delete the `quip-*` directories under `~/.cargo/registry/src/-*/`.
+
 4. **Publish.**
 
    ```sh
