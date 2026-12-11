@@ -7,7 +7,7 @@ pub(super) const LOGO_FRAMES: usize = rotating_logo::FRAME_COUNT;
 use super::{App, Screen};
 use crate::{
     agents,
-    goal::status_label,
+    goal::{card_status, status_label},
     palette::{editor_border, logo, role},
     transcript::{safe_text, wrap_preview},
 };
@@ -41,11 +41,19 @@ pub(super) struct TranscriptView {
     pub prompts: Vec<usize>,
     /// The row and columns of the "Jump to latest message" button.
     pub jump_button: Option<(u16, std::ops::Range<u16>)>,
+    /// The screen cells of the transcript rows, the scrollbar column included. Mouse cells map
+    /// to document rows through it.
+    pub area: Rect,
+    /// Whether the last column showed the scrollbar.
+    pub scrollbar: bool,
+    /// Every document row of the frame, which mouse selections read.
+    pub document: Vec<Line<'static>>,
 }
 
 impl App {
     pub(super) fn draw(&mut self, frame: &mut Frame) {
         let area = frame.area();
+        self.note_size(area.width, area.height);
         self.logo_visible = false;
         if area.width == 0 || area.height == 0 {
             return;
@@ -74,11 +82,14 @@ impl App {
         let document = if document_height == 0 {
             Vec::new()
         } else {
-            self.visible_document(&mut surface.document, area.width, height, top, scrollbar)
+            self.visible_document(&surface.document, area.width, height, top, scrollbar)
         };
         self.view = TranscriptView {
             prompts: std::mem::take(&mut surface.prompts),
             jump_button: None,
+            area: Rect::new(area.x, area.y, area.width, document_height),
+            scrollbar,
+            document: std::mem::take(&mut surface.document),
         };
         render_rows(frame, area, 0, document);
         // Pi highlights the scroll view before compositing overlays, and
@@ -111,13 +122,15 @@ impl App {
         if let Some(search) = &mut self.search {
             search.draw(frame);
         }
+        self.draw_selection(frame.buffer_mut(), top);
+        self.draw_flashes(frame.buffer_mut(), area);
     }
 
     /// The `height` document rows from `top`, with a scrollbar in the last
     /// column when `scrollbar` is set.
     fn visible_document(
         &self,
-        document: &mut Vec<Line<'static>>,
+        document: &[Line<'static>],
         width: u16,
         height: usize,
         top: usize,
@@ -125,19 +138,19 @@ impl App {
     ) -> Vec<Line<'static>> {
         let end = (top + height).min(document.len());
         if !scrollbar {
-            return document.drain(top.min(end)..end).collect();
+            return document[top.min(end)..end].to_vec();
         }
         let thumb_height = (height * height)
             .div_ceil(document.len())
             .clamp(height.min(2), height);
         let thumb_top = top * (height - thumb_height) / (document.len() - height);
-        document
-            .drain(top..end)
+        document[top..end]
+            .iter()
             .enumerate()
             .map(|(index, line)| {
                 let width = usize::from(width);
                 let style = line.style;
-                let mut spans = clip_line(line, width.saturating_sub(1)).spans;
+                let mut spans = clip_line(line.clone(), width.saturating_sub(1)).spans;
                 let occupied: usize = spans.iter().map(Span::width).sum();
                 spans.push(Span::raw(" ".repeat(width.saturating_sub(occupied + 1))));
                 let thumb = (thumb_top..thumb_top + thumb_height).contains(&index);
@@ -262,7 +275,10 @@ impl App {
                 cursor: None,
             };
         }
-        if let Some((body, cursor)) = self.model_rows(width, height) {
+        if let Some((body, cursor)) = self
+            .model_rows(width, height)
+            .or_else(|| self.permission_rows(width, height))
+        {
             let border = role("border");
             let mut dock = vec![Line::raw(""), rule(width, border)];
             dock.extend(
@@ -323,14 +339,24 @@ impl App {
         let progress = self
             .compaction
             .as_ref()
-            .map(super::compaction::State::progress)
+            .map(|compaction| std::borrow::Cow::Borrowed(compaction.progress()))
             .or_else(|| {
-                working.then(
-                    || match self.preview.as_ref().map(|preview| preview.phase) {
-                        Some(TurnPhase::Compacting) => "Auto-compacting... (esc to cancel)",
-                        _ => "Working",
-                    },
-                )
+                working.then(|| match self.preview.as_ref() {
+                    Some(preview) if preview.phase == TurnPhase::Compacting => {
+                        "Auto-compacting... (esc to cancel)".into()
+                    }
+                    Some(preview) if preview.phase == TurnPhase::WaitingForSettings => format!(
+                        "Waiting for settings.toml ({}). quip doctor shows the problem.",
+                        preview.settings_keys.as_deref().unwrap_or("unreadable")
+                    )
+                    .into(),
+                    Some(preview) if preview.settings_keys.is_some() => format!(
+                        "Working. settings.toml ({}): wider permissions wait until it is fixed.",
+                        preview.settings_keys.as_deref().unwrap_or_default()
+                    )
+                    .into(),
+                    _ => "Working".into(),
+                })
             });
         if let Some(message) = progress {
             dock.push(clip_line(
@@ -426,6 +452,19 @@ impl App {
             }));
             lines.push(Line::styled("↳ Alt+Up to edit all queued messages", dim));
         }
+        if let Some(summary) = &self.mailbox {
+            let agent_lines = crate::agent_lines::pending(summary, quip_runtime::now_ms());
+            if !agent_lines.is_empty() {
+                let dim = role("dim");
+                lines.push(Line::raw(""));
+                lines.extend(agent_lines.iter().map(|line| {
+                    clip_line(
+                        Line::styled(safe_text(line).replace('\n', " "), dim),
+                        usize::from(width),
+                    )
+                }));
+            }
+        }
         (lines, prompts)
     }
 
@@ -434,6 +473,7 @@ impl App {
             && self.settings.is_none()
             && self.models.modal.is_none()
             && self.probe.modal.is_none()
+            && self.permissions.selector.is_none()
             && self.tree.is_none()
             && self.rename_dialog.is_none()
             && self.import_prompt.is_none()
@@ -442,10 +482,20 @@ impl App {
     }
 
     pub(super) fn inline_document(&mut self, width: u16, height: u16) -> Vec<Line<'static>> {
-        let mut surface = self.surface(width, height);
-        let first_visible = (surface.document.len() + surface.dock.len())
+        self.note_size(width, height);
+        let lines = self.composed_lines(width, height);
+        let first_visible = lines
+            .len()
             .saturating_sub(usize::from(height.saturating_sub(1)));
         self.logo_visible = height > 0 && self.logo_in_view(width, first_visible);
+        lines
+    }
+
+    /// Every row at this size, as Pi's `render(width)` returns them: the document, then the
+    /// dock with the editor cursor drawn in. The standalone picker has only its dock. Regular
+    /// mode writes these rows, and `/debug` records them.
+    pub(super) fn composed_lines(&mut self, width: u16, height: u16) -> Vec<Line<'static>> {
+        let mut surface = self.surface(width, height);
         if let Some((column, row)) = surface.cursor
             && let Some(line) = surface.dock.get_mut(usize::from(row))
         {
@@ -456,6 +506,14 @@ impl App {
         }
         surface.document.extend(surface.dock);
         surface.document
+    }
+
+    /// Remember the terminal's size for `/debug`. A zero width, seen during a resize, keeps the
+    /// last known size.
+    pub(super) fn note_size(&mut self, width: u16, height: u16) {
+        if width > 0 {
+            self.screen_size = Some((width, height));
+        }
     }
 
     pub(super) fn exit_document(&mut self, width: u16, height: u16) -> Vec<Line<'static>> {
@@ -489,7 +547,7 @@ impl App {
             cwd.push_str(&format!(" • {}", session.name));
         }
         if let Some(goal) = &self.goal {
-            cwd.push_str(&format!(" • goal {}", status_label(goal.status)));
+            cwd.push_str(&format!(" • goal {}", card_status(goal)));
         }
         if let Some(agent) = &self.agent {
             cwd.push_str(&format!(" • agent {}", agents::state_label(agent.state)));
@@ -901,6 +959,17 @@ impl App {
                 format!("agent {label} · {} · {right}", agent.model)
             } else {
                 right
+            };
+            let badges = row
+                .coordination
+                .mail
+                .as_ref()
+                .map(crate::agent_lines::resume_badges)
+                .unwrap_or_default();
+            let right = if badges.is_empty() {
+                right
+            } else {
+                format!("{badges} · {right}")
             };
             let right = match row.coordination.child_count {
                 0 => right,

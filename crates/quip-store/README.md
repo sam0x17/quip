@@ -1,8 +1,12 @@
 # quip-store
 
+> Part of [Quip](https://github.com/sam0x17/quip), a local coding agent. To install Quip, run
+> `cargo install --locked quip-cli`. This crate serves Quip's own crates, and
+> its API may change in any 0.x release.
+
 The SQLite journal for [Quip](https://github.com/sam0x17/quip). It stores
 sessions, immutable conversation trees, run ownership, tool outcomes, and mail
-between sessions. Publication is disabled while the workspace is under development.
+between sessions.
 
 `Store` is synchronous. The runtime owns it on a blocking worker and acquires the
 daemon directory lock before opening the database or recovering interrupted runs.
@@ -36,6 +40,25 @@ so an executor can finish recording cleanup. Further tool preparation, dispatch,
 or first process binding is rejected. A racing completion becomes `Paused`, and
 restart recovery preserves that state even when tool effects need reconciliation.
 `ResumeRun` acquires a new epoch and clears the pause request.
+
+`RecordModelRetry` is the executor's record of an automatic retry of a failed
+model request, kept on the run as `model_retry`. `Schedule` moves a running run
+to `Waiting` in the same epoch with reason `model_retry`, numbers retries in
+order (at most 10, each delay at most ten minutes, diagnostics at most 1 KiB),
+and stamps `eligible_at` from the journal clock. It is refused while any tool
+of the run is unsettled, so a retry never follows accepted tool calls. `Begin` returns it to `Running`
+without comparing clocks. Neither is accepted while a pause or stop request is
+pending, so the executor pauses instead. `Succeeded` clears the record. `Fail` records the final
+failure and blocks the run in the same transaction, with the usual pause and
+stop overrides. Any other move out of `Running` or `Waiting` stamps a live record
+by its target: paused or cancelled becomes `cancelled`, interrupted becomes
+`interrupted`, blocked becomes a non-transient `failed` with the block reason,
+and completion clears it. Restart recovery applies the same rule, so a scheduled
+retry becomes an interrupted run and is never requested at startup. `ResumeRun`
+clears the record, which starts a fresh retry budget. The record lives in the
+existing run JSON, so no schema change is needed. Failed attempts are
+`InterruptedAssistant` nodes whose optional `failure` holds the bounded
+diagnostic, its transient cause, and the retry it scheduled.
 
 The store enforces these boundaries:
 
@@ -73,6 +96,18 @@ limit can shorten a page. Continue branch history from the last returned node
 (newest first, exclusive cursor), and events or mail from the last returned
 sequence. `list_sessions` currently returns a bounded recent window without a
 pagination cursor.
+
+`read_session_events` pages one session's events through the
+`events_session` index, and `session_head` gives the sequence of its newest
+event. `session_heads_since(after)` names each session with events after a
+sequence and its newest one, reading only the rows after the cursor. A caller
+that keeps the `last_event_sequence` it read after each transaction learns
+which sessions later commits touched. Only committed rows are reported; the
+next commit can reuse the sequence numbers of a transaction that rolled back.
+`read_session_nodes` pages all of one session's nodes, on every branch, in the
+order they were appended through the `nodes_session` index, continuing from the
+last returned node. `session_node_times` reads when up to a page's worth of one
+session's nodes were appended, without decoding them.
 
 `list_runs` and `list_run_tools` page in ascending ID order with exclusive cursors.
 Their indexes avoid sorting record payloads before the byte limit is applied.

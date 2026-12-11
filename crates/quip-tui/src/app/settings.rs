@@ -72,6 +72,11 @@ pub(super) struct Outcome {
     pub message: String,
     pub close: bool,
     pub profile: Option<DisplayProfile>,
+    /// What a partial save wrote, which the modal counts as saved.
+    saved: Option<Draft>,
+    /// The appearance a partial save wrote, to show now: the modal stays
+    /// open and no longer counts it as a change.
+    pub appearance: Option<quip_types::Appearance>,
 }
 
 pub(super) struct Modal {
@@ -262,7 +267,7 @@ impl Modal {
 
     pub(super) fn take_outcome(&mut self) -> Option<Outcome> {
         use oneshot::error::TryRecvError;
-        let outcome = match self.result.as_mut()?.result.try_recv() {
+        let mut outcome = match self.result.as_mut()?.result.try_recv() {
             Ok(outcome) => outcome,
             Err(TryRecvError::Empty) => return None,
             Err(TryRecvError::Closed) => Outcome {
@@ -270,9 +275,18 @@ impl Modal {
                     .into(),
                 close: false,
                 profile: None,
+                saved: None,
+                appearance: None,
             },
         };
         self.result = None;
+        // The saved part is no longer an unsaved change; the rest stays in
+        // the draft for a retry.
+        if let Some(saved) = outcome.saved.take() {
+            outcome.appearance =
+                (saved.appearance != self.original.appearance).then_some(saved.appearance);
+            self.original = saved;
+        }
         if !outcome.close {
             self.error = Some(outcome.message.clone());
         }
@@ -1310,13 +1324,17 @@ impl Modal {
             let outcome = match saved.await {
                 Ok(applied) => Outcome {
                     message: applied.message,
-                    close: true,
+                    close: applied.retry.is_none(),
                     profile: applied.profile,
+                    saved: applied.retry,
+                    appearance: None,
                 },
                 Err(message) => Outcome {
                     message,
                     close: false,
                     profile: None,
+                    saved: None,
+                    appearance: None,
                 },
             };
             let _ = sender.send(outcome);
@@ -1595,6 +1613,7 @@ mod tests {
                 Ok(Applied {
                     message: "Settings saved. Application pending.".into(),
                     profile: None,
+                    retry: None,
                 })
             })
         }
@@ -1805,6 +1824,14 @@ mod tests {
         assert_eq!(modal.selected, 2);
         modal.key(key(KeyCode::Esc));
         assert_eq!(modal.selected, 6);
+        // One-turn answers for paused chats toggle in place.
+        use quip_types::PausedRootMail;
+        assert_eq!(modal.draft.agents.mail.paused_root, PausedRootMail::Hold);
+        select(&mut modal, 7);
+        assert_eq!(modal.draft.agents.mail.paused_root, PausedRootMail::OneTurn);
+        assert_eq!(modal.selected, 7);
+        modal.key(key(KeyCode::Char(' ')));
+        assert_eq!(modal.draft.agents.mail.paused_root, PausedRootMail::Hold);
         modal.key(key(KeyCode::Esc));
         assert_eq!(modal.selected, 10);
         assert_eq!(modal.key(key(KeyCode::Esc)), Effect::Close);
@@ -1903,7 +1930,9 @@ mod tests {
                 .send(Outcome {
                     message: "Download cancelled.".into(),
                     close: false,
-                    profile: None
+                    profile: None,
+                    saved: None,
+                    appearance: None,
                 })
                 .is_ok()
         );
@@ -2210,6 +2239,66 @@ mod tests {
         let managed = modal.draft.managed_omlx.unwrap();
         assert_eq!((managed.instances.get(), managed.automatic), (3, false));
         assert!(matches!(modal.mode, Mode::Main));
+    }
+
+    /// A save that wrote only its live part, such as the agent permissions
+    /// while a busy daemon defers a model change, keeps the modal open on
+    /// its message and the draft, and no longer counts that part as unsaved.
+    #[tokio::test]
+    async fn a_partial_save_stays_open_and_counts_the_saved_part() {
+        struct Partial {
+            initial: Draft,
+        }
+        impl Session for Partial {
+            fn validate(&self, _: &Draft) -> Result<(), String> {
+                Ok(())
+            }
+            fn save(self: Arc<Self>, draft: Option<Draft>) -> SaveFuture {
+                Box::pin(async move {
+                    let draft = draft.expect("a draft with changes");
+                    Ok(Applied {
+                        message: "Agent permissions and appearance applied. The model change was not applied because the daemon is busy. Retry Save and apply after the current work finishes.".into(),
+                        profile: None,
+                        retry: Some(Draft {
+                            agents: draft.agents,
+                            appearance: draft.appearance,
+                            ..self.initial.clone()
+                        }),
+                    })
+                })
+            }
+        }
+        let (_, mut modal) = fixture(false);
+        modal.session = Arc::new(Partial {
+            initial: modal.original.clone(),
+        });
+        modal.draft.agents.permissions = quip_types::AgentPermissions::RESEARCH;
+        modal.draft.appearance.hide_thinking = true;
+        modal.draft.model_alias = Some("qwen4-standard".into());
+        select(&mut modal, 12);
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            loop {
+                if let Some(outcome) = modal.take_outcome() {
+                    break outcome;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        assert!(!outcome.close);
+        assert_eq!(outcome.appearance, Some(modal.draft.appearance));
+        assert_eq!(modal.error.as_deref(), Some(outcome.message.as_str()));
+        assert_eq!(modal.original.agents, modal.draft.agents);
+        assert_eq!(modal.original.appearance, modal.draft.appearance);
+        assert_eq!(modal.changed_appearance(), None);
+        // Only the model is left to save or discard.
+        let options = modal.main_options();
+        assert_eq!(options[12], "Save and apply changes");
+        assert_eq!(options[13], "Discard changes and close");
+        modal.draft.model_alias = modal.original.model_alias.clone();
+        assert_eq!(modal.main_options()[13], "Close");
     }
 
     #[tokio::test]

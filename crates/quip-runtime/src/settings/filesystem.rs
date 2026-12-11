@@ -5,6 +5,7 @@ use std::{
     io::{self, Read, Seek, SeekFrom, Write},
     os::unix::fs::MetadataExt,
     path::{Component, Path, PathBuf},
+    time::SystemTime,
 };
 
 const LOCK_OWNER: &[u8] = b"strapon settings lock v1\n";
@@ -14,6 +15,31 @@ const READ_FLAGS: OFlags = OFlags::RDONLY
     .union(OFlags::CLOEXEC)
     .union(OFlags::NOFOLLOW)
     .union(OFlags::NONBLOCK);
+
+/// The metadata that changes whenever a private file's bytes may have
+/// changed: an atomic replacement changes the inode, and an in-place write
+/// changes the size or a timestamp.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FileKey {
+    pub(crate) dev: u64,
+    pub(crate) ino: u64,
+    pub(crate) size: u64,
+    /// Seconds and nanoseconds since the Unix epoch.
+    pub(crate) mtime: (i64, i64),
+    pub(crate) ctime: (i64, i64),
+}
+
+impl FileKey {
+    fn of(metadata: &Metadata) -> Self {
+        Self {
+            dev: metadata.dev(),
+            ino: metadata.ino(),
+            size: metadata.len(),
+            mtime: (metadata.mtime(), metadata.mtime_nsec()),
+            ctime: (metadata.ctime(), metadata.ctime_nsec()),
+        }
+    }
+}
 
 /// All children are accessed relative to this descriptor, including renames.
 pub(crate) struct Directory {
@@ -109,6 +135,11 @@ impl Directory {
         &self.path
     }
 
+    /// When a file in the directory was last created, removed or renamed.
+    pub(crate) fn modified(&self) -> SettingsResult<SystemTime> {
+        Ok(self.file.metadata()?.modified()?)
+    }
+
     fn check(&self) -> SettingsResult<()> {
         let metadata = self.file.metadata()?;
         check_private(&metadata, true)?;
@@ -133,6 +164,37 @@ impl Directory {
             match read_private(file, max) {
                 Err(SettingsError::Conflict) if remaining > 0 => continue,
                 result => return result.map(Some),
+            }
+        }
+        Err(SettingsError::Conflict)
+    }
+
+    /// Opens `name` once and reads it unless `reuse` accepts its metadata.
+    /// Returns `None` when the file is absent, and the key with no bytes when
+    /// `reuse` accepted it. The key always describes the returned bytes.
+    pub(crate) fn read_unless(
+        &self,
+        name: &str,
+        max: usize,
+        reuse: impl Fn(&FileKey) -> bool,
+    ) -> SettingsResult<Option<(FileKey, Option<Vec<u8>>)>> {
+        check_name(name)?;
+        for remaining in (0..=3).rev() {
+            self.check()?;
+            let file = match rustix::fs::openat(&self.file, name, READ_FLAGS, Mode::empty()) {
+                Ok(fd) => File::from(fd),
+                Err(rustix::io::Errno::NOENT) => return Ok(None),
+                Err(error) => return Err(io::Error::from(error).into()),
+            };
+            let metadata = file.metadata()?;
+            check_private(&metadata, false)?;
+            let key = FileKey::of(&metadata);
+            if reuse(&key) {
+                return Ok(Some((key, None)));
+            }
+            match read_private_keyed(file, max) {
+                Err(SettingsError::Conflict) if remaining > 0 => continue,
+                result => return result.map(|(bytes, key)| Some((key, Some(bytes)))),
             }
         }
         Err(SettingsError::Conflict)
@@ -295,7 +357,11 @@ fn same_contents(first: &Metadata, second: &Metadata) -> bool {
         && first.ctime_nsec() == second.ctime_nsec()
 }
 
-fn read_private(mut file: File, max: usize) -> SettingsResult<Vec<u8>> {
+fn read_private(file: File, max: usize) -> SettingsResult<Vec<u8>> {
+    read_private_keyed(file, max).map(|(bytes, _)| bytes)
+}
+
+fn read_private_keyed(mut file: File, max: usize) -> SettingsResult<(Vec<u8>, FileKey)> {
     let before = file.metadata()?;
     check_private(&before, false)?;
     if before.len() > max as u64 {
@@ -310,7 +376,7 @@ fn read_private(mut file: File, max: usize) -> SettingsResult<Vec<u8>> {
     if bytes.len() > max || bytes.len() as u64 != before.len() || !same_contents(&before, &after) {
         return Err(SettingsError::Conflict);
     }
-    Ok(bytes)
+    Ok((bytes, FileKey::of(&before)))
 }
 
 pub(super) fn credential(path: &Path) -> SettingsResult<String> {

@@ -8,14 +8,21 @@ mod appearance;
 mod capacity;
 mod chat_models;
 mod command;
+pub mod fuzzy;
 mod goal;
 mod ids;
+mod interchange;
 mod journal;
 mod lifecycle;
 mod live;
 mod message;
+mod preferences;
 mod protocol;
+mod retry;
 mod transfer;
+
+pub mod image;
+pub mod rpc;
 
 pub use agent::*;
 pub use appearance::Appearance;
@@ -24,23 +31,36 @@ pub use chat_models::*;
 pub use command::*;
 pub use goal::*;
 pub use ids::*;
+pub use interchange::*;
 pub use journal::*;
 pub use lifecycle::*;
 pub use live::*;
 pub use message::*;
+pub use preferences::*;
 pub use protocol::*;
+pub use retry::*;
 pub use transfer::*;
 
 pub const JOURNAL_VERSION: u32 = 1;
 /// Version 3 added chat deletion, transfer, and extension requests and the
-/// journal events they write, which earlier clients cannot decode.
+/// journal events they write, which earlier clients cannot decode. Version 4
+/// added Claude Code and Codex imports and exports (`InspectForeign`,
+/// `CommitForeign`, `ExportExternal`, their results and the
+/// `ForeignImportPublished` event), `ListChatModels` and the `ScopedThinking`
+/// chat model change. Version 5 added agent comms: status mail, mail from
+/// Quip itself and delivery decisions, which earlier clients cannot decode
+/// either, run origins, mailbox summaries, each inbox item's state, and
+/// background jobs: `ListJobs`, `KillJob`, `ServerResult::Jobs`,
+/// `MailEvent::JobExited` and `MailEvent::JobLost`. Version 6 added the
+/// `WaitingForSettings` turn phase of a turn held while `settings.toml`
+/// cannot be read, which earlier clients cannot decode in a preview.
 ///
 /// Capacity requests did not change it: an older daemon answers one with a
 /// decodable `invalid_request`, a newer client reads an older daemon's
 /// engine status without the probe, and an older client ignores it. A bump
 /// would instead refuse every request between a new client and an older
 /// daemon.
-pub const PROTOCOL_VERSION: u32 = 3;
+pub const PROTOCOL_VERSION: u32 = 6;
 /// Lifecycle requests must also work while replacing the previous executable.
 pub const LIFECYCLE_PROTOCOL_VERSION: u32 = 1;
 

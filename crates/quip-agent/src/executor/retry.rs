@@ -1,0 +1,418 @@
+//! Automatic retry of a transient model failure.
+//!
+//! Only the failed model request is retried, never a response whose tool calls
+//! were accepted. Before the backoff the executor releases its inference
+//! permit, gate lease and engine route, journals the schedule, and then keeps
+//! the failed attempt as non-executable history that names the retry only if
+//! the journal accepted it. After the wait it re-enters normal dispatch: it
+//! routes again, queues behind other work and rechecks the host before the
+//! retried request.
+
+use super::*;
+use std::time::Duration;
+
+/// The reason a run pauses when its backoff is cancelled (Pi's `finalError`).
+pub const RETRY_CANCELLED_REASON: &str = "Retry cancelled";
+
+/// The reason a run blocks when the journal refuses a retry because a tool of
+/// the run is unsettled.
+const UNSETTLED_TOOL_REASON: &str =
+    "a model retry cannot be scheduled while a tool of this run is unsettled";
+
+/// Pi's agent-level `retry.*` settings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RetryPolicy {
+    pub enabled: bool,
+    /// Retries per failed request. At most [`MAX_MODEL_RETRIES`] are used.
+    pub max_retries: u32,
+    /// The first backoff; each later one doubles it.
+    pub base_delay_ms: u64,
+    /// The longest backoff, including a server's `Retry-After`.
+    pub max_delay_ms: u64,
+}
+
+impl RetryPolicy {
+    /// The qwen-pi baseline: two retries, after 2 s and 4 s.
+    pub const QWEN_PI: Self = Self {
+        enabled: true,
+        max_retries: 2,
+        base_delay_ms: 2_000,
+        max_delay_ms: 10_000,
+    };
+
+    /// No automatic retry. An executor without a policy uses it.
+    pub const DISABLED: Self = Self {
+        enabled: false,
+        max_retries: 0,
+        ..Self::QWEN_PI
+    };
+
+    /// Retries this policy allows for one request (Pi's `maxAttempts`).
+    pub fn ceiling(&self) -> u32 {
+        if self.enabled {
+            self.max_retries.min(MAX_MODEL_RETRIES)
+        } else {
+            0
+        }
+    }
+
+    /// Pi's `retryDelayMs`, `min(base * 2^(attempt - 1), max)`, raised to the
+    /// server's `Retry-After` and capped at `max_delay_ms` and the journal's
+    /// ten minutes. It saturates instead of overflowing.
+    pub fn delay_ms(&self, attempt: u32, retry_after_ms: Option<u64>) -> u64 {
+        let factor = 1_u64
+            .checked_shl(attempt.saturating_sub(1))
+            .unwrap_or(u64::MAX);
+        self.base_delay_ms
+            .saturating_mul(factor)
+            .max(retry_after_ms.unwrap_or(0))
+            .min(self.max_delay_ms)
+            .min(MAX_RETRY_DELAY_MS)
+    }
+}
+
+/// Waits out a retry backoff. Without one the executor sleeps on Tokio's
+/// monotonic clock. A test clock can record the requested delays and return at
+/// once, so loopback HTTP keeps real time.
+pub trait RetryClock: Send + Sync {
+    fn sleep(&self, delay: Duration) -> Pin<Box<dyn Future<Output = ()> + Send + '_>>;
+}
+
+/// Retry state of the pending model request. An accepted response resets it.
+#[derive(Debug, Default)]
+pub(super) struct RequestRetry {
+    /// Retries already scheduled for this request.
+    pub attempt: u32,
+    /// The request's one compaction (plan line 154), kept across its retries.
+    /// Spent when a compaction commits, or when the threshold check finds
+    /// nothing to remove; the other sites block when nothing can be removed.
+    /// A transient summary failure leaves it unspent, so the retried request
+    /// plans compaction again.
+    pub recovered_capacity: bool,
+    /// A generation reported the request over capacity and the compaction it
+    /// started failed transiently. The retried request compacts before it is
+    /// sent, so a request known to overflow is not generated again.
+    pub compact_first: bool,
+    /// The inference gate heard of a capacity error for this request. It
+    /// hears of the first only, so the smaller request after a capacity
+    /// compaction, or a retry of the same request, never counts as a second.
+    pub reported_capacity: bool,
+    /// A retried request is in flight; its accepted response clears the record.
+    pub live: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Decision {
+    Retry {
+        attempt: u32,
+        max_attempts: u32,
+        delay_ms: u64,
+    },
+    Final {
+        max_attempts: u32,
+    },
+}
+
+/// Retry a transient failure while the sampled policy allows another attempt.
+pub(super) fn decide(policy: RetryPolicy, request: &RequestRetry, error: &ModelError) -> Decision {
+    let max_attempts = policy.ceiling();
+    match request.attempt.checked_add(1) {
+        Some(attempt) if error.is_transient() && attempt <= max_attempts => Decision::Retry {
+            attempt,
+            max_attempts,
+            delay_ms: policy.delay_ms(attempt, error.retry_after_ms),
+        },
+        _ => Decision::Final { max_attempts },
+    }
+}
+
+/// A model request that failed and is not a cancellation.
+pub(super) struct ModelFailure {
+    pub error: ModelError,
+    /// The run's block reason if the failure is final.
+    pub reason: String,
+}
+
+impl Executor {
+    /// The live policy, sampled at each failure as Pi reads its settings.
+    pub(super) fn sample_retry_policy(&self) -> RetryPolicy {
+        self.retry_policy
+            .as_ref()
+            .map_or(RetryPolicy::DISABLED, |sample| sample())
+    }
+
+    /// Journal the backoff. The caller keeps the failed attempt afterwards, so
+    /// the attempt names only a retry the journal accepted. `Some` is a
+    /// refusal the run stops for; any other refusal is an error.
+    pub(super) async fn schedule_retry(
+        &self,
+        lease: RunLease,
+        (attempt, max_attempts, delay_ms): (u32, u32, u64),
+        failure: &ModelFailure,
+    ) -> Result<Option<Refusal>, ExecutorError> {
+        let Some(cause) = failure.error.transient else {
+            return Err(ExecutorError::Invariant(
+                "only a transient model failure can be retried".into(),
+            ));
+        };
+        let update = ModelRetryUpdate::Schedule {
+            attempt,
+            max_attempts,
+            delay_ms,
+            cause,
+            error: bound_retry_error(&failure.error.message),
+        };
+        match self
+            .command(Command::RecordModelRetry { lease, update })
+            .await
+        {
+            Ok(_) => Ok(None),
+            Err(_) if self.pause_pending(lease).await? => Ok(Some(Refusal::Pause)),
+            // Calls are minted only for an accepted response, and each one
+            // settles before the next request, so the journal's R2 check
+            // should never refuse. If it does, the run blocks with a reason.
+            Err(_) if self.has_unsettled_tool(lease.run_id).await? => {
+                Ok(Some(Refusal::UnsettledTool))
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Wait out a scheduled backoff without an inference permit, gate lease or
+    /// engine route, and journal the retried request. `None` means dispatch
+    /// continues. A withdrawn engine generation ends the wait early; dispatch
+    /// then routes again and blocks only if no engine is available. `stop` is
+    /// the run's boundary-pause token, a child of `cancellation`: a boundary
+    /// pause ends the wait too, and the run pauses with no retried request.
+    pub(super) async fn back_off(
+        &self,
+        lease: RunLease,
+        delay_ms: u64,
+        (cancellation, stop, revoked): (&Cancellation, &Cancellation, Option<Cancellation>),
+        progress: &mut Progress,
+    ) -> Result<Option<TurnOutcome>, ExecutorError> {
+        progress.phase(TurnPhase::WaitingForModel);
+        let delay = Duration::from_millis(delay_ms);
+        let sleep = match &self.retry_clock {
+            Some(clock) => clock.sleep(delay),
+            None => Box::pin(tokio::time::sleep(delay)),
+        };
+        tokio::select! {
+            biased;
+            _ = stop.cancelled() => {}
+            _ = wait_for_engine_revoke(revoked.as_ref()) => {}
+            _ = sleep => {}
+        }
+        if cancellation.is_cancelled() {
+            return self.pause(lease, RETRY_CANCELLED_REASON).await.map(Some);
+        }
+        if stop.is_cancelled() {
+            return self.pause(lease, BOUNDARY_PAUSE).await.map(Some);
+        }
+        match self
+            .command(Command::RecordModelRetry {
+                lease,
+                update: ModelRetryUpdate::Begin,
+            })
+            .await
+        {
+            Ok(_) => Ok(None),
+            Err(_) if self.pause_pending(lease).await? => {
+                Refusal::Pause.stop(self, lease).await.map(Some)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Record the final failure of the pending request. A transient one keeps
+    /// its cause, even with retry disabled, so goal accounting can tell it
+    /// from a lasting failure. A lasting one after a retry marks the retry
+    /// failed with no cause. Either way the record keeps the bare diagnostic,
+    /// as a failed attempt does, while the run's reason has the error kind. A
+    /// lasting failure with no retry blocks the run and leaves no record.
+    pub(super) async fn fail_request(
+        &self,
+        lease: RunLease,
+        request: &RequestRetry,
+        max_attempts: u32,
+        failure: ModelFailure,
+    ) -> Result<TurnOutcome, ExecutorError> {
+        let ModelFailure { error, reason } = failure;
+        if error.transient.is_none() && !request.live {
+            return self.block(lease, reason).await;
+        }
+        self.command(Command::RecordModelRetry {
+            lease,
+            update: ModelRetryUpdate::Fail {
+                attempt: request.attempt,
+                max_attempts,
+                cause: error.transient,
+                error: bound_retry_error(&error.message),
+                reason: reason.clone(),
+            },
+        })
+        .await?;
+        Ok(TurnOutcome::Blocked { reason })
+    }
+
+    /// The journal refuses a backoff or a retried request once a pause is
+    /// requested, as it refuses `PrepareTool` and `StartTool`. The executor
+    /// then pauses, from a running or a waiting run.
+    async fn pause_pending(&self, lease: RunLease) -> Result<bool, ExecutorError> {
+        let run = self.journal.get_run(lease.run_id).await?;
+        Ok(run.lease() == lease
+            && matches!(run.state, RunState::Running | RunState::Waiting)
+            && run.pause_requested)
+    }
+
+    async fn has_unsettled_tool(&self, run: RunId) -> Result<bool, ExecutorError> {
+        let mut after = None;
+        loop {
+            let page = self
+                .journal
+                .list_run_tools(run, after, MAX_QUERY_ITEMS)
+                .await?;
+            let Some(last) = page.last() else {
+                return Ok(false);
+            };
+            if page.iter().any(|tool| tool.state != ToolState::Settled) {
+                return Ok(true);
+            }
+            after = Some(last.id);
+        }
+    }
+}
+
+/// A journal refusal of a retry that stops the run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Refusal {
+    /// A pause request is pending.
+    Pause,
+    /// A tool of the run is unsettled, which R2 forbids before a retry.
+    UnsettledTool,
+}
+
+impl Refusal {
+    pub(super) async fn stop(
+        self,
+        executor: &Executor,
+        lease: RunLease,
+    ) -> Result<TurnOutcome, ExecutorError> {
+        match self {
+            Self::Pause => executor.pause(lease, "user requested pause").await,
+            Self::UnsettledTool => executor.block(lease, UNSETTLED_TOOL_REASON).await,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn transient(retry_after_ms: Option<u64>) -> ModelError {
+        ModelError {
+            retry_after_ms,
+            ..ModelError::transient(
+                ErrorKind::Backend,
+                "service unavailable",
+                TransientCause::ServerError,
+            )
+        }
+    }
+
+    #[test]
+    fn delays_double_up_to_the_cap_and_honor_retry_after() {
+        let policy = RetryPolicy {
+            max_retries: 5,
+            ..RetryPolicy::QWEN_PI
+        };
+        let delays = (1..=5)
+            .map(|attempt| policy.delay_ms(attempt, None))
+            .collect::<Vec<_>>();
+        assert_eq!(delays, [2_000, 4_000, 8_000, 10_000, 10_000]);
+        assert_eq!(policy.delay_ms(1, Some(1_000)), 2_000, "below the schedule");
+        assert_eq!(policy.delay_ms(1, Some(3_000)), 3_000, "a floor");
+        assert_eq!(policy.delay_ms(1, Some(30_000)), 10_000, "capped");
+        assert_eq!(policy.delay_ms(u32::MAX, Some(u64::MAX)), 10_000);
+        assert_eq!(policy.delay_ms(0, None), 2_000);
+        let unbounded = RetryPolicy {
+            base_delay_ms: u64::MAX,
+            max_delay_ms: u64::MAX,
+            ..policy
+        };
+        assert_eq!(unbounded.delay_ms(u32::MAX, None), MAX_RETRY_DELAY_MS);
+    }
+
+    #[test]
+    fn decisions_follow_the_sampled_ceiling() {
+        let first = RequestRetry::default();
+        assert_eq!(
+            decide(RetryPolicy::QWEN_PI, &first, &transient(None)),
+            Decision::Retry {
+                attempt: 1,
+                max_attempts: 2,
+                delay_ms: 2_000
+            }
+        );
+        let second = RequestRetry {
+            attempt: 1,
+            ..RequestRetry::default()
+        };
+        assert_eq!(
+            decide(RetryPolicy::QWEN_PI, &second, &transient(Some(5_000))),
+            Decision::Retry {
+                attempt: 2,
+                max_attempts: 2,
+                delay_ms: 5_000
+            }
+        );
+        let at_ceiling = RequestRetry {
+            attempt: 2,
+            ..RequestRetry::default()
+        };
+        assert_eq!(
+            decide(RetryPolicy::QWEN_PI, &at_ceiling, &transient(None)),
+            Decision::Final { max_attempts: 2 }
+        );
+        assert_eq!(
+            decide(RetryPolicy::DISABLED, &first, &transient(None)),
+            Decision::Final { max_attempts: 0 }
+        );
+        let switched_off = RetryPolicy {
+            enabled: false,
+            ..RetryPolicy::QWEN_PI
+        };
+        assert_eq!(
+            decide(switched_off, &first, &transient(None)),
+            Decision::Final { max_attempts: 0 }
+        );
+        let zero = RetryPolicy {
+            max_retries: 0,
+            ..RetryPolicy::QWEN_PI
+        };
+        assert_eq!(
+            decide(zero, &first, &transient(None)),
+            Decision::Final { max_attempts: 0 }
+        );
+        let lasting = ModelError::new(ErrorKind::Authentication, "unauthorized");
+        assert_eq!(
+            decide(RetryPolicy::QWEN_PI, &first, &lasting),
+            Decision::Final { max_attempts: 2 }
+        );
+        let excessive = RetryPolicy {
+            max_retries: 50,
+            ..RetryPolicy::QWEN_PI
+        };
+        assert_eq!(excessive.ceiling(), MAX_MODEL_RETRIES);
+        let exhausted = RequestRetry {
+            attempt: u32::MAX,
+            ..RequestRetry::default()
+        };
+        assert_eq!(
+            decide(excessive, &exhausted, &transient(None)),
+            Decision::Final {
+                max_attempts: MAX_MODEL_RETRIES
+            }
+        );
+    }
+}

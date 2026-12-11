@@ -167,6 +167,8 @@ impl Fixture {
             reason: None,
             pause_requested: false,
             pause_reason: None,
+            final_response: None,
+            model_retry: None,
         };
         (stream, run, request)
     }
@@ -460,6 +462,9 @@ fn json_stream_separates_preview_snapshots_and_durable_events() {
                 tools: Vec::new(),
                 usage: TokenUsage::default(),
                 truncated: false,
+                text_offset: 0,
+                thinking_offset: 0,
+                settings_keys: None,
             })),
         );
         let request = read(&mut stream);
@@ -535,6 +540,7 @@ fn stopped_runs_print_partial_text_and_return_distinct_statuses() {
                             usage: None,
                             reason: "truncated".into(),
                             partial_response: serde_json::Value::Null,
+                            failure: None,
                         },
                     ),
                     ended(&run, 13, state),
@@ -1048,7 +1054,7 @@ fn missing_daemon_reports_how_to_start_without_creating_directories() {
         .args(["--print", "task"])
         .output()
         .unwrap();
-    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(output.status.code(), Some(8), "unreachable");
     assert!(output.stdout.is_empty());
     assert!(
         String::from_utf8(output.stderr)
@@ -1145,6 +1151,9 @@ fn newer_executor_preview_does_not_enter_the_requested_turn_stream() {
                 tools: Vec::new(),
                 usage: TokenUsage::default(),
                 truncated: false,
+                text_offset: 0,
+                thinking_offset: 0,
+                settings_keys: None,
             })),
         );
         let request = read(&mut stream);
@@ -1248,6 +1257,15 @@ fn interruption_during_terminal_json_write_does_not_follow_a_resumed_run() {
 
 #[path = "print/ephemeral.rs"]
 mod ephemeral;
+
+#[path = "print/model_flags.rs"]
+mod model_flags;
+
+#[path = "support/pty.rs"]
+mod pty;
+
+#[path = "print/list_models.rs"]
+mod list_models;
 
 #[test]
 fn cli_prompts_expand_templates_once_and_preserve_unknown_and_builtin_commands() {

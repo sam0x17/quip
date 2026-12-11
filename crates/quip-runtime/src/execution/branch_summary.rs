@@ -359,14 +359,14 @@ impl Supervisor {
             };
             let source = match source {
                 SummarySource::Unchanged(result) => return Ok(result),
-                SummarySource::Compaction(loaded) => {
+                SummarySource::Compaction(loaded, notes) => {
                     // The shortfall compares only the system prompt and tool
                     // schemas; images belong to messages that compaction frees.
                     let fixed = FixedContextCosts::from_system(&loaded.projection.system, 0, 0);
                     if let Some(reason) = policy.ceiling_shortfall(maximum, fixed) {
                         return Err(protocol(ErrorCode::InvalidRequest, reason));
                     }
-                    SummarySource::Compaction(loaded)
+                    SummarySource::Compaction(loaded, notes)
                 }
                 source => source,
             };
@@ -462,7 +462,8 @@ fn check_identity(
 
 enum SummarySource {
     Branch(AbandonedEntries),
-    Compaction(Box<LoadedContext>),
+    /// The context to compact and the notes its checkpoint restates.
+    Compaction(Box<LoadedContext>, String),
     Unchanged(PreparedSummary),
 }
 
@@ -509,7 +510,13 @@ async fn load_source(
             {
                 SummarySource::Unchanged(PreparedSummary::Compaction(None))
             } else {
-                SummarySource::Compaction(Box::new(loaded))
+                let session = loaded.branch.session_id;
+                let notes = journal
+                    .call(move |store| store.checkpoint_notes(session))
+                    .await
+                    .map_err(store_error)?
+                    .unwrap_or_default();
+                SummarySource::Compaction(Box::new(loaded), notes)
             }
         }
     })
@@ -541,17 +548,22 @@ async fn summarize_source(
             }
             Ok(PreparedSummary::Branch(result))
         }
-        SummarySource::Compaction(loaded) => {
+        SummarySource::Compaction(loaded, notes) => {
+            let mut costs = context_costs(
+                &loaded.projection,
+                blobs,
+                provider.0.profile().image_tokens,
+                &mut ImageSizes::default(),
+            );
+            costs.fixed.other = costs
+                .fixed
+                .other
+                .saturating_add(compaction::notes_tokens(&notes));
             let Some(plan) = compaction::plan_compaction(
                 &loaded.projection,
                 loaded.branch.context_revision,
                 policy,
-                context_costs(
-                    &loaded.projection,
-                    blobs,
-                    provider.0.profile().image_tokens,
-                    &mut ImageSizes::default(),
-                ),
+                costs,
                 CompactionReason::Manual,
             )?
             else {
@@ -564,7 +576,7 @@ async fn summarize_source(
             )
             .await?;
             Ok(PreparedSummary::Compaction(Some(Box::new(
-                checkpoint.into_payload(),
+                checkpoint.with_controller_notes(notes).into_payload(),
             ))))
         }
         SummarySource::Unchanged(result) => Ok(result),

@@ -1,13 +1,20 @@
 //! Child admission, terminal settlement, and executor recovery.
 
 use super::*;
-use quip_store::{AgentTurnClaim, AgentTurnTrigger};
+use quip_store::{AgentClaim, AgentTurnClaim, AgentTurnTrigger, FinalReply, RunFence};
 
 impl Supervisor {
     pub(crate) fn notify_agent_scheduler(&self) {
         self.coordination.signal();
     }
 
+    /// Whether work prepared for a session must wait for its directory: a
+    /// shared child that writes runs alone in its checkout. It waits for any
+    /// run, user shell or other chat's background job in an overlapping
+    /// directory, and anything waits for its run or its background jobs. A
+    /// session's own jobs never hold it up: its turns go on beside them. A
+    /// one-turn answer run, which only reads and sends mail, holds nothing
+    /// up, and mail that would start a turn here starts one in its place.
     pub(in crate::execution) fn workspace_busy(&self, prepared: &PreparedExecution) -> bool {
         let directory = &prepared.tool_context.cwd;
         let shared_writer = prepared.child.as_ref().is_some_and(|child| {
@@ -16,13 +23,44 @@ impl Supervisor {
         });
         (shared_writer && self.user_shells.overlaps_directory(directory))
             || self.active.values().any(|active| {
-                (shared_writer || active.shared_writer)
+                !active.answering
+                    && (shared_writer || active.shared_writer)
                     && (active.directory.starts_with(directory)
                         || directory.starts_with(&active.directory))
             })
+            || self
+                .jobs
+                .occupies(prepared.session_id, directory, shared_writer)
+    }
+
+    /// When deferred agent mail may start its turn, while the scheduler
+    /// could start it, or when the next agent notice is due. Notices are
+    /// sent whether or not a turn could start.
+    pub fn agent_deadline(&self) -> Option<TimestampMs> {
+        let deferred = self
+            .agent_wake_at
+            .filter(|_| self.engine_available() && !self.at_active_work_limit());
+        match (deferred, self.agent_notice_at) {
+            (Some(deferred), Some(notice)) => Some(deferred.min(notice)),
+            (deferred, notice) => deferred.or(notice),
+        }
+    }
+
+    /// Re-attach the background jobs a previous daemon left running, or
+    /// report them lost.
+    pub(crate) async fn recover_jobs(&mut self) -> Result<()> {
+        self.jobs.recover().await
     }
 
     pub(crate) async fn recover_agents(&mut self) -> Result<()> {
+        let limits = self.config.mail_limits;
+        self.journal
+            .call(move |store| {
+                store.set_mail_limits(limits);
+                Ok(())
+            })
+            .await
+            .map_err(runtime_error)?;
         let mut after = None;
         loop {
             let page = self
@@ -43,8 +81,29 @@ impl Supervisor {
     }
 
     pub(crate) async fn schedule_agents(&mut self) -> Result<()> {
+        // Every pass recomputes the earliest deferral it meets.
+        self.agent_wake_at = None;
+        // Cancelled agents and deleted chats lose their background jobs.
+        self.jobs.kill_orphans().await?;
+        // A goal attempt that a shared workspace held waits for the
+        // deadline that a job's end resets.
+        if self.jobs.take_freed() {
+            self.refresh_goal_wake().await.map_err(runtime_error)?;
+        }
+        // Due notices go out first, so the turns they start are claimed in
+        // this pass.
+        let now = crate::now_ms();
+        self.agent_notice_at = self
+            .journal
+            .call(move |store| store.send_due_agent_notices(now))
+            .await
+            .map_err(runtime_error)?;
         self.stop_ineligible_children().await?;
         if !self.engine_available() || self.dispatch_closed() {
+            return Ok(());
+        }
+        // The turns it would start wait until the settings read again.
+        if self.settings_held() {
             return Ok(());
         }
         let mut after = None;
@@ -73,8 +132,31 @@ impl Supervisor {
                     .registered(id)
                     .await
                     .map_err(runtime_error)?;
-                let mut prepared = match self.prepare_execution(session) {
+                // A finished child only answers mail. When its worktree is
+                // gone it answers from its root's directory with mail tools.
+                let mut mail_only = false;
+                let mut prepared = match self.prepare_execution(session.clone()) {
                     Ok(prepared) => prepared,
+                    Err(_)
+                        if child.as_ref().is_some_and(|child| {
+                            matches!(child.state, AgentState::Complete | AgentState::Failed)
+                        }) =>
+                    {
+                        let root = self
+                            .journal
+                            .get_session(session.root_id)
+                            .await
+                            .map_err(runtime_error)?;
+                        let mut fallback = session.clone();
+                        fallback.cwd = root.cwd;
+                        match self.prepare_execution(fallback) {
+                            Ok(prepared) => {
+                                mail_only = true;
+                                prepared
+                            }
+                            Err(_) => continue,
+                        }
+                    }
                     Err(error) => {
                         if let Some(child) =
                             child.filter(|child| child.state == AgentState::Pending)
@@ -96,21 +178,40 @@ impl Supervisor {
                     }
                 };
                 prepared.child = child;
-                if self.workspace_busy(&prepared) {
-                    continue;
-                }
+                // A one-turn answer run only reads and sends mail, so it may
+                // run while its shared workspace is busy, and mail that would
+                // start a turn there starts one; other work waits.
+                let answers_only = self.workspace_busy(&prepared);
                 let model = self.coordination.model.clone();
+                let paused_root = self.coordination.settings().mail.paused_root;
                 match self
                     .journal
-                    .call(move |store| store.claim_agent_turn(id, &model, crate::now_ms()))
+                    .call(move |store| {
+                        let now = crate::now_ms();
+                        if answers_only {
+                            store.try_claim_answer_run(id, &model, paused_root, now)
+                        } else {
+                            store.try_claim_agent_turn_with(id, &model, paused_root, now)
+                        }
+                    })
                     .await
                 {
-                    Ok(Some(claim)) => {
+                    Ok(AgentClaim::Started(claim)) => {
                         let prompt = self.agent_wake_prompt(&claim).await?;
+                        let answer = match &claim.answer {
+                            Some(record) => {
+                                Some(self.answer_mode(claim.run.id, record, mail_only).await?)
+                            }
+                            None => None,
+                        };
                         prepared.child = claim.agent;
-                        self.spawn_run(&claim.run, prepared, None, prompt, true);
+                        self.spawn_run(&claim.run, prepared, None, prompt, true, answer);
                     }
-                    Ok(None) | Err(StoreError::Conflict(_) | StoreError::Busy(_)) => {}
+                    Ok(AgentClaim::Deferred(until)) => {
+                        self.agent_wake_at =
+                            Some(self.agent_wake_at.map_or(until, |at| at.min(until)));
+                    }
+                    Ok(AgentClaim::Idle) | Err(StoreError::Conflict(_) | StoreError::Busy(_)) => {}
                     Err(error) => return Err(runtime_error(error)),
                 }
             }
@@ -118,42 +219,87 @@ impl Supervisor {
         Ok(())
     }
 
+    /// How an answer run executes: its tools, narrowed to mail when its
+    /// directory is not its own, and the framing of its first mail.
+    async fn answer_mode(
+        &self,
+        run_id: RunId,
+        record: &AnswerRun,
+        mail_only: bool,
+    ) -> Result<AnswerMode> {
+        let tools = if mail_only {
+            AnswerTools::MailOnly
+        } else {
+            record.tools
+        };
+        let framing = self
+            .journal
+            .call(move |store| {
+                if mail_only {
+                    store.answer_with_mail_only(run_id)?;
+                }
+                store.answer_framing(run_id)
+            })
+            .await
+            .map_err(runtime_error)?
+            .unwrap_or_default();
+        Ok(AnswerMode {
+            tools,
+            framing,
+            requests: record.requests,
+        })
+    }
+
     async fn agent_wake_prompt(&self, claim: &AgentTurnClaim) -> Result<Option<String>> {
+        if claim.trigger == AgentTurnTrigger::DirectoryFree {
+            let next = if claim.agent.is_some() {
+                DIRECTORY_FREE_AGENT
+            } else {
+                DIRECTORY_FREE_ROOT
+            };
+            return Ok(Some(format!("{DIRECTORY_FREE} {next}")));
+        }
         self.coordination
             .wake_prompt(&claim.trigger)
             .await
             .map_err(runtime_error)
     }
 
+    /// Pause coordinated work at its next boundary when its agent was paused
+    /// or a chat above it was; abort work whose agent was cancelled or moved.
+    /// An answer run finishes its one turn.
     async fn stop_ineligible_children(&self) -> Result<()> {
         for active in self.active.values() {
             if !active.coordinated_turn || active.cancellation.is_cancelled() {
                 continue;
             }
-            let id = active.session_id;
-            let branch = active.branch_id;
             let lease = active.lease;
-            let cancel = self
+            let fence = self
                 .journal
                 .call(move |store| {
-                    if !store.agent_turn_permitted(id, branch)? {
-                        let run = store.get_run(lease.run_id)?;
-                        if matches!(run.state, RunState::Running | RunState::Waiting)
-                            && run.lease() == lease
-                        {
-                            store.execute(
-                                &CommandRequest::new(Command::RequestRunPause { lease }),
-                                crate::now_ms(),
-                            )?;
-                            return Ok(true);
-                        }
+                    let run = store.get_run(lease.run_id)?;
+                    if run.lease() != lease
+                        || !matches!(run.state, RunState::Running | RunState::Waiting)
+                    {
+                        return Ok(RunFence::None);
                     }
-                    Ok(false)
+                    let fence = store.run_fence(lease.run_id)?;
+                    let command = match fence {
+                        RunFence::None => return Ok(fence),
+                        RunFence::Boundary(cause) => {
+                            Command::RequestRunBoundaryPause { lease, cause }
+                        }
+                        RunFence::Stop => Command::RequestRunPause { lease },
+                    };
+                    store.execute(&CommandRequest::new(command), crate::now_ms())?;
+                    Ok(fence)
                 })
                 .await
                 .map_err(runtime_error)?;
-            if cancel {
-                active.cancellation.cancel();
+            match fence {
+                RunFence::None => {}
+                RunFence::Boundary(_) => active.generation_stop.cancel(),
+                RunFence::Stop => active.cancellation.cancel(),
             }
         }
         Ok(())
@@ -173,7 +319,9 @@ impl Supervisor {
                 let Some(claim) = store.agent_turn(run_id)? else {
                     return Ok(());
                 };
-                let AgentTurnClaim { run, agent, .. } = claim;
+                let AgentTurnClaim {
+                    run, agent, answer, ..
+                } = claim;
                 let now = crate::now_ms();
                 let unknown = store.session_has_unknown_tool_effects(run.session_id)?;
                 if agent
@@ -189,7 +337,35 @@ impl Supervisor {
                         }),
                         now,
                     )?;
-                    return store.settle_agent_turn(run_id);
+                    return store.settle_agent_turn(run_id, now);
+                }
+                // An answer run never changes its agent's result, and its
+                // state only when the user stopped a busy one, which pauses
+                // the agent as Esc in its work turn would. A restart leaves it
+                // interrupted to resume as it began, unless it already ended;
+                // otherwise it ends and returns its run to the state it
+                // resumed it from.
+                if let Some(record) = &answer {
+                    if recover && !store.answer_run_ended(run_id)? {
+                        if run.state == RunState::Paused {
+                            store.execute(
+                                &CommandRequest::new(Command::SetRunState {
+                                    lease: run.lease(),
+                                    state: RunState::Interrupted,
+                                    reason: Some("daemon stopped during an answer run".into()),
+                                }),
+                                now,
+                            )?;
+                        }
+                        if matches!(run.state, RunState::Paused | RunState::Interrupted) {
+                            return Ok(());
+                        }
+                    }
+                    if let Some(reply) = answer_reply(store, &blobs, run.branch_id, record)? {
+                        store.capture_reply(run.id, &reply, &policy, now)?;
+                    }
+                    store.end_stopped_answer_run(run_id, now)?;
+                    return store.settle_agent_turn(run_id, now);
                 }
                 if !unknown && !run.pause_requested {
                     let parent_ready = match &agent {
@@ -214,6 +390,15 @@ impl Supervisor {
                     }
                 }
                 if let Some(child) = agent.filter(|child| child.state == AgentState::Running) {
+                    // Only this run's own final response is a reply; a run
+                    // that ended before generating leaves an earlier one at
+                    // the end of the branch.
+                    if run.state == RunState::Completed
+                        && let Some(reply) = segment_reply(store, &blobs, &child)?
+                        && run.final_response == Some(reply.node)
+                    {
+                        store.capture_reply(run.id, &reply, &policy, now)?;
+                    }
                     let (state, reason, result) = match run.state {
                         RunState::Completed
                             if store.agent_wait(run.session_id)?.is_some()
@@ -226,7 +411,22 @@ impl Supervisor {
                             Some("awaiting delegated work".into()),
                             None,
                         ),
-                        RunState::Completed => match child_result(store, &run)? {
+                        // A child that ends its turn with an unanswered question
+                        // waits until the answer, or another reply it reads.
+                        // Either arrives as mail that wakes it.
+                        RunState::Completed if store.agent_awaits_answer(child.id)? => {
+                            (AgentState::Waiting, Some("awaiting answer".into()), None)
+                        }
+                        // A turn that ended while a command it detached
+                        // still runs waits for the command's exit notice. An
+                        // asker waits for its answer first, as above: the exit
+                        // notice wakes it all the same.
+                        RunState::Completed if store.running_job(run.session_id)?.is_some() => (
+                            AgentState::Waiting,
+                            Some("background command running".into()),
+                            None,
+                        ),
+                        RunState::Completed => match child_result(store, &run, &child)? {
                             Some(mut result) => {
                                 match git_result {
                                     Ok(Some(git)) => {
@@ -268,7 +468,7 @@ impl Supervisor {
                     let update = child_update(&child, state, reason, result);
                     store.execute_agent(&update, AgentActor::Controller, &policy, &blobs, now)?;
                 }
-                store.settle_agent_turn(run_id)
+                store.settle_agent_turn(run_id, now)
             })
             .await
             .map_err(runtime_error)
@@ -293,7 +493,9 @@ impl Supervisor {
                     || !matches!(child.workspace, AgentWorkspace::Worktree { .. })
                     || store.agent_wait(run.session_id)?.is_some()
                     || store.agent_wake_pending(run.session_id)?
+                    || store.running_job(run.session_id)?.is_some()
                     || store.has_pending_agent_children(child.id)?
+                    || store.agent_awaits_answer(child.id)?
                 {
                     return Ok(None);
                 }
@@ -318,29 +520,42 @@ impl Supervisor {
 }
 
 impl Coordination {
+    /// The instruction a turn that Quip started gets, when its trigger is not
+    /// mail the turn reads. Children that settle and waits that resolve are
+    /// reported by status mail, so they need none.
     pub(in crate::execution) async fn wake_prompt(
         &self,
         trigger: &AgentTurnTrigger,
     ) -> quip_store::Result<Option<String>> {
-        if matches!(trigger, AgentTurnTrigger::ChildrenSettled) {
-            return Ok(Some("The delegated agents have reached terminal states. Inspect their results with agent_result before closing your assignment.".into()));
+        if let AgentTurnTrigger::AnswerWaitEnded { questions } = trigger {
+            let questions = if questions.is_empty() {
+                "Your questions".to_owned()
+            } else {
+                let ids = questions.iter().map(MailId::to_string).collect::<Vec<_>>();
+                format!("Your questions {}", ids.join(", "))
+            };
+            return Ok(Some(format!(
+                "{questions} will not be answered: their recipients were cancelled, finished, or deleted. Continue without those answers, and report what you could not settle in your final message."
+            )));
         }
-        let AgentTurnTrigger::WaitResolved {
-            wait: AgentWait::Child { agent_id },
-        } = *trigger
-        else {
-            return Ok(None);
-        };
-        let agent = self
-            .journal
-            .call(move |store| store.get_agent(agent_id))
-            .await?;
-        Ok(Some(format!(
-            "The awaited child {} is now {:?}. Use agent_result to inspect its recorded outcome and decide the next step.",
-            agent.id, agent.state
-        )))
+        if let AgentTurnTrigger::AnswerOwed { question } = *trigger {
+            return self
+                .journal
+                .call(move |store| store.owed_answer_notice(question))
+                .await
+                .map(Some);
+        }
+        Ok(None)
     }
 }
+
+/// The instruction of a chat's turn once its shared directory is free, after
+/// a one-turn answer run read it its mail while the directory was busy,
+/// followed by what an agent or a root chat does next. The run may have
+/// failed before the model replied, so this does not say that it answered.
+const DIRECTORY_FREE: &str = "Your working directory is free again. While it was busy, Quip gave you your mail in a one-turn run that could not change files.";
+const DIRECTORY_FREE_AGENT: &str = "Continue your assignment now, with what that mail said. If you still wait for an answer, you may end your turn to go on waiting.";
+const DIRECTORY_FREE_ROOT: &str = "Act now on what that mail said if it needs more than you could do in that run; otherwise end your turn.";
 
 fn child_update(
     child: &AgentRecord,
@@ -360,30 +575,27 @@ fn child_update(
     }
 }
 
-fn child_result(store: &Store, run: &Run) -> quip_store::Result<Option<AgentResult>> {
-    let result = store.read_branch(run.branch_id, None, 1)?;
-    let Some(NodePayload::Message(message)) = result.last().map(|node| &node.payload) else {
-        return Ok(None);
+/// The longest summary a child result records, in characters.
+const SUMMARY_CHARS: usize = 8 * 1024;
+/// Branch nodes the result scan reads before it settles for the newest final
+/// response.
+const RESULT_SCAN_NODES: usize = 512;
+
+/// The child's report on its current assignment: the latest `result` mail it
+/// sent, or else the final response of its latest work segment. Replies to
+/// later mail from its parent leave the report as it was.
+fn child_result(
+    store: &Store,
+    run: &Run,
+    child: &AgentRecord,
+) -> quip_store::Result<Option<AgentResult>> {
+    let summary = match store.latest_result_mail(child.id, child.assignment_event)? {
+        Some(mail) => mail.body.chars().take(SUMMARY_CHARS).collect(),
+        None => match work_report(store, child)? {
+            Some(report) => report,
+            None => return Ok(None),
+        },
     };
-    if message.role != Role::Assistant
-        || message
-            .content
-            .iter()
-            .any(|block| matches!(block, ContentBlock::ToolCall { .. }))
-    {
-        return Ok(None);
-    }
-    let summary = message
-        .content
-        .iter()
-        .filter_map(|block| match block {
-            ContentBlock::Text { text } => Some(text.as_str()),
-            ContentBlock::TextBlob { preview, .. } => Some(preview.as_str()),
-            _ => None,
-        })
-        .flat_map(|text| text.chars().chain(std::iter::once('\n')))
-        .take(8 * 1024)
-        .collect::<String>();
     if summary.trim().is_empty() {
         return Ok(None);
     }
@@ -425,6 +637,481 @@ fn child_result(store: &Store, run: &Run) -> quip_store::Result<Option<AgentResu
         changed_paths: Vec::new(),
         unresolved: Vec::new(),
     }))
+}
+
+/// The final response that ended the answer run in `record`, with the mail
+/// it answered and the `agent_send` calls it made, for Quip to send as the
+/// answer it owes. Local models often answer in prose. The answer run's own
+/// nodes follow `record.after`, so the work of a run it resumed, with its
+/// final response and its sends, stays out of it. Mail that no model
+/// response followed before the answer run began, which the turn it stopped
+/// had staged, is mail it answered too. `None` when the answer run wrote no
+/// final response.
+fn answer_reply(
+    store: &Store,
+    blobs: &BlobStore,
+    branch: BranchId,
+    record: &AnswerRun,
+) -> quip_store::Result<Option<FinalReply>> {
+    let mut reply: Option<FinalReply> = None;
+    let mut before = None;
+    // Nodes read from before the answer run began, once the scan is there.
+    let mut earlier: Option<usize> = None;
+    'scan: loop {
+        let page = store.read_branch(branch, before, PAGE)?;
+        let Some(oldest) = page.last() else {
+            break;
+        };
+        before = Some(oldest.id);
+        for node in page {
+            if earlier.is_none() && Some(node.id) == record.after {
+                earlier = Some(0);
+            }
+            let Some(found) = &mut reply else {
+                match final_message(&node.payload).filter(|_| earlier.is_none()) {
+                    Some(message) => {
+                        reply = Some(reply_text(blobs, node.id, message));
+                        continue;
+                    }
+                    None => return Ok(None),
+                }
+            };
+            let Some(read) = &mut earlier else {
+                note(found, &node.payload);
+                continue;
+            };
+            *read += 1;
+            match &node.payload {
+                // The model's last response before the answer run.
+                NodePayload::Message(message) if message.role == Role::Assistant => break 'scan,
+                _ if *read > RESULT_SCAN_NODES => break 'scan,
+                NodePayload::AgentMail { items, .. } => {
+                    found
+                        .read
+                        .extend(items.iter().map(|item| item.item.mail.id));
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(reply)
+}
+
+/// The final response that ends the child's branch, with the mail the
+/// segment it ends read and the `agent_send` calls it made, when that
+/// segment replied to the parent (see `work_report`) and Quip may send it as
+/// an answer. A segment that starts the branch or runs past the scan is
+/// work.
+fn segment_reply(
+    store: &Store,
+    blobs: &BlobStore,
+    child: &AgentRecord,
+) -> quip_store::Result<Option<FinalReply>> {
+    let mut reply: Option<FinalReply> = None;
+    let mut segment = Segment::default();
+    let mut before = None;
+    let mut read = 0;
+    loop {
+        let page = store.read_branch(child.branch_id, before, PAGE)?;
+        let Some(oldest) = page.last() else {
+            return Ok(None);
+        };
+        before = Some(oldest.id);
+        for node in page {
+            read += 1;
+            if read > RESULT_SCAN_NODES {
+                return Ok(None);
+            }
+            let last = final_message(&node.payload);
+            let Some(found) = &mut reply else {
+                match last {
+                    Some(message) => {
+                        reply = Some(reply_text(blobs, node.id, message));
+                        continue;
+                    }
+                    None => return Ok(None),
+                }
+            };
+            // The final response before this segment.
+            if last.is_some() {
+                return Ok(reply.filter(|_| segment.status().is_none()));
+            }
+            note(found, &node.payload);
+            segment.record(node.id, Segment::step(store, &node.payload, child)?);
+        }
+    }
+}
+
+/// A final response: an assistant message without tool calls.
+fn final_message(payload: &NodePayload) -> Option<&Message> {
+    match payload {
+        NodePayload::Message(message)
+            if message.role == Role::Assistant
+                && !message
+                    .content
+                    .iter()
+                    .any(|block| matches!(block, ContentBlock::ToolCall { .. })) =>
+        {
+            Some(message)
+        }
+        _ => None,
+    }
+}
+
+/// The final response `node` as a reply Quip may send: its whole text, with
+/// the body of each long text block the journal keeps as a blob, read up to
+/// what one answer carries. A blob that cannot be read gives its preview.
+fn reply_text(blobs: &BlobStore, node: NodeId, message: &Message) -> FinalReply {
+    let limit = FinalReply::TEXT_BYTES;
+    let mut text = String::new();
+    let mut bytes = 0u64;
+    let mut first = true;
+    for block in &message.content {
+        let (part, length) = match block {
+            ContentBlock::Text { text } => (text.clone(), text.len() as u64),
+            ContentBlock::TextBlob {
+                source,
+                preview,
+                kind: TextBlobKind::Text,
+            } => {
+                let wanted = usize::try_from(source.byte_length)
+                    .unwrap_or(usize::MAX)
+                    .min(limit.saturating_sub(text.len()));
+                let part = (wanted > 0)
+                    .then(|| blobs.read_range(source, 0, wanted).ok())
+                    .flatten()
+                    .map(|body| match String::from_utf8(body) {
+                        Ok(part) => part,
+                        // The read ended inside a character.
+                        Err(error) => {
+                            let valid = error.utf8_error().valid_up_to();
+                            let mut body = error.into_bytes();
+                            body.truncate(valid);
+                            String::from_utf8(body).unwrap_or_default()
+                        }
+                    })
+                    .unwrap_or_else(|| preview.clone());
+                (part, source.byte_length)
+            }
+            _ => continue,
+        };
+        // Blocks are joined by newlines.
+        if !std::mem::take(&mut first) {
+            bytes = bytes.saturating_add(1);
+            if text.len() < limit {
+                text.push('\n');
+            }
+        }
+        bytes = bytes.saturating_add(length);
+        if text.len() < limit {
+            let mut end = part.len().min(limit - text.len());
+            while !part.is_char_boundary(end) {
+                end -= 1;
+            }
+            text.push_str(&part[..end]);
+        }
+    }
+    FinalReply {
+        bytes,
+        ..FinalReply::new(node, text)
+    }
+}
+
+/// Record the mail a node read and the `agent_send` calls it made in the
+/// reply whose segment it belongs to.
+fn note(reply: &mut FinalReply, payload: &NodePayload) {
+    match payload {
+        NodePayload::AgentMail { items, .. } => {
+            reply
+                .read
+                .extend(items.iter().map(|item| item.item.mail.id));
+        }
+        NodePayload::Message(message) if message.role == Role::Assistant => {
+            reply
+                .sends
+                .extend(message.content.iter().filter_map(|block| match block {
+                    ContentBlock::ToolCall {
+                        name, arguments, ..
+                    } if name == "agent_send" => Some(arguments.clone()),
+                    _ => None,
+                }));
+        }
+        _ => {}
+    }
+}
+
+/// The final response of the child's latest work segment, read back from the
+/// end of its branch. A segment runs from just after one final response (an
+/// assistant message without tool calls) through the next. It is a reply
+/// segment when it begins with mail from the parent that asks, informs or
+/// replies, it called no tools but `agent_send`, an answer wait and read-only
+/// ones, and it read no redirect, which starts a new assignment wherever it
+/// arrives.
+///
+/// Mail that replies to a question the child asked, an answer or an update
+/// read as one, continues whatever the child was doing when it asked. So a
+/// segment that reads such a reply is a reply segment only when the segment
+/// that asked is one too: a child that asks a clarifying question while it
+/// replies, and answers once it hears back, still replies, while a child that
+/// asked during its work carries on with that work. A question asked before
+/// the branch's first node or beyond the scan counts as asked during work.
+/// Every other segment, including the first on the branch, is work. `None`
+/// when the branch does not end in a final response.
+fn work_report(store: &Store, child: &AgentRecord) -> quip_store::Result<Option<String>> {
+    let mut scan = Scan::default();
+    let mut before = None;
+    let mut read = 0;
+    loop {
+        let page = store.read_branch(child.branch_id, before, PAGE)?;
+        let Some(oldest) = page.last() else {
+            return Ok(scan.finish());
+        };
+        before = Some(oldest.id);
+        for node in page {
+            read += 1;
+            if read > RESULT_SCAN_NODES {
+                return Ok(scan.newest);
+            }
+            let step = Segment::step(store, &node.payload, child)?;
+            if let Some(report) = scan.read(node.id, step) {
+                return Ok(report);
+            }
+        }
+    }
+}
+
+/// The backward scan for a child's report.
+#[derive(Default)]
+struct Scan {
+    /// The newest final response.
+    newest: Option<String>,
+    /// The segment being read and the final response that ends it.
+    current: Option<(String, Segment)>,
+    /// Segments read so far that are work or may be, newest first, with the
+    /// final responses that end them.
+    open: Vec<(String, Status)>,
+}
+
+/// What a finished segment turned out to be, short of a reply.
+enum Status {
+    Work,
+    /// A reply if the segments that sent the questions answered in it, named
+    /// by the result node of each `agent_send` call, are replies too.
+    Pending(Vec<NodeId>),
+}
+
+impl Scan {
+    /// Read the next node back. `Some` once the report is known.
+    fn read(&mut self, node: NodeId, step: Step) -> Option<Option<String>> {
+        let Some((_, segment)) = &mut self.current else {
+            return match step {
+                Step::Final(text) => {
+                    self.newest = Some(text.clone());
+                    self.current = Some((text, Segment::default()));
+                    None
+                }
+                Step::Neutral => None,
+                // The branch does not end in a final response.
+                _ => Some(None),
+            };
+        };
+        let Step::Final(text) = step else {
+            segment.record(node, step);
+            return None;
+        };
+        let (ending, segment) = self
+            .current
+            .replace((text, Segment::default()))
+            .expect("a segment is being read");
+        let status = segment.status();
+        self.close(ending, &segment.nodes, status);
+        match self.open.first() {
+            Some((report, Status::Work)) => Some(Some(report.clone())),
+            _ => None,
+        }
+    }
+
+    /// The branch's first node has been read. Its first segment is work, and
+    /// a segment still waiting on a question asked before it counts as work.
+    fn finish(mut self) -> Option<String> {
+        let (ending, segment) = self.current.take()?;
+        self.close(ending, &segment.nodes, Some(Status::Work));
+        self.open.first().map(|(report, _)| report.clone())
+    }
+
+    /// Record a finished segment, `None` for a reply, and settle the later
+    /// segments that wait on the questions it sent.
+    fn close(&mut self, ending: String, nodes: &[NodeId], status: Option<Status>) {
+        for (_, later) in &mut self.open {
+            let Status::Pending(waits) = later else {
+                continue;
+            };
+            let before = waits.len();
+            waits.retain(|node| !nodes.contains(node));
+            if waits.len() == before {
+                continue;
+            }
+            match &status {
+                Some(Status::Work) => *later = Status::Work,
+                Some(Status::Pending(more)) => {
+                    for node in more {
+                        if !waits.contains(node) {
+                            waits.push(*node);
+                        }
+                    }
+                }
+                None => {}
+            }
+        }
+        self.open
+            .retain(|(_, later)| !matches!(later, Status::Pending(waits) if waits.is_empty()));
+        if let Some(status) = status {
+            self.open.push((ending, status));
+        }
+    }
+}
+
+enum Step {
+    /// An assistant message without tool calls, with its text.
+    Final(String),
+    /// Assistant tool calls, and whether all of them leave the reply intact.
+    Calls(bool),
+    /// Agent mail.
+    Mail(MailStep),
+    /// Anything else a turn can begin with, such as user input.
+    Other,
+    /// Tool results, partial responses, prompt changes, and compaction.
+    Neutral,
+}
+
+struct MailStep {
+    /// All of it asks, informs or replies, from the parent.
+    replies: bool,
+    /// Some of it redirects the child.
+    redirect: bool,
+    /// Where the child sent each question it replies to, `None` where no
+    /// call of the child's own turn did.
+    asked: Vec<Option<NodeId>>,
+}
+
+/// One segment, read from its end towards its beginning.
+#[derive(Default)]
+struct Segment {
+    /// The earliest step read so far, which is where the segment begins:
+    /// whether it is mail that asks, informs or replies, from the parent.
+    first: Option<bool>,
+    /// Whether the segment called a tool a reply does not need, or read a
+    /// redirect or a reply to a question no call of the child's sent.
+    worked: bool,
+    /// Where the child sent the questions answered in this segment.
+    asked: Vec<NodeId>,
+    /// The nodes read, but for the final response that ends the segment.
+    nodes: Vec<NodeId>,
+}
+
+impl Segment {
+    fn step(store: &Store, payload: &NodePayload, child: &AgentRecord) -> quip_store::Result<Step> {
+        Ok(match payload {
+            NodePayload::Message(message) if message.role == Role::Assistant => {
+                let mut calls = message.content.iter().filter_map(|block| match block {
+                    ContentBlock::ToolCall {
+                        name, arguments, ..
+                    } => Some((name.as_str(), arguments)),
+                    _ => None,
+                });
+                let Some(first) = calls.next() else {
+                    return Ok(Step::Final(message_text(message)));
+                };
+                // Asking back and waiting for the answer is part of a reply.
+                let allowed = |(name, arguments): (&str, &serde_json::Value)| {
+                    name == "agent_send"
+                        || (name == "agent_wait" && arguments["kind"] == "answer")
+                        || quip_agent::executor::tool_effect(name) == EffectKind::ReadOnly
+                };
+                Step::Calls(allowed(first) && calls.all(allowed))
+            }
+            NodePayload::Message(message) if message.role == Role::User => Step::Other,
+            NodePayload::UserShell(_) | NodePayload::CustomMessage { .. } => Step::Other,
+            NodePayload::AgentMail { items, .. } => {
+                let mut step = MailStep {
+                    replies: true,
+                    redirect: false,
+                    asked: Vec::new(),
+                };
+                for item in items {
+                    let mail = &item.item.mail;
+                    let from_parent = mail.from == child.parent_id && mail.to == child.id;
+                    step.redirect |= mail.kind == MailKind::Redirect;
+                    step.replies &= from_parent
+                        && matches!(
+                            mail.kind,
+                            MailKind::Question | MailKind::Update | MailKind::Answer
+                        );
+                    if from_parent && matches!(mail.kind, MailKind::Update | MailKind::Answer) {
+                        step.asked.extend(store.replied_questions(mail.id)?);
+                    }
+                }
+                Step::Mail(step)
+            }
+            _ => Step::Neutral,
+        })
+    }
+
+    fn record(&mut self, node: NodeId, step: Step) {
+        self.nodes.push(node);
+        match step {
+            Step::Calls(allowed) => {
+                self.worked |= !allowed;
+                self.first = Some(false);
+            }
+            // A redirect is new work wherever the child reads it.
+            Step::Mail(mail) => {
+                self.worked |= mail.redirect;
+                for asked in mail.asked {
+                    match asked {
+                        Some(node) => self.asked.push(node),
+                        None => self.worked = true,
+                    }
+                }
+                self.first = Some(mail.replies);
+            }
+            Step::Other => self.first = Some(false),
+            Step::Final(_) | Step::Neutral => {}
+        }
+    }
+
+    /// `None` for a reply. A question sent from this segment and answered in
+    /// it leaves the outcome to the rest of the segment.
+    fn status(&self) -> Option<Status> {
+        if self.worked || self.first != Some(true) {
+            return Some(Status::Work);
+        }
+        let waits = self
+            .asked
+            .iter()
+            .filter(|node| !self.nodes.contains(node))
+            .copied()
+            .collect::<Vec<_>>();
+        (!waits.is_empty()).then_some(Status::Pending(waits))
+    }
+}
+
+fn message_text(message: &Message) -> String {
+    message
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::Text { text } => Some(text.as_str()),
+            ContentBlock::TextBlob {
+                preview,
+                kind: TextBlobKind::Text,
+                ..
+            } => Some(preview.as_str()),
+            _ => None,
+        })
+        .flat_map(|text| text.chars().chain(std::iter::once('\n')))
+        .take(SUMMARY_CHARS)
+        .collect()
 }
 
 fn runtime_error(error: StoreError) -> RuntimeError {

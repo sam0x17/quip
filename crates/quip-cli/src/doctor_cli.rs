@@ -1,7 +1,8 @@
 use crate::capacity_view::{AUTO_PROBE_IDLE_NOTE, CapacityView};
 use quip_runtime::{
-    AppliedSettings, Client, CredentialMode, ExecutionSettings, RuntimeError, RuntimePaths,
-    Settings, SettingsError, SettingsSnapshot, SettingsStamp, SettingsStore,
+    AppliedSettings, AppliedState, Client, CredentialMode, ExecutionSettings, RuntimeError,
+    RuntimePaths, Settings, SettingsError, SettingsSnapshot, SettingsStamp, SettingsStore,
+    applied_state,
     capacity::{grouped, host::Eligibility},
     engine::{
         EngineIntent, INVALID_ENGINE_INTENT,
@@ -13,10 +14,10 @@ use quip_runtime::{
         CommandRunner, ManagerState, ServiceError, ServiceManager, ServiceSpec, ServiceStatus,
         SystemCommandRunner,
     },
+    settings::AgentsRead,
 };
 use quip_types::{
-    CapacityCommand, ClientAction, DaemonIdentity, ErrorCode, LifecycleStatus, MemoryMode,
-    ServerResult,
+    CapacityCommand, ClientAction, ErrorCode, LifecycleStatus, MemoryMode, ServerResult,
 };
 use serde::Serialize;
 use std::{
@@ -152,7 +153,7 @@ pub(crate) async fn run(
         .as_ref()
         .ok()
         .and_then(|daemon| daemon.as_ref()?.gpu_wait.clone());
-    let identity = report_daemon(
+    let status = report_daemon(
         &mut report,
         daemon.map(|daemon| daemon.map(|live| live.status)),
     );
@@ -163,16 +164,14 @@ pub(crate) async fn run(
             format!("A model dispatch waits for the GPU: {wait}"),
         );
     }
+    let identity = status.as_ref().map(|status| &status.identity);
     let installed = report_service(&mut report, service);
     if cfg!(target_os = "linux") && installed {
         let home = env::var_os("HOME").map_or_else(|| PathBuf::from("/"), PathBuf::from);
         let uid = rustix::process::geteuid().as_raw();
         check_linger(&mut report, &SystemCommandRunner, uid, &home).await;
     }
-    let credential_mode = if identity
-        .as_ref()
-        .map_or(installed, |daemon| daemon.service_id.is_some())
-    {
+    let credential_mode = if identity.map_or(installed, |daemon| daemon.service_id.is_some()) {
         CredentialMode::Service
     } else {
         CredentialMode::Foreground
@@ -181,7 +180,7 @@ pub(crate) async fn run(
         &mut report,
         paths,
         &executable,
-        identity.as_ref(),
+        status.as_ref(),
         credential_mode,
         live,
     );
@@ -375,7 +374,7 @@ fn socket_error(error: RuntimeError) -> &'static str {
 fn report_daemon(
     report: &mut Report,
     daemon: Result<Option<LifecycleStatus>, &'static str>,
-) -> Option<DaemonIdentity> {
+) -> Option<LifecycleStatus> {
     let daemon = match daemon {
         Ok(Some(daemon)) => daemon,
         Ok(None) => {
@@ -409,7 +408,7 @@ fn report_daemon(
             daemon.identity.pid
         ),
     );
-    Some(daemon.identity)
+    Some(daemon)
 }
 
 async fn inspect_service(
@@ -528,7 +527,7 @@ fn check_settings(
     report: &mut Report,
     paths: &RuntimePaths,
     executable: &Path,
-    identity: Option<&DaemonIdentity>,
+    daemon: Option<&LifecycleStatus>,
     credential_mode: CredentialMode,
     live: LiveCapacity,
 ) {
@@ -558,6 +557,7 @@ fn check_settings(
         }
         Err(error) => {
             report.record("desired_settings", Status::Failed, error.to_string());
+            check_agent_settings(report, &store, &error);
             return;
         }
     };
@@ -565,8 +565,8 @@ fn check_settings(
     let mut runs_saved = false;
     match store.load_applied(&paths.state) {
         Ok(record) => {
-            check_applied(report, desired, record.as_ref(), identity);
-            runs_saved = runs_saved_settings(desired, record.as_ref(), identity);
+            check_applied(report, desired, record.as_ref(), daemon);
+            runs_saved = runs_saved_settings(desired, record.as_ref(), daemon);
         }
         Err(error) => report.record("applied_settings", Status::Failed, error.to_string()),
     }
@@ -583,6 +583,41 @@ fn check_settings(
         check_capacity(report, &snapshot.settings, paths, live, runs_saved);
         check_previous_defaults(report, &snapshot.settings);
         check_lightpanda(report, &snapshot.settings);
+    }
+}
+
+/// What a running daemon makes of settings that do not load whole: it reads
+/// the agent permissions from their own tables but widens nothing from such
+/// a file, keeps those it last read for a newer file, and holds turns while
+/// they cannot be read.
+fn check_agent_settings(report: &mut Report, store: &SettingsStore, error: &SettingsError) {
+    if let SettingsError::UnsupportedVersion(version) = error
+        && *version > quip_runtime::settings::SETTINGS_SCHEMA_VERSION
+    {
+        report.record(
+            "agent_settings",
+            Status::Notice,
+            "Settings were saved by a newer Quip; restart the daemon to use them.",
+        );
+        return;
+    }
+    match store.load_agents() {
+        AgentsRead::Held(keys) => report.record(
+            "agent_settings",
+            Status::Failed,
+            format!(
+                "Waiting for settings.toml ({keys}). Turns, goal attempts and child turns wait until it is fixed."
+            ),
+        ),
+        AgentsRead::Ready { unread, .. } => report.record(
+            "agent_settings",
+            Status::Notice,
+            format!(
+                "Part of settings.toml cannot be read ({}). Running turns keep their tools; until it is fixed, a narrowing of the agent permissions applies at once and a widening waits.",
+                unread.unwrap_or_else(|| error.to_string())
+            ),
+        ),
+        AgentsRead::Missing => {}
     }
 }
 
@@ -638,20 +673,18 @@ fn engine_detail(intent: Result<EngineIntent, RuntimeError>, state: &Path) -> (S
     }
 }
 
-/// Whether the running daemon applied exactly the saved settings, without
-/// startup overrides. Only then does its next engine start use what the
-/// saved settings resolve to.
+/// Whether the running daemon applied the saved settings without startup
+/// overrides: it started from them, or applied every later change without
+/// a restart, which leaves the settings an engine start reads as they were
+/// saved. Only then does its next engine start use what the saved settings
+/// resolve to.
 fn runs_saved_settings(
     desired: Option<&SettingsStamp>,
     applied: Option<&AppliedSettings>,
-    identity: Option<&DaemonIdentity>,
+    daemon: Option<&LifecycleStatus>,
 ) -> bool {
-    applied.is_some_and(|applied| {
-        identity == Some(&applied.daemon)
-            && desired.is_some()
-            && applied.captured.as_ref() == desired
-            && !applied.has_overrides
-    })
+    desired.is_some()
+        && daemon.is_some_and(|daemon| applied_state(desired, applied, daemon).is_applied())
 }
 
 /// Report the context ceiling and instance count the saved settings and
@@ -838,11 +871,13 @@ fn check_lightpanda(report: &mut Report, settings: &Settings) {
     report.record("lightpanda", status, detail);
 }
 
+/// A running daemon has applied the saved settings when it started from them
+/// or applied every later change without a restart.
 fn check_applied(
     report: &mut Report,
     desired: Option<&SettingsStamp>,
     applied: Option<&AppliedSettings>,
-    identity: Option<&DaemonIdentity>,
+    daemon: Option<&LifecycleStatus>,
 ) {
     let Some(applied) = applied else {
         report.record(
@@ -856,25 +891,69 @@ fn check_applied(
         || "startup defaults".into(),
         |stamp| format!("revision {}", stamp.revision),
     );
-    let (status, detail) = if identity != Some(&applied.daemon) {
-        (Status::Notice, format!("Last daemon loaded {revision}."))
-    } else if applied.captured.as_ref() != desired {
-        (
+    let Some(daemon) = daemon.filter(|daemon| daemon.identity == applied.daemon) else {
+        report.record(
+            "applied_settings",
             Status::Notice,
-            format!("The running daemon loaded {revision}. Saved settings differ from startup."),
-        )
-    } else if applied.has_overrides {
-        (
-            Status::Notice,
-            format!("The running daemon loaded {revision} with startup overrides."),
-        )
-    } else {
-        (
+            format!("Last daemon loaded {revision}."),
+        );
+        return;
+    };
+    let (status, detail) = match applied_state(desired, Some(applied), daemon) {
+        AppliedState::Started => (
             Status::Ok,
             format!("The running daemon loaded the saved settings at {revision}."),
-        )
+        ),
+        AppliedState::AppliedLive => (
+            Status::Ok,
+            format!(
+                "The running daemon loaded {revision} and applied saved revision {} without a restart.",
+                desired.map_or(0, |stamp| stamp.revision)
+            ),
+        ),
+        AppliedState::RestartRequired { paths } => (
+            Status::Notice,
+            format!(
+                "The running daemon loaded {revision}. Saved changes to {} take effect at the next daemon start.",
+                summarize(&paths)
+            ),
+        ),
+        AppliedState::Overrides { changes_applied } => (
+            Status::Notice,
+            match (changes_applied, desired) {
+                (false, _) => format!(
+                    "The running daemon loaded {revision} with startup overrides. Saved settings differ from startup."
+                ),
+                (true, Some(stamp)) if applied.captured.as_ref() != Some(stamp) => format!(
+                    "The running daemon loaded {revision} with startup overrides and applied saved revision {} without a restart.",
+                    stamp.revision
+                ),
+                (true, _) => {
+                    format!("The running daemon loaded {revision} with startup overrides.")
+                }
+            },
+        ),
+        AppliedState::Invalid { error } => (
+            Status::Notice,
+            format!(
+                "The running daemon loaded {revision} and keeps its last valid settings: {error}"
+            ),
+        ),
+        AppliedState::Pending | AppliedState::Unrecorded => (
+            Status::Notice,
+            format!("The running daemon loaded {revision}. Saved settings differ from startup."),
+        ),
     };
     report.record("applied_settings", status, detail);
+}
+
+/// Up to four paths, then a count of the rest.
+fn summarize(paths: &[String]) -> String {
+    let mut shown = paths.iter().take(4).cloned().collect::<Vec<_>>().join(", ");
+    if paths.len() > 4 {
+        shown.push_str(&format!(" and {} more", paths.len() - 4));
+    }
+    shown
 }
 
 fn check_backend(
@@ -1010,6 +1089,62 @@ mod tests {
             check.detail.clone(),
             runner.seen.into_inner().unwrap(),
         )
+    }
+
+    fn agent_settings_check(text: &str) -> Option<(Status, String)> {
+        let root = tempfile::tempdir().unwrap();
+        let config = root.path().join("config");
+        let store = SettingsStore::open(&config).unwrap();
+        store.initialize(Settings::default()).unwrap();
+        let file = config.join("settings.toml");
+        std::fs::write(&file, text).unwrap();
+        let error = store.load().unwrap_err();
+        let mut report = Report {
+            version: "test",
+            os: "linux",
+            architecture: "x86_64",
+            checks: Vec::new(),
+        };
+        check_agent_settings(&mut report, &store, &error);
+        report
+            .checks
+            .iter()
+            .find(|check| check.name == "agent_settings")
+            .map(|check| (check.status, check.detail.clone()))
+    }
+
+    #[test]
+    fn doctor_reports_settings_the_daemon_holds_turns_for_or_keeps_reading() {
+        let (status, detail) =
+            agent_settings_check("schema_version = 1\nrevision = 1\nbroken = [\n").unwrap();
+        assert!(status == Status::Failed, "{detail}");
+        assert!(
+            detail.starts_with("Waiting for settings.toml (invalid TOML at line "),
+            "{detail}"
+        );
+        let (status, detail) =
+            agent_settings_check("schema_version = 1\nrevision = 1\nfuture = \"sk-not-shown\"\n")
+                .unwrap();
+        assert!(status == Status::Notice, "{detail}");
+        assert!(detail.starts_with("Part of settings.toml cannot be read (future is unknown)."));
+        assert!(!detail.contains("sk-not-shown"));
+        // A misspelled restriction is named, never reported as fine.
+        let (status, detail) = agent_settings_check(
+            "schema_version = 1\nrevision = 1\n\n[execution]\nmode = \"journal_only\"\n\n[agents.permission]\nfiles = \"read\"\n",
+        )
+        .unwrap();
+        assert!(status == Status::Notice, "{detail}");
+        assert!(
+            detail.contains("(agents.permission is unknown)")
+                && detail.contains("a widening waits"),
+            "{detail}"
+        );
+        let (status, detail) = agent_settings_check("schema_version = 2\nrevision = 1\n").unwrap();
+        assert!(status == Status::Notice, "{detail}");
+        assert_eq!(
+            detail,
+            "Settings were saved by a newer Quip; restart the daemon to use them."
+        );
     }
 
     #[tokio::test]
@@ -1549,7 +1684,7 @@ mod tests {
             revision,
             digest: format!("sha256:{revision}"),
         };
-        let daemon = DaemonIdentity {
+        let identity = quip_types::DaemonIdentity {
             instance_id: quip_types::CommandId::new(),
             pid: 4_242,
             state_dir: "/state".into(),
@@ -1557,12 +1692,23 @@ mod tests {
             executable: "/bin/quip".into(),
             service_id: None,
         };
+        let running = |identity: &quip_types::DaemonIdentity,
+                       settings: Option<quip_types::LiveSettingsStatus>| {
+            LifecycleStatus {
+                identity: identity.clone(),
+                generation: 0,
+                admission_open: true,
+                operation: None,
+                settings,
+            }
+        };
+        let daemon = running(&identity, None);
         let applied = AppliedSettings {
             application: "quip".into(),
             schema_version: 1,
             state_dir: "/state".into(),
             config_dir: "/config".into(),
-            daemon: daemon.clone(),
+            daemon: identity.clone(),
             captured: Some(stamp(3)),
             effective_digest: "sha256:effective".into(),
             has_overrides: false,
@@ -1574,11 +1720,35 @@ mod tests {
             Some(&applied),
             Some(&daemon)
         ));
-        // Saved again since the daemon started.
+        // Saved again since the daemon started, which the daemon has not
+        // reported applying.
         assert!(!runs_saved_settings(
             Some(&stamp(4)),
             Some(&applied),
             Some(&daemon)
+        ));
+        // A daemon that applied the later save without a restart runs it,
+        // unless part of it waits for one.
+        let live = |restart_pending: Vec<String>| {
+            running(
+                &identity,
+                Some(quip_types::LiveSettingsStatus {
+                    structural: Some(stamp(3).to_revision()),
+                    hot: Some(stamp(4).to_revision()),
+                    restart_pending,
+                    error: None,
+                }),
+            )
+        };
+        assert!(runs_saved_settings(
+            Some(&stamp(4)),
+            Some(&applied),
+            Some(&live(Vec::new()))
+        ));
+        assert!(!runs_saved_settings(
+            Some(&stamp(4)),
+            Some(&applied),
+            Some(&live(vec!["capacity.auto_probe".into()]))
         ));
         // Started with overrides, recorded by another daemon, with no
         // daemon running, or with no saved settings.
@@ -1586,10 +1756,13 @@ mod tests {
             has_overrides: true,
             ..applied.clone()
         };
-        let other = DaemonIdentity {
-            pid: 4_343,
-            ..daemon.clone()
-        };
+        let other = running(
+            &quip_types::DaemonIdentity {
+                pid: 4_343,
+                ..identity.clone()
+            },
+            None,
+        );
         assert!(!runs_saved_settings(
             Some(&saved),
             Some(&overridden),

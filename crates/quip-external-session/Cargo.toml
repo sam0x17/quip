@@ -1,0 +1,38 @@
+[package]
+name = "quip-external-session"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Claude Code session and Codex rollout file formats, discovery and bounded scans"
+documentation = "https://docs.rs/quip-external-session"
+keywords = ["claude-code", "codex", "transcript", "session", "quip"]
+categories = ["parser-implementations", "development-tools", "artificial-intelligence"]
+readme = "README.md"
+include = [
+    "src/**",
+    "tests/**",
+    # Tests that read the repository's shared fixtures/ need the workspace;
+    # they run in CI, not from the package.
+    "!tests/claude_read.rs",
+    "!tests/codex_read.rs",
+    "Cargo.toml",
+    "README.md",
+    "LICENSE",
+]
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+uuid = { workspace = true, features = ["v4"] }
+unicode-normalization.workspace = true
+rustix = { workspace = true, features = ["fs"] }
+
+[dev-dependencies]
+tempfile.workspace = true

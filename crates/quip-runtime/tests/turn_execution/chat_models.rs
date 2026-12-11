@@ -1,8 +1,9 @@
 use super::*;
 use quip_runtime::{
     capacity::{CapacityReceipt, CapacityTarget, write_receipt},
-    settings::{CredentialMode, ExecutionSettings, ExternalQwenSettings, Settings},
+    settings::{AuthReference, CredentialMode, ExecutionSettings, ExternalQwenSettings, Settings},
 };
+use std::collections::BTreeMap;
 
 async fn state(client: &mut Client, session_id: SessionId) -> ChatModelState {
     let ServerResult::ChatModels(state) =
@@ -175,6 +176,266 @@ async fn model_and_thinking_changes_reach_the_next_request_and_survive_daemon_re
             .state,
         RunState::Completed
     );
+    daemon.stop().await;
+}
+
+async fn catalog(client: &mut Client) -> ChatModelCatalog {
+    let ServerResult::ChatModelCatalog(catalog) = ask(client, ClientAction::ListChatModels).await
+    else {
+        panic!("expected the chat model catalog");
+    };
+    catalog
+}
+
+fn two_models(endpoint: String) -> quip_runtime::ExecutionConfig {
+    Settings {
+        execution: ExecutionSettings::ExternalQwen(ExternalQwenSettings {
+            endpoint,
+            model: "primary".into(),
+            additional_models: vec!["alternate".into()],
+            context_tokens: 200_000,
+            output_tokens: 32_768,
+            ..ExternalQwenSettings::default()
+        }),
+        ..Settings::default()
+    }
+    .execution_config(std::env::current_exe().unwrap(), CredentialMode::Foreground)
+    .unwrap()
+    .unwrap()
+}
+
+/// What `quip --list-models` shows when no daemon answers: the catalog a
+/// daemon started from the same settings lists, after the same capacity
+/// receipt, without resolving the endpoint's credential.
+#[tokio::test]
+async fn settings_give_the_catalog_their_daemon_lists_without_a_credential() {
+    let (_listener, endpoint) = listener().await;
+    let fixture = Fixture::new();
+    let settings = |auth| Settings {
+        execution: ExecutionSettings::ExternalQwen(ExternalQwenSettings {
+            endpoint: endpoint.clone(),
+            model: "primary".into(),
+            additional_models: vec!["alternate".into()],
+            context_tokens: 200_000,
+            output_tokens: 32_768,
+            auth,
+            ..ExternalQwenSettings::default()
+        }),
+        ..Settings::default()
+    };
+    let unresolved = settings(Some(AuthReference::Environment {
+        name: "QUIP_FIXTURE_UNSET_CREDENTIAL".into(),
+    }));
+    let configured = settings(None);
+    for receipt in [None, Some(50_000)] {
+        if let Some(tokens) = receipt {
+            let target = CapacityTarget::for_settings(&configured).unwrap();
+            write_receipt(
+                &fixture.paths.state,
+                &CapacityReceipt::new(target.profile, tokens, 1_796_774_400_000, "fixture probe"),
+            )
+            .unwrap();
+        }
+        let config = configured
+            .execution_config(std::env::current_exe().unwrap(), CredentialMode::Foreground)
+            .unwrap()
+            .unwrap();
+        let (daemon, mut client) = fixture.start_config(Some(config)).await;
+        let listed = catalog(&mut client).await;
+        daemon.stop().await;
+        assert_eq!(listed.models[0].context_tokens, receipt.unwrap_or(200_000));
+        for settings in [&configured, &unresolved] {
+            assert_eq!(
+                settings.chat_model_catalog(&fixture.paths.state).unwrap(),
+                listed
+            );
+        }
+    }
+    // The daemon itself needs the credential.
+    assert!(
+        unresolved
+            .execution_config(std::env::current_exe().unwrap(), CredentialMode::Foreground)
+            .is_err()
+    );
+    assert_eq!(
+        Settings::default()
+            .chat_model_catalog(&fixture.paths.state)
+            .unwrap(),
+        ChatModelCatalog::default()
+    );
+}
+
+#[tokio::test]
+async fn the_catalog_lists_every_model_with_its_limits_and_the_default() {
+    let (_listener, endpoint) = listener().await;
+    let fixture = Fixture::new();
+    let (daemon, mut client) = fixture.start_config(Some(two_models(endpoint))).await;
+    let listed = catalog(&mut client).await;
+    assert_eq!(listed.default_model.as_deref(), Some("primary"));
+    let levels = vec![
+        ReasoningLevel::Off,
+        ReasoningLevel::Low,
+        ReasoningLevel::High,
+        ReasoningLevel::Xhigh,
+    ];
+    let model = |id: &str| ChatModel {
+        id: id.into(),
+        name: id.into(),
+        provider: "OpenAI-compatible".into(),
+        thinking_levels: levels.clone(),
+        context_tokens: 200_000,
+        // An eighth of the window, below the 32,768 the endpoint allows.
+        output_tokens: 25_000,
+        images: true,
+    };
+    assert_eq!(listed.models, [model("primary"), model("alternate")]);
+    // A chat's own state carries the same models, and the catalog needs no chat.
+    let session = fixture.session(&mut client).await;
+    assert_eq!(state(&mut client, session.id).await.models, listed.models);
+    daemon.stop().await;
+
+    // A daemon without an inference backend routes no models.
+    let (daemon, mut client) = fixture.start_config(None).await;
+    assert_eq!(catalog(&mut client).await, ChatModelCatalog::default());
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn a_model_and_thinking_batch_applies_as_one_revision_or_not_at_all() {
+    let (_listener, endpoint) = listener().await;
+    let fixture = Fixture::new();
+    let (daemon, mut client) = fixture.start_config(Some(two_models(endpoint))).await;
+    let session = fixture.session(&mut client).await;
+    let initial = state(&mut client, session.id).await;
+    let batch = change(
+        &mut client,
+        &initial,
+        ChatModelChange::Batch(vec![
+            ChatModelChange::Model("alternate".into()),
+            ChatModelChange::Thinking(ReasoningLevel::Off),
+        ]),
+    )
+    .await;
+    assert_eq!(batch.preferences.revision, initial.preferences.revision + 1);
+    assert_eq!(
+        (
+            batch.display.model.as_str(),
+            batch.display.thinking.as_str()
+        ),
+        ("alternate", "off")
+    );
+    let refused = client
+        .request(update(
+            &batch,
+            ChatModelChange::Batch(vec![
+                ChatModelChange::Model("primary".into()),
+                ChatModelChange::Thinking(ReasoningLevel::Low),
+                ChatModelChange::Model("unserved".into()),
+            ]),
+        ))
+        .await;
+    assert!(rejected(refused));
+    assert_eq!(state(&mut client, session.id).await, batch);
+
+    // At most MAX_CHAT_MODEL_BATCH changes, and never a nested batch.
+    let thinking =
+        |count| ChatModelChange::Batch(vec![ChatModelChange::Thinking(ReasoningLevel::Low); count]);
+    assert!(rejected(
+        client
+            .request(update(&batch, thinking(MAX_CHAT_MODEL_BATCH + 1)))
+            .await
+    ));
+    let full = change(&mut client, &batch, thinking(MAX_CHAT_MODEL_BATCH)).await;
+    assert_eq!(full.preferences.revision, batch.preferences.revision + 1);
+    assert_eq!(full.display.thinking, "low");
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn scoped_thinking_levels_must_lie_in_the_resulting_scope() {
+    let (_listener, endpoint) = listener().await;
+    let fixture = Fixture::new();
+    let (daemon, mut client) = fixture.start_config(Some(two_models(endpoint))).await;
+    let session = fixture.session(&mut client).await;
+    let initial = state(&mut client, session.id).await;
+    let levels = |pairs: &[(&str, PiThinkingLevel)]| {
+        ChatModelChange::ScopedThinking(
+            pairs
+                .iter()
+                .map(|(id, level)| ((*id).to_owned(), *level))
+                .collect(),
+        )
+    };
+    let scope = |ids: &[&str]| ChatModelChange::Scope(ids.iter().map(|id| (*id).into()).collect());
+    for refused in [
+        // The default scope is empty, so no model can have a level.
+        levels(&[("alternate", PiThinkingLevel::Low)]),
+        // The scope that results from the batch decides, whatever the order.
+        ChatModelChange::Batch(vec![
+            scope(&["primary"]),
+            levels(&[("alternate", PiThinkingLevel::Low)]),
+        ]),
+        ChatModelChange::Batch(vec![
+            levels(&[("alternate", PiThinkingLevel::Low)]),
+            scope(&["primary"]),
+        ]),
+        // Only models the daemon routes.
+        ChatModelChange::Batch(vec![
+            scope(&["primary"]),
+            levels(&[("unserved", PiThinkingLevel::Low)]),
+        ]),
+    ] {
+        assert!(rejected(client.request(update(&initial, refused)).await));
+    }
+    assert_eq!(state(&mut client, session.id).await, initial);
+
+    // Pi's levels are stored as requested, including ones these models lack.
+    let scoped = change(
+        &mut client,
+        &initial,
+        ChatModelChange::Batch(vec![
+            levels(&[
+                ("alternate", PiThinkingLevel::Max),
+                ("primary", PiThinkingLevel::Medium),
+            ]),
+            scope(&["alternate", "primary"]),
+            ChatModelChange::Model("alternate".into()),
+        ]),
+    )
+    .await;
+    assert_eq!(
+        scoped.preferences.revision,
+        initial.preferences.revision + 1
+    );
+    assert_eq!(
+        scoped.preferences.scoped_thinking,
+        BTreeMap::from([
+            ("alternate".into(), PiThinkingLevel::Max),
+            ("primary".into(), PiThinkingLevel::Medium),
+        ])
+    );
+    // Narrowing the scope drops the levels of the models it removes.
+    let narrowed = change(&mut client, &scoped, scope(&["alternate"])).await;
+    assert_eq!(
+        narrowed.preferences.scoped_thinking,
+        BTreeMap::from([("alternate".into(), PiThinkingLevel::Max)])
+    );
+    daemon.stop().await;
+
+    // The levels left are read back from the journal.
+    let (daemon, mut client) = fixture
+        .start_config(Some(two_models(listener().await.1)))
+        .await;
+    assert_eq!(state(&mut client, session.id).await, narrowed);
+    // An empty map clears them, inside the current scope.
+    let cleared = change(&mut client, &narrowed, levels(&[])).await;
+    assert!(cleared.preferences.scoped_thinking.is_empty());
+    daemon.stop().await;
+
+    let (daemon, mut client) = fixture
+        .start_config(Some(two_models(listener().await.1)))
+        .await;
+    assert_eq!(state(&mut client, session.id).await, cleared);
     daemon.stop().await;
 }
 
@@ -442,6 +703,9 @@ async fn context_ceilings_are_validated_clamped_and_reach_the_request() {
         .await;
     let measured = state(&mut client, session.id).await;
     assert_eq!(measured.context_limit, 50_000);
+    // The catalog reports the measured ceiling, not the configured one.
+    assert_eq!(catalog(&mut client).await.models[0].context_tokens, 50_000);
+    assert_eq!(measured.models[0].context_tokens, 50_000);
     assert_eq!(measured.context_choices, [16_384, 32_768, 50_000]);
     assert_eq!(measured.display.context_tokens, 50_000);
     assert_eq!(

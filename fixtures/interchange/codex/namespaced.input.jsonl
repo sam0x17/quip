@@ -1,0 +1,10 @@
+{"timestamp":"2026-12-02T09:00:01.000Z","type":"session_meta","payload":{"id":"0199a0b1-7c2d-7e3f-8a4b-5c6d7e8f9a0b","timestamp":"2026-12-02T09:00:00.000Z","cwd":"/work/demo","originator":"codex_cli_rs","cli_version":"0.175.0","model_provider":"openai","source":"cli","base_instructions":{"text":"You are a coding agent. (synthetic)"},"git":{"branch":"main","commit_hash":"0000000000000000000000000000000000000000"}}}
+{"timestamp":"2026-12-02T09:00:02.000Z","type":"event_msg","payload":{"type":"task_started","turn_id":"turn-1","model_context_window":272000}}
+{"timestamp":"2026-12-02T09:00:03.000Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Search the issue tracker for flaky tests."}]}}
+{"timestamp":"2026-12-02T09:00:04.000Z","type":"event_msg","payload":{"type":"item_completed","thread_id":"0199a0b1-7c2d-7e3f-8a4b-5c6d7e8f9a0b","turn_id":"t","item":{"type":"UserMessage","id":"um","content":[{"type":"text","text":"Search the issue tracker for flaky tests.","text_elements":[]}]}}}
+{"timestamp":"2026-12-02T09:00:05.000Z","type":"response_item","payload":{"type":"function_call","name":"search_issues","arguments":"{\"query\": \"flaky\"}","call_id":"call_n1","namespace":"mcp__tracker"}}
+{"timestamp":"2026-12-02T09:00:06.000Z","type":"response_item","payload":{"type":"function_call_output","call_id":"call_n1","output":"#12 flaky parser test"}}
+{"timestamp":"2026-12-02T09:00:07.000Z","type":"response_item","payload":{"type":"web_search_call","status":"completed","action":{"type":"search","query":"rust flaky test retry"}}}
+{"timestamp":"2026-12-02T09:00:08.000Z","type":"response_item","payload":{"type":"agent_message","author":"/root/worker","recipient":"/root","content":[{"type":"input_text","text":"Found one issue."}]}}
+{"timestamp":"2026-12-02T09:00:09.000Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Issue #12 tracks it."}]}}
+{"timestamp":"2026-12-02T09:00:10.000Z","type":"event_msg","payload":{"type":"task_complete","turn_id":"turn-1","last_agent_message":null}}

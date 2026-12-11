@@ -6,15 +6,20 @@ mod gate;
 mod git;
 #[cfg(feature = "mcp")]
 pub mod mcp;
+pub mod process;
 mod search;
 mod shell;
 mod shell_guard;
+mod spool;
 
 pub(crate) use common::*;
+pub use files::{real_path, write_target};
 pub(crate) use gate::encode_exec_gate;
 pub use gate::{MAX_EXEC_GATE_BYTES, exec_shell_gate};
 pub use git::{GitIntegrateArgs, GitWorktree, GitWorktreeArgs, GitWorktreeResult};
+pub use shell::{BackgroundJob, JOB_TAIL_BYTES, JobEnd, SpooledJob};
 pub use shell_guard::run_shell_guard;
+pub use spool::{JOB_SPOOL_COMMAND, Spool, SpooledOutput, run_job_spool};
 
 use crate::{ToolError, ToolResult};
 use quip_types::{BlobRef, ProcessIdentity, ToolDefinition};
@@ -24,7 +29,7 @@ use std::{
     ffi::OsString,
     future::Future,
     io::Read,
-    path::PathBuf,
+    path::{Path, PathBuf},
     pin::Pin,
     sync::{Arc, Mutex},
     time::Duration,
@@ -58,6 +63,25 @@ pub trait ProcessObserver: Send + Sync {
 
     /// A live display can observe captured stdout and stderr before the final result.
     fn output(&self, _bytes: &[u8]) {}
+}
+
+pub type JobFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Keeps a long `bash` command running in the background after its call
+/// settles, so the call's turn can go on. The runtime decides when a call
+/// should detach and owns the job afterwards.
+pub trait JobHost: Send + Sync {
+    /// How long a call runs before it may detach.
+    fn detach_after(&self) -> Duration;
+
+    /// Resolves once the call should detach. The shell waits for it only
+    /// after the call has run `detach_after`.
+    fn wanted(&self) -> JobFuture<'_, ()>;
+
+    /// Takes the running command and returns the job's ID, or gives the
+    /// command back when it may not detach, as over a job limit. A command
+    /// given back keeps running in the foreground and does not detach again.
+    fn adopt(&self, job: BackgroundJob) -> JobFuture<'_, Result<String, BackgroundJob>>;
 }
 
 #[derive(Clone, Debug)]
@@ -118,9 +142,44 @@ pub struct ToolContext {
     pub limits: ToolLimits,
     pub artifacts: Arc<dyn ArtifactSink>,
     pub process_observer: Arc<dyn ProcessObserver>,
+    /// Where a long `bash` call may detach to; `None` keeps every call in
+    /// the foreground.
+    pub jobs: Option<Arc<dyn JobHost>>,
 }
 
+/// The variable naming the chat that a tool or a user shell command runs for,
+/// as `CODEX_THREAD_ID` does in Codex. The chat id is not a secret.
+pub const SESSION_ID_VARIABLE: &str = "QUIP_SESSION_ID";
+
+/// The variables that point a `quip` client at a daemon's state and
+/// configuration directories, as `--state-dir` and `--config-dir` do.
+pub const STATE_DIR_VARIABLE: &str = "QUIP_HOME";
+pub const CONFIG_DIR_VARIABLE: &str = "QUIP_CONFIG_HOME";
+
 impl ToolContext {
+    /// Names the chat in the environment of every process this context
+    /// starts, replacing any value captured from the client (a client run
+    /// inside another chat's shell carries that chat's id).
+    pub fn set_session_id(&mut self, id: &str) {
+        self.set_variable(SESSION_ID_VARIABLE, id);
+    }
+
+    /// Points a `quip` that a process of this context runs at the daemon
+    /// that owns the chat, whose directories are `state` and `config`. The
+    /// captured client environment may name another daemon, or none when
+    /// the daemon was started with flags, and `QUIP_SESSION_ID` means
+    /// nothing to another daemon.
+    pub fn set_quip_dirs(&mut self, state: &Path, config: &Path) {
+        self.set_variable(STATE_DIR_VARIABLE, state);
+        self.set_variable(CONFIG_DIR_VARIABLE, config);
+    }
+
+    /// Sets one variable, replacing any captured value.
+    fn set_variable(&mut self, name: &str, value: impl Into<OsString>) {
+        self.environment.retain(|(key, _)| key.as_os_str() != name);
+        self.environment.push((name.into(), value.into()));
+    }
+
     pub fn validate(&self) -> Result<(), ToolError> {
         self.limits.validate()?;
         if !self.cwd.is_absolute() || !self.cwd.is_dir() {

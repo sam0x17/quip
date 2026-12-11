@@ -270,6 +270,7 @@ async fn uncertain_commit_retries_the_exact_ticket_and_waits_for_its_receipt() {
                 phase: ShutdownPhase::Failed,
                 reason: Some("receipt sync was interrupted".into()),
             }),
+            settings: None,
         },
         committed: AtomicBool::new(false),
         commit_calls: AtomicUsize::new(0),
@@ -449,4 +450,47 @@ async fn setup_reads_systemd_lingering_and_never_queries_launchd() {
             .contains(ENABLE_LINGER_COMMAND)
     );
     assert_eq!(Linger::Enabled.notice(), None);
+}
+
+/// A daemon that refuses to stop for running work keeps the settings file
+/// an activation was to replace byte for byte, so a settings save that wrote
+/// agent permissions first finds its own revision when it retries the rest.
+/// A revision other than the saved one is refused before any stop.
+#[tokio::test]
+async fn a_busy_daemon_leaves_the_settings_its_activation_would_replace() {
+    use crate::settings::{Settings, SettingsStore};
+    let fixture = update::tests::Fixture::new(true).await;
+    let store = SettingsStore::open(&fixture.manager.spec.paths.config).unwrap();
+    let saved = store.initialize(Settings::default()).unwrap();
+    let daemon = fixture.manager.status().await.unwrap().daemon.unwrap();
+    // The settings editor asks a manager for the running daemon's executable.
+    let mut spec = fixture.manager.spec.clone();
+    spec.executable = daemon.executable.clone();
+    let manager = ServiceManager::new(spec, fixture.daemon.clone())
+        .unwrap()
+        .with_lifecycle(fixture.daemon.clone());
+    fixture.daemon.state.lock().unwrap().busy = true;
+    let mut desired = saved.settings.clone();
+    desired.system_prompt = "Waits for the running work.".into();
+
+    let mut stale = saved.stamp.clone();
+    stale.revision += 1;
+    assert!(matches!(
+        manager
+            .activate_settings(&stale, desired.clone(), &daemon)
+            .await,
+        Err(ServiceError::Invalid(_))
+    ));
+    assert!(matches!(
+        manager
+            .activate_settings(&saved.stamp, desired, &daemon)
+            .await,
+        Err(ServiceError::Busy(_))
+    ));
+    let after = store.load().unwrap();
+    assert_eq!(after.stamp, saved.stamp);
+    assert_eq!(after.toml, saved.toml);
+    let status = manager.status().await.unwrap();
+    assert_eq!(status.daemon, Some(daemon));
+    assert!(status.pending.is_none());
 }

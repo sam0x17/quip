@@ -1,0 +1,871 @@
+#![cfg(unix)]
+//! The Claude Code and Codex import ledger and its commit transaction.
+//! Every transcript here is synthetic.
+
+use quip_store::{
+    BlobStore, ForeignCheckpoint, ForeignEntryRole, ForeignImportDetails, ForeignImportRequest,
+    ForeignSourceIdentity, PreparedForeignImport, PreparedForeignNode, Store, StoreError,
+    inspect_session_export,
+};
+use quip_types::*;
+use rusqlite::{Connection, OpenFlags};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::os::unix::fs::PermissionsExt;
+use tempfile::TempDir;
+
+const SOURCE: &[u8] =
+    b"{\"type\":\"user\",\"uuid\":\"u1\",\"message\":{\"content\":\"synthetic\"}}\n";
+
+struct Journal {
+    temp: TempDir,
+    store: Store,
+    blobs: BlobStore,
+}
+
+fn journal() -> Journal {
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let store = Store::open(temp.path().join("journal.sqlite3")).unwrap();
+    let blobs = BlobStore::open(temp.path().join("blobs")).unwrap();
+    Journal { temp, store, blobs }
+}
+
+impl Journal {
+    fn connection(&self) -> Connection {
+        Connection::open_with_flags(
+            self.temp.path().join("journal.sqlite3"),
+            OpenFlags::SQLITE_OPEN_READ_WRITE,
+        )
+        .unwrap()
+    }
+
+    fn version(&self) -> u32 {
+        self.connection()
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap()
+    }
+
+    fn backups(&self) -> usize {
+        std::fs::read_dir(self.temp.path())
+            .unwrap()
+            .filter(|entry| {
+                entry
+                    .as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .contains(".pre-v")
+            })
+            .count()
+    }
+}
+
+fn digest(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn identity(consumed: &[u8]) -> ForeignSourceIdentity {
+    ForeignSourceIdentity {
+        format: ExternalAgent::ClaudeCode,
+        external_session_id: "5b0e8c1e-2f4a-4c1e-9a53-0d6f2c7e9b11".into(),
+        source_path_sha256: digest(b"/synthetic/projects/p/5b0e8c1e.jsonl"),
+        consumed_sha256: digest(consumed),
+        converter_version: 1,
+    }
+}
+
+fn request() -> ForeignImportRequest {
+    ForeignImportRequest {
+        command_id: CommandId::new(),
+        cwd: "/synthetic/project".into(),
+        cwd_source: CwdSource::Client,
+        environment: EnvironmentId::new(),
+        policy: Some(FitPolicy::default()),
+    }
+}
+
+fn node(
+    key: &str,
+    ordinal: u64,
+    role: ForeignEntryRole,
+    parent: Option<NodeId>,
+    payload: NodePayload,
+) -> PreparedForeignNode {
+    PreparedForeignNode {
+        source_key: key.into(),
+        source_parent_key: None,
+        source_ordinal: ordinal,
+        source_sha256: digest(key.as_bytes()),
+        role,
+        provenance: None,
+        id: NodeId::new(),
+        parent,
+        created_at: 1_000 + ordinal,
+        payload,
+    }
+}
+
+fn notice(text: String) -> NodePayload {
+    NodePayload::CustomMessage {
+        kind: IMPORT_BOUNDARY_KIND.into(),
+        content: vec![ContentBlock::text(text)],
+        display: true,
+    }
+}
+
+/// Start notice, `turns` user and assistant pairs with a tool call and its
+/// result, and the end notice.
+fn history(turns: usize) -> Vec<PreparedForeignNode> {
+    let mut entries: Vec<PreparedForeignNode> = Vec::with_capacity(turns * 4 + 2);
+    let mut push = |key: String, ordinal, role, payload| {
+        let parent = entries.last().map(|entry: &PreparedForeignNode| entry.id);
+        entries.push(node(&key, ordinal, role, parent, payload));
+    };
+    push(
+        "notice:start".into(),
+        0,
+        ForeignEntryRole::Notice,
+        notice(import_start_notice(
+            ExternalAgent::ClaudeCode,
+            "5b0e8c1e.jsonl",
+            "9f2c",
+            "undated",
+        )),
+    );
+    for turn in 0..turns {
+        let line = turn as u64 * 3 + 1;
+        let call = format!("imp_call{turn}");
+        push(
+            format!("u{turn}"),
+            line,
+            ForeignEntryRole::Message,
+            NodePayload::Message(Message::text(
+                Role::User,
+                format!("synthetic prompt {turn}"),
+            )),
+        );
+        push(
+            format!("a{turn}"),
+            line + 1,
+            ForeignEntryRole::Merged,
+            NodePayload::Message(Message {
+                role: Role::Assistant,
+                content: vec![
+                    ContentBlock::text("synthetic answer"),
+                    ContentBlock::ToolCall {
+                        call_id: call.clone(),
+                        name: "bash".into(),
+                        arguments: json!({"command": "echo synthetic"}),
+                    },
+                ],
+                tool_call_id: None,
+                model: None,
+                usage: None,
+            }),
+        );
+        push(
+            format!("r{turn}"),
+            line + 2,
+            ForeignEntryRole::ToolResult,
+            NodePayload::Message(Message {
+                role: Role::Tool,
+                content: vec![ContentBlock::text("synthetic output")],
+                tool_call_id: Some(call),
+                model: None,
+                usage: None,
+            }),
+        );
+    }
+    push(
+        "notice:end".into(),
+        0,
+        ForeignEntryRole::Notice,
+        notice(IMPORT_END_NOTICE.into()),
+    );
+    entries
+}
+
+fn prepared(journal: &Journal, consumed: &[u8], turns: usize) -> PreparedForeignImport {
+    let stored = journal
+        .blobs
+        .put(SOURCE, "application/x-ndjson", SOURCE.len() as u64)
+        .unwrap();
+    PreparedForeignImport {
+        identity: identity(consumed),
+        source_file: "5b0e8c1e.jsonl".into(),
+        consumed_bytes: consumed.len() as u64,
+        stored,
+        materialized_from_turn: 1,
+        read_only: false,
+        title: Some("Synthetic\ntitle".into()),
+        source_cwd: Some("/synthetic/project".into()),
+        created_at: Some(900),
+        entries: history(turns),
+        checkpoint: None,
+        details: ForeignImportDetails {
+            turns: turns as u64,
+            ..ForeignImportDetails::default()
+        },
+    }
+}
+
+fn with_checkpoint(mut prepared: PreparedForeignImport) -> PreparedForeignImport {
+    let first_kept = prepared.entries[prepared.entries.len() - 4].id;
+    prepared.checkpoint = Some(ForeignCheckpoint {
+        id: NodeId::new(),
+        summary: "Synthetic summary of the earlier turns.".into(),
+        first_kept: Some(first_kept),
+        system_checkpoint: SystemPatch::default(),
+    });
+    prepared
+}
+
+fn ledger_rows(journal: &Journal, table: &str) -> i64 {
+    journal
+        .connection()
+        .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+            row.get(0)
+        })
+        .unwrap()
+}
+
+#[test]
+fn an_import_commits_notices_history_and_checkpoint_together() {
+    let mut journal = journal();
+    let prepared = with_checkpoint(prepared(&journal, b"bytes v1\n", 3));
+    let entry_ids: Vec<NodeId> = prepared.entries.iter().map(|entry| entry.id).collect();
+    let checkpoint_id = prepared.checkpoint.as_ref().unwrap().id;
+    let first_kept = prepared.checkpoint.as_ref().unwrap().first_kept;
+    let request = request();
+    let before = journal.store.last_event_sequence().unwrap();
+    let outcome = journal
+        .store
+        .import_foreign(&request, prepared, 2_000)
+        .unwrap();
+    assert!(outcome.applied);
+    let chat = outcome.session;
+    assert_eq!(chat.cwd, "/synthetic/project");
+    assert_eq!(chat.name, "Synthetic title");
+    assert_eq!(chat.environment, Some(request.environment));
+
+    let branch = journal.store.get_branch(chat.active_branch).unwrap();
+    assert_eq!(branch.head, Some(checkpoint_id));
+    assert_eq!(branch.context_revision, entry_ids.len() as u64 + 1);
+    let mut nodes = journal.store.read_branch(branch.id, None, 1_000).unwrap();
+    nodes.reverse();
+    let mut ids: Vec<NodeId> = nodes.iter().map(|node| node.id).collect();
+    assert_eq!(ids.pop(), Some(checkpoint_id));
+    assert_eq!(ids, entry_ids);
+    assert!(
+        matches!(&nodes[0].payload, NodePayload::CustomMessage { kind, .. } if kind == IMPORT_BOUNDARY_KIND)
+    );
+    match &nodes.last().unwrap().payload {
+        NodePayload::Compaction {
+            summary,
+            first_kept: kept,
+            source_revision,
+            ..
+        } => {
+            assert!(summary.starts_with("Synthetic summary"));
+            assert_eq!(*kept, first_kept);
+            assert_eq!(*source_revision, entry_ids.len() as u64);
+        }
+        other => panic!("expected a checkpoint, got {other:?}"),
+    }
+
+    // The ledger, its event and the receipt arrived with the chat.
+    assert_eq!(outcome.revision.revision, 1);
+    assert_eq!(outcome.revision.checkpoint, Some(checkpoint_id));
+    assert_eq!(outcome.revision.imported_head, *entry_ids.last().unwrap());
+    assert_eq!(ledger_rows(&journal, "foreign_import_sources"), 1);
+    assert_eq!(ledger_rows(&journal, "foreign_import_revisions"), 1);
+    assert_eq!(
+        ledger_rows(&journal, "foreign_import_entries"),
+        entry_ids.len() as i64 + 1
+    );
+    assert_eq!(ledger_rows(&journal, "foreign_import_receipts"), 1);
+    let roles: Vec<(String, String, i64)> = {
+        let connection = journal.connection();
+        let mut statement = connection
+            .prepare(
+                "SELECT source_key, role, source_ordinal FROM foreign_import_entries ORDER BY rowid",
+            )
+            .unwrap();
+        statement
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+    assert_eq!(roles[0], ("notice:start".into(), "notice".into(), 0));
+    assert_eq!(roles[2], ("a0".into(), "merged".into(), 2));
+    assert_eq!(
+        roles.last().unwrap(),
+        &("fit".into(), "checkpoint".into(), 0)
+    );
+    let events = journal.store.read_events(before, 1_000).unwrap();
+    assert!(matches!(
+        events.last().map(|event| &event.event),
+        Some(Event::ForeignImportPublished { revision: 1, checkpoint: Some(id), read_only: false, .. })
+            if *id == checkpoint_id
+    ));
+    assert_eq!(
+        journal.store.session_foreign_import(chat.id).unwrap(),
+        Some(outcome.revision)
+    );
+}
+
+#[test]
+fn receipts_replay_and_repeats_find_the_first_chat() {
+    let mut journal = journal();
+    let command = request();
+    let first = journal
+        .store
+        .import_foreign(&command, prepared(&journal, b"bytes v1\n", 1), 2_000)
+        .unwrap();
+    assert!(first.applied);
+    let events = journal.store.last_event_sequence().unwrap();
+
+    // The same command returns its receipt, even before conversion.
+    let replayed = journal
+        .store
+        .import_foreign(&command, prepared(&journal, b"bytes v1\n", 1), 2_100)
+        .unwrap();
+    assert!(!replayed.applied);
+    assert_eq!(replayed.session.id, first.session.id);
+    assert_eq!(
+        journal
+            .store
+            .replay_foreign_import(&command, &identity(b"bytes v1\n"))
+            .unwrap()
+            .map(|outcome| outcome.session.id),
+        Some(first.session.id)
+    );
+    // A command id cannot be reused for other input.
+    let mut changed = command.clone();
+    changed.cwd = "/synthetic/elsewhere".into();
+    assert!(matches!(
+        journal
+            .store
+            .import_foreign(&changed, prepared(&journal, b"bytes v1\n", 1), 2_200),
+        Err(StoreError::Conflict(_))
+    ));
+
+    // A new command for the same bytes and path finds the first chat.
+    let repeat = journal
+        .store
+        .import_foreign(&request(), prepared(&journal, b"bytes v1\n", 1), 2_300)
+        .unwrap();
+    assert!(!repeat.applied);
+    assert_eq!(repeat.session.id, first.session.id);
+    assert_eq!(journal.store.last_event_sequence().unwrap(), events);
+    assert_eq!(
+        journal
+            .store
+            .foreign_import_status(&identity(b"bytes v1\n"))
+            .unwrap(),
+        ReimportStatus::Unchanged {
+            session: first.session.id
+        }
+    );
+
+    // Grown bytes make a new chat; the ledger names the earlier one.
+    assert_eq!(
+        journal
+            .store
+            .foreign_import_status(&identity(b"bytes v1\nmore\n"))
+            .unwrap(),
+        ReimportStatus::EarlierImportExists {
+            session: first.session.id
+        }
+    );
+    let grown = journal
+        .store
+        .import_foreign(
+            &request(),
+            prepared(&journal, b"bytes v1\nmore\n", 2),
+            2_400,
+        )
+        .unwrap();
+    assert!(grown.applied);
+    assert_ne!(grown.session.id, first.session.id);
+    assert_eq!(ledger_rows(&journal, "foreign_import_sources"), 2);
+    assert_eq!(ledger_rows(&journal, "foreign_import_receipts"), 3);
+}
+
+#[test]
+fn the_ledger_is_append_only() {
+    let mut journal = journal();
+    journal
+        .store
+        .import_foreign(&request(), prepared(&journal, b"bytes v1\n", 1), 2_000)
+        .unwrap();
+    let connection = journal.connection();
+    for statement in [
+        "UPDATE foreign_import_revisions SET read_only = 1",
+        "DELETE FROM foreign_import_revisions",
+        "UPDATE foreign_import_entries SET role = 'synthetic'",
+        "DELETE FROM foreign_import_entries",
+        "UPDATE foreign_import_receipts SET request_hash = 'x'",
+        "DELETE FROM foreign_import_receipts",
+        "UPDATE foreign_import_sources SET session_id = 'x'",
+        "UPDATE foreign_import_sources SET latest_revision = 1",
+        "DELETE FROM foreign_import_sources",
+    ] {
+        let error = connection.execute(statement, []).unwrap_err().to_string();
+        assert!(
+            error.contains("immutable")
+                || error.contains("append-only")
+                || error.contains("only advance"),
+            "{statement}: {error}"
+        );
+    }
+    // Constraints refuse rows the importer never writes.
+    let source: String = connection
+        .query_row("SELECT id FROM foreign_import_sources", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    let node: String = connection
+        .query_row(
+            "SELECT node_id FROM foreign_import_entries LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    for (statement, values) in [
+        (
+            "INSERT INTO foreign_import_entries VALUES (?1, 1, 'new', NULL, 0, 'x', ?2, 'invented', NULL)",
+            [source.clone(), node.clone()],
+        ),
+        (
+            "INSERT INTO foreign_import_entries VALUES (?1, 2, 'new', NULL, 0, 'x', ?2, 'message', NULL)",
+            [source.clone(), node.clone()],
+        ),
+        (
+            "INSERT INTO foreign_import_entries VALUES (?1, 1, 'new', NULL, -1, 'x', ?2, 'message', NULL)",
+            [source.clone(), node.clone()],
+        ),
+    ] {
+        connection
+            .pragma_update(None, "foreign_keys", true)
+            .unwrap();
+        assert!(
+            connection.execute(statement, values).is_err(),
+            "{statement}"
+        );
+    }
+    assert!(
+        connection
+            .execute(
+                "INSERT INTO foreign_import_sources VALUES ('s2', 'pi', 'x', 'y', 'z', 0, 1)",
+                [],
+            )
+            .is_err()
+    );
+}
+
+#[test]
+fn the_migration_waits_for_the_first_import() {
+    let mut journal = journal();
+    // Archiving a chat brings the journal to version 11 and no further.
+    let chat = match journal
+        .store
+        .execute(
+            &CommandRequest::new(Command::CreateSession {
+                id: SessionId::new(),
+                branch_id: BranchId::new(),
+                parent_id: None,
+                cwd: "/synthetic/project".into(),
+                name: "native".into(),
+                environment: Some(EnvironmentId::new()),
+            }),
+            1_000,
+        )
+        .unwrap()
+        .result
+    {
+        CommandResult::Session(session) => session,
+        other => panic!("unexpected {other:?}"),
+    };
+    journal
+        .store
+        .execute(
+            &CommandRequest::new(Command::ArchiveSession {
+                session_id: chat.id,
+                expected_revision: chat.metadata_revision,
+            }),
+            1_100,
+        )
+        .unwrap();
+    assert_eq!(journal.version(), 11);
+    let backups = journal.backups();
+
+    // Lookups, exports and reads leave it there.
+    assert_eq!(
+        journal
+            .store
+            .foreign_import_status(&identity(b"x\n"))
+            .unwrap(),
+        ReimportStatus::New
+    );
+    assert_eq!(journal.store.session_foreign_import(chat.id).unwrap(), None);
+    let mut bytes = Vec::new();
+    journal
+        .store
+        .export_session_jsonl(chat.id, &journal.blobs, &mut bytes, 1_200)
+        .unwrap();
+    assert!(
+        !String::from_utf8(bytes)
+            .unwrap()
+            .contains("foreign_imports")
+    );
+    assert_eq!(journal.version(), 11);
+
+    // A refused import does not migrate either.
+    let mut bad = prepared(&journal, b"x\n", 1);
+    bad.entries[1].parent = None;
+    assert!(matches!(
+        journal.store.import_foreign(&request(), bad, 1_300),
+        Err(StoreError::Invalid(_))
+    ));
+    assert_eq!((journal.version(), journal.backups()), (11, backups));
+
+    journal
+        .store
+        .import_foreign(&request(), prepared(&journal, b"x\n", 1), 1_400)
+        .unwrap();
+    assert_eq!((journal.version(), journal.backups()), (12, backups + 1));
+}
+
+#[test]
+fn malformed_imports_are_refused_whole() {
+    let mut journal = journal();
+    let before = journal.store.last_event_sequence().unwrap();
+    let mut cases: Vec<(&str, PreparedForeignImport)> = Vec::new();
+    let mut duplicate = prepared(&journal, b"x\n", 2);
+    duplicate.entries[2].source_key = duplicate.entries[1].source_key.clone();
+    cases.push(("duplicate key", duplicate));
+    let mut branching = prepared(&journal, b"x\n", 2);
+    branching.entries[3].parent = Some(branching.entries[1].id);
+    cases.push(("not linear", branching));
+    let mut kept = with_checkpoint(prepared(&journal, b"x\n", 2));
+    kept.checkpoint.as_mut().unwrap().first_kept = Some(NodeId::new());
+    cases.push(("checkpoint outside", kept));
+    let mut empty = with_checkpoint(prepared(&journal, b"x\n", 2));
+    empty.checkpoint.as_mut().unwrap().summary = "  ".into();
+    cases.push(("empty summary", empty));
+    let mut read_only = with_checkpoint(prepared(&journal, b"x\n", 2));
+    read_only.read_only = true;
+    cases.push(("fitted read-only", read_only));
+    let mut path = prepared(&journal, b"x\n", 1);
+    path.source_file = "../escape.jsonl".into();
+    cases.push(("path as file name", path));
+    let mut digest = prepared(&journal, b"x\n", 1);
+    digest.identity.consumed_sha256 = "nope".into();
+    cases.push(("bad digest", digest));
+    for (name, case) in cases {
+        let result = journal.store.import_foreign(&request(), case, 2_000);
+        assert!(
+            matches!(result, Err(StoreError::Invalid(_))),
+            "{name}: {result:?}"
+        );
+    }
+    let mut relative = request();
+    relative.cwd = "relative/dir".into();
+    assert!(
+        journal
+            .store
+            .import_foreign(&relative, prepared(&journal, b"x\n", 1), 2_000)
+            .is_err()
+    );
+    assert_eq!(journal.store.last_event_sequence().unwrap(), before);
+    assert!(journal.store.list_sessions(10).unwrap().is_empty());
+}
+
+#[test]
+fn imported_history_needs_a_new_user_turn_and_read_only_never_runs() {
+    let mut journal = journal();
+    let outcome = journal
+        .store
+        .import_foreign(&request(), prepared(&journal, b"x\n", 1), 2_000)
+        .unwrap();
+    let chat = outcome.session;
+    let begin = CommandRequest::new(Command::BeginRun {
+        id: RunId::new(),
+        session_id: chat.id,
+        branch_id: chat.active_branch,
+    });
+    assert!(matches!(
+        journal.store.execute(&begin, 3_000),
+        Err(StoreError::Conflict(message)) if message.contains("new user turn")
+    ));
+    let revision = journal
+        .store
+        .get_branch(chat.active_branch)
+        .unwrap()
+        .context_revision;
+    journal
+        .store
+        .execute(
+            &CommandRequest::new(Command::BeginTurn {
+                id: RunId::new(),
+                session_id: chat.id,
+                branch_id: chat.active_branch,
+                expected_revision: revision,
+                user_node_id: NodeId::new(),
+                message: Message::text(Role::User, "continue here"),
+            }),
+            3_100,
+        )
+        .unwrap();
+
+    let mut read_only = prepared(&journal, b"y\n", 1);
+    read_only.read_only = true;
+    read_only.identity.external_session_id = "0199a0b1-7c2d-7e3f-8a4b-5c6d7e8f9a0b".into();
+    let locked = journal
+        .store
+        .import_foreign(&request(), read_only, 4_000)
+        .unwrap()
+        .session;
+    let revision = journal
+        .store
+        .get_branch(locked.active_branch)
+        .unwrap()
+        .context_revision;
+    assert!(matches!(
+        journal.store.execute(
+            &CommandRequest::new(Command::BeginTurn {
+                id: RunId::new(),
+                session_id: locked.id,
+                branch_id: locked.active_branch,
+                expected_revision: revision,
+                user_node_id: NodeId::new(),
+                message: Message::text(Role::User, "continue here"),
+            }),
+            4_100,
+        ),
+        Err(StoreError::Conflict(message)) if message.contains("read-only")
+    ));
+}
+
+#[test]
+fn quip_exports_carry_foreign_records_as_metadata_only() {
+    let mut journal = journal();
+    let outcome = journal
+        .store
+        .import_foreign(
+            &request(),
+            with_checkpoint(prepared(&journal, b"bytes v1\n", 2)),
+            2_000,
+        )
+        .unwrap();
+    let mut bytes = Vec::new();
+    journal
+        .store
+        .export_session_jsonl(outcome.session.id, &journal.blobs, &mut bytes, 3_000)
+        .unwrap();
+    let text = String::from_utf8(bytes.clone()).unwrap();
+    let records: Vec<Value> = text
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(records[0]["counts"]["foreign_imports"], 1);
+    let foreign: Vec<&Value> = records
+        .iter()
+        .filter(|record| record["type"] == "foreign_import")
+        .collect();
+    assert_eq!(foreign.len(), 1);
+    assert_eq!(foreign[0]["format"], "claude_code");
+    assert_eq!(foreign[0]["consumed_sha256"], digest(b"bytes v1\n"));
+    assert_eq!(foreign[0]["stored_sha256"], digest(SOURCE));
+    assert_eq!(foreign[0]["checkpoint"], true);
+    // Neither the stored source, nor its path, nor the folder travels.
+    assert!(
+        !records
+            .iter()
+            .any(|record| record["type"] == "blob" && record["sha256"] == digest(SOURCE))
+    );
+    assert!(!text.contains(&digest(b"/synthetic/projects/p/5b0e8c1e.jsonl")));
+    assert!(!text.contains("source_path"));
+    assert!(!text.contains("source_file"));
+
+    // Another journal imports it and keeps the record as provenance.
+    let mut target = self::journal();
+    let inspected = inspect_session_export(&bytes[..]).unwrap();
+    let (copy, applied) = target
+        .store
+        .import_session_export(
+            &bytes[..],
+            &target.blobs,
+            quip_store::SessionImportRequest {
+                export: &inspected,
+                cwd: "/synthetic/copy",
+                environment: EnvironmentId::new(),
+            },
+            4_000,
+        )
+        .unwrap();
+    assert!(applied);
+    let provenance: String = target
+        .connection()
+        .query_row(
+            "SELECT record FROM session_imports WHERE session_id = ?1",
+            [copy.id.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let provenance: Value = serde_json::from_str(&provenance).unwrap();
+    assert_eq!(
+        provenance["foreign_imports"][0]["external_session_id"],
+        "5b0e8c1e-2f4a-4c1e-9a53-0d6f2c7e9b11"
+    );
+
+    // A record that breaks its rules is refused.
+    let tampered = text.replace("\"converter_version\":1", "\"converter_version\":0");
+    let tampered = reseal(&tampered);
+    assert!(inspect_session_export(tampered.as_bytes()).is_err());
+}
+
+/// Starts a turn on a chat's active branch.
+fn begin_turn(store: &mut Store, chat: &Session) -> quip_store::Result<CommandOutcome> {
+    let revision = store.get_branch(chat.active_branch)?.context_revision;
+    store.execute(
+        &CommandRequest::new(Command::BeginTurn {
+            id: RunId::new(),
+            session_id: chat.id,
+            branch_id: chat.active_branch,
+            expected_revision: revision,
+            user_node_id: NodeId::new(),
+            message: Message::text(Role::User, "continue here"),
+        }),
+        5_000,
+    )
+}
+
+/// Exports a chat and imports it into another journal.
+fn copy_to(source: &Journal, chat: SessionId, target: &mut Journal) -> Session {
+    let mut bytes = Vec::new();
+    source
+        .store
+        .export_session_jsonl(chat, &source.blobs, &mut bytes, 3_000)
+        .unwrap();
+    let inspected = inspect_session_export(&bytes[..]).unwrap();
+    target
+        .store
+        .import_session_export(
+            &bytes[..],
+            &target.blobs,
+            quip_store::SessionImportRequest {
+                export: &inspected,
+                cwd: "/synthetic/copy",
+                environment: EnvironmentId::new(),
+            },
+            4_000,
+        )
+        .unwrap()
+        .0
+}
+
+#[test]
+fn a_read_only_import_stays_read_only_when_copied() {
+    let mut journal = journal();
+    let mut read_only = prepared(&journal, b"locked\n", 2);
+    read_only.read_only = true;
+    let locked = journal
+        .store
+        .import_foreign(&request(), read_only, 2_000)
+        .unwrap()
+        .session;
+    let editable = journal
+        .store
+        .import_foreign(&request(), prepared(&journal, b"open\n", 2), 2_000)
+        .unwrap()
+        .session;
+
+    // Copies of copies keep the verdict, in journals that never imported a
+    // Claude Code or Codex session themselves.
+    let mut first = self::journal();
+    let copy = copy_to(&journal, locked.id, &mut first);
+    assert!(first.version() < journal.version());
+    let mut second = self::journal();
+    let copy_of_copy = copy_to(&first, copy.id, &mut second);
+    for (store, chat) in [
+        (&mut first.store, &copy),
+        (&mut second.store, &copy_of_copy),
+    ] {
+        assert!(
+            matches!(
+                begin_turn(store, chat),
+                Err(StoreError::Conflict(message)) if message.contains("read-only")
+            ),
+            "a copied read-only chat accepted a turn"
+        );
+    }
+
+    // A copy of an editable import is editable.
+    let open = copy_to(&journal, editable.id, &mut first);
+    begin_turn(&mut first.store, &open).unwrap();
+}
+
+/// Recomputes the trailer of an edited export./// Recomputes the trailer of an edited export.
+fn reseal(text: &str) -> String {
+    let mut lines: Vec<&str> = text.lines().collect();
+    lines.pop();
+    let mut body = lines.join("\n");
+    body.push('\n');
+    let end = json!({"type": "end", "sha256": digest(body.as_bytes())});
+    format!("{body}{end}\n")
+}
+
+/// The import transaction at its maximum, [`quip_store::MAX_FOREIGN_NODES`]
+/// nodes, must commit in under 2 s: an import holds the journal, and every
+/// chat waits for it. An optimized build checks that target:
+/// `cargo test --release -p quip-store --test foreign_import a_maximum`.
+/// Unoptimized builds, which CI runs, commit a tenth of the maximum and
+/// must stay within the same rate allowing for an unoptimized SQLite
+/// ([`DEBUG_SLOWDOWN`]), so a slower transaction fails there too. The best
+/// of three runs counts, so a moment of load on the machine does not.
+#[test]
+fn a_maximum_import_commits_in_one_short_transaction() {
+    const DEBUG_SLOWDOWN: u32 = 8;
+    let optimized = !cfg!(debug_assertions);
+    let nodes = if optimized {
+        quip_store::MAX_FOREIGN_NODES
+    } else {
+        quip_store::MAX_FOREIGN_NODES / 10
+    };
+    let limit = if optimized {
+        std::time::Duration::from_secs(2)
+    } else {
+        std::time::Duration::from_secs(2) / 10 * DEBUG_SLOWDOWN
+    };
+    let mut best = std::time::Duration::MAX;
+    for _ in 0..3 {
+        let mut journal = journal();
+        // Two notices and three nodes per turn.
+        let prepared = prepared(&journal, b"maximum\n", (nodes - 2) / 3);
+        let count = prepared.entries.len();
+        assert!(count > nodes - 3 && count <= nodes);
+        let started = std::time::Instant::now();
+        let outcome = journal
+            .store
+            .import_foreign(&request(), prepared, 2_000)
+            .unwrap();
+        let elapsed = started.elapsed();
+        eprintln!("committed {count} imported nodes in {elapsed:?}");
+        assert_eq!(outcome.revision.entry_count, count as u64);
+        best = best.min(elapsed);
+        if best < limit {
+            break;
+        }
+    }
+    assert!(
+        best < limit,
+        "the import transaction took {best:?}, over {limit:?}"
+    );
+}

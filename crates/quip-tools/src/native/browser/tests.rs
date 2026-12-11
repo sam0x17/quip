@@ -100,6 +100,7 @@ done
         limits: ToolLimits::default(),
         artifacts: Arc::new(Artifacts::default()),
         process_observer: Arc::new(NoopObserver),
+        jobs: None,
     };
     (directory, child, context)
 }

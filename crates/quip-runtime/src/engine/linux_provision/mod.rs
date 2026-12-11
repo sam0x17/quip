@@ -7,6 +7,7 @@ mod pins;
 mod tests;
 
 use crate::{
+    engine::omlx::provision::OperationLock,
     service::{CommandRunner, ManagerCommand, SystemCommandRunner},
     settings::{SettingsError, filesystem::Directory},
 };
@@ -315,10 +316,7 @@ async fn install(
     validate_root(path)?;
     check_cancelled(cancel)?;
     let root = Directory::create(path)?;
-    let _lock = root.try_lock("provision.lock").map_err(|e| match e {
-        SettingsError::Io(e) if e.kind() == io::ErrorKind::WouldBlock => ProvisionError::Busy,
-        other => other.into(),
-    })?;
+    let _lock = operation_lock(&root)?;
     let pins = Pins::load()?;
     let previous = root.read(&receipt_name(), RECEIPT_LIMIT)?;
     if let Some(environment) = previous
@@ -401,6 +399,17 @@ async fn install(
         Ok(())
     })?;
     Ok(staged.environment.clone())
+}
+
+fn operation_lock(root: &Directory) -> Result<OperationLock, ProvisionError> {
+    root.try_lock("provision.lock")
+        .map(OperationLock::held)
+        .map_err(|error| match error {
+            SettingsError::Io(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                ProvisionError::Busy
+            }
+            other => other.into(),
+        })
 }
 
 struct StagedGeneration {

@@ -6,10 +6,27 @@ rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
-publish.workspace = true
-description = "Daemon and local client transport for Quip"
+description = "Daemon, local client transport and managed inference engines for the Quip coding agent"
+documentation = "https://docs.rs/quip-runtime"
+keywords = ["agent", "llm", "daemon", "coding-agent", "quip"]
+categories = ["development-tools", "artificial-intelligence", "asynchronous"]
 readme = "README.md"
-include = ["build.rs", "src/**", "tests/**", "Cargo.toml", "README.md", "LICENSE"]
+include = [
+    "build.rs",
+    "src/**",
+    "tests/**",
+    # Tests that read the repository's shared fixtures/ or build the example
+    # extension need the workspace; they run in CI, not from the package.
+    "!tests/external_export.rs",
+    "!tests/foreign_import.rs",
+    "!tests/read_pages.rs",
+    "!tests/session_transfer.rs",
+    "!tests/turn_execution.rs",
+    "!tests/turn_execution/**",
+    "Cargo.toml",
+    "README.md",
+    "LICENSE",
+]
 
 [lints]
 workspace = true
@@ -29,17 +46,21 @@ quip-tools = { workspace = true, features = ["mcp"], optional = true }
 reqwest = { version = "0.12.28", default-features = false, optional = true }
 base64 = "0.22.1"
 sha2 = { workspace = true, optional = true }
+quip-external-config = { workspace = true, optional = true }
+quip-external-session = { workspace = true, optional = true }
+quip-secrets = { workspace = true, optional = true }
 toml_edit = { version = "0.23", features = ["serde"], optional = true }
 flate2 = { version = "1.1.10", optional = true }
 ar = { version = "0.9", optional = true }
 lzma-rust2 = { version = "0.26", default-features = false, features = ["std", "xz"], optional = true }
 tar = { version = "0.4.46", default-features = false, optional = true }
 plist = { version = "1.10.5", optional = true }
+ruzstd = { version = "0.9.1", optional = true }
 
 [features]
 default = ["client"]
-client = ["dep:sha2"]
-server = ["client", "dep:quip-store", "dep:fs2", "dep:quip-agent", "dep:quip-models", "dep:quip-tools", "dep:reqwest", "dep:toml_edit", "dep:sysctl", "dep:libproc", "dep:flate2", "dep:tar", "dep:ar", "dep:lzma-rust2", "dep:plist", "tokio/process"]
+client = ["dep:sha2", "dep:quip-external-config", "dep:quip-external-session", "dep:quip-secrets"]
+server = ["client", "dep:quip-store", "dep:fs2", "dep:quip-agent", "dep:quip-models", "dep:quip-tools", "dep:reqwest", "dep:toml_edit", "dep:sysctl", "dep:libproc", "dep:flate2", "dep:tar", "dep:ar", "dep:lzma-rust2", "dep:plist", "dep:ruzstd", "tokio/process"]
 
 [target.'cfg(target_os = "macos")'.dependencies]
 sysctl = { version = "0.7.1", optional = true }
@@ -47,3 +68,13 @@ libproc = { version = "0.15.0", optional = true }
 
 [dev-dependencies]
 tempfile.workspace = true
+
+# Runs real shells, whose helpers re-execute this binary, so it has no harness.
+[[test]]
+name = "real_shell"
+path = "tests/real_shell.rs"
+harness = false
+required-features = ["server"]
+
+[package.metadata.docs.rs]
+all-features = true

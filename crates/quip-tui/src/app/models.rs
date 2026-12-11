@@ -375,7 +375,7 @@ impl App {
                     context_summary(state)
                 );
             }
-            Some(ChatModelChange::Scope(_)) => {
+            Some(ChatModelChange::Scope(_) | ChatModelChange::ScopedThinking(_)) => {
                 self.status = "Model scope saved for this chat.".into();
             }
             None => {}
@@ -642,6 +642,7 @@ impl Modal {
                     ChatModelChange::Model(id) => id == &state.display.model,
                     ChatModelChange::Thinking(level) => level.as_str() == state.display.thinking,
                     ChatModelChange::Scope(_)
+                    | ChatModelChange::ScopedThinking(_)
                     | ChatModelChange::Context(_)
                     | ChatModelChange::Batch(_) => false,
                 })

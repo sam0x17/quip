@@ -391,68 +391,111 @@ impl SummaryProvider for OpenAiSummarizer<'_> {
         &mut self,
         request: SummaryRequest<'_>,
     ) -> Result<SummaryResponse, SummaryFailure> {
-        if !request.tools.is_empty() {
-            return Err(SummaryFailure::InvalidRequest(
-                "summaries cannot declare tools".into(),
-            ));
+        summarize(self.0, request, &mut None).await
+    }
+}
+
+/// The executor's summarizer for in-turn compaction. It keeps the model error
+/// of a transient summary failure, so the turn backs off and retries instead
+/// of blocking. Its failures read exactly as [`OpenAiSummarizer`]'s, and
+/// manual compaction and branch summaries keep using that one.
+pub(crate) struct InTurnSummarizer<'a> {
+    provider: &'a OpenAiProvider,
+    /// The latest request's transient failure, if it had one.
+    pub(crate) transient: Option<ModelError>,
+}
+
+impl<'a> InTurnSummarizer<'a> {
+    pub(crate) fn new(provider: &'a OpenAiProvider) -> Self {
+        Self {
+            provider,
+            transient: None,
         }
-        let max_output_tokens = u32::try_from(request.max_output_tokens).map_err(|_| {
-            SummaryFailure::InvalidRequest("summary output exceeds provider range".into())
-        })?;
-        let mut messages = vec![
-            RequestMessage::system(request.system_prompt),
-            RequestMessage::user(format!("Previous summary:\n{}", request.previous_summary)),
-            RequestMessage::user(format!(
-                "Transcript segment:\n{}",
-                request.transcript_segment
-            )),
-        ];
-        if let Some(focus) = request.focus {
-            messages.push(RequestMessage::user(format!("Additional focus: {focus}")));
-        }
-        let request = CompletionRequest {
-            messages,
-            tools: Vec::new(),
-            reasoning: self
-                .0
-                .profile()
-                .qwen_reasoning
-                .then_some(ReasoningLevel::Off),
-            sampling: None,
-            max_output_tokens: Some(max_output_tokens),
-            ignore_eos: false,
-        };
-        let mut stream = self.0.stream(request).await.map_err(summary_failure)?;
-        loop {
-            match stream.next_event().await {
-                Ok(Some(_)) => {}
-                Ok(None) => break,
-                Err(error) => {
-                    if !stream.partial().tool_calls.is_empty() {
-                        return Err(SummaryFailure::InvalidRequest(
-                            "summary attempted a tool call".into(),
-                        ));
-                    }
-                    if error.kind == ErrorKind::Truncated
-                        && stream.partial().finish_reason == Some(FinishReason::Length)
-                    {
-                        return Ok(SummaryResponse {
-                            finish: SummaryFinish::Length,
-                            content: Vec::new(),
-                        });
-                    }
-                    return Err(summary_failure(error));
+    }
+}
+
+impl SummaryProvider for InTurnSummarizer<'_> {
+    async fn summarize(
+        &mut self,
+        request: SummaryRequest<'_>,
+    ) -> Result<SummaryResponse, SummaryFailure> {
+        let mut failed = None;
+        let result = summarize(self.provider, request, &mut failed).await;
+        self.transient = failed.filter(ModelError::is_transient);
+        result
+    }
+}
+
+/// `failed` receives the model error behind a provider failure.
+async fn summarize(
+    provider: &OpenAiProvider,
+    request: SummaryRequest<'_>,
+    failed: &mut Option<ModelError>,
+) -> Result<SummaryResponse, SummaryFailure> {
+    if !request.tools.is_empty() {
+        return Err(SummaryFailure::InvalidRequest(
+            "summaries cannot declare tools".into(),
+        ));
+    }
+    let max_output_tokens = u32::try_from(request.max_output_tokens).map_err(|_| {
+        SummaryFailure::InvalidRequest("summary output exceeds provider range".into())
+    })?;
+    let mut messages = vec![
+        RequestMessage::system(request.system_prompt),
+        RequestMessage::user(format!("Previous summary:\n{}", request.previous_summary)),
+        RequestMessage::user(format!(
+            "Transcript segment:\n{}",
+            request.transcript_segment
+        )),
+    ];
+    if let Some(focus) = request.focus {
+        messages.push(RequestMessage::user(format!("Additional focus: {focus}")));
+    }
+    let request = CompletionRequest {
+        messages,
+        tools: Vec::new(),
+        reasoning: provider
+            .profile()
+            .qwen_reasoning
+            .then_some(ReasoningLevel::Off),
+        sampling: None,
+        max_output_tokens: Some(max_output_tokens),
+        ignore_eos: false,
+    };
+    let mut fail = |error: ModelError| {
+        *failed = Some(error.clone());
+        summary_failure(error)
+    };
+    let mut stream = provider.stream(request).await.map_err(&mut fail)?;
+    loop {
+        match stream.next_event().await {
+            Ok(Some(_)) => {}
+            Ok(None) => break,
+            Err(error) => {
+                if !stream.partial().tool_calls.is_empty() {
+                    return Err(SummaryFailure::InvalidRequest(
+                        "summary attempted a tool call".into(),
+                    ));
                 }
+                if error.kind == ErrorKind::Truncated
+                    && stream.partial().finish_reason == Some(FinishReason::Length)
+                {
+                    return Ok(SummaryResponse {
+                        finish: SummaryFinish::Length,
+                        content: Vec::new(),
+                    });
+                }
+                return Err(fail(error));
             }
         }
-        let response = stream.into_result().map_err(summary_failure)?;
-        if !response.tool_calls.is_empty() {
-            return Err(SummaryFailure::InvalidRequest(
-                "summary attempted a tool call".into(),
-            ));
-        }
-        Ok(SummaryResponse::text(response.text))
     }
+    let response = stream.into_result().map_err(fail)?;
+    if !response.tool_calls.is_empty() {
+        return Err(SummaryFailure::InvalidRequest(
+            "summary attempted a tool call".into(),
+        ));
+    }
+    Ok(SummaryResponse::text(response.text))
 }
 
 fn summary_failure(error: ModelError) -> SummaryFailure {
@@ -676,6 +719,7 @@ mod tests {
             },
             artifacts: Arc::new(StoredArtifacts(blobs.clone())),
             process_observer: Arc::new(NoProcess),
+            jobs: None,
         };
         let output = NativeTools::new()
             .execute(

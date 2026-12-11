@@ -230,3 +230,19 @@ async fn host_linker_checks_both_the_server_and_cuda_module() {
     symlink(executable, app.join("libggml-cuda.so")).unwrap();
     environment.check_host_libraries().await.unwrap();
 }
+
+/// A process that another thread starts while provisioning holds a copy of
+/// the operation lock's open file description until the process execs. A
+/// duplicate descriptor stands in for that child's copy: dropping the lock
+/// lets the next provisioning start anyway.
+#[test]
+fn a_dropped_operation_lock_is_free_while_a_starting_process_shares_it() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = Directory::create(&temp.path().join("cuda")).unwrap();
+    let lock = operation_lock(&root).unwrap();
+    assert!(matches!(operation_lock(&root), Err(ProvisionError::Busy)));
+    let shared = lock.file().try_clone().unwrap();
+    drop(lock);
+    assert!(operation_lock(&root).is_ok());
+    drop(shared);
+}
