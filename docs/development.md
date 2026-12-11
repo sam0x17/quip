@@ -3779,9 +3779,10 @@ their state.
 `Wait for the current response to finish before reloading.`, and while
 compaction, manual or automatic, or a `/tree` branch summary runs, `Wait for
 compaction to finish before reloading.` The first warning stands below the
-streaming reply and stays there once the reply is saved. Every status, warning
-and error line that arrives while a reply streams does the same, and stands
-before the reply's tool calls that start streaming after it. These warnings
+streaming reply and stays there once the reply is saved, also when it is saved
+as a failed attempt. Every status, warning and error line that arrives while a
+reply streams does the same, and stands before the reply's tool calls that
+start streaming after it. These warnings
 come at once, also while a command's receipt is pending, and clear the editor;
 any other `/reload` waits for a pending receipt with the draft kept. Otherwise
 it closes the `/mcp` manager and shows `Reloading keybindings, extensions,
@@ -3794,9 +3795,10 @@ templates, skills and extensions again. Other chats keep their MCP connections
 and extension processes, and Lightpanda keeps running, as the reload request
 above describes. Nothing changes until both halves answer. Then the chat is
 rebuilt: earlier status, warning and error lines leave the transcript, a Show
-thinking choice saved in `/appearance` since the terminal last applied one
-takes effect, while an unsaved Ctrl+T choice and the Ctrl+O state stay, and
-the startup listing and the slash menu follow the new resources. A warning
+thinking choice changed in the settings file since this terminal last applied
+or saved one takes effect, while a Ctrl+T choice whose save was refused (for
+example without a settings file) and the Ctrl+O state stay, and the startup
+listing and the slash menu follow the new resources. A warning
 says when the MCP servers were not restarted because a turn runs, and
 `Reloaded keybindings, extensions, skills, prompts, themes, and context files`
 follows. The terminal then reads the chat's models again and connects its MCP
@@ -3837,7 +3839,7 @@ chat opens.
 | `tui_mode` | `fullscreen` (default), `regular` | The screen chat uses. `--tui-mode` overrides it for one launch |
 | `double_escape_action` | `tree` (default), `fork`, `none` | What two Esc presses less than 500 ms apart do on an idle chat with an empty draft. Esc during a turn still interrupts it, and Esc with a draft opens nothing |
 | `tree_filter_mode` | `default` (default), `no-tools`, `user-only`, `labeled-only`, `all` | The filter `/tree` opens with. The filter keys still change it, and `/fork` lists every user message |
-| `quiet_startup` | `false` (default), `"header"`, `true` | `"header"` keeps the logo, version and key hints but never lists the loaded `[Context]` and `[Prompts]`, even with Ctrl+O. `true` draws no header. Both show `[Resource diagnostics]` and `[Extension issues]` below the header, or at the top of the chat without one, whether or not Ctrl+O is pressed. With `false`, they still appear only when Ctrl+O expands the header |
+| `quiet_startup` | `false` (default), `"header"`, `true` | `"header"` keeps the logo, version and key hints, and `true` draws no header. Either way the startup listing below the header, or at the top of the chat without one, leaves out its `[Context]`, `[Skills]`, `[Prompts]` and `[Extensions]` sections, even with Ctrl+O, and shows only its diagnostic sections, such as `[Skill warnings]`, `[Extension issues]` and `[Resource diagnostics]`. With `false` the listing shows every section, and Ctrl+O expands it. Problems show without Ctrl+O either way |
 | `editor_padding_x` | 0 (default) to 3 | Columns of space on each side of the draft and the completion menu, narrowed on a small terminal. A cursor at the end of a full row stands in the right padding, or without padding in the last column, instead of starting a new row |
 | `autocomplete_max_visible` | 3 to 20, default 5 | Rows the completion menu shows. Page Up and Page Down move its selection by that many |
 
@@ -4762,9 +4764,9 @@ project code.
 
 ### Directory labels
 
-Quip reads files from directories that other tools named, and text Quip shows
-never gives their paths, not even for your own files there. It names each
-directory by one of these labels:
+Quip reads files from directories that other tools named. The places listed
+below the table name each directory by one of these labels instead of its
+path, even for your own files there:
 
 | Label | Directory |
 |---|---|
@@ -4784,6 +4786,16 @@ diagnostics in it, for the trust scan's MCP entries and notes, for
 `quip setup --import-legacy`. The inventory's JSON keeps no other path for
 these files. Chat paths in it stay relative to the earlier install's
 `sessions`, since `import-session` and `--import-chat` take them as printed.
+
+Other text still gives real paths in these directories: the skill block a
+skill command sends the model, whose `location` and `References are relative
+to` line an expanded skill card shows; the MCP commands and arguments that the
+trust scan's entries and notes quote as the configuration gives them, as in
+`command <command> is not an executable file`; the model location that
+`quip model download` prints in its progress and result messages, which a
+saved location can put in the earlier install runtime; and the chat folder
+names in the earlier install's `sessions`, which it built from each chat's
+working directory.
 
 ## Feature boundaries
 

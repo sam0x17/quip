@@ -90,12 +90,12 @@ journal format or the library APIs.
   `[skill]` card. When no skill has the name, a prompt template named
   `skill:name` still expands.
 - Skills are also found in `~/.quip/skills`, `~/.agents/skills` and the
-  compatible agent directory's `skills`, and in the chat's project: its `.quip/skills`,
-  the legacy project directory's `skills`, and `.agents/skills` up to the
-  repository root. The new `[skills]` keys `user` and `project`, both on by
-  default and switchable in `/settings`, turn each group off; the settings
-  schema stays at version 1. The built-in `conversation-transfer` skill now
-  appears in the startup listing.
+  compatible agent directory's `skills`, and in the chat's project: its
+  `.quip/skills`, the legacy project directory's `skills`, and
+  `.agents/skills` up to the repository root. The new `[skills]` keys `user`
+  and `project`, both on by default and switchable in `/settings`, turn each
+  group off; the settings schema stays at version 1. The built-in
+  `conversation-transfer` skill now appears in the startup listing.
   [Skills and captured environments](https://github.com/sam0x17/quip/blob/main/docs/development.md#skills-and-captured-environments)
 - The `default_project_trust` setting (`"ask"`, the default, `"always"` or
   `"never"`) and the private `<state>/trust/projects.json` store, at format
@@ -103,7 +103,6 @@ journal format or the library APIs.
   project defines. The daemon does not start project resources yet: it
   refuses the new trust requests and reads neither.
 - Typing `/env ` offers `refresh`, and Tab completes it.
-
 - `SYSTEM.md` and `APPEND_SYSTEM.md` files shape the system prompt. A
   global `SYSTEM.md` in `~/.quip` or the compatible agent directory, the
   global configuration directory of the coding agent whose v3 sessions Quip
@@ -134,12 +133,12 @@ journal format or the library APIs.
   [Terminal preferences](https://github.com/sam0x17/quip/blob/main/docs/development.md#terminal-preferences)
 - A chat without a thinking level of its own takes the level saved for its
   model in `[thinking.models]`, else `[thinking].default`, else the backend's
-  `high`, clamped to the levels the model offers, and
-  `[thinking].default` takes any of seven levels, from `off` to `max`. Ctrl+S in `/thinking`
-  sets the chat's level, as Enter does, and opens the default thinking level
-  in `/settings` on that level, and
-  `/thinking` marks the default level. Each chat's model state reports the default level it would take and
-  the context policy at its own ceiling: whether compaction is automatic,
+  `high`, clamped to the levels the model offers, and `[thinking].default`
+  takes any of seven levels, from `off` to `max`. Ctrl+S in `/thinking` sets
+  the chat's level, as Enter does, and opens the default thinking level in
+  `/settings` on that level, and `/thinking` marks the default level. Each
+  chat's model state reports the default level it would take and the
+  context policy at its own ceiling: whether compaction is automatic,
   the trigger, and the reserve and recent tail in effect and as configured.
   `GetDisplayProfile` reports the daemon's, and the footer's ` (auto)`
   follows a saved change at once.

@@ -856,8 +856,8 @@ pub enum ServerResult {
     /// only the head of its patch or the reply was cut at `max_bytes`; `blob`
     /// is the artifact holding the edit's whole patch, when it saved one.
     /// `display` holds the edit's display facts, sent with a patch so a
-    /// client can number an edit's diff lines;  an older
-    /// daemon or edit has none.
+    /// client can number an edit's diff lines; an older daemon or edit has
+    /// none.
     ToolPatch {
         patch: Option<String>,
         truncated: bool,
