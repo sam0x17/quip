@@ -3425,7 +3425,10 @@ one model. `/effort` opens the same panel on the effort row, and
 selector. Ctrl+P and Shift+Tab still cycle models and levels. With a saved
 scope, Ctrl+P cycles the scoped models. A level that `--models` gave the next
 model goes with it as one change, clamped to the model's levels. Without one,
-the daemon picks the level as it does for any model switch.
+the daemon picks the level as it does for any model switch. Once the daemon
+applies the switch, the status line reads `Switched to NAME`, with
+`(thinking: LEVEL)` added when the model has levels and the level is not
+`off`.
 
 The launch flags choose a model and level before the chat's first turn, as
 Pi's do. `--model PATTERN` takes an exact model ID, `provider/ID` or a pattern

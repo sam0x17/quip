@@ -30,6 +30,8 @@ pub(super) struct Controls {
     saving: bool,
     /// The pending thinking change came from `/effort`, so report it as effort.
     effort_alias: bool,
+    /// The pending model change came from Ctrl+P, so report it as a switch.
+    cycled: bool,
 }
 
 pub(super) enum Request {
@@ -142,6 +144,7 @@ impl App {
         };
         let scoped = !state.preferences.scoped_models.is_empty();
         let effort_request = matches!(request, Request::Effort(_));
+        let cycle_request = matches!(request, Request::CycleModel { .. });
         let change = match request {
             Request::Model(query) => {
                 let pool = model_pool(state, scoped);
@@ -249,6 +252,7 @@ impl App {
         };
         self.set_chat_model(actions, change);
         self.models.effort_alias = effort_request && self.models.saving;
+        self.models.cycled = cycle_request && self.models.saving;
     }
 
     fn open_panel(&mut self, focus: Focus, query: &str) {
@@ -332,6 +336,7 @@ impl App {
         // Only an acknowledgment settles the pending wording; a refresh from
         // another client can arrive first.
         let effort_alias = change.is_some() && std::mem::take(&mut self.models.effort_alias);
+        let cycled = change.is_some() && std::mem::take(&mut self.models.cycled);
         if change.is_some() {
             self.models.saving = false;
         }
@@ -356,6 +361,10 @@ impl App {
             return;
         };
         match change {
+            Some(ChatModelChange::Model(_) | ChatModelChange::Batch(_)) if cycled => {
+                self.models.modal = None;
+                self.status = switched(state);
+            }
             Some(ChatModelChange::Model(_)) => {
                 self.models.modal = None;
                 self.status = format!("Model: {}", safe_text(&state.display.model));
@@ -1314,6 +1323,33 @@ fn current_model(state: &ChatModelState) -> Option<&ChatModel> {
         .models
         .iter()
         .find(|model| model.id == state.display.model)
+}
+
+/// Ctrl+P's status after the daemon applied its switch, as the reference
+/// reports a cycled model: its name, else its ID, and the level when the
+/// model has levels and the level is not off.
+fn switched(state: &ChatModelState) -> String {
+    let model = current_model(state);
+    let name = model
+        .map(|model| model.name.as_str())
+        .filter(|name| !name.is_empty())
+        .unwrap_or(&state.display.model);
+    let reasoning = model.is_some_and(|model| {
+        model
+            .thinking_levels
+            .iter()
+            .any(|level| *level != ReasoningLevel::Off)
+    });
+    let thinking = &state.display.thinking;
+    if reasoning && thinking != "off" {
+        format!(
+            "Switched to {} (thinking: {})",
+            safe_text(name),
+            safe_text(thinking)
+        )
+    } else {
+        format!("Switched to {}", safe_text(name))
+    }
 }
 
 fn thinking_levels(state: &ChatModelState) -> &[ReasoningLevel] {
