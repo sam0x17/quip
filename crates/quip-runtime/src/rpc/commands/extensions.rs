@@ -43,13 +43,12 @@ struct Invocation<'a> {
 }
 
 impl<'a> Invocation<'a> {
-    /// The command a message names, split at the first whitespace after
-    /// the name, as the terminal interface splits it.
+    /// The command a message names, split at the first space after the
+    /// name: a newline or tab belongs to the name, so `/hello\nAda` names
+    /// no command.
     fn parse(message: &'a str) -> Option<Self> {
         let invocation = message.strip_prefix('/')?;
-        let (name, arguments) = invocation
-            .split_once(char::is_whitespace)
-            .unwrap_or((invocation, ""));
+        let (name, arguments) = invocation.split_once(' ').unwrap_or((invocation, ""));
         (!name.is_empty()).then_some(Self { name, arguments })
     }
 }
@@ -202,7 +201,7 @@ mod tests {
     use quip_types::ExtensionPanel;
 
     #[test]
-    fn a_command_is_named_up_to_the_first_whitespace() {
+    fn a_command_is_named_up_to_the_first_space() {
         assert_eq!(
             Invocation::parse("/hello Grace Hopper"),
             Some(Invocation {
@@ -211,10 +210,25 @@ mod tests {
             })
         );
         assert_eq!(
-            Invocation::parse("/hello\n  two lines\n"),
+            Invocation::parse("/hello  two\nlines\n"),
             Some(Invocation {
                 name: "hello",
-                arguments: "  two lines\n",
+                arguments: " two\nlines\n",
+            })
+        );
+        // Other whitespace is part of the name, which then names no command.
+        assert_eq!(
+            Invocation::parse("/hello\nAda"),
+            Some(Invocation {
+                name: "hello\nAda",
+                arguments: "",
+            })
+        );
+        assert_eq!(
+            Invocation::parse("/hello\tAda Lovelace"),
+            Some(Invocation {
+                name: "hello\tAda",
+                arguments: "Lovelace",
             })
         );
         assert_eq!(

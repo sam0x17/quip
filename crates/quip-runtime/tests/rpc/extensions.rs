@@ -142,8 +142,19 @@ async fn a_prompt_naming_an_extension_command_runs_it_and_shows_its_outcome() {
             "Extension command \"/hello\" cannot be queued. Use prompt() or execute the command when not streaming."
         );
     }
+    // A name ends at the first space, so a newline or a tab after it makes
+    // another name, which is queued like any message.
+    for message in ["/hello\nAda", "/hello\tAda"] {
+        let queued = host
+            .call(json!({"id": "steer", "type": "steer", "message": message}))
+            .await;
+        assert_eq!(
+            failure(&queued, "unsupported"),
+            "This build does not queue messages with steer yet"
+        );
+    }
     // Other prompts start turns, which this build does not serve yet.
-    for message in ["/goodbye", "hello"] {
+    for message in ["/goodbye", "hello", "/hello\nAda", "/hello\tAda"] {
         let other = host
             .call(json!({"id": "other", "type": "prompt", "message": message}))
             .await;
