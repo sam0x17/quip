@@ -1645,6 +1645,83 @@ max_concurrent_requests = 4
 The runtime tests in `crates/quip-runtime/tests/turn_execution/claude.rs` run
 these paths against `FakeAnthropic` with sentinel credentials.
 
+#### Claude-session steps
+
+The claude-session transport, which nothing routes to yet, runs each model
+step as one `claude -p` resuming a temporary session file. Its process layer
+is `quip_models::wire::claude_session`. Everything lives under
+`$QUIP_STATE/claude-session/`, created owner-only:
+
+```text
+cwd/                          the neutral working directory, empty
+config/                       the isolated profile's CLAUDE_CONFIG_DIR
+run/<instance>.lock           locked while its daemon lives
+run/<instance>/step-<uuidv7>/ s/<session id>.jsonl, system.txt, overlay.json,
+                              cc-tmp/ (CLAUDE_CODE_TMPDIR), pid, debug.log
+run/<instance>/calibration-<uuidv7>/{home,config}
+```
+
+A step's command line is the design's fixed flag set with paths into its
+directory, the `--resume-session-at` uuid and the model id; the system prompt,
+the settings overlay and the session are files, so nothing secret or large is
+on it. Its environment is computed per profile and replaces the daemon's:
+user-config and isolated pass the chat's snapshot without the variables a
+Claude Code session sets for its children (`CLAUDECODE`,
+`CLAUDE_CODE_SESSION_ID`, `CLAUDE_CODE_CHILD_*` and the rest of
+`REMOVED_VARIABLES`); calibration passes only `PATH`, `SHELL` and `LANG`, a
+fresh `HOME` and config dir, the loopback base URL and a dummy key. The
+control variables go last, in the environment and in the overlay's `env`.
+
+`claude` runs in its own process group. A missed startup (20 s) or idle
+(120 s) watchdog, a stdout line over 32 MiB or more than 64 MiB of output
+kills the group with `SIGKILL`; so does dropping a running `StepProcess`,
+which is how a step is cancelled, and which removes the step directory at
+once. `finish` closes stdin, gives `claude` 3 s to exit, and kills whatever is
+left of the group before reaping the leader. Standard error is scrubbed before
+it is cut to 512 bytes. The leader's peak memory (`VmHWM` on Linux, the
+lifetime peak physical footprint on macOS) comes back with the exit; Claude
+Code 2.1.341 peaked at about 163 MiB in a text step.
+
+The workspace forbids `unsafe`, so there is no `PR_SET_PDEATHSIG`. When the
+daemon dies, `claude`'s stdin closes, but Claude Code finishes a request in
+flight before it exits, and a response that never ends keeps it alive. At the
+next start the daemon sweeps `run/` in the background, whatever the settings
+say: for each instance whose lock it can take, or directory without a lock
+file, it kills a step's group when the leader recorded in `pid` still runs and
+started when the record says, so a reused process id is never signalled, and
+removes the directories. The sweep also keeps the newest two backups in the
+isolated config dir. A `claude` killed with `SIGKILL` leaves
+`sessions/<pid>.json` and a `.key` file in its config dir, which Claude Code
+removes when it next starts there; Quip never touches the user's config dir.
+
+`crates/quip-models/tests/claude_session_process.rs` drives
+`quip-fake-claude` (`tests/fakes/claude/main.rs`), a binary that only the
+test-only `fake-claude` feature builds, so the tests run under
+`--all-features`. A `claude` symlink to it goes first on each test's `PATH`.
+The fake exits 97 on any other command line; 98 on a removed variable, an
+overlay variable the environment lacks or holds differently, or a
+`CLAUDE_CODE_TMPDIR` other than the step's `cc-tmp/` (naming the variable
+only); and 99 on a wrong file, mode or session chain. It answers
+`initialize`, makes one request to `FakeAnthropic` on loopback, replays its
+stream, and logs its arguments and environment names, never values, to
+`$FAKE_CLAUDE_LOG`.
+`FAKE_CLAUDE_SCENARIO` picks `text`, `crash_before_init`, `slow_init`,
+`hang_after_stop` or `stderr_flood`; `FAKE_CLAUDE_GRANDCHILD=1` leaves a
+`sleep` in its group. The daemon-death tests run the test binary's ignored
+`daemon_stand_in` as a child, kill it mid-request and check what is left and
+what the next sweep does. One test runs the real binary, offline and with zero
+tokens, in the calibration profile against `FakeAnthropic`, on macOS inside
+`sandbox-exec` with only loopback connections and no writes under
+`~/.claude`:
+
+```sh
+QUIP_TEST_CLAUDE_BIN="$(command -v claude)" cargo test -p quip-models --all-features \
+    --test claude_session_process the_real_claude -- --nocapture
+```
+
+Daemon start runs the sweep from `Supervisor::new`
+(`ExternalProviders::sweep_claude_sessions_at_start`).
+
 ### Codex models in chats
 
 With `[providers.codex] enabled` set to `"on"` or `"auto"`, each chat also
