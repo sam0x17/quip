@@ -1,5 +1,6 @@
 use super::*;
 use base64::Engine;
+use quip_runtime::chat_setup::{self, PreparedSetup};
 use std::os::unix::fs::PermissionsExt;
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -40,8 +41,7 @@ fn worker(paths: RuntimePaths) -> Worker {
     let (updates, _) = mpsc::channel(8);
     Worker {
         paths,
-        launch_setup: None,
-        launch_warnings: None,
+        chat_flags: Default::default(),
         ephemeral_launch: false,
         private_scope: None,
         client: None,
@@ -3357,7 +3357,7 @@ async fn the_launch_flags_apply_to_the_first_chat_before_it_is_shown_and_only_on
         let (updates, mut rx) = mpsc::channel(64);
         worker.updates = updates;
         // `minimal` is clamped to the chosen model's lowest level above off.
-        worker.launch_setup = Some(PreparedSetup {
+        worker.chat_flags = chat_flags::ChatFlags::launch(PreparedSetup {
             models: chat_setup::ModelChoice {
                 model: Some("qwen4-standard".into()),
                 thinking: Some(PiThinkingLevel::Minimal),
@@ -3366,7 +3366,7 @@ async fn the_launch_flags_apply_to_the_first_chat_before_it_is_shown_and_only_on
             tools: None,
         });
         worker.attach(id).await.unwrap();
-        assert!(worker.launch_setup.is_none());
+        assert!(worker.chat_flags.target.is_none());
         worker.attach(id).await.unwrap();
         server.await.unwrap();
         drop(worker);
@@ -3415,7 +3415,7 @@ async fn a_refused_launch_flag_is_reported_after_the_chat_is_shown() {
         let mut worker = worker(paths);
         let (updates, mut rx) = mpsc::channel(64);
         worker.updates = updates;
-        worker.launch_setup = Some(PreparedSetup {
+        worker.chat_flags = chat_flags::ChatFlags::launch(PreparedSetup {
             models: chat_setup::ModelChoice {
                 model: Some("qwen4-standard".into()),
                 thinking: None,
@@ -3434,7 +3434,7 @@ async fn a_refused_launch_flag_is_reported_after_the_chat_is_shown() {
         assert!(
             matches!(rx.recv().await, Some(Update::Error { message, draft: None }) if message.contains("fixture refusal"))
         );
-        assert!(worker.launch_setup.is_none());
+        assert!(worker.chat_flags.target.is_none());
     })
     .await
     .expect("a refused launch flag must not stop the chat from opening");
@@ -3557,14 +3557,14 @@ async fn a_launch_prompt_returns_to_the_editor_when_its_launch_flags_are_refused
         let mut worker = worker(paths);
         let (updates, mut rx) = mpsc::channel(64);
         worker.updates = updates;
-        worker.launch_setup = Some(launch_model_setup());
+        worker.chat_flags = chat_flags::ChatFlags::launch(launch_model_setup());
         worker.deferred_prompt = Some((id, prompt.clone()));
         worker.attach(id).await.unwrap();
         assert!(
             worker.pending.is_none(),
             "the launch prompt must not start a turn"
         );
-        assert!(worker.deferred_prompt.is_none() && worker.launch_setup.is_none());
+        assert!(worker.deferred_prompt.is_none() && worker.chat_flags.target.is_none());
         // Submitting the restored draft keeps the CLI file boundary.
         assert_eq!(worker.launch_prefix, Some((id, prefix.to_owned())));
         drop(worker);
@@ -3681,15 +3681,15 @@ async fn launch_flags_apply_again_when_the_chat_was_not_shown() {
         let mut worker = worker(paths);
         let (updates, mut rx) = mpsc::channel(64);
         worker.updates = updates;
-        worker.launch_setup = Some(launch_model_setup());
+        worker.chat_flags = chat_flags::ChatFlags::launch(launch_model_setup());
         worker.deferred_prompt = Some((id, UserPrompt::from("launch prompt")));
         assert!(worker.attach(id).await.is_err());
         assert_eq!(worker.pending_attach, Some(id));
-        assert!(worker.launch_setup.is_some() && worker.deferred_prompt.is_some());
+        assert!(worker.chat_flags.target.is_some() && worker.deferred_prompt.is_some());
         assert!(worker.pending.is_none());
         worker.refresh().await.unwrap();
         server.await.unwrap();
-        assert!(worker.launch_setup.is_none() && worker.deferred_prompt.is_none());
+        assert!(worker.chat_flags.target.is_none() && worker.deferred_prompt.is_none());
         assert!(matches!(
             worker.pending.as_ref().map(|pending| &pending.action),
             Some(ClientAction::StartTurn(_))
@@ -3717,8 +3717,8 @@ fn launch_tools_setup(tools: ToolFlags) -> PreparedSetup {
 }
 
 /// The launch chat is created with the launch flags' tool selection, in the
-/// command that creates it, so applying the flags after it is bound finds
-/// the selection already saved and writes nothing.
+/// command that creates it, so applying the flags after it is bound neither
+/// reads nor writes the selection.
 #[tokio::test]
 async fn the_launch_chat_is_created_with_the_launch_tool_selection() {
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -3765,13 +3765,12 @@ async fn the_launch_chat_is_created_with_the_launch_tool_selection() {
                 },
             )
             .await;
-            answer_saved_tools(&mut stream, id, expected).await;
             answer_attach(&mut stream, id, &branch).await;
         });
         let mut worker = worker(paths);
         let (updates, mut rx) = mpsc::channel(64);
         worker.updates = updates;
-        worker.launch_setup = Some(launch_tools_setup(selection));
+        worker.chat_flags = chat_flags::ChatFlags::launch(launch_tools_setup(selection));
         worker
             .handle(Action::New {
                 cwd: directory.path().to_owned(),
@@ -3780,7 +3779,7 @@ async fn the_launch_chat_is_created_with_the_launch_tool_selection() {
             .await
             .unwrap();
         server.await.unwrap();
-        assert!(worker.launch_setup.is_none());
+        assert!(worker.chat_flags.target.is_none());
         drop(worker);
         while let Some(update) = rx.recv().await {
             match update {
@@ -3856,7 +3855,7 @@ async fn launch_tool_flags_replace_a_saved_selection_with_a_warning_after_the_ch
         let mut worker = worker(paths);
         let (updates, mut rx) = mpsc::channel(64);
         worker.updates = updates;
-        worker.launch_setup = Some(launch_tools_setup(launch));
+        worker.chat_flags = chat_flags::ChatFlags::launch(launch_tools_setup(launch));
         worker.attach(id).await.unwrap();
         server.await.unwrap();
         drop(worker);
@@ -3879,6 +3878,137 @@ async fn launch_tool_flags_replace_a_saved_selection_with_a_warning_after_the_ch
     })
     .await
     .expect("the launch tool flags must apply within the timeout");
+}
+
+/// A chat opened at launch without any chat flag keeps its saved tool
+/// selection, and the warning that names it and how to clear it comes after
+/// the chat, as print mode writes it on stderr. Nothing is written.
+#[tokio::test]
+async fn a_chat_opened_without_launch_flags_names_the_selection_it_keeps() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_directory, paths, listener) = fixture();
+        let (session, branch) = session();
+        let id = session.id;
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            let bind = read_request(&mut stream).await;
+            reply(
+                &mut stream,
+                &bind,
+                ServerResult::BoundSession {
+                    session,
+                    ephemeral: false,
+                },
+            )
+            .await;
+            answer_saved_tools(&mut stream, id, no_tools()).await;
+            answer_attach(&mut stream, id, &branch).await;
+        });
+        // The client as `quip --session ID` starts it, with no chat flag.
+        let (actions, receiver) = mpsc::channel(8);
+        let (updates, mut rx) = mpsc::channel(64);
+        let client = tokio::spawn(work(
+            paths,
+            Launch {
+                mode: LaunchMode::Resume { session: Some(id) },
+                setup: PreparedSetup::default(),
+            },
+            receiver,
+            updates,
+        ));
+        let mut attached = false;
+        let warning = loop {
+            match rx.recv().await.expect("the client stopped") {
+                Update::Attached { .. } => attached = true,
+                Update::Warning(message) => {
+                    assert!(attached, "the warning comes after the chat");
+                    break message;
+                }
+                Update::Error { message, .. } => panic!("unexpected error: {message}"),
+                _ => {}
+            }
+        };
+        assert_eq!(
+            warning,
+            format!(
+                "This chat keeps its saved tool selection: --no-tools. Run quip session tools {id} --reset to clear it."
+            )
+        );
+        drop(actions);
+        client.await.unwrap();
+        server.await.unwrap();
+    })
+    .await
+    .expect("the kept selection must be named within the timeout");
+}
+
+/// A launch chat made without any chat flag is created with no selection,
+/// and nothing about its tools or models is read or written before it is
+/// shown.
+#[tokio::test]
+async fn a_launch_chat_made_without_flags_sends_nothing_before_it_is_shown() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (directory, paths, listener) = fixture();
+        let (session, branch) = session();
+        let id = session.id;
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            let request = read_request(&mut stream).await;
+            let ClientAction::Execute(created) = &request.action else {
+                panic!("expected the chat creation, got {:?}", request.action);
+            };
+            assert!(matches!(
+                &created.command,
+                Command::CreateSession { tools: None, .. }
+            ));
+            reply(
+                &mut stream,
+                &request,
+                ServerResult::Command(Box::new(CommandOutcome {
+                    command_id: created.id,
+                    first_event: 1,
+                    last_event: 1,
+                    result: CommandResult::Session(session.clone()),
+                })),
+            )
+            .await;
+            let bind = read_request(&mut stream).await;
+            reply(
+                &mut stream,
+                &bind,
+                ServerResult::BoundSession {
+                    session,
+                    ephemeral: false,
+                },
+            )
+            .await;
+            answer_attach(&mut stream, id, &branch).await;
+        });
+        let mut worker = worker(paths);
+        let (updates, mut rx) = mpsc::channel(64);
+        worker.updates = updates;
+        worker.chat_flags = chat_flags::ChatFlags::launch(PreparedSetup::default());
+        worker
+            .handle(Action::New {
+                cwd: directory.path().to_owned(),
+                prompt: None,
+            })
+            .await
+            .unwrap();
+        server.await.unwrap();
+        drop(worker);
+        while let Some(update) = rx.recv().await {
+            match update {
+                Update::Warning(message) => panic!("unexpected warning: {message}"),
+                Update::Error { message, .. } => panic!("unexpected error: {message}"),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("the launch chat must be shown within the timeout");
 }
 
 /// Answers the write that replaces the chat's tool selection with `flags`
@@ -3990,7 +4120,7 @@ async fn a_replaced_selection_is_named_when_a_later_launch_flag_is_refused() {
         let mut worker = worker(paths);
         let (updates, mut rx) = mpsc::channel(64);
         worker.updates = updates;
-        worker.launch_setup = Some(PreparedSetup {
+        worker.chat_flags = chat_flags::ChatFlags::launch(PreparedSetup {
             tools: Some(no_tools()),
             ..launch_model_setup()
         });
@@ -4009,7 +4139,7 @@ async fn a_replaced_selection_is_named_when_a_later_launch_flag_is_refused() {
             rx.recv().await,
             Some(Update::Error { message, draft: None }) if message.contains("fixture refusal")
         ));
-        assert!(worker.launch_setup.is_none() && worker.launch_warnings.is_none());
+        assert!(worker.chat_flags.target.is_none() && worker.chat_flags.held.is_none());
     })
     .await
     .expect("a refused launch flag must not hide the replaced selection");
@@ -4061,12 +4191,12 @@ async fn a_replaced_selection_is_named_after_a_retried_bind() {
         let mut worker = worker(paths);
         let (updates, mut rx) = mpsc::channel(64);
         worker.updates = updates;
-        worker.launch_setup = Some(launch_tools_setup(no_tools()));
+        worker.chat_flags = chat_flags::ChatFlags::launch(launch_tools_setup(no_tools()));
         assert!(worker.attach(id).await.is_err());
         assert_eq!(worker.pending_attach, Some(id));
         worker.refresh().await.unwrap();
         server.await.unwrap();
-        assert!(worker.launch_setup.is_none() && worker.launch_warnings.is_none());
+        assert!(worker.chat_flags.target.is_none() && worker.chat_flags.held.is_none());
         drop(worker);
         let mut warnings = Vec::new();
         let mut attached = false;

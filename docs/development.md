@@ -860,16 +860,17 @@ created with it, in the command that creates it. An existing chat that
 selection replaced, and when that selection was a different one the client
 says so, as `Warning: Saved tool selection for this chat replaced: --no-tools
 → --exclude-tools bash`. Opened without tool flags, an existing chat keeps
-its saved selection, and print mode writes `Warning: This chat keeps its
+its saved selection, and the client writes `Warning: This chat keeps its
 saved tool selection: --no-tools. Run quip session tools CHAT_ID --reset to
 clear it.` Print mode writes these warnings to stderr before the turn starts;
 stdout keeps only the answer or the JSONL records. A selection replaced before
 a later flag is refused, such as a model change, is still named, before the
-refusal. The terminal shows the replacement warning as a `Warning:` line in the
+refusal. The terminal shows the same warnings as `Warning:` lines in the
 warning color once the chat and its history are shown, before a launch prompt
 is sent or a refused launch flag's error, also when the chat is shown only
-after a reconnection, and creates its launch chat with the selection. The flags
-change only the chat the process opens first, as the model flags do.
+after a reconnection and when the command line gave no chat flag at all, and
+creates its launch chat with the selection. The flags change only the chat the
+process opens first, as the model flags do.
 
 So that reading a chat's ancestry stays one bounded query, a chat may sit at
 most 17 levels deep, root included, as deep as the deepest agent tree: `quip

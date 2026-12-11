@@ -46,9 +46,10 @@ pub enum LaunchMode {
 #[derive(Clone, Debug)]
 pub struct Launch {
     pub mode: LaunchMode,
-    /// `--model` and `--thinking`, resolved before the terminal starts. The
-    /// first chat the client attaches to gets them: the new, resumed or
-    /// continued chat, or the one chosen in the picker.
+    /// The chat flags, resolved before the terminal starts. The first chat
+    /// the client shows gets them: the new, resumed or continued chat, or
+    /// the one chosen in the picker. Default flags still apply, so a chat
+    /// that keeps a saved tool selection says so.
     pub setup: PreparedSetup,
 }
 
