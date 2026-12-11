@@ -104,6 +104,8 @@ pub(super) struct Menu {
     selected: usize,
     templates: Vec<(String, String)>,
     extensions: Vec<(String, String)>,
+    /// `skill:<name>` commands, which Pi lists last.
+    skills: Vec<(String, String)>,
     paths: Option<paths::Search>,
     arguments: Option<ArgumentMenu>,
     /// [`ARGUMENT_SOURCES`], which tests replace.
@@ -118,6 +120,7 @@ impl Default for Menu {
             selected: 0,
             templates: Vec::new(),
             extensions: Vec::new(),
+            skills: Vec::new(),
             paths: None,
             arguments: None,
             sources: ARGUMENT_SOURCES,
@@ -200,6 +203,17 @@ impl App {
     }
 }
 
+/// Pi's `prefixAutocompleteDescription`: `[<tag>] <description>`, or the
+/// bare tag for an empty description.
+fn tagged(tag: &str, description: &str) -> String {
+    let description = describe(description, None);
+    if description.is_empty() {
+        format!("[{tag}]")
+    } else {
+        format!("[{tag}] {description}")
+    }
+}
+
 /// Pi joins an argument hint and a description with an em dash.
 fn describe(description: &str, hint: Option<&str>) -> String {
     let description = crate::transcript::safe_text(description);
@@ -230,6 +244,13 @@ impl Menu {
             .collect();
     }
 
+    /// The commands a chat's inventory gives the menu: its prompt templates
+    /// and its skills' `skill:<name>` commands.
+    pub(super) fn set_inventory(&mut self, inventory: &quip_types::ResourceInventory) {
+        self.set_templates(&inventory.templates);
+        self.set_skills(&inventory.skills);
+    }
+
     /// Extension commands follow built-ins and templates, as in Pi. The caller
     /// has already removed names that collide with built-ins. Pi tags commands
     /// from user-scope extensions `[u]` and shows no argument hint for them;
@@ -238,20 +259,36 @@ impl Menu {
         self.close();
         self.extensions = commands
             .iter()
-            .map(|command| {
-                let description = describe(&command.description, None);
-                let description = if description.is_empty() {
-                    "[u]".to_owned()
-                } else {
-                    format!("[u] {description}")
+            .map(|command| (command.name.clone(), tagged("u", &command.description)))
+            .collect();
+    }
+
+    /// Pi registers each skill as `skill:<name>`, described with its source
+    /// tag: `[p]` for a project skill, `[u]` for a user's and `[t]` for a
+    /// path given on the command line. A name the command cannot carry, one
+    /// with whitespace, `/` or a control character, is left out, since Pi
+    /// splits the command at its first space.
+    pub(super) fn set_skills(&mut self, skills: &[quip_types::SkillInfo]) {
+        self.close();
+        self.skills = skills
+            .iter()
+            .filter_map(|skill| {
+                let command = format!("skill:{}", skill.name);
+                let accepted =
+                    crate::prompt_template_name(&format!("/{command}")) == Some(command.as_str());
+                let tag = match skill.scope {
+                    quip_types::ResourceScope::Project => "p",
+                    quip_types::ResourceScope::User => "u",
+                    quip_types::ResourceScope::Path => "t",
                 };
-                (command.name.clone(), description)
+                accepted.then(|| (command, tagged(tag, &skill.description)))
             })
             .collect();
     }
 
-    /// Built-ins, templates, extension commands, then built-in extension
-    /// commands, in Pi's menu order.
+    /// Built-ins, templates, extension commands, built-in extension commands,
+    /// then skills, in Pi's menu order with Quip's `mcp` where Pi's built-in
+    /// extensions put their commands.
     fn command(&self, index: usize) -> (&str, &str) {
         if let Some(command) = COMMANDS.get(index) {
             return *command;
@@ -261,9 +298,16 @@ impl Menu {
             return (name, description);
         }
         let index = index - self.templates.len();
-        match self.extensions.get(index) {
-            Some((name, description)) => (name, description),
-            None => EXTENSION_BUILTINS[index - self.extensions.len()],
+        if let Some((name, description)) = self.extensions.get(index) {
+            return (name, description);
+        }
+        let index = index - self.extensions.len();
+        match EXTENSION_BUILTINS.get(index) {
+            Some(command) => *command,
+            None => {
+                let (name, description) = &self.skills[index - EXTENSION_BUILTINS.len()];
+                (name, description)
+            }
         }
     }
 
@@ -280,7 +324,8 @@ impl Menu {
         let count = COMMANDS.len()
             + self.templates.len()
             + self.extensions.len()
-            + EXTENSION_BUILTINS.len();
+            + EXTENSION_BUILTINS.len()
+            + self.skills.len();
         let mut ranked: Vec<_> = (0..count)
             .filter_map(|index| {
                 match_score(&needle, &self.command(index).0.to_lowercase())
@@ -843,6 +888,95 @@ mod tests {
                 "Extension command '/mcp' conflicts with built-in interactive command. Skipping in autocomplete."
             ]
         );
+    }
+
+    fn skill(
+        name: &str,
+        description: &str,
+        scope: quip_types::ResourceScope,
+    ) -> quip_types::SkillInfo {
+        quip_types::SkillInfo {
+            name: name.into(),
+            description: description.into(),
+            path: format!("/skills/{name}/SKILL.md"),
+            scope,
+            package: None,
+            model_invocable: true,
+        }
+    }
+
+    #[test]
+    fn skill_commands_come_last_with_pi_source_tags() {
+        use quip_types::ResourceScope::{Path, Project, User};
+        let mut menu = Menu::default();
+        menu.set_inventory(&quip_types::ResourceInventory {
+            templates: vec![quip_types::PromptTemplateInfo {
+                name: "review".into(),
+                description: "Review the changes".into(),
+                argument_hint: None,
+                path: "review.md".into(),
+                scope: None,
+            }],
+            skills: vec![
+                skill("fix-slop", "Strip LLM\nwriting \u{1b}[31mtells", User),
+                skill("local", "", Project),
+                skill("flagged", "From --skill", Path),
+                // Pi splits the command at its first space, so these names
+                // cannot be invoked and stay out of the menu.
+                skill("two words", "Spaced", User),
+                skill("a/b", "Slashed", User),
+                skill("tab\tname", "Tabbed", User),
+                skill("bell\u{7}", "Control", User),
+            ],
+            ..Default::default()
+        });
+        menu.set_extension_commands(&[quip_types::ExtensionCommandInfo {
+            extension: "hello".into(),
+            name: "hello".into(),
+            description: "Greet someone".into(),
+            argument_hint: None,
+        }]);
+        // Unfiltered, the skills follow the built-ins, the template, the
+        // extension command and Pi's built-in extension commands.
+        menu.refresh("/");
+        assert_eq!(menu.count(), COMMANDS.len() + 3 + 3);
+        let commands: Vec<_> = (COMMANDS.len()..menu.count())
+            .map(|index| menu.command(index))
+            .collect();
+        assert_eq!(
+            commands,
+            [
+                ("review", "Review the changes"),
+                ("hello", "[u] Greet someone"),
+                ("mcp", EXTENSION_BUILTINS[0].1),
+                ("skill:fix-slop", "[u] Strip LLM writing tells"),
+                ("skill:local", "[p]"),
+                ("skill:flagged", "[t] From --skill"),
+            ]
+        );
+        // Up wraps to the last skill.
+        menu.move_selection(false, false);
+        assert_eq!(apply_command(&mut menu, "/"), "/skill:flagged ");
+
+        menu.refresh("/skill:");
+        assert_eq!(
+            rows(&menu, 100),
+            [
+                "→ skill:fix-slop  [u] Strip LLM writing tells",
+                "  skill:local     [p]",
+                "  skill:flagged   [t] From --skill",
+            ]
+        );
+        menu.refresh("/skill:lo");
+        assert_eq!(rows(&menu, 100)[0], "→ skill:local     [p]");
+        assert_eq!(apply_command(&mut menu, "/skill:lo"), "/skill:local ");
+
+        // A new chat's empty inventory clears them, with its templates.
+        menu.set_inventory(&quip_types::ResourceInventory::default());
+        menu.refresh("/skill:");
+        assert!(!menu.open());
+        menu.refresh("/");
+        assert_eq!(menu.count(), COMMANDS.len() + 2);
     }
 
     #[test]

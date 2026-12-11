@@ -837,7 +837,7 @@ impl App {
                 self.ephemeral = ephemeral;
                 self.shells.clear();
                 self.resources = ResourceInventory::default();
-                self.input.menu.set_templates(&[]);
+                self.input.menu.set_inventory(&self.resources);
                 self.extension_commands.clear();
                 self.extension_issues.clear();
                 self.input.menu.set_extension_commands(&[]);
@@ -1019,7 +1019,7 @@ impl App {
                     .is_some_and(|session| session.id == session_id)
                 {
                     let menu_open = self.input.menu.open();
-                    self.input.menu.set_templates(&inventory.templates);
+                    self.input.menu.set_inventory(&inventory);
                     if menu_open {
                         self.refresh_completion();
                     }
@@ -1319,7 +1319,7 @@ impl App {
             self.totals = TokenUsage::default();
             self.usage_tail = None;
             self.resources = ResourceInventory::default();
-            self.input.menu.set_templates(&[]);
+            self.input.menu.set_inventory(&self.resources);
             self.extension_commands.clear();
             self.extension_issues.clear();
             self.extension_running = None;

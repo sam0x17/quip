@@ -247,7 +247,7 @@ impl App {
         let mut warnings = Vec::new();
         if let Some(reload) = daemon {
             let menu_open = self.input.menu.open();
-            self.input.menu.set_templates(&reload.inventory.templates);
+            self.input.menu.set_inventory(&reload.inventory);
             if menu_open {
                 self.refresh_completion();
             }

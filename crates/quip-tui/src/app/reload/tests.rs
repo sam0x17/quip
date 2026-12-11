@@ -9,6 +9,7 @@ use crate::{
 };
 use crossterm::event::{Event, KeyCode, KeyModifiers};
 use quip_types::{PromptTemplateInfo, ResourceInventory, RunState, TokenUsage, TurnPreview};
+use ratatui::style::Style;
 use std::{
     sync::atomic::{AtomicBool, Ordering},
     time::Duration,
@@ -527,5 +528,75 @@ async fn a_settings_save_reads_the_chats_inventory_again_quietly() {
         !screen(&mut app)
             .iter()
             .any(|row| row.contains("Reloaded keybindings"))
+    );
+}
+
+/// The menu rows for `draft`, typed into the editor.
+fn menu_rows(app: &mut App, draft: &str) -> Vec<String> {
+    app.editor.set_text(draft).unwrap();
+    app.refresh_completion();
+    text(
+        &app.input
+            .menu
+            .render(100, Style::default(), Style::default()),
+    )
+}
+
+#[tokio::test]
+async fn the_inventory_and_each_reload_give_the_menu_their_skill_commands() {
+    let mut app = attached();
+    let id = app.session.as_ref().unwrap().id;
+    let (tx, mut rx) = mpsc::channel(4);
+    let skills = |names: &[&str]| ResourceInventory {
+        skills: names
+            .iter()
+            .map(|name| quip_types::SkillInfo {
+                name: (*name).into(),
+                description: format!("Use {name}"),
+                path: format!("/skills/{name}/SKILL.md"),
+                scope: quip_types::ResourceScope::User,
+                package: None,
+                model_invocable: true,
+            })
+            .collect(),
+        ..Default::default()
+    };
+    app.update(Update::Resources {
+        session_id: id,
+        inventory: skills(&["fix-slop"]),
+    });
+    assert_eq!(
+        menu_rows(&mut app, "/skill:"),
+        ["→ skill:fix-slop  [u] Use fix-slop"]
+    );
+    app.editor.clear();
+    app.input.menu.close();
+    assert!(!enter(&mut app, "/reload", &tx));
+    assert!(matches!(rx.try_recv(), Ok(Action::Reload(session_id)) if session_id == id));
+    app.update(Update::Reloaded {
+        session_id: id,
+        result: reloaded(skills(&["review-pr"]), McpReload::Restarted),
+    });
+    finished(&mut app, &tx).await;
+    assert_eq!(
+        menu_rows(&mut app, "/skill:"),
+        ["→ skill:review-pr  [u] Use review-pr"]
+    );
+    // An inventory read after the reload replaces them again, and with an
+    // open menu it updates the rows at once.
+    app.update(Update::Resources {
+        session_id: id,
+        inventory: skills(&["review-pr", "release"]),
+    });
+    assert_eq!(
+        text(
+            &app.input
+                .menu
+                .render(100, Style::default(), Style::default())
+        ),
+        [
+            "→ skill:review-pr  [u] Use review-pr",
+            "  skill:release    [u] Use release",
+        ]
     );
 }
