@@ -4,8 +4,9 @@
 //! Each test lays out its own state, a temporary `HOME` and config dirs,
 //! and a `PATH` whose `claude` is a symlink to the fake, which speaks only
 //! to `FakeAnthropic` on loopback. No real `claude`, config dir or
-//! credential is touched; the one real-binary test runs only with
-//! `QUIP_TEST_CLAUDE_BIN` set, against the fake server with a dummy key.
+//! credential is touched; the one real-binary test is ignored, and runs
+//! with `--ignored` and `QUIP_TEST_CLAUDE_BIN` set, which it requires,
+//! against the fake server with a dummy key.
 
 mod support;
 
@@ -1219,10 +1220,10 @@ async fn the_sweep_never_signals_a_process_that_reused_the_id() {
 /// including after the held step is killed. A socket it finds there for its
 /// own step it removes before failing.
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs QUIP_TEST_CLAUDE_BIN; run with --ignored"]
 async fn the_real_claude_finishes_its_request_after_stdin_closes() {
-    let Some(binary) = std::env::var_os("QUIP_TEST_CLAUDE_BIN") else {
-        return;
-    };
+    let binary = std::env::var_os("QUIP_TEST_CLAUDE_BIN")
+        .expect("set QUIP_TEST_CLAUDE_BIN to a Claude Code binary to run this test");
     let binary = std::fs::canonicalize(binary).unwrap();
     let rig = Rig::new().await;
     let calibration = rig.host.calibration_dirs().unwrap();
