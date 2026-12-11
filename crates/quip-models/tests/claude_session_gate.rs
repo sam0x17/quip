@@ -539,6 +539,13 @@ async fn a_version_changed_behind_the_same_path_calibrates_again() {
     rig.fake.push(anthropic::text(MODEL, "Nine."));
     let step = run(&detected).await;
     assert!(step.result.is_ok(), "{:?}", step.result);
+    // The path keeps its newest two records (CT §14.2).
+    let versions: Vec<String> = rig
+        .records()
+        .into_iter()
+        .map(|(_, record)| record.version)
+        .collect();
+    assert_eq!(versions, ["2.1.200", "2.1.341"]);
 }
 
 /// A wrapper that picks the version from the environment runs one

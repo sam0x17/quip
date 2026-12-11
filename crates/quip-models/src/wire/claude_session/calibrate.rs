@@ -36,9 +36,11 @@
 //! A [`CalibrationRecord`] is kept per binary in
 //! `$QUIP_STATE/claude-session/calibration/<version>-<identity>.json`,
 //! owner-only, for the Quip version that ran it; each model's result is
-//! added, by its calibration key, as the model is first used. Failures are named, never with
-//! content. A run that fails for its surroundings rather than for anything
-//! Claude Code did ([`Calibration::environmental`]) isn't kept.
+//! added, by its calibration key, as the model is first used, and each save
+//! keeps the newest [`RECORDS_PER_PATH`] records of the binary's path.
+//! Failures are named, never with content. A run that fails for its
+//! surroundings rather than for anything Claude Code did
+//! ([`Calibration::environmental`]) isn't kept.
 
 use super::{
     ClaudeSessionHost, ClaudeSessionProvider, ClaudeSessionSettings, Profile,
@@ -81,6 +83,14 @@ pub const MIN_CLAUDE_SESSION: &str = "2.1.299";
 
 /// The calibration records' directory under `$QUIP_STATE/claude-session`.
 pub const CALIBRATION_DIR: &str = "calibration";
+
+/// How many records the store keeps per binary path (CT §14.2): each
+/// update is a new identity, and the newest two cover a downgrade.
+pub const RECORDS_PER_PATH: usize = 2;
+
+/// How old a save's temporary file is before the store takes it for one
+/// a stopped daemon left.
+const LEFT_TEMPORARY: Duration = Duration::from_secs(3600);
 
 /// How long one model's calibration may take in all.
 pub const CALIBRATION_LIMIT: Duration = Duration::from_secs(90);
@@ -144,6 +154,9 @@ pub struct BinaryIdentity {
     /// The first 16 hex characters of the SHA-256 of the real path, size
     /// and modification time: it changes with every update.
     pub hash: String,
+    /// The first 16 hex characters of the SHA-256 of the real path alone:
+    /// the store keeps [`RECORDS_PER_PATH`] records per path.
+    pub path_hash: String,
 }
 
 impl BinaryIdentity {
@@ -163,14 +176,27 @@ impl BinaryIdentity {
             )
             .as_bytes(),
         );
-        let hash = hasher
-            .finalize()
-            .iter()
-            .take(8)
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
-        Ok(Self { path, hash })
+        let hash = short_hex(hasher);
+        let mut hasher = Sha256::new();
+        hasher.update(b"quip-claude-path-v1\n");
+        hasher.update(path.as_os_str().as_encoded_bytes());
+        let path_hash = short_hex(hasher);
+        Ok(Self {
+            path,
+            hash,
+            path_hash,
+        })
     }
+}
+
+/// The first 16 hex characters of `hasher`'s digest.
+fn short_hex(hasher: Sha256) -> String {
+    hasher
+        .finalize()
+        .iter()
+        .take(8)
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 /// One model's calibration on a binary.
@@ -194,6 +220,10 @@ pub struct CalibrationRecord {
     pub version: String,
     /// [`BinaryIdentity::hash`].
     pub identity: String,
+    /// [`BinaryIdentity::path_hash`]: empty in a record from before it,
+    /// which the store never prunes.
+    #[serde(default)]
+    pub path_hash: String,
     /// The Quip version that ran it: another Quip's record isn't used.
     pub quip: String,
     /// Whether the binary-level checks passed: the version and the resend
@@ -260,7 +290,9 @@ impl CalibrationStore {
     }
 
     /// Keeps `record`, owner-only, through a temporary file renamed over
-    /// the name.
+    /// the name, then prunes the binary path's older records to
+    /// [`RECORDS_PER_PATH`] in all, whichever Quip made them, and the
+    /// temporary files stopped daemons left (CT §14.2).
     pub fn save(&self, record: &CalibrationRecord) -> io::Result<()> {
         if !plain(&record.version) || !plain(&record.identity) {
             return Err(io::Error::from(io::ErrorKind::InvalidInput));
@@ -288,7 +320,54 @@ impl CalibrationStore {
         if written.is_err() {
             let _ = fs::remove_file(&temporary);
         }
-        written
+        written?;
+        self.prune(&record.path_hash, &path);
+        Ok(())
+    }
+
+    /// Removes the records of the binary path `path_hash` but the newest
+    /// others beside `kept`, and temporary files older than an hour. What
+    /// can't be read or removed stays.
+    fn prune(&self, path_hash: &str, kept: &Path) {
+        let Ok(entries) = fs::read_dir(&self.directory) else {
+            return;
+        };
+        let mut others = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if name.starts_with('.') {
+                let left = name.ends_with(".tmp")
+                    && entry
+                        .metadata()
+                        .and_then(|metadata| metadata.modified())
+                        .ok()
+                        .and_then(|modified| modified.elapsed().ok())
+                        .is_some_and(|age| age > LEFT_TEMPORARY);
+                if left {
+                    let _ = fs::remove_file(&path);
+                }
+                continue;
+            }
+            if path_hash.is_empty() || !name.ends_with(".json") || path == kept {
+                continue;
+            }
+            let Some(record) = fs::read(&path)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<CalibrationRecord>(&bytes).ok())
+            else {
+                continue;
+            };
+            if record.path_hash == path_hash {
+                others.push((record.at_ms, path));
+            }
+        }
+        others.sort_by(|left, right| right.cmp(left));
+        for (_, path) in others.into_iter().skip(RECORDS_PER_PATH - 1) {
+            let _ = fs::remove_file(path);
+        }
     }
 }
 
@@ -933,6 +1012,80 @@ mod tests {
         }
     }
 
+    /// Each save keeps the newest two records of the binary's path (CT
+    /// §14.2), the one just saved among them whatever its time, and leaves
+    /// other paths, records from before the path hash, and a save in
+    /// progress alone; a temporary file a stopped daemon left goes.
+    #[test]
+    fn the_store_keeps_the_newest_two_records_per_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = CalibrationStore::new(dir.path());
+        let record = |version: &str, identity: &str, path_hash: &str, at_ms| CalibrationRecord {
+            version: version.into(),
+            identity: identity.into(),
+            path_hash: path_hash.into(),
+            quip: "0.1.0".into(),
+            passed: true,
+            at_ms,
+            ..CalibrationRecord::default()
+        };
+        let names = || {
+            let mut names: Vec<String> = fs::read_dir(store.directory())
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        };
+        store
+            .save(&record("2.1.300", "0000000000000000", "", 0))
+            .unwrap();
+        store
+            .save(&record("2.1.300", "00000000000000ff", "ffff", 0))
+            .unwrap();
+        store
+            .save(&record("2.1.340", "1111111111111111", "aaaa", 1))
+            .unwrap();
+        store
+            .save(&record("2.1.341", "2222222222222222", "aaaa", 2))
+            .unwrap();
+        assert_eq!(names().len(), 4);
+        let left = store.directory().join(".1.0.tmp");
+        let fresh = store.directory().join(".1.1.tmp");
+        fs::write(&left, b"").unwrap();
+        fs::write(&fresh, b"").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&left)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(7200))
+            .unwrap();
+        store
+            .save(&record("2.1.342", "3333333333333333", "aaaa", 3))
+            .unwrap();
+        assert_eq!(
+            names(),
+            [
+                ".1.1.tmp",
+                "2.1.300-0000000000000000.json",
+                "2.1.300-00000000000000ff.json",
+                "2.1.341-2222222222222222.json",
+                "2.1.342-3333333333333333.json",
+            ]
+        );
+        // A clock set back keeps the record just saved.
+        store
+            .save(&record("2.1.340", "1111111111111111", "aaaa", 1))
+            .unwrap();
+        assert_eq!(
+            &names()[3..],
+            [
+                "2.1.340-1111111111111111.json",
+                "2.1.342-3333333333333333.json",
+            ]
+        );
+    }
+
     /// A model's calibration is kept per shell: the key names the model and
     /// each shell variable the snapshot sets.
     #[test]
@@ -961,7 +1114,11 @@ mod tests {
         let first = BinaryIdentity::of(&program).unwrap();
         assert_eq!(BinaryIdentity::of(&link).unwrap(), first);
         assert_eq!(first.hash.len(), 16);
+        assert_eq!(first.path_hash.len(), 16);
+        assert_ne!(first.path_hash, first.hash);
         fs::write(&program, b"two, longer").unwrap();
-        assert_ne!(BinaryIdentity::of(&program).unwrap().hash, first.hash);
+        let second = BinaryIdentity::of(&program).unwrap();
+        assert_ne!(second.hash, first.hash);
+        assert_eq!(second.path_hash, first.path_hash, "the path is the same");
     }
 }

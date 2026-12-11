@@ -510,6 +510,7 @@ impl ClaudeSessionGate {
                 passed: true,
                 ..CalibrationRecord::default()
             });
+        record.path_hash = identity.path_hash.clone();
         record.at_ms = crate::wire::common::now_ms();
         if calibration.sdk_line.is_some() {
             record.sdk_line = calibration.sdk_line.clone();

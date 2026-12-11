@@ -83,8 +83,8 @@ pub use audit::{
 pub use calibrate::{
     BinaryIdentity, CALIBRATION_DIR, CALIBRATION_LIMIT, CALIBRATION_PROMPT, Calibration,
     CalibrationRecord, CalibrationStore, CalibrationTarget, MIN_CLAUDE_SESSION, ModelCalibration,
-    TESTED_CLAUDE_SESSION, calibrate, calibration_key, canary_requests, canary_tools,
-    compare_versions, is_billing_block, tested, too_old,
+    RECORDS_PER_PATH, TESTED_CLAUDE_SESSION, calibrate, calibration_key, canary_requests,
+    canary_tools, compare_versions, is_billing_block, tested, too_old,
 };
 pub use command::{
     Audit, CALIBRATION_API_KEY, CALIBRATION_KEPT, Controls, MCP_CONFIG, MCP_SERVER, Overlay,
