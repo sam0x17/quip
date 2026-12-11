@@ -1893,6 +1893,7 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "fs2",
+ "quip-codex-pipe",
  "quip-external-config",
  "quip-secrets",
  "quip-types",
