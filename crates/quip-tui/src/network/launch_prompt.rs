@@ -27,7 +27,18 @@ impl Worker {
         prompt: UserPrompt,
         unfinished: Option<Run>,
     ) -> Result<(), TuiError> {
-        let agent = self.agent_card.is_some();
+        // As for typed text, a sub-agent's chat whose assignment could not
+        // be read when it was shown reads it again.
+        let agent = match self.agent_card {
+            Some(_) => true,
+            None => match self.own_agent(&session).await {
+                Ok(agent) => agent.is_some(),
+                Err(error) => {
+                    self.error(error, Some(prompt.text)).await;
+                    return Ok(());
+                }
+            },
+        };
         if !agent && let Some(run) = unfinished.filter(|run| !run.state.is_terminal()) {
             let working = matches!(run.state, RunState::Running | RunState::Waiting);
             let message = if run.branch_id != session.active_branch {

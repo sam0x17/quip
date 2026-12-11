@@ -493,6 +493,67 @@ async fn a_launch_chat_that_fails_once_shown_returns_the_prompt_once() {
     .unwrap();
 }
 
+/// A sub-agent's chat whose assignment could not be read when it was shown
+/// reads it again for the prompt, as for typed text, so the prompt is still
+/// guidance. When the second read fails too, the prompt waits in the editor
+/// with the error.
+#[tokio::test]
+async fn a_sub_agent_chat_reads_its_assignment_again_for_the_prompt() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        for failed_reads in [1, 2] {
+            let (_directory, paths, listener) = fixture();
+            let parent = new_chat(SessionId::new(), BranchId::new(), "/", "parent");
+            let parent_id = parent.0.id;
+            let (mut child, branch) = new_chat(SessionId::new(), BranchId::new(), "/", "Builder");
+            child.parent_id = Some(parent_id);
+            child.root_id = parent_id;
+            let child_id = child.id;
+            let mut record = child_record(parent_id, AgentState::Running);
+            record.id = child_id;
+            let daemon = SharedDaemon::default();
+            {
+                let mut daemon = daemon.lock().unwrap();
+                daemon.chats = vec![parent, (child, branch)];
+                daemon.agents = vec![record];
+                daemon.accept_turns = true;
+                let get_agent: fn(&ClientAction) -> bool =
+                    |action| matches!(action, ClientAction::GetAgent { .. });
+                daemon.failures = vec![(get_agent, transient()); failed_reads];
+            }
+            let _seen = serve_directory(listener, daemon.clone());
+            let mode = LaunchMode::Resume {
+                session: Some(child_id),
+                initial_prompt: Some(hello()),
+            };
+            let mut client = launch(paths, mode, PreparedSetup::default());
+            client
+                .until(|update| {
+                    matches!(update, Update::AgentNotice(_) | Update::Error { .. })
+                        || started(update)
+                })
+                .await;
+            let updates = client.stop().await;
+            let daemon = daemon.lock().unwrap();
+            assert!(daemon.turns.is_empty(), "{failed_reads}");
+            if failed_reads == 1 {
+                assert!(errors(&updates).is_empty(), "{:?}", errors(&updates));
+                let [(from, args)] = daemon.mail.as_slice() else {
+                    panic!("expected one mail: {:?}", daemon.mail);
+                };
+                assert_eq!(*from, parent_id);
+                assert_eq!(args.recipient, Some(child_id));
+                assert_eq!(args.kind, MailKind::Update);
+            } else {
+                let transient = transient_message();
+                assert_eq!(errors(&updates), [(transient.as_str(), Some("hello"))]);
+                assert!(daemon.mail.is_empty());
+            }
+        }
+    })
+    .await
+    .unwrap();
+}
+
 /// In a sub-agent's chat the prompt is guidance from the user, as typed
 /// text there is, not a turn of its own.
 #[tokio::test]
