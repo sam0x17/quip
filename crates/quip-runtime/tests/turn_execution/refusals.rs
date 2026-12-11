@@ -287,8 +287,9 @@ async fn user_spawn_refusals_say_why_nothing_started() {
     daemon.stop().await;
 }
 
-/// What the model read for the only call in `request`, an error.
-fn tool_error(request: &Value) -> &str {
+/// What the model read for the only call in `request`, an error, without
+/// the delimiters that enclose it as data.
+fn tool_error(request: &Value) -> String {
     let results: Vec<_> = request["messages"]
         .as_array()
         .unwrap()
@@ -300,7 +301,12 @@ fn tool_error(request: &Value) -> &str {
     };
     result["content"]
         .as_str()
-        .and_then(|content| content.strip_prefix("Tool reported an error:\n\n"))
+        .map(super::without_delimiters)
+        .and_then(|content| {
+            content
+                .strip_prefix("Tool reported an error:\n\n")
+                .map(str::to_owned)
+        })
         .expect("the model reads the call's error")
 }
 

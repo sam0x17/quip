@@ -354,3 +354,28 @@ fn applied_records_keep_their_own_format_version() {
     assert!(store.load_applied(&state).is_err());
     assert_eq!(fs::read(&path).unwrap(), bytes);
 }
+
+#[test]
+fn an_external_endpoint_can_name_the_llama_cpp_wire_format() {
+    use quip_runtime::{ExecutionSettings, ExternalProtocol};
+    let base = "schema_version = 1\nrevision = 0\n\n[execution]\nmode = \"external_qwen\"\nendpoint = \"http://127.0.0.1:8090/v1/chat/completions\"\nmodel = \"m\"\n";
+    let plain = Settings::from_toml(base).unwrap();
+    let ExecutionSettings::ExternalQwen(external) = &plain.execution else {
+        panic!("external settings");
+    };
+    assert_eq!(external.protocol, ExternalProtocol::OpenAi);
+    // The default is never written, so older binaries still read the file.
+    assert!(!plain.to_toml().unwrap().contains("protocol"));
+    let llama = Settings::from_toml(&format!("{base}protocol = \"llama_cpp\"\n")).unwrap();
+    let ExecutionSettings::ExternalQwen(external) = &llama.execution else {
+        panic!("external settings");
+    };
+    assert_eq!(external.protocol, ExternalProtocol::LlamaCpp);
+    assert!(
+        llama
+            .to_toml()
+            .unwrap()
+            .contains("protocol = \"llama_cpp\"")
+    );
+    assert!(Settings::from_toml(&format!("{base}protocol = \"grpc\"\n")).is_err());
+}

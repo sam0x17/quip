@@ -121,10 +121,11 @@ pub use server::{ReadyCallback, ServeOptions, serve, serve_with_executor, serve_
 #[cfg(feature = "server")]
 pub use settings::{
     APPLIED_RECORD_VERSION, AppliedSettings, AppliedState, ApplyClass, AuthReference,
-    CapacitySettings, CredentialMode, ExecutionSettings, ExternalQwenSettings, LiveSettings,
-    MAX_SETTINGS_BYTES, MAX_SYSTEM_PROMPT_BYTES, ManagedOmlxSettings, SETTINGS_SCHEMA_VERSION,
-    Settings, SettingsBaseline, SettingsChange, SettingsError, SettingsResult, SettingsSnapshot,
-    SettingsStamp, SettingsStore, SkillPreferences, applied_state,
+    CapacitySettings, CredentialMode, ExecutionSettings, ExternalProtocol, ExternalQwenSettings,
+    LiveSettings, MAX_SETTINGS_BYTES, MAX_SYSTEM_PROMPT_BYTES, ManagedOmlxSettings,
+    SETTINGS_SCHEMA_VERSION, Settings, SettingsBaseline, SettingsChange, SettingsError,
+    SettingsResult, SettingsSnapshot, SettingsStamp, SettingsStore, SkillPreferences,
+    applied_state,
 };
 #[cfg(feature = "server")]
 pub use state::{RebindChange, RebindOptions, RebindReport, StateGuard};

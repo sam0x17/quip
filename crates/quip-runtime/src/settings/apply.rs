@@ -59,6 +59,9 @@ pub const APPLY_CLASSES: &[(&str, ApplyClass)] = &[
     ("agents.permissions", ApplyClass::Immediate),
     // A project-trust read takes it from the file each time.
     ("default_project_trust", ApplyClass::Immediate),
+    // Read before each model request, also one that waited for an
+    // inference slot, and before each tool dispatch.
+    ("security", ApplyClass::Immediate),
     ("agents", ApplyClass::NextUse),
     // The agent scheduler and every mail view read it at each decision, so
     // mail that arrives after a save follows the saved value.
@@ -144,6 +147,7 @@ pub fn changes(before: &Settings, after: &Settings) -> SettingsResult<Vec<Settin
         ui: _,
         images: _,
         providers: _,
+        security: _,
         lightpanda: _,
         lightpanda_executable: _,
         lightpanda_idle_timeout_seconds: _,
@@ -476,6 +480,9 @@ command = "/bin/true"
 
 [providers.claude]
 enabled = "auto"
+
+[security]
+untrusted_content = "prompt"
 "#;
         let mut settings = Settings::from_toml(&document).unwrap();
         settings.execution = crate::settings::ExecutionSettings::ExternalQwen(Default::default());
@@ -521,6 +528,7 @@ enabled = "auto"
         ("theme_paths", ApplyClass::Client),
         ("lightpanda", ApplyClass::Immediate),
         ("default_project_trust", ApplyClass::Immediate),
+        ("security", ApplyClass::Immediate),
         ("agents", ApplyClass::NextUse),
         ("mcp", ApplyClass::NextUse),
         ("extensions", ApplyClass::NextUse),

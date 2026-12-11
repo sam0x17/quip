@@ -25,7 +25,8 @@ pub use tables::{AgentPermissionsError, AgentPermissionsWrite, AgentTables, Agen
 use crate::{AgentSettings, ExecutionConfig, execution::BackendModels};
 use quip_models::{EndpointConfig, catalog::catalog_entry};
 pub use quip_types::{
-    ContextPreferences, GoalPreferences, ImagePreferences, ThinkingPreferences, UiPreferences,
+    ContextPreferences, GoalPreferences, ImagePreferences, SecurityPreferences,
+    ThinkingPreferences, UiPreferences, UntrustedContent,
 };
 use quip_types::{DaemonIdentity, DefaultProjectTrust, TimestampMs};
 use serde::{Deserialize, Serialize};
@@ -130,6 +131,9 @@ pub struct Settings {
     /// `[providers]`: external providers whose models chats can use.
     #[serde(default, skip_serializing_if = "ProvidersSettings::is_default")]
     pub providers: ProvidersSettings,
+    /// Prompt-injection defenses; written only when not the default.
+    #[serde(default, skip_serializing_if = "SecurityPreferences::is_default")]
+    pub security: SecurityPreferences,
     #[serde(default = "enabled_by_default", skip_serializing_if = "is_enabled")]
     pub lightpanda: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -178,6 +182,7 @@ impl Default for Settings {
             ui: UiPreferences::default(),
             images: ImagePreferences::default(),
             providers: ProvidersSettings::default(),
+            security: SecurityPreferences::default(),
             lightpanda: enabled_by_default(),
             lightpanda_executable: None,
             lightpanda_idle_timeout_seconds: lightpanda_idle_seconds(),
@@ -545,6 +550,11 @@ fn is_false(value: &bool) -> bool {
 pub struct ExternalQwenSettings {
     pub endpoint: String,
     pub tokenizer_endpoint: Option<String>,
+    /// The wire format: `"openai"` (the default) or `"llama_cpp"`, which
+    /// sends the managed llama.cpp backend's reasoning fields so an external
+    /// llama.cpp server sees the requests Quip ships on Linux.
+    #[serde(skip_serializing_if = "ExternalProtocol::is_openai")]
+    pub protocol: ExternalProtocol,
     pub model: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub additional_models: Vec<String>,
@@ -561,6 +571,7 @@ impl Default for ExternalQwenSettings {
         Self {
             endpoint: "http://127.0.0.1:8000/v1/chat/completions".into(),
             tokenizer_endpoint: None,
+            protocol: ExternalProtocol::OpenAi,
             model: "local-qwen4".into(),
             additional_models: Vec::new(),
             context_tokens: 1_048_576,
@@ -570,6 +581,22 @@ impl Default for ExternalQwenSettings {
             max_active_runs: 64,
             replay_thinking: true,
         }
+    }
+}
+
+/// The wire format of an external Qwen endpoint.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub enum ExternalProtocol {
+    #[default]
+    #[serde(rename = "openai")]
+    OpenAi,
+    #[serde(rename = "llama_cpp")]
+    LlamaCpp,
+}
+
+impl ExternalProtocol {
+    fn is_openai(&self) -> bool {
+        *self == Self::OpenAi
     }
 }
 
@@ -1044,6 +1071,7 @@ impl Settings {
         replay_thinking: bool,
     ) {
         config.custom_system_prompt = self.system_prompt.clone();
+        config.security = self.security;
         config.agents = self.agents;
         config.agents_from_settings = true;
         config.request_options.replay_thinking = replay_thinking;

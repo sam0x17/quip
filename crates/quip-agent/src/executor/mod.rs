@@ -34,6 +34,7 @@ use model::{Compacted, has_partial, is_capacity};
 pub use model::{ImageSizes, blocked_image_costs, context_costs};
 use notice::Notice;
 pub use notice::PERMISSIONS_NOTE;
+pub(crate) use notice::appends_note;
 use preview::Progress;
 pub use preview::{
     MAX_PREVIEW_TOOLS, PREVIEW_ARGUMENT_BYTES, PREVIEW_TEXT_BYTES, PREVIEW_THINKING_BYTES,
@@ -295,6 +296,16 @@ pub struct Executor {
     /// through the [`SYSTEM_OVERRIDE_SECTION`] section. Reconciled with the
     /// custom prompt; `None` removes the section and restores the base text.
     pub system_override: Option<String>,
+    /// Whether the chat is a delegated agent, whose `untrusted_data`
+    /// section ends with [`CHILD_SENTENCE`](crate::untrusted::CHILD_SENTENCE),
+    /// so the sentence comes and goes with the section as `[security]`
+    /// changes before each model request.
+    pub delegated: bool,
+    /// The project instruction files, which follow `custom_system_prompt` in
+    /// its section. Their secured form, with each body's
+    /// `</project_instructions>` escaped, is sent while `[security]` marks
+    /// data, chosen before each model request.
+    pub project_instructions: crate::untrusted::SecuredText,
     pub observer: Option<Arc<dyn TurnObserver>>,
     pub skill_catalog: Option<Arc<quip_tools::skills::SkillCatalog>>,
     pub browser: Option<Arc<dyn BrowserTools>>,
@@ -326,6 +337,13 @@ pub struct Executor {
     pub retry_policy: Option<Arc<dyn Fn() -> RetryPolicy + Send + Sync>>,
     /// Waits out retry backoffs. `None` sleeps on Tokio's monotonic clock.
     pub retry_clock: Option<Arc<dyn RetryClock>>,
+    /// `[security]`, sampled before each model request and each tool
+    /// dispatch, so a change applies at the next check. `None` turns every
+    /// defense off (the 0.1.0 request bytes).
+    pub security: Option<Arc<dyn Fn() -> SecurityPreferences + Send + Sync>>,
+    /// The secret behind delimiter IDs. `None` uses a key made for this
+    /// process, so IDs change after a restart.
+    pub marker_key: Option<crate::untrusted::MarkerKey>,
     /// a daemon shares between its runs so each prompt is counted once per
     /// model and request settings. See [`measure_system_costs`].
     pub system_tokens: SystemTokenCache,
@@ -460,6 +478,18 @@ impl Executor {
         }
         let mut image_sizes = ImageSizes::default();
         let mut initialized_permissions = None;
+        let mut initialized_security = None;
+        // The control-token spellings the request that wrote the pending
+        // calls neutralised, which their arguments get back before dispatch:
+        // none on a route whose provider neutralises nothing, such as Claude
+        // or Codex. Calls an earlier execution's request wrote, as after a
+        // restart, take the executor's own provider's, since their route is
+        // not known until this execution routes a request.
+        let mut neutralised = if self.current_security().marks() {
+            self.provider.control_tokens()
+        } else {
+            None
+        };
         let mut skills_refreshed = false;
         let mut steering_checked = false;
         let mut notice = Notice::default();
@@ -500,6 +530,7 @@ impl Executor {
                 },
             };
             progress.settings_unread(self.settings_unread().as_deref());
+            let security = self.current_security();
             if !skills_refreshed {
                 skills_refreshed = true;
                 match self
@@ -529,7 +560,9 @@ impl Executor {
                         .await;
                 }
             }
-            if initialized_permissions != Some(permissions) {
+            if initialized_permissions != Some(permissions)
+                || initialized_security != Some(security)
+            {
                 let mut patch = if loaded.initialized {
                     SystemPatch::default()
                 } else {
@@ -540,7 +573,8 @@ impl Executor {
                     }
                 };
                 self.system_override_patch(&loaded.projection, &mut patch);
-                self.custom_prompt_patch(&loaded.projection, &mut patch);
+                self.custom_prompt_patch(&loaded.projection, &mut patch, &security);
+                untrusted_section_patch(&loaded.projection, &mut patch, &security, self.delegated);
                 if serialized_size(&patch, quip_store::MAX_RECORD_BYTES / 2).is_none() {
                     return self
                         .block(
@@ -569,6 +603,7 @@ impl Executor {
                 }
                 self.tool_scope_patch(&loaded.projection, &mut patch, permissions);
                 initialized_permissions = Some(permissions);
+                initialized_security = Some(security);
                 if patch != SystemPatch::default() {
                     self.append(lease, &loaded.branch, NodePayload::SystemPatch(patch))
                         .await?;
@@ -609,6 +644,7 @@ impl Executor {
                             prior_tools.pending.get(&call_id),
                             (cancellation.clone(), &stop),
                             answer_tools,
+                            neutralised,
                             progress,
                         )
                         .await?
@@ -759,6 +795,13 @@ impl Executor {
             // Removing those of one switched off needs no discovery: every
             // pass below does it under the permit.
             if self.external_tools_changed(permissions, latest, &external_seen) {
+                drop(permit);
+                continue;
+            }
+            // A `[security]` change made while the request waited reaches it
+            // too: the loop top reconciles the system section first, and the
+            // request then queues again.
+            if self.current_security() != security {
                 drop(permit);
                 continue;
             }
@@ -943,6 +986,8 @@ impl Executor {
                 }
                 options.max_output_tokens =
                     Some(u32::try_from(policy.output_tokens).unwrap_or(u32::MAX));
+                self.mark_options(&mut options, &security, provider);
+                neutralised = options.control_tokens;
                 let fixed = FixedPrompt::new(
                     provider,
                     route
@@ -1581,6 +1626,39 @@ impl Executor {
         }
     }
 
+    /// `[security]` now: the sampler's value, or every defense off.
+    pub(crate) fn current_security(&self) -> SecurityPreferences {
+        self.security
+            .as_ref()
+            .map_or(SecurityPreferences::OFF, |current| current())
+    }
+
+    fn marker_key(&self) -> crate::untrusted::MarkerKey {
+        static PROCESS_KEY: std::sync::OnceLock<crate::untrusted::MarkerKey> =
+            std::sync::OnceLock::new();
+        self.marker_key.clone().unwrap_or_else(|| {
+            PROCESS_KEY
+                .get_or_init(crate::untrusted::MarkerKey::random)
+                .clone()
+        })
+    }
+
+    /// Adds data marking and control-token neutralisation to a request's
+    /// options under `[security]`.
+    fn mark_options(
+        &self,
+        options: &mut RequestOptions,
+        security: &SecurityPreferences,
+        provider: &ModelProvider,
+    ) {
+        options.marking = crate::untrusted::Marking::from_preferences(security, &self.marker_key());
+        options.control_tokens = if security.marks() {
+            provider.control_tokens()
+        } else {
+            None
+        };
+    }
+
     fn system_override_patch(&self, projection: &NativeProjection, patch: &mut SystemPatch) {
         let previous = projection
             .system
@@ -1599,19 +1677,57 @@ impl Executor {
         }
     }
 
-    fn custom_prompt_patch(&self, projection: &NativeProjection, patch: &mut SystemPatch) {
+    fn custom_prompt_patch(
+        &self,
+        projection: &NativeProjection,
+        patch: &mut SystemPatch,
+        security: &SecurityPreferences,
+    ) {
         let previous = projection
             .system
             .sections
             .iter()
             .find(|(name, _)| name == CUSTOM_PROMPT_SECTION)
-            .map(|(_, value)| value);
-        let desired = (!self.custom_system_prompt.is_empty()).then_some(&self.custom_system_prompt);
-        if previous != desired {
-            patch
-                .sections
-                .push((CUSTOM_PROMPT_SECTION.into(), desired.cloned()));
+            .map(|(_, value)| value.as_str());
+        let instructions = self.project_instructions.form(security.marks());
+        let desired = [self.custom_system_prompt.as_str(), instructions]
+            .into_iter()
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        let desired = (!desired.is_empty()).then_some(desired);
+        if previous != desired.as_deref() {
+            patch.sections.push((CUSTOM_PROMPT_SECTION.into(), desired));
         }
+    }
+}
+
+/// Reconciles the `untrusted_data` section with `[security]`. A delegated
+/// agent's ends with [`CHILD_SENTENCE`](crate::untrusted::CHILD_SENTENCE),
+/// so the sentence comes and goes with the section.
+fn untrusted_section_patch(
+    projection: &NativeProjection,
+    patch: &mut SystemPatch,
+    security: &SecurityPreferences,
+    delegated: bool,
+) {
+    let name = crate::untrusted::SECTION_NAME;
+    let previous = projection
+        .system
+        .sections
+        .iter()
+        .find(|(section, _)| section == name)
+        .map(|(_, value)| value.as_str());
+    let desired = security.section().then(|| {
+        let mut text = crate::untrusted::section_text(security.marks());
+        if delegated {
+            text.push_str("\n\n");
+            text.push_str(crate::untrusted::CHILD_SENTENCE);
+        }
+        text
+    });
+    if previous != desired.as_deref() {
+        patch.sections.push((name.into(), desired));
     }
 }
 

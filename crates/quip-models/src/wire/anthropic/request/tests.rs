@@ -465,6 +465,7 @@ fn tool_results_merge_lead_their_message_and_mark_errors() {
                     media_type: "image/png".into(),
                     bytes: vec![1, 2, 3],
                 }],
+                image_frame: None,
             },
         ]),
         &Options::default(),
@@ -479,6 +480,42 @@ fn tool_results_merge_lead_their_message_and_mark_errors() {
                           "media_type": "image/png", "data": "AQID"}}]},
             {"type": "text", "text": "queued while the tools ran"},
         ]})
+    );
+}
+
+#[test]
+fn an_error_inside_an_untrusted_data_wrapper_is_still_marked() {
+    let wrapped = |text: &str| {
+        format!("<untrusted-abcdefghij source=\"read\" ref=\"x\">\n{text}\n</untrusted-abcdefghij>")
+    };
+    let built = build_with(
+        &request(vec![
+            RequestMessage::user("go"),
+            assistant(vec![AssistantPart::tool_call(call("call_1", "read"))]),
+            RequestMessage::tool("call_1", wrapped("Tool reported an error:\nno such file")),
+        ]),
+        &Options::default(),
+    );
+    assert_eq!(
+        built.body["messages"][2]["content"][0]["is_error"],
+        json!(true)
+    );
+    // Only data that starts with the prefix marks the result.
+    let quoted = build_with(
+        &request(vec![
+            RequestMessage::user("go"),
+            assistant(vec![AssistantPart::tool_call(call("call_1", "read"))]),
+            RequestMessage::tool(
+                "call_1",
+                wrapped("notes\nTool reported an error: quoted from a file"),
+            ),
+        ]),
+        &Options::default(),
+    );
+    assert!(
+        quoted.body["messages"][2]["content"][0]
+            .get("is_error")
+            .is_none()
     );
 }
 

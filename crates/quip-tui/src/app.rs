@@ -180,6 +180,7 @@ pub(crate) async fn run(
     if let Some(snapshot) = startup_settings {
         app.apply_startup_settings(snapshot);
     }
+    app.refresh_security();
     app.theme = ThemeController::new(
         registry,
         setting,
@@ -846,6 +847,16 @@ impl App {
         self.transcript.set_theme(TranscriptTheme::current());
     }
 
+    /// Reads `[security]` so its notice toggles apply from the next prompt,
+    /// as the runtime applies them from the next model request.
+    fn refresh_security(&mut self) {
+        if let (Some(source), Some(paths)) = (&self.settings_source, &self.paths)
+            && let Some(security) = source.security(paths)
+        {
+            self.transcript.set_security(security);
+        }
+    }
+
     fn apply_appearance(&mut self, appearance: quip_types::Appearance) {
         self.saved_hide_thinking = Some(appearance.hide_thinking);
         self.thinking = !appearance.hide_thinking;
@@ -955,6 +966,7 @@ impl App {
             self.update_theme();
         }
         if outcome.close {
+            self.refresh_security();
             let message = safe_text(&outcome.message);
             // "Apply saved settings / reload resources" reloads as `/reload`
             // does; any other save reads the chat's resources again quietly.
@@ -2198,6 +2210,7 @@ impl App {
             self.status = "Waiting for the command receipt; your draft is preserved.".into();
             return false;
         }
+        self.refresh_security();
         let text = self.editor.text().to_owned();
         if text.trim().is_empty() {
             return false;

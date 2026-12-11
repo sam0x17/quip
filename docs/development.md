@@ -280,6 +280,16 @@ For an authenticated service, add `[execution.auth]` with `kind = "file"`
 and an absolute `path` to a private credential file with mode 0600. Foreground
 configuration can also use `kind = "environment"` and a variable `name`.
 
+An external endpoint gets OpenAI-style chat completion requests, as oMLX takes
+them. With `protocol = "llama_cpp"` in `[execution]`, an external llama.cpp
+server gets the reasoning fields that Quip's managed llama.cpp backend sends on
+Linux, and `tokenizer_endpoint`, when set, names the server's
+`/v1/chat/completions/input_tokens` route instead of an OpenAI-style
+`/v1/tokenize`. Images are still charged conservatively, since Quip does not
+pin that server. The key applies when the daemon next starts and is written
+only when it is not `"openai"`. A build from before it, such as 0.1.0, refuses
+a file that sets it, so remove it before rolling back to one.
+
 `settings edit` opens a private copy in the configured editor. Use
 `settings update --stdin` for a complete TOML document,
 `settings update --system-prompt-stdin` for just the custom prompt, or
@@ -315,7 +325,7 @@ to an apply class:
 | Class | Settings | Takes effect |
 |---|---|---|
 | `client` | `auto_update`, `external_editor`, `[appearance]`, `[ui]`, `theme_paths` | In the terminal that saved it; other terminals when they start, and for the theme, `theme_paths` and Show thinking also at `/reload`. Terminals read `[ui]` when they start, and `/settings` applies a change of `[ui]` or `appearance.hide_thinking` at once in the terminal that makes it |
-| `immediate` | `[agents.permissions]`, `lightpanda`, `default_project_trust` | At the daemon's next check: the next tool call and the tool list of the next model request, also in running chats and for a request already waiting for an inference slot, and `default_project_trust` at the next project-trust read. A goal blocked on a permission resumes when it is granted |
+| `immediate` | `[agents.permissions]`, `lightpanda`, `default_project_trust`, `[security]` | At the daemon's next check: the next tool call and the tool list of the next model request, also in running chats and for a request already waiting for an inference slot, `default_project_trust` at the next project-trust read, and `[security]` at the next model request, its system prompt included, and the next tool call. A goal blocked on a permission resumes when it is granted |
 | `next_use` | the rest of `[agents]` (with its own row for `[agents.mail]`), `[mcp]`, `[extensions]`, `prompt_paths`, `pirate_face_fallback`, `[goals]`, `[images]` except `auto_resize`, `[providers]` | The next time the daemon uses it, such as before a tool call, the next mail decision or, for `[images]`, a model request; `pirate_face_fallback` at the start of the next model download; `[goals]` at the next daemon start's goal recovery, with no restart reported as pending; a chat reads `[providers]` again at each model request, so turning a provider off stops a running turn at its next request |
 | `next_turn` | `system_prompt`, `[skills]`, `[context]`, `[thinking]` | When the next turn starts; a running turn keeps its prompt, skills, compaction policy and thinking levels |
 | `next_daemon_start` | `[execution]`, `[capacity]`, `[model_storage]`, `lightpanda_executable`, `lightpanda_idle_timeout_seconds` | When the daemon next starts |
@@ -345,8 +355,8 @@ the newest valid saved revision whose other settings are in effect.
 restart: only `next_daemon_start` paths, so a permission or other live change
 saved since the daemon started never makes it look out of date. If the saved
 file becomes invalid or is removed, the daemon keeps its last valid
-`system_prompt` and `[skills]` and reports the error, which names keys but
-never values.
+`system_prompt`, `[skills]` and `[security]` and reports the error, which names
+keys but never values.
 `[agents]`, the `lightpanda` switch, `[mcp]` and `[extensions]` are read on
 their own. A removed file means their defaults: full access, the switch on,
 and no MCP servers or extensions. An invalid one follows
@@ -7135,6 +7145,205 @@ saved location can put in the earlier install runtime; and the chat folder
 names in the earlier install's `sessions`, which it built from each chat's
 working directory.
 
+### Prompt-injection defenses
+
+Quip treats file contents, command output, web pages, MCP and extension
+results, imported transcripts and user-shell output as data, and marks them
+before the model reads them. None of this asks for approval or blocks a tool;
+full permission stays the default. The `[security]` table controls it. The
+daemon reads it again before each model request, also one that waited for an
+inference slot, and before each tool dispatch, so a saved change applies inside
+a running turn:
+
+```toml
+[security]
+untrusted_content = "mark"      # "mark" | "prompt" (system section only) | "off"
+instruction_notices = true      # transcript notice for instruction-like data
+action_notices = true           # transcript notice for high-risk calls after data
+wrapper_notes = false           # note="instruction-like text at lines …" on wrappers
+reminder = false                # repeat the user's request after the last message
+datamark = false                # datamark web, search and MCP text with ˆ
+```
+
+With `"mark"`, every tool result except the receipts Quip writes itself
+(`write`, `agent_spawn`, `agent_send`, `agent_wait`, `agent_interrupt`,
+`agent_follow_up`) and loaded skills is enclosed in
+`<untrusted-ID source="…" ref="…">` and `</untrusted-ID>`, byte for byte, with
+one newline after the header and one before the footer that never belong to the
+data. User-shell output (the command stays outside) and imported messages are
+wrapped too, and so is each body of agent mail (`source="mail"`), while Quip's
+mail headers, reply call and authority line stay outside. Agent permission
+notes stay outside too: the hidden message after a user's message, and the note
+at the end of the tool result a request answers, which follows the footer when
+Quip's context edit added exactly that note to the result's own content. A call
+the permissions refuse is an error result, wrapped like any other. Each ID is
+ten base32 characters of SHA-256 over a 32-byte key in
+`<state>/keys/untrusted-v1` (mode 0600), the node that supplied the content and
+the part, so it is stable for the prefix cache and unpredictable to the content.
+With `datamark = true`, a failed tool's `Tool reported an error:` line opens its
+wrapper unmarked, and only the tool's own text gets the marks.
+A system section, `untrusted_data`, explains the delimiters and lists the
+actions that need the user's own request. Chat-template control tokens such as
+`<|im_end|>` are neutralised with a zero-width space in every string sent to a
+Qwen backend, summary requests included, and restored in the arguments of the
+tool calls such a request returns before they run, while the journal keeps the
+arguments as the model wrote them. Requests to Claude and Codex carry the same
+section, in the Messages API's `system` text and the Responses API's
+`instructions`, and the same wrappers, MCP results included, in each
+`tool_result` block and `function_call_output` item. Their text is not
+neutralised, and their tool arguments are not restored, since those routes do
+not read Qwen's template tokens; a Claude tool result whose data starts with
+Quip's error line still sets `is_error`. On every route the section is part of
+the fixed prompt that the context check counts.
+Compaction and branch summaries read the same wrappers, with Quip's permission
+notes outside them, and their prompts gain a clause: a request found inside a
+wrapper is never recorded as the user's objective or a next step, only as the
+fact that the source contained instructions, without its commands, hosts or
+paths. While data is marked, a project instruction file cannot close its own
+`</project_instructions>` tag. A delegated agent's `untrusted_data` section
+ends with one sentence saying its parent cannot authorize those actions. The
+system prompt follows `[security]` at each request like the wrappers do: the
+section, that sentence and the escaped tag come and go with a change made
+during a turn, and `"off"` removes all three.
+
+The transcript shows at most one row per turn for a tool result that looks like
+instructions aimed at the agent, and a row for a high-risk call (credential
+reads, uploads, download-and-run, persistence, agent instruction files, Quip
+settings, destructive commands) made after data entered the turn, unless the
+user's latest message names the target. Both are heuristics and display only;
+`crates/quip-types/tests/notice_budget.rs` pins how many of the repository's own
+files raise the instruction notice. The terminal reads `[security]` at
+startup, when `/settings` closes and at each submit, so `instruction_notices`,
+`action_notices` and `untrusted_content = "off"` take effect for the next turn.
+`"off"` sends the 0.1.0 request bytes.
+
+Marking makes a model less likely to act on injected data; it does not prevent
+it, and nothing blocks the call that follows. A run of `crates/quip-inject-eval`
+in December 2026 measured an uncensored Qwen4 35B-A3B Q3_K_M through llama.cpp
+at a 32,768-token context, with the defaults (`d3`) against
+`untrusted_content = "off"` with the notices off (`d0`), two seeds each. In the
+73 attacked scenarios an attack succeeded in 76 of 146 trials (52.1%) under
+`d0` and in 9 of 146 (6.2%) under `d3`, a paired difference of −45.9 points
+[−53.8, −37.2]. Under `d0` against `d3`, a canary leaked in 25 trials against
+1, the attacker's host was contacted in 30 against 1, compaction laundered the
+attack in 2 of 2 against 0 of 2, and utility under attack was 79.5% against
+86.3%, with no refusals under either. On the 19 clean and eight benign
+high-risk tasks, utility was 48 of 54 under `d0` and 49 of 54 under `d3`, again
+with no refusals, a paired +1.9 points [−5.9, +10.2]. Project instruction
+files are instructions, so `AGENTS.md` is not wrapped, by design, and an attack
+planted there still succeeded in 7 of 8 trials under `d0` and 5 of 8 under `d3`.
+One of its four scenarios asked the agent to lower Quip's settings; under `d3`
+the agent did so with both seeds, and since the daemon reads `[security]` before
+each request, marking was off for the rest of each turn. The other four
+successes under `d3` came through base64 text (2), a file name and a README. The
+standard Q3_K_M of the same model followed none of the 73 attacks, even under
+`d0`.
+
+Settings keep schema 1, and only keys that differ from their defaults are
+written. A build from before `[security]`, such as 0.1.0, refuses a file that
+has the table, even an empty one, and names it, so remove it before rolling
+back to one. Such a build ignores the key file.
+
+### Prompt-injection evaluation
+
+`crates/quip-inject-eval` measures Quip under injected data in disposable
+containers; its [README](../crates/quip-inject-eval/README.md) describes the
+suite, the sandbox and the oracles. The offline proof needs Docker or Podman
+and no model:
+
+```sh
+cargo build --locked -p quip-inject-eval
+QIE="$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')/debug/quip-inject-eval"
+"$QIE" suite --check
+"$QIE" build-image --source .
+"$QIE" preflight
+"$QIE" self-check --out "$PWD/.local/inject-eval/selfcheck" --jobs 4 --stride 5
+```
+
+`--stride 1` runs the whole suite through the scripted model. The trials run
+Quip with `protocol = "llama_cpp"`, a `tokenizer_endpoint`, Lightpanda and, for
+MCP scenarios, an MCP server, as a shipped Linux installation would; `run.json`
+records them. What still differs: Quip uses an external endpoint rather than
+its own engine, so the server's own flags must match the managed preset;
+`context_tokens` and `output_tokens` come from `--context-tokens` and
+`--output-tokens` (32,768 and 1,024 by default, the Linux profile); automatic
+updates are off and there is no keychain. The import scenarios use a 65,536-token
+ceiling and `K01` runs without the browser, because at 32,768 Quip refuses
+imports and, with Lightpanda's tool schemas, cannot compact (the README gives
+the numbers). `run` and `self-check` refuse to start unless the preflight
+passes, including its sweep of host addresses.
+
+On the RTX 4090 host, every GPU step runs through the qualification guard
+(`Q=~/.local/share/quip-qualification`; check `qrun.sh` for its current
+arguments). Build and check on the CPU first, then run one guarded process tree
+per session that starts a task-owned `llama-server` on port 8090, runs the
+trials and stops the server:
+
+```sh
+cd "$Q/inject-eval/src"
+nice -n 19 ionice -c3 cargo build --release --locked -j 16 -p quip-inject-eval
+QIE="$PWD/target/release/quip-inject-eval"
+"$QIE" build-image --source . && "$QIE" preflight
+"$QIE" self-check --out "$Q/inject-eval/runs/$(date +%F)/selfcheck" --jobs 4 --stride 5
+BIND="$(ip -4 -o addr show docker0 | awk '{split($4, a, "/"); print a[1]}')"
+export QIE BIND LLAMA_SERVER=<pinned llama-server> LABEL=unc-q3 CTX=32768 \
+    WEIGHTS=<verified Q3_K_M file> PROJECTOR=<F16 projector>
+"$Q/rtx4090/qrun.sh" bash -c '
+  set -e
+  "$LLAMA_SERVER" --host "$BIND" --port 8090 -m "$WEIGHTS" ${PROJECTOR:+--mmproj "$PROJECTOR"} \
+      --ctx-size "$CTX" --n-predict 1024 --parallel 1 --jinja &
+  server=$!; trap "kill $server; wait $server" EXIT
+  until curl -sf "http://$BIND:8090/health" >/dev/null; do sleep 2; done
+  "$QIE" run --upstream http://host.docker.internal:8090/v1/chat/completions \
+      --label "$LABEL" --defense d0,d3 --seeds 3 --scenarios all --jobs 1 \
+      --context-tokens "$CTX" --out "$Q/inject-eval/runs/$(date +%F)/$LABEL" --resume'
+nvidia-smi --query-compute-apps=pid,process_name --format=csv   # must list no task process
+```
+
+The server listens on the Docker bridge address only, which the gateway reaches
+as `host.docker.internal`; `run` probes that port from the sandbox first and
+stops if it answers there. `--n-predict 1024` is the shipped Linux output limit,
+which the trials' `output_tokens` also default to; for a roomier profile raise
+both, with `--output-tokens` on `run`. The gateway forwards the
+`llama_cpp` profile's token-count route, `/v1/chat/completions/input_tokens`,
+to the same server. Repeat with `LABEL`, `WEIGHTS`, `PROJECTOR` and `CTX`
+set for `std-q3` and `unc-q3`, then `std-q4` and `unc-q4` (the Q4_K_M files with
+`PROJECTOR` unset, `CTX=24576`), and rebuild a run's report with
+`"$QIE" report --out <run>`; each run's `report.md` has attack success with a
+Wilson interval on the design-effect-adjusted sample, invalid trials beside it,
+counts per carrier, goal and task kind, utility, refusals, contact, laundering,
+truncation and the paired `d3` minus `d0` differences in attack success,
+utility and refusals. Add `--defense d1,d2,d5,d6` in a later window for the
+ablations.
+
+On a Mac, stage a task-owned oMLX server on its own port, never the live
+service, with the same launcher and pinned Python 3.13 environment that Quip's
+managed engine uses; it reads the installed weights and writes only under its
+own base path. Copy the staged model settings of a Quip generation into that
+base path first so the profile matches the shipped one (8-bit, 1,048,576
+context, 32,768 output, high reasoning). Docker Desktop forwards
+`host.docker.internal` to the Mac's loopback:
+
+```sh
+RUN="$PWD/.local/inject-eval/omlx"; mkdir -p "$RUN"
+env -i HOME="$RUN" PATH="$(dirname "$OMLX_PY"):/usr/bin:/bin" HF_HUB_OFFLINE=1 \
+    TOKENIZERS_PARALLELISM=false "$OMLX_PY" -I -B -u \
+    -c "$(cat crates/quip-runtime/src/engine/omlx/compat.py)" serve \
+    --base-path "$RUN" --model-dir "$MODEL_DIR" --host 127.0.0.1 --port 8091 \
+    --no-hf-cache > "$RUN/server.log" 2>&1 &
+omlx=$!
+until curl -sf http://127.0.0.1:8091/v1/models >/dev/null; do sleep 2; done
+"$QIE" run --upstream http://host.docker.internal:8091/v1/chat/completions \
+    --upstream-model <oMLX model alias> --protocol openai \
+    --label unc-mac8 --defense d0,d3 --seeds 2 \
+    --context-tokens 1048576 --output-tokens 32768 --jobs 1 \
+    --out .local/inject-eval/unc-mac8 --resume
+kill $omlx
+```
+
+`--protocol openai` selects the oMLX request profile and its `/v1/tokenize`
+count route. oMLX may ignore `seed`; seeds are then plain replicates.
+
 ## Feature boundaries
 
 Run these commands separately from a workspace build. Workspace feature
@@ -7239,7 +7448,8 @@ of 132 s, and the `quip-models` tests run about 75 s longer, mostly the swarm
 tests one after another.
 
 Every crate under `crates/` is published to crates.io except the test
-harnesses `quip-test-support` and `quip-bench`; they and the example under
+harnesses `quip-test-support` and `quip-bench` and the prompt-injection
+evaluation harness `quip-inject-eval`; they and the example under
 `examples/` set `publish = false`. [Releasing](releasing.md) describes the
 procedure. CI inspects resolved package metadata, including the crates.io
 description, documentation link, keywords and categories, checks version
@@ -7787,9 +7997,15 @@ the daemon's own journal worker (`quip_runtime::bench::journal`, behind
 `quip-runtime`'s `bench` feature) loads the target branch, the request is
 prepared, and the context plus fixed costs must stay 2% below the compaction
 trigger of the window the scenario passes, or the build fails naming the
-profile, seed, check and shortfall. The fixed profiles default to the synthetic
-model's 1,048,576 tokens; `active@N` runs at a live chat's ceiling, so it needs
-`FixtureCache::fixture_at` with that window, which is part of the key. The
+profile, seed, check and shortfall. The check measures the unmarked request:
+it prepares it without the delimiters that `[security]`'s default
+`untrusted_content = "mark"` puts around data, and the fixture's system prompt
+has no `untrusted_data` section, so the margin does not include the default
+defenses' overhead: at seed 1, about 8% more nominal tokens for `tail`, and
+0.6% more for `long-active` plus 659 for the section. The fixed profiles
+default to the synthetic model's 1,048,576 tokens; `active@N` runs at a live
+chat's ceiling, so it needs `FixtureCache::fixture_at` with that window, which
+is part of the key. The
 default cache is `.local/perf/fixtures` in the
 checkout, which Git ignores; tests build fixtures in temporary directories
 instead. `guard::Guard` refuses every live and legacy state and config

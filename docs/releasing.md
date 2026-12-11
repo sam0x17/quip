@@ -51,18 +51,21 @@ install in step 7 checks the build crates.io users get.
 
 Each package ships its unit tests and the integration tests that run from the
 package alone. Integration tests that read the repository's shared
-`fixtures/`, build the example extension or share another crate's test support
-need the workspace, so the crate's `include` list leaves them out with a
-`!tests/...` pattern, and Cargo drops their targets from the packaged
-manifest; CI runs them from the workspace. A unit test that reads a shared
-fixture returns early when the fixture is missing outside a Git checkout. CI
-checks that every `include_str!`, `include_bytes!` and `#[path]` module in a
-package names a file in that package, and the package rehearsal in step 3 runs
-each package's tests from its archive.
+`fixtures/`, build the example extension, share another crate's test support
+or scan the repository's files need the workspace, so the crate's `include`
+list leaves them out with a `!tests/...` pattern, and Cargo drops their targets
+from the packaged manifest; CI runs them from the workspace. A unit test that
+reads a shared fixture returns early when the fixture is missing outside a Git
+checkout. CI checks that every `include_str!`, `include_bytes!` and `#[path]`
+module in a package names a file in that package, and the package rehearsal in
+step 3 runs each package's tests from its archive.
 
 `examples/hello-extension` (`quip-hello-extension`) is not published. It is an
 example for extension authors to copy, no published crate depends on it, and
 it builds against the published `quip-tools` SDK like any other extension.
+`crates/quip-inject-eval` (`quip-inject-eval`), the prompt-injection
+evaluation harness, is not published either; `publish = false` keeps
+`cargo publish --workspace` from packaging it.
 
 The workspace's test harnesses, `quip-test-support` and `quip-bench`, are not
 published either. They take the workspace version but set `publish = false`,
