@@ -24,6 +24,16 @@ test = false
 doc = false
 bench = false
 
+# A test-only fake of `claude -p` (CT §19.1), for the claude-session tests.
+# Only the `fake-claude` feature builds it.
+[[bin]]
+name = "quip-fake-claude"
+path = "tests/fakes/claude/main.rs"
+required-features = ["fake-claude"]
+test = false
+doc = false
+bench = false
+
 [[test]]
 name = "codex_pipe"
 path = "tests/codex_pipe.rs"
@@ -48,6 +58,11 @@ required-features = ["fake-codex-appserver"]
 name = "codex_pipe_login"
 path = "tests/codex_pipe_login.rs"
 required-features = ["fake-codex-appserver"]
+
+[[test]]
+name = "claude_session_process"
+path = "tests/claude_session_process.rs"
+required-features = ["fake-claude"]
 
 [dependencies]
 quip-types.workspace = true
@@ -83,6 +98,9 @@ futures-util = { version = "0.3.34", default-features = false, features = ["sink
 libproc = "0.15.0"
 
 [features]
+# Builds `quip-fake-claude` and the claude-session tests that drive it.
+# Test builds only: nothing in the product enables it.
+fake-claude = []
 # Builds `quip-fake-codex-appserver` and the codex-pipe tests that drive it.
 # Test builds only: nothing in the product enables it.
 fake-codex-appserver = ["dep:tokio-tungstenite", "dep:futures-util"]
