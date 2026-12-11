@@ -1147,22 +1147,87 @@ async fn a_reload_restarts_a_chats_connections_unless_a_turn_holds_it() {
 }
 
 #[tokio::test]
-async fn a_connect_still_running_at_a_reload_closes_what_it_opens() {
+async fn a_reload_stops_a_connect_still_running_and_closes_its_server() {
     let mut fixture = Fixture::new(&[("notes", LATE)]);
     let session = SessionId::new();
     fixture.control(session, CONNECT);
     let pid = fixture.started(1).await.remove(0);
     assert_eq!(fixture.servers.reload_chat(session), ChatReload::Restarted);
+    // The connect stops at once rather than at its 30-second timeout, and
+    // its server exits and gives its connection permit back.
+    fixture.idle().await;
+    assert!(!alive(&pid));
+    assert_eq!(
+        fixture.servers.server_admission.available_permits(),
+        MAX_OPEN_SERVERS
+    );
+    let view = fixture.control(session, VIEW);
+    assert_eq!(row(&view, "notes").state, McpConnectionState::Starting);
+    assert_eq!(fixture.status("notes").connected_sessions, 0);
+
+    // The next connect starts the only server that runs.
+    fixture.control(session, CONNECT);
+    fixture.started(2).await;
     fs::write(fixture.marker("go"), "").unwrap();
+    let view = fixture.settled(session).await;
+    assert_eq!(row(&view, "notes").state, McpConnectionState::Connected);
+    assert_eq!(fixture.status("notes").connected_sessions, 1);
+    let pids = fixture.pids();
+    assert_eq!(pids.len(), 2);
+    assert!(!alive(&pids[0]) && alive(&pids[1]));
+    fixture.servers.shutdown().await.unwrap();
+}
+
+/// A server whose tools change: it says so after its first discovery, and
+/// answers the next discovery only once `go` exists.
+const REDISCOVERY_WAITS: &str = r#"
+printf '%s\n' "$$" >> starts
+lists=0
+while IFS= read -r line; do
+    field=${line#*\"id\":}
+    id=${field%%[!0-9]*}
+    case "$line" in
+      *'"method":"initialize"'*)
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{"listChanged":true}},"serverInfo":{"name":"notes","version":"1"}}}\n' "$id";;
+      *'"method":"tools/list"'*)
+        lists=$((lists + 1))
+        if test "$lists" -gt 1; then
+            : > listing
+            while ! test -f go; do /bin/sleep 0.02; done
+        fi
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"write_note","inputSchema":{"type":"object"}}]}}\n' "$id"
+        test "$lists" -gt 1 || printf '{"jsonrpc":"2.0","method":"notifications/tools/list_changed"}\n';;
+    esac
+done
+"#;
+
+#[tokio::test]
+async fn a_reload_stops_a_rediscovery_still_running_and_closes_its_server() {
+    let mut fixture = Fixture::new(&[("notes", REDISCOVERY_WAITS)]);
+    let session = SessionId::new();
+    fixture.control(session, CONNECT);
+    let view = fixture.settled(session).await;
+    assert_eq!(row(&view, "notes").state, McpConnectionState::Connected);
+    let pid = fixture.started(1).await.remove(0);
+    // A keepalive lists the changed tools again, which waits for `go`.
     timeout(Duration::from_secs(5), async {
-        while alive(&pid) {
+        while !fixture.marker("listing").exists() {
+            fixture.control(session, KEEPALIVE);
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
-    .expect("the attempt closed its session");
-    let view = fixture.control(session, VIEW);
-    assert_eq!(row(&view, "notes").state, McpConnectionState::Starting);
+    .expect("the rediscovery started");
+    let started = Instant::now();
+    assert_eq!(fixture.servers.reload_chat(session), ChatReload::Restarted);
+    fixture.idle().await;
+    // The rediscovery stopped rather than waiting out its timeout.
+    assert!(started.elapsed() < DISCOVERY_TIMEOUT);
+    assert!(!alive(&pid));
+    assert_eq!(
+        fixture.servers.server_admission.available_permits(),
+        MAX_OPEN_SERVERS
+    );
     assert_eq!(fixture.status("notes").connected_sessions, 0);
     fixture.servers.shutdown().await.unwrap();
 }

@@ -41,7 +41,7 @@ use std::{
     ffi::OsString,
     sync::{
         Arc, Mutex as SyncMutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -133,9 +133,9 @@ struct Slot {
     /// The latest connect a client started for this server, and whether it
     /// or a rediscovery still runs.
     attempt: watch::Sender<Attempt>,
-    /// Set once the chat dropped this slot. An attempt that finishes later
-    /// closes what it opened and records nothing.
-    retired: AtomicBool,
+    /// Cancelled once the chat dropped this slot. A connect or rediscovery
+    /// still running stops, closes what it opened and records nothing.
+    retired: Cancellation,
 }
 
 impl Default for Slot {
@@ -144,7 +144,7 @@ impl Default for Slot {
             open: Mutex::default(),
             shared: SyncMutex::default(),
             attempt: watch::Sender::new(Attempt::default()),
-            retired: AtomicBool::new(false),
+            retired: Cancellation::new(),
         }
     }
 }
@@ -233,7 +233,7 @@ impl Slot {
     }
 
     fn retired(&self) -> bool {
-        self.retired.load(Ordering::Acquire)
+        self.retired.is_cancelled()
     }
 }
 
@@ -989,8 +989,9 @@ impl McpServers {
     /// Restarts one chat's MCP connections for `/reload`, unless a turn holds
     /// the chat. The chat forgets its sessions, statuses and failures, and a
     /// task closes the sessions after any call they are answering. A connect
-    /// still running closes what it opens and records nothing. Lightpanda
-    /// is left alone.
+    /// or rediscovery a client started that still runs stops at once, closes
+    /// the server it started and records nothing, as Pi's reload closes
+    /// connections still connecting. Lightpanda is left alone.
     pub(crate) fn reload_chat(&mut self, session: SessionId) -> ChatReload {
         let Some(chat) = self.chats.get(&session).cloned() else {
             return ChatReload::Restarted;
@@ -1002,7 +1003,7 @@ impl McpServers {
         // Retired before the statuses are cleared, so an attempt that
         // records later finds its slot retired.
         for slot in slots.values() {
-            slot.retired.store(true, Ordering::Release);
+            slot.retired.cancel();
         }
         chat.health().clear();
         if slots.is_empty() {
@@ -1100,27 +1101,35 @@ impl AttemptJob {
             };
             close(previous).await;
         }
-        let cancellation = Cancellation::new();
-        let connecting = async {
-            let admission = self
-                .admission
-                .clone()
-                .try_acquire_owned()
-                .map_err(|_| CONNECTION_LIMIT.to_owned())?;
-            let mut session = McpSession::new(self.name.clone(), self.endpoint.clone())
-                .map_err(|error| error.to_string())?;
-            let definitions = session
-                .definitions(&cancellation)
-                .await
-                .map_err(|error| error.to_string())?;
-            Ok::<_, String>((session, definitions, admission))
+        let Ok(admission) = self.admission.clone().try_acquire_owned() else {
+            return Some((false, Outcome::Failed(CONNECTION_LIMIT.to_owned())));
         };
-        let (session, definitions, admission) =
-            match timeout(PANEL_CONNECT_TIMEOUT, connecting).await {
-                Ok(Ok(connected)) => connected,
-                Ok(Err(error)) => return Some((false, Outcome::Failed(error))),
-                Err(_) => return Some((false, Outcome::Failed(McpError::Timeout.to_string()))),
-            };
+        let mut session = match McpSession::new(self.name.clone(), self.endpoint.clone()) {
+            Ok(session) => session,
+            Err(error) => return Some((false, Outcome::Failed(error.to_string()))),
+        };
+        let cancellation = Cancellation::new();
+        // The server starts when discovery is first polled, so a slot
+        // retired before then starts nothing.
+        let discovered = tokio::select! {
+            biased;
+            () = self.slot.retired.cancelled() => Err(None),
+            discovered = timeout(PANEL_CONNECT_TIMEOUT, session.definitions(&cancellation)) => {
+                match discovered {
+                    Ok(Ok(definitions)) => Ok(definitions),
+                    Ok(Err(error)) => Err(Some(error.to_string())),
+                    Err(_) => Err(Some(McpError::Timeout.to_string())),
+                }
+            }
+        };
+        let definitions = match discovered {
+            Ok(definitions) => definitions,
+            Err(failure) => {
+                // Dropping the session waits for its server to exit.
+                close(Some((session, admission))).await;
+                return failure.map(|error| (false, Outcome::Failed(error)));
+            }
+        };
         let tools = tool_views(&session, &definitions);
         let fresh = ServerSession {
             settings: self.settings.clone(),
@@ -1172,7 +1181,12 @@ impl AttemptJob {
             return None;
         }
         let cancellation = Cancellation::new();
-        let result = timeout(DISCOVERY_TIMEOUT, entry.session.definitions(&cancellation)).await;
+        let result = tokio::select! {
+            biased;
+            // The reload's task closes the session once this lets go of it.
+            () = self.slot.retired.cancelled() => return None,
+            result = timeout(DISCOVERY_TIMEOUT, entry.session.definitions(&cancellation)) => result,
+        };
         let connected = entry.session.is_connected();
         let error = match result {
             Ok(Ok(definitions)) => {
