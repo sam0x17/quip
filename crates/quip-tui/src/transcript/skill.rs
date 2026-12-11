@@ -11,6 +11,28 @@ use ratatui::{
     text::Span,
 };
 
+/// What a skill card shows besides its title and body.
+#[derive(Debug)]
+pub(super) struct SkillCard {
+    /// The body is a `/skill:` command's content, drawn as Markdown, rather
+    /// than a `load_skill` result's metadata, drawn as plain lines.
+    markdown: bool,
+    /// The reference to a saved message's full text, or the truncation
+    /// notice, drawn after the content. It stays out of the Markdown, where
+    /// a code fence the cut left open would take it in.
+    note: Option<String>,
+}
+
+impl SkillCard {
+    /// The card for a `load_skill` result.
+    pub(super) fn loaded() -> Self {
+        Self {
+            markdown: false,
+            note: None,
+        }
+    }
+}
+
 /// Pi's `SkillInvocationMessageComponent`: a padded box with the custom
 /// message background. Collapsed, one line: the bold `[skill]` label, the
 /// name and the expand hint. Expanded, the label on its own line, then the
@@ -21,7 +43,7 @@ pub(super) fn skill_card(
     rows: &mut Rows,
     width: u16,
     section: &Section,
-    markdown: bool,
+    card: &SkillCard,
     expanded: bool,
 ) {
     let style = rows.theme.custom;
@@ -39,7 +61,7 @@ pub(super) fn skill_card(
         rows.styled(&spans, width, style, true);
     } else {
         rows.styled(&[Span::styled("[skill]", label)], width, style, true);
-        if markdown {
+        if card.markdown {
             let markdown = format!("**{}**\n\n{}", section.title, section.body);
             rows.markdown(&markdown, width, text, false);
         } else {
@@ -52,6 +74,10 @@ pub(super) fn skill_card(
             );
             rows.blank(style);
             rows.padded(&section.body, width, text, style, true);
+        }
+        if let Some(note) = &card.note {
+            rows.blank(style);
+            rows.padded(note, width, text, style, true);
         }
     }
     rows.blank(style);
@@ -153,9 +179,9 @@ impl Builder {
     }
 
     /// Add a skill card within `limits`, the bytes of content it keeps and
-    /// the bytes the sanitizer may scan. The card ends with `saved`, the
+    /// the bytes the sanitizer may scan. The card's note is `saved`, the
     /// reference to a saved message's full text, or else, when the content
-    /// was cut short, with the truncation notice, so neither follows the
+    /// was cut short, the truncation notice, so neither follows the
     /// arguments.
     fn skill_section(
         &mut self,
@@ -165,23 +191,26 @@ impl Builder {
         saved: Option<&str>,
     ) {
         let omitted = std::mem::take(&mut self.omitted);
+        let card = SkillCard {
+            markdown: true,
+            note: None,
+        };
         self.limited_section(
             &fragment(name),
             content,
-            Kind::Skill { markdown: true },
+            Kind::Skill(card),
             Color::Reset,
             limits,
         );
-        let marker = saved.or(self.omitted.then(|| TRUNCATED.trim_start_matches('\n')));
-        if let Some(marker) = marker
-            && let Some(section) = self
-                .sections
-                .last_mut()
-                .filter(|section| matches!(section.kind, Kind::Skill { .. }))
+        let note = saved.or(self.omitted.then(|| TRUNCATED.trim_start_matches('\n')));
+        if let Some(note) = note
+            && let Some(Section {
+                kind: Kind::Skill(card),
+                ..
+            }) = self.sections.last_mut()
         {
-            section.body.push_str("\n\n");
-            section.body.push_str(marker);
-            self.bytes += marker.len() + 2;
+            card.note = Some(note.to_owned());
+            self.bytes += note.len();
         }
         self.omitted = omitted;
     }
@@ -495,6 +524,52 @@ mod tests {
         let rows = text(transcript.rows(100));
         assert!(rows.contains(&" plain long text".to_owned()));
         assert!(!rows.iter().any(|row| row.contains("[skill]")));
+    }
+
+    #[test]
+    fn a_saved_text_reference_or_truncation_notice_stays_out_of_a_code_block_left_open() {
+        let saved = |preview: &str| {
+            transcript_with(vec![ContentBlock::TextBlob {
+                source: BlobRef {
+                    sha256: "e".repeat(64),
+                    byte_length: 300_000,
+                    media_type: "text/plain".into(),
+                },
+                preview: preview.into(),
+                kind: TextBlobKind::Text,
+            }])
+        };
+        // A preview that ends inside a code block.
+        let mut open = saved(
+            "<skill name=\"f\" location=\"/skills/f/SKILL.md\">\nintro\n\n```\ncode never closed",
+        );
+        open.set_visibility(true, true);
+        let rows = text(open.rows(120));
+        assert_eq!(
+            rows[rows.len() - 6..],
+            [
+                " ```".to_owned(),
+                "   code never closed".to_owned(),
+                " ```".to_owned(),
+                String::new(),
+                format!(" [Full saved text: 300000 bytes; blob {}]", "e".repeat(64)),
+                String::new(),
+            ]
+        );
+        // An inline skill cut inside a code block.
+        let code = "let x = 1;\n".repeat(4 * 1024);
+        let raw = format!(
+            "<skill name=\"big\" location=\"/skills/big/SKILL.md\">\nintro\n\n```\n{code}```\n</skill>\n\nargs"
+        );
+        let mut cut = transcript(&[user(&raw)]);
+        cut.set_visibility(true, true);
+        let rows = text(cut.rows(120));
+        let notice = rows
+            .iter()
+            .position(|row| row == " [Preview truncated; full content remains in saved history.]")
+            .unwrap();
+        assert_eq!(rows[notice - 2..notice], [" ```", ""]);
+        assert_eq!(rows[notice + 1..], ["", "", "", " args", ""]);
     }
 
     #[test]

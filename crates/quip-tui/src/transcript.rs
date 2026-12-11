@@ -15,7 +15,7 @@ use ratatui::{
     style::{Color, Modifier, Style},
     text::{Line, Span},
 };
-use skill::skill_card;
+use skill::{SkillCard, skill_card};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     io::Write,
@@ -90,12 +90,8 @@ enum Kind {
     Plain,
     Markdown,
     Reasoning,
-    /// Pi's skill card, titled with the skill's name. A `/skill:` command's
-    /// block shows its content as Markdown; a `load_skill` result shows its
-    /// saved body's metadata as plain lines.
-    Skill {
-        markdown: bool,
-    },
+    /// Pi's skill card, titled with the skill's name.
+    Skill(SkillCard),
     Tool(ToolPreview),
 }
 
@@ -315,7 +311,7 @@ impl Transcript {
             .find(|entry| matches!(entry.kind, EntryKind::User))?
             .sections
             .iter()
-            .filter(|section| !matches!(section.kind, Kind::Skill { .. }))
+            .filter(|section| !matches!(section.kind, Kind::Skill(_)))
             .map(|section| section.body.as_str())
             .find(|body| !body.trim().is_empty())
     }
@@ -534,14 +530,14 @@ impl Entry {
                 let mut sections = self.sections.as_slice();
                 if let [
                     skill @ Section {
-                        kind: Kind::Skill { markdown },
+                        kind: Kind::Skill(card),
                         ..
                     },
                     rest @ ..,
                 ] = sections
                 {
                     rows.blank(base);
-                    skill_card(rows, width, skill, *markdown, tools);
+                    skill_card(rows, width, skill, card, tools);
                     if rest.is_empty() {
                         return;
                     }
@@ -598,9 +594,9 @@ impl Entry {
                             }
                             needs_spacer = true;
                         }
-                        Kind::Skill { markdown } => {
+                        Kind::Skill(card) => {
                             rows.blank(base);
-                            skill_card(rows, width, section, *markdown, tools);
+                            skill_card(rows, width, section, card, tools);
                             needs_spacer = true;
                         }
                         Kind::Markdown | Kind::Plain => {
@@ -1167,7 +1163,7 @@ impl Builder {
                     self.section(
                         &fragment(name),
                         &body,
-                        Kind::Skill { markdown: false },
+                        Kind::Skill(SkillCard::loaded()),
                         color,
                     );
                 }
