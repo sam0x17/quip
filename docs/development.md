@@ -1181,8 +1181,11 @@ model and date context, each with a non-empty `rendered` text, refused after
 the first message), can write a one-text user entry or tool result as a
 one-block list (`SingleText::Block`) so the file holds what the request held,
 and returns every entry's line uuid for `--resume-session-at`. It refuses an
-empty or blank text block anywhere, a tool result's included, and caps no
-line: a 28 MB line is written whole. Exports use none of this.
+empty or blank text block anywhere, a tool result's included, an assistant
+entry that holds only thinking (Claude Code drops that turn and merges the user
+entries around it), and thinking without its signature or redacted thinking
+without its data. It caps no line: a 28 MB line is written whole. Exports use
+none of this.
 
 `--json` prints one object:
 
