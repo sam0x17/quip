@@ -13,13 +13,14 @@
 //! text, reasoning or tool-call delta, `[DONE]`, and the end of the reply.
 //! From the final chunk of a llama.cpp stream it reads `timings` into
 //! integer microseconds. It keeps no body, header, path or query, so it can
-//! log neither content nor `Authorization`. Only plain HTTP is forwarded: the
-//! engines a live run measures listen on loopback.
+//! log neither content nor `Authorization`. Only plain HTTP to loopback
+//! addresses is forwarded ([`HttpUrl`]): the engines a live run measures
+//! listen on this machine.
 
 use crate::Error;
 use serde_json::Value;
 use std::{
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     sync::{Arc, Mutex, MutexGuard},
     time::{Duration, Instant},
 };
@@ -50,32 +51,81 @@ pub struct ProxyRoute {
     has_query: bool,
 }
 
-impl ProxyRoute {
-    /// Forwards requests for `path` on the proxy to `upstream`, an
-    /// `http://host[:port]/path` URL.
-    pub fn new(path: &str, upstream: &str) -> Result<Self, Error> {
-        if !path.starts_with('/') || path.contains('?') {
-            return Err(Error::Generation(format!(
-                "a proxy route's path must start with / and have no query: {path:?}"
-            )));
-        }
-        let invalid = |why: &str| Error::Generation(format!("upstream {why}"));
-        let rest = upstream.strip_prefix("http://").ok_or_else(|| {
-            invalid("must be an http:// URL; the recording proxy forwards plain HTTP only")
+/// The parts of an `http://host[:port][/path][?query]` URL, the only form
+/// the proxy forwards to. It has no user information, fragment, whitespace
+/// or control character; its host is a name of letters, digits, dots and
+/// hyphens, an IPv4 address or a bracketed IPv6 address; and its port is
+/// decimal digits. [`ProxyRoute::new`] and the live mode's loopback check
+/// both parse with it, so the host a route connects to is the host that was
+/// checked.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HttpUrl {
+    /// The host as written, an IPv6 address without its brackets.
+    pub host: String,
+    pub port: u16,
+    /// The path and query, `/` when the URL has neither.
+    pub target: String,
+}
+
+impl HttpUrl {
+    /// Parses `url`; the error says what is wrong, to follow the URL.
+    pub fn parse(url: &str) -> Result<Self, String> {
+        let rest = url.strip_prefix("http://").ok_or_else(|| {
+            "is not an http:// URL; the recording proxy forwards plain HTTP only".to_owned()
         })?;
+        if rest
+            .chars()
+            .any(|c| c == '#' || c.is_whitespace() || c.is_control())
+        {
+            return Err("has a fragment, whitespace or a control character".into());
+        }
         let split = rest.find(['/', '?']).unwrap_or(rest.len());
         let (authority, target) = rest.split_at(split);
-        if authority.is_empty() || authority.contains('@') {
-            return Err(invalid("must name a host and no user information"));
+        if authority.is_empty() {
+            return Err("names no host".into());
         }
-        let has_port = match authority.rfind(']') {
-            Some(close) => authority[close + 1..].starts_with(':'),
-            None => authority.contains(':'),
+        if authority.contains('@') {
+            return Err("carries user information".into());
+        }
+        let (host, port) = match authority.strip_prefix('[') {
+            Some(bracketed) => {
+                let (host, after) = bracketed
+                    .split_once(']')
+                    .ok_or_else(|| "has an unclosed IPv6 address".to_owned())?;
+                if host.parse::<std::net::Ipv6Addr>().is_err() {
+                    return Err("has an invalid IPv6 address".into());
+                }
+                let port = match after {
+                    "" => None,
+                    after => Some(
+                        after
+                            .strip_prefix(':')
+                            .ok_or_else(|| "has an invalid port".to_owned())?,
+                    ),
+                };
+                (host, port)
+            }
+            None => {
+                let (host, port) = match authority.split_once(':') {
+                    Some((host, port)) => (host, Some(port)),
+                    None => (authority, None),
+                };
+                let name = |c: char| c.is_ascii_alphanumeric() || c == '.' || c == '-';
+                if host.is_empty() || !host.chars().all(name) {
+                    return Err("has an invalid host".into());
+                }
+                (host, port)
+            }
         };
-        let authority = if has_port {
-            authority.to_owned()
-        } else {
-            format!("{authority}:80")
+        let port = match port {
+            None => 80,
+            Some(port) => Some(port)
+                .filter(|port| {
+                    (1..=5).contains(&port.len()) && port.bytes().all(|b| b.is_ascii_digit())
+                })
+                .and_then(|port| port.parse::<u16>().ok())
+                .filter(|port| *port != 0)
+                .ok_or_else(|| "has an invalid port".to_owned())?,
         };
         let target = if target.starts_with('/') {
             target.to_owned()
@@ -83,11 +133,54 @@ impl ProxyRoute {
             format!("/{target}")
         };
         Ok(Self {
-            path: path.into(),
-            has_query: target.contains('?'),
-            authority,
+            host: host.to_owned(),
+            port,
             target,
         })
+    }
+
+    /// `host:port`, an IPv6 host in brackets: what the proxy connects to and
+    /// sends as `Host`.
+    pub fn authority(&self) -> String {
+        if self.host.contains(':') {
+            format!("[{}]:{}", self.host, self.port)
+        } else {
+            format!("{}:{}", self.host, self.port)
+        }
+    }
+
+    /// Whether the host is `localhost` or a loopback address.
+    pub fn is_loopback(&self) -> bool {
+        self.host.eq_ignore_ascii_case("localhost")
+            || self
+                .host
+                .parse::<IpAddr>()
+                .is_ok_and(|address| address.is_loopback())
+    }
+}
+
+impl ProxyRoute {
+    /// Forwards requests for `path` on the proxy to `upstream`, an
+    /// [`HttpUrl`].
+    pub fn new(path: &str, upstream: &str) -> Result<Self, Error> {
+        if !path.starts_with('/') || path.contains('?') {
+            return Err(Error::Generation(format!(
+                "a proxy route's path must start with / and have no query: {path:?}"
+            )));
+        }
+        let url = HttpUrl::parse(upstream)
+            .map_err(|why| Error::Generation(format!("upstream {upstream:?} {why}")))?;
+        Ok(Self {
+            path: path.into(),
+            has_query: url.target.contains('?'),
+            authority: url.authority(),
+            target: url.target,
+        })
+    }
+
+    /// The `host:port` the route connects to.
+    pub fn authority(&self) -> &str {
+        &self.authority
     }
 
     /// Forwards the upstream URL's own path.
@@ -540,10 +633,10 @@ async fn exchange(shared: Arc<Shared>, mut client: TcpStream) {
     };
     record.route = Some(index);
     let route = &shared.routes[index];
-    let connected = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(&route.authority))
+    let connected = tokio::time::timeout(CONNECT_TIMEOUT, connect_loopback(&route.authority))
         .await
         .ok()
-        .and_then(Result::ok);
+        .flatten();
     let Some(mut upstream) = connected else {
         record.outcome = Outcome::UpstreamUnavailable;
         answer(
@@ -562,6 +655,18 @@ async fn exchange(shared: Arc<Shared>, mut client: TcpStream) {
     let _ = client.shutdown().await;
     drop(upstream);
     shared.publish(record);
+}
+
+/// Connects to `authority` at a loopback address: a name that resolves
+/// to no loopback address is not connected to.
+async fn connect_loopback(authority: &str) -> Option<TcpStream> {
+    let addresses = tokio::net::lookup_host(authority).await.ok()?;
+    for address in addresses.filter(|address| address.ip().is_loopback()) {
+        if let Ok(stream) = TcpStream::connect(address).await {
+            return Some(stream);
+        }
+    }
+    None
 }
 
 /// Sends the request upstream and the reply back, observing the reply.
@@ -1189,6 +1294,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn upstreams_off_loopback_are_never_connected_to() {
+        // 192.0.2.1 is a documentation address: a connection attempt would
+        // wait out the connect timeout rather than fail at once.
+        let proxy = RecordingProxy::start(vec![
+            ProxyRoute::new("/v1/chat/completions", "http://192.0.2.1:9/v1").unwrap(),
+        ])
+        .await
+        .unwrap();
+        let started = Instant::now();
+        let reply = roundtrip(
+            proxy.address(),
+            b"POST /v1/chat/completions HTTP/1.1\r\nHost: proxy\r\nContent-Length: 0\r\n\r\n",
+        )
+        .await;
+        assert!(reply.starts_with(b"HTTP/1.1 502 Bad Gateway\r\n"));
+        assert!(
+            started.elapsed() < CONNECT_TIMEOUT / 2,
+            "{:?}",
+            started.elapsed()
+        );
+        let records = proxy.wait_for_records(1, WAIT).await.unwrap();
+        assert_eq!(records[0].outcome, Outcome::UpstreamUnavailable);
+        assert_eq!(records[0].forwarded, None);
+    }
+
+    #[tokio::test]
     async fn a_client_that_leaves_closes_the_upstream_request() {
         let events: Vec<String> = (0..8).map(|n| sse::text(&format!("t{n}"))).collect();
         let schedule = (0..8).map(|n| Duration::from_millis(100 * n)).collect();
@@ -1335,9 +1466,37 @@ mod tests {
             "https://127.0.0.1:8000/v1",
             "http://user:pw@host/v1",
             "http:///v1",
+            // A fragment, whitespace or a stray character never ends the
+            // host part way: the route connects to the host as written.
+            "http://127.0.0.1#.example.invalid:80/v1",
+            "http://127.0.0.1/v1#top",
+            "http://127.0.0.1\t.example/v1",
+            "http://127.0.0.1 /v1",
+            "http://127.0.0.1%2e.example/v1",
+            "http://127.0.0.1:+80/v1",
+            "http://127.0.0.1:65536/v1",
+            "http://127.0.0.1:1:2/v1",
+            "http://[::1/v1",
+            "http://[nonsense]:80/v1",
+            "http://[::1]80/v1",
         ] {
             assert!(ProxyRoute::to(invalid).is_err(), "{invalid}");
         }
+        let url = HttpUrl::parse("http://[::1]:8080?x=1").unwrap();
+        assert_eq!(
+            (url.host.as_str(), url.port, url.target.as_str()),
+            ("::1", 8080, "/?x=1")
+        );
+        assert!(url.is_loopback());
+        assert_eq!(url.authority(), "[::1]:8080");
+        assert!(HttpUrl::parse("http://LOCALHOST/").unwrap().is_loopback());
+        assert!(HttpUrl::parse("http://127.9.9.9/").unwrap().is_loopback());
+        assert!(!HttpUrl::parse("http://192.0.2.1/").unwrap().is_loopback());
+        assert!(
+            !HttpUrl::parse("http://localhost.example/")
+                .unwrap()
+                .is_loopback()
+        );
         assert!(ProxyRoute::new("v1", "http://127.0.0.1:1/").is_err());
     }
 

@@ -204,6 +204,13 @@ fn help_version_and_usage_errors() {
             "--quip-bin",
             "/bin/sh",
             "--upstream",
+            "http://127.0.0.1#.example.invalid:80/v1/chat/completions",
+        ],
+        &[
+            "live",
+            "--quip-bin",
+            "/bin/sh",
+            "--upstream",
             "http://127.0.0.1:8000/v1/chat/completions",
             "--upstream-tokenizer",
             "http://example.com/v1/tokenize",

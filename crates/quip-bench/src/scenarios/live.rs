@@ -39,7 +39,7 @@ use crate::{
     fixtures::{FixtureCache, admission},
     guard::Guard,
     hostinfo::{self, Platform},
-    proxy::{LlamaTimings, Outcome as Exchange, ProxyRecord, ProxyRoute, RecordingProxy},
+    proxy::{HttpUrl, LlamaTimings, Outcome as Exchange, ProxyRecord, ProxyRoute, RecordingProxy},
     report::{self, Backend, EngineVersion, Live, Measurement, Mode, Report, redact::Redactor},
     synth::{MODEL_CONTEXT_TOKENS, Profile},
     trace_read,
@@ -54,7 +54,6 @@ use quip_types::{
 use serde_json::{Value, json};
 use std::{
     fs,
-    net::IpAddr,
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -166,47 +165,18 @@ pub struct LiveOptions {
 }
 
 /// The `host:port` of an `http://` URL on a loopback host. A live run
-/// measures an engine on this machine and forwards plain HTTP only.
+/// measures an engine on this machine and forwards plain HTTP only. The URL
+/// is parsed as the proxy's routes parse it ([`HttpUrl`]), so the host
+/// checked here is the host a route connects to, and the proxy connects
+/// only to loopback addresses besides.
 pub fn loopback_authority(url: &str) -> Result<String, String> {
-    let rest = url
-        .strip_prefix("http://")
-        .ok_or_else(|| format!("{url:?} is not an http:// URL"))?;
-    let authority = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
-    if authority.contains('@') {
-        return Err(format!("{url:?} carries user information"));
-    }
-    let (host, port) = match authority.strip_prefix('[') {
-        Some(bracketed) => {
-            let (host, after) = bracketed
-                .split_once(']')
-                .ok_or_else(|| format!("{url:?} has an unclosed IPv6 address"))?;
-            (host, after.strip_prefix(':'))
-        }
-        None => match authority.rsplit_once(':') {
-            Some((host, port)) => (host, Some(port)),
-            None => (authority, None),
-        },
-    };
-    let loopback = host.eq_ignore_ascii_case("localhost")
-        || host
-            .parse::<IpAddr>()
-            .is_ok_and(|address| address.is_loopback());
-    if !loopback {
+    let parsed = HttpUrl::parse(url).map_err(|why| format!("{url:?} {why}"))?;
+    if !parsed.is_loopback() {
         return Err(format!(
             "{url:?} is not on a loopback host; live runs measure an engine on this machine"
         ));
     }
-    let port = match port {
-        Some(port) => port
-            .parse::<u16>()
-            .map_err(|_| format!("{url:?} has an invalid port"))?,
-        None => 80,
-    };
-    Ok(if host.contains(':') {
-        format!("[{host}]:{port}")
-    } else {
-        format!("{host}:{port}")
-    })
+    Ok(parsed.authority())
 }
 
 /// The `N` of the `active@N` a live run measures at a `ceiling`-token
@@ -1108,10 +1078,35 @@ mod tests {
             ("http://[2001:db8::1]:80/v1", "not on a loopback host"),
             ("http://user:pass@127.0.0.1/v1", "user information"),
             ("http://127.0.0.1:port/v1", "invalid port"),
+            ("http://127.0.0.1:+80/v1", "invalid port"),
+            ("http://127.0.0.1:0/v1", "invalid port"),
             ("http://[::1/v1", "unclosed"),
+            ("http://[::1]x/v1", "invalid port"),
+            // A fragment cannot end the host here and leave a longer host
+            // for the proxy to resolve.
+            (
+                "http://127.0.0.1#.example.invalid:80/v1/chat/completions",
+                "fragment",
+            ),
+            ("http://127.0.0.1/v1#x", "fragment"),
+            ("http://127.0.0.1 .example.invalid/v1", "whitespace"),
+            ("http://127.0.0.1%2e.example.invalid/v1", "invalid host"),
+            ("http://::1/v1", "invalid host"),
         ] {
             let error = loopback_authority(url).unwrap_err();
             assert!(error.contains(why), "{url}: {error}");
+        }
+        // The proxy's route to an accepted URL connects where the check
+        // looked.
+        for url in [
+            "http://127.0.0.1:8000/v1/chat/completions",
+            "http://localhost/v1/tokenize",
+            "http://[::1]:8080/v1",
+        ] {
+            assert_eq!(
+                ProxyRoute::new(PROXY_COMPLETIONS, url).unwrap().authority(),
+                loopback_authority(url).unwrap()
+            );
         }
     }
 
