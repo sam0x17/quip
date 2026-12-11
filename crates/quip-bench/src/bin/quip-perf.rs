@@ -70,8 +70,10 @@ HOME, and 3 picker opens on a 200-session host. Every scenario runs the real
 daemon on a copy of a synthetic fixture, against a fake model backend, under
 a 120x40 pseudo-terminal. Timings and footprints are recorded, not gated;
 predicate timeouts, terminals left changed, failed exits and turns that do
-not complete fail their check. Writes <OUT>/<report id>/ with report.json,
-report.md, per-sample files, failing screens and the daemon's log.
+not complete fail their check. A quip binary that changes during the run
+stops it with exit status 1 and a failed check.quip_binary. Writes
+<OUT>/<report id>/ with report.json, report.md, per-sample files, failing
+screens and the daemon's log.
 
 Options:
       --quip-bin <PATH>          The quip binary to measure
@@ -98,9 +100,11 @@ Runs the terminal scenarios of <MODE> against <PATH>. full measures every
 attach (B1), keystroke (B2) and idle (B3) scenario on long, a 20-session host
 and host-heavy, with 40x12 variants that are only reported; build quip with
 cargo build --release --locked -p quip-cli. A full run checks the host's
-qualification before and during each scenario, compares the results with the
-profile's baseline, and refuses a quip binary that changes during the run.
-smoke is `quip-perf smoke`. Expect 25-45 minutes the first time, while the
+qualification before and during each scenario and compares the results with
+the profile's baseline. Either mode refuses a quip binary that changes during
+the run: it stops before the next scenario, fails check.quip_binary,
+disqualifies the run, writes the report and exits 1. smoke is
+`quip-perf smoke`. Expect 25-45 minutes the first time, while the
 fixtures are built.
 
 Options:
@@ -633,6 +637,10 @@ fn scenarios_command(
         "wrote {}",
         scenarios::report_path(&outcome.directory).display()
     );
+    if let Some(reason) = &outcome.refused {
+        eprintln!("quip-perf: refused the quip binary: {reason}");
+        return Ok(ExitCode::FAILURE);
+    }
     Ok(if options.flag("--check") && !failures.is_empty() {
         ExitCode::FAILURE
     } else {

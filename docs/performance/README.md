@@ -276,8 +276,15 @@ failed sample (all of them with `--keep-screens`) and a redacted tail of each
 daemon's log under `logs/`. They print the summary and every failure. With `--check` they exit 1 when a gated
 result fails. `--only <ID>[,<ID>...]` runs only those cases, or every case
 under an ID prefix. `run --samples <N>` takes at most N samples and one
-warm-up per case. Either option makes a full run unqualified, as does a
-`quip` binary that changes during the run (`check.quip_binary`).
+warm-up per case. Either option makes a full run unqualified.
+
+Both commands refuse a `quip` binary that changes during the run. They record
+its size, time and inode before hashing it at the start, and before each
+fixture copy and each case they hash it again if any of those changed. A
+different hash, or one at the end that differs, stops the run before the next
+scenario, fails `check.quip_binary`, disqualifies the run and notes both
+hashes and how many cases did not run. The report is still written, and the
+command exits 1 with or without `--check`.
 
 `quip-perf report <RUN>` reads `<RUN>/report.json`, sets each result's status
 from the mode and qualification, compares the run with its profile's baseline,

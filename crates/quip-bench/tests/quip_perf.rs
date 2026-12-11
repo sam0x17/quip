@@ -740,3 +740,66 @@ fn the_pty_trampoline_leads_a_session_on_a_120x40_terminal() {
         text(&output)
     );
 }
+
+#[test]
+fn a_quip_binary_that_changes_during_a_run_is_refused() {
+    use std::os::unix::fs::PermissionsExt;
+    let sandbox = Sandbox::new();
+    // A `quip` that changes each time it runs, as a rebuild during the run
+    // would; as a daemon it exits at once.
+    let quip = sandbox.base.join("quip");
+    fs::write(&quip, "#!/bin/sh\necho \"# ran $$\" >> \"$0\"\nexit 1\n").unwrap();
+    fs::set_permissions(&quip, fs::Permissions::from_mode(0o755)).unwrap();
+    let out = sandbox.base.join("out");
+    let cache = sandbox.base.join("fixture cache");
+    // Without --check: a refusal is not a result to gate.
+    let output = sandbox.quip_perf(&[
+        "smoke",
+        "--quip-bin",
+        quip.to_str().unwrap(),
+        "--out",
+        out.to_str().unwrap(),
+        "--fixture-cache",
+        cache.to_str().unwrap(),
+    ]);
+    assert_eq!(output.status.code(), Some(1), "{}", text(&output));
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("refused the quip binary"),
+        "{}",
+        text(&output)
+    );
+    let runs: Vec<PathBuf> = fs::read_dir(&out)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    let [run] = runs.as_slice() else {
+        panic!("{runs:?}");
+    };
+    let report = Report::load(&run.join("report.json")).unwrap();
+    assert!(!report.qualified);
+    assert!(
+        report
+            .unqualified_reasons
+            .iter()
+            .any(|reason| reason.contains("changed during the run")),
+        "{:?}",
+        report.unqualified_reasons
+    );
+    let check = report
+        .results
+        .iter()
+        .find(|result| result.id == "check.quip_binary")
+        .expect("check.quip_binary");
+    assert_eq!(check.status, Status::Fail);
+    // `tail` ran (its daemon exited at once); the change stopped the run
+    // before the next fixture.
+    assert!(
+        report.notes.contains("2 cases did not run"),
+        "{}",
+        report.notes
+    );
+    let ran = |id: &str| report.results.iter().any(|result| result.id == id);
+    assert!(ran("check.attach.resume_direct"));
+    assert!(!ran("check.attach.continue") && !ran("check.attach.picker_open"));
+    assert!(ran("pty.exec_calibration"));
+}

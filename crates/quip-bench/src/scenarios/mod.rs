@@ -365,6 +365,10 @@ pub struct Outcome {
     pub report: Report,
     /// `<out>/<report id>`.
     pub directory: PathBuf,
+    /// Why the run refused the measured binary: it changed while the run
+    /// measured it. The run stopped at the first bench or case that found
+    /// the change, failed `check.quip_binary` and was disqualified.
+    pub refused: Option<String>,
 }
 
 /// What one case measured.
@@ -462,6 +466,8 @@ pub fn run(options: &RunOptions) -> Result<Outcome, Error> {
         .checkout
         .clone()
         .unwrap_or_else(|| PathBuf::from("."));
+    // Before the hash, so a change while it is computed shows later.
+    let stamp = Stamp::of(&options.quip_bin);
     let build = report::Build::collect(&checkout, profile, Some(&options.quip_bin));
     fs::create_dir_all(&options.out)?;
     let hardware = hostinfo::collect(&options.profile_id, &options.out);
@@ -483,13 +489,13 @@ pub fn run(options: &RunOptions) -> Result<Outcome, Error> {
     if options.mode == Mode::Full {
         qualify(&mut report, options);
     }
-    let started_hash = report.build.quip_binary_sha256.clone();
-    if started_hash.is_none() {
+    let Some(started_hash) = report.build.quip_binary_sha256.clone() else {
         return Err(Error::Fixture(format!(
             "cannot read {}",
             options.quip_bin.display()
         )));
-    }
+    };
+    let mut measured = Measured::new(&options.quip_bin, started_hash, stamp);
     let bench_options = BenchOptions {
         quip_bin: options.quip_bin.clone(),
         quip_perf: options.quip_perf.clone(),
@@ -503,10 +509,17 @@ pub fn run(options: &RunOptions) -> Result<Outcome, Error> {
         options.replies,
         &mut notes,
     ));
-    for group in &options.plan.groups {
+    // The measured binary must stay the one hashed at the start (design
+    // 4.13): the run stops at the first bench or case that finds it changed.
+    let mut refused = None;
+    'groups: for group in &options.plan.groups {
         eprintln!("quip-perf: {} ({} cases)", group.profile, group.cases.len());
         let benches = group.benches();
         for (index, cases) in benches.iter().enumerate() {
+            if let Some(change) = measured.changed() {
+                refused = Some(change);
+                break 'groups;
+            }
             let bench = Bench::start(&cache, group.profile, &bench_options, group.home);
             let mut bench = match bench {
                 Ok(bench) => bench,
@@ -528,6 +541,10 @@ pub fn run(options: &RunOptions) -> Result<Outcome, Error> {
                 report.environment.fixtures.push(fixture);
             }
             for case in *cases {
+                if let Some(change) = measured.changed() {
+                    refused = Some(change);
+                    break;
+                }
                 eprintln!("quip-perf:   {}", case.id);
                 let collected = run_case(&bench, case, &recorder, &mut report);
                 for problem in &collected.problems {
@@ -546,18 +563,31 @@ pub fn run(options: &RunOptions) -> Result<Outcome, Error> {
                 };
                 report::write_file(&logs.join(name), &recorder.redactor.text(&tail))?;
             }
+            if refused.is_some() {
+                break 'groups;
+            }
         }
     }
-    // The measured binary must be the one hashed at the start (design 4.13).
-    let ended_hash = file_sha256(&options.quip_bin).ok();
-    if ended_hash != started_hash {
-        let message = format!(
-            "{} changed during the run ({} at the start, {} at the end)",
-            options.quip_bin.display(),
-            started_hash.as_deref().unwrap_or("unreadable"),
-            ended_hash.as_deref().unwrap_or("unreadable")
-        );
-        notes.push(message.clone());
+    let refused = match refused {
+        Some(change) => {
+            let ran: Vec<&str> = report
+                .results
+                .iter()
+                .filter_map(|result| result.id.strip_prefix("check."))
+                .collect();
+            let skipped = options
+                .plan
+                .cases()
+                .filter(|case| !ran.contains(&case.id.as_str()))
+                .count();
+            Some(format!("{change}; {skipped} cases did not run"))
+        }
+        None => measured.changed_since_start(),
+    };
+    if let Some(reason) = &refused {
+        eprintln!("quip-perf: refused: {reason}");
+        notes.push(reason.clone());
+        report.disqualify(reason.clone());
         report
             .results
             .push(check_measurement("check.quip_binary", 1));
@@ -573,7 +603,80 @@ pub fn run(options: &RunOptions) -> Result<Outcome, Error> {
     }
     let report = recorder.redactor.report(&report);
     report.write_run(&directory)?;
-    Ok(Outcome { report, directory })
+    let refused = refused.map(|reason| recorder.redactor.text(&reason));
+    Ok(Outcome {
+        report,
+        directory,
+        refused,
+    })
+}
+
+/// What a rebuild changes about a file, read without reading the file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Stamp {
+    length: u64,
+    modified: Option<std::time::SystemTime>,
+    device: u64,
+    inode: u64,
+}
+
+impl Stamp {
+    fn of(path: &Path) -> Option<Self> {
+        use std::os::unix::fs::MetadataExt;
+        let metadata = fs::metadata(path).ok()?;
+        Some(Self {
+            length: metadata.len(),
+            modified: metadata.modified().ok(),
+            device: metadata.dev(),
+            inode: metadata.ino(),
+        })
+    }
+}
+
+/// The measured `quip` as hashed at the start of the run.
+struct Measured {
+    path: PathBuf,
+    sha256: String,
+    /// Its stamp when it last hashed as at the start.
+    stamp: Option<Stamp>,
+}
+
+impl Measured {
+    fn new(path: &Path, sha256: String, stamp: Option<Stamp>) -> Self {
+        Self {
+            path: path.to_owned(),
+            sha256,
+            stamp,
+        }
+    }
+
+    /// Why the binary is no longer the one hashed at the start, if it is
+    /// not. It is hashed again only when its stamp changed, so checking
+    /// before every case reads it only after a rebuild.
+    fn changed(&mut self) -> Option<String> {
+        let stamp = Stamp::of(&self.path);
+        if stamp.is_some() && stamp == self.stamp {
+            return None;
+        }
+        let change = self.changed_since_start();
+        if change.is_none() {
+            self.stamp = stamp;
+        }
+        change
+    }
+
+    /// [`changed`](Self::changed), always hashing.
+    fn changed_since_start(&self) -> Option<String> {
+        let now = file_sha256(&self.path).ok();
+        (now.as_deref() != Some(self.sha256.as_str())).then(|| {
+            format!(
+                "{} changed during the run ({} at the start, {} now)",
+                self.path.display(),
+                self.sha256,
+                now.as_deref().unwrap_or("unreadable")
+            )
+        })
+    }
 }
 
 /// Timed spawns of the trampoline, after one untimed.
@@ -900,6 +1003,44 @@ mod tests {
         );
         assert_eq!(missing.timeouts, CALIBRATION_SPAWNS as u64);
         assert_eq!(notes.len(), CALIBRATION_SPAWNS + 1, "{notes:?}");
+    }
+
+    #[test]
+    fn a_changed_binary_is_found_by_its_stamp_then_its_hash() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("quip");
+        fs::write(&path, b"first build").unwrap();
+        let stamp = Stamp::of(&path);
+        let hash = file_sha256(&path).unwrap();
+        let mut measured = Measured::new(&path, hash.clone(), stamp.clone());
+        assert_eq!(measured.changed(), None);
+        // The same bytes written again are the same binary.
+        fs::remove_file(&path).unwrap();
+        fs::write(&path, b"first build").unwrap();
+        assert_eq!(measured.changed(), None);
+        // An unchanged stamp is not hashed again: same length, inode and
+        // time with other bytes pass the cheap check, not the full one.
+        let current = Stamp::of(&path).unwrap();
+        fs::write(&path, b"other build").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(current.modified.unwrap())
+            .unwrap();
+        assert_eq!(Stamp::of(&path), Some(current));
+        assert_eq!(measured.changed(), None);
+        let change = measured.changed_since_start().expect("other bytes");
+        assert!(change.contains(&hash), "{change}");
+        // A rebuild with other bytes is refused, naming both hashes.
+        fs::remove_file(&path).unwrap();
+        fs::write(&path, b"second build").unwrap();
+        let change = measured.changed().expect("a different binary");
+        assert!(change.contains(&hash), "{change}");
+        assert!(change.contains(&file_sha256(&path).unwrap()), "{change}");
+        fs::remove_file(&path).unwrap();
+        let change = measured.changed().expect("a missing binary");
+        assert!(change.ends_with("unreadable now)"), "{change}");
     }
 
     #[test]

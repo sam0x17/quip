@@ -2749,7 +2749,9 @@ Every case also reports `check.<case>`, the count of:
 - backend problems.
 
 `check.*` results are deterministic, so they gate in smoke as well as in full
-mode. `check.quip_binary` fails a run whose `quip` changed while it ran.
+mode. A `quip` binary that changes while the run measures it stops the run
+before the next scenario, fails `check.quip_binary` and disqualifies the run,
+and the command exits 1.
 
 A run's directory, `<out>/<report id>/`, holds:
 
@@ -2765,8 +2767,10 @@ case's samples. Either option makes a full run unqualified.
 `quip-perf help smoke` and `quip-perf help run` list the options. The unit
 tests check the predicates against recorded escape sequences. The `quip-perf`
 tests check the commands and the `__pty-exec` self-test: a program started
-through it sees a 120x40 terminal and leads its own session. The scenarios
-themselves need a built `quip`, so only `quip-perf smoke` runs them:
+through it sees a 120x40 terminal and leads its own session. A smoke run
+against a fake `quip` that rewrites itself checks the refusal of a changed
+binary. The scenarios themselves need a built `quip`, so only
+`quip-perf smoke` runs them:
 
 ```sh
 cargo test -p quip-bench --lib --test quip_perf --locked
