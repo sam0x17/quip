@@ -1424,8 +1424,8 @@ that it should be moved aside.
 `allow`, `deny` and `revoke` exit 3 where `QUIP_TOOL_PROCESS` is set, which
 nothing sets until tool processes are marked, and `quip rpc` there answers a
 trust choice with `InvalidRequest` without sending it to the daemon. An agent
-with full access can still edit the store file, so this only keeps a model
-from deciding by accident.
+with full access can still edit the store file or run `quip --approve`, so
+this only keeps a model from deciding by accident.
 
 #### Launch flags and print mode
 
@@ -1529,13 +1529,18 @@ permissions, as a global one does.
   clone at the same path with the same files keeps its approvals.
 - A model with full access is not held back by any of this. It can start a
   project's server itself through `bash`, edit `<state>/trust/projects.json`,
-  or run `quip trust allow`, since `quip trust` and `quip rpc` refuse trust
-  changes only where `QUIP_TOOL_PROCESS` is set, and nothing sets it until
-  tool processes are marked. No model tool saves a decision, a turn that
-  agent mail starts never asks, and under `"ask"` or `"never"` a resource an
-  agent writes into the folder waits for review like any other change,
-  because a baseline is recorded only before a new chat's agent prepares its
-  first tool call.
+  run `quip trust allow`, or run `quip --approve`, which approves the
+  folder's current resources for the chat it opens: a new one, or with
+  `--session`, `resume` or `continue` an existing chat, its own included,
+  since `continue` takes the folder's most recent chat. `quip trust` and
+  `quip rpc` refuse trust changes where `QUIP_TOOL_PROCESS` is set, and
+  nothing sets it until tool processes are marked; even then `--approve` is
+  not refused, until the daemon refuses trust choices from tool processes. No
+  model tool saves a decision, a turn that agent mail starts never asks, and
+  a baseline is recorded only before a new chat's agent prepares its first
+  tool call, so under `"ask"` or `"never"` a resource an agent writes into
+  the folder waits for review like any other change unless the agent
+  approves it by one of these routes.
 
 ### Native extensions
 
