@@ -67,7 +67,10 @@ impl<W: Write> Renderer<'_, W> {
     /// does, and return true; return false, writing nothing, for any other
     /// message. Pi's export joins the text parts with newlines. A message
     /// saved as a text blob is read back whole when its preview opens with a
-    /// block and the blob is small enough for the page.
+    /// block and the blob is small enough for the page. The arguments take
+    /// the place of the text the block came from, and the message's other
+    /// parts, such as images and pasted text saved as blobs, follow in
+    /// order, as the terminal shows them.
     pub(super) fn skill_invocation(
         &mut self,
         anchor: &str,
@@ -75,7 +78,7 @@ impl<W: Write> Renderer<'_, W> {
         message: &Message,
         result: &impl Fn(u32) -> Option<u32>,
     ) -> Result<bool> {
-        let Some(text) = self.user_text(&message.content)? else {
+        let Some((text, saved)) = self.user_text(&message.content)? else {
             return Ok(false);
         };
         let Some(block) = parse_skill_block(&text) else {
@@ -92,19 +95,20 @@ impl<W: Write> Renderer<'_, W> {
             .raw("</summary><div class=\"skill-invocation-content\">")?;
         self.page.markdown(block.content)?;
         self.page.raw("</div></details>")?;
-        // The arguments take the text's place among any attachments.
+        // The arguments take the place of the text the block came from: the
+        // text parts, or the saved text that opens the message.
         let mut rest = Vec::new();
-        let mut text_placed = false;
-        for content in &message.content {
-            match content {
-                ContentBlock::Text { .. } | ContentBlock::TextBlob { .. } if text_placed => {}
-                ContentBlock::Text { .. } | ContentBlock::TextBlob { .. } => {
-                    text_placed = true;
-                    if let Some(args) = block.args {
-                        rest.push(ContentBlock::text(args));
-                    }
-                }
-                other => rest.push(other.clone()),
+        let mut args = block.args.map(ContentBlock::text);
+        for (index, content) in message.content.iter().enumerate() {
+            let source = if saved {
+                index == 0
+            } else {
+                matches!(content, ContentBlock::Text { .. })
+            };
+            if !source {
+                rest.push(content.clone());
+            } else if let Some(args) = args.take() {
+                rest.push(args);
             }
         }
         if !rest.is_empty() {
@@ -116,11 +120,12 @@ impl<W: Write> Renderer<'_, W> {
         Ok(true)
     }
 
-    /// A user message's text as Pi's export reads it, or `None` when it
-    /// cannot be a skill block.
-    fn user_text<'a>(&self, content: &'a [ContentBlock]) -> Result<Option<Cow<'a, str>>> {
+    /// A user message's text as Pi's export reads it, and whether it is the
+    /// saved text that opens the message rather than its text parts, or
+    /// `None` when it cannot be a skill block.
+    fn user_text<'a>(&self, content: &'a [ContentBlock]) -> Result<Option<(Cow<'a, str>, bool)>> {
         if let Some(text) = joined(content, "\n") {
-            return Ok(Some(text));
+            return Ok(Some((text, false)));
         }
         let Some(ContentBlock::TextBlob {
             source,
@@ -143,8 +148,9 @@ impl<W: Write> Renderer<'_, W> {
             .by_ref()
             .take(MAX_HTML_TEXT_BLOB_BYTES)
             .read_to_end(&mut bytes)?;
-        Ok(Some(Cow::Owned(
-            String::from_utf8_lossy(&bytes).into_owned(),
+        Ok(Some((
+            Cow::Owned(String::from_utf8_lossy(&bytes).into_owned()),
+            true,
         )))
     }
 }

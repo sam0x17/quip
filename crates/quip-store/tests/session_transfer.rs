@@ -1676,3 +1676,75 @@ fn html_shows_a_skill_command_as_pis_skill_card_and_its_arguments_as_the_message
         );
     }
 }
+
+#[test]
+fn html_keeps_saved_text_after_a_skill_commands_arguments() {
+    let mut source = journal();
+    let chat = create(&mut source.store, "Skills", EnvironmentId::new());
+    let block = |name: &str| {
+        format!(
+            "<skill name=\"{name}\" location=\"/skills/{name}/SKILL.md\">\nbody of {name}\n</skill>"
+        )
+    };
+    let pasted = |label: &str| {
+        let text = format!("{label}-START {} {label}-END", "x".repeat(300));
+        let saved = source
+            .blobs
+            .put(text.as_bytes(), "text/plain", 1024 * 1024)
+            .unwrap();
+        ContentBlock::TextBlob {
+            source: saved,
+            preview: format!("{label}-PREVIEW"),
+            kind: TextBlobKind::Text,
+        }
+    };
+    // Pasted text saved as a blob after the command.
+    let first_paste = pasted("PASTED");
+    append(
+        &mut source.store,
+        chat.id,
+        message(
+            Role::User,
+            vec![
+                ContentBlock::text(format!("{}\n\nargs-here", block("fx"))),
+                first_paste,
+            ],
+        ),
+    );
+    // A message saved whole as a blob, then more saved text.
+    let whole = format!("{}\n\nsaved-args", block("saved"));
+    let whole = ContentBlock::TextBlob {
+        source: source
+            .blobs
+            .put(whole.as_bytes(), "text/plain", 1024 * 1024)
+            .unwrap(),
+        preview: whole,
+        kind: TextBlobKind::Text,
+    };
+    let second_paste = pasted("SECOND");
+    append(
+        &mut source.store,
+        chat.id,
+        message(Role::User, vec![whole, second_paste]),
+    );
+    let page = html(&source, chat.id);
+    let body = transcript(&page);
+    in_order(
+        body,
+        &[
+            "[skill]</span> fx</summary>",
+            "<p>body of fx</p>",
+            "</details><div class=\"user-message\">",
+            "<p>args-here</p>",
+            "<div class=\"assistant-text plain-text\">PASTED-START ",
+            " PASTED-END</div></div></div>\n",
+            "[skill]</span> saved</summary>",
+            "<p>body of saved</p>",
+            "</details><div class=\"user-message\">",
+            "<p>saved-args</p>",
+            "<div class=\"assistant-text plain-text\">SECOND-START ",
+            " SECOND-END</div></div></div>\n",
+        ],
+    );
+    assert_eq!(body.matches("class=\"skill-user-entry\"").count(), 2);
+}
