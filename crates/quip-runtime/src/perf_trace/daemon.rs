@@ -10,8 +10,12 @@
 //! execution control the supervisor handles, carries its slot there as a
 //! [`Caller`]. Jobs queued from any other task, such as a turn's, are tagged
 //! [`EXECUTOR`].
+//!
+//! The executor's spans (`quip_agent::perf`) reach the trace through
+//! [`install_spans`], one `span` record each.
 
-use super::{EXECUTOR, Ipc, JournalJob, Record, Trace, action_of, get, micros, now_us};
+use super::{EXECUTOR, Ipc, JournalJob, Record, Span, Trace, action_of, get, micros, now_us};
+use quip_agent::perf;
 use std::{
     cell::RefCell,
     future::Future,
@@ -206,5 +210,107 @@ impl Job {
             record_bytes,
         }));
         output
+    }
+}
+
+/// Sends the executor's spans to this process's trace. The daemon calls it
+/// once, when its trace opens.
+pub(super) fn install_spans() {
+    perf::install(Arc::new(Spans));
+}
+
+/// The executor's span sink: each span becomes a `span` record.
+struct Spans;
+
+impl perf::SpanSink for Spans {
+    fn record(&self, span: &perf::Span) {
+        if let Some(trace) = get() {
+            trace.record(span_record(span, Instant::now(), now_us()));
+        }
+    }
+}
+
+/// The record of `span`, placed on the trace's clock by a reading of both
+/// clocks: `now` is `now_us` microseconds.
+fn span_record(span: &perf::Span, now: Instant, now_us: u64) -> Record {
+    let since = |at: Instant| micros(at.saturating_duration_since(span.start));
+    Record::Span(Span {
+        t_us: now_us.saturating_sub(micros(now.saturating_duration_since(span.start))),
+        name: span.kind.name().into(),
+        run: span.run,
+        seq: span.seq,
+        parent: span.parent,
+        dur_us: micros(span.duration()),
+        incomplete: span.incomplete,
+        items: span.items,
+        bytes: span.bytes,
+        open_us: span.opened.map(since),
+        first_us: span.first_event.map(since),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn a_span_record_is_placed_on_the_trace_clock() {
+        let start = Instant::now();
+        let span = perf::Span {
+            kind: perf::Kind::Generate,
+            run: 3,
+            seq: 7,
+            parent: Some(2),
+            start,
+            end: start + Duration::from_micros(900),
+            incomplete: false,
+            items: 4,
+            bytes: 120,
+            opened: Some(start + Duration::from_micros(100)),
+            first_event: Some(start + Duration::from_micros(250)),
+        };
+        let now = start + Duration::from_micros(1_000);
+        let record = span_record(&span, now, 50_000);
+        assert_eq!(
+            record,
+            Record::Span(Span {
+                t_us: 49_000,
+                name: "generate".into(),
+                run: 3,
+                seq: 7,
+                parent: Some(2),
+                dur_us: 900,
+                incomplete: false,
+                items: 4,
+                bytes: 120,
+                open_us: Some(100),
+                first_us: Some(250),
+            })
+        );
+        let line = serde_json::to_string(&record).unwrap();
+        assert_eq!(
+            line,
+            r#"{"kind":"span","t_us":49000,"name":"generate","run":3,"seq":7,"parent":2,"dur_us":900,"items":4,"bytes":120,"open_us":100,"first_us":250}"#
+        );
+        assert_eq!(serde_json::from_str::<Record>(&line).unwrap(), record);
+        let root = span_record(
+            &perf::Span {
+                kind: perf::Kind::Run,
+                parent: None,
+                incomplete: true,
+                items: 0,
+                bytes: 0,
+                opened: None,
+                first_event: None,
+                ..span
+            },
+            now,
+            50_000,
+        );
+        assert_eq!(
+            serde_json::to_string(&root).unwrap(),
+            r#"{"kind":"span","t_us":49000,"name":"run","run":3,"seq":7,"dur_us":900,"incomplete":true}"#
+        );
     }
 }

@@ -491,6 +491,7 @@ const SERVED_ROOT: &str = "QUIP_PERF_TRACE_TEST_ROOT";
 /// and the supervisor's handling of a control request) attribute the record
 /// bytes each request waited for to that request. The process-wide trace
 /// starts only from the environment, so the daemon runs in a child process.
+/// The daemon's trace also takes the executor's spans.
 #[cfg(feature = "server")]
 #[test]
 fn a_served_attach_counts_the_record_bytes_each_request_waited_for() {
@@ -533,6 +534,18 @@ fn a_served_attach_counts_the_record_bytes_each_request_waited_for() {
         "{written:?}"
     );
     assert_eq!(written.last(), Some(&Record::End { dropped: 0 }));
+    // The helper's span, outside any run, through the daemon's sink.
+    let spans: Vec<&Span> = written
+        .iter()
+        .filter_map(|record| match record {
+            Record::Span(span) => Some(span),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        matches!(spans[..], [span] if span.name == "commit" && span.run == 0 && span.parent.is_none()),
+        "{spans:?}"
+    );
     // The helper's client shares the process, so its round trips are here
     // too; the daemon's records are the ones with decode times.
     let served: Vec<&Ipc> = written
@@ -638,6 +651,9 @@ async fn served_attach_helper() {
     })
     .await
     .expect("the daemon accepts clients");
+    // The daemon's trace opened with the executor's span sink.
+    assert!(quip_agent::perf::installed());
+    quip_agent::perf::time(quip_agent::perf::Kind::Commit, || ());
     let session_id = SessionId::new();
     let branch_id = BranchId::new();
     let mut commands = vec![Command::CreateSession {

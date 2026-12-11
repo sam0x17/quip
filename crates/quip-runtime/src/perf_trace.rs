@@ -85,6 +85,11 @@ fn start_from(directory: Option<std::ffi::OsString>, role: &'static str) -> Star
             None
         }
     });
+    // The daemon's executor reports its spans to this trace.
+    #[cfg(feature = "server")]
+    if started.owned && role == "daemon" {
+        daemon::install_spans();
+    }
     started
 }
 
@@ -165,6 +170,8 @@ pub enum Record {
     Frame(Frame),
     /// A point in the process's work, such as `attach_done`.
     Mark { t_us: u64, name: Cow<'static, str> },
+    /// A span of the daemon's executor work (`quip_agent::perf`).
+    Span(Span),
     /// The last line: the records the process dropped. A file without it is
     /// incomplete.
     End { dropped: u64 },
@@ -236,6 +243,50 @@ pub struct Frame {
     pub transcript_rerenders: u64,
     /// Whether the Q logo was on screen.
     pub logo_visible: bool,
+}
+
+/// A span of the daemon's executor work, recorded when it ends. Spans of
+/// one run share `run` and are numbered by their starts; `parent` is the
+/// span that was open when this one began. The run's root span (`run`,
+/// or `branch_summary` and `compaction` for a summary outside a run) has
+/// none.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Span {
+    /// When the span started.
+    pub t_us: u64,
+    /// The span's kind (`quip_agent::perf::Kind::name`), such as
+    /// `generate`.
+    pub name: Cow<'static, str>,
+    /// The run's number in the daemon, counting from 1; 0 outside a run.
+    pub run: u64,
+    /// The span's number in its run, in start order; 0 outside a run.
+    pub seq: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<u64>,
+    pub dur_us: u64,
+    /// The span ended before its work did: cancelled, failed or dropped.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub incomplete: bool,
+    /// A count, per kind: projected messages, stream events, polls.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub items: u64,
+    /// A size in bytes, per kind: a stream's text, reasoning and arguments.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub bytes: u64,
+    /// From the start to the stream's opening (`generate`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_us: Option<u64>,
+    /// From the start to the stream's first event (`generate`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_us: Option<u64>,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+fn is_zero(value: &u64) -> bool {
+    *value == 0
 }
 
 enum Message {
