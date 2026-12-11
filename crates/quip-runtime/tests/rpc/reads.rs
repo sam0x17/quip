@@ -121,7 +121,13 @@ async fn interleaved_reads_are_each_answered_once_by_id_in_pis_shapes() {
     );
     assert_eq!(
         ready["capabilities"],
-        json!(["cancel", "subscribe", "journal_events", "inline_images"])
+        json!([
+            "cancel",
+            "subscribe",
+            "get_events",
+            "journal_events",
+            "inline_images"
+        ])
     );
     assert_eq!(ready["limits"]["maxInFlight"], 32);
     let cursor = ready["eventCursor"].as_u64().unwrap();

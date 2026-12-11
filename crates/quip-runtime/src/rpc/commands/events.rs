@@ -1,8 +1,12 @@
-//! `subscribe`, which changes the event stream or rewinds it.
+//! `subscribe`, which changes the event stream or rewinds it, and
+//! `get_events`, which pages the bound chat's journal events.
 
 use super::{Data, Outcome, fields};
 use crate::rpc::{Shared, events::Change, unexpected};
-use quip_types::{ClientAction, EventSequence, ServerResult, rpc::RpcError};
+use quip_types::{
+    ClientAction, EventSequence, ServerResult,
+    rpc::{RPC_EVENT_PAGE_LIMIT, RpcError},
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -69,4 +73,32 @@ pub(super) async fn subscribe(shared: &Arc<Shared>, record: Value) -> Outcome {
     };
     let cursor = shared.events.subscribe(change, after).await?;
     Ok(Data::Value(json!({"cursor": cursor, "head": head})))
+}
+
+#[derive(Deserialize)]
+struct GetEvents {
+    after: EventSequence,
+    limit: Option<u32>,
+}
+
+/// The bound chat's journal events after `after`, oldest first, in their
+/// native form: at most `limit` of them, up to 256, and the chat's head.
+pub(super) async fn get_events(shared: &Arc<Shared>, record: Value) -> Outcome {
+    let GetEvents { after, limit } = fields("get_events", record)?;
+    let mut lease = shared.pool.general().await?;
+    let page = ClientAction::WaitEvents {
+        session_id: shared.pool.binding.session_id,
+        after,
+        limit: limit
+            .unwrap_or(RPC_EVENT_PAGE_LIMIT)
+            .min(RPC_EVENT_PAGE_LIMIT),
+        preview: None,
+        wait_ms: 0,
+    };
+    let ServerResult::EventWait(wait) = lease.request(page).await? else {
+        return Err(unexpected("event"));
+    };
+    Ok(Data::Value(
+        json!({"events": wait.events, "head": wait.session_head}),
+    ))
 }

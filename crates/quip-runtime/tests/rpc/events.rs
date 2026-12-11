@@ -536,6 +536,13 @@ async fn a_rewound_stream_replays_journal_events_and_the_runs_after_its_cursor()
             "{record} comes again"
         );
     }
+
+    let page = host
+        .call(json!({"id": "page", "type": "get_events", "after": cursor, "limit": 3}))
+        .await;
+    let expected = journal_events(&original);
+    assert_eq!(data(&page)["events"], json!(expected[..3]));
+    assert_eq!(data(&page)["head"], head);
     assert_eq!(host.close().await, RpcExit::InputClosed);
     daemon.stop().await;
 }

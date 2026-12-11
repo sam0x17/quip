@@ -18,8 +18,8 @@
 //!   records.
 //!
 //! This build serves startup, the event stream, the read commands, `hello`,
-//! `ping`, `cancel` and `subscribe`. Any other command fails with
-//! `Unknown command: <type>`.
+//! `ping`, `cancel`, `subscribe` and `get_events`. Any other command fails
+//! with `Unknown command: <type>`.
 
 mod commands;
 mod events;
@@ -68,6 +68,7 @@ use tokio::{
 pub(crate) const SERVED_CAPABILITIES: &[RpcCapability] = &[
     RpcCapability::Cancel,
     RpcCapability::Subscribe,
+    RpcCapability::GetEvents,
     RpcCapability::JournalEvents,
     RpcCapability::InlineImages,
 ];
