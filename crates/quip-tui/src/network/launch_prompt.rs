@@ -70,7 +70,7 @@ impl Worker {
             return Box::pin(self.attach_agent_guidance(&session, prompt, expanded)).await;
         }
         let branch = self.branch.clone().expect("attached branch");
-        match prompt_pending(session, branch, &prompt, expanded.as_deref()) {
+        match prompt_pending(session, branch, &prompt, expanded.as_deref(), None) {
             Ok(pending) => self.pending = Some(pending),
             Err(error) => self.error(error, Some(prompt.text)).await,
         }

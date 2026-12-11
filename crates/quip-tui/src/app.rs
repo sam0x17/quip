@@ -26,6 +26,7 @@ mod selection;
 mod service;
 mod settings;
 mod shell;
+mod supersede;
 mod thinking;
 mod transfer;
 mod tree;
@@ -1899,30 +1900,11 @@ impl App {
             return false;
         }
         let submitted = (!files.is_empty()).then(|| (session.id, files.clone()));
-        let action = if let Some(run) = &self.run
-            && self.agent.is_none()
-            && !run.state.is_terminal()
-        {
-            if !self.is_working() || run.pause_requested {
-                self.status =
-                    "Use /run-resume to continue the unfinished turn. Your draft is preserved."
-                        .into();
+        let action = match self.prompt_action(session, branch, kind, text.clone(), files) {
+            Ok(action) => action,
+            Err(status) => {
+                self.status = status.into();
                 return false;
-            }
-            Action::QueueInput {
-                session_id: session.id,
-                branch_id: branch.id,
-                lease: run.lease(),
-                kind,
-                text: text.clone(),
-                attachments: files,
-            }
-        } else {
-            Action::Submit {
-                session,
-                branch,
-                text: text.clone(),
-                attachments: files,
             }
         };
         let queueing = matches!(action, Action::QueueInput { .. });

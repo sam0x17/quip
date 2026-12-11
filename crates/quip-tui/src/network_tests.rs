@@ -232,6 +232,7 @@ async fn incorrect_private_upload_receipt_restores_the_typed_template_without_st
         worker.private_scope = Some(session.id);
         worker.handle(Action::Submit {
             session, branch, text: original.into(), attachments: vec![image],
+            supersede: None,
         }).await.unwrap();
         assert!(worker.pending.is_none());
         assert!(matches!(rx.recv().await, Some(Update::Error { message, draft: Some(draft) })
@@ -331,6 +332,7 @@ async fn child_guidance_retries_the_same_user_mail_after_disconnect() {
         });
         worker.handle(Action::Submit {
             session: child, branch, text: format!("{prefix}{draft}"), attachments: vec![image],
+            supersede: None,
         }).await.unwrap();
         worker.finish_pending().await.unwrap();
         assert!(matches!(
@@ -360,6 +362,7 @@ async fn disconnected_mutation_reuses_the_exact_durable_command() {
             session.clone(),
             branch.clone(),
             &"preserve λ input".into(),
+            None,
             None,
         )
         .unwrap();
@@ -1002,6 +1005,7 @@ async fn initial_template_with_files_survives_reconnect_and_rejected_expansion()
             branch: worker.branch.clone().unwrap(),
             text: corrected.clone(),
             attachments: Vec::new(),
+            supersede: None,
         }).await.unwrap();
         assert!(matches!(rx.recv().await, Some(Update::Error {draft: Some(draft), ..}) if draft == corrected));
         server.await.unwrap();
@@ -1141,6 +1145,7 @@ async fn large_template_upload_preserves_expanded_bytes_and_keeps_the_editor_dra
                 branch,
                 text: draft.into(),
                 attachments: Vec::new(),
+                supersede: None,
             })
             .await
             .unwrap();
@@ -2558,6 +2563,7 @@ async fn typed_input_in_a_child_chat_sends_an_update() {
                 branch,
                 text: "Keep the old API.".into(),
                 attachments: Vec::new(),
+                supersede: None,
             })
             .await
             .unwrap();
@@ -4321,6 +4327,7 @@ async fn image_headers_are_read_one_chunk_each_during_a_pending_command() {
             branch,
             Message::text(Role::User, "hello"),
             "hello".into(),
+            None,
         ));
         worker
             .handle(Action::ImageDimensions(sources.clone()))
@@ -4532,6 +4539,9 @@ mod chat_flags_tests;
 
 #[path = "network/launch_prompt_tests.rs"]
 mod launch_prompt_tests;
+
+#[path = "network/supersede_tests.rs"]
+mod supersede_tests;
 
 /// The chats a fake daemon serves while a missing directory is answered or
 /// the chat flags apply, and the refusals it gives the next commands, in
@@ -5763,6 +5773,7 @@ async fn a_command_refused_for_a_missing_directory_asks_with_the_process_cwd() {
                 branch: branch.clone(),
                 text: "draft text".into(),
                 attachments: Vec::new(),
+                supersede: None,
             })
             .await
             .unwrap();
@@ -5851,6 +5862,7 @@ async fn a_command_refused_for_a_missing_directory_asks_with_the_process_cwd() {
                 branch: branch.clone(),
                 text: "again".into(),
                 attachments: Vec::new(),
+                supersede: None,
             })
             .await
             .unwrap();
@@ -5870,6 +5882,7 @@ async fn a_command_refused_for_a_missing_directory_asks_with_the_process_cwd() {
                 branch: branch.clone(),
                 text: "private".into(),
                 attachments: Vec::new(),
+                supersede: None,
             })
             .await
             .unwrap();
@@ -6093,6 +6106,7 @@ async fn an_environment_refusal_shows_the_daemons_message_and_keeps_the_command(
                 branch: branch.clone(),
                 text: "draft text".into(),
                 attachments: Vec::new(),
+                supersede: None,
             })
             .await
             .unwrap();

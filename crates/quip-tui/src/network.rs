@@ -15,6 +15,7 @@ mod patches;
 mod picker;
 mod shell;
 mod summaries;
+mod supersede;
 mod tree;
 
 pub(crate) use directory::{DirectoryChoice, DirectoryQuestion, Refused, asks_at_launch};
@@ -91,6 +92,8 @@ pub(crate) enum Action {
         branch: Branch,
         text: String,
         attachments: Vec<Attachment>,
+        /// The paused or interrupted turn the new one replaces.
+        supersede: Option<RunLease>,
     },
     QueueInput {
         session_id: SessionId,
@@ -463,9 +466,13 @@ fn prompt_pending(
     branch: Branch,
     prompt: &UserPrompt,
     expanded: Option<&str>,
+    supersede: Option<RunLease>,
 ) -> Result<Pending, TuiError> {
     let (message, uploads) = prompt.prepare_with_text(expanded)?;
-    Ok(start_pending(session, branch, message, prompt.text.clone()).with_uploads(uploads.into()))
+    Ok(
+        start_pending(session, branch, message, prompt.text.clone(), supersede)
+            .with_uploads(uploads.into()),
+    )
 }
 
 fn freeze_template(
@@ -475,7 +482,13 @@ fn freeze_template(
     Ok(expanded.map(|text| prompt.expand_body(text)).transpose()?)
 }
 
-fn start_pending(session: Session, branch: Branch, message: Message, draft: String) -> Pending {
+fn start_pending(
+    session: Session,
+    branch: Branch,
+    message: Message,
+    draft: String,
+    supersede: Option<RunLease>,
+) -> Pending {
     Pending {
         action: ClientAction::StartTurn(Box::new(CommandRequest::new(Command::BeginTurn {
             id: RunId::new(),
@@ -484,7 +497,7 @@ fn start_pending(session: Session, branch: Branch, message: Message, draft: Stri
             expected_revision: branch.context_revision,
             user_node_id: NodeId::new(),
             message,
-            supersede: None,
+            supersede,
         }))),
         after: After::Submit { draft },
     }
@@ -1296,6 +1309,7 @@ impl Worker {
                 branch,
                 text,
                 attachments,
+                supersede,
             } => {
                 let prompt = self.editor_prompt(session.id, text, attachments);
                 let expanded = match self
@@ -1323,8 +1337,13 @@ impl Worker {
                         self.attach_agent_guidance(&session, prompt, expanded)
                             .await?
                     }
-                    Ok(None) => match prompt_pending(session, branch, &prompt, expanded.as_deref())
-                    {
+                    Ok(None) => match prompt_pending(
+                        session,
+                        branch,
+                        &prompt,
+                        expanded.as_deref(),
+                        supersede,
+                    ) {
                         Ok(pending) => {
                             self.pending = Some(pending);
                             self.finish_pending().await?;
@@ -1611,6 +1630,10 @@ impl Worker {
                         .await;
                     return Ok(());
                 }
+                if let Some(update) = supersede::refused(&pending, &error) {
+                    self.emit(update).await;
+                    return Ok(());
+                }
                 if let After::Delete { session, .. } = pending.after {
                     // An ephemeral chat refuses rebinding once deleted, so a
                     // retry after a lost receipt learns the outcome this way.
@@ -1655,6 +1678,11 @@ impl Worker {
                         if transient_busy(error) =>
                     {
                         "The daemon is busy; retrying the delete…".to_owned()
+                    }
+                    (After::Submit { .. }, TuiError::Runtime(RuntimeError::Remote(error)))
+                        if supersede::replaces(&pending) && transient_busy(error) =>
+                    {
+                        supersede::WAITING.to_owned()
                     }
                     _ => format!("{error}. Command receipt pending; reconnecting."),
                 };
