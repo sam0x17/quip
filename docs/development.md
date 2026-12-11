@@ -776,9 +776,9 @@ Goals that stopped on `NoProgress` before this Quip still need `/goal resume`.
 
 The journal keeps each chat's tool selection: Pi's `--tools`,
 `--exclude-tools`, `--no-tools`, `--no-builtin-tools` and `--no-mcp` intent,
-with its own revision. A chat can be created with one, a fork or clone keeps
-the source chat's own selection but not its ancestors', and the daemon reads a
-chat's selection together with those of its ancestors, which will cap what
+with its own revision. A chat can be created with one, and a fork or clone
+keeps the source chat's own selection but not its ancestors'. A chat's
+selection is read together with those of its ancestors, which will cap what
 the chat may use. No command-line flag sets a selection yet, and tool calls do
 not consult them yet. So that reading a chat's ancestry stays one bounded
 query, a chat may sit at most 17 levels deep, root included, as deep as the
