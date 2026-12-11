@@ -14,7 +14,8 @@ use crate::{
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use quip_types::{
-    DoubleEscapeAction, PiThinkingLevel, QuietStartup, ReasoningLevel, TreeFilterMode, TuiMode,
+    DoubleEscapeAction, PiThinkingLevel, QuietStartup, ReasoningLevel, SessionId, TreeFilterMode,
+    TuiMode,
 };
 use ratatui::text::{Line, Span};
 use std::{
@@ -725,6 +726,19 @@ struct Writes {
     /// What each key showed before its first change not yet saved, which a
     /// failed save restores.
     restore: HashMap<Target, Option<String>>,
+    /// Per model, the chat's level around the levels not yet saved for
+    /// its model, which a failed save restores.
+    chat: HashMap<String, ChatLevel>,
+}
+
+/// The chat's level around the levels `/pi-settings` saves for its model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ChatLevel {
+    session: SessionId,
+    /// The chat's level before the first change not yet saved.
+    before: ReasoningLevel,
+    /// The level the latest change gave the chat.
+    set: ReasoningLevel,
 }
 
 impl Writes {
@@ -753,12 +767,16 @@ pub(super) struct PiSettings {
     writes: Writes,
     /// The layout the TUI mode row switched to, for the event loop.
     layout: Option<TerminalMode>,
+    /// The chat's level a refused save restores, with its model, once the
+    /// chat change in flight has its answer.
+    revert: Option<(String, ChatLevel)>,
 }
 
 impl PiSettings {
-    /// Whether a save is in flight or waiting, which the draw tick polls.
+    /// Whether a save is in flight or waiting, or a refused one waits to
+    /// restore the chat's level, which the draw tick polls.
     pub(super) fn saving(&self) -> bool {
-        self.writes.outstanding().next().is_some()
+        self.writes.outstanding().next().is_some() || self.revert.is_some()
     }
 
     /// The layout to switch the terminal to, once.
@@ -918,6 +936,8 @@ impl App {
     /// Saves a level chosen for a model, or clears it. A level for the
     /// chat's model applies to the chat at once, and clearing it gives the
     /// chat the global default, as Pi's callbacks set the session's level.
+    /// The chat's level before the first such change waits beside the save,
+    /// for a refusal to restore.
     fn change_pi_level(
         &mut self,
         model: String,
@@ -925,7 +945,7 @@ impl App {
         previous: Option<String>,
         actions: &mpsc::Sender<Action>,
     ) {
-        let chat_level = self.models.state().and_then(|state| {
+        let chat = self.models.state().and_then(|state| {
             let chat_model = state
                 .models
                 .iter()
@@ -940,15 +960,54 @@ impl App {
                     .or_else(|| state.thinking_default.clone())
                     .unwrap_or_else(|| ReasoningLevel::High.as_str().to_owned()),
             };
-            PiThinkingLevel::parse(&requested)?.clamp(&chat_model.thinking_levels)
+            let set = PiThinkingLevel::parse(&requested)?.clamp(&chat_model.thinking_levels)?;
+            let before = PiThinkingLevel::parse(&state.display.thinking)
+                .and_then(PiThinkingLevel::reasoning);
+            Some((state.session_id, set, before))
         });
         self.pi_settings
             .writes
-            .change(Target::Level(model), previous, level);
+            .change(Target::Level(model.clone()), previous, level);
         self.start_pi_write();
-        if let Some(chat_level) = chat_level {
-            self.set_chat_thinking_quietly(actions, chat_level);
+        let Some((session, set, before)) = chat else {
+            return;
+        };
+        if self.set_chat_thinking_quietly(actions, set)
+            && let Some(before) = before
+        {
+            self.pi_settings
+                .writes
+                .chat
+                .entry(model)
+                .and_modify(|chat| *chat = ChatLevel { set, ..*chat })
+                .or_insert(ChatLevel {
+                    session,
+                    before,
+                    set,
+                });
         }
+    }
+
+    /// Returns the chat to its level from before a refused level save for
+    /// its model, once no chat change waits for its answer, and only while
+    /// the chat still shows the level that save gave it: a change made
+    /// since stays. Returns whether it settled the return.
+    fn revert_chat_level(&mut self, actions: &mpsc::Sender<Action>) -> bool {
+        if self.pi_settings.revert.is_none() || self.chat_change_pending() {
+            return false;
+        }
+        let Some((model, chat)) = self.pi_settings.revert.take() else {
+            return false;
+        };
+        let unchanged = self.models.state().is_some_and(|state| {
+            state.session_id == chat.session
+                && state.display.model == model
+                && state.display.thinking == chat.set.as_str()
+        });
+        if unchanged && chat.before != chat.set {
+            self.set_chat_thinking_quietly(actions, chat.before);
+        }
+        true
     }
 
     /// Applies a row's new value in this terminal and saves it.
@@ -1081,10 +1140,12 @@ impl App {
         writes.running = Some(Running { write, result });
     }
 
-    /// Takes a finished save, as [`App::pi_write_finished`] describes.
+    /// Takes a finished save, as [`App::pi_write_finished`] describes, and
+    /// restores the chat's level a refused one left waiting.
     pub(super) fn poll_pi_settings(&mut self, actions: &mpsc::Sender<Action>) -> bool {
+        let reverted = self.revert_chat_level(actions);
         let Some(running) = &mut self.pi_settings.writes.running else {
-            return false;
+            return reverted;
         };
         let outcome = match running.result.try_recv() {
             Ok(outcome) => outcome,
@@ -1137,6 +1198,9 @@ impl App {
                     .any(|other| other.target == write.target)
                 {
                     writes.restore.remove(&write.target);
+                    if let Target::Level(model) = &write.target {
+                        writes.chat.remove(model);
+                    }
                 }
                 // The daemon reads these when it answers, so the chat's
                 // model state follows the save.
@@ -1154,6 +1218,12 @@ impl App {
                     .restore
                     .remove(&write.target)
                     .unwrap_or_else(|| writes.saved.get(&write.target).cloned().flatten());
+                let chat = match &write.target {
+                    Target::Level(model) => {
+                        writes.chat.remove(model).map(|chat| (model.clone(), chat))
+                    }
+                    Target::Setting(_) => None,
+                };
                 if let Some(panel) = &mut self.pi_settings.panel {
                     panel.show(&write.target, restore.as_deref());
                 }
@@ -1168,6 +1238,12 @@ impl App {
                         format!("Could not save settings: {}", safe_text(&reason))
                     }
                 };
+                // The chat's level reverts too, now or after the receipt of
+                // the chat change the level made.
+                if chat.is_some() {
+                    self.pi_settings.revert = chat;
+                    self.revert_chat_level(actions);
+                }
             }
         }
         self.start_pi_write();

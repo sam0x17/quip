@@ -357,17 +357,24 @@ impl App {
         }
     }
 
+    /// Whether a change of the chat's model or level, or another request,
+    /// waits for its answer, which a quiet level change does not cut into.
+    pub(super) fn chat_change_pending(&self) -> bool {
+        self.models.saving || self.pending
+    }
+
     /// Sets the chat's level without a status of its own, as Pi's settings
-    /// list applies a level saved for the chat's model. A change already
-    /// waiting for its receipt keeps the chat's level; the saved level
-    /// still applies to the chats that follow it.
+    /// list applies a level saved for the chat's model, and says whether it
+    /// sent the change. A change already waiting for its receipt keeps the
+    /// chat's level; the saved level still applies to the chats that follow
+    /// it.
     pub(super) fn set_chat_thinking_quietly(
         &mut self,
         actions: &mpsc::Sender<Action>,
         level: ReasoningLevel,
-    ) {
-        if self.models.saving || self.pending {
-            return;
+    ) -> bool {
+        if self.chat_change_pending() {
+            return false;
         }
         let status = self.status.clone();
         self.set_chat_model(actions, ChatModelChange::Thinking(level));
@@ -375,6 +382,7 @@ impl App {
             self.status = status;
             self.models.quiet = true;
         }
+        self.models.saving
     }
 
     /// Pi's Ctrl+S in the thinking selector: `setThinkingLevel(level,

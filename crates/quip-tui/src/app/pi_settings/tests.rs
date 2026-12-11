@@ -879,6 +879,84 @@ async fn a_level_for_the_chats_model_applies_to_the_chat() {
     assert_eq!(app.pi_settings.panel.as_ref().unwrap().levels.len(), 1);
 }
 
+/// A refused level for the chat's model returns the chat to the level it
+/// had, quietly, once the chat change the level made has its receipt; a
+/// level another client set since stays.
+#[tokio::test]
+async fn a_refused_level_returns_the_chat_to_its_level() {
+    let refusals = vec![PreferenceRefusal::Changed, PreferenceRefusal::Changed];
+    let (mut app, _, release) = with_host(Saved::default(), true, refusals);
+    let mut state = model_state(&app);
+    chat_model_update(&mut app, &state, None);
+    let (actions, mut messages) = mpsc::channel(8);
+    app.command("/pi-settings", &actions);
+    select(&mut app, Setting::ModelThinking, &actions);
+    press(&mut app, KeyCode::Enter, &actions);
+    let choose_xhigh = |app: &mut App| {
+        press(app, KeyCode::Enter, &actions);
+        press(app, KeyCode::Up, &actions);
+        press(app, KeyCode::Enter, &actions);
+    };
+    choose_xhigh(&mut app);
+    assert_eq!(
+        sent_change(&mut messages),
+        ChatModelChange::Thinking(ReasoningLevel::Xhigh)
+    );
+
+    // The refusal comes before the chat change's receipt, which the
+    // chat's level waits for.
+    release.send(true).unwrap();
+    for _ in 0..200 {
+        app.poll_settings(&actions);
+        if app.pi_settings.writes.running.is_none() {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(app.status, CHANGED_ELSEWHERE);
+    assert!(app.pi_settings.panel.as_ref().unwrap().levels.is_empty());
+    assert!(messages.try_recv().is_err());
+    assert!(app.pi_settings.saving());
+    state.display.thinking = "xhigh".into();
+    chat_model_update(
+        &mut app,
+        &state,
+        Some(ChatModelChange::Thinking(ReasoningLevel::Xhigh)),
+    );
+    assert!(app.poll_settings(&actions));
+    assert_eq!(
+        sent_change(&mut messages),
+        ChatModelChange::Thinking(ReasoningLevel::High)
+    );
+    assert!(!app.pi_settings.saving());
+    state.display.thinking = "high".into();
+    chat_model_update(
+        &mut app,
+        &state,
+        Some(ChatModelChange::Thinking(ReasoningLevel::High)),
+    );
+    assert_eq!(app.status, CHANGED_ELSEWHERE);
+
+    // The receipt comes first, and another client then sets the chat's
+    // level: the refusal leaves that level.
+    choose_xhigh(&mut app);
+    assert_eq!(
+        sent_change(&mut messages),
+        ChatModelChange::Thinking(ReasoningLevel::Xhigh)
+    );
+    state.display.thinking = "xhigh".into();
+    chat_model_update(
+        &mut app,
+        &state,
+        Some(ChatModelChange::Thinking(ReasoningLevel::Xhigh)),
+    );
+    state.display.thinking = "low".into();
+    chat_model_update(&mut app, &state, None);
+    finish_writes(&mut app, &actions).await;
+    assert_eq!(app.status, CHANGED_ELSEWHERE);
+    assert!(messages.try_recv().is_err());
+}
+
 /// Step 1 filters on the label and description and selects the first match;
 /// Escape on step 2 goes back to a fresh step 1.
 #[test]
