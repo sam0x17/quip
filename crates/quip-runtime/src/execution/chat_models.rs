@@ -64,7 +64,7 @@ pub(crate) struct BackendModels {
     /// The profile a managed engine resolves when it next launches. Its
     /// configuration stays at the model's limit, so only the catalog of a
     /// client that finds no daemon reads this.
-    launch_target: Option<CapacityTarget>,
+    pub(super) launch_target: Option<CapacityTarget>,
 }
 
 impl BackendModels {
@@ -129,7 +129,11 @@ impl BackendModels {
         let mut policy =
             CompactionPolicy::for_capacity(self.context_tokens, u64::from(self.output_tokens))
                 .map_err(|error| RuntimeError::State(error.to_string()))?;
-        if let Some(target) = self.capacity_target.as_ref().or(self.launch_target.as_ref()) {
+        if let Some(target) = self
+            .capacity_target
+            .as_ref()
+            .or(self.launch_target.as_ref())
+        {
             policy = receipt_policy(policy, target, state_dir).0;
         }
         let models: Vec<ChatModel> = self
@@ -256,6 +260,21 @@ impl ExecutionConfig {
             custom_system_prompt: self.custom_system_prompt.clone(),
             image_tokens: self.provider.profile().image_tokens.unknown_image_tokens(),
             live,
+            routes: self.engine_routes.clone(),
+        }
+    }
+
+    /// What `GetDisplayProfile` reports for this configuration's capacity.
+    pub(crate) fn display_profile(&self) -> DisplayProfile {
+        DisplayProfile {
+            model: self.provider.profile().model.clone(),
+            thinking: self
+                .request_options
+                .reasoning
+                .map_or("off", ReasoningLevel::as_str)
+                .into(),
+            context_tokens: self.capacity.limit,
+            automatic_compaction: true,
         }
     }
 }
@@ -284,10 +303,14 @@ pub(crate) struct ImportDestination {
     custom_system_prompt: String,
     image_tokens: u64,
     live: Option<Arc<crate::settings::LiveSettings>>,
+    /// A managed engine's routes, whose current generation lowers `policy`,
+    /// the backend's maximum, to the ceiling it launched with.
+    routes: Option<Arc<EngineRoutes>>,
 }
 
 impl ImportDestination {
-    /// A new chat at the daemon's ceiling, with the fixed prompt and tool
+    /// A new chat at the daemon's ceiling, or a managed engine's current
+    /// generation's, with the fixed prompt and tool
     /// costs of a turn starting now. Saved settings are read again, as a
     /// turn reads them, so this can touch the settings file.
     pub(crate) fn target(&self) -> crate::interchange::ImportTarget {
@@ -297,25 +320,16 @@ impl ImportDestination {
             .map_or(self.custom_system_prompt.as_str(), |hot| {
                 hot.custom_system_prompt.as_str()
             });
+        let policy = self.routes.as_ref().map_or(self.policy, |routes| {
+            self.policy
+                .with_ceiling(Some(routes.capacity().capacity.limit))
+                .unwrap_or(self.policy)
+        });
         crate::interchange::ImportTarget::new(
-            self.policy,
+            policy,
             fixed_context_costs(&self.base_system_prompt, &NativeTools::new(), custom),
             self.image_tokens,
         )
-    }
-
-    /// What `GetDisplayProfile` reports for this configuration's capacity.
-    pub(crate) fn display_profile(&self) -> DisplayProfile {
-        DisplayProfile {
-            model: self.provider.profile().model.clone(),
-            thinking: self
-                .request_options
-                .reasoning
-                .map_or("off", ReasoningLevel::as_str)
-                .into(),
-            context_tokens: self.capacity.limit,
-            automatic_compaction: true,
-        }
     }
 }
 
@@ -1136,7 +1150,7 @@ mod tests {
                     job(&mut store);
                 }
             });
-            let journal = JournalHandle(sender, None);
+            let journal = JournalHandle::new(sender);
             let (automatic, pinned) = (session(&journal).await, session(&journal).await);
             // An unmeasured 256 GiB Mac launches at its conservative
             // fallback.
@@ -1159,11 +1173,7 @@ mod tests {
             // chooses half of it.
             let mut preferences = chats.preferences(pinned).await.unwrap();
             chats
-                .apply(
-                    &mut preferences,
-                    ChatModelChange::Context(Some(524_288)),
-                    false,
-                )
+                .apply(&mut preferences, ChatModelChange::Context(Some(524_288)))
                 .unwrap();
             journal
                 .call(move |store| store.set_chat_model_preferences(pinned, preferences, 1))

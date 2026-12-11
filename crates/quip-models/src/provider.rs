@@ -310,12 +310,7 @@ impl OpenAiProvider {
             let status = response.status().as_u16();
             let retry_after = retry_after(&response);
             let bytes = read_diagnostic(&mut response, self.config.read_timeout).await;
-            return Err(self.http_error(
-                status,
-                &bytes,
-                &Redactor::new(&self.config),
-                retry_after,
-            ));
+            return Err(self.http_error(status, &bytes, &Redactor::new(&self.config), retry_after));
         }
         let mut bytes = Vec::new();
         if response

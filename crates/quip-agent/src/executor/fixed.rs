@@ -87,6 +87,7 @@ impl FixedPrompt {
                 reasoning: options.reasoning,
                 sampling: None,
                 max_output_tokens: options.max_output_tokens,
+                ignore_eos: false,
             },
             key,
         }

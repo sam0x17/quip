@@ -679,8 +679,7 @@ mod tests {
             ),
             ..Settings::default()
         };
-        let refused =
-            check_set(&mac, "capacity.allow_partial_offload", Some("true")).unwrap_err();
+        let refused = check_set(&mac, "capacity.allow_partial_offload", Some("true")).unwrap_err();
         assert!(
             refused.to_string().contains("applies to managed llama.cpp"),
             "{refused}"

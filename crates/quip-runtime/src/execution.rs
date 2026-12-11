@@ -190,6 +190,7 @@ impl ExecutionConfig {
             context_tokens,
             output_tokens,
             capacity_target,
+            launch_target: _,
         } = backend;
         let mut config = Self::with_profile(
             endpoint,

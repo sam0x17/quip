@@ -939,8 +939,10 @@ impl Settings {
         }
         let backend =
             BackendModels::external(external, &crate::capacity::host::HostFacts::detect());
-        let mut config = ExecutionConfig::for_backend(endpoint, backend, exec_helper)
-            .map_err(|_| SettingsError::Invalid("execution configuration could not be constructed"))?;
+        let mut config =
+            ExecutionConfig::for_backend(endpoint, backend, exec_helper).map_err(|_| {
+                SettingsError::Invalid("execution configuration could not be constructed")
+            })?;
         config.inference_slots = external.inference_slots;
         config.max_active_runs = external.max_active_runs;
         self.apply_execution_preferences(&mut config, external.replay_thinking);
