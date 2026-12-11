@@ -932,9 +932,13 @@ async fn detached_job_timeout_is_a_known_failure() {
     start_turn(&mut client, &root).await;
     let (mut call, _) = requests.root().await;
     const SLOW: &str = "echo started; sleep 30";
+    // The call must still run when the test sees it start and when the mail
+    // detaches it, each a step with the fixture's bound, so its timeout is
+    // as long as one such bound. The timeout's length is not what the test
+    // checks.
     reply(
         &mut call,
-        &tool("slow", "bash", json!({"command": SLOW, "timeout": 2})),
+        &tool("slow", "bash", json!({"command": SLOW, "timeout": 10})),
     )
     .await;
     let (_, build) = running_bash(&mut client, root.id).await;
@@ -943,6 +947,12 @@ async fn detached_job_timeout_is_a_known_failure() {
     let job = detached(&mut client, &build).await;
     close(&mut client, root.id, call, "It runs.").await;
 
+    // The job cannot exit before its timeout, so the fixture's bound on the
+    // notice starts there.
+    let ends = std::time::UNIX_EPOCH + Duration::from_millis(job.timeout_at);
+    if let Ok(left) = ends.duration_since(std::time::SystemTime::now()) {
+        sleep(left).await;
+    }
     let (call, body) = requests.root().await;
     let (event, text) = job_notice(&mut client, root.id, &body).await;
     assert!(
@@ -955,7 +965,7 @@ async fn detached_job_timeout_is_a_known_failure() {
     );
     assert!(
         text.starts_with(&format!(
-            "Your background command `{SLOW}` (job {}) reached its timeout and was stopped, a failure. Its call's 2-second limit still applied",
+            "Your background command `{SLOW}` (job {}) reached its timeout and was stopped, a failure. Its call's 10-second limit still applied",
             job.id
         )),
         "{text}"
