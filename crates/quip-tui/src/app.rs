@@ -544,6 +544,8 @@ impl App {
             accent: role("accent"),
             error: role("error"),
             warning: role("warning"),
+            custom_label: role("customMessageLabel"),
+            dim: role("dim"),
         });
     }
 

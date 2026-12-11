@@ -2,6 +2,7 @@
 
 mod session;
 mod shell;
+mod skill;
 mod tool;
 
 use crate::markdown::{MarkdownOptions, render_markdown};
@@ -14,6 +15,7 @@ use ratatui::{
     style::{Color, Modifier, Style},
     text::{Line, Span},
 };
+use skill::skill_card;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     io::Write,
@@ -53,6 +55,10 @@ pub(crate) struct TranscriptTheme {
     pub(crate) accent: Style,
     pub(crate) error: Style,
     pub(crate) warning: Style,
+    /// Pi's `customMessageLabel`, for the `[skill]` label.
+    pub(crate) custom_label: Style,
+    /// Pi's `dim`, for the hint after a collapsed card.
+    pub(crate) dim: Style,
 }
 
 impl Default for TranscriptTheme {
@@ -69,6 +75,8 @@ impl Default for TranscriptTheme {
             accent: ACCENT,
             error: ERROR,
             warning: WARNING,
+            custom_label: ACCENT,
+            dim: MUTED,
         }
     }
 }
@@ -78,7 +86,12 @@ enum Kind {
     Plain,
     Markdown,
     Reasoning,
-    Skill,
+    /// Pi's skill card, titled with the skill's name. A `/skill:` command's
+    /// block shows its content as Markdown; a `load_skill` result shows its
+    /// saved body's metadata as plain lines.
+    Skill {
+        markdown: bool,
+    },
     Tool(ToolPreview),
 }
 
@@ -298,6 +311,7 @@ impl Transcript {
             .find(|entry| matches!(entry.kind, EntryKind::User))?
             .sections
             .iter()
+            .filter(|section| !matches!(section.kind, Kind::Skill { .. }))
             .map(|section| section.body.as_str())
             .find(|body| !body.trim().is_empty())
     }
@@ -511,12 +525,30 @@ impl Entry {
         let base = crate::palette::role("text");
         match &self.kind {
             EntryKind::User => {
+                // Pi draws a `/skill:` command's block as a skill card, and
+                // the command's arguments after it as a user message.
+                let mut sections = self.sections.as_slice();
+                if let [
+                    skill @ Section {
+                        kind: Kind::Skill { markdown },
+                        ..
+                    },
+                    rest @ ..,
+                ] = sections
+                {
+                    rows.blank(base);
+                    skill_card(rows, width, skill, *markdown, tools);
+                    if rest.is_empty() {
+                        return;
+                    }
+                    sections = rest;
+                }
                 let style = rows.theme.user;
                 rows.blank(base);
                 let first = rows.pushed;
                 rows.blank(style);
                 rows.mark(first);
-                for section in &self.sections {
+                for section in sections {
                     rows.markdown(&section.body, width, style, true);
                 }
                 rows.blank(style);
@@ -562,25 +594,9 @@ impl Entry {
                             }
                             needs_spacer = true;
                         }
-                        Kind::Skill => {
+                        Kind::Skill { markdown } => {
                             rows.blank(base);
-                            let style = rows.theme.custom;
-                            rows.blank(style);
-                            let mut label = vec![
-                                Span::styled(
-                                    "[skill] ",
-                                    rows.theme.accent.add_modifier(Modifier::BOLD),
-                                ),
-                                Span::raw(section.title.as_str()),
-                            ];
-                            if !tools {
-                                label.push(Span::styled(" (ctrl+o to expand)", MUTED));
-                            }
-                            rows.styled(&label, width, style, true);
-                            if tools {
-                                rows.padded(&section.body, width, style, style, true);
-                            }
-                            rows.blank(style);
+                            skill_card(rows, width, section, *markdown, tools);
                             needs_spacer = true;
                         }
                         Kind::Markdown | Kind::Plain => {
@@ -1144,7 +1160,12 @@ impl Builder {
                         source.byte_length,
                         fragment(&source.sha256)
                     );
-                    self.section(&fragment(name), &body, Kind::Skill, color);
+                    self.section(
+                        &fragment(name),
+                        &body,
+                        Kind::Skill { markdown: false },
+                        color,
+                    );
                 }
             }
         }
@@ -1177,7 +1198,9 @@ fn preview(node: &ConversationNode) -> Entry {
         NodePayload::Message(message) => match message.role {
             Role::User => {
                 kind = EntryKind::User;
-                builder.content(&message.content, true, Color::Reset, false);
+                if !builder.skill_invocation(&message.content) {
+                    builder.content(&message.content, true, Color::Reset, false);
+                }
             }
             Role::Assistant => {
                 kind = EntryKind::Assistant;
