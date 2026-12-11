@@ -1,7 +1,7 @@
 use quip_models::{
-    AssistantPart, CompletionRequest, EndpointConfig, ErrorKind, FinishReason, ImageSource, MemoryRejection,
-    ModelEvent, ModelProvider, OpenAiProvider, ProviderProfile, RequestMessage, StreamLimits,
-    TokenCountExactness, ToolCall, UserContent, catalog::ReasoningLevel,
+    AssistantPart, CompletionRequest, EndpointConfig, ErrorKind, FinishReason, ImageSource,
+    MemoryRejection, ModelEvent, ModelProvider, OpenAiProvider, ProviderProfile, RequestMessage,
+    StreamLimits, TokenCountExactness, ToolCall, UserContent, catalog::ReasoningLevel,
 };
 use quip_types::ToolDefinition;
 use serde_json::{Value, json};
@@ -315,8 +315,8 @@ async fn memory_guard_refusals_keep_their_byte_counts() {
     let error = provider(config).stream(request()).await.unwrap_err();
     assert_eq!(error.kind, ErrorKind::MemoryAdmission);
     assert_eq!(
-        error.memory,
-        Some(MemoryRejection {
+        error.memory.as_deref(),
+        Some(&MemoryRejection {
             aborted: false,
             estimated_bytes: Some(85_886_240_067),
             limit_bytes: Some(84_337_374_973),
@@ -338,8 +338,8 @@ async fn memory_guard_refusals_keep_their_byte_counts() {
     let error = stream.next_event().await.unwrap_err();
     assert_eq!(error.kind, ErrorKind::MemoryAdmission);
     assert_eq!(
-        error.memory,
-        Some(MemoryRejection {
+        error.memory.as_deref(),
+        Some(&MemoryRejection {
             aborted: true,
             estimated_bytes: Some(90_000_000_000),
             limit_bytes: None,

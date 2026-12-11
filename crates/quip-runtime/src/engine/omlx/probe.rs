@@ -138,7 +138,7 @@ impl Oracle for OmlxOracle {
 /// 78.55 GB (dynamic ceiling 80.97 GB - safety margin 2.43 GB)", whose "GB"
 /// are GiB.
 pub(crate) fn guard_rejection(error: &ModelError) -> Option<GuardRejection> {
-    let memory = error.memory?;
+    let memory = *error.memory.as_deref()?;
     let figure = |label: &str| -> Option<u64> {
         let start = error.message.find(label)? + label.len();
         let rest = &error.message[start..];
@@ -180,11 +180,11 @@ mod tests {
              peak (current 57.82 GB + KV+SDPA 22.17 GB) but the prefill limit is 78.55 GB \
              (dynamic ceiling 80.97 GB - safety margin 2.43 GB).",
         );
-        error.memory = Some(MemoryRejection {
+        error.memory = Some(Box::new(MemoryRejection {
             aborted: false,
             estimated_bytes: Some(85_886_240_067),
             limit_bytes: Some(84_337_374_973),
-        });
+        }));
         let rejection = guard_rejection(&error).unwrap();
         assert_eq!(
             rejection,
@@ -214,11 +214,11 @@ mod tests {
             ErrorKind::MemoryAdmission,
             "oMLX memory guard aborted this request mid-prefill",
         );
-        aborted.memory = Some(MemoryRejection {
+        aborted.memory = Some(Box::new(MemoryRejection {
             aborted: true,
             estimated_bytes: Some(90_000_000_000),
             limit_bytes: None,
-        });
+        }));
         assert_eq!(
             guard_rejection(&aborted),
             Some(GuardRejection {

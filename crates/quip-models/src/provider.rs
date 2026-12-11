@@ -954,7 +954,8 @@ fn backend_error(
     let (kind, transient) = classify::backend(status, &body, protocol);
     let memory = (kind == ErrorKind::MemoryAdmission)
         .then(|| memory_rejection(bytes))
-        .flatten();
+        .flatten()
+        .map(Box::new);
     ModelError {
         status,
         transient,

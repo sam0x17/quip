@@ -39,8 +39,9 @@ pub struct ModelError {
     /// at most ten minutes.
     pub retry_after_ms: Option<u64>,
     /// The numbers a backend's memory guard sent with a
-    /// [`ErrorKind::MemoryAdmission`] refusal, when it sent any.
-    pub memory: Option<MemoryRejection>,
+    /// [`ErrorKind::MemoryAdmission`] refusal, when it sent any. Boxed, as
+    /// only a local engine's refusal carries them, to keep every error small.
+    pub memory: Option<Box<MemoryRejection>>,
     /// When a [`ErrorKind::QuotaExhausted`] plan limit ends, in Unix
     /// milliseconds, if the provider said.
     pub resets_at: Option<TimestampMs>,
