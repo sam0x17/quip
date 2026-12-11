@@ -1577,10 +1577,11 @@ typed before its listing arrives keeps its draft, and the status line says
 again in a moment.`
 
 In the terminal, extension commands appear in the `/` menu after built-in
-commands and prompt templates, tagged `[u]` as user-scope extension
-commands, a project extension's included. A command whose name matches a
-built-in, Quip's own such as `/permissions` included, is skipped with the
-warning `Extension command '/NAME' conflicts with built-in interactive
+commands and prompt templates, tagged `[p]` when the extension comes from
+an admitted project folder and `[u]` when it comes from the global settings,
+as the startup listing's `[Extensions]` groups them. A command whose name
+matches a built-in, Quip's own such as `/permissions` included, is skipped
+with the warning `Extension command '/NAME' conflicts with built-in interactive
 command. Skipping in autocomplete.`
 The first extension diagnostic appears in the status line, and the startup listing shows
 them all under `[Extension issues]`. When names collide, an extension command
