@@ -240,6 +240,91 @@ async fn a_worktree_child_whose_directory_returns_resumes_within_one_check() {
 }
 
 #[tokio::test]
+async fn a_child_left_paused_by_a_resumed_root_pauses_when_its_worktree_is_gone() {
+    timeout(Duration::from_secs(10), async {
+        let mut fixture = Fixture::new().await;
+        let root = root_chat(&fixture, fixture.directory.path()).await;
+        let worktree = fixture.directory.path().join("worktree");
+        let child = SessionId::new();
+        let workspace = AgentWorkspace::Worktree {
+            directory: worktree.to_str().unwrap().into(),
+            branch: format!("quip/{child}"),
+            base_commit: "a".repeat(40),
+        };
+        spawned(&fixture, root.id, child, workspace).await;
+        // The root has a turn of its own, which takes no other.
+        let CommandResult::Run(run) = fixture
+            .command(Command::BeginRun {
+                id: RunId::new(),
+                session_id: root.id,
+                branch_id: root.active_branch,
+            })
+            .await
+        else {
+            panic!("expected a run");
+        };
+        fixture.supervisor.schedule_agents().await.unwrap();
+        assert_eq!(
+            agent(&fixture, child).await.paused_by(),
+            Some(PauseCause::Environment)
+        );
+
+        // The user pauses the root, and the worktree comes back: the child
+        // stays paused with the root.
+        fixture
+            .command(Command::RequestRunPause { lease: run.lease() })
+            .await;
+        std::fs::create_dir(&worktree).unwrap();
+        fixture.supervisor.binding_recheck_at = Some(crate::now_ms());
+        fixture.supervisor.schedule_goals().await.unwrap();
+        assert_eq!(
+            agent(&fixture, child).await.paused_by(),
+            Some(PauseCause::Ancestor)
+        );
+        assert_eq!(fixture.supervisor.binding_recheck_at, None);
+
+        // The worktree goes again before the user resumes the root.
+        std::fs::remove_dir(&worktree).unwrap();
+        let CommandResult::Run(paused) = fixture
+            .command(Command::SetRunState {
+                lease: run.lease(),
+                state: RunState::Paused,
+                reason: None,
+            })
+            .await
+        else {
+            panic!("expected the run");
+        };
+        fixture
+            .command(Command::ResumeRun {
+                run_id: paused.id,
+                expected_epoch: paused.epoch,
+            })
+            .await;
+
+        // The scheduler's next look pauses the child for its worktree, its
+        // parent hears the fix again, and the check is armed.
+        fixture.supervisor.schedule_agents().await.unwrap();
+        let repaused = agent(&fixture, child).await;
+        assert_eq!(repaused.state, AgentState::Paused);
+        assert_eq!(repaused.paused_by(), Some(PauseCause::Environment));
+        let reason = format!("working directory missing: {}", worktree.display());
+        assert_eq!(repaused.reason.as_deref(), Some(reason.as_str()));
+        assert_eq!(notices(&fixture, child, root.id).await.len(), 2);
+        assert!(fixture.supervisor.binding_recheck_at.is_some());
+        let listed = fixture
+            .journal
+            .call(|store| store.environment_paused_agents(None, 8))
+            .await
+            .unwrap();
+        assert_eq!(listed, [child]);
+        assert!(fixture.supervisor.active.is_empty());
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn a_root_that_cannot_take_its_wake_is_skipped_and_logged_once_until_its_fix() {
     timeout(Duration::from_secs(10), async {
         let mut fixture = Fixture::new().await;

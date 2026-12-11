@@ -297,6 +297,67 @@ fn an_agent_whose_chat_can_run_again_under_a_paused_root_stays_paused_with_it() 
 }
 
 #[test]
+fn an_agent_left_paused_by_a_resumed_root_pauses_when_its_chat_cannot_run() {
+    let mut fixture = Fixture::new();
+    let (root, branch) = (fixture.root, fixture.branch);
+    let child = fixture.spawn(root);
+    let problem = missing("/tmp");
+    pause(&mut fixture, &child, &problem).unwrap();
+    let lease = fixture.run(root, branch);
+    fixture
+        .store
+        .execute(&CommandRequest::new(Command::RequestRunPause { lease }), 6)
+        .unwrap();
+    let under_root = fixture
+        .store
+        .resume_agent_after_environment(child.id, 7)
+        .unwrap()
+        .unwrap();
+    assert_eq!(under_root.paused_by(), Some(PauseCause::Ancestor));
+
+    // While the root stays paused the child stays paused with it, and its
+    // parent hears nothing new.
+    assert_eq!(pause(&mut fixture, &under_root, &problem), None);
+    assert_eq!(notices(&fixture, child.id, root).len(), 1);
+
+    // Once the root resumes, the child waits for its next claim like a
+    // pending agent: a directory that is gone again pauses it for that, and
+    // its parent hears the fix.
+    run_state(&mut fixture, lease, RunState::Paused);
+    let paused_root = fixture.store.get_run(lease.run_id).unwrap();
+    fixture
+        .store
+        .execute(
+            &CommandRequest::new(Command::ResumeRun {
+                run_id: paused_root.id,
+                expected_epoch: paused_root.epoch,
+            }),
+            10,
+        )
+        .unwrap();
+    assert!(
+        fixture
+            .store
+            .agent_candidates(None, 10)
+            .unwrap()
+            .contains(&child.id)
+    );
+    let paused = pause(&mut fixture, &under_root, &problem).expect("a pause");
+    assert_eq!(paused.paused_by(), Some(PauseCause::Environment));
+    assert_eq!(
+        paused.reason.as_deref(),
+        Some("working directory missing: /tmp")
+    );
+    assert_eq!(
+        fixture.store.environment_paused_agents(None, 10).unwrap(),
+        [child.id]
+    );
+    let sent = notices(&fixture, child.id, root);
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    assert_eq!(sent[1].0, PAUSED);
+}
+
+#[test]
 fn mail_to_an_agent_paused_for_its_environment_waits_for_its_resume() {
     let mut fixture = Fixture::new();
     let root = fixture.root;

@@ -78,13 +78,15 @@ impl Store {
     /// Pause the agent `id` because its chat cannot run: `problem`. A
     /// pending, waiting or running agent whose turn is not executing pauses
     /// with [`PauseCause::Environment`], which never lowers a pause by the
-    /// user or its parent, and its parent gets status mail that names the
-    /// problem, its fix, and that the agent resumes on its own after it. An
-    /// agent already paused for this reason takes a problem that changed,
-    /// with a new notice; the same problem again changes nothing. Returns the
-    /// agent when it changed, and `None` when nothing applied: it changed
-    /// since it was read at `expected_revision`, it is paused for another
-    /// reason or finished, or its turn executes.
+    /// user or its parent, and so does one paused only because a chat above
+    /// it was paused, once that chat's pause has ended. Its parent gets
+    /// status mail that names the problem, its fix, and that the agent
+    /// resumes on its own after it. An agent already paused for this reason
+    /// takes a problem that changed, with a new notice; the same problem
+    /// again changes nothing. Returns the agent when it changed, and `None`
+    /// when nothing applied: it changed since it was read at
+    /// `expected_revision`, it is paused for another reason, or with a chat
+    /// above it that is still paused, or finished, or its turn executes.
     pub fn pause_agent_for_environment(
         &mut self,
         id: AgentId,
@@ -159,6 +161,9 @@ fn pause(
     let reason = problem.reason();
     let pausable = match agent.paused_by() {
         Some(PauseCause::Environment) => agent.reason.as_deref() != Some(reason.as_str()),
+        // Paused only for a chat above it whose pause has ended, it waits
+        // for its next claim like a pending agent.
+        Some(PauseCause::Ancestor) => answers::paused_ancestor(c, id)?.is_none(),
         Some(_) => false,
         None => matches!(
             agent.state,
