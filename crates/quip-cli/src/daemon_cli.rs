@@ -116,14 +116,47 @@ pub async fn run(paths: RuntimePaths, action: DaemonAction) -> Result<()> {
                     CredentialMode::Service,
                 )?;
             }
+            // Settings this build reads may hold a table the build a
+            // rollback restores refuses.
+            let rollback_notice = matches!(action, DaemonAction::Rollback)
+                .then(|| load_settings(&paths).ok()?.1)
+                .flatten()
+                .and_then(|snapshot| rollback_notice(&snapshot.settings));
             let home = std::env::var_os("HOME")
                 .map(PathBuf::from)
                 .ok_or("HOME is unset; per-user service commands need the user's home directory")?;
             let spec = ServiceSpec::for_current_user(paths, std::env::current_exe()?, home)?;
             let manager = ServiceManager::new(spec, Arc::new(SystemCommandRunner))?;
-            service_action(&manager, action).await
+            service_action(&manager, action).await?;
+            if let Some(notice) = rollback_notice {
+                eprintln!("quip: {notice}");
+            }
+            Ok(())
         }
     }
+}
+
+/// What a rollback should say about saved settings that a build from before
+/// them refuses: a `[capacity]` table, which is written only when a value
+/// differs from its default, with the commands that remove it.
+fn rollback_notice(settings: &Settings) -> Option<String> {
+    let capacity = settings.capacity;
+    let mut commands = Vec::new();
+    if !capacity.auto_probe.is_prompt() {
+        commands.push("`quip settings set capacity.auto_probe prompt`");
+    }
+    if capacity.allow_partial_offload {
+        commands.push("`quip settings set capacity.allow_partial_offload false`");
+    }
+    if commands.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "settings.toml has a [capacity] table, which builds from before the table refuse to \
+         read. If the restored registration runs such a build, its daemon will not start until \
+         the table is gone; running {} removes it.",
+        commands.join(" and ")
+    ))
 }
 
 pub(crate) async fn service_action(manager: &ServiceManager, action: DaemonAction) -> Result<()> {
@@ -319,6 +352,28 @@ mod tests {
         assert_eq!(external.model, "saved-model");
         assert_eq!(external.context_tokens, 65_536);
         assert_eq!(external.output_tokens, 8_192);
+    }
+
+    /// A rollback names the `[capacity]` keys a build from before the table
+    /// refuses, and the commands that remove the table; at the defaults
+    /// the table is not written and nothing is said.
+    #[test]
+    fn a_rollback_names_the_capacity_table_older_builds_refuse() {
+        let mut settings = Settings::default();
+        assert_eq!(rollback_notice(&settings), None);
+        settings.capacity.auto_probe = quip_types::AutoProbe::Idle;
+        assert_eq!(
+            rollback_notice(&settings).unwrap(),
+            "settings.toml has a [capacity] table, which builds from before the table refuse \
+             to read. If the restored registration runs such a build, its daemon will not \
+             start until the table is gone; running `quip settings set capacity.auto_probe \
+             prompt` removes it."
+        );
+        settings.capacity.allow_partial_offload = true;
+        assert!(rollback_notice(&settings).unwrap().ends_with(
+            "running `quip settings set capacity.auto_probe prompt` and `quip settings set \
+             capacity.allow_partial_offload false` removes it."
+        ));
     }
 
     #[test]
