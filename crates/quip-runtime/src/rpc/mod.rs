@@ -31,7 +31,7 @@ mod test_daemon;
 use crate::{
     Client, EnvironmentStore, RuntimeError, RuntimePaths, SessionCreation,
     chat_setup::{self, PreparedSetup},
-    turn::{self, SessionSelection},
+    turn,
 };
 use commands::Data;
 use hydrate::Hydrator;
@@ -370,21 +370,17 @@ async fn start(
             }
             (session, None)
         }
+        // Pi's `--continue` starts a new session in a directory without
+        // one; this start fails instead, as print mode's does.
         RpcSelection::Continue => {
-            let (session, _) = turn::select_session(
-                control,
-                paths,
-                SessionSelection::Continue { cwd },
-                &PreparedSetup::default(),
-                true,
-            )
-            .await
-            .map_err(|error| match error {
-                RuntimeError::State(message) if message.starts_with("no previous chat") => {
-                    RpcStartError::NotFound(message)
-                }
-                error => daemon_error(error).into(),
-            })?;
+            let session = turn::newest_chat(control, &cwd)
+                .await
+                .map_err(daemon_error)?
+                .ok_or_else(|| {
+                    RpcStartError::NotFound(
+                        "no previous chat exists for this working directory".into(),
+                    )
+                })?;
             (session, None)
         }
     };
