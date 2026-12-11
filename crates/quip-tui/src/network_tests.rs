@@ -3972,6 +3972,10 @@ struct DirectoryDaemon {
     /// What an environment refresh's receipt reports.
     live_run: bool,
     descendants: Vec<SessionId>,
+    /// Chats' saved tool selections; the others have none.
+    tools: Vec<(SessionId, ToolFlags)>,
+    /// The refusal the next tool selection read gets.
+    tools_refusal: Option<ProtocolError>,
 }
 
 type SharedDaemon = std::sync::Arc<std::sync::Mutex<DirectoryDaemon>>;
@@ -4030,6 +4034,26 @@ impl DirectoryDaemon {
             ClientAction::ReadBranch { .. } => Ok(ServerResult::Nodes(Vec::new())),
             ClientAction::GetActiveRun { .. } => Ok(ServerResult::ActiveRun(None)),
             ClientAction::GetQueuedInputs { .. } => Ok(ServerResult::QueuedInputs(Vec::new())),
+            ClientAction::GetChatTools { session_id } => {
+                if let Some(refusal) = self.tools_refusal.take() {
+                    return Err(refusal);
+                }
+                chat(&self.chats, *session_id).ok_or_else(missing)?;
+                let flags = self
+                    .tools
+                    .iter()
+                    .find(|(id, _)| id == session_id)
+                    .map(|(_, flags)| flags.clone())
+                    .unwrap_or_default();
+                Ok(ServerResult::ChatTools(ChatToolsState {
+                    session_id: *session_id,
+                    record: ToolFlagRecord {
+                        revision: u64::from(!flags.is_default()),
+                        flags,
+                    },
+                    ancestors: Vec::new(),
+                }))
+            }
             ClientAction::SessionEnvironment(command) => {
                 if let Some(refusal) = self.refusals.pop_front() {
                     return Err(refusal);
@@ -4590,6 +4614,7 @@ async fn forking_a_chat_with_nothing_to_copy_creates_an_empty_chat_with_its_name
                 cwd,
                 name,
                 environment: Some(created),
+                tools: None,
                 ..
             },
         ] = &commands[..]
@@ -4605,6 +4630,78 @@ async fn forking_a_chat_with_nothing_to_copy_creates_an_empty_chat_with_its_name
             [format!("Forked into new session {id} in {}", case.here)]
         );
         assert_eq!(case.snapshots(), 1);
+    })
+    .await
+    .unwrap();
+}
+
+/// A chat with nothing to fork is replaced by a new chat with its own tool
+/// selection, as a fork copies it, so it never comes back with every tool.
+/// If the selection cannot be read, no chat is made.
+#[tokio::test]
+async fn an_empty_chat_replaced_in_another_directory_keeps_its_tool_selection() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let nothing_to_clone = || {
+            ProtocolError::new(
+                ErrorCode::InvalidRequest,
+                "invalid operation: nothing to clone yet",
+            )
+        };
+        let selection = ToolFlags {
+            tools: Some(vec!["read".into()]),
+            exclude: vec!["mcp__*".into()],
+            ..ToolFlags::default()
+        };
+        let mut case = directory_case(false).await;
+        {
+            let mut daemon = case.daemon.lock().unwrap();
+            daemon.tools.push((case.gone.id, selection.clone()));
+            daemon.refusals.push_back(nothing_to_clone());
+        }
+        let updates = case.answer(DirectoryChoice::Fork).await;
+        let seen = drain_seen(&mut case.seen);
+        assert!(seen.iter().any(|action| matches!(action,
+            ClientAction::GetChatTools { session_id } if *session_id == case.gone.id)));
+        let commands: Vec<Command> = seen
+            .into_iter()
+            .filter_map(|action| match action {
+                ClientAction::Execute(command) => Some(command.command),
+                _ => None,
+            })
+            .collect();
+        let [
+            Command::ForkSession { .. },
+            Command::CreateSession {
+                id,
+                name,
+                tools: Some(tools),
+                ..
+            },
+        ] = &commands[..]
+        else {
+            panic!("expected a fork, then a new chat with the selection: {commands:?}");
+        };
+        assert_eq!(tools, &selection);
+        assert_eq!(name, "old work");
+        assert_eq!(shown(&updates).unwrap().id, *id);
+        assert_eq!(case.snapshots(), 1);
+
+        let mut case = directory_case(false).await;
+        {
+            let mut daemon = case.daemon.lock().unwrap();
+            daemon.tools.push((case.gone.id, selection.clone()));
+            daemon.refusals.push_back(nothing_to_clone());
+            daemon.tools_refusal = Some(ProtocolError::new(ErrorCode::Internal, "storage failed"));
+        }
+        let updates = case.answer(DirectoryChoice::Fork).await;
+        assert!(shown(&updates).is_none());
+        assert!(updates.iter().any(|update| matches!(update,
+            Update::DirectoryFailed { message, startup: false }
+                if message.contains("storage failed"))));
+        let created = drain_seen(&mut case.seen).into_iter().any(|action| matches!(action,
+            ClientAction::Execute(command) if matches!(command.command, Command::CreateSession { .. })));
+        assert!(!created, "no chat is made without the selection");
+        assert_eq!(case.snapshots(), 0, "the unused snapshot is gone");
     })
     .await
     .unwrap();

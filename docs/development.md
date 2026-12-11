@@ -789,8 +789,12 @@ Goals that stopped on `NoProgress` before this Quip still need `/goal resume`.
 The journal keeps each chat's tool selection: the intent of `--tools`,
 `--exclude-tools`, `--no-tools`, `--no-builtin-tools` and `--no-mcp`, with
 its own revision. A chat can be created with one, and a fork or clone
-keeps the source chat's own selection but not its ancestors'. No chat flag
-sets a selection yet; `quip session tools` shows, replaces and clears one:
+keeps the source chat's own selection but not its ancestors', as does the
+empty chat the terminal client makes for a chat whose directory is gone and
+that has nothing to fork (see
+[Skills and captured environments](#skills-and-captured-environments)). No
+chat flag sets a selection yet; `quip session tools` shows, replaces and
+clears one:
 
 ```sh
 quip session tools CHAT_ID                          # The selection as JSON
@@ -3875,7 +3879,9 @@ only when it switches to or imports a session.
 - Fork captures this terminal's environment and copies the chat's active path
   into a new chat in CWD bound to it, so it also works for an imported chat
   that was never bound. A chat with nothing to copy becomes a new empty chat
-  with its name. In a chat the status is `Forked into new session ID in CWD`.
+  with its name and, as a fork, its own saved tool selection; if that
+  selection cannot be read, no chat is made. In a chat the status is
+  `Forked into new session ID in CWD`.
   Pi copies every branch of the session file; Quip copies the active path, as
   `/clone` does, and the other branches stay in the original chat.
 - Cancel exits 0 at launch and leaves nothing on the screen. In a chat it

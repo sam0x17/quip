@@ -492,6 +492,27 @@ impl Worker {
                 })))
             }
             StepKind::Empty { snapshot } => {
+                // The new chat keeps the chat's own tool selection, as a fork
+                // would; without it the chat would come back with every tool.
+                let tools = match self
+                    .durable(ClientAction::GetChatTools {
+                        session_id: source.id,
+                    })
+                    .await
+                {
+                    Ok(ServerResult::ChatTools(state)) if state.session_id == source.id => {
+                        Some(state.record.flags).filter(|flags| !flags.is_default())
+                    }
+                    result => {
+                        let message = match result {
+                            Err(error) => error.to_string(),
+                            Ok(_) => "unexpected tool selection response".into(),
+                        };
+                        self.discard_snapshot(snapshot);
+                        self.directory_failed(&step.question, message).await;
+                        return Ok(());
+                    }
+                };
                 ClientAction::Execute(Box::new(CommandRequest::new(Command::CreateSession {
                     id: SessionId::new(),
                     branch_id: BranchId::new(),
@@ -499,7 +520,7 @@ impl Worker {
                     cwd: fallback,
                     name: source.name.clone(),
                     environment: Some(snapshot),
-                    tools: None,
+                    tools,
                 })))
             }
         };
