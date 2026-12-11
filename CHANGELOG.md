@@ -66,7 +66,9 @@ journal format or the library APIs.
   names the commands that remove it.
 - `quip --version` and doctor's `version` check name the source commit, as in
   `quip 0.1.0 (7a1ba8403e19)`. A build from crates.io has no Git checkout and
-  says `unknown` unless the packager sets `QUIP_BUILD_COMMIT`.
+  says `unknown` unless the packager sets `QUIP_BUILD_COMMIT`. The update
+  check accepts a new release that prints either this form or the bare
+  `quip 0.1.0`.
 - Doctor's `engine` check reads the `inference-engine` intent file with the
   daemon's own parser: an engine `quip engine stop` left stopped is a warning
   that names `quip engine start`, and a file the daemon would refuse fails

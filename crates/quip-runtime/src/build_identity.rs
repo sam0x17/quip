@@ -60,7 +60,9 @@ impl BuildIdentity {
     }
 
     /// `<version> (<commit>)`, which `quip --version` prints after the
-    /// program name.
+    /// program name. A crates.io install's update check accepts a new build
+    /// only when it prints `quip <version>` or this form, so a later
+    /// release must keep it.
     pub fn version_text(&self) -> String {
         format!("{} ({})", self.version, self.short_commit())
     }
