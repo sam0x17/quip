@@ -332,6 +332,51 @@ fn llama_cpp_puts_every_slot_on_the_planned_gpu() {
 }
 
 #[test]
+fn llama_cpp_puts_every_slot_of_any_split_of_up_to_four_gpus_where_the_shares_do() {
+    // Every split of the 42 slots among 2, 3 or 4 GPUs with at least one
+    // slot each, not only the planned ones.
+    fn splits(gpus: usize, slots: u32) -> Vec<Vec<u32>> {
+        if gpus == 1 {
+            return vec![vec![slots]];
+        }
+        (1..=slots - (gpus as u32 - 1))
+            .flat_map(|first| {
+                splits(gpus - 1, slots - first)
+                    .into_iter()
+                    .map(move |mut rest| {
+                        rest.insert(0, first);
+                        rest
+                    })
+            })
+            .collect()
+    }
+    for gpus_used in 2..=4 {
+        let devices = gpus(&vec![RTX_4090; gpus_used]);
+        let planner = Planner::new(
+            &devices,
+            layout("Q3_K_M"),
+            PROJECTOR,
+            &QWEN4_B13085_OVERHEAD,
+            PipelineMode::On,
+        );
+        let all = splits(gpus_used, 42);
+        // C(41, n - 1) splits.
+        assert_eq!(all.len(), [41, 820, 10_660][gpus_used - 2]);
+        for counts in all {
+            for (device, share) in planner.shares(&counts, None).iter().enumerate() {
+                for slot in share.slots.clone() {
+                    assert_eq!(
+                        llama_device(&counts, slot),
+                        device,
+                        "slot {slot} of {counts:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn without_room_for_32_768_tokens_the_counts_follow_the_memory() {
     let small = plan("Q3_K_M", &[8_192, 8_192], PipelineMode::On);
     assert_eq!(small.static_ceiling, None);
