@@ -1555,3 +1555,124 @@ fn html_renders_markdown_system_prompts_and_tools() {
     assert!(!page.contains(&chat.id.to_string()));
     assert!(!page.contains("Updated:"));
 }
+
+#[test]
+fn html_shows_a_skill_command_as_pis_skill_card_and_its_arguments_as_the_message() {
+    let mut source = journal();
+    let chat = create(&mut source.store, "Skills", EnvironmentId::new());
+    let block = |name: &str, body: &str| {
+        format!(
+            "<skill name=\"{name}\" location=\"/skills/{name}/SKILL.md\">\nReferences are relative to /skills/{name}.\n\n{body}\n</skill>"
+        )
+    };
+    let image = source.blobs.put(PNG, "image/png", 1024).unwrap();
+    append(
+        &mut source.store,
+        chat.id,
+        message(
+            Role::User,
+            vec![ContentBlock::text(format!(
+                "{}\n\n  fix the **docs**\n",
+                block("fixture", "Use *care*.")
+            ))],
+        ),
+    );
+    append(
+        &mut source.store,
+        chat.id,
+        message(Role::Assistant, vec![ContentBlock::text("Done.")]),
+    );
+    // A name is escaped, and an image after a block without arguments still
+    // gets the user's message.
+    append(
+        &mut source.store,
+        chat.id,
+        message(
+            Role::User,
+            vec![
+                ContentBlock::text(block("<b>x</b>", "Plain.")),
+                ContentBlock::Image {
+                    source: image.clone(),
+                },
+            ],
+        ),
+    );
+    // A message saved as a text blob is read back whole.
+    let long = block("long", &"word ".repeat(60 * 1024));
+    let long = format!("{long}\n\nafter the long skill");
+    let saved = source
+        .blobs
+        .put(long.as_bytes(), "text/plain", 1024 * 1024)
+        .unwrap();
+    append(
+        &mut source.store,
+        chat.id,
+        message(
+            Role::User,
+            vec![ContentBlock::TextBlob {
+                source: saved,
+                preview: long[..1024].into(),
+                kind: TextBlobKind::Text,
+            }],
+        ),
+    );
+    // Text that only resembles a block stays an ordinary message.
+    append(
+        &mut source.store,
+        chat.id,
+        message(
+            Role::User,
+            vec![ContentBlock::text(format!(
+                "{}\nafter",
+                block("near", "Miss.")
+            ))],
+        ),
+    );
+    let page = html(&source, chat.id);
+    let body = transcript(&page);
+    let card = |name: &str| {
+        format!(
+            "<details class=\"skill-invocation\"><summary><span class=\"skill-invocation-label\">[skill]</span> {name}</summary><div class=\"skill-invocation-content\">"
+        )
+    };
+    in_order(
+        body,
+        &[
+            "<div class=\"skill-user-entry\" id=\"e-",
+            "<div class=\"message-timestamp\">",
+            &card("fixture"),
+            "<div class=\"markdown-content\"><p>References are relative to /skills/fixture.</p><p>Use <em>care</em>.</p></div>",
+            "</div></details><div class=\"user-message\"><div class=\"assistant-text\"><div class=\"markdown-content\"><p>fix the <strong>docs</strong></p></div></div></div></div>",
+            "Done.",
+            &card("&lt;b&gt;x&lt;/b&gt;"),
+            "<p>Plain.</p></div></div></details><div class=\"user-message\">",
+            "data:image/png;base64,",
+            &card("long"),
+            "word word",
+            "</details><div class=\"user-message\"><div class=\"assistant-text\"><div class=\"markdown-content\"><p>after the long skill</p>",
+            "<div class=\"user-message\" id=\"e-",
+            "&lt;skill name=&quot;near&quot;",
+        ],
+    );
+    assert_eq!(body.matches("class=\"skill-user-entry\"").count(), 3);
+    assert!(!body.contains("&lt;skill name=&quot;fixture"));
+    assert!(!body.contains("&lt;/skill&gt;\n\nafter the long"));
+    // The tree names the skill and the arguments, as Pi's does, and links
+    // each to its entry.
+    for expected in [
+        "<span class=\"tree-role-skill\">skill:</span> fixture \u{b7} <span class=\"tree-role-user\">user:</span> fix the **docs**</span></a>",
+        "<span class=\"tree-role-skill\">skill:</span> &lt;b&gt;x&lt;/b&gt;</span></a>",
+        "<span class=\"tree-role-skill\">skill:</span> long</span></a>",
+        "<span class=\"tree-role-user\">user:</span> &lt;skill name=&quot;near&quot;",
+    ] {
+        assert!(page.contains(expected), "missing {expected}");
+    }
+    assert!(page.contains(".tree-role-skill { color: var(--customMessageLabel); }"));
+    for link in page.split("href=\"#").skip(1) {
+        let anchor = &link[..link.find('"').unwrap()];
+        assert!(
+            body.contains(&format!("id=\"{anchor}\"")),
+            "{anchor} has no target"
+        );
+    }
+}
