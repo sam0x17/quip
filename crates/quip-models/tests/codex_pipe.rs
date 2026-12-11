@@ -13,7 +13,7 @@ use quip_models::{
     AssistantPart, BlockKind, CompletionRequest, ErrorKind, FinishReason, ModelError, ModelEvent,
     ModelProvider, RequestMessage, ToolCall,
     wire::codex_pipe::{
-        CHUNK_BYTES, CodexPipe, CodexPipeProvider, CodexPipeSettings, CodexPipeStream,
+        CHUNK_BYTES, CodexPipe, CodexPipeProvider, CodexPipeSettings, CodexPipeStream, ECHO_WAIT,
         INJECT_ENVELOPE_BYTES, ITEM_TOO_LARGE, PURITY, PureCatalog, SETTLE, foreign_name,
     },
 };
@@ -709,6 +709,58 @@ async fn an_mcp_server_starting_for_the_thread_fails_before_the_turn() {
     no_violations(&record);
     assert!(frames(&record, "turn/start").is_empty());
     assert!(record["requests"].as_array().unwrap().is_empty());
+}
+
+/// An MCP server whose status arrives after the inject answer, but before
+/// the echoes of the injected history, still fails the step before the
+/// turn: the step waits for the echoes.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_mcp_server_starting_before_the_echoes_fails_before_the_turn() {
+    let mut fake = Fake::start("mcp_startup_late");
+    let provider = fake.provider(fake.settings(PROVIDER));
+    let error = provider.stream(hello()).await.unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Refused);
+    assert_eq!(error.provider_code.as_deref(), Some(PURITY));
+    assert!(error.message.contains("MCP server"), "{}", error.message);
+    let record = fake.released(1).await;
+    no_violations(&record);
+    assert!(frames(&record, "turn/start").is_empty());
+    assert!(record["requests"].as_array().unwrap().is_empty());
+}
+
+/// The limit of the pre-flight check: a server whose status arrives only
+/// after `turn/start` fails the step as impure once the request has gone
+/// out (CP §12.1's retry with the server disabled is milestone C2's).
+#[tokio::test(flavor = "multi_thread")]
+async fn an_mcp_server_starting_after_the_turn_fails_the_step_after_its_request() {
+    let mut fake = Fake::start("mcp_startup_after_turn");
+    let provider = fake.provider(fake.settings(PROVIDER));
+    let mut stream = provider.stream(hello()).await.unwrap();
+    let (_, error) = drain(&mut stream).await;
+    let error = error.expect("the step failed");
+    assert_eq!(error.provider_code.as_deref(), Some(PURITY));
+    assert!(stream.result().is_none());
+    let record = fake.released(1).await;
+    no_violations(&record);
+    assert_eq!(len(&record, "requests"), 1);
+}
+
+/// Without the echoes, the thread can't be shown to hold what Quip
+/// injected: the step fails as impure once [`ECHO_WAIT`] runs out, and no
+/// turn starts (CP §8.2, §12.4).
+#[tokio::test(flavor = "multi_thread")]
+async fn missing_echoes_fail_the_step_before_the_turn() {
+    let mut fake = Fake::start("no_echoes");
+    let provider = fake.provider(fake.settings(PROVIDER));
+    let started = Instant::now();
+    let error = provider.stream(hello()).await.unwrap_err();
+    assert!(started.elapsed() >= ECHO_WAIT, "{:?}", started.elapsed());
+    assert_eq!(error.kind, ErrorKind::Refused);
+    assert_eq!(error.provider_code.as_deref(), Some(PURITY));
+    assert!(error.message.contains("echo"), "{}", error.message);
+    let record = fake.released(1).await;
+    no_violations(&record);
+    assert!(frames(&record, "turn/start").is_empty());
 }
 
 /// The fake counts a call to a tool of Codex's own as executed by Codex,

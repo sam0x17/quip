@@ -9,7 +9,8 @@
 //! feature that adds content or runs anything, the pure catalog
 //! ([`PureCatalog`]), no execution environment and a neutral working
 //! directory. The history goes in as raw Responses items, in
-//! `thread/inject_items` frames of at most 8 MiB; then `turn/start` with
+//! `thread/inject_items` frames of at most 8 MiB; once Codex has echoed it,
+//! with no MCP server starting for the thread meanwhile, `turn/start` with
 //! empty input makes Codex send exactly one request. The response streams
 //! back as `ModelEvent`s, mapped by the direct path's Responses mapper, and
 //! the model's tool calls return to Quip's loop: their `item/tool/call`
@@ -34,7 +35,7 @@ pub use project::{
     chunk, history_name, limits_for, measure, project,
 };
 pub use provider::{
-    BUILT_IN_PROVIDERS, CodexPipe, CodexPipeProvider, CodexPipeSettings, Expected,
+    BUILT_IN_PROVIDERS, CodexPipe, CodexPipeProvider, CodexPipeSettings, ECHO_WAIT, Expected,
     GLOBAL_INSTRUCTIONS, check_started,
 };
 pub use quip_codex_pipe::ServiceTier;

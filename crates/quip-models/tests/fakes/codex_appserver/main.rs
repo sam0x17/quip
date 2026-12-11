@@ -51,6 +51,7 @@ use std::{
     os::unix::{ffi::OsStrExt, fs::PermissionsExt},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard},
+    time::Duration,
 };
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
@@ -285,6 +286,13 @@ struct Thread {
     responses: u32,
 }
 
+/// Notifications to a thread's subscribers after a delay, in order.
+struct Later {
+    delay: Duration,
+    thread_id: String,
+    notifications: Vec<(&'static str, Value)>,
+}
+
 struct State {
     scenario: Scenario,
     home: PathBuf,
@@ -295,6 +303,9 @@ struct State {
     next_request: i64,
     next_item: u64,
     record: Map<String, Value>,
+    /// Delayed notifications the connection's task sends once the current
+    /// frame is handled.
+    later: Vec<Later>,
 }
 
 impl State {
@@ -325,6 +336,7 @@ impl State {
             next_request: 0,
             next_item: 0,
             record,
+            later: Vec::new(),
         }
     }
 
@@ -450,10 +462,23 @@ async fn serve(stream: UnixStream, state: Arc<Mutex<State>>) {
         let Message::Text(text) = message else {
             continue;
         };
-        let mut state = lock(&state);
-        match serde_json::from_str::<Value>(text.as_str()) {
-            Ok(frame) => handle(&mut state, index, frame, text.len()),
-            Err(_) => state.violation("a frame that isn't JSON"),
+        let later = {
+            let mut state = lock(&state);
+            match serde_json::from_str::<Value>(text.as_str()) {
+                Ok(frame) => handle(&mut state, index, frame, text.len()),
+                Err(_) => state.violation("a frame that isn't JSON"),
+            }
+            std::mem::take(&mut state.later)
+        };
+        for later in later {
+            let state = Arc::clone(&state);
+            tokio::spawn(async move {
+                tokio::time::sleep(later.delay).await;
+                let state = lock(&state);
+                for (method, params) in later.notifications {
+                    state.notify_thread(&later.thread_id, method, params);
+                }
+            });
         }
     }
     // A disconnect unsubscribes the client everywhere. An idle thread then
@@ -894,12 +919,34 @@ fn inject(state: &mut State, client: usize, id: &Value, params: &Value, bytes: u
     }
     thread.history.extend(items.iter().cloned());
     echoes.extend(items);
-    for item in echoes {
-        state.notify_thread(
-            &thread_id,
-            "rawResponseItem/completed",
-            json!({"turnId": ECHO_TURN, "item": item}),
-        );
+    let echoes: Vec<(&'static str, Value)> = echoes
+        .into_iter()
+        .map(|item| {
+            (
+                "rawResponseItem/completed",
+                json!({"turnId": ECHO_TURN, "item": item}),
+            )
+        })
+        .collect();
+    match state.scenario {
+        Scenario::NoEchoes => {}
+        Scenario::McpStartupLate => {
+            let mut notifications = vec![(
+                "mcpServer/startupStatus/updated",
+                json!({"name": "late", "status": "starting"}),
+            )];
+            notifications.extend(echoes);
+            state.later.push(Later {
+                delay: Duration::from_millis(300),
+                thread_id,
+                notifications,
+            });
+        }
+        _ => {
+            for (method, params) in echoes {
+                state.notify_thread(&thread_id, method, params);
+            }
+        }
     }
 }
 
@@ -938,6 +985,13 @@ fn turn_start(state: &mut State, client: usize, id: &Value, params: &Value) {
     let turn = json!({"id": turn_id, "items": [], "status": "inProgress", "error": null});
     state.reply(client, id, json!({ "turn": turn }));
     state.notify_thread(&thread_id, "turn/started", json!({ "turn": turn }));
+    if state.scenario == Scenario::McpStartupAfterTurn {
+        state.notify_thread(
+            &thread_id,
+            "mcpServer/startupStatus/updated",
+            json!({"name": "late", "status": "starting"}),
+        );
+    }
     sample(state, &thread_id);
 }
 

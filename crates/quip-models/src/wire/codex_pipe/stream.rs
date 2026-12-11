@@ -769,7 +769,7 @@ pub(crate) fn purity(what: &str) -> ModelError {
     }
 }
 
-fn closed(started: bool) -> ModelError {
+pub(crate) fn closed(started: bool) -> ModelError {
     ModelError::transient(
         if started {
             ErrorKind::UncertainResponse

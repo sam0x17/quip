@@ -20,13 +20,16 @@ use crate::{
 };
 use quip_codex_pipe::{
     ConnectOptions, Connection, Error as PipeError, ServiceTier, ThreadConfig, ThreadEvent,
-    ThreadNotification, ThreadStart, ThreadStarted, daemon_text, socket::TrustedSocket,
+    ThreadEvents, ThreadNotification, ThreadStart, ThreadStarted, daemon_text,
+    socket::TrustedSocket,
 };
+use serde_json::Value;
 use std::{
     collections::VecDeque,
     fmt,
     path::{Path, PathBuf},
     sync::Arc,
+    time::Duration,
 };
 
 /// Codex 0.175's built-in provider ids. Codex refuses per-thread overrides
@@ -44,6 +47,10 @@ pub const BUILT_IN_PROVIDERS: [&str; 6] = [
 /// The instruction files a pipe thread may load: the global AGENTS.md
 /// under `CODEX_HOME`, which Codex sends unconditionally (CP §9.3).
 pub const GLOBAL_INSTRUCTIONS: [&str; 2] = ["AGENTS.md", "AGENTS.override.md"];
+
+/// How long the pre-flight echoes may take after the last inject answer
+/// (CP §8.2).
+pub const ECHO_WAIT: Duration = Duration::from_secs(5);
 
 /// The connection to one `CODEX_HOME`'s daemon, shared by every provider
 /// for that home. It opens on first use and is opened again after it
@@ -299,7 +306,8 @@ impl CodexPipeProvider {
 
     /// Runs one step (CP §4.5): `thread/start` with Quip's prompt and tools
     /// and the overrides, the checks on its answer, the history injected in
-    /// frames of at most 8 MiB, then `turn/start` with empty input. The
+    /// frames of at most 8 MiB, the wait, at most [`ECHO_WAIT`], for the echo
+    /// of the last injected item, then `turn/start` with empty input. The
     /// returned stream holds the thread; ending or dropping it releases the
     /// thread. A model the pure catalog doesn't list, an item over 12 MiB,
     /// or a request over the API's input item cap fails before anything
@@ -354,31 +362,15 @@ impl CodexPipeProvider {
             return Err(stream::purity(what));
         }
         let thread_id = started.thread_id.clone();
+        let injected = chunks.iter().map(Vec::len).sum();
+        let last = chunks.last().and_then(|chunk| chunk.last()).map(echo_key);
         for chunk in chunks {
             connection
                 .inject_items(&thread_id, chunk)
                 .await
                 .map_err(pipe_error)?;
         }
-        // What the thread reported before the turn: the echoes, and any MCP
-        // server that started for it, which would put its tools in the
-        // request (CP §12.1; the full echo audit is milestone C2's).
-        let mut queued = VecDeque::new();
-        let mut echoes = 0;
-        while let Some(event) = route.try_recv() {
-            match &event {
-                ThreadEvent::Notification(ThreadNotification::McpServerStartup { .. }) => {
-                    return Err(stream::purity("an MCP server starting for the thread"));
-                }
-                ThreadEvent::Notification(ThreadNotification::RawItemCompleted {
-                    turn_id, ..
-                }) if turn_id.as_str() == ECHO_TURN => echoes += 1,
-                ThreadEvent::Closed(reason) => {
-                    return Err(stream::connection_lost(*reason, false));
-                }
-                _ => queued.push_back(event),
-            }
-        }
+        let (queued, echoes) = preflight(&mut route, injected, last).await?;
         let turn_id = connection
             .turn_start(&thread_id)
             .await
@@ -399,6 +391,96 @@ impl CodexPipeProvider {
             declared,
         ))
     }
+}
+
+/// What identifies the echo of a history item: its type, role, call id and
+/// text, none of which Codex's normalizations change (CP §6.2: ids are
+/// added, reasoning gains null fields, images are refitted).
+#[derive(Debug, PartialEq, Eq)]
+struct EchoKey {
+    kind: Option<String>,
+    role: Option<String>,
+    call_id: Option<String>,
+    text: String,
+}
+
+fn echo_key(item: &Value) -> EchoKey {
+    let field = |name: &str| item.get(name).and_then(Value::as_str).map(str::to_owned);
+    let text = match item.get("content") {
+        Some(Value::String(text)) => text.clone(),
+        Some(Value::Array(parts)) => parts
+            .iter()
+            .filter_map(|part| part.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    };
+    EchoKey {
+        kind: field("type"),
+        role: field("role"),
+        call_id: field("call_id"),
+        text,
+    }
+}
+
+/// What the thread reports between the last inject answer and
+/// `turn/start` (CP §4.5 step 3, §12.1). Codex echoes the thread's scaffold
+/// and then each injected item, in order, with the turn id
+/// [`ECHO_TURN`]; the scaffold's size depends on the model, so the step
+/// waits, at most [`ECHO_WAIT`], for an echo of the last injected item
+/// (`last`, by [`echo_key`]) once at least `injected` echoes have arrived.
+/// An MCP server that reports starting for the thread meanwhile would put
+/// its tools in the request, so it fails the step as impure, as does a wait
+/// that runs out (CP §12.4). Returns the other events, for the stream, and
+/// the echo count. Comparing the echoes with what was injected is milestone
+/// C2's audit.
+///
+/// A server whose status arrives only after `turn/start` still costs the
+/// request: the stream fails the step as impure once it sees the status.
+async fn preflight(
+    route: &mut ThreadEvents,
+    injected: usize,
+    last: Option<EchoKey>,
+) -> Result<(VecDeque<ThreadEvent>, usize)> {
+    let mut queued = VecDeque::new();
+    let mut echoes = 0;
+    let deadline = tokio::time::Instant::now() + ECHO_WAIT;
+    let mut waiting = last.is_some();
+    loop {
+        let event = if waiting {
+            match tokio::time::timeout_at(deadline, route.recv()).await {
+                Ok(Some(event)) => event,
+                Ok(None) => return Err(stream::closed(false)),
+                Err(_) => {
+                    return Err(stream::purity("no pre-flight echo of the injected history"));
+                }
+            }
+        } else {
+            // Whatever else has already arrived.
+            match route.try_recv() {
+                Some(event) => event,
+                None => break,
+            }
+        };
+        match &event {
+            ThreadEvent::Notification(ThreadNotification::McpServerStartup { .. }) => {
+                return Err(stream::purity("an MCP server starting for the thread"));
+            }
+            ThreadEvent::Notification(ThreadNotification::RawItemCompleted { turn_id, item })
+                if turn_id.as_str() == ECHO_TURN =>
+            {
+                echoes += 1;
+                if waiting && echoes >= injected && last.as_ref() == Some(&echo_key(item)) {
+                    waiting = false;
+                }
+            }
+            ThreadEvent::Closed(reason) => {
+                return Err(stream::connection_lost(*reason, false));
+            }
+            _ => queued.push_back(event),
+        }
+    }
+    Ok((queued, echoes))
 }
 
 /// A model the pure catalog has no entry for: Codex would run it on its own
@@ -736,6 +818,32 @@ mod tests {
             .unwrap()
             .write(directory)
             .unwrap()
+    }
+
+    /// The echo of an injected item matches it whatever ids or null
+    /// reasoning fields Codex added, and a scaffold item never matches a
+    /// history item it merely resembles.
+    #[test]
+    fn echo_keys_ignore_codex_normalizations() {
+        use serde_json::json;
+        let user = json!({"type": "message", "role": "user",
+                          "content": [{"type": "input_text", "text": "hi"},
+                                      {"type": "input_image", "image_url": "data:image/png;base64,AA", "detail": "high"}]});
+        let echo = json!({"type": "message", "id": "msg_x", "role": "user",
+                          "content": [{"type": "input_text", "text": "hi"},
+                                      {"type": "input_image", "image_url": "data:image/png;base64,BB"}]});
+        assert_eq!(echo_key(&user), echo_key(&echo));
+        let agents = json!({"type": "message", "role": "user",
+                            "content": [{"type": "input_text", "text": "# AGENTS.md instructions"}]});
+        assert_ne!(echo_key(&user), echo_key(&agents));
+        let output = json!({"type": "function_call_output", "call_id": "call_1", "output": "ok"});
+        let other = json!({"type": "function_call_output", "call_id": "call_2", "output": "ok",
+                           "id": "fco_x"});
+        assert_ne!(echo_key(&output), echo_key(&other));
+        let reasoning = json!({"type": "reasoning", "summary": []});
+        let normalized = json!({"type": "reasoning", "summary": [], "content": null,
+                                "encrypted_content": null, "id": "rs_x"});
+        assert_eq!(echo_key(&reasoning), echo_key(&normalized));
     }
 
     #[test]

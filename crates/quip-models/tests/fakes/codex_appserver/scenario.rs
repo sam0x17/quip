@@ -37,6 +37,14 @@ pub enum Scenario {
     /// An MCP server reports starting for the thread right after
     /// `thread/start`.
     McpStartupStatus,
+    /// An MCP server reports starting for the thread 300 ms after the
+    /// inject answer, before the echoes, which come right after it.
+    McpStartupLate,
+    /// An MCP server reports starting for the thread only once the turn
+    /// has started, after the request went out.
+    McpStartupAfterTurn,
+    /// `thread/inject_items` answers but echoes nothing.
+    NoEchoes,
 }
 
 impl Scenario {
@@ -53,6 +61,9 @@ impl Scenario {
             "config_error" => Self::ConfigError,
             "thread_start_drift" => Self::ThreadStartDrift,
             "mcp_startup_status" => Self::McpStartupStatus,
+            "mcp_startup_late" => Self::McpStartupLate,
+            "mcp_startup_after_turn" => Self::McpStartupAfterTurn,
+            "no_echoes" => Self::NoEchoes,
             _ => return None,
         })
     }
