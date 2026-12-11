@@ -821,6 +821,7 @@ impl ExternalProviders {
             gate: None,
             reasoning: None,
             context_tokens: None,
+            context_limit: None,
             model: Some(model.row.id.clone()),
             policy: Some(policy),
             larger_policies: model

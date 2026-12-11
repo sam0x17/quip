@@ -1,0 +1,84 @@
+# GGUF header summary: Qwen4 35B A3B Q3_K_M weights
+# Qwen4-35B-A3B-Q3_K_M.gguf at bartowski/Qwen4-35B-A3B-GGUF@beca70cf; the abliterated variant's tensor table is identical
+# Read on 2026-12-10 from the first 24 MiB of the file. The tensor table is
+# complete: each tensor's name, ggml type and shape, in file order by first
+# layer. Of the metadata only the keys GgufLayout reads are kept; the
+# tokenizer and chat template are left out. `blk.<layers>.<name>` repeats a
+# tensor over each layer in the set, written as ranges, in this and any
+# prefixed block such as `v.blk.`.
+version 3
+architecture qwen4exp
+block_count 41
+nextn_predict_layers 1
+file_bytes 29715747104
+tensors 912
+output.weight q8_0 2048 248320
+output_hc_down.weight bf16 8192 256
+output_hc_norm.weight f32 8192
+output_hc_up.weight bf16 256 8192
+per_layer_token_embd.weight q4_0 128 160003584
+token_embd.weight q8_0 2048 248320
+blk.0-2,4-6,8-9.attn_qkv_gate.weight q8_0 2048 12288
+blk.0,39.ffn_down_exps.weight q5_K 512 2048 256
+blk.0-39.ffn_down_shexp.weight q8_0 512 2048
+blk.0-38.ffn_gate_exps.weight q3_K 2048 512 256
+blk.0-40.ffn_gate_inp.weight f32 2048 256
+blk.0-40.ffn_gate_inp_shexp.weight f32 2048
+blk.0-39.ffn_gate_shexp.weight q8_0 2048 512
+blk.0-2,4-6,8-9.ffn_up_exps.weight q4_K 2048 512 256
+blk.0-39.ffn_up_shexp.weight q8_0 2048 512
+blk.0-39.hc_attn_down_inject.weight q8_0 8192 260
+blk.0-40.hc_attn_norm.weight f32 8192
+blk.0-39.hc_attn_up.weight q8_0 256 8192
+blk.0-39.hc_ffn_down_inject.weight q8_0 8192 260
+blk.0-40.hc_ffn_norm.weight f32 8192
+blk.0-39.hc_ffn_up.weight q8_0 256 8192
+blk.0-2,4-6,8-10,12-14,16-18,20-22,24-26,28-30,32-34,36-38.ssm_a f32 32
+blk.0-2,4-6,8-10,12-14,16-18,20-22,24-26,28-30,32-34,36-38.ssm_beta_alpha.weight f32 2048 64
+blk.0-2,4-6,8-10,12-14,16-18,20-22,24-26,28-30,32-34,36-38.ssm_conv1d.weight f32 4 8192
+blk.0-2,4-6,8-10,12-14,16-18,20-22,24-26,28-30,32-34,36-38.ssm_dt.bias f32 32
+blk.0-2,4-6,8-10,12-14,16-18,20-22,24-26,28-30,32-34,36-38.ssm_norm.weight f32 128
+blk.0-2,4-6,8-10,12-14,16-18,20-22,24-26,28-30,32-34,36-38.ssm_out.weight q8_0 4096 2048
+blk.1-3,7,31,35.ffn_down_exps.weight q4_K 512 2048 256
+blk.1.ple_conv1d.weight f16 4 8192
+blk.1.ple_key.weight q8_0 2048 8192
+blk.1.ple_norm_conv.weight f32 8192
+blk.1.ple_norm_key.weight f32 8192
+blk.1.ple_norm_query.weight f32 8192
+blk.1.ple_value.weight q8_0 2048 2048
+blk.3,7,11,15,19,23,27,31,35,39.attn_k.weight q8_0 2048 512
+blk.3,7,11,15,19,23,27,31,35,39-40.attn_k_norm.weight f32 256
+blk.3,7,11,15,19,23,27,31,35,39.attn_output.weight q8_0 4096 2048
+blk.3,7,31,35,39.attn_q.weight q8_0 2048 8192
+blk.3,7,11,15,19,23,27,31,35,39-40.attn_q_norm.weight f32 256
+blk.3,7,11,15,19,23,27,31,35,39.attn_v.weight q8_0 2048 512
+blk.3,7,39.ffn_up_exps.weight q5_K 2048 512 256
+blk.3,7,11,15,19,23,27,31,35,39-40.indexer.k_norm.weight f32 128
+blk.3,7,11,15,19,23,27,31,35,39-40.indexer.k_proj.weight bf16 2048 128
+blk.3,7,11,15,19,23,27,31,35,39-40.indexer.q_norm.weight f32 128
+blk.3,7,11,15,19,23,27,31,35,39-40.indexer.q_proj.weight bf16 2048 512
+blk.4-6,8-30,32-34,36-38.ffn_down_exps.weight q3_K 512 2048 256
+blk.10,12-14,16-18,20-22,24-26,28-30,32-34,36-38.attn_qkv_gate.weight q6_K 2048 12288
+blk.10-38.ffn_up_exps.weight q3_K 2048 512 256
+blk.11,15,19,23,27.attn_q.weight q6_K 2048 8192
+blk.39.ffn_gate_exps.weight q5_K 2048 512 256
+blk.40.attn_k.weight q4_0 2048 512
+blk.40.attn_output.weight q4_0 4096 2048
+blk.40.attn_q.weight q4_0 2048 8192
+blk.40.attn_v.weight q4_0 2048 512
+blk.40.ffn_down_exps.weight q4_0 512 2048 256
+blk.40.ffn_down_shexp.weight q4_0 512 2048
+blk.40.ffn_gate_exps.weight q4_0 2048 512 256
+blk.40.ffn_gate_shexp.weight q4_0 2048 512
+blk.40.ffn_up_exps.weight q4_0 2048 512 256
+blk.40.ffn_up_shexp.weight q4_0 2048 512
+blk.40.hc_attn_down_inject.weight q4_0 8192 260
+blk.40.hc_attn_up.weight q4_0 256 8192
+blk.40.hc_ffn_down_inject.weight q4_0 8192 260
+blk.40.hc_ffn_up.weight q4_0 256 8192
+blk.40.nextn.eh_proj.weight q4_0 4096 2048
+blk.40.nextn.enorm.weight f32 2048
+blk.40.nextn.hc_head_down.weight q4_0 8192 256
+blk.40.nextn.hc_head_norm.weight f32 8192
+blk.40.nextn.hc_head_up.weight q4_0 256 8192
+blk.40.nextn.hnorm.weight f32 8192

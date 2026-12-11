@@ -560,8 +560,7 @@ async fn verify(candidate: &Path, version: &Version, directory: &Path) -> Result
     let output = source_update::run(command, "quip --version", Some(VERIFY_TIMEOUT))
         .await
         .map_err(|error| error.to_string())?;
-    let expected = format!("quip {version}\n");
-    if output == expected.as_bytes() {
+    if reports_version(&output, version) {
         Ok(())
     } else {
         let reported: String = String::from_utf8_lossy(&output)
@@ -571,6 +570,28 @@ async fn verify(candidate: &Path, version: &Version, directory: &Path) -> Result
             .collect();
         Err(format!("it reported {reported:?}"))
     }
+}
+
+/// Whether `quip --version` printed `version`: `quip <version>` alone, as
+/// 0.1.0 does, or followed by a parenthesized build detail, as in
+/// `quip 0.2.0 (7a1ba8403e19)` or `quip 0.2.0 (unknown)` for a build from
+/// crates.io. The detail is a commit or a packager's name, so any text
+/// without control characters is accepted.
+fn reports_version(output: &[u8], version: &Version) -> bool {
+    let Ok(output) = std::str::from_utf8(output) else {
+        return false;
+    };
+    let Some(rest) = output
+        .strip_prefix("quip ")
+        .and_then(|rest| rest.strip_prefix(version.to_string().as_str()))
+    else {
+        return false;
+    };
+    rest == "\n"
+        || rest
+            .strip_prefix(" (")
+            .and_then(|detail| detail.strip_suffix(")\n"))
+            .is_some_and(|detail| !detail.is_empty() && !detail.chars().any(char::is_control))
 }
 
 /// Replace this process with the installed launcher, keeping its arguments.
@@ -674,6 +695,11 @@ pub(super) enum Done {
 }
 
 impl Done {
+    /// Whether the user service switched to the installed release.
+    pub(super) fn switched(&self) -> bool {
+        matches!(self, Self::Installed(_, Service::Switched(_)))
+    }
+
     /// The result `quip update` prints: the service status when the service
     /// switched, as the Git updater prints it.
     pub(super) fn json(&self) -> serde_json::Result<String> {
@@ -938,6 +964,61 @@ mod tests {
         )
         .await;
         assert!(matches!(result, Err(Activation::Failed(error)) if error.contains("not ready")));
+    }
+
+    /// The new binary may name its release alone, as 0.1.0 does, or with
+    /// the build's commit, as later releases do; another release, extra
+    /// lines or a malformed detail fail.
+    #[test]
+    fn the_new_binary_names_its_release_with_or_without_a_build_detail() {
+        let version = Version::parse("0.2.0").unwrap();
+        for accepted in [
+            "quip 0.2.0\n",
+            "quip 0.2.0 (unknown)\n",
+            "quip 0.2.0 (7a1ba8403e19)\n",
+            "quip 0.2.0 (distro build 3)\n",
+        ] {
+            assert!(
+                reports_version(accepted.as_bytes(), &version),
+                "{accepted:?}"
+            );
+        }
+        for refused in [
+            "quip 0.1.0\n",
+            "quip 0.1.0 (unknown)\n",
+            "quip 0.2.01 (unknown)\n",
+            "quip 0.2.0-rc.1 (unknown)\n",
+            "quip 0.2.0",
+            "quip 0.2.0 (unknown)",
+            "quip 0.2.0 ()\n",
+            "quip 0.2.0 (unknown\n",
+            "quip 0.2.0 unknown\n",
+            "quip 0.2.0 (a\tb)\n",
+            "quip 0.2.0 (unknown)\nextra\n",
+            "quip 0.2.0\nquip 0.2.0\n",
+            "qwen 0.2.0\n",
+            "",
+        ] {
+            assert!(
+                !reports_version(refused.as_bytes(), &version),
+                "{refused:?}"
+            );
+        }
+        assert!(!reports_version(b"quip 0.2.0 (\xff)\n", &version));
+    }
+
+    /// What this build's `quip --version` prints, which clap writes as the
+    /// program name and `VERSION`, passes the check, with or without a Git
+    /// checkout, so a later release keeps updating from this one.
+    #[test]
+    fn this_builds_version_line_passes_the_check() {
+        let version = Version::parse(env!("CARGO_PKG_VERSION")).unwrap();
+        let line = format!("quip {}\n", crate::VERSION.as_str());
+        assert!(reports_version(line.as_bytes(), &version), "{line:?}");
+        let registry = quip_runtime::BuildIdentity::from_parts(env!("CARGO_PKG_VERSION"), None);
+        let line = format!("{registry}\n");
+        assert_eq!(line, format!("quip {version} (unknown)\n"));
+        assert!(reports_version(line.as_bytes(), &version), "{line:?}");
     }
 
     /// Cargo renames the new launcher over the running one before the

@@ -23,6 +23,13 @@ pub struct CompletionRequest {
     pub reasoning: Option<ReasoningLevel>,
     pub sampling: Option<Sampling>,
     pub max_output_tokens: Option<u32>,
+    /// Keep generating past the end-of-sequence token until the output limit,
+    /// so every response has the same length. Only llama.cpp accepts it. A
+    /// capacity probe sets it to measure decode speed on a fixed number of
+    /// tokens. llama.cpp refuses it beside the grammar it builds for tool
+    /// calls, so such a request offered tools also says `tool_choice: none`:
+    /// the tools stay in the prompt and the model answers in text.
+    pub ignore_eos: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -207,6 +214,8 @@ struct WireRequest<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     tools: Option<Vec<WireToolDefinition<'a>>>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    tool_choice: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     reasoning_effort: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     reasoning_format: Option<&'static str>,
@@ -218,6 +227,8 @@ struct WireRequest<'a> {
     top_p: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     top_k: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ignore_eos: Option<bool>,
 }
 
 #[derive(Serialize)]
@@ -392,6 +403,11 @@ fn prepare_wire<'a>(
         .unwrap_or(profile.max_output_tokens);
     if max_tokens == 0 || max_tokens > profile.max_output_tokens {
         return Err(invalid("output token limit exceeds the configured profile"));
+    }
+    if request.ignore_eos && profile.protocol != ProviderProtocol::LlamaCpp {
+        return Err(invalid(
+            "only llama.cpp can generate past the end-of-sequence token",
+        ));
     }
     let reasoning = if profile.qwen_reasoning {
         Some(request.reasoning.unwrap_or_default())
@@ -652,6 +668,10 @@ fn prepare_wire<'a>(
                 })
                 .collect()
         }),
+        // b13085 fails such a request with "EOG tokens cannot be banned when
+        // a grammar is set" (HTTP 400). Without a tool choice of none it
+        // builds a tool-call grammar for any request that offers tools.
+        tool_choice: (request.ignore_eos && !request.tools.is_empty()).then_some("none"),
         reasoning_effort: reasoning.map(ReasoningLevel::as_str),
         reasoning_format: (profile.protocol == ProviderProtocol::LlamaCpp).then_some("deepseek"),
         chat_template_kwargs: reasoning
@@ -662,6 +682,7 @@ fn prepare_wire<'a>(
         temperature: sampling.map(|value| value.temperature),
         top_p: sampling.map(|value| value.top_p),
         top_k: sampling.and_then(|value| value.top_k),
+        ignore_eos: request.ignore_eos.then_some(true),
     })
 }
 
@@ -1137,6 +1158,63 @@ mod tests {
                 "reasoning_effort": "high", "temperature": 1.0, "top_p": 0.95, "top_k": 20
             })
         );
+    }
+
+    #[test]
+    fn only_llama_cpp_requests_generate_past_the_end_of_sequence_token() {
+        let llama = ProviderProfile::qwen_llama_cpp("local-qwen4");
+        let mut request = request();
+        assert!(encoded_with(&request, &llama).get("ignore_eos").is_none());
+        request.ignore_eos = true;
+        let wire = encoded_with(&request, &llama);
+        assert_eq!(wire["ignore_eos"], true);
+        // The counted body is the generation body, so it carries the flag too.
+        let (counted, _) =
+            encode_tokenize_request(&request, &llama, &StreamLimits::default()).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&counted).unwrap()["ignore_eos"],
+            true
+        );
+        // Without tools there is no tool choice to make.
+        assert!(wire.get("tool_choice").is_none());
+        for profile in [
+            ProviderProfile::qwen_omlx("local-qwen4"),
+            ProviderProfile::generic("model", 1024),
+        ] {
+            assert_eq!(
+                encode_request(&request, &profile, &StreamLimits::default())
+                    .unwrap_err()
+                    .kind,
+                ErrorKind::InvalidRequest,
+                "{}",
+                profile.model
+            );
+        }
+    }
+
+    #[test]
+    fn a_request_past_the_end_of_sequence_token_keeps_its_tools_but_calls_none() {
+        let llama = ProviderProfile::qwen_llama_cpp("local-qwen4");
+        let mut request = request();
+        request.tools = vec![ToolDefinition {
+            name: "read".into(),
+            description: "Read a file".into(),
+            parameters: json!({"type": "object", "properties": {"path": {"type": "string"}}}),
+        }];
+        // An ordinary request leaves the choice to the model.
+        let wire = encoded_with(&request, &llama);
+        assert_eq!(wire["tools"][0]["function"]["name"], "read");
+        assert!(wire.get("tool_choice").is_none());
+        request.ignore_eos = true;
+        let wire = encoded_with(&request, &llama);
+        assert_eq!(wire["tools"][0]["function"]["name"], "read");
+        assert_eq!(wire["ignore_eos"], true);
+        assert_eq!(wire["tool_choice"], "none");
+        let (counted, _) =
+            encode_tokenize_request(&request, &llama, &StreamLimits::default()).unwrap();
+        let counted = serde_json::from_slice::<Value>(&counted).unwrap();
+        assert_eq!(counted["tools"], wire["tools"]);
+        assert_eq!(counted["tool_choice"], "none");
     }
 
     #[test]

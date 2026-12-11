@@ -1,0 +1,3114 @@
+//! Probe runs through the controller against simulated probe engines,
+//! samplers and production, on a manual clock.
+
+use super::*;
+use crate::capacity::{
+    AppliedCapacity, CAPACITY_RECORD_SCHEMA_VERSION, CapacityProfile, CapacityReceipt,
+    CapacityTarget, HostFact, InstancePolicy, PlacementFacts, PlacementVerdict, ProbeAlternative,
+    ProbeConditions, ProbePhase, ProbeRun, ProbeStep, ProbeStepKind, ProbeStepOutcome,
+    ReceiptLookup, current_receipt, fingerprint,
+    host::{
+        linux::{MemInfo, VmStat},
+        mac::ProcessFootprint,
+    },
+    plan::{
+        GIB, MIB, ProjectorPlacement, QWEN4_B13085_OVERHEAD, QWEN4_MAC_INSTANCE_ESTIMATE, VramModel,
+    },
+    probe::{
+        Clock, GuardRejection, LoadPrediction, MacSample, ManualClock, ProbeController, ProbeHost,
+        ProbeMode, ProbeOutcome, ProbeProgress, ProbeRequest, ProductionError,
+        decision::{MAX_DETAIL_BYTES, MAX_METHOD_BYTES, MAX_RUN_DETAIL_BYTES, receipt_method},
+        mac_probe_budget,
+        recovery::{recover, recovery_plan},
+        sample::{GpuProcess, GpuSample, LinuxSample, Neighbor},
+        search::{VALIDATION_MARGIN_TOKENS, step_down, step_up},
+    },
+    read_probe_run, read_receipt, read_report, write_applied, write_probe_run, write_receipt,
+};
+use quip_models::catalog::{MODEL_CATALOG, linux_ladder};
+use std::{
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+const MAC_PID: u32 = 4_242;
+const WORKER_PID: u32 = 5_001;
+const ROUTER_PID: u32 = 5_000;
+const MODEL_LIMIT: u64 = 1_048_576;
+
+fn lock<T>(shared: &Arc<Mutex<T>>) -> std::sync::MutexGuard<'_, T> {
+    shared.lock().unwrap()
+}
+
+/// What happens at one of a simulated engine's loads or requests.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Twist {
+    cancel: bool,
+    /// The step takes this long on the clock, slowly enough for the step
+    /// runner to sample during it.
+    slow: Option<Duration>,
+}
+
+fn twist_at(twists: &[(usize, Twist)], index: usize) -> Twist {
+    twists
+        .iter()
+        .find(|(at, _)| *at == index)
+        .map(|(_, twist)| *twist)
+        .unwrap_or_default()
+}
+
+/// What `twist` does to a simulated engine's load or request. Each first
+/// yields once, as a real engine's always waits on the backend, so a
+/// progress watcher sees the update the measurement published before the
+/// step; otherwise only the sampler's blocking reads yield, and when both
+/// finish before their first poll the watcher misses the update.
+async fn apply(twist: Twist, clock: &ManualClock, cancel: &ProbeCancel) {
+    tokio::task::yield_now().await;
+    if twist.cancel {
+        cancel.cancel();
+    }
+    if let Some(duration) = twist.slow {
+        clock.advance(duration);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+}
+
+fn answer(prompt: u64, recalled: bool, prefill: f64, decode: f64) -> Answer {
+    let first_token = Duration::from_secs_f64(prompt as f64 / prefill);
+    Answer {
+        recalled,
+        complete: true,
+        prompt_tokens: Some(prompt),
+        counted_tokens: prompt,
+        output_tokens: Some(256),
+        first_token: Some(first_token),
+        elapsed: first_token + Duration::from_secs_f64(255.0 / decode),
+    }
+}
+
+fn identity(pid: u32) -> ProbeEngine {
+    ProbeEngine {
+        pid,
+        start_time: 1,
+        executable: "/fake engines/bin/engine".into(),
+        generation: "/fake engines/probe-generation".into(),
+    }
+}
+
+// The simulated Mac: a probe oMLX engine whose footprint is `R` plus `s`
+// per prompt token, behind a memory guard, on a 128 GiB host.
+
+#[derive(Clone)]
+struct MacScript {
+    memory_bytes: u64,
+    free_percent: u8,
+    unloaded: u64,
+    resident: u64,
+    calibration_bytes_per_token: u64,
+    validation_bytes_per_token: u64,
+    /// The guard's bytes per token and limit.
+    guard: Option<(u64, u64)>,
+    recall_limit: Option<u64>,
+    /// Requests above this many tokens break the memory contract.
+    abort_above: Option<u64>,
+    /// The first this many requests above 131,072 tokens see another
+    /// backend load a model.
+    neighbor_loads: u32,
+    prefill: f64,
+    decode: f64,
+    load_twists: Vec<(usize, Twist)>,
+    ask_twists: Vec<(usize, Twist)>,
+}
+
+impl Default for MacScript {
+    fn default() -> Self {
+        Self {
+            memory_bytes: 128 * GIB,
+            free_percent: 85,
+            unloaded: 256 * MIB,
+            // `R` is 58 GiB with the engine's own footprint.
+            resident: 58 * GIB - 256 * MIB,
+            calibration_bytes_per_token: 64 * 1024,
+            validation_bytes_per_token: 64 * 1024,
+            guard: None,
+            recall_limit: None,
+            abort_above: None,
+            neighbor_loads: 0,
+            prefill: 1_500.0,
+            decode: 40.0,
+            load_twists: Vec::new(),
+            ask_twists: Vec::new(),
+        }
+    }
+}
+
+impl MacScript {
+    /// `B` for the gate's free level and the engine's footprint before
+    /// its load.
+    fn budget(&self) -> u64 {
+        mac_probe_budget(self.memory_bytes, self.free_percent, self.unloaded).bytes
+    }
+}
+
+struct MacWorld {
+    script: MacScript,
+    clock: Arc<ManualClock>,
+    cancel: ProbeCancel,
+    running: Option<EngineSpec>,
+    loaded: bool,
+    current: u64,
+    /// A request's peak, which the next sample catches.
+    pending: Option<u64>,
+    lifetime: u64,
+    neighbor_loading: bool,
+    asks: Vec<u64>,
+    loads: usize,
+    starts: Vec<EngineSpec>,
+}
+
+impl MacWorld {
+    fn resident(&self) -> u64 {
+        let spec = self.running.expect("an engine runs");
+        let one = if spec.ple_ssd_offload {
+            self.script.resident / 2
+        } else {
+            self.script.resident
+        };
+        self.script.unloaded + one * u64::from(spec.instances)
+    }
+}
+
+type Shared<T> = Arc<Mutex<T>>;
+
+struct MacSampler(Shared<MacWorld>);
+
+impl Sampler for MacSampler {
+    type Sample = MacSample;
+
+    fn interval(&self) -> Duration {
+        Duration::from_millis(1)
+    }
+
+    fn sample(&mut self) -> MacSample {
+        let mut world = lock(&self.0);
+        world.clock.advance(Duration::from_millis(250));
+        let footprint = world.running.map(|_| {
+            let current = world.pending.take().unwrap_or(world.current);
+            ProcessFootprint {
+                current_bytes: current,
+                lifetime_max_bytes: Some(world.lifetime),
+            }
+        });
+        let neighbor = if std::mem::take(&mut world.neighbor_loading) {
+            Neighbor::Running {
+                loaded_models: 0,
+                loading_models: 1,
+                requests: 0,
+            }
+        } else {
+            Neighbor::Absent
+        };
+        MacSample {
+            at: world.clock.now(),
+            free_percent: Some(world.script.free_percent),
+            swap_used_bytes: Some(0),
+            engine: world.running.map(|_| MAC_PID),
+            footprint,
+            neighbor,
+        }
+    }
+}
+
+impl ProbeSampler for MacSampler {
+    fn watch(&mut self, _: Watched) {}
+}
+
+struct MacEngines(Shared<MacWorld>);
+
+impl ProbeEngines for MacEngines {
+    type Session = MacSession;
+
+    async fn start(&mut self, spec: EngineSpec) -> Result<StartedEngine<MacSession>, OracleError> {
+        let mut world = lock(&self.0);
+        world.starts.push(spec);
+        world.running = Some(spec);
+        world.loaded = false;
+        world.current = world.script.unloaded;
+        world.lifetime = world.script.unloaded;
+        world.pending = None;
+        Ok(StartedEngine {
+            session: MacSession(Arc::clone(&self.0)),
+            identity: Some(identity(MAC_PID)),
+            processes: Watched {
+                engine: Some(MAC_PID),
+                worker: None,
+            },
+        })
+    }
+
+    async fn stop(&mut self) {
+        let mut world = lock(&self.0);
+        world.running = None;
+        world.loaded = false;
+    }
+}
+
+struct MacSession(Shared<MacWorld>);
+
+impl ProbeSession for MacSession {
+    async fn load(&mut self) -> Result<Loaded, OracleError> {
+        let (twist, clock, cancel) = {
+            let mut world = lock(&self.0);
+            world.loads += 1;
+            let twist = twist_at(&world.script.load_twists, world.loads - 1);
+            (twist, Arc::clone(&world.clock), world.cancel.clone())
+        };
+        apply(twist, &clock, &cancel).await;
+        let mut world = lock(&self.0);
+        world.clock.advance(Duration::from_secs(21));
+        let resident = world.resident();
+        world.current = resident;
+        world.lifetime = world.lifetime.max(resident);
+        world.pending = Some(resident);
+        world.loaded = true;
+        let script = &world.script;
+        Ok(Loaded {
+            load_time: Duration::from_secs(21),
+            warmup: answer(11_264, true, script.prefill, script.decode),
+            guard_ceiling_bytes: Some(99 * GIB),
+            worker_pid: None,
+            placement: None,
+        })
+    }
+
+    async fn ask(&mut self, prompt: u64) -> Result<Answer, OracleError> {
+        let (twist, clock, cancel) = {
+            let mut world = lock(&self.0);
+            world.asks.push(prompt);
+            let twist = twist_at(&world.script.ask_twists, world.asks.len() - 1);
+            (twist, Arc::clone(&world.clock), world.cancel.clone())
+        };
+        apply(twist, &clock, &cancel).await;
+        let mut world = lock(&self.0);
+        let resident = world.resident();
+        let script = world.script.clone();
+        if let Some((per_token, limit)) = script.guard {
+            let estimated = resident + per_token * prompt;
+            if estimated > limit {
+                return Err(OracleError::Guard(GuardRejection {
+                    aborted: false,
+                    estimated_bytes: Some(estimated),
+                    limit_bytes: Some(limit),
+                    current_bytes: Some(resident),
+                    kv_bytes: Some(per_token * prompt),
+                    ceiling_bytes: Some(limit + 3 * GIB),
+                    margin_bytes: Some(3 * GIB),
+                }));
+            }
+        }
+        let per_token = if prompt > 131_072 {
+            script.validation_bytes_per_token
+        } else {
+            script.calibration_bytes_per_token
+        };
+        let peak = match script.abort_above {
+            Some(above) if prompt > above => 200 * GIB,
+            _ => resident + per_token * prompt,
+        };
+        if prompt > 131_072 && world.script.neighbor_loads > 0 {
+            world.script.neighbor_loads -= 1;
+            world.neighbor_loading = true;
+        }
+        world
+            .clock
+            .advance(Duration::from_secs_f64(prompt as f64 / script.prefill));
+        world.pending = Some(peak);
+        world.lifetime = world.lifetime.max(peak);
+        world.current = resident;
+        let recalled = script.recall_limit.is_none_or(|limit| prompt <= limit);
+        Ok(answer(prompt, recalled, script.prefill, script.decode))
+    }
+}
+
+struct MacProbe {
+    world: Shared<MacWorld>,
+    measurement: MacMeasurement<MacEngines, MacSampler>,
+}
+
+fn mac_probe(script: MacScript, instances: InstancePolicy, include_offload: bool) -> MacProbe {
+    let clock = Arc::new(ManualClock::at(Duration::from_secs(1_000)));
+    let world = Arc::new(Mutex::new(MacWorld {
+        script: script.clone(),
+        clock: Arc::clone(&clock),
+        cancel: ProbeCancel::new(),
+        running: None,
+        loaded: false,
+        current: 0,
+        pending: None,
+        lifetime: 0,
+        neighbor_loading: false,
+        asks: Vec::new(),
+        loads: 0,
+        starts: Vec::new(),
+    }));
+    let measurement = MacMeasurement::new(
+        MacEngines(Arc::clone(&world)),
+        MacSampler(Arc::clone(&world)),
+        clock,
+        MacProbeInputs {
+            memory_bytes: script.memory_bytes,
+            model_limit: MODEL_LIMIT,
+            instances,
+            estimate: QWEN4_MAC_INSTANCE_ESTIMATE,
+            include_offload,
+        },
+    );
+    MacProbe { world, measurement }
+}
+
+// The simulated GPU: a 24,066 MiB RTX 4090 whose llama.cpp worker needs
+// a share of the VRAM model's prediction.
+
+#[derive(Clone)]
+struct LinuxScript {
+    idle_free_mib: u64,
+    /// The worker's real VRAM as a share of the planning prediction.
+    truth_percent: u64,
+    shallow_decode: f64,
+    /// Decode at depth as a share of shallow decode.
+    deep_percent: u64,
+    /// Another compute process appears at this load.
+    foreign_at_load: Option<usize>,
+    prediction: LoadPrediction,
+    /// How a load's placement is reported, by load: full by default.
+    placements: Vec<(usize, Placed)>,
+    load_twists: Vec<(usize, Twist)>,
+    ask_twists: Vec<(usize, Twist)>,
+    /// `--allow-partial-offload`: a router started for it fits a load
+    /// that does not fit the GPU with part of the model on the CPU.
+    partial_offload: bool,
+    /// Decode of a load partly on the CPU, near the start and at depth, as
+    /// a share of the same on the GPU.
+    spilled_decode_percent: u64,
+}
+
+/// How a simulated router reports a load's placement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Placed {
+    /// The load succeeds with this verdict.
+    Reported(PlacementVerdict),
+    /// The load succeeds without placement facts.
+    Missing,
+    /// The oracle unloads the model and fails the load as spilled.
+    Refused,
+}
+
+fn placement(verdict: PlacementVerdict) -> PlacementFacts {
+    PlacementFacts {
+        verdict,
+        signals: Vec::new(),
+        worker_vram_bytes: None,
+        expected_vram_bytes: None,
+        rss_file_bytes: Some(512 * MIB),
+        gpu_free_bytes: None,
+    }
+}
+
+impl Default for LinuxScript {
+    fn default() -> Self {
+        Self {
+            idle_free_mib: 24_066,
+            truth_percent: 100,
+            shallow_decode: 120.0,
+            deep_percent: 90,
+            foreign_at_load: None,
+            prediction: LoadPrediction {
+                file_bytes: 18_500_000_000,
+                resident_bytes: Some(18_500_000_000),
+                unknown: None,
+            },
+            placements: Vec::new(),
+            load_twists: Vec::new(),
+            ask_twists: Vec::new(),
+            partial_offload: false,
+            spilled_decode_percent: 60,
+        }
+    }
+}
+
+fn q3() -> VramModel {
+    let tier = *linux_ladder(&MODEL_CATALOG[0])
+        .iter()
+        .find(|tier| tier.id == "Q3_K_M")
+        .unwrap();
+    VramModel::for_tier(&tier, ProjectorPlacement::Pinned, QWEN4_B13085_OVERHEAD).unwrap()
+}
+
+struct LinuxWorld {
+    script: LinuxScript,
+    clock: Arc<ManualClock>,
+    cancel: ProbeCancel,
+    running: Option<u64>,
+    /// The running router lets llama.cpp fit the model.
+    partial: bool,
+    /// The running load is partly on the CPU.
+    spilled: bool,
+    worker_vram: Option<u64>,
+    foreign: bool,
+    /// Every load's context and whether it fit.
+    loads: Vec<(u64, bool)>,
+    asks: Vec<u64>,
+    starts: usize,
+}
+
+struct LinuxSampler(Shared<LinuxWorld>);
+
+impl Sampler for LinuxSampler {
+    type Sample = LinuxSample;
+
+    fn interval(&self) -> Duration {
+        Duration::from_millis(1)
+    }
+
+    fn sample(&mut self) -> LinuxSample {
+        let world = lock(&self.0);
+        world.clock.advance(Duration::from_secs(1));
+        let idle = world.script.idle_free_mib * MIB;
+        let used = world.worker_vram.unwrap_or(0);
+        LinuxSample {
+            at: world.clock.now(),
+            gpu: Some(GpuSample {
+                free_mib: Some(idle.saturating_sub(used) / MIB),
+                utilization_percent: Some(0),
+                owned: world
+                    .worker_vram
+                    .map(|vram| {
+                        vec![GpuProcess {
+                            pid: WORKER_PID,
+                            name: None,
+                            used_mib: Some(vram.div_ceil(MIB)),
+                        }]
+                    })
+                    .unwrap_or_default(),
+                foreign: if world.foreign {
+                    vec![GpuProcess {
+                        pid: 48_213,
+                        name: Some("python3".into()),
+                        used_mib: Some(9_216),
+                    }]
+                } else {
+                    Vec::new()
+                },
+            }),
+            memory: Some(MemInfo {
+                total_kib: Some(64 * 1024 * 1024),
+                available_kib: Some(48 * 1024 * 1024),
+                swap_total_kib: Some(0),
+                swap_free_kib: Some(0),
+            }),
+            pressure: None,
+            vmstat: Some(VmStat {
+                pswpin: 0,
+                pswpout: 0,
+            }),
+            worker: None,
+        }
+    }
+}
+
+impl ProbeSampler for LinuxSampler {
+    fn watch(&mut self, _: Watched) {}
+}
+
+struct Routers(Shared<LinuxWorld>);
+
+impl ProbeEngines for Routers {
+    type Session = Router;
+
+    async fn start(&mut self, spec: EngineSpec) -> Result<StartedEngine<Router>, OracleError> {
+        let mut world = lock(&self.0);
+        world.starts += 1;
+        world.running = Some(spec.context_tokens);
+        world.partial = spec.partial_offload;
+        world.spilled = false;
+        world.worker_vram = None;
+        Ok(StartedEngine {
+            session: Router(Arc::clone(&self.0)),
+            identity: Some(identity(ROUTER_PID)),
+            processes: Watched {
+                engine: Some(ROUTER_PID),
+                worker: None,
+            },
+        })
+    }
+
+    async fn stop(&mut self) {
+        let mut world = lock(&self.0);
+        world.running = None;
+        world.worker_vram = None;
+    }
+}
+
+struct Router(Shared<LinuxWorld>);
+
+impl ProbeSession for Router {
+    async fn load(&mut self) -> Result<Loaded, OracleError> {
+        let (twist, clock, cancel) = {
+            let world = lock(&self.0);
+            let twist = twist_at(&world.script.load_twists, world.loads.len());
+            (twist, Arc::clone(&world.clock), world.cancel.clone())
+        };
+        apply(twist, &clock, &cancel).await;
+        let mut world = lock(&self.0);
+        let context = world.running.expect("a router runs");
+        if world.script.foreign_at_load == Some(world.loads.len()) {
+            world.foreign = true;
+        }
+        world.clock.advance(Duration::from_secs(3));
+        let vram = q3().predict(context) / 100 * world.script.truth_percent;
+        let fits = vram <= world.script.idle_free_mib * MIB;
+        let placed = world
+            .script
+            .placements
+            .iter()
+            .find(|(at, _)| *at == world.loads.len())
+            .map_or(Placed::Reported(PlacementVerdict::Full), |(_, placed)| {
+                *placed
+            });
+        world.loads.push((context, fits));
+        if !fits && world.partial {
+            // llama.cpp's fit keeps 1 GiB free and puts the rest on the CPU.
+            world.spilled = true;
+            world.worker_vram = Some((world.script.idle_free_mib - 1_024) * MIB);
+            let shallow =
+                world.script.shallow_decode * world.script.spilled_decode_percent as f64 / 100.0;
+            return Ok(Loaded {
+                load_time: Duration::from_secs(3),
+                warmup: answer(11_264, true, 7_000.0, shallow),
+                guard_ceiling_bytes: None,
+                worker_pid: Some(WORKER_PID),
+                placement: Some(placement(PlacementVerdict::Spilled)),
+            });
+        }
+        if !fits {
+            return Err(OracleError::LoadFailed { exit_code: 1 });
+        }
+        let placement = match placed {
+            Placed::Reported(verdict) => Some(placement(verdict)),
+            Placed::Missing => None,
+            Placed::Refused => {
+                return Err(OracleError::Placement {
+                    facts: placement(PlacementVerdict::Spilled),
+                    message: "llama.cpp loaded the model with part of it on the CPU".into(),
+                });
+            }
+        };
+        world.worker_vram = Some(vram);
+        let shallow = world.script.shallow_decode;
+        Ok(Loaded {
+            load_time: Duration::from_secs(3),
+            warmup: answer(11_264, true, 7_000.0, shallow),
+            guard_ceiling_bytes: None,
+            worker_pid: Some(WORKER_PID),
+            placement,
+        })
+    }
+
+    async fn ask(&mut self, prompt: u64) -> Result<Answer, OracleError> {
+        let (twist, clock, cancel) = {
+            let mut world = lock(&self.0);
+            world.asks.push(prompt);
+            let twist = twist_at(&world.script.ask_twists, world.asks.len() - 1);
+            (twist, Arc::clone(&world.clock), world.cancel.clone())
+        };
+        apply(twist, &clock, &cancel).await;
+        let world = lock(&self.0);
+        world
+            .clock
+            .advance(Duration::from_secs_f64(prompt as f64 / 7_000.0));
+        let spilled = if world.spilled {
+            world.script.spilled_decode_percent as f64 / 100.0
+        } else {
+            1.0
+        };
+        let deep = world.script.shallow_decode * spilled * world.script.deep_percent as f64 / 100.0;
+        Ok(answer(prompt, true, 7_000.0, deep))
+    }
+}
+
+struct LinuxProbe {
+    world: Shared<LinuxWorld>,
+    measurement: LinuxMeasurement<Routers, LinuxSampler>,
+}
+
+fn linux_probe(script: LinuxScript) -> LinuxProbe {
+    linux_probe_on(script, true)
+}
+
+/// [`linux_probe`] on a qualified GPU, or on one that
+/// `allow_unqualified_gpu` accepted.
+fn linux_probe_on(script: LinuxScript, qualified_gpu: bool) -> LinuxProbe {
+    let clock = Arc::new(ManualClock::at(Duration::from_secs(1_000)));
+    let world = Arc::new(Mutex::new(LinuxWorld {
+        script: script.clone(),
+        clock: Arc::clone(&clock),
+        cancel: ProbeCancel::new(),
+        running: None,
+        partial: false,
+        spilled: false,
+        worker_vram: None,
+        foreign: false,
+        loads: Vec::new(),
+        asks: Vec::new(),
+        starts: 0,
+    }));
+    let measurement = LinuxMeasurement::new(
+        Routers(Arc::clone(&world)),
+        LinuxSampler(Arc::clone(&world)),
+        clock,
+        LinuxProbeInputs {
+            model: q3(),
+            model_limit: MODEL_LIMIT,
+            quantization: "Q3_K_M".into(),
+            quantizations: Vec::new(),
+            prediction: script.prediction,
+            last_swap_out_bytes: None,
+            qualified_gpu,
+            partial_offload: script.partial_offload,
+        },
+    );
+    LinuxProbe { world, measurement }
+}
+
+// Production, the profiles and the controller.
+
+#[derive(Default)]
+struct Production {
+    events: Vec<&'static str>,
+    /// Dispatch is closed from the drain until it reopens.
+    closed: bool,
+    hang_drain: bool,
+    cancel_in_drain: Option<ProbeCancel>,
+    cancel_in_stop: Option<ProbeCancel>,
+    stop_error: Option<ProductionError>,
+    failed_launches: u32,
+}
+
+impl ProbeHost for Production {
+    async fn drained(&mut self) {
+        self.events.push("drained");
+        self.closed = true;
+        if let Some(cancel) = &self.cancel_in_drain {
+            cancel.cancel();
+            std::future::pending::<()>().await;
+        }
+        if self.hang_drain {
+            std::future::pending::<()>().await;
+        }
+    }
+
+    async fn stop_production(&mut self) -> Result<(), ProductionError> {
+        self.events.push("stop");
+        if let Some(cancel) = &self.cancel_in_stop {
+            cancel.cancel();
+        }
+        self.stop_error.take().map_or(Ok(()), Err)
+    }
+
+    async fn launch_production(&mut self) -> Result<(), String> {
+        self.events.push("launch");
+        if self.failed_launches > 0 {
+            self.failed_launches -= 1;
+            return Err("the fake engine refused to launch".into());
+        }
+        Ok(())
+    }
+
+    async fn reopen(&mut self) {
+        assert!(self.closed, "dispatch reopened without a drain");
+        self.events.push("reopen");
+        self.closed = false;
+    }
+}
+
+fn facts(platform: &str) -> Vec<HostFact> {
+    vec![
+        HostFact::new("os", platform),
+        HostFact::new("arch", "aarch64"),
+    ]
+}
+
+fn mac_target(instances: InstancePolicy, context: Option<u64>) -> CapacityTarget {
+    CapacityTarget {
+        profile: CapacityProfile {
+            host: fingerprint(&facts("macos")),
+            backend: "omlx".into(),
+            backend_revision: "0.8.5 0123456789abcdef preset:01234567".into(),
+            model: "qwen4-abliterated".into(),
+            weights: "fixture/qwen4@0123".into(),
+            instances: match instances {
+                InstancePolicy::Pinned(count) => count,
+                InstancePolicy::Automatic { .. } => 1,
+            },
+            ple_ssd_offload: false,
+        },
+        configured: context.unwrap_or(MODEL_LIMIT),
+        model_limit: Some(MODEL_LIMIT),
+        automatic: context.is_none(),
+        fallback: MODEL_LIMIT,
+        instances,
+        allow_partial_offload: false,
+    }
+}
+
+fn linux_target() -> CapacityTarget {
+    CapacityTarget {
+        profile: CapacityProfile {
+            host: fingerprint(&facts("linux")),
+            backend: "llama".into(),
+            backend_revision: "b13085 bin:01234567 cuda:89abcdef preset:01234567".into(),
+            model: "qwen4-abliterated".into(),
+            weights: "Q3_K_M".into(),
+            instances: 1,
+            ple_ssd_offload: false,
+        },
+        configured: MODEL_LIMIT,
+        model_limit: Some(MODEL_LIMIT),
+        automatic: true,
+        fallback: 32_768,
+        instances: InstancePolicy::Pinned(1),
+        allow_partial_offload: false,
+    }
+}
+
+fn request(run_id: &str, target: CapacityTarget) -> ProbeRequest {
+    let platform = if target.profile.backend == "omlx" {
+        "macos"
+    } else {
+        "linux"
+    };
+    ProbeRequest {
+        run_id: run_id.into(),
+        trigger: ProbeTrigger::Explicit,
+        mode: ProbeMode::Apply,
+        wait: Duration::from_secs(5),
+        target,
+        host_facts: facts(platform),
+        cancel: ProbeCancel::new(),
+    }
+}
+
+struct Run {
+    outcome: ProbeOutcome,
+    production: Production,
+    progress: Vec<ProbeProgress>,
+}
+
+/// Run one probe, collecting every progress update, cancelled through
+/// `cancel` when given.
+async fn probe_run(
+    state: &Path,
+    production: Production,
+    mut request: ProbeRequest,
+    measurement: &mut impl Measurement,
+    cancel: Option<ProbeCancel>,
+) -> Run {
+    if let Some(cancel) = cancel {
+        request.cancel = cancel;
+    }
+    let mut controller = ProbeController::new(state, production);
+    let mut updates = controller.progress();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let collector = {
+        let seen = Arc::clone(&seen);
+        tokio::spawn(async move {
+            while updates.changed().await.is_ok() {
+                lock(&seen).push(updates.borrow_and_update().clone());
+            }
+        })
+    };
+    let outcome = controller.run(request, measurement).await.unwrap();
+    let host = controller.into_host();
+    // Every ending reopens dispatch, last.
+    assert!(!host.closed, "{:?}", host.events);
+    assert_eq!(host.events.last(), Some(&"reopen"), "{:?}", host.events);
+    tokio::task::yield_now().await;
+    collector.abort();
+    let progress = lock(&seen).clone();
+    Run {
+        outcome,
+        production: host,
+        progress,
+    }
+}
+
+fn state() -> (tempfile::TempDir, PathBuf) {
+    crate::capacity::tests::state()
+}
+
+fn previous_receipt(state: &Path, target: &CapacityTarget) -> CapacityReceipt {
+    let receipt = CapacityReceipt::new(
+        target.profile.clone(),
+        262_144,
+        1_796_774_400_000,
+        "quip-probe v1 earlier run",
+    );
+    write_receipt(state, &receipt).unwrap();
+    receipt
+}
+
+fn steps(
+    outcome: &ProbeOutcome,
+    state: &Path,
+    kind: ProbeStepKind,
+) -> Vec<(Option<u64>, ProbeStepOutcome)> {
+    let path = outcome.report.as_ref().expect("a report");
+    assert!(path.starts_with(state));
+    let report = read_report(state, "omlx", "qwen4-abliterated")
+        .unwrap()
+        .or_else(|| read_report(state, "llama", "qwen4-abliterated").unwrap())
+        .unwrap();
+    report
+        .steps
+        .iter()
+        .filter(|step| step.kind == kind)
+        .map(|step| (step.context_tokens, step.outcome))
+        .collect()
+}
+
+fn validations(world: &Shared<MacWorld>) -> Vec<u64> {
+    lock(world)
+        .asks
+        .iter()
+        .copied()
+        .filter(|prompt| *prompt > 131_072)
+        .map(|prompt| prompt + VALIDATION_MARGIN_TOKENS)
+        .collect()
+}
+
+fn applied_receipt(state: &Path, target: &CapacityTarget, instances: u32) -> CapacityReceipt {
+    let profile = CapacityProfile {
+        instances,
+        ..target.profile.clone()
+    };
+    match read_receipt(state, &profile) {
+        ReceiptLookup::Matched(receipt) => receipt,
+        other => panic!("no matching receipt: {other:?}"),
+    }
+}
+
+// The Mac search.
+
+#[tokio::test]
+async fn a_mac_probe_validates_the_predicted_ceiling_and_applies_it() {
+    let (_root, state) = state();
+    let script = MacScript::default();
+    let budget = script.budget();
+    let target = mac_target(InstancePolicy::Automatic { max: 1 }, None);
+    let previous = previous_receipt(&state, &target);
+    let mut probe = mac_probe(script, InstancePolicy::Automatic { max: 1 }, false);
+    let run = probe_run(
+        &state,
+        Production::default(),
+        request("mac-run-1", target.clone()),
+        &mut probe.measurement,
+        None,
+    )
+    .await;
+    assert_eq!(run.outcome.phase, ProbePhase::Applied, "{:?}", run.outcome);
+    assert_eq!(
+        run.production.events,
+        ["drained", "stop", "launch", "reopen"]
+    );
+    // (B - R) / s, with R the footprint after the load.
+    let resident = 58 * GIB;
+    let predicted = (budget - resident) / (64 * 1024) / 4_096 * 4_096;
+    assert_eq!(predicted, 581_632);
+    assert_eq!(validations(&probe.world), [581_632]);
+    let receipt = applied_receipt(&state, &target, 1);
+    assert_eq!(receipt.context_tokens, 581_632);
+    assert_eq!(run.outcome.receipt.as_ref(), Some(&receipt));
+    assert!(
+        receipt
+            .method
+            .starts_with("quip-probe v1 omlx resident k=1: validated 581632")
+    );
+    assert!(
+        receipt.method.ends_with("; run mac-run-1"),
+        "{}",
+        receipt.method
+    );
+
+    let record = read_probe_run(&state).unwrap().unwrap();
+    assert_eq!(record.phase, ProbePhase::Applied);
+    assert_eq!(record.previous_receipt, Some(previous));
+    assert_eq!(record.candidate, Some(receipt));
+    assert_eq!(record.engine, None);
+    assert_eq!(record.measurements.unwrap().calibrations.len(), 2);
+
+    let report = read_report(&state, "omlx", "qwen4-abliterated")
+        .unwrap()
+        .unwrap();
+    assert_eq!(report.decision.context_tokens, 581_632);
+    assert_eq!(report.decision.output_tokens, 32_768);
+    assert_eq!(report.decision.instances, 1);
+    assert_eq!(report.decision.limited_by, "the memory budget B");
+    assert_eq!(report.conditions.free_percent_start, Some(85));
+    assert_eq!(report.conditions.omlx_final_ceiling_bytes, Some(99 * GIB));
+    let model = report.memory_model.unwrap();
+    assert_eq!(model.resident_bytes, resident);
+    assert_eq!(model.bytes_per_token, 64 * 1024);
+    let kinds: Vec<ProbeStepKind> = report.steps.iter().map(|step| step.kind).collect();
+    assert_eq!(
+        kinds,
+        [
+            ProbeStepKind::Load,
+            ProbeStepKind::Calibrate,
+            ProbeStepKind::Calibrate,
+            ProbeStepKind::Validate
+        ]
+    );
+    // The instance plan and the unmeasured offload alternative.
+    assert!(report.alternatives.iter().any(|alternative| {
+        alternative.instances == Some(2) && !alternative.available && alternative.reason.is_some()
+    }));
+    assert!(
+        report.alternatives.iter().any(|alternative| {
+            alternative.ple_ssd_offload == Some(true) && !alternative.measured
+        })
+    );
+    assert!(!report.decision.reasons.is_empty());
+    // Progress showed the phases in order, and the steps.
+    let phases: Vec<ProbePhase> = run
+        .progress
+        .iter()
+        .filter_map(|progress| progress.phase)
+        .fold(Vec::new(), |mut phases, phase| {
+            if phases.last() != Some(&phase) {
+                phases.push(phase);
+            }
+            phases
+        });
+    let expected = [
+        ProbePhase::Measuring,
+        ProbePhase::Deciding,
+        ProbePhase::Applying,
+        ProbePhase::Applied,
+    ];
+    let mut order = phases.iter().filter(|phase| expected.contains(phase));
+    assert!(
+        expected.iter().all(|phase| order.next() == Some(phase)),
+        "{phases:?}"
+    );
+    assert!(run.progress.iter().any(|progress| {
+        progress.step.detail == "Validating 581,632 tokens" && progress.step.steps == 7
+    }));
+}
+
+#[tokio::test]
+async fn a_mac_guard_rejection_retries_at_the_guard_derived_ceiling() {
+    let (_root, state) = state();
+    let script = MacScript {
+        guard: Some((80 * 1024, 96 * GIB)),
+        ..MacScript::default()
+    };
+    let target = mac_target(InstancePolicy::Automatic { max: 1 }, None);
+    let mut probe = mac_probe(script, InstancePolicy::Automatic { max: 1 }, false);
+    let run = probe_run(
+        &state,
+        Production::default(),
+        request("mac-guard", target.clone()),
+        &mut probe.measurement,
+        None,
+    )
+    .await;
+    assert_eq!(run.outcome.phase, ProbePhase::Applied, "{:?}", run.outcome);
+    // 0.97 x (96 GiB - R) / 80 KiB.
+    let resident = 58 * GIB;
+    let derived = (96 * GIB - resident) as f64 / (80.0 * 1024.0) * 0.97;
+    let derived = derived as u64 / 4_096 * 4_096;
+    assert_eq!(validations(&probe.world), [581_632, derived]);
+    assert_eq!(applied_receipt(&state, &target, 1).context_tokens, derived);
+    assert_eq!(
+        steps(&run.outcome, &state, ProbeStepKind::Validate),
+        [
+            (Some(581_632), ProbeStepOutcome::GuardRejected),
+            (Some(derived), ProbeStepOutcome::Passed)
+        ]
+    );
+    let report = read_report(&state, "omlx", "qwen4-abliterated")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        report.decision.limited_by,
+        "guard admission at probe-time memory"
+    );
+    assert_eq!(
+        report.memory_model.unwrap().guard_bytes_per_token,
+        Some(80 * 1024)
+    );
+}
+
+#[tokio::test]
+async fn a_mac_contract_abort_steps_down_to_seven_eighths() {
+    let (_root, state) = state();
+    let script = MacScript {
+        abort_above: Some(550_000),
+        ..MacScript::default()
+    };
+    let target = mac_target(InstancePolicy::Automatic { max: 1 }, None);
+    let mut probe = mac_probe(script, InstancePolicy::Automatic { max: 1 }, false);
+    let run = probe_run(
+        &state,
+        Production::default(),
+        request("mac-abort", target.clone()),
+        &mut probe.measurement,
+        None,
+    )
+    .await;
+    assert_eq!(run.outcome.phase, ProbePhase::Applied, "{:?}", run.outcome);
+    let lower = step_down(581_632);
+    assert_eq!(lower, 507_904);
+    assert_eq!(validations(&probe.world), [581_632, lower]);
+    assert_eq!(
+        steps(&run.outcome, &state, ProbeStepKind::Validate),
+        [
+            (Some(581_632), ProbeStepOutcome::ReserveShort),
+            (Some(lower), ProbeStepOutcome::Passed)
+        ]
+    );
+    assert_eq!(applied_receipt(&state, &target, 1).context_tokens, lower);
+    let report = read_report(&state, "omlx", "qwen4-abliterated")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        report.decision.limited_by,
+        "the resource contract stopped 581,632 tokens"
+    );
+}
+
+#[tokio::test]
+async fn three_mac_validation_failures_fall_back_to_the_calibration_size() {
+    let (_root, state) = state();
+    let script = MacScript {
+        recall_limit: Some(131_072),
+        ..MacScript::default()
+    };
+    let target = mac_target(InstancePolicy::Automatic { max: 1 }, None);
+    let mut probe = mac_probe(script, InstancePolicy::Automatic { max: 1 }, false);
+    let run = probe_run(
+        &state,
+        Production::default(),
+        request("mac-recall", target.clone()),
+        &mut probe.measurement,
+        None,
+    )
+    .await;
+    assert_eq!(run.outcome.phase, ProbePhase::Applied, "{:?}", run.outcome);
+    // Each recall miss is retried once with new markers.
+    let second = step_down(581_632);
+    let third = step_down(second);
+    assert_eq!(
+        validations(&probe.world),
+        [581_632, 581_632, second, second, third, third]
+    );
+    let receipt = applied_receipt(&state, &target, 1);
+    assert_eq!(receipt.context_tokens, 131_072);
+    assert!(
+        receipt.method.contains("calibrated 131072"),
+        "{}",
+        receipt.method
+    );
+    let report = read_report(&state, "omlx", "qwen4-abliterated")
+        .unwrap()
+        .unwrap();
+    assert!(
+        report
+            .decision
+            .limited_by
+            .starts_with("validation failures")
+    );
+}
+
+#[tokio::test]
+async fn a_mac_pass_well_inside_the_budget_steps_up_once_while_time_allows() {
+    let (_root, state) = state();
+    let roomy = MacScript {
+        validation_bytes_per_token: 32 * 1024,
+        ..MacScript::default()
+    };
+    let target = mac_target(InstancePolicy::Automatic { max: 1 }, None);
+    let mut probe = mac_probe(roomy.clone(), InstancePolicy::Automatic { max: 1 }, false);
+    let run = probe_run(
+        &state,
+        Production::default(),
+        request("mac-step-up", target.clone()),
+        &mut probe.measurement,
+        None,
+    )
+    .await;
+    assert_eq!(run.outcome.phase, ProbePhase::Applied, "{:?}", run.outcome);
+    let up = step_up(581_632);
+    assert_eq!(validations(&probe.world), [581_632, up]);
+    assert_eq!(applied_receipt(&state, &target, 1).context_tokens, up);
+
+    // At a prefill rate that leaves no room in the soft budget, it does not.
+    let (_root, state) = self::state();
+    let slow = MacScript {
+        prefill: 600.0,
+        ..roomy
+    };
+    let mut probe = mac_probe(slow, InstancePolicy::Automatic { max: 1 }, false);
+    let run = probe_run(
+        &state,
+        Production::default(),
+        request("mac-no-step-up", target.clone()),
+        &mut probe.measurement,
+        None,
+    )
+    .await;
+    assert_eq!(run.outcome.phase, ProbePhase::Applied, "{:?}", run.outcome);
+    assert_eq!(validations(&probe.world), [581_632]);
+}
+
+#[tokio::test]
+async fn another_backend_loading_retries_a_mac_step_once_then_defers() {
+    let (_root, state) = state();
+    let target = mac_target(InstancePolicy::Automatic { max: 1 }, None);
+    let once = MacScript {
+        neighbor_loads: 1,
+        ..MacScript::default()
+    };
+    let mut probe = mac_probe(once, InstancePolicy::Automatic { max: 1 }, false);
+    let run = probe_run(
+        &state,
+        Production::default(),
+        request("mac-neighbor", target.clone()),
+        &mut probe.measurement,
+        None,
+    )
+    .await;
+    assert_eq!(run.outcome.phase, ProbePhase::Applied, "{:?}", run.outcome);
+    // The engine was stopped for the wait and relaunched.
+    assert_eq!(lock(&probe.world).starts.len(), 2);
+    assert_eq!(validations(&probe.world), [581_632, 581_632]);
+
+    let (_root, state) = self::state();
+    let previous = previous_receipt(&state, &target);
+    let twice = MacScript {
+        neighbor_loads: 2,
+        ..MacScript::default()
+    };
+    let mut probe = mac_probe(twice, InstancePolicy::Automatic { max: 1 }, false);
+    let run = probe_run(
+        &state,
+        Production::default(),
+        request("mac-neighbor-twice", target.clone()),
+        &mut probe.measurement,
+        None,
+    )
+    .await;
+    assert_eq!(run.outcome.phase, ProbePhase::Deferred);
+    assert_eq!(run.outcome.deferred, Some(DeferReason::MemoryPressure));
+    assert!(
+        run.outcome
+            .detail
+            .as_deref()
+            .unwrap()
+            .contains("run `quip probe`")
+    );
+    assert_eq!(
+        run.production.events,
+        ["drained", "stop", "launch", "reopen"]
+    );
+    assert_eq!(current_receipt(&state, &target.profile), Some(previous));
+    assert_eq!(lock(&probe.world).running, None);
+}
+
+#[tokio::test]
+async fn a_mac_offload_alternative_is_validated_only_when_asked() {
+    let (_root, state) = state();
+    let target = mac_target(InstancePolicy::Automatic { max: 1 }, None);
+    let mut probe = mac_probe(
+        MacScript::default(),
+        InstancePolicy::Automatic { max: 1 },
+        true,
+    );
+    let run = probe_run(
+        &state,
+        Production::default(),
+        request("mac-offload", target.clone()),
+        &mut probe.measurement,
+        None,
+    )
+    .await;
+    assert_eq!(run.outcome.phase, ProbePhase::Applied, "{:?}", run.outcome);
+    let starts = lock(&probe.world).starts.clone();
+    assert_eq!(starts.len(), 2);
+    assert!(starts[1].ple_ssd_offload);
+    let report = read_report(&state, "omlx", "qwen4-abliterated")
+        .unwrap()
+        .unwrap();
+    let offload = report
+        .alternatives
+        .iter()
+        .find(|alternative| alternative.ple_ssd_offload == Some(true))
+        .unwrap();
+    assert!(offload.measured && offload.available);
+    assert!(offload.context_tokens.unwrap() > 581_632);
+    // The validated alternative names its count and its measured footprint,
+    // which predicts the other counts in the same mode, each with why it
+    // fits or not.
+    assert_eq!(offload.instances, Some(1));
+    let footprint = offload.resident_bytes.expect("offload footprint");
+    assert!(footprint > 0);
+    let predicted: Vec<_> = report
+        .alternatives
+        .iter()
+        .filter(|alternative| alternative.ple_ssd_offload == Some(true))
+        .filter(|alternative| alternative.instances != Some(1))
+        .collect();
+    assert!(!predicted.is_empty(), "{:?}", report.alternatives);
+    for alternative in predicted {
+        assert!(!alternative.measured, "{alternative:?}");
+        assert_eq!(alternative.resident_bytes, Some(footprint));
+        assert!(alternative.available || alternative.reason.is_some());
+    }
+    // The receipt is the resident engine's.
+    assert_eq!(applied_receipt(&state, &target, 1).context_tokens, 581_632);
+    assert!(!report.decision.ple_ssd_offload);
+    // The validated offload profile is a candidate a settings change to
+    // offload applies without measuring again.
+    let candidate = crate::capacity::read_candidate(&state, "mac-offload-ssd-ple")
+        .unwrap()
+        .expect("offload candidate");
+    assert!(candidate.receipt.profile.ple_ssd_offload);
+    assert_eq!(candidate.receipt.profile.instances, 1);
+    assert_eq!(
+        Some(candidate.receipt.context_tokens),
+        offload.context_tokens
+    );
+    let mut offloaded = target.clone();
+    offloaded.profile.ple_ssd_offload = true;
+    assert!(candidate.is_applicable(&offloaded, crate::now_ms()));
+    assert!(!candidate.is_applicable(&target, crate::now_ms()));
+    // The run's own resident profile is kept too, so a switch back from
+    // offload, whose receipt replaces this one, applies it again.
+    let resident = crate::capacity::read_candidate(&state, "mac-offload-resident")
+        .unwrap()
+        .expect("resident candidate");
+    assert_eq!(resident.receipt, applied_receipt(&state, &target, 1));
+    assert!(resident.is_applicable(&target, crate::now_ms()));
+    assert!(!resident.is_applicable(&offloaded, crate::now_ms()));
+}
+
+/// A pinned PLE SSD offload is the profile the probe measures: every
+/// engine runs with it, and the receipt, the report and the method agree.
+#[tokio::test]
+async fn a_pinned_mac_offload_is_measured_and_the_resident_profile_is_the_alternative() {
+    let (_root, state) = state();
+    let mut target = mac_target(InstancePolicy::Automatic { max: 1 }, None);
+    target.profile.ple_ssd_offload = true;
+    for include_offload in [false, true] {
+        let mut probe = mac_probe(
+            MacScript::default(),
+            InstancePolicy::Automatic { max: 1 },
+            include_offload,
+        );
+        let run = probe_run(
+            &state,
+            Production::default(),
+            request("mac-offload-pinned", target.clone()),
+            &mut probe.measurement,
+            None,
+        )
+        .await;
+        assert_eq!(run.outcome.phase, ProbePhase::Applied, "{:?}", run.outcome);
+        let starts = lock(&probe.world).starts.clone();
+        assert_eq!(starts.len(), 1);
+        assert!(starts.iter().all(|spec| spec.ple_ssd_offload), "{starts:?}");
+        // With offload, R is half the resident engine's, so the context
+        // reaches the model limit rather than 581,632.
+        assert_eq!(validations(&probe.world), [MODEL_LIMIT]);
+        let receipt = applied_receipt(&state, &target, 1);
+        assert!(receipt.profile.ple_ssd_offload);
+        assert_eq!(receipt.context_tokens, MODEL_LIMIT);
+        assert!(
+            receipt
+                .method
+                .starts_with("quip-probe v1 omlx offload k=1: validated 1048576"),
+            "{}",
+            receipt.method
+        );
+        let report = read_report(&state, "omlx", "qwen4-abliterated")
+            .unwrap()
+            .unwrap();
+        assert!(report.profile.ple_ssd_offload);
+        assert!(report.decision.ple_ssd_offload);
+        assert_eq!(
+            report.memory_model.unwrap().resident_bytes,
+            256 * MIB + (58 * GIB - 256 * MIB) / 2
+        );
+        let resident = report
+            .alternatives
+            .iter()
+            .find(|alternative| alternative.ple_ssd_offload.is_some())
+            .unwrap();
+        assert_eq!(resident.ple_ssd_offload, Some(false));
+        assert!(!resident.measured);
+    }
+}
+
+#[tokio::test]
+async fn a_pinned_mac_instance_count_is_measured_and_its_recommendation_proposed() {
+    let (_root, state) = state();
+    // 256 GiB hold two instances with every one at 900K tokens.
+    let script = MacScript {
+        memory_bytes: 256 * GIB,
+        ..MacScript::default()
+    };
+    let target = mac_target(InstancePolicy::Pinned(1), Some(262_144));
+    let mut probe = mac_probe(script, InstancePolicy::Pinned(1), false);
+    let run = probe_run(
+        &state,
+        Production::default(),
+        request("mac-pinned", target.clone()),
+        &mut probe.measurement,
+        None,
+    )
+    .await;
+    assert_eq!(run.outcome.phase, ProbePhase::Applied, "{:?}", run.outcome);
+    assert!(
+        lock(&probe.world)
+            .starts
+            .iter()
+            .all(|spec| spec.instances == 1)
+    );
+    let proposal = run.outcome.proposal.unwrap();
+    assert!(
+        proposal.contains("context_tokens is pinned to 262,144"),
+        "{proposal}"
+    );
+    assert!(
+        proposal.contains("instances is pinned to 1; the probe recommends 2"),
+        "{proposal}"
+    );
+    let report = read_report(&state, "omlx", "qwen4-abliterated")
+        .unwrap()
+        .unwrap();
+    assert_eq!(report.decision.instances, 1);
+    assert!(
+        report
+            .decision
+            .reasons
+            .iter()
+            .any(|reason| reason.contains("pinned to 1"))
+    );
+    assert!(report.alternatives.iter().any(|alternative| {
+        alternative.instances == Some(2) && alternative.available && alternative.measured
+    }));
+}
+
+// The Linux search.
+
+fn loads(world: &Shared<LinuxWorld>) -> Vec<(u64, bool)> {
+    lock(world).loads.clone()
+}
+
+#[tokio::test]
+async fn a_linux_probe_on_the_qualification_coefficients_loads_once_at_184_320() {
+    let (_root, state) = state();
+    let target = linux_target();
+    let mut probe = linux_probe(LinuxScript::default());
+    let run = probe_run(
+        &state,
+        Production::default(),
+        request("linux-1", target.clone()),
+        &mut probe.measurement,
+        None,
+    )
+    .await;
+    assert_eq!(run.outcome.phase, ProbePhase::Applied, "{:?}", run.outcome);
+    assert_eq!(loads(&probe.world), [(184_320, true)]);
+    assert!(
+        !loads(&probe.world)
+            .iter()
+            .any(|(context, _)| *context == 188_416)
+    );
+    assert_eq!(
+        lock(&probe.world).asks,
+        [184_320 - VALIDATION_MARGIN_TOKENS]
+    );
+    let receipt = applied_receipt(&state, &target, 1);
+    assert_eq!(receipt.context_tokens, 184_320);
+    assert!(
+        receipt
+            .method
+            .starts_with("quip-probe v1 llama Q3_K_M k=1: validated 184320")
+    );
+
+    let report = read_report(&state, "llama", "qwen4-abliterated")
+        .unwrap()
+        .unwrap();
+    let decision = &report.decision;
+    assert_eq!((decision.instances, decision.parallel), (1, 1));
+    assert_eq!(decision.output_tokens, 23_040);
+    assert_eq!(decision.quantization.as_deref(), Some("Q3_K_M"));
+    // The Linux bound and its reasons.
+    assert!(decision.reasons[0].contains("One llama.cpp router drives one GPU"));
+    assert!(
+        decision
+            .reasons
+            .iter()
+            .any(|reason| reason.contains("--parallel 1"))
+    );
+    assert!(
+        report
+            .alternatives
+            .iter()
+            .any(|alternative| { alternative.instances == Some(2) && !alternative.available })
+    );
+    assert_eq!(report.conditions.gpu_free_bytes, Some(24_066 * MIB));
+    let fit = report.vram_model.unwrap();
+    assert_eq!(fit.overhead_points.len(), 1);
+    assert!(
+        decision
+            .limited_by
+            .starts_with("GPU memory: 1,122 MiB free at 184,320 tokens")
+    );
+    let load = &report.steps[0];
+    assert_eq!(load.load.as_ref().unwrap().cold, None);
+    assert_eq!(load.decode_tokens_per_second, Some(120));
+}
+
+#[tokio::test]
+async fn a_linux_probe_on_an_unqualified_gpu_says_so_in_the_receipt() {
+    let (_root, state) = state();
+    let target = linux_target();
+    let mut probe = linux_probe_on(LinuxScript::default(), false);
+    let run = probe_run(
+        &state,
+        Production::default(),
+        request("linux-unqualified", target.clone()),
+        &mut probe.measurement,
+        None,
+    )
+    .await;
+    assert_eq!(run.outcome.phase, ProbePhase::Applied, "{:?}", run.outcome);
+    let receipt = applied_receipt(&state, &target, 1);
+    assert_eq!(receipt.context_tokens, 184_320);
+    assert!(
+        receipt
+            .method
+            .starts_with("quip-probe v1 llama Q3_K_M on an unqualified GPU k=1: validated 184320"),
+        "{}",
+        receipt.method
+    );
+}
+
+#[tokio::test]
+async fn optimistic_coefficients_fail_a_load_then_refit_within_four_loads() {
+    let (_root, state) = state();
+    let target = linux_target();
+    let mut probe = linux_probe(LinuxScript {
+        truth_percent: 105,
+        ..LinuxScript::default()
+    });
+    let run = probe_run(
+        &state,
+        Production::default(),
+        request("linux-optimistic", target.clone()),
+        &mut probe.measurement,
+        None,
+    )
+    .await;
+    assert_eq!(run.outcome.phase, ProbePhase::Applied, "{:?}", run.outcome);
+    let loads = loads(&probe.world);
+    assert_eq!(loads[0], (184_320, false));
+    assert!(loads.len() <= 4, "{loads:?}");
+    assert!(loads.iter().any(|(context, _)| *context == 65_536));
+    let context = applied_receipt(&state, &target, 1).context_tokens;
+    assert_eq!(loads.last(), Some(&(context, true)));
+    // The real ceiling: 5% more VRAM per token leaves 143,360.
+    assert_eq!(context, 143_360);
+    let report = read_report(&state, "llama", "qwen4-abliterated")
+        .unwrap()
+        .unwrap();
+    let outcomes: Vec<ProbeStepOutcome> = report
+        .steps
+        .iter()
+        .filter(|step| step.kind == ProbeStepKind::Load)
+        .map(|step| step.outcome)
+        .collect();
+    assert_eq!(outcomes[0], ProbeStepOutcome::LoadFailed);
+    assert!(outcomes.contains(&ProbeStepOutcome::ReserveShort));
+    // The fitted slope is the real one.
+    let slope = report.vram_model.unwrap().bytes_per_token;
+    let real = QWEN4_B13085_OVERHEAD.bytes_per_token * 105 / 100;
+    assert!(slope.abs_diff(real) < 200, "{slope} {real}");
+}
+
+#[tokio::test]
+async fn pessimistic_coefficients_step_up_exactly_once() {
+    let (_root, state) = state();
+    let target = linux_target();
+    let mut probe = linux_probe(LinuxScript {
+        truth_percent: 95,
+        ..LinuxScript::default()
+    });
+    let run = probe_run(
+        &state,
+        Production::default(),
+        request("linux-pessimistic", target.clone()),
+        &mut probe.measurement,
+        None,
+    )
+    .await;
+    assert_eq!(run.outcome.phase, ProbePhase::Applied, "{:?}", run.outcome);
+    assert_eq!(loads(&probe.world), [(184_320, true), (229_376, true)]);
+    assert_eq!(applied_receipt(&state, &target, 1).context_tokens, 229_376);
+}
+
+#[tokio::test]
+async fn a_cold_page_cache_shows_in_the_plan_and_an_automatic_probe_refuses_it() {
+    let cold = LinuxScript {
+        prediction: LoadPrediction {
+            file_bytes: 18_500_000_000,
+            resident_bytes: Some(0),
+            unknown: None,
+        },
+        ..LinuxScript::default()
+    };
+    let (_root, state) = state();
+    let target = linux_target();
+    let mut probe = linux_probe(cold.clone());
+    let run = probe_run(
+        &state,
+        Production::default(),
+        request("linux-cold", target.clone()),
+        &mut probe.measurement,
+        None,
+    )
+    .await;
+    assert_eq!(run.outcome.phase, ProbePhase::Applied, "{:?}", run.outcome);
+    let notice = run
+        .progress
+        .iter()
+        .find_map(|progress| progress.step.notice.clone())
+        .unwrap();
+    assert!(notice.starts_with("Load at 184,320 tokens"), "{notice}");
+    assert!(
+        notice.contains("read up to 18.5 GB from disk (about 90 s)"),
+        "{notice}"
+    );
+    // The first load is planned at the cold estimate.
+    let first_load = run
+        .progress
+        .iter()
+        .find(|progress| progress.step.detail.starts_with("Loading at"))
+        .unwrap();
+    assert_eq!(first_load.step.eta, Some(Duration::from_secs(90)));
+    let report = read_report(&state, "llama", "qwen4-abliterated")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        report.steps[0].load.as_ref().unwrap().predicted,
+        Some(crate::capacity::PredictedLoad::Cold)
+    );
+
+    // An automatic probe never loads cold.
+    let (_root, state) = self::state();
+    let previous = previous_receipt(&state, &target);
+    let mut probe = linux_probe(cold);
+    let mut automatic = request("linux-automatic", target.clone());
+    automatic.trigger = ProbeTrigger::Automatic;
+    let run = probe_run(
+        &state,
+        Production::default(),
+        automatic,
+        &mut probe.measurement,
+        None,
+    )
+    .await;
+    assert_eq!(run.outcome.phase, ProbePhase::Deferred);
+    assert_eq!(run.outcome.deferred, Some(DeferReason::ColdWeights));
+    assert_eq!(lock(&probe.world).starts, 0);
+    assert_eq!(
+        run.production.events,
+        ["drained", "stop", "launch", "reopen"]
+    );
+    assert_eq!(current_receipt(&state, &target.profile), Some(previous));
+}
+
+#[tokio::test]
+async fn deep_decode_must_keep_three_quarters_of_shallow_decode() {
+    let (_root, state) = state();
+    let target = linux_target();
+    let mut probe = linux_probe(LinuxScript {
+        deep_percent: 62,
+        ..LinuxScript::default()
+    });
+    let run = probe_run(
+        &state,
+        Production::default(),
+        request("linux-slow-decode", target.clone()),
+        &mut probe.measurement,
+        None,
+    )
+    .await;
+    assert_eq!(run.outcome.phase, ProbePhase::Failed, "{:?}", run.outcome);
+    assert!(
+        run.outcome
+            .detail
+            .as_deref()
+            .unwrap()
+            .starts_with("validation failed at 184,320")
+    );
+    // The second validation reloaded 4,096 tokens lower.
+    assert_eq!(loads(&probe.world), [(184_320, true), (180_224, true)]);
+    assert_eq!(current_receipt(&state, &target.profile), None);
+    assert_eq!(
+        run.production.events,
+        ["drained", "stop", "launch", "reopen"]
+    );
+
+    let (_root, state) = self::state();
+    let mut probe = linux_probe(LinuxScript {
+        deep_percent: 84,
+        ..LinuxScript::default()
+    });
+    let run = probe_run(
+        &state,
+        Production::default(),
+        request("linux-decode", target.clone()),
+        &mut probe.measurement,
+        None,
+    )
+    .await;
+    assert_eq!(run.outcome.phase, ProbePhase::Applied, "{:?}", run.outcome);
+    assert_eq!(applied_receipt(&state, &target, 1).context_tokens, 184_320);
+}
+
+/// Only a load verified entirely on the GPU counts. A spilled load, one
+/// whose placement is unknown or unreported, and one the oracle refused
+/// as spilled all fail, and the search goes on below them.
+#[tokio::test]
+async fn a_linux_load_not_verified_entirely_on_the_gpu_fails() {
+    let target = linux_target();
+    for placed in [
+        Placed::Reported(PlacementVerdict::Spilled),
+        Placed::Reported(PlacementVerdict::Unknown),
+        Placed::Missing,
+        Placed::Refused,
+    ] {
+        let (_root, state) = state();
+        let mut probe = linux_probe(LinuxScript {
+            placements: vec![(0, placed)],
+            ..LinuxScript::default()
+        });
+        let run = probe_run(
+            &state,
+            Production::default(),
+            request("linux-placement", target.clone()),
+            &mut probe.measurement,
+            None,
+        )
+        .await;
+        assert_eq!(
+            run.outcome.phase,
+            ProbePhase::Applied,
+            "{placed:?} {:?}",
+            run.outcome
+        );
+        let loads = loads(&probe.world);
+        assert_eq!(loads[0], (184_320, true), "{placed:?}");
+        assert!(loads.len() > 1, "{placed:?} {loads:?}");
+        // No validation ran on the load that failed.
+        assert!(
+            !lock(&probe.world)
+                .asks
+                .contains(&(184_320 - VALIDATION_MARGIN_TOKENS)),
+            "{placed:?}"
+        );
+        let context = applied_receipt(&state, &target, 1).context_tokens;
+        assert!(context < 184_320, "{placed:?} {context}");
+        let report = read_report(&state, "llama", "qwen4-abliterated")
+            .unwrap()
+            .unwrap();
+        let first = &report.steps[0];
+        assert_eq!(first.outcome, ProbeStepOutcome::Spilled, "{placed:?}");
+        let facts = first.placement.as_ref().unwrap();
+        assert_eq!(
+            facts.verdict,
+            match placed {
+                Placed::Reported(verdict) => verdict,
+                Placed::Missing => PlacementVerdict::Unknown,
+                Placed::Refused => PlacementVerdict::Spilled,
+            }
+        );
+        assert_eq!(facts.expected_vram_bytes, Some(q3().predict(184_320)));
+        if placed != Placed::Refused {
+            // The worker's VRAM and free memory of the failed load are kept.
+            assert_eq!(
+                facts.worker_vram_bytes,
+                Some(q3().predict(184_320).div_ceil(MIB) * MIB)
+            );
+            assert!(facts.gpu_free_bytes.is_some());
+        }
+        // Every later load was full.
+        assert!(
+            report.steps[1..]
+                .iter()
+                .filter(|step| step.kind == ProbeStepKind::Load)
+                .all(|step| step.placement.as_ref().unwrap().verdict == PlacementVerdict::Full)
+        );
+        assert_eq!(lock(&probe.world).running, None);
+    }
+}
+
+/// `--allow-partial-offload` measures the ceiling entirely on the GPU,
+/// then loads a third more, 262,144 tokens, with llama.cpp's fit and
+/// validates it. The receipt keeps the full-offload ceiling; the spilled
+/// context is an alternative with its recall and decode at depth, which
+/// writes no candidate. Another GPU job during that step only says it was
+/// not measured.
+#[tokio::test]
+async fn partial_offload_measures_a_spilled_context_beside_the_full_offload_ceiling() {
+    assert_eq!(
+        crate::capacity::probe::measure::partial_offload_context(184_320, MODEL_LIMIT),
+        Some(262_144)
+    );
+    assert_eq!(
+        crate::capacity::probe::measure::partial_offload_context(MODEL_LIMIT, MODEL_LIMIT),
+        None
+    );
+    let target = linux_target();
+    let (_root, state) = state();
+    let mut probe = linux_probe(LinuxScript {
+        partial_offload: true,
+        ..LinuxScript::default()
+    });
+    let run = probe_run(
+        &state,
+        Production::default(),
+        request("linux-spill", target.clone()),
+        &mut probe.measurement,
+        None,
+    )
+    .await;
+    assert_eq!(run.outcome.phase, ProbePhase::Applied, "{:?}", run.outcome);
+    assert_eq!(loads(&probe.world), [(184_320, true), (262_144, false)]);
+    assert_eq!(
+        lock(&probe.world).asks,
+        [
+            184_320 - VALIDATION_MARGIN_TOKENS,
+            262_144 - VALIDATION_MARGIN_TOKENS
+        ]
+    );
+    assert_eq!(applied_receipt(&state, &target, 1).context_tokens, 184_320);
+    let report = read_report(&state, "llama", "qwen4-abliterated")
+        .unwrap()
+        .unwrap();
+    let spill: Vec<_> = report
+        .alternatives
+        .iter()
+        .filter(|alternative| alternative.is_partial_offload())
+        .collect();
+    let [spill] = spill.as_slice() else {
+        panic!("one partial offload alternative: {:?}", report.alternatives);
+    };
+    assert_eq!(spill.context_tokens, Some(262_144));
+    assert!(!spill.is_validated());
+    // 108 tokens/s at depth entirely on the GPU, 65 with part on the CPU.
+    assert_eq!(
+        spill.reason.as_deref(),
+        Some("with CPU spill: 262,144 passed, recall exact, decode 65 tokens/s at depth (−40%)")
+    );
+    let load = report
+        .steps
+        .iter()
+        .find(|step| step.kind == ProbeStepKind::Load && step.context_tokens == Some(262_144))
+        .unwrap();
+    assert_eq!(load.outcome, ProbeStepOutcome::Passed);
+    assert_eq!(
+        load.placement.as_ref().unwrap().verdict,
+        PlacementVerdict::Spilled
+    );
+    // Only the run's own profile is a candidate; the spill is none.
+    assert!(
+        crate::capacity::read_candidate(&state, "linux-spill")
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(lock(&probe.world).running, None);
+
+    let (_busy_root, busy) = crate::capacity::tests::state();
+    let state = busy;
+    let mut probe = linux_probe(LinuxScript {
+        partial_offload: true,
+        foreign_at_load: Some(1),
+        ..LinuxScript::default()
+    });
+    let run = probe_run(
+        &state,
+        Production::default(),
+        request("linux-spill-busy", target.clone()),
+        &mut probe.measurement,
+        None,
+    )
+    .await;
+    assert_eq!(run.outcome.phase, ProbePhase::Applied, "{:?}", run.outcome);
+    assert_eq!(applied_receipt(&state, &target, 1).context_tokens, 184_320);
+    let report = read_report(&state, "llama", "qwen4-abliterated")
+        .unwrap()
+        .unwrap();
+    let spill = report
+        .alternatives
+        .iter()
+        .find(|alternative| alternative.is_partial_offload())
+        .unwrap();
+    assert!(
+        spill
+            .reason
+            .as_deref()
+            .unwrap()
+            .starts_with("with CPU spill: not measured: Stopped the capacity probe"),
+        "{spill:?}"
+    );
+    assert_eq!(lock(&probe.world).running, None);
+}
+
+#[tokio::test]
+async fn another_gpu_job_stops_the_probe_engine_and_defers() {
+    let (_root, state) = state();
+    let target = linux_target();
+    let previous = previous_receipt(&state, &target);
+    let mut probe = linux_probe(LinuxScript {
+        foreign_at_load: Some(0),
+        ..LinuxScript::default()
+    });
+    let run = probe_run(
+        &state,
+        Production::default(),
+        request("linux-foreign", target.clone()),
+        &mut probe.measurement,
+        None,
+    )
+    .await;
+    assert_eq!(run.outcome.phase, ProbePhase::Deferred);
+    assert_eq!(run.outcome.deferred, Some(DeferReason::GpuBusy));
+    let detail = run.outcome.detail.unwrap();
+    assert!(
+        detail.starts_with("Stopped the capacity probe: process 48213 (python3)"),
+        "{detail}"
+    );
+    assert_eq!(lock(&probe.world).running, None);
+    assert_eq!(current_receipt(&state, &target.profile), Some(previous));
+    assert_eq!(
+        run.production.events,
+        ["drained", "stop", "launch", "reopen"]
+    );
+}
+
+// Decisions.
+
+#[test]
+fn a_receipt_method_stays_short_and_free_of_control_characters() {
+    let method = receipt_method("omlx resident", 1, "validated 589824 (recall 4/4)", "run-1");
+    assert!(method.starts_with("quip-probe v1 omlx resident k=1: validated 589824"));
+    assert!(
+        method.contains(concat!("; quip ", env!("CARGO_PKG_VERSION"), " (")),
+        "{method}"
+    );
+    assert!(!method.contains("quip quip"), "{method}");
+    assert!(method.ends_with("); run run-1"), "{method}");
+    let two = receipt_method("omlx resident", 2, "validated 573440", "run-2");
+    assert!(two.contains("k=2: validated 573440, concurrent peaks modeled"));
+    let long = receipt_method(
+        "omlx\nresident\u{7}",
+        3,
+        &"é\tsummary\r".repeat(400),
+        &"r".repeat(64),
+    );
+    assert!(long.len() <= MAX_METHOD_BYTES);
+    assert!(long.len() > MAX_METHOD_BYTES - 4);
+    assert!(!long.chars().any(char::is_control));
+    // A receipt with that method is valid.
+    let receipt = CapacityReceipt::new(linux_target().profile, 184_320, 1, long);
+    let (_root, state) = state();
+    write_receipt(&state, &receipt).unwrap();
+}
+
+// Cancellation and the time budget.
+
+#[tokio::test]
+async fn a_cancel_in_any_phase_ends_cancelled_with_the_previous_limits() {
+    let target = mac_target(InstancePolicy::Automatic { max: 1 }, None);
+    // While waiting for work to drain: production never stopped.
+    let (_root, state) = state();
+    let previous = previous_receipt(&state, &target);
+    let cancel = ProbeCancel::new();
+    let production = Production {
+        cancel_in_drain: Some(cancel.clone()),
+        ..Production::default()
+    };
+    let mut probe = mac_probe(
+        MacScript::default(),
+        InstancePolicy::Automatic { max: 1 },
+        false,
+    );
+    let run = probe_run(
+        &state,
+        production,
+        request("cancel-pending", target.clone()),
+        &mut probe.measurement,
+        Some(cancel),
+    )
+    .await;
+    assert_eq!(run.outcome.phase, ProbePhase::Cancelled);
+    assert_eq!(run.production.events, ["drained", "reopen"]);
+    assert_eq!(
+        current_receipt(&state, &target.profile),
+        Some(previous.clone())
+    );
+
+    // While production stops.
+    let (_root, state) = self::state();
+    write_receipt(&state, &previous).unwrap();
+    let cancel = ProbeCancel::new();
+    let production = Production {
+        cancel_in_stop: Some(cancel.clone()),
+        ..Production::default()
+    };
+    let mut probe = mac_probe(
+        MacScript::default(),
+        InstancePolicy::Automatic { max: 1 },
+        false,
+    );
+    let run = probe_run(
+        &state,
+        production,
+        request("cancel-stopping", target.clone()),
+        &mut probe.measurement,
+        Some(cancel),
+    )
+    .await;
+    assert_eq!(run.outcome.phase, ProbePhase::Cancelled);
+    assert_eq!(
+        run.production.events,
+        ["drained", "stop", "launch", "reopen"]
+    );
+    assert!(lock(&probe.world).starts.is_empty());
+    assert_eq!(
+        current_receipt(&state, &target.profile),
+        Some(previous.clone())
+    );
+
+    // While measuring: during the load, a calibration and a validation.
+    for (load_twists, ask_twists) in [
+        (
+            vec![(
+                0,
+                Twist {
+                    cancel: true,
+                    slow: Some(Duration::from_secs(5)),
+                },
+            )],
+            vec![],
+        ),
+        (
+            vec![],
+            vec![(
+                1,
+                Twist {
+                    cancel: true,
+                    slow: Some(Duration::from_secs(5)),
+                },
+            )],
+        ),
+        (
+            vec![],
+            vec![(
+                2,
+                Twist {
+                    cancel: true,
+                    slow: Some(Duration::from_secs(5)),
+                },
+            )],
+        ),
+    ] {
+        let (_root, state) = self::state();
+        write_receipt(&state, &previous).unwrap();
+        let cancel = ProbeCancel::new();
+        let mut probe = mac_probe(
+            MacScript {
+                load_twists,
+                ask_twists,
+                ..MacScript::default()
+            },
+            InstancePolicy::Automatic { max: 1 },
+            false,
+        );
+        lock(&probe.world).cancel = cancel.clone();
+        let run = probe_run(
+            &state,
+            Production::default(),
+            request("cancel-measuring", target.clone()),
+            &mut probe.measurement,
+            Some(cancel),
+        )
+        .await;
+        assert_eq!(
+            run.outcome.phase,
+            ProbePhase::Cancelled,
+            "{:?}",
+            run.outcome
+        );
+        assert_eq!(
+            run.production.events,
+            ["drained", "stop", "launch", "reopen"]
+        );
+        assert_eq!(lock(&probe.world).running, None);
+        assert_eq!(
+            current_receipt(&state, &target.profile),
+            Some(previous.clone())
+        );
+        assert_eq!(read_probe_run(&state).unwrap().unwrap().engine, None);
+        assert!(run.outcome.report.is_none());
+    }
+
+    // While deciding and while applying, before production launches.
+    for phase in [ProbePhase::Deciding, ProbePhase::Applying] {
+        let (_root, state) = self::state();
+        write_receipt(&state, &previous).unwrap();
+        let mut controller = ProbeController::new(&state, Production::default());
+        let late = request("cancel-late", target.clone());
+        let cancel = late.cancel.clone();
+        let mut updates = controller.progress();
+        let watcher = tokio::spawn(async move {
+            while updates.changed().await.is_ok() {
+                if updates.borrow_and_update().phase == Some(phase) {
+                    cancel.cancel();
+                }
+            }
+        });
+        let mut probe = mac_probe(
+            MacScript::default(),
+            InstancePolicy::Automatic { max: 1 },
+            false,
+        );
+        let outcome = controller.run(late, &mut probe.measurement).await.unwrap();
+        watcher.abort();
+        assert_eq!(
+            outcome.phase,
+            ProbePhase::Cancelled,
+            "{phase:?} {outcome:?}"
+        );
+        assert_eq!(
+            controller.host().events,
+            ["drained", "stop", "launch", "reopen"]
+        );
+        assert_eq!(
+            current_receipt(&state, &target.profile),
+            Some(previous.clone())
+        );
+    }
+}
+
+/// Each run has its own cancel, so a cancelled run leaves the next one on
+/// the same controller cancellable, and a cancel from an earlier run never
+/// reaches it.
+#[tokio::test]
+async fn every_run_on_a_controller_is_cancelled_through_its_own_request() {
+    let (_root, state) = state();
+    let target = mac_target(InstancePolicy::Automatic { max: 1 }, None);
+    let first = request("first", target.clone());
+    let mut controller = ProbeController::new(
+        &state,
+        Production {
+            cancel_in_drain: Some(first.cancel.clone()),
+            ..Production::default()
+        },
+    );
+    let mut probe = mac_probe(
+        MacScript::default(),
+        InstancePolicy::Automatic { max: 1 },
+        false,
+    );
+    let outcome = controller.run(first, &mut probe.measurement).await.unwrap();
+    assert_eq!(outcome.phase, ProbePhase::Cancelled);
+    assert_eq!(controller.host().events, ["drained", "reopen"]);
+
+    // The drain hangs until the second run's own cancel arrives.
+    controller.host_mut().cancel_in_drain = None;
+    controller.host_mut().hang_drain = true;
+    let mut second = request("second", target.clone());
+    second.wait = Duration::from_secs(30);
+    let cancel = second.cancel.clone();
+    let canceller = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        cancel.cancel();
+    });
+    let started = std::time::Instant::now();
+    let outcome = controller
+        .run(second, &mut probe.measurement)
+        .await
+        .unwrap();
+    canceller.await.unwrap();
+    assert_eq!(outcome.phase, ProbePhase::Cancelled, "{outcome:?}");
+    assert!(started.elapsed() < Duration::from_secs(10));
+    assert!(!controller.host().closed);
+
+    // A third run is not cancelled by the second run's cancel.
+    controller.host_mut().hang_drain = false;
+    let outcome = controller
+        .run(request("third", target.clone()), &mut probe.measurement)
+        .await
+        .unwrap();
+    assert_eq!(outcome.phase, ProbePhase::Applied, "{outcome:?}");
+}
+
+#[tokio::test]
+async fn a_spent_time_budget_applies_only_a_validated_result() {
+    let target = mac_target(InstancePolicy::Automatic { max: 1 }, None);
+    let slow = |minutes: u64| Twist {
+        cancel: false,
+        slow: Some(Duration::from_secs(minutes * 60)),
+    };
+    // Spent in the load, a calibration or the first validation: nothing
+    // validated, so the previous limits stay.
+    for (load_twists, ask_twists) in [
+        (vec![(0, slow(50))], vec![]),
+        (vec![], vec![(0, slow(50))]),
+        (vec![], vec![(2, slow(50))]),
+    ] {
+        let (_root, state) = state();
+        let previous = previous_receipt(&state, &target);
+        let mut probe = mac_probe(
+            MacScript {
+                load_twists,
+                ask_twists,
+                ..MacScript::default()
+            },
+            InstancePolicy::Automatic { max: 1 },
+            false,
+        );
+        let run = probe_run(
+            &state,
+            Production::default(),
+            request("budget-spent", target.clone()),
+            &mut probe.measurement,
+            None,
+        )
+        .await;
+        assert_eq!(run.outcome.phase, ProbePhase::Failed, "{:?}", run.outcome);
+        assert_eq!(run.outcome.detail.as_deref(), Some(OUT_OF_TIME));
+        assert_eq!(
+            run.production.events,
+            ["drained", "stop", "launch", "reopen"]
+        );
+        assert_eq!(current_receipt(&state, &target.profile), Some(previous));
+        assert_eq!(lock(&probe.world).running, None);
+    }
+
+    // Spent in the step up: the validated ceiling below it applies.
+    let (_root, state) = state();
+    let mut probe = mac_probe(
+        MacScript {
+            validation_bytes_per_token: 32 * 1024,
+            ask_twists: vec![(3, slow(40))],
+            ..MacScript::default()
+        },
+        InstancePolicy::Automatic { max: 1 },
+        false,
+    );
+    let run = probe_run(
+        &state,
+        Production::default(),
+        request("budget-step-up", target.clone()),
+        &mut probe.measurement,
+        None,
+    )
+    .await;
+    assert_eq!(run.outcome.phase, ProbePhase::Applied, "{:?}", run.outcome);
+    assert_eq!(applied_receipt(&state, &target, 1).context_tokens, 581_632);
+    let report = read_report(&state, "omlx", "qwen4-abliterated")
+        .unwrap()
+        .unwrap();
+    assert!(
+        report
+            .decision
+            .limited_by
+            .starts_with("the probe's hard time budget")
+    );
+
+    // On Linux, spent in the first load.
+    let (_root, state) = self::state();
+    let target = linux_target();
+    let mut probe = linux_probe(LinuxScript {
+        load_twists: vec![(0, slow(25))],
+        ..LinuxScript::default()
+    });
+    let run = probe_run(
+        &state,
+        Production::default(),
+        request("linux-budget", target.clone()),
+        &mut probe.measurement,
+        None,
+    )
+    .await;
+    assert_eq!(run.outcome.phase, ProbePhase::Failed, "{:?}", run.outcome);
+    assert_eq!(current_receipt(&state, &target.profile), None);
+}
+
+#[tokio::test]
+async fn busy_work_or_a_refused_stop_defers_and_a_failed_launch_restores() {
+    let target = mac_target(InstancePolicy::Automatic { max: 1 }, None);
+    let (_root, state) = state();
+    let previous = previous_receipt(&state, &target);
+    let mut probe = mac_probe(
+        MacScript::default(),
+        InstancePolicy::Automatic { max: 1 },
+        false,
+    );
+    let mut busy = request("busy", target.clone());
+    busy.wait = Duration::from_millis(20);
+    let run = probe_run(
+        &state,
+        Production {
+            hang_drain: true,
+            ..Production::default()
+        },
+        busy,
+        &mut probe.measurement,
+        None,
+    )
+    .await;
+    assert_eq!(run.outcome.phase, ProbePhase::Deferred);
+    assert_eq!(run.outcome.deferred, Some(DeferReason::Busy));
+    assert_eq!(run.production.events, ["drained", "reopen"]);
+
+    let run = probe_run(
+        &state,
+        Production {
+            stop_error: Some(ProductionError::Busy("a shell started".into())),
+            ..Production::default()
+        },
+        request("refused", target.clone()),
+        &mut probe.measurement,
+        None,
+    )
+    .await;
+    assert_eq!(run.outcome.phase, ProbePhase::Deferred);
+    assert_eq!(run.production.events, ["drained", "stop", "reopen"]);
+
+    // A stop that failed may have got part of the way: production is
+    // launched again.
+    let run = probe_run(
+        &state,
+        Production {
+            stop_error: Some(ProductionError::Failed("the engine did not exit".into())),
+            ..Production::default()
+        },
+        request("stop-fails", target.clone()),
+        &mut probe.measurement,
+        None,
+    )
+    .await;
+    assert_eq!(run.outcome.phase, ProbePhase::Failed);
+    assert_eq!(
+        run.outcome.detail.as_deref(),
+        Some("production did not stop: the engine did not exit")
+    );
+    assert_eq!(
+        run.production.events,
+        ["drained", "stop", "launch", "reopen"]
+    );
+    let record = read_probe_run(&state).unwrap().unwrap();
+    assert_eq!(record.phase, ProbePhase::Failed);
+    assert_eq!(
+        current_receipt(&state, &target.profile),
+        Some(previous.clone())
+    );
+
+    // The new receipt does not launch: the previous one is restored and
+    // production relaunched with it.
+    let mut probe = mac_probe(
+        MacScript::default(),
+        InstancePolicy::Automatic { max: 1 },
+        false,
+    );
+    let run = probe_run(
+        &state,
+        Production {
+            failed_launches: 1,
+            ..Production::default()
+        },
+        request("launch-fails", target.clone()),
+        &mut probe.measurement,
+        None,
+    )
+    .await;
+    assert_eq!(run.outcome.phase, ProbePhase::Failed);
+    assert!(
+        run.outcome
+            .detail
+            .unwrap()
+            .contains("the previous limits are restored")
+    );
+    assert_eq!(
+        run.production.events,
+        ["drained", "stop", "launch", "launch", "reopen"]
+    );
+    assert_eq!(current_receipt(&state, &target.profile), Some(previous));
+}
+
+/// A measurement that ends as scripted, without engines.
+struct Scripted(Measured);
+
+impl Measurement for Scripted {
+    async fn measure(&mut self, _: &mut MeasureContext<'_>) -> Measured {
+        self.0.clone()
+    }
+}
+
+/// A validated result whose step, reason, alternative and limit all carry
+/// `detail`.
+fn result_with(detail: &str) -> ProbeResult {
+    let mut step = ProbeStep::new(ProbeStepKind::Validate, ProbeStepOutcome::Error);
+    step.detail = Some(detail.into());
+    ProbeResult {
+        context_tokens: 131_072,
+        output_tokens: 32_768,
+        instances: 1,
+        recommended_instances: 1,
+        ple_ssd_offload: false,
+        quantization: None,
+        validated: true,
+        limited_by: format!("the memory budget B\n{detail}"),
+        reasons: vec![detail.into()],
+        alternatives: vec![ProbeAlternative {
+            instances: None,
+            ple_ssd_offload: Some(true),
+            quantization: None,
+            available: false,
+            measured: true,
+            context_tokens: None,
+            reason: Some(format!("not measured: {detail}")),
+            resident_bytes: None,
+        }],
+        quantizations: Vec::new(),
+        steps: vec![step],
+        conditions: ProbeConditions::default(),
+        memory_model: None,
+        vram_model: None,
+        method_label: "omlx resident".into(),
+        method_summary: "validated 131072 (recall 4/4)".into(),
+    }
+}
+
+/// Records refuse control characters and text past 4 KiB, so a detail with
+/// a backend's newline or tab, or one past that size, is cleaned and cut
+/// before it is written: the run still ends, and the next one starts.
+#[tokio::test]
+async fn a_detail_with_control_characters_or_past_4_kib_still_ends_the_run() {
+    let target = mac_target(InstancePolicy::Automatic { max: 1 }, None);
+    let traceback = "a 589,824-token request failed: Internal Server Error\n  File \"server.py\", \
+                     line 1,\tin handle";
+    let long = format!(
+        "a 589,824-token request failed: {}",
+        "\u{e9}".repeat(5 * 1024 / 2)
+    );
+    let clean = |text: &str, max: usize| {
+        assert!(!text.chars().any(char::is_control), "{text:?}");
+        assert!(text.len() <= max, "{}", text.len());
+    };
+    for detail in [traceback.to_string(), long.clone()] {
+        let (_root, state) = state();
+        let previous = previous_receipt(&state, &target);
+        let run = probe_run(
+            &state,
+            Production::default(),
+            request("failed-detail", target.clone()),
+            &mut Scripted(Measured::Failed(detail.clone())),
+            None,
+        )
+        .await;
+        assert_eq!(run.outcome.phase, ProbePhase::Failed);
+        let text = run.outcome.detail.unwrap();
+        clean(&text, MAX_RUN_DETAIL_BYTES);
+        assert!(
+            text.starts_with("a 589,824-token request failed: "),
+            "{text}"
+        );
+        let record = read_probe_run(&state).unwrap().unwrap();
+        assert_eq!(record.phase, ProbePhase::Failed);
+        assert_eq!(record.detail, Some(text));
+        assert_eq!(current_receipt(&state, &target.profile), Some(previous));
+        let next = probe_run(
+            &state,
+            Production::default(),
+            request("next", target.clone()),
+            &mut Scripted(Measured::Cancelled),
+            None,
+        )
+        .await;
+        assert_eq!(next.outcome.phase, ProbePhase::Cancelled);
+
+        // A relaunch that fails after it is still told, however long the
+        // detail before it.
+        let run = probe_run(
+            &state,
+            Production {
+                failed_launches: 1,
+                ..Production::default()
+            },
+            request("relaunch-fails", target.clone()),
+            &mut Scripted(Measured::Failed(detail.clone())),
+            None,
+        )
+        .await;
+        let text = run.outcome.detail.unwrap();
+        clean(&text, MAX_RUN_DETAIL_BYTES);
+        assert!(
+            text.ends_with(
+                "; production did not relaunch: the fake engine refused to launch. Run `quip \
+                 engine start` to retry"
+            ),
+            "{text}"
+        );
+        assert_eq!(read_probe_run(&state).unwrap().unwrap().detail, Some(text));
+    }
+
+    // In a step, an alternative, a reason or the limit, the report is
+    // still written and the receipt applies.
+    for detail in [traceback, long.as_str()] {
+        let (_root, state) = state();
+        let run = probe_run(
+            &state,
+            Production::default(),
+            request("step-detail", target.clone()),
+            &mut Scripted(Measured::Result(Box::new(result_with(detail)))),
+            None,
+        )
+        .await;
+        assert_eq!(run.outcome.phase, ProbePhase::Applied, "{:?}", run.outcome);
+        let report = read_report(&state, "omlx", "qwen4-abliterated")
+            .unwrap()
+            .unwrap();
+        clean(report.steps[0].detail.as_deref().unwrap(), MAX_DETAIL_BYTES);
+        clean(&report.decision.limited_by, MAX_DETAIL_BYTES);
+        clean(&report.decision.reasons[0], MAX_DETAIL_BYTES);
+        clean(
+            report.alternatives[0].reason.as_deref().unwrap(),
+            MAX_DETAIL_BYTES,
+        );
+        assert_eq!(applied_receipt(&state, &target, 1).context_tokens, 131_072);
+    }
+}
+
+#[tokio::test]
+async fn a_dry_run_writes_a_candidate_and_relaunches_production_unchanged() {
+    let (_root, state) = state();
+    let target = mac_target(InstancePolicy::Automatic { max: 1 }, None);
+    let previous = previous_receipt(&state, &target);
+    let mut probe = mac_probe(
+        MacScript::default(),
+        InstancePolicy::Automatic { max: 1 },
+        false,
+    );
+    let mut dry = request("dry-run", target.clone());
+    dry.mode = ProbeMode::DryRun;
+    let run = probe_run(
+        &state,
+        Production::default(),
+        dry,
+        &mut probe.measurement,
+        None,
+    )
+    .await;
+    assert_eq!(run.outcome.phase, ProbePhase::Proposed);
+    assert_eq!(
+        run.production.events,
+        ["drained", "stop", "launch", "reopen"]
+    );
+    assert_eq!(current_receipt(&state, &target.profile), Some(previous));
+    let candidate = crate::capacity::read_candidate(&state, "dry-run")
+        .unwrap()
+        .unwrap();
+    assert_eq!(candidate.receipt.context_tokens, 581_632);
+    assert_eq!(Some(candidate.receipt), run.outcome.receipt);
+}
+
+/// `quip probe --apply`: a dry run's candidate is applied by a run that
+/// drains, stops production, writes the receipt and relaunches with it,
+/// without measuring; a failed launch restores the previous receipt.
+#[tokio::test]
+async fn an_installed_candidate_applies_without_measuring_and_rolls_back_a_failed_launch() {
+    let (_root, state) = state();
+    let target = mac_target(InstancePolicy::Automatic { max: 1 }, None);
+    let previous = previous_receipt(&state, &target);
+    let candidate = CapacityReceipt::new(
+        target.profile.clone(),
+        524_288,
+        previous.measured_at_ms + 1,
+        "quip-probe v1 omlx k=1: candidate",
+    );
+    let install = |run_id: &str| {
+        let mut install = request(run_id, target.clone());
+        install.mode = ProbeMode::Install(Box::new(candidate.clone()));
+        install
+    };
+    // The measurement fails if it is asked for anything.
+    let mut unused = Scripted(Measured::Failed("measured".into()));
+
+    let run = probe_run(
+        &state,
+        Production {
+            failed_launches: 1,
+            ..Production::default()
+        },
+        install("install-fails"),
+        &mut unused,
+        None,
+    )
+    .await;
+    assert_eq!(run.outcome.phase, ProbePhase::Failed);
+    assert!(
+        run.outcome
+            .detail
+            .as_deref()
+            .unwrap()
+            .contains("the previous limits are restored"),
+        "{:?}",
+        run.outcome.detail
+    );
+    assert_eq!(
+        run.production.events,
+        ["drained", "stop", "launch", "launch", "reopen"]
+    );
+    assert_eq!(
+        current_receipt(&state, &target.profile),
+        Some(previous.clone())
+    );
+
+    let run = probe_run(
+        &state,
+        Production::default(),
+        install("install"),
+        &mut unused,
+        None,
+    )
+    .await;
+    assert_eq!(run.outcome.phase, ProbePhase::Applied, "{:?}", run.outcome);
+    assert_eq!(
+        run.outcome.detail.as_deref(),
+        Some("applied the candidate 524,288 tokens with 1 instance")
+    );
+    assert_eq!(
+        run.production.events,
+        ["drained", "stop", "launch", "reopen"]
+    );
+    assert_eq!(run.outcome.receipt.as_ref(), Some(&candidate));
+    assert_eq!(
+        current_receipt(&state, &target.profile),
+        Some(candidate.clone())
+    );
+    let phases: Vec<_> = run.progress.iter().filter_map(|p| p.phase).collect();
+    assert!(!phases.contains(&ProbePhase::Measuring), "{phases:?}");
+    let record = read_probe_run(&state).unwrap().unwrap();
+    assert_eq!(
+        (record.phase, record.candidate, record.previous_receipt),
+        (ProbePhase::Applied, Some(candidate), Some(previous))
+    );
+}
+
+#[tokio::test]
+async fn a_second_run_is_refused_while_one_is_unfinished() {
+    let (_root, state) = state();
+    let target = mac_target(InstancePolicy::Automatic { max: 1 }, None);
+    let active = ProbeRun {
+        schema_version: CAPACITY_RECORD_SCHEMA_VERSION,
+        run_id: "first".into(),
+        phase: ProbePhase::Measuring,
+        backend: "omlx".into(),
+        model: "qwen4-abliterated".into(),
+        started_at_ms: 1,
+        updated_at_ms: 1,
+        engine: None,
+        previous_receipt: None,
+        candidate: None,
+        detail: None,
+        measurements: None,
+    };
+    write_probe_run(&state, &active).unwrap();
+    let mut controller = ProbeController::new(&state, Production::default());
+    let mut probe = mac_probe(
+        MacScript::default(),
+        InstancePolicy::Automatic { max: 1 },
+        false,
+    );
+    let error = controller
+        .run(request("second", target), &mut probe.measurement)
+        .await
+        .unwrap_err();
+    assert_eq!(error.to_string(), "a probe is already running (run first)");
+    assert!(controller.host().events.is_empty());
+}
+
+// Resume and crash recovery.
+
+#[tokio::test]
+async fn a_rerun_continues_from_the_calibrations_in_the_run_record() {
+    let (_root, state) = state();
+    let target = mac_target(InstancePolicy::Automatic { max: 1 }, None);
+    let cancel = ProbeCancel::new();
+    let mut probe = mac_probe(
+        MacScript {
+            ask_twists: vec![(
+                2,
+                Twist {
+                    cancel: true,
+                    slow: None,
+                },
+            )],
+            ..MacScript::default()
+        },
+        InstancePolicy::Automatic { max: 1 },
+        false,
+    );
+    lock(&probe.world).cancel = cancel.clone();
+    let first = probe_run(
+        &state,
+        Production::default(),
+        request("first", target.clone()),
+        &mut probe.measurement,
+        Some(cancel),
+    )
+    .await;
+    assert_eq!(first.outcome.phase, ProbePhase::Cancelled);
+    let measurements = read_probe_run(&state)
+        .unwrap()
+        .unwrap()
+        .measurements
+        .unwrap();
+    assert_eq!(measurements.calibrations.len(), 2);
+
+    let mut probe = mac_probe(
+        MacScript::default(),
+        InstancePolicy::Automatic { max: 1 },
+        false,
+    );
+    let second = probe_run(
+        &state,
+        Production::default(),
+        request("second", target.clone()),
+        &mut probe.measurement,
+        None,
+    )
+    .await;
+    assert_eq!(
+        second.outcome.phase,
+        ProbePhase::Applied,
+        "{:?}",
+        second.outcome
+    );
+    // No calibration: straight to the prediction.
+    assert_eq!(
+        lock(&probe.world).asks,
+        [581_632 - VALIDATION_MARGIN_TOKENS]
+    );
+    let record = read_probe_run(&state).unwrap().unwrap();
+    assert_eq!(record.run_id, "second");
+    assert_eq!(record.measurements, Some(measurements.clone()));
+    assert!(steps(&second.outcome, &state, ProbeStepKind::Calibrate).is_empty());
+
+    // Another profile measures afresh.
+    let other = mac_target(InstancePolicy::Automatic { max: 1 }, None);
+    let other = CapacityTarget {
+        profile: CapacityProfile {
+            weights: "fixture/qwen4@4567".into(),
+            ..other.profile
+        },
+        ..other
+    };
+    let mut probe = mac_probe(
+        MacScript::default(),
+        InstancePolicy::Automatic { max: 1 },
+        false,
+    );
+    let third = probe_run(
+        &state,
+        Production::default(),
+        request("third", other),
+        &mut probe.measurement,
+        None,
+    )
+    .await;
+    assert_eq!(third.outcome.phase, ProbePhase::Applied);
+    assert_eq!(lock(&probe.world).asks.len(), 3);
+}
+
+/// A validation is never reused across runs: with calibrations from an
+/// earlier run and every validation failing, the fallback stands only on a
+/// calibration size this run asked again.
+#[tokio::test]
+async fn reused_calibrations_stand_after_failed_validations_only_once_asked_again() {
+    let target = mac_target(InstancePolicy::Automatic { max: 1 }, None);
+    for (abort_above, expected) in [(Some(32_768), Some(32_768)), (Some(16_384), None)] {
+        let (_root, state) = state();
+        let previous = previous_receipt(&state, &target);
+        let cancel = ProbeCancel::new();
+        let mut probe = mac_probe(
+            MacScript {
+                ask_twists: vec![(
+                    2,
+                    Twist {
+                        cancel: true,
+                        slow: None,
+                    },
+                )],
+                ..MacScript::default()
+            },
+            InstancePolicy::Automatic { max: 1 },
+            false,
+        );
+        lock(&probe.world).cancel = cancel.clone();
+        let first = probe_run(
+            &state,
+            Production::default(),
+            request("first", target.clone()),
+            &mut probe.measurement,
+            Some(cancel),
+        )
+        .await;
+        assert_eq!(first.outcome.phase, ProbePhase::Cancelled);
+
+        // The host is busier now: every request above `abort_above` breaks
+        // the memory contract.
+        let mut probe = mac_probe(
+            MacScript {
+                abort_above,
+                ..MacScript::default()
+            },
+            InstancePolicy::Automatic { max: 1 },
+            false,
+        );
+        let second = probe_run(
+            &state,
+            Production::default(),
+            request("second", target.clone()),
+            &mut probe.measurement,
+            None,
+        )
+        .await;
+        let asks = lock(&probe.world).asks.clone();
+        let failed = [581_632, step_down(581_632), step_down(step_down(581_632))]
+            .map(|context| context - VALIDATION_MARGIN_TOKENS);
+        assert_eq!(asks[..3], failed, "{asks:?}");
+        // The calibration sizes again, largest first, until one passes.
+        match expected {
+            Some(context) => {
+                assert_eq!(asks[3..], [131_072, 32_768]);
+                assert_eq!(
+                    second.outcome.phase,
+                    ProbePhase::Applied,
+                    "{:?}",
+                    second.outcome
+                );
+                let receipt = applied_receipt(&state, &target, 1);
+                assert_eq!(receipt.context_tokens, context);
+                assert!(
+                    receipt
+                        .method
+                        .contains("calibrated 32768 after failed validations"),
+                    "{}",
+                    receipt.method
+                );
+                let report = read_report(&state, "omlx", "qwen4-abliterated")
+                    .unwrap()
+                    .unwrap();
+                assert!(
+                    report
+                        .decision
+                        .limited_by
+                        .contains("the 32,768-token calibration stands"),
+                    "{}",
+                    report.decision.limited_by
+                );
+                assert_eq!(
+                    steps(&second.outcome, &state, ProbeStepKind::Calibrate)
+                        .last()
+                        .map(|(_, outcome)| *outcome),
+                    Some(ProbeStepOutcome::Passed)
+                );
+            }
+            None => {
+                assert_eq!(asks[3..], [131_072, 32_768]);
+                assert_eq!(second.outcome.phase, ProbePhase::Failed);
+                let detail = second.outcome.detail.unwrap();
+                assert!(detail.contains("no validation passed"), "{detail}");
+                assert_eq!(current_receipt(&state, &target.profile), Some(previous));
+            }
+        }
+    }
+}
+
+/// A measurement used for a second run starts afresh: no steps, progress,
+/// footprint or load count of the first one carries over.
+#[tokio::test]
+async fn a_reused_measurement_starts_each_run_afresh() {
+    let target = mac_target(InstancePolicy::Automatic { max: 1 }, None);
+    let cancel = ProbeCancel::new();
+    let mut probe = mac_probe(
+        MacScript {
+            guard: Some((80 * 1024, 96 * GIB)),
+            ask_twists: vec![(
+                3,
+                Twist {
+                    cancel: true,
+                    slow: Some(Duration::from_secs(5)),
+                },
+            )],
+            ..MacScript::default()
+        },
+        InstancePolicy::Automatic { max: 1 },
+        false,
+    );
+    lock(&probe.world).cancel = cancel.clone();
+    let (_root, state) = state();
+    let first = probe_run(
+        &state,
+        Production::default(),
+        request("first", target.clone()),
+        &mut probe.measurement,
+        Some(cancel),
+    )
+    .await;
+    assert_eq!(first.outcome.phase, ProbePhase::Cancelled);
+
+    // Another profile on a host without the guard's refusal.
+    {
+        let mut world = lock(&probe.world);
+        world.script.guard = None;
+        world.script.ask_twists.clear();
+    }
+    let mut other = target.clone();
+    other.profile.weights = "fixture/qwen4@4567".into();
+    let (_root, state) = self::state();
+    let second = probe_run(
+        &state,
+        Production::default(),
+        request("second", other.clone()),
+        &mut probe.measurement,
+        None,
+    )
+    .await;
+    assert_eq!(
+        second.outcome.phase,
+        ProbePhase::Applied,
+        "{:?}",
+        second.outcome
+    );
+    let report = read_report(&state, "omlx", "qwen4-abliterated")
+        .unwrap()
+        .unwrap();
+    let kinds: Vec<ProbeStepKind> = report.steps.iter().map(|step| step.kind).collect();
+    assert_eq!(
+        kinds,
+        [
+            ProbeStepKind::Load,
+            ProbeStepKind::Calibrate,
+            ProbeStepKind::Calibrate,
+            ProbeStepKind::Validate
+        ]
+    );
+    assert_eq!(report.memory_model.unwrap().guard_bytes_per_token, None);
+    let first_step = second
+        .progress
+        .iter()
+        .find(|progress| progress.step.steps > 0)
+        .unwrap();
+    assert_eq!(first_step.step.step, 1);
+
+    // On Linux, the first load of the second run is predicted as cold as
+    // the page cache says, not warm from the first run's load.
+    let cold = LinuxScript {
+        prediction: LoadPrediction {
+            file_bytes: 18_500_000_000,
+            resident_bytes: Some(0),
+            unknown: None,
+        },
+        ask_twists: vec![(
+            0,
+            Twist {
+                cancel: true,
+                slow: Some(Duration::from_secs(5)),
+            },
+        )],
+        ..LinuxScript::default()
+    };
+    let cancel = ProbeCancel::new();
+    let mut probe = linux_probe(cold);
+    lock(&probe.world).cancel = cancel.clone();
+    let target = linux_target();
+    let (_root, state) = self::state();
+    let first = probe_run(
+        &state,
+        Production::default(),
+        request("first", target.clone()),
+        &mut probe.measurement,
+        Some(cancel),
+    )
+    .await;
+    assert_eq!(first.outcome.phase, ProbePhase::Cancelled);
+    lock(&probe.world).script.ask_twists.clear();
+    let (_root, state) = self::state();
+    let second = probe_run(
+        &state,
+        Production::default(),
+        request("second", target.clone()),
+        &mut probe.measurement,
+        None,
+    )
+    .await;
+    assert_eq!(
+        second.outcome.phase,
+        ProbePhase::Applied,
+        "{:?}",
+        second.outcome
+    );
+    let load = second
+        .progress
+        .iter()
+        .find(|progress| progress.step.detail.starts_with("Loading at"))
+        .unwrap();
+    assert_eq!(load.step.step, 2);
+    assert_eq!(load.step.eta, Some(Duration::from_secs(90)));
+    let report = read_report(&state, "llama", "qwen4-abliterated")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        report
+            .steps
+            .iter()
+            .filter(|step| step.kind == ProbeStepKind::Load)
+            .count(),
+        1
+    );
+}
+
+fn recorded_run(
+    phase: ProbePhase,
+    previous: Option<CapacityReceipt>,
+    candidate: Option<CapacityReceipt>,
+) -> ProbeRun {
+    ProbeRun {
+        schema_version: CAPACITY_RECORD_SCHEMA_VERSION,
+        run_id: "crashed".into(),
+        phase,
+        backend: "omlx".into(),
+        model: "qwen4-abliterated".into(),
+        started_at_ms: 1_796_774_400_000,
+        updated_at_ms: 1_796_774_500_000,
+        engine: Some(identity(MAC_PID)),
+        previous_receipt: previous,
+        candidate,
+        detail: None,
+        measurements: None,
+    }
+}
+
+#[test]
+fn crash_recovery_marks_pending_and_measuring_runs_interrupted() {
+    let pending = recorded_run(ProbePhase::Pending, None, None);
+    let plan = recovery_plan(&pending, None).unwrap();
+    assert_eq!(plan.mark, ProbePhase::Interrupted);
+    assert_eq!(plan.stop_engine, None);
+    assert_eq!(plan.restore_receipt, None);
+
+    let target = mac_target(InstancePolicy::Automatic { max: 1 }, None);
+    let (_root, state) = state();
+    let previous = previous_receipt(&state, &target);
+    let mut measuring = recorded_run(ProbePhase::Measuring, Some(previous.clone()), None);
+    write_probe_run(&state, &measuring).unwrap();
+    let plan = recovery_plan(&measuring, None).unwrap();
+    assert_eq!(plan.stop_engine, Some(identity(MAC_PID)));
+    assert_eq!(plan.restore_receipt, None);
+    assert_eq!(plan.mark, ProbePhase::Interrupted);
+    recover(&state, &mut measuring, &plan).unwrap();
+    let recovered = read_probe_run(&state).unwrap().unwrap();
+    assert_eq!(recovered.phase, ProbePhase::Interrupted);
+    assert_eq!(recovered.engine, None);
+    assert_eq!(current_receipt(&state, &target.profile), Some(previous));
+
+    // A finished run needs nothing.
+    assert_eq!(recovery_plan(&recovered, None), None);
+}
+
+#[test]
+fn crash_recovery_of_an_applying_run_keeps_a_launched_candidate_or_restores() {
+    let target = mac_target(InstancePolicy::Automatic { max: 1 }, None);
+    let (_root, state) = state();
+    let previous = previous_receipt(&state, &target);
+    let candidate = CapacityReceipt::new(
+        target.profile.clone(),
+        581_632,
+        1_796_774_450_000,
+        "quip-probe v1 omlx resident k=1: validated 581632",
+    );
+    write_receipt(&state, &candidate).unwrap();
+    let mut applying = recorded_run(
+        ProbePhase::Applying,
+        Some(previous.clone()),
+        Some(candidate.clone()),
+    );
+    write_probe_run(&state, &applying).unwrap();
+    let launched = |digest: Option<String>, at: u64| AppliedCapacity {
+        schema_version: CAPACITY_RECORD_SCHEMA_VERSION,
+        applied_at_ms: at,
+        backend: "omlx".into(),
+        model: "qwen4-abliterated".into(),
+        receipt_digest: digest,
+        context_tokens: 581_632,
+        instances: 1,
+        automatic: true,
+        reason: "measured".into(),
+    };
+
+    // Production launched with the candidate after the run's last record.
+    let applied = launched(Some(candidate.digest()), applying.updated_at_ms + 10);
+    write_applied(&state, &applied).unwrap();
+    let plan = recovery_plan(&applying, Some(&applied)).unwrap();
+    assert_eq!(plan.mark, ProbePhase::Applied);
+    assert_eq!(plan.restore_receipt, None);
+
+    // A launch before the run, or with another receipt, is not the
+    // candidate's: the previous receipt comes back.
+    for applied in [
+        launched(Some(candidate.digest()), applying.updated_at_ms - 10),
+        launched(Some(previous.digest()), applying.updated_at_ms + 10),
+        launched(None, applying.updated_at_ms + 10),
+    ] {
+        let plan = recovery_plan(&applying, Some(&applied)).unwrap();
+        assert_eq!(plan.mark, ProbePhase::Interrupted);
+        assert_eq!(plan.restore_receipt, Some(Some(previous.clone())));
+    }
+    let plan = recovery_plan(&applying, None).unwrap();
+    assert_eq!(plan.stop_engine, Some(identity(MAC_PID)));
+    recover(&state, &mut applying, &plan).unwrap();
+    assert_eq!(current_receipt(&state, &target.profile), Some(previous));
+    assert_eq!(
+        read_probe_run(&state).unwrap().unwrap().phase,
+        ProbePhase::Interrupted
+    );
+
+    // With no previous receipt, the candidate is removed.
+    let mut applying = recorded_run(ProbePhase::Applying, None, Some(candidate.clone()));
+    write_receipt(&state, &candidate).unwrap();
+    let plan = recovery_plan(&applying, None).unwrap();
+    assert_eq!(plan.restore_receipt, Some(None));
+    recover(&state, &mut applying, &plan).unwrap();
+    assert_eq!(current_receipt(&state, &target.profile), None);
+}

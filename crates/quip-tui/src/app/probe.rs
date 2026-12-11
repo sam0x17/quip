@@ -1,0 +1,1011 @@
+//! The `/probe` modal: the plan of a hardware capacity probe, its live
+//! progress and its result, drawn with the settings dialog's select list,
+//! hints and checkboxes and the tree's loader row, so keys and theming
+//! match the reference agent's dialogs. Every request goes to the daemon over the runtime
+//! client: the daemon owns the engine and runs the probe.
+//!
+//! Escape hides a running probe's modal; the footer keeps `probe NN%`
+//! until it ends. Once per daemon generation, a managed engine running at
+//! its conservative unmeasured context shows a banner offering `/probe`
+//! until it is dismissed (`auto_probe = "prompt"`, the default, and
+//! `"idle"`, which also says the daemon measures it when idle and then
+//! reports the outcome of an automatic run that daemon ended; `"off"` shows
+//! none). Dismissing the offer or an outcome holds in later terminals too.
+//! The engine's capacity health shows in the same place first: a ceiling
+//! held lower after capacity errors, a load kept partly on the CPU, and,
+//! unless `auto_probe = "off"`, a measurement repeated spills made suspect.
+
+use super::{
+    models::grouped,
+    settings::{CHECKED, UNCHECKED, checkbox, hint, push_choices, push_text},
+    tree::summary::progress_row,
+};
+use crate::{palette::role, settings::InstancesCheck, transcript::safe_text};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use quip_types::{
+    AutoProbe, CapacityCommand, CapacityPhase, CapacityProbeRequest, CapacityRun, CapacityScope,
+    CapacityStart, CapacityStatus, CapacitySummary, CapacityTrigger, EngineBackend, MemoryMode,
+};
+use ratatui::{
+    style::Modifier,
+    text::{Line, Span},
+};
+use std::path::{Path, PathBuf};
+
+const TITLE: &str = "Hardware probe";
+const USAGE: &str = "Usage: /probe [context|instances|dry-run|status|cancel]";
+/// The plan's note when `/probe instances` cannot decide as `quip probe
+/// --instances-only` does.
+const INSTANCES_NOTE: &str = "This terminal cannot check the instance count by itself: Start \
+                              probe runs a full probe, which also measures the context. `quip \
+                              probe --instances-only` checks the count without a probe.";
+/// The file that remembers the daemon generations whose offer and the
+/// automatic runs whose outcome were dismissed, one per line, so a later
+/// terminal does not show them again.
+const BANNER_FILE: &str = "probe-banner-dismissed";
+/// The dismissals the file keeps, newest last.
+const BANNER_FILE_KEYS: usize = 16;
+
+/// What a key in the modal asks the app to do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Effect {
+    Stay,
+    /// Close the modal.
+    Close,
+    /// Hide the modal while the probe runs; the footer keeps its progress.
+    Hide,
+    Send(CapacityCommand),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum View {
+    Plan,
+    Progress,
+    Result,
+}
+
+/// The plan's select list, in order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Choice {
+    Start,
+    RequestBoundary,
+    IncludeOffload,
+    Cancel,
+}
+
+pub(super) struct Modal {
+    view: View,
+    selected: usize,
+    scope: CapacityScope,
+    dry_run: bool,
+    request_boundary: bool,
+    include_offload: bool,
+    /// Why the plan opened, shown above its choices.
+    note: Option<&'static str>,
+}
+
+/// What the app shows of a capacity answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Said {
+    /// A result or a refusal of a request the user made, for the
+    /// transcript.
+    Notice(String),
+    /// A background read the daemon refused, for the status line once.
+    Status(String),
+}
+
+/// The chat open in this terminal, for the chats a probe compacts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct OpenChat<'a> {
+    pub(super) name: &'a str,
+    /// The context its last request used.
+    pub(super) used: u64,
+    /// Its own context ceiling, when it chose one.
+    pub(super) ceiling: Option<u64>,
+}
+
+/// What the app knows of capacity, the modal, the footer segment and the
+/// banner.
+#[derive(Default)]
+pub(super) struct Probe {
+    /// The daemon's latest capacity status.
+    pub(super) status: Option<CapacityStatus>,
+    /// The daemon generation that answered it.
+    generation: Option<String>,
+    pub(super) modal: Option<Modal>,
+    /// The run this terminal started or watched, so its end is seen once.
+    followed: Option<String>,
+    /// Requests for the network worker, sent after an update.
+    pub(super) requests: Vec<CapacityCommand>,
+    /// The first status was asked for, for the banner.
+    pub(super) asked: bool,
+    /// A run applied a new ceiling: the open chat's limits are read again.
+    pub(super) refetch: bool,
+    /// The banner's text while it shows.
+    pub(super) banner: Option<String>,
+    /// What dismissing the banner remembers.
+    banner_key: Option<BannerKey>,
+    /// A background status read is wanted: for the banner once a chat is
+    /// open, after a settings save, and when `/model` opens.
+    pub(super) check: bool,
+    /// The last refusal of a background read, said once.
+    background_error: Option<String>,
+    /// Banners this terminal or, for offers and automatic outcomes, an
+    /// earlier one dismissed, by [`BannerKey::key`].
+    dismissed: Vec<String>,
+    /// Where dismissed offers and outcomes are remembered, when the
+    /// terminal has a state directory.
+    banner_file: Option<PathBuf>,
+}
+
+/// What dismissing the banner remembers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum BannerKey {
+    /// The unmeasured host's offer, by daemon generation.
+    Offer(String),
+    /// An automatic run's outcome, by run ID.
+    Outcome(String),
+    /// A capacity health notice, by daemon generation and text. Each
+    /// terminal says it again.
+    Health(String),
+}
+
+impl BannerKey {
+    fn key(&self) -> &str {
+        match self {
+            Self::Offer(key) | Self::Outcome(key) | Self::Health(key) => key,
+        }
+    }
+}
+
+/// The dismissals in the banner file at `path`, oldest first.
+fn read_dismissed(path: &Path) -> Vec<String> {
+    std::fs::read_to_string(path)
+        .map(|text| {
+            text.lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+impl Probe {
+    pub(super) fn new(state: Option<&Path>) -> Self {
+        let banner_file = state.map(|state| state.join(BANNER_FILE));
+        let dismissed = banner_file
+            .as_deref()
+            .map(read_dismissed)
+            .unwrap_or_default();
+        Self {
+            banner_file,
+            dismissed,
+            ..Self::default()
+        }
+    }
+
+    /// The running probe, if the daemon reports one.
+    pub(super) fn running(&self) -> Option<&CapacityRun> {
+        self.status
+            .as_ref()?
+            .run
+            .as_ref()
+            .filter(|run| !run.phase.is_finished())
+    }
+
+    /// `probe 42%` for the footer while a probe runs.
+    pub(super) fn footer(&self) -> Option<String> {
+        let run = self.running()?;
+        Some(format!("probe {}%", percent(run)))
+    }
+
+    /// The memory mode production runs, when the daemon says.
+    pub(super) fn memory(&self) -> Option<MemoryMode> {
+        self.status.as_ref()?.current.as_ref()?.memory_mode()
+    }
+
+    /// `/probe` and its subcommands, which map to `quip probe`'s flags.
+    /// Returns the status line to show, if any.
+    pub(super) fn command(&mut self, argument: &str) -> Option<String> {
+        let start = |scope, dry_run| {
+            CapacityCommand::Start(CapacityProbeRequest {
+                scope,
+                start: CapacityStart::TurnBoundary,
+                dry_run,
+                wait_seconds: None,
+                include_offload: false,
+                trigger: CapacityTrigger::Explicit,
+                allow_partial_offload: false,
+            })
+        };
+        let (command, view) = match argument {
+            "" => (CapacityCommand::Status, View::Plan),
+            "context" | "--context-only" => {
+                (start(CapacityScope::ContextOnly, false), View::Progress)
+            }
+            // The app asks the host for `quip probe --instances-only`'s
+            // decision first; without one, the plan says what Start runs.
+            "instances" | "--instances-only" => return self.instances(None).err(),
+            "dry-run" | "--dry-run" => (start(CapacityScope::Full, true), View::Progress),
+            "status" | "--status" => (CapacityCommand::Status, View::Progress),
+            "cancel" | "--cancel" => {
+                self.requests.push(CapacityCommand::Cancel);
+                return Some("Cancelling the hardware probe…".into());
+            }
+            _ => return Some(USAGE.into()),
+        };
+        self.open(view, command, None);
+        None
+    }
+
+    fn open(&mut self, view: View, command: CapacityCommand, note: Option<&'static str>) {
+        self.dismiss_banner();
+        let mut modal = Modal::new(view, self.status.as_ref());
+        modal.note = note;
+        self.modal = Some(modal);
+        self.requests.push(command);
+    }
+
+    /// The plan, as `/probe` opens it, for the re-probe actions of
+    /// `/settings` and `/model`: nothing starts before Enter.
+    pub(super) fn plan(&mut self) {
+        self.command("");
+    }
+
+    /// `/probe instances` once `check`, `quip probe --instances-only`'s
+    /// decision, says whether a full probe must measure a new automatic
+    /// count. Without a decision the plan opens with a note, and Enter runs
+    /// a full probe. Returns what to tell the user, or why nothing can run.
+    pub(super) fn instances(
+        &mut self,
+        check: Option<Result<InstancesCheck, String>>,
+    ) -> Result<Option<String>, String> {
+        match check {
+            Some(Ok(check)) => {
+                if check.probe {
+                    self.open(
+                        View::Progress,
+                        CapacityCommand::Start(CapacityProbeRequest {
+                            scope: CapacityScope::Full,
+                            start: CapacityStart::TurnBoundary,
+                            dry_run: false,
+                            wait_seconds: None,
+                            include_offload: false,
+                            trigger: CapacityTrigger::Explicit,
+                            allow_partial_offload: false,
+                        }),
+                        None,
+                    );
+                }
+                Ok(Some(check.message))
+            }
+            Some(Err(error)) => Err(error),
+            None => {
+                self.open(View::Plan, CapacityCommand::Status, Some(INSTANCES_NOTE));
+                Ok(None)
+            }
+        }
+    }
+
+    /// A capacity status or refusal from the daemon, for a request the user
+    /// made or, unless `requested`, a background read.
+    pub(super) fn update(
+        &mut self,
+        status: Result<Box<CapacityStatus>, String>,
+        generation: Option<String>,
+        requested: bool,
+    ) -> Option<Said> {
+        let status = match status {
+            Ok(status) => *status,
+            Err(error) if requested => {
+                // A refused start leaves the plan open with the reason.
+                let running = self.running().is_some();
+                if let Some(modal) = &mut self.modal
+                    && modal.view == View::Progress
+                    && !running
+                {
+                    modal.view = View::Plan;
+                }
+                return Some(Said::Notice(error));
+            }
+            // A daemon that keeps refusing a background read, such as one
+            // from before capacity requests, is said once.
+            Err(error) => {
+                if self.background_error.as_ref() == Some(&error) {
+                    return None;
+                }
+                self.background_error = Some(error.clone());
+                return Some(Said::Status(error));
+            }
+        };
+        self.background_error = None;
+        if generation.is_some() {
+            self.generation = generation;
+        }
+        let mut notice = None;
+        if let Some(run) = &status.run {
+            if !run.phase.is_finished() {
+                self.followed = Some(run.run_id.clone());
+            } else if self.followed.as_deref() == Some(run.run_id.as_str()) {
+                self.followed = None;
+                if run.phase == CapacityPhase::Applied {
+                    self.refetch = true;
+                }
+                notice = Some(result_title(run));
+                if let Some(modal) = &mut self.modal
+                    && modal.view == View::Progress
+                {
+                    modal.view = View::Result;
+                    modal.selected = 0;
+                }
+            }
+        }
+        if let Some(modal) = &mut self.modal
+            && modal.view == View::Plan
+            && status
+                .run
+                .as_ref()
+                .is_some_and(|run| !run.phase.is_finished())
+        {
+            modal.view = View::Progress;
+        }
+        if let Some(modal) = &mut self.modal
+            && modal.view == View::Progress
+            && status
+                .run
+                .as_ref()
+                .is_none_or(|run| run.phase.is_finished())
+            && self.followed.is_none()
+            && notice.is_none()
+        {
+            // `/probe status` with nothing running shows the last result.
+            modal.view = if status.run.is_some() {
+                View::Result
+            } else {
+                View::Plan
+            };
+        }
+        self.status = Some(status);
+        self.refresh_banner();
+        notice.filter(|_| self.modal.is_none()).map(Said::Notice)
+    }
+
+    fn refresh_banner(&mut self) {
+        self.banner = None;
+        self.banner_key = None;
+        let (Some(status), Some(generation)) = (&self.status, &self.generation) else {
+            return;
+        };
+        if self.running().is_some() {
+            return;
+        }
+        let Some(current) = status.current.as_ref() else {
+            return;
+        };
+        let notifies = status.auto_probe.notifies();
+        // Health is about the engine as it runs now, so it shows first; a
+        // suspect measurement's re-probe suggestion follows auto_probe.
+        let health = status.health.clone().unwrap_or_default();
+        let notices = [
+            health.cap_notice,
+            health.degraded,
+            health.suspect.filter(|_| notifies),
+        ];
+        if let Some(notice) = notices
+            .into_iter()
+            .flatten()
+            .find(|notice| !self.dismissed.contains(&format!("{generation} {notice}")))
+        {
+            self.banner_key = Some(BannerKey::Health(format!("{generation} {notice}")));
+            self.banner = Some(notice);
+            return;
+        }
+        if !notifies {
+            return;
+        }
+        // The outcome of a probe this daemon ran by itself, until dismissed
+        // in any terminal. A run the daemon ended carries the limits from
+        // before it; one read back from the run record after a restart does
+        // not, and an earlier daemon's outcome gives way to the offer below,
+        // since the host may have changed since.
+        if let Some(run) = status
+            .run
+            .as_ref()
+            .filter(|run| run.automatic && run.phase.is_finished() && run.before.is_some())
+        {
+            if !self.dismissed.contains(&run.run_id) {
+                self.banner_key = Some(BannerKey::Outcome(run.run_id.clone()));
+                self.banner = Some(automatic_outcome(run));
+            }
+            return;
+        }
+        let managed = matches!(
+            status.backend,
+            EngineBackend::Omlx | EngineBackend::LlamaCpp
+        );
+        if self.dismissed.contains(generation)
+            || !managed
+            || !current.automatic
+            || current.measured_at.is_some()
+        {
+            return;
+        }
+        let idle = if status.auto_probe == AutoProbe::Idle {
+            " The daemon measures it once nothing has run for 10 minutes;"
+        } else {
+            ""
+        };
+        self.banner_key = Some(BannerKey::Offer(generation.clone()));
+        self.banner = Some(format!(
+            "This host's capacity is not measured: chats use a conservative {}-token context.{idle} \
+             /probe measures it{} ({}).",
+            grouped(current.context_tokens),
+            if idle.is_empty() { "" } else { " now" },
+            duration(status.backend)
+        ));
+    }
+
+    /// Hide the banner here, and an offer or an automatic outcome in later
+    /// terminals too.
+    pub(super) fn dismiss_banner(&mut self) {
+        self.banner = None;
+        let Some(banner) = self.banner_key.take() else {
+            return;
+        };
+        let key = banner.key().to_owned();
+        if !self.dismissed.contains(&key) {
+            self.dismissed.push(key.clone());
+        }
+        // Health is said again in each terminal.
+        if matches!(banner, BannerKey::Health(_)) {
+            return;
+        }
+        let Some(path) = &self.banner_file else {
+            return;
+        };
+        // Another terminal may have added its own since this one started.
+        let mut kept = read_dismissed(path);
+        kept.retain(|line| *line != key);
+        kept.push(key);
+        let excess = kept.len().saturating_sub(BANNER_FILE_KEYS);
+        let text: String = kept[excess..]
+            .iter()
+            .map(|key| format!("{key}\n"))
+            .collect();
+        let _ = std::fs::write(path, text);
+    }
+
+    /// A key while the modal shows.
+    pub(super) fn key(&mut self, key: KeyEvent) -> Effect {
+        let backend = self.status.as_ref().map(|status| status.backend);
+        let running = self.running().is_some();
+        let Some(modal) = &mut self.modal else {
+            return Effect::Stay;
+        };
+        let effect = modal.key(key, backend, running);
+        match &effect {
+            Effect::Close => self.modal = None,
+            Effect::Hide => self.modal = None,
+            Effect::Send(CapacityCommand::Start(_)) => {
+                if let Some(modal) = &mut self.modal {
+                    modal.view = View::Progress;
+                }
+            }
+            _ => {}
+        }
+        effect
+    }
+
+    /// The modal's rows, with the chat that is open and how much context
+    /// its last request used, for the chats that will compact.
+    pub(super) fn rows(
+        &self,
+        width: u16,
+        height: u16,
+        spinner: char,
+        open_chat: Option<OpenChat<'_>>,
+    ) -> Option<Vec<Line<'static>>> {
+        let modal = self.modal.as_ref()?;
+        Some(modal.rows(self.status.as_ref(), width, height, spinner, open_chat))
+    }
+}
+
+impl Modal {
+    fn new(view: View, status: Option<&CapacityStatus>) -> Self {
+        let running = status
+            .and_then(|status| status.run.as_ref())
+            .is_some_and(|run| !run.phase.is_finished());
+        Self {
+            view: if running { View::Progress } else { view },
+            selected: 0,
+            scope: CapacityScope::Full,
+            dry_run: false,
+            request_boundary: false,
+            include_offload: false,
+            note: None,
+        }
+    }
+
+    fn choices(backend: Option<EngineBackend>) -> Vec<Choice> {
+        let mut choices = vec![Choice::Start, Choice::RequestBoundary];
+        if backend == Some(EngineBackend::Omlx) {
+            choices.push(Choice::IncludeOffload);
+        }
+        choices.push(Choice::Cancel);
+        choices
+    }
+
+    fn request(&self) -> CapacityCommand {
+        CapacityCommand::Start(CapacityProbeRequest {
+            scope: self.scope,
+            start: if self.request_boundary {
+                CapacityStart::RequestBoundary
+            } else {
+                CapacityStart::TurnBoundary
+            },
+            dry_run: self.dry_run,
+            wait_seconds: None,
+            include_offload: self.include_offload,
+            trigger: CapacityTrigger::Explicit,
+            allow_partial_offload: false,
+        })
+    }
+
+    fn key(&mut self, key: KeyEvent, backend: Option<EngineBackend>, running: bool) -> Effect {
+        let plain = !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        let cancel = key.code == KeyCode::Esc
+            || (key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c'));
+        match self.view {
+            View::Plan => {
+                if cancel {
+                    return Effect::Close;
+                }
+                let choices = Self::choices(backend);
+                match key.code {
+                    KeyCode::Up | KeyCode::Char('k') if plain => {
+                        self.selected = self.selected.saturating_sub(1);
+                    }
+                    KeyCode::Down | KeyCode::Char('j') if plain => {
+                        self.selected = (self.selected + 1).min(choices.len() - 1);
+                    }
+                    KeyCode::Char('r') if plain => self.request_boundary = !self.request_boundary,
+                    KeyCode::Char(' ') | KeyCode::Enter => {
+                        let enter = key.code == KeyCode::Enter;
+                        match choices[self.selected.min(choices.len() - 1)] {
+                            Choice::Start if enter => return Effect::Send(self.request()),
+                            Choice::Cancel if enter => return Effect::Close,
+                            Choice::RequestBoundary => {
+                                self.request_boundary = !self.request_boundary;
+                            }
+                            Choice::IncludeOffload => {
+                                self.include_offload = !self.include_offload;
+                            }
+                            _ => {}
+                        }
+                    }
+                    _ => {}
+                }
+                Effect::Stay
+            }
+            View::Progress => match key.code {
+                KeyCode::Char('c') if plain && running => Effect::Send(CapacityCommand::Cancel),
+                _ if cancel => Effect::Hide,
+                _ => Effect::Stay,
+            },
+            View::Result => match key.code {
+                KeyCode::Enter => Effect::Close,
+                _ if cancel => Effect::Close,
+                _ => Effect::Stay,
+            },
+        }
+    }
+
+    fn rows(
+        &self,
+        status: Option<&CapacityStatus>,
+        width: u16,
+        height: u16,
+        spinner: char,
+        open_chat: Option<OpenChat<'_>>,
+    ) -> Vec<Line<'static>> {
+        let accent = role("accent");
+        let muted = role("muted");
+        let mut rows = vec![Line::raw("")];
+        let backend = status.map(|status| status.backend);
+        let run = status.and_then(|status| status.run.as_ref());
+        let title = match (self.view, run) {
+            (View::Result, Some(run)) => result_title(run),
+            _ => TITLE.into(),
+        };
+        push_text(
+            &mut rows,
+            &title,
+            " ",
+            width,
+            accent.add_modifier(Modifier::BOLD),
+        );
+        rows.push(Line::raw(""));
+        match self.view {
+            View::Plan => {
+                if let Some(note) = self.note {
+                    push_text(&mut rows, note, " ", width, muted);
+                }
+                let backend = backend.unwrap_or(EngineBackend::None);
+                if !matches!(backend, EngineBackend::Omlx | EngineBackend::LlamaCpp) {
+                    push_text(
+                        &mut rows,
+                        "Only a daemon-owned inference engine can be probed; this daemon has \
+                         none.",
+                        " ",
+                        width,
+                        muted,
+                    );
+                } else {
+                    push_text(
+                        &mut rows,
+                        &format!(
+                            "Measures the largest context this host holds and, while the \
+                             instance count is automatic, how many instances fit. {}.",
+                            capitalized(duration(backend))
+                        ),
+                        " ",
+                        width,
+                        muted,
+                    );
+                    push_text(
+                        &mut rows,
+                        if self.request_boundary {
+                            "It starts once in-flight requests finish; a running turn's next \
+                             request waits for the probe, then continues. The model is stopped \
+                             while it measures."
+                        } else {
+                            "Running turns finish first; new turns and goal continuations wait \
+                             for the probe, then continue. The model is stopped while it \
+                             measures."
+                        },
+                        " ",
+                        width,
+                        muted,
+                    );
+                }
+                if let Some(current) = status.and_then(|status| status.current.as_ref()) {
+                    push_text(
+                        &mut rows,
+                        &format!("Now: {}", summary_line(current)),
+                        " ",
+                        width,
+                        muted,
+                    );
+                }
+                let work = status.and_then(|status| status.work.as_ref());
+                match work {
+                    Some(work) if !work.is_empty() => {
+                        for (label, chats) in
+                            [("Running", &work.running), ("Waiting", &work.waiting)]
+                        {
+                            if !chats.is_empty() {
+                                let names: Vec<String> =
+                                    chats.iter().map(|chat| chat_name(&chat.name)).collect();
+                                push_text(
+                                    &mut rows,
+                                    &format!("{label}: {}", names.join(", ")),
+                                    " ",
+                                    width,
+                                    muted,
+                                );
+                            }
+                        }
+                    }
+                    Some(_) => push_text(
+                        &mut rows,
+                        "No chat is running or waiting.",
+                        " ",
+                        width,
+                        muted,
+                    ),
+                    None => {}
+                }
+                rows.push(Line::raw(""));
+                let choices = Self::choices(status.map(|status| status.backend));
+                let options: Vec<String> = choices
+                    .iter()
+                    .map(|choice| match choice {
+                        Choice::Start if self.dry_run => "Measure without applying".into(),
+                        Choice::Start => "Start probe".into(),
+                        Choice::RequestBoundary => {
+                            checkbox("Start at the next request boundary", self.request_boundary)
+                        }
+                        Choice::IncludeOffload => {
+                            checkbox("Include SSD-backed embeddings", self.include_offload)
+                        }
+                        Choice::Cancel => "Cancel".into(),
+                    })
+                    .collect();
+                let selected = self.selected.min(options.len() - 1);
+                let available = usize::from(height).saturating_sub(rows.len() + 4).max(1);
+                push_choices(
+                    &mut rows, &options, selected, width, available, accent, muted,
+                );
+                rows.push(Line::raw(""));
+                let toggle = [CHECKED, UNCHECKED]
+                    .iter()
+                    .any(|marker| options[selected].starts_with(marker));
+                rows.push(hint(
+                    if toggle {
+                        &[
+                            ("↑↓", "move"),
+                            ("space/enter", "toggle"),
+                            ("r", "request boundary"),
+                            ("esc", "cancel"),
+                        ]
+                    } else {
+                        &[
+                            ("↑↓", "navigate"),
+                            ("enter", "select"),
+                            ("r", "request boundary"),
+                            ("escape/ctrl+c", "cancel"),
+                        ]
+                    },
+                    muted,
+                ));
+            }
+            View::Progress => {
+                let progress = run.and_then(|run| run.progress.as_ref());
+                let detail = progress
+                    .map(|progress| progress.detail.clone())
+                    .filter(|detail| !detail.is_empty())
+                    .or_else(|| run.map(|run| capitalized(phase_label(run.phase))))
+                    .unwrap_or_else(|| "Starting the probe".into());
+                rows.push(progress_row(spinner, "accent", safe_text(&detail)));
+                if let Some(run) = run {
+                    let mut line = Vec::new();
+                    if let Some(progress) = progress.filter(|progress| progress.steps > 0) {
+                        line.push(format!("Step {} of {}", progress.step, progress.steps));
+                    }
+                    line.push(format!("{}%", percent(run)));
+                    if let Some(eta) = progress.and_then(|progress| progress.eta_seconds) {
+                        line.push(format!("ETA {}", clock(eta)));
+                    }
+                    line.push(phase_label(run.phase).into());
+                    push_text(&mut rows, &line.join(" · "), " ", width, muted);
+                    if let Some(notice) = progress.and_then(|progress| progress.notice.as_deref()) {
+                        push_text(&mut rows, notice, " ", width, muted);
+                    }
+                }
+                rows.push(Line::raw(""));
+                rows.push(hint(&[("c", "cancel probe"), ("esc", "hide")], muted));
+            }
+            View::Result => {
+                if let Some(run) = run {
+                    if let Some(before) = &run.before {
+                        push_text(
+                            &mut rows,
+                            &format!("Before: {}", summary_line(before)),
+                            " ",
+                            width,
+                            muted,
+                        );
+                    }
+                    if let Some(after) = &run.after {
+                        push_text(
+                            &mut rows,
+                            &format!("After: {}", summary_line(after)),
+                            " ",
+                            width,
+                            muted,
+                        );
+                    }
+                    if let (Some(before), Some(after)) = (&run.before, &run.after)
+                        && before.instances != after.instances
+                    {
+                        push_text(
+                            &mut rows,
+                            &format!("Instances: {} → {}", before.instances, after.instances),
+                            " ",
+                            width,
+                            muted,
+                        );
+                    }
+                    if let Some(detail) = &run.detail {
+                        push_text(&mut rows, detail, " ", width, muted);
+                    }
+                    if let Some(proposal) = &run.proposal {
+                        push_text(&mut rows, proposal, " ", width, muted);
+                    }
+                    if let Some(after) = &run.after {
+                        push_text(
+                            &mut rows,
+                            &compacting(open_chat, after.context_tokens),
+                            " ",
+                            width,
+                            muted,
+                        );
+                    }
+                }
+                rows.push(Line::raw(""));
+                push_choices(&mut rows, &["Close".into()], 0, width, 1, accent, muted);
+                rows.push(Line::raw(""));
+                rows.push(hint(
+                    &[("enter", "close"), ("escape/ctrl+c", "close")],
+                    muted,
+                ));
+            }
+        }
+        rows.push(Line::raw(""));
+        rows
+    }
+}
+
+/// Whether the open chat compacts at its next turn under the new ceiling
+/// `limit`: its window is its own ceiling within the limit, and it compacts
+/// past that window less the agent's reserve.
+fn compacting(open_chat: Option<OpenChat<'_>>, limit: u64) -> String {
+    let Some(chat) = open_chat else {
+        return "Chats that will compact: none open here.".into();
+    };
+    let window = chat.ceiling.map_or(limit, |ceiling| ceiling.min(limit));
+    let trigger = compaction_trigger(window);
+    if chat.used > trigger {
+        format!(
+            "Chats that will compact: {} ({} tokens of context, past the {}-token compaction \
+             point) at its next turn.",
+            chat_name(chat.name),
+            grouped(chat.used),
+            grouped(trigger)
+        )
+    } else {
+        format!(
+            "Chats that will compact: none open here; this chat compacts past {} tokens.",
+            grouped(trigger)
+        )
+    }
+}
+
+/// Where a chat with a `window`-token context compacts, as the agent's
+/// `CompactionPolicy::for_capacity` sets it: the window less a reserve of a
+/// quarter of it, at most 65,536 tokens, and at least the output it allows,
+/// an eighth of the window up to 32,768 tokens.
+fn compaction_trigger(window: u64) -> u64 {
+    if window < 2 {
+        return 0;
+    }
+    let output = 32_768.min((window / 8).max(1));
+    let reserve = 65_536.min(window / 4).max(output).min(window - 1);
+    window - reserve
+}
+
+/// `Hardware probe applied` and the like.
+fn result_title(run: &CapacityRun) -> String {
+    format!("{TITLE} {}", phase_label(run.phase))
+}
+
+/// The banner after a probe the daemon started by itself.
+fn automatic_outcome(run: &CapacityRun) -> String {
+    let detail = run
+        .detail
+        .as_deref()
+        .map(|detail| format!(": {}", safe_text(detail.trim_end_matches('.'))))
+        .unwrap_or_default();
+    match (run.phase, run.after.as_ref()) {
+        (CapacityPhase::Applied, Some(after)) => format!(
+            "The daemon measured this host's capacity while it was idle: chats now use up to {} \
+             tokens.",
+            grouped(after.context_tokens)
+        ),
+        (CapacityPhase::Deferred, _) => format!(
+            "The daemon's automatic capacity probe was deferred{detail}. It tries again after a \
+             day; /probe measures it now."
+        ),
+        (phase, _) => format!(
+            "The daemon's automatic capacity probe {}{detail}. /probe measures it now.",
+            phase_label(phase)
+        ),
+    }
+}
+
+/// How far a run is, from its steps; 0 before measuring.
+fn percent(run: &CapacityRun) -> u32 {
+    run.progress
+        .as_ref()
+        .filter(|progress| progress.steps > 0)
+        .map_or(0, |progress| {
+            (progress.step.min(progress.steps) * 100 / progress.steps).min(99)
+        })
+}
+
+/// `589,824 tokens (measured 2026-12-09) · 1 instance · Resident`.
+fn summary_line(summary: &CapacitySummary) -> String {
+    let when = if summary.measured_at.is_some() {
+        "measured".to_owned()
+    } else if summary.automatic {
+        "conservative default; not measured".to_owned()
+    } else {
+        safe_text(&summary.reason)
+    };
+    let mut line = format!(
+        "{} tokens ({when}) · {} instance{}",
+        grouped(summary.context_tokens),
+        summary.instances,
+        if summary.instances == 1 { "" } else { "s" }
+    );
+    if let Some(memory) = summary.memory_mode() {
+        line.push_str(&format!(" · {}", memory.label()));
+    }
+    line
+}
+
+fn chat_name(name: &str) -> String {
+    if name.trim().is_empty() {
+        "an unnamed chat".into()
+    } else {
+        safe_text(name)
+    }
+}
+
+/// How long a probe takes on `backend`.
+fn duration(backend: EngineBackend) -> &'static str {
+    match backend {
+        EngineBackend::LlamaCpp => {
+            "about 2 minutes, 80 seconds more if the weights are read from disk, at most 20 \
+             minutes"
+        }
+        _ => "about 8 minutes, usually under 20, at most 45",
+    }
+}
+
+fn capitalized(text: &str) -> String {
+    let mut chars = text.chars();
+    chars
+        .next()
+        .map(|first| first.to_uppercase().chain(chars).collect())
+        .unwrap_or_default()
+}
+
+/// A phase as words, as `quip probe` prints it.
+fn phase_label(phase: CapacityPhase) -> &'static str {
+    match phase {
+        CapacityPhase::Requested => "requested",
+        CapacityPhase::Pending => "waiting for running work to finish",
+        CapacityPhase::Stopping => "stopping the production engine",
+        CapacityPhase::Measuring => "measuring",
+        CapacityPhase::Deciding => "deciding",
+        CapacityPhase::Applying => "applying",
+        CapacityPhase::Restoring => "restoring production",
+        CapacityPhase::Applied => "applied",
+        CapacityPhase::Proposed => "proposed",
+        CapacityPhase::Cancelled => "cancelled",
+        CapacityPhase::Deferred => "deferred",
+        CapacityPhase::Failed => "failed",
+        CapacityPhase::Interrupted => "interrupted",
+        CapacityPhase::Unknown => "in an unknown phase",
+    }
+}
+
+/// `1:42` for 102 seconds.
+fn clock(seconds: u64) -> String {
+    let (hours, minutes, seconds) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
+    if hours > 0 {
+        format!("{hours}:{minutes:02}:{seconds:02}")
+    } else {
+        format!("{minutes}:{seconds:02}")
+    }
+}
+
+/// The banner's dock rows: the offer and how to dismiss it.
+pub(super) fn banner_rows(text: &str, width: u16) -> Vec<Line<'static>> {
+    let muted = role("muted");
+    let mut rows = Vec::new();
+    push_text(&mut rows, text, " ", width, role("warning"));
+    rows.push(Line::from(vec![
+        Span::raw(" "),
+        Span::styled("/probe", muted),
+        Span::raw(" measure"),
+        Span::raw("  "),
+        Span::styled("esc", muted),
+        Span::raw(" dismiss"),
+    ]));
+    rows
+}

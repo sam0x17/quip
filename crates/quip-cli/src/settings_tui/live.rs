@@ -5,7 +5,7 @@
 //! they apply without a restart, also when the rest waits for a restart that
 //! a busy daemon refuses.
 
-use super::{EditSession, current_profile, draft, settings_applied};
+use super::{EditSession, current_profile, deferred, draft, settings_applied};
 use quip_runtime::{
     ApplyClass, Settings, SettingsSnapshot,
     settings::{
@@ -19,8 +19,9 @@ use std::{future::Future, pin::Pin};
 
 /// What became of the changes that need a restart.
 pub(super) enum Rest {
-    /// The daemon runs them. The profile refreshes the terminal's display.
-    Applied(Option<DisplayProfile>),
+    /// The daemon runs them. The profile refreshes the terminal's display,
+    /// and the note says what they mean for capacity.
+    Applied(Option<DisplayProfile>, Option<String>),
     /// They are saved, and the foreground daemon applies them when it
     /// restarts.
     ForegroundRestart,
@@ -32,6 +33,9 @@ pub(super) enum Rest {
 pub(super) enum Unapplied {
     /// The daemon did not stop because it is working.
     Busy,
+    /// The daemon did not stop because a turn waits for the GPU, which it
+    /// does not stop doing on its own; the text says why it waits.
+    GpuWait(String),
     /// A setup or model download holds its lock.
     Staging,
     Failed(String),
@@ -179,16 +183,13 @@ impl EditSession {
 /// together with the rest.
 fn whole(result: Result<Rest, Unapplied>) -> Result<Applied, String> {
     let message = match result {
-        Ok(Rest::Applied(profile)) => return Ok(settings_applied(profile)),
+        Ok(Rest::Applied(profile, note)) => return Ok(settings_applied(profile, note)),
         Ok(Rest::ForegroundRestart) => {
             "Settings saved. Restart the foreground daemon to apply them.".into()
         }
         Ok(Rest::Pending(error)) => format!("Settings saved. Application pending. {error}"),
-        Err(Unapplied::Busy) => {
-            return Err(
-                "Settings application deferred. Retry after the current work finishes.".into(),
-            );
-        }
+        Err(Unapplied::Busy) => return Err(deferred(None)),
+        Err(Unapplied::GpuWait(wait)) => return Err(deferred(Some(&wait))),
         Err(Unapplied::Staging) => {
             return Err("Settings application deferred. Wait for the running setup or model download, then retry.".into());
         }
@@ -351,7 +352,7 @@ impl LiveChanges {
             _ => "Live settings applied.".into(),
         };
         let (message, retry) = match rest {
-            Ok(Rest::Applied(profile)) => return settings_applied(profile),
+            Ok(Rest::Applied(profile, note)) => return settings_applied(profile, note),
             Ok(Rest::ForegroundRestart) => (
                 format!("{applied} Restart the foreground daemon to apply the other changes."),
                 false,
@@ -362,6 +363,17 @@ impl LiveChanges {
             Err(Unapplied::Busy) => (
                 format!(
                     "{applied} {} not applied because the daemon is busy. Retry Save and apply after the current work finishes.",
+                    if model {
+                        "The model change was"
+                    } else {
+                        "The other changes were"
+                    }
+                ),
+                true,
+            ),
+            Err(Unapplied::GpuWait(wait)) => (
+                format!(
+                    "{applied} {} not applied because a turn is waiting for the GPU. {wait} Cancel that turn, then retry Save and apply.",
                     if model {
                         "The model change was"
                     } else {

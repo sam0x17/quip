@@ -41,6 +41,10 @@ pub(super) struct Controls {
     saving: bool,
     /// The pending thinking change came from `/effort`, so report it as effort.
     effort_alias: bool,
+    /// A hardware probe runs, so the context row is read-only.
+    pub(super) probing: bool,
+    /// The memory mode production runs, from the daemon's capacity status.
+    pub(super) memory: Option<quip_types::MemoryMode>,
     /// The pending level or effort change came from a level `/settings`
     /// saved for the chat's model, which reports only a refusal.
     quiet: bool,
@@ -99,6 +103,8 @@ enum Effect {
     Stay,
     Close,
     Change(ChatModelChange),
+    /// Re-run the hardware probe from the context row.
+    Probe,
     /// Ctrl+S in the thinking selector: the chat's level or effort, and
     /// where `/settings` saves it as a default.
     OpenDefault(ChatModelChange),
@@ -347,6 +353,9 @@ impl App {
         modal.select_current(state);
         self.models.modal = Some(modal);
         self.status.clear();
+        // The context row shows whether a probe runs, which may have
+        // started elsewhere.
+        self.probe.check = true;
     }
 
     fn set_chat_model(&mut self, actions: &mpsc::Sender<Action>, change: ChatModelChange) {
@@ -473,6 +482,7 @@ impl App {
             }
             return;
         }
+        self.announce_conservative_context();
         let Some(state) = &self.models.state else {
             return;
         };
@@ -519,6 +529,37 @@ impl App {
         }
     }
 
+    /// Say once per ceiling and reason that the daemon runs an unmeasured
+    /// host's conservative automatic context, what it does to a longer chat
+    /// and how to measure. A daemon that an automatic update restarted with
+    /// a lower ceiling is announced at the next refresh, before the chat's
+    /// next turn compacts it.
+    fn announce_conservative_context(&mut self) {
+        let Some(state) = self.models.state.as_ref() else {
+            return;
+        };
+        if !state.context_conservative || state.context_limit == 0 {
+            // A later return to the fallback is announced again.
+            self.conservative_context = None;
+            return;
+        }
+        let announced = (state.context_limit, state.context_reason.clone());
+        if self.conservative_context.as_ref() == Some(&announced) {
+            return;
+        }
+        let limit = grouped(state.context_limit);
+        let message = format!(
+            "Context ceiling: {limit} tokens, a conservative default until `quip probe` \
+             measures this hardware ({}). A chat longer than {limit} tokens compacts at its \
+             next turn, which replaces older messages with a summary. Run `quip probe` in a \
+             terminal to measure the largest context this hardware holds; the model stops \
+             while it measures.",
+            safe_text(&state.context_reason)
+        );
+        self.conservative_context = Some(announced);
+        self.notice(message);
+    }
+
     pub(super) fn apply_requested_chat_model(&mut self, actions: &mpsc::Sender<Action>) {
         if self.models.state.is_some()
             && let Some(request) = self.models.requested.take()
@@ -533,8 +574,9 @@ impl App {
         };
         let previous = modal.scope_draft().map(<[String]>::to_vec);
         let panel = matches!(modal.mode, Mode::Panel(_));
-        match modal.key(key, state, self.models.saving) {
+        match modal.key(key, state, self.models.saving, self.models.probing) {
             Effect::Stay => {}
+            Effect::Probe => self.open_probe_plan(actions),
             Effect::Close => {
                 self.models.modal = None;
                 if !self.models.saving {
@@ -566,7 +608,13 @@ impl App {
     ) -> Option<(Vec<Line<'static>>, (u16, u16))> {
         let modal = self.models.modal.as_ref()?;
         let state = self.models.state.as_ref()?;
-        Some(modal.rows(state, width, height))
+        Some(modal.rows(
+            state,
+            width,
+            height,
+            self.models.probing,
+            self.models.memory,
+        ))
     }
 
     pub(super) fn paste_model_search(&mut self, text: &str) {
@@ -1021,7 +1069,13 @@ impl Modal {
         items
     }
 
-    fn key(&mut self, key: KeyEvent, state: &ChatModelState, saving: bool) -> Effect {
+    fn key(
+        &mut self,
+        key: KeyEvent,
+        state: &ChatModelState,
+        saving: bool,
+        probing: bool,
+    ) -> Effect {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         if key.code == KeyCode::Esc || (ctrl && key.code == KeyCode::Char('c')) {
@@ -1036,7 +1090,7 @@ impl Modal {
             return Effect::Stay;
         }
         if matches!(self.mode, Mode::Panel(_)) {
-            return self.panel_key(key, state);
+            return self.panel_key(key, state, probing);
         }
         let items = self.items(state);
         let count = items.len();
@@ -1092,22 +1146,24 @@ impl Modal {
         Effect::Stay
     }
 
-    fn panel_key(&mut self, key: KeyEvent, state: &ChatModelState) -> Effect {
+    fn panel_key(&mut self, key: KeyEvent, state: &ChatModelState, probing: bool) -> Effect {
         let before = self.highlighted_id(state);
-        let effect = self.panel_action(key, state);
+        let effect = self.panel_action(key, state, probing);
         if self.highlighted_id(state) != before {
             self.choose_highlighted(state);
         }
         effect
     }
 
-    fn panel_action(&mut self, key: KeyEvent, state: &ChatModelState) -> Effect {
+    fn panel_action(&mut self, key: KeyEvent, state: &ChatModelState, probing: bool) -> Effect {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let count = self.items(state).len();
         let selected = self.selected.min(count.saturating_sub(1));
         let target = self.panel_target(state).cloned();
         let has_context = context_view(state, target.as_ref()).is_some();
+        // A probe measures the local engine only.
+        let local_context = target.as_ref().is_none_or(|model| model.external.is_none());
         let Mode::Panel(panel) = &mut self.mode else {
             unreachable!("panel keys require the panel");
         };
@@ -1167,6 +1223,24 @@ impl Modal {
             KeyCode::Left | KeyCode::Right if !ctrl && !alt && panel.focus == Focus::Effort => {
                 panel.step_effort(state, target.as_ref(), key.code == KeyCode::Right);
             }
+            // While a probe measures, the ceiling it will set is unknown,
+            // so the context row only shows that it is probing.
+            KeyCode::Left | KeyCode::Right | KeyCode::Home
+                if probing && local_context && panel.focus == Focus::Context => {}
+            // `p` asks for the probe's plan, which starts nothing before
+            // Enter, and does nothing while a probe runs. With a search
+            // typed, it types.
+            KeyCode::Char('p')
+                if !ctrl
+                    && !alt
+                    && local_context
+                    && panel.focus == Focus::Context
+                    && self.search.is_empty() =>
+            {
+                if !probing {
+                    return Effect::Probe;
+                }
+            }
             KeyCode::Left | KeyCode::Right if !ctrl && !alt && panel.focus == Focus::Context => {
                 panel.step_context(state, target.as_ref(), key.code == KeyCode::Right);
             }
@@ -1175,6 +1249,19 @@ impl Modal {
             }
             KeyCode::Home | KeyCode::End if panel.focus == Focus::Effort => {}
             KeyCode::Enter => {
+                // A probe sets the local ceiling, so a local ceiling chosen
+                // while it runs is dropped.
+                if probing
+                    && panel.context.as_ref().is_some_and(|(id, _)| {
+                        state
+                            .models
+                            .iter()
+                            .find(|model| model.id == *id)
+                            .is_none_or(|model| model.external.is_none())
+                    })
+                {
+                    panel.context = None;
+                }
                 let mut changes = panel.changes(state);
                 return match changes.len() {
                     0 => Effect::Close,
@@ -1208,6 +1295,8 @@ impl Modal {
         state: &ChatModelState,
         width: u16,
         height: u16,
+        probing: bool,
+        memory: Option<quip_types::MemoryMode>,
     ) -> (Vec<Line<'static>>, (u16, u16)) {
         let panel = match &self.mode {
             Mode::Panel(panel) => Some(panel),
@@ -1215,6 +1304,10 @@ impl Modal {
         };
         let muted = role("muted");
         let accent = role("accent");
+        // A probe measures the local engine only.
+        let local_context = panel
+            .and_then(|panel| panel.target(state))
+            .is_none_or(|model| model.external.is_none());
         let (title, context, hint) = match &self.mode {
             Mode::Panel(panel) => (
                 "Select Model",
@@ -1227,10 +1320,17 @@ impl Modal {
                 }
                 .to_owned(),
                 Line::styled(
-                    if panel.focus == Focus::List {
-                        " ↑↓ navigate · enter apply · escape cancel"
-                    } else {
-                        " ←→ adjust · ↑↓ navigate · enter apply · escape cancel"
+                    match panel.focus {
+                        Focus::List => " ↑↓ navigate · enter apply · escape cancel",
+                        Focus::Context if local_context && probing => {
+                            " probing… · ↑↓ navigate · enter apply · escape cancel"
+                        }
+                        Focus::Context if local_context => {
+                            " ←/→ ceiling · Home automatic · p re-probe hardware"
+                        }
+                        Focus::Context | Focus::Effort => {
+                            " ←→ adjust · ↑↓ navigate · enter apply · escape cancel"
+                        }
                     },
                     muted,
                 ),
@@ -1335,7 +1435,7 @@ impl Modal {
         }
         if let Some(panel) = panel {
             rows.push(Line::raw(""));
-            self.panel_rows(panel, state, width, &mut rows);
+            self.panel_rows(panel, state, width, probing, memory, &mut rows);
         }
         rows.push(Line::raw(""));
         rows.push(hint);
@@ -1347,6 +1447,8 @@ impl Modal {
         panel: &Panel,
         state: &ChatModelState,
         width: u16,
+        probing: bool,
+        memory: Option<quip_types::MemoryMode>,
         rows: &mut Vec<Line<'static>>,
     ) {
         let muted = role("muted");
@@ -1386,11 +1488,24 @@ impl Modal {
         let context = context_view(state, model);
         if let Some(view) = &context {
             let mut slider = vec![cursor(Focus::Context), label("Context", Focus::Context)];
-            slider.extend(context_slider(
-                view,
-                view.index(panel.context_tokens(view, model)),
-                width.saturating_sub(11),
-            ));
+            // While a probe measures, a local ceiling is unknown. An
+            // external model's context has no measurement.
+            if probing && !view.external {
+                slider.push(Span::styled("probing…", muted));
+            } else {
+                let tag = (!view.external)
+                    .then(|| measurement_tag(&state.context_reason))
+                    .flatten();
+                let tag_width = tag.as_ref().map_or(0, |tag| tag.width() + 1);
+                slider.extend(context_slider(
+                    view,
+                    view.index(panel.context_tokens(view, model)),
+                    width.saturating_sub(11 + tag_width),
+                ));
+                if let Some(tag) = tag {
+                    slider.push(Span::styled(format!(" {tag}"), muted));
+                }
+            }
             rows.push(Line::from(slider));
         }
         rows.push(Line::raw(""));
@@ -1442,6 +1557,12 @@ impl Modal {
                     note.push_str(&state.context_hint);
                 }
                 notes.push(note);
+                if let Some(memory) = memory {
+                    notes.push(format!(
+                        "Model memory: {}. Change it in /settings.",
+                        memory.label()
+                    ));
+                }
             }
             None => {}
         }
@@ -1543,6 +1664,21 @@ fn context_slider(view: &ContextView, chosen: usize, width: usize) -> Vec<Span<'
     spans
 }
 
+/// `(not measured)` or `(stale: host changed)`, from the reason the
+/// effective ceiling has its value, when no measurement sets it.
+fn measurement_tag(reason: &str) -> Option<String> {
+    if reason.contains("not measured on this host") {
+        return Some("(not measured)".into());
+    }
+    let (_, stale) = reason.split_once("the saved measurement is for another host or profile")?;
+    let changed = stale
+        .strip_prefix(" (")
+        .and_then(|rest| rest.split_once(')'))
+        .map_or("another host or profile", |(changed, _)| changed);
+    Some(format!("(stale: {changed})"))
+}
+
+/// `262,144`.
 pub(super) fn grouped(value: u64) -> String {
     let digits = value.to_string();
     let mut text = String::new();

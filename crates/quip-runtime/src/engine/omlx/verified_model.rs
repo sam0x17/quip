@@ -27,6 +27,7 @@ pub fn verify_model_for_setup(
         weights,
         pin,
         &manifest,
+        &verified_model::no_content_check,
         cancellation,
         progress,
     )?)
@@ -43,6 +44,34 @@ pub fn verified_model_path(
     Ok(verified_model::verified_model_path(
         config, weights, pin, &manifest,
     )?)
+}
+
+/// Stand sparse files of the pinned sizes in for `model`'s oMLX snapshot in
+/// `weights` and record their verification receipt under `config` without
+/// hashing them, as setup would after a download.
+#[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
+pub(crate) fn sparse_verified_fixture(config: &Path, model: &str, weights: &Path) {
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    let (pin, manifest) = model_manifest(model).unwrap();
+    for artifact in manifest.artifacts() {
+        let path = weights.join(artifact.path());
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(path.parent().unwrap())
+            .unwrap();
+        // A daemon test builds the plan again for each start.
+        std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .mode(0o600)
+            .open(path)
+            .unwrap()
+            .set_len(artifact.size())
+            .unwrap();
+    }
+    verified_model::record_identities_for_test(config, weights, pin, &manifest).unwrap();
 }
 
 fn model_manifest(model: &str) -> Result<(ModelPin, ArtifactManifest), OmlxError> {
@@ -64,6 +93,11 @@ impl From<ModelVerificationError> for OmlxError {
             ModelVerificationError::Invalid(message) => Self::Invalid(message),
             ModelVerificationError::Io(error) => Self::Io(error),
             ModelVerificationError::Json(error) => Self::Json(error),
+            // oMLX snapshots have no content facts beyond their digests.
+            ModelVerificationError::Content(message) => Self::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                message,
+            )),
         }
     }
 }

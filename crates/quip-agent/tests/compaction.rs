@@ -864,8 +864,40 @@ fn ceiling_shortfalls_name_the_smallest_ceiling_that_holds_fixed_costs() {
         Some(
             "the 1048576-token context cannot hold the system prompt and tool schemas (about \
              1000000 tokens) and a summary below its 983040-token compaction trigger; raise the \
-             context to 2097152 tokens or more"
+             context to 2097152 tokens or more with a capacity measurement or a context_tokens \
+             setting, or shorten the system prompt or project instructions such as AGENTS.md"
         )
+    );
+    // A generation limited to 32,768 tokens compacts at 24,576, and a chat
+    // under it is measured against that limit, not the model's.
+    let generation = maximum.with_ceiling(Some(32_768)).unwrap();
+    assert_eq!(generation.trigger_tokens(), 24_576);
+    assert_eq!(
+        chat.ceiling_shortfall(generation, fixed(10_000, 10_000, 0))
+            .as_deref(),
+        Some(
+            "the chat's 16384-token context ceiling cannot hold its system prompt and tool \
+             schemas (about 20000 tokens) and a summary below the compaction trigger; choose \
+             32768 tokens or more in /model"
+        )
+    );
+    // When even the generation cannot hold them, the shortfall names a
+    // larger context and how to get one, or a shorter prompt.
+    let shortfall = generation
+        .ceiling_shortfall(generation, fixed(15_000, 10_000, 0))
+        .unwrap();
+    assert!(
+        shortfall.starts_with("the 32768-token context cannot hold"),
+        "{shortfall}"
+    );
+    assert!(
+        shortfall.contains("raise the context to 65536 tokens or more with a capacity measurement"),
+        "{shortfall}"
+    );
+    assert!(
+        chat.ceiling_shortfall(generation, fixed(15_000, 10_000, 0))
+            .unwrap()
+            .starts_with("the 16384-token context cannot hold"),
     );
     // So does a lowered ceiling whose configured window cannot hold them.
     let linux = CompactionPolicy::for_capacity(32_768, 1_024).unwrap();

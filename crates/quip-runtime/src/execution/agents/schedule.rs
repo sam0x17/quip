@@ -99,7 +99,7 @@ impl Supervisor {
             .await
             .map_err(runtime_error)?;
         self.stop_ineligible_children().await?;
-        if !self.engine_available() {
+        if !self.engine_available() || self.dispatch_closed() {
             return Ok(());
         }
         // The turns it would start wait until the settings read again.

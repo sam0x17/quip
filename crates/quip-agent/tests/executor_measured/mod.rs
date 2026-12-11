@@ -311,7 +311,10 @@ async fn without_counting_a_prompt_estimated_past_the_trigger_blocks_with_its_si
                 "the 131072-token context cannot hold the system prompt and tool schemas \
                  (about {} tokens) and a summary below its 98304-token compaction trigger",
                 fixed.total()
-            )) && shortfall.ends_with(&format!("raise the context to {window} tokens or more")),
+            )) && shortfall.contains(&format!(
+                "raise the context to {window} tokens or more with a capacity measurement or a \
+                 context_tokens setting"
+            )),
             "{shortfall}"
         );
         assert!(reason.starts_with(&shortfall), "{reason}");

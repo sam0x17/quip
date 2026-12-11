@@ -74,6 +74,9 @@ pub const APPLY_CLASSES: &[(&str, ApplyClass)] = &[
     ("system_prompt", ApplyClass::NextTurn),
     ("skills", ApplyClass::NextTurn),
     ("execution", ApplyClass::DaemonStart),
+    // The engine plan, the probe and the idle probe timer read it when the
+    // daemon starts.
+    ("capacity", ApplyClass::DaemonStart),
     ("model_storage", ApplyClass::DaemonStart),
     ("lightpanda_executable", ApplyClass::DaemonStart),
     ("lightpanda_idle_timeout_seconds", ApplyClass::DaemonStart),
@@ -126,6 +129,7 @@ pub fn changes(before: &Settings, after: &Settings) -> SettingsResult<Vec<Settin
         revision: _,
         auto_update: _,
         execution: _,
+        capacity: _,
         system_prompt: _,
         prompt_paths: _,
         external_editor: _,
@@ -458,6 +462,9 @@ max_depth = 5
 [agents.mail]
 paused_root = "one_turn"
 
+[capacity]
+auto_probe = "idle"
+
 [model_storage.locations]
 qwen4-standard = "/models/qwen"
 
@@ -527,6 +534,7 @@ untrusted_content = "prompt"
         ("system_prompt", ApplyClass::NextTurn),
         ("skills", ApplyClass::NextTurn),
         ("execution", ApplyClass::DaemonStart),
+        ("capacity", ApplyClass::DaemonStart),
         ("model_storage", ApplyClass::DaemonStart),
         ("lightpanda_executable", ApplyClass::DaemonStart),
         ("lightpanda_idle_timeout_seconds", ApplyClass::DaemonStart),

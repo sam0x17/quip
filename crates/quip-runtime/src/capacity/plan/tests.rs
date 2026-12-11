@@ -1,0 +1,1294 @@
+use super::*;
+use crate::{
+    capacity::{
+        CapacityProbeReport, CapacityProfile, CapacityReceipt, CapacityTarget, fingerprint,
+        host::{
+            EligibilityOptions, HostFacts, LinuxFacts, MacFacts, PlatformFacts,
+            gpu::{
+                GpuComputeApp, GpuFreeMemory,
+                tests::{FIRST, FakeGpus, device},
+            },
+            linux::KernelGpu,
+        },
+        write_receipt, write_report,
+    },
+    settings::{
+        ExecutionSettings, ExternalQwenSettings, ManagedLlamaSettings, ManagedOmlxSettings,
+        Settings,
+    },
+};
+use quip_models::catalog::{
+    MODEL_CATALOG, QuantFormat, QuantTier, TierFile, TierFileRole, linux_ladder, linux_setup_tier,
+    mac_ladder,
+};
+use std::num::NonZeroU32;
+
+/// `memory.free` of the idle RTX 4090 in the qualification.
+const QUALIFIED_FREE: u64 = 24_066 * MIB;
+
+fn mib(bytes: u64) -> f64 {
+    (bytes as f64 / MIB as f64 * 10.0).round() / 10.0
+}
+
+fn ladder() -> &'static [QuantTier] {
+    linux_ladder(&MODEL_CATALOG[0])
+}
+
+fn tier(id: &str) -> QuantTier {
+    *ladder().iter().find(|tier| tier.id == id).unwrap()
+}
+
+fn model(id: &str, projector: ProjectorPlacement) -> VramModel {
+    VramModel::for_tier(&tier(id), projector, QWEN4_B13085_OVERHEAD).unwrap()
+}
+
+fn inputs(free_bytes: u64) -> QuantizationInputs {
+    QuantizationInputs {
+        free_bytes,
+        model_limit: 1_048_576,
+        projector: ProjectorPlacement::Pinned,
+        overhead: QWEN4_B13085_OVERHEAD,
+    }
+}
+
+/// The real ladder with Q4_K_M given pins, as a later release would.
+fn pinned_ladder() -> Vec<QuantTier> {
+    ladder()
+        .iter()
+        .map(|tier| QuantTier {
+            pins: linux_setup_tier(&MODEL_CATALOG[0]).pins,
+            files: if tier.id == "Q4_K_M" {
+                &PINNED_Q4_FILES
+            } else {
+                tier.files
+            },
+            ..*tier
+        })
+        .collect()
+}
+
+static PINNED_Q4_FILES: [TierFile; 2] = {
+    let files = Q4_FILES;
+    [
+        TierFile {
+            sha256: Some("00"),
+            ..files[0]
+        },
+        files[1],
+    ]
+};
+const Q4_FILES: [TierFile; 2] = [
+    TierFile {
+        role: TierFileRole::Weights,
+        path: "q4.gguf",
+        size: 37_308_182_816,
+        gpu_resident_bytes: Some(22_676_516_352),
+        mtp_bytes: 486_792_192,
+        sha256: None,
+    },
+    TierFile {
+        role: TierFileRole::Projector,
+        path: "mmproj.gguf",
+        size: 899_283_168,
+        gpu_resident_bytes: Some(899_263_424),
+        mtp_bytes: 0,
+        sha256: Some("00"),
+    },
+];
+
+#[test]
+fn the_overhead_estimate_interpolates_its_measured_points() {
+    let overhead = QWEN4_B13085_OVERHEAD;
+    let mtp = 486_792_192;
+    assert_eq!(overhead.bytes(4_096), 672 * MIB + mtp, "flat below 8,192");
+    assert_eq!(overhead.bytes(8_192), 672 * MIB + mtp);
+    assert_eq!(overhead.bytes(12_288), (672 + 895) * MIB / 2 + mtp);
+    assert_eq!(overhead.bytes(32_768), 1_340 * MIB + mtp);
+    // From 65,536 up: 413.8 MiB plus 0.02629 MiB per token, plus the block.
+    assert_eq!(overhead.bytes(65_536), 433_900_339 + mtp + 65_536 * 27_567);
+    assert_eq!(
+        overhead.bytes(1_048_576),
+        433_900_339 + mtp + 1_048_576 * 27_567
+    );
+    let mut previous = 0;
+    for context in (4_096..=1_048_576).step_by(4_096) {
+        let bytes = overhead.bytes(context);
+        assert!(bytes >= previous, "monotonic at {context}");
+        previous = bytes;
+    }
+    assert_eq!(
+        OverheadEstimate::find("qwen4exp", overhead.backend_revision),
+        Some(overhead)
+    );
+    assert_eq!(OverheadEstimate::find("qwen4exp", "another-build"), None);
+    assert_eq!(
+        OverheadEstimate::find("llama", overhead.backend_revision),
+        None
+    );
+}
+
+#[test]
+fn the_vram_model_reproduces_the_rtx_4090_qualification() {
+    let q3 = model("Q3_K_M", ProjectorPlacement::Pinned);
+    // Weights as allocated, without the 464.2 MiB prediction block.
+    assert_eq!(q3.weights_bytes, 17_157_345_792);
+    assert_eq!(mib(q3.projector_bytes), 857.6);
+    let available = available_vram(QUALIFIED_FREE);
+    assert_eq!(available, 23_010 * MIB);
+    // The measured ceiling.
+    assert_eq!(q3.ceiling(available, 1_048_576), Some(184_320));
+    assert!(q3.predict(184_320) <= available);
+    // 188,416 predicts the 23,052 MiB the qualification measured, which
+    // left 1,014 MiB free: below the reserve.
+    assert_eq!(q3.predict(188_416).div_ceil(MIB), 23_052);
+    assert!(q3.predict(188_416) > available);
+    assert_eq!((QUALIFIED_FREE - q3.predict(188_416)) / MIB, 1_014);
+    // The linear form of the design: V = 18,098.2 MiB + 0.02629 MiB/token.
+    let linear = q3.resident_bytes() + QWEN4_B13085_OVERHEAD.base_bytes;
+    assert_eq!(mib(linear), 18_098.2);
+    // The model limit caps the ceiling.
+    assert_eq!(q3.ceiling(available, 131_072), Some(131_072));
+    assert_eq!(q3.ceiling(q3.predict(4_096) - 1, 1_048_576), None);
+
+    let fit = q3.fit();
+    assert_eq!(fit.weights_gpu_bytes, q3.weights_bytes);
+    assert_eq!(fit.overhead_points.len(), 4);
+    assert_eq!(fit.bytes_per_token, 27_567);
+}
+
+#[test]
+fn q4_k_m_does_not_fit_the_rtx_4090_with_any_projector() {
+    let available = available_vram(QUALIFIED_FREE);
+    let q4 = model("Q4_K_M", ProjectorPlacement::Pinned);
+    // V(8,192) = 21,626 + 858 + 672 MiB in the design's terms.
+    assert_eq!(q4.predict(8_192).div_ceil(MIB), 23_156);
+    assert!(q4.predict(8_192) > available);
+    assert_eq!(q4.ceiling(available, 1_048_576), None);
+
+    // A Q8 projector of about 430 MiB leaves room for about 18K tokens,
+    // below the 32,768-token minimum.
+    let q8 = model("Q4_K_M", ProjectorPlacement::Gpu(430 * MIB));
+    assert_eq!(q8.ceiling(available, 1_048_576), Some(16_384));
+    assert!(q8.predict(MINIMUM_CONTEXT) > available);
+
+    // On the CPU the projector leaves about 34K tokens: eligible at the
+    // minimum but far below the quality floor, so Q3_K_M stays the choice
+    // even if Q4_K_M had pins.
+    let cpu = model("Q4_K_M", ProjectorPlacement::Cpu);
+    assert_eq!(cpu.ceiling(available, 1_048_576), Some(32_768));
+    for projector in [ProjectorPlacement::Gpu(430 * MIB), ProjectorPlacement::Cpu] {
+        let plan = plan_quantization(
+            &pinned_ladder(),
+            &QuantizationInputs {
+                projector,
+                ..inputs(QUALIFIED_FREE)
+            },
+        );
+        assert_eq!(
+            plan.chosen.as_ref().unwrap().tier,
+            "Q3_K_M",
+            "{projector:?}"
+        );
+    }
+}
+
+#[test]
+fn the_qualified_gpu_plans_q3_k_m_at_its_measured_ceiling() {
+    let plan = plan_quantization(ladder(), &inputs(QUALIFIED_FREE));
+    assert_eq!(plan.available_bytes, 23_010 * MIB);
+    let choice = plan.chosen.as_ref().unwrap();
+    assert_eq!(choice.tier, "Q3_K_M");
+    assert_eq!(choice.context_tokens, 184_320);
+    assert_eq!(plan.candidates.len(), 2);
+    let [q4, q3] = [&plan.candidates[0], &plan.candidates[1]];
+    assert_eq!((q4.tier.as_str(), q4.quality_rank), ("Q4_K_M", 2));
+    assert!(!q4.downloadable && !q4.eligible);
+    assert_eq!(q4.predicted_context_tokens, None);
+    assert_eq!(
+        q4.reason.as_deref(),
+        Some(
+            "needs 24,880 MiB of free GPU memory for a 32,768-token context with Q4_K_M \
+             (weights 21,162 + projector 858 + context 1,804 + reserve 1,056); this GPU has \
+             24,066 MiB free"
+        )
+    );
+    assert!(q3.downloadable && q3.eligible);
+    assert_eq!(q3.predicted_context_tokens, Some(184_320));
+    assert_eq!(q3.reason, None);
+
+    // The same for the other variant, whose files have the same layout.
+    let standard = plan_quantization(linux_ladder(&MODEL_CATALOG[1]), &inputs(QUALIFIED_FREE));
+    assert_eq!(standard.chosen, plan.chosen);
+}
+
+#[test]
+fn a_larger_gpu_chooses_quality_where_it_fits() {
+    // A hypothetical 32 GiB card with 32,000 MiB free and the same
+    // coefficients: Q4_K_M at about 310K tokens and Q3_K_M at about 490K.
+    let free = 32_000 * MIB;
+    let plan = plan_quantization(&pinned_ladder(), &inputs(free));
+    let choice = plan.chosen.as_ref().unwrap();
+    assert_eq!(choice.tier, "Q4_K_M");
+    assert_eq!(choice.context_tokens, 303_104);
+    assert_eq!(plan.candidates[1].predicted_context_tokens, Some(487_424));
+    assert_eq!(
+        plan.candidates[1].reason.as_deref(),
+        Some("Q3_K_M fits 487,424 tokens; Q4_K_M has higher quality and fits")
+    );
+
+    // In this release Q4_K_M has no pins: the plan reports it and installs
+    // Q3_K_M.
+    let plan = plan_quantization(ladder(), &inputs(free));
+    assert_eq!(plan.chosen.as_ref().unwrap().tier, "Q3_K_M");
+    assert_eq!(plan.chosen.as_ref().unwrap().context_tokens, 487_424);
+    assert_eq!(
+        plan.candidates[0].reason.as_deref(),
+        Some("Q4_K_M would fit 303,104 tokens but is not available for download in this release")
+    );
+
+    // With room for Q4_K_M only below the floor after the margin, the
+    // smaller tier wins.
+    let free = 25_300 * MIB;
+    let plan = plan_quantization(&pinned_ladder(), &inputs(free));
+    assert_eq!(plan.chosen.as_ref().unwrap().tier, "Q3_K_M");
+    let reason = plan.candidates[0].reason.clone().unwrap();
+    assert!(
+        reason.starts_with("Q4_K_M fits ")
+            && reason.ends_with("after a 10% margin, below the 131,072-token quality floor"),
+        "{reason}"
+    );
+}
+
+#[test]
+fn a_better_tier_must_keep_half_the_smallest_tiers_ceiling_after_the_margin() {
+    let choose = |free_mib: u64| {
+        let plan = plan_quantization(&pinned_ladder(), &inputs(free_mib * MIB));
+        let choice = plan.chosen.as_ref().unwrap();
+        (
+            choice.tier.clone(),
+            choice.context_tokens,
+            plan.candidates[0].reason.clone(),
+        )
+    };
+    // Q4_K_M keeps more than the 131,072-token floor after the margin, but
+    // less than half of Q3_K_M's 303,104: the smaller tier holds twice the
+    // context, so it wins.
+    assert_eq!(
+        choose(28_141),
+        (
+            "Q3_K_M".into(),
+            339_968,
+            Some(
+                "Q4_K_M fits 155,648 tokens, 139,264 after a 10% margin, below half of the \
+                 303,104 tokens the smallest tier keeps"
+                    .into()
+            )
+        )
+    );
+    // Without the margin Q4_K_M's 184,320 tokens would be half of Q3_K_M's
+    // 364,544; the 10% margin leaves 159,744, below half of 323,584.
+    assert_eq!(
+        choose(28_800),
+        (
+            "Q3_K_M".into(),
+            364_544,
+            Some(
+                "Q4_K_M fits 184,320 tokens, 159,744 after a 10% margin, below half of the \
+                 323,584 tokens the smallest tier keeps"
+                    .into()
+            )
+        )
+    );
+    let q4 = model("Q4_K_M", ProjectorPlacement::Pinned);
+    let available = available_vram(28_800 * MIB);
+    assert_eq!(q4.ceiling(available, 1_048_576), Some(184_320));
+    assert_eq!(q4.ceiling_with_margin(available, 1_048_576), Some(159_744));
+    // With exactly half after the margin, the better tier wins.
+    assert_eq!(choose(28_850), ("Q4_K_M".into(), 184_320, None));
+}
+
+#[test]
+fn too_little_vram_fails_with_the_exact_requirement_before_any_download() {
+    let plan = plan_quantization(ladder(), &inputs(14_950 * MIB));
+    assert_eq!(
+        plan.chosen,
+        Err(
+            "needs 20,081 MiB of free GPU memory for a 32,768-token context with Q3_K_M \
+             (weights 16,363 + projector 858 + context 1,804 + reserve 1,056); this GPU has \
+             14,950 MiB free"
+                .into()
+        )
+    );
+    assert!(plan.candidates.iter().all(|candidate| !candidate.eligible));
+    // One MiB short of the requirement still fails; the requirement fits.
+    let needed = 20_081 * MIB;
+    assert!(
+        plan_quantization(ladder(), &inputs(needed - MIB))
+            .chosen
+            .is_err()
+    );
+    let plan = plan_quantization(ladder(), &inputs(needed));
+    assert_eq!(plan.chosen.unwrap().context_tokens, MINIMUM_CONTEXT);
+}
+
+#[test]
+fn only_pinned_llama_tiers_are_offered_and_others_sort_without_being_chosen() {
+    const MIXED_FILES: [TierFile; 2] = [
+        TierFile {
+            path: "mixed.gguf",
+            gpu_resident_bytes: Some(14_000 * MIB),
+            mtp_bytes: 0,
+            ..Q4_FILES[0]
+        },
+        Q4_FILES[1],
+    ];
+    let mixed = QuantTier {
+        id: "LAMQ-3.6",
+        format: QuantFormat::GgufMixed {
+            recipe: "sensitivity-3.6bpw",
+        },
+        quality_rank: 3,
+        files: &MIXED_FILES,
+        pins: None,
+    };
+    let mlx = QuantTier {
+        quality_rank: 4,
+        ..mac_ladder(&MODEL_CATALOG[0])[0]
+    };
+    // Written worst first; the plan walks them best first.
+    let mut tiers = ladder().to_vec();
+    tiers.reverse();
+    tiers.extend([mixed, mlx]);
+    let plan = plan_quantization(&tiers, &inputs(QUALIFIED_FREE));
+    let order: Vec<&str> = plan
+        .candidates
+        .iter()
+        .map(|tier| tier.tier.as_str())
+        .collect();
+    assert_eq!(order, ["oQ8e", "LAMQ-3.6", "Q4_K_M", "Q3_K_M"]);
+    assert_eq!(plan.chosen.as_ref().unwrap().tier, "Q3_K_M");
+    let mlx = &plan.candidates[0];
+    assert!(
+        mlx.downloadable && !mlx.eligible,
+        "pinned, but not for llama.cpp"
+    );
+    assert_eq!(
+        mlx.reason.as_deref(),
+        Some("oQ8e is not a llama.cpp tier with GPU-resident byte facts")
+    );
+    let mixed = &plan.candidates[1];
+    assert!(mixed.eligible && !mixed.downloadable);
+    assert!(
+        mixed
+            .reason
+            .as_deref()
+            .unwrap()
+            .ends_with("but is not available for download in this release")
+    );
+
+    // Without any pinned llama.cpp tier nothing is chosen.
+    let unpinned: Vec<QuantTier> = ladder()
+        .iter()
+        .map(|tier| QuantTier {
+            pins: None,
+            ..*tier
+        })
+        .collect();
+    let plan = plan_quantization(&unpinned, &inputs(QUALIFIED_FREE));
+    assert_eq!(
+        plan.chosen,
+        Err("no quantization tier of this model has download pins for llama.cpp".into())
+    );
+}
+
+/// Synthetic `R` and `s` close to the Mac estimates.
+const COST: InstanceCost = InstanceCost {
+    resident_bytes: 58 * GIB,
+    bytes_per_token: 45 * 1024,
+    measured: true,
+};
+
+fn mac(memory_gib: u64, pinned: Option<u32>) -> InstancePlan {
+    plan_mac_instances(&MacInstanceInputs {
+        memory_bytes: memory_gib * GIB,
+        cost: COST,
+        model_limit: 1_048_576,
+        pinned,
+    })
+}
+
+#[test]
+fn mac_instances_follow_the_memory_table() {
+    assert_eq!(mac_budget(128 * GIB), 128 * GIB - 16 * GIB - 128 * GIB / 20);
+    // 128 GiB: the 64 GiB-per-instance bound allows one.
+    let plan = mac(128, None);
+    assert_eq!((plan.recommended, plan.instances, plan.maximum), (1, 1, 1));
+    assert_eq!(plan.alternatives.len(), 2);
+    assert_eq!(plan.alternatives[0].context_tokens, Some(1_048_576));
+    assert!(!plan.alternatives[1].available);
+    assert_eq!(
+        plan.alternatives[1].reason.as_deref(),
+        Some("this Mac's 128 GiB allow at most 1 (a 16 GiB OS reserve and 64 GiB per instance)")
+    );
+    // 192 GiB: two, each about 573K tokens with both busy.
+    let plan = mac(192, None);
+    assert_eq!((plan.recommended, plan.maximum), (2, 2));
+    let two = instance_context(2, mac_budget(192 * GIB), COST, 1_048_576).unwrap();
+    assert!((570_000..590_000).contains(&two), "{two}");
+    assert_eq!(plan.alternatives[1].context_tokens, Some(two));
+    // 256 GiB: two at the model limit; three would keep about 403K, below
+    // half of C_1.
+    let plan = mac(256, None);
+    assert_eq!((plan.recommended, plan.maximum), (2, 3));
+    assert_eq!(plan.alternatives[1].context_tokens, Some(1_048_576));
+    let three = plan.alternatives[2].context_tokens.unwrap();
+    assert!((400_000..420_000).contains(&three), "{three}");
+    assert!(
+        plan.alternatives[2]
+            .reason
+            .as_deref()
+            .unwrap()
+            .contains("below 262,144 or half of 1,048,576")
+    );
+}
+
+#[test]
+fn the_heuristic_caps_and_pins_are_reported_not_changed() {
+    // A tiny per-instance cost would allow many, but the 64 GiB-per-instance
+    // bound caps the count: one at 128 GiB, sixteen at 2 TiB.
+    let cheap = InstanceCost {
+        resident_bytes: GIB,
+        bytes_per_token: 1024,
+        measured: true,
+    };
+    let plan = |memory_gib: u64| {
+        plan_mac_instances(&MacInstanceInputs {
+            memory_bytes: memory_gib * GIB,
+            cost: cheap,
+            model_limit: 1_048_576,
+            pinned: None,
+        })
+    };
+    assert_eq!(plan(128).recommended, 1);
+    assert_eq!(plan(2_048).maximum, 16);
+    assert_eq!(plan(2_048).recommended, 16);
+    assert_eq!(plan(2_048).alternatives.len(), 16);
+    // Below 96 GiB the profile cannot run.
+    let small = plan(64);
+    assert_eq!(
+        (small.recommended, small.instances, small.maximum),
+        (0, 0, 0)
+    );
+    assert!(small.reasons[0].contains("at least 96 GiB"));
+    assert_eq!(
+        instance_context(0, mac_budget(64 * GIB), cheap, 1_048_576),
+        None
+    );
+
+    // A pin is the count the profile runs; the plan only recommends.
+    let pinned = mac(256, Some(1));
+    assert_eq!((pinned.recommended, pinned.instances), (2, 1));
+    assert!(pinned.reasons.iter().any(|reason| reason
+        == "Instances are pinned to 1, so the probe measures 1; the plan recommends 2."));
+    let matching = mac(256, Some(2));
+    assert_eq!(matching.instances, 2);
+    assert_eq!(matching.reasons.len(), 1);
+
+    // The default estimate is labeled as one.
+    let estimated = plan_mac_instances(&MacInstanceInputs {
+        memory_bytes: 128 * GIB,
+        cost: QWEN4_MAC_INSTANCE_ESTIMATE,
+        model_limit: 1_048_576,
+        pinned: None,
+    });
+    assert!(estimated.reasons.iter().any(|reason| reason
+        == "R (58.4 GiB) and s (45 KiB per token) are planning estimates until a probe \
+            measures them."));
+    assert!(!estimated.alternatives[0].measured);
+}
+
+#[test]
+fn linux_runs_one_instance_with_one_slot_and_says_why() {
+    let q3 = model("Q3_K_M", ProjectorPlacement::Pinned);
+    let plan = plan_linux_instances(Some(&q3), Some(QUALIFIED_FREE), Some(184_320));
+    assert_eq!(
+        (
+            plan.recommended,
+            plan.instances,
+            plan.parallel,
+            plan.maximum
+        ),
+        (1, 1, 1, 1)
+    );
+    assert_eq!(plan.reasons.len(), 3);
+    assert!(plan.reasons[0].contains("One llama.cpp router drives one GPU"));
+    // linux-engine measured the worker at 19,024 MiB with 5,042 MiB free.
+    assert_eq!(
+        plan.reasons[1],
+        "A second resident copy needs 17,220 MiB of GPU memory for its weights and projector \
+         alone; 5,041 MiB would remain after one copy at 32,768 tokens."
+    );
+    assert!(plan.reasons[2].contains("--parallel 1"));
+    assert_eq!(plan.alternatives[0].context_tokens, Some(184_320));
+    assert!(!plan.alternatives[1].available);
+    assert_eq!(
+        plan.alternatives[1].reason.as_deref(),
+        Some(plan.reasons[1].as_str())
+    );
+
+    let unknown = plan_linux_instances(None, None, None);
+    assert_eq!(unknown.instances, 1);
+    assert!(!unknown.alternatives[0].available);
+}
+
+#[test]
+fn fallback_ceilings_follow_the_host_class() {
+    let mac = |gib: u64| FallbackHost::Mac {
+        memory_bytes: Some(gib * GIB),
+    };
+    assert_eq!(conservative_fallback(mac(256), 1_048_576), 262_144);
+    assert_eq!(conservative_fallback(mac(128), 1_048_576), 262_144);
+    assert_eq!(conservative_fallback(mac(127), 1_048_576), 131_072);
+    assert_eq!(conservative_fallback(mac(96), 1_048_576), 131_072);
+    assert_eq!(
+        conservative_fallback(FallbackHost::Mac { memory_bytes: None }, 1_048_576),
+        131_072
+    );
+    assert_eq!(conservative_fallback(FallbackHost::Linux, 184_320), 32_768);
+    assert_eq!(
+        conservative_fallback(FallbackHost::External, 65_536),
+        65_536
+    );
+}
+
+#[test]
+fn contexts_round_down_to_whole_steps() {
+    assert_eq!(round_down(184_319), 180_224);
+    assert_eq!(largest_context(1_048_576, |_| true), Some(1_048_576));
+    assert_eq!(largest_context(1_048_576, |_| false), None);
+    assert_eq!(largest_context(10_000, |_| true), Some(8_192));
+    assert_eq!(
+        largest_context(1_048_576, |context| context <= 100_000),
+        Some(98_304)
+    );
+}
+
+fn linux_facts() -> HostFacts {
+    HostFacts {
+        os: "linux".into(),
+        arch: "x86_64".into(),
+        platform: PlatformFacts::Linux(LinuxFacts {
+            memory_total_kib: Some(64 * 1024 * 1024),
+            cpu: Some("AMD Ryzen 9 7950X".into()),
+            gpus: Vec::new(),
+            driver: Some("595.91.07".into()),
+        }),
+    }
+}
+
+/// The qualification host's facts with its GPU's whole UUID, as the NVIDIA
+/// kernel module lists it.
+const KERNEL_UUID: &str = "GPU-0b3c56a1-8d2e-4f7a-9c11-2e5d6f708192";
+
+fn linux_facts_with_gpu() -> HostFacts {
+    let mut facts = linux_facts();
+    if let PlatformFacts::Linux(linux) = &mut facts.platform {
+        linux.gpus = vec![KernelGpu {
+            model: "NVIDIA GeForce RTX 4090".into(),
+            uuid: Some(KERNEL_UUID.into()),
+        }];
+    }
+    facts
+}
+
+fn qualified_gpu(free_mib: u64) -> FakeGpus {
+    FakeGpus {
+        devices: vec![device(
+            FIRST,
+            "NVIDIA GeForce RTX 4090",
+            "8.9",
+            24_564,
+            "595.91.07",
+        )],
+        free: vec![GpuFreeMemory {
+            uuid: FIRST.into(),
+            free_mib: Some(free_mib),
+        }],
+        ..FakeGpus::default()
+    }
+}
+
+fn build(
+    settings: &Settings,
+    facts: &HostFacts,
+    gpus: &FakeGpus,
+    state: &std::path::Path,
+) -> ProbePlan {
+    build_beside(settings, facts, gpus, state, &|_| false)
+}
+
+/// [`build`] with `quip_process` naming Quip's own llama.cpp processes.
+fn build_beside(
+    settings: &Settings,
+    facts: &HostFacts,
+    gpus: &FakeGpus,
+    state: &std::path::Path,
+    quip_process: &dyn Fn(u32) -> bool,
+) -> ProbePlan {
+    ProbePlan::build(&PlanContext {
+        settings,
+        state_dir: state,
+        config_dir: state,
+        facts,
+        gpus,
+        options: EligibilityOptions::default(),
+        quip_process,
+    })
+}
+
+#[test]
+fn the_linux_plan_predicts_the_qualified_decision_without_an_engine() {
+    let directory = tempfile::tempdir().unwrap();
+    let settings = Settings {
+        execution: ExecutionSettings::ManagedLlamaCpp(ManagedLlamaSettings::default()),
+        ..Settings::default()
+    };
+    let facts = linux_facts();
+    let plan = build(&settings, &facts, &qualified_gpu(24_066), directory.path());
+    assert_eq!(plan.schema, PROBE_PLAN_SCHEMA);
+    assert_eq!(plan.profile, "saved");
+    assert_eq!(plan.backend.as_deref(), Some("llama.cpp"));
+    assert_eq!(plan.model.as_deref(), Some("qwen4-abliterated"));
+    assert!(plan.eligibility.eligible, "{:?}", plan.eligibility.unmet);
+    assert_eq!(
+        plan.eligibility.gpu.as_ref().unwrap().free_mib,
+        Some(24_066)
+    );
+    assert_eq!(plan.receipt.state, "missing");
+    assert_eq!(plan.receipt.effective_context_tokens, Some(32_768));
+    let prediction = &plan.prediction;
+    assert_eq!(prediction.quantization.as_deref(), Some("Q3_K_M"));
+    assert_eq!(prediction.context_tokens, Some(184_320));
+    assert_eq!(
+        prediction.limited_by.as_deref(),
+        Some("predicted GPU memory at full offload")
+    );
+    assert_eq!((prediction.instances, prediction.parallel), (1, 1));
+    // Unpinned, the output limit is an eighth of the predicted ceiling.
+    assert_eq!(prediction.output_tokens, Some(23_040));
+    assert_eq!(prediction.error, None);
+    assert_eq!(prediction.quantizations.len(), 2);
+    assert_eq!(prediction.instance_options.len(), 2);
+    assert_eq!(plan.fallback.current, 32_768);
+    assert_eq!(plan.fallback.planned, 32_768);
+    assert!(plan.fallback.applies);
+    assert_eq!(plan.duration.expected_seconds, 120);
+    let text = plan.render();
+    for expected in [
+        "Capacity plan (no daemon or engine was started)",
+        "Profile: llama.cpp, qwen4-abliterated (saved settings)",
+        "  Eligible.",
+        "  Quantization: Q3_K_M",
+        "  Context: 184,320 tokens, limited by predicted GPU memory at full offload",
+        "  - Q4_K_M (rank 2, planning data only): needs 24,880 MiB",
+        "  - Q3_K_M (rank 1): chosen, 184,320 tokens",
+        "  - 2: unavailable: A second resident copy needs 17,220 MiB",
+        "Duration: a probe stops the model for about 2 minutes, 80 seconds more if the \
+         weights are read from disk, at most 20 minutes; --plan stops nothing",
+        "Fallback without a matching receipt: 32,768 tokens, which sets this profile's ceiling \
+         until a probe measures it.",
+        "  An engine start with these settings uses 32,768 tokens (conservative automatic \
+         limit; not measured on this host); the daemon applies changed settings when it starts.",
+    ] {
+        assert!(
+            text.contains(expected),
+            "{expected:?} missing from:\n{text}"
+        );
+    }
+
+    // A context pin below the prediction limits it; one above it warns.
+    let pinned = |tokens: u32| Settings {
+        execution: ExecutionSettings::ManagedLlamaCpp(ManagedLlamaSettings {
+            context_tokens: Some(tokens),
+            ..ManagedLlamaSettings::default()
+        }),
+        ..Settings::default()
+    };
+    let plan = build(
+        &pinned(65_536),
+        &facts,
+        &qualified_gpu(24_066),
+        directory.path(),
+    );
+    assert_eq!(plan.prediction.context_tokens, Some(65_536));
+    assert_eq!(
+        plan.prediction.limited_by.as_deref(),
+        Some("the context pin")
+    );
+    assert_eq!(plan.pins.context_tokens, Some(65_536));
+    assert!(!plan.fallback.applies);
+    let plan = build(
+        &pinned(262_144),
+        &facts,
+        &qualified_gpu(24_066),
+        directory.path(),
+    );
+    assert_eq!(plan.prediction.context_tokens, Some(184_320));
+    assert!(
+        plan.notes
+            .iter()
+            .any(|note| note.contains("above the predicted ceiling"))
+    );
+
+    // Another process holding memory lowers the prediction and is named.
+    let mut busy = qualified_gpu(14_950);
+    busy.apps = vec![GpuComputeApp {
+        gpu_uuid: FIRST.into(),
+        pid: 4_242,
+        used_mib: Some(9_000),
+    }];
+    let plan = build(&settings, &facts, &busy, directory.path());
+    assert_eq!(plan.prediction.quantization, None);
+    assert!(
+        plan.prediction
+            .error
+            .as_deref()
+            .unwrap()
+            .starts_with("needs 20,081 MiB of free GPU memory")
+    );
+    assert_eq!(
+        plan.notes[0],
+        "1 compute process outside Quip uses 9,000 MiB of GPU memory; the prediction uses the \
+         memory free beside it."
+    );
+    assert!(plan.render().contains("  Cannot run: needs 20,081 MiB"));
+}
+
+/// Quip's worker in the 900-second idle window after a chat: 19,025 MiB at
+/// 32,768 tokens, with 5,041 MiB left free.
+const QUIP_WORKER: u32 = 31_337;
+
+fn gpu_with_quip_worker(free_mib: u64, used_mib: Option<u64>) -> FakeGpus {
+    let mut gpus = qualified_gpu(free_mib);
+    gpus.apps = vec![GpuComputeApp {
+        gpu_uuid: FIRST.into(),
+        pid: QUIP_WORKER,
+        used_mib,
+    }];
+    gpus
+}
+
+#[test]
+fn quips_own_loaded_worker_counts_as_free_gpu_memory() {
+    let directory = tempfile::tempdir().unwrap();
+    let settings = Settings {
+        execution: ExecutionSettings::ManagedLlamaCpp(ManagedLlamaSettings::default()),
+        ..Settings::default()
+    };
+    let facts = linux_facts();
+    let quip = |pid: u32| pid == QUIP_WORKER;
+    let plan = build_beside(
+        &settings,
+        &facts,
+        &gpu_with_quip_worker(5_041, Some(19_025)),
+        directory.path(),
+        &quip,
+    );
+    // The same decision as on the idle GPU.
+    let prediction = &plan.prediction;
+    assert_eq!(prediction.error, None);
+    assert_eq!(prediction.quantization.as_deref(), Some("Q3_K_M"));
+    assert_eq!(prediction.context_tokens, Some(184_320));
+    let vram = prediction.vram.as_ref().unwrap();
+    assert_eq!(vram.free_bytes, QUALIFIED_FREE);
+    assert_eq!(vram.quip_worker_bytes, 19_025 * MIB);
+    assert_eq!(vram.available_bytes, 23_010 * MIB);
+    // Eligibility shows the GPU as it is now.
+    assert_eq!(plan.eligibility.gpu.as_ref().unwrap().free_mib, Some(5_041));
+    assert_eq!(
+        plan.notes,
+        [
+            "Quip's own llama.cpp worker uses 19,025 MiB of GPU memory. A probe stops it before \
+          measuring, so the prediction counts that memory as free."
+        ]
+    );
+    let text = plan.render();
+    assert!(
+        text.contains(
+            "  GPU memory: 24,066 MiB free with Quip's worker unloaded (5,041 MiB free now), \
+             23,010 MiB available to the worker, 22,944 MiB predicted\n"
+        ),
+        "{text}"
+    );
+    assert!(!text.contains("Cannot run"), "{text}");
+
+    // However little is free beside the worker, the GPU is not short.
+    for free in [0, 1_000, 20_080] {
+        let plan = build_beside(
+            &settings,
+            &facts,
+            &gpu_with_quip_worker(free, Some(24_066 - free)),
+            directory.path(),
+            &quip,
+        );
+        assert_eq!(plan.prediction.context_tokens, Some(184_320), "{free}");
+        assert!(!plan.render().contains("Cannot run"), "{free}");
+    }
+
+    // Another process beside the worker still lowers the prediction.
+    let mut shared = gpu_with_quip_worker(1_000, Some(19_025));
+    shared.apps.push(GpuComputeApp {
+        gpu_uuid: FIRST.into(),
+        pid: 4_242,
+        used_mib: Some(4_041),
+    });
+    let plan = build_beside(&settings, &facts, &shared, directory.path(), &quip);
+    assert_eq!(
+        plan.prediction.vram.as_ref().unwrap().free_bytes,
+        20_025 * MIB
+    );
+    assert!(
+        plan.prediction
+            .error
+            .as_deref()
+            .unwrap()
+            .starts_with("needs 20,081 MiB of free GPU memory")
+    );
+    assert_eq!(
+        plan.notes[1],
+        "1 compute process outside Quip uses 4,041 MiB of GPU memory; the prediction uses the \
+         memory free beside it."
+    );
+
+    // Without the worker's memory the plan uses what is free now and says so.
+    let plan = build_beside(
+        &settings,
+        &facts,
+        &gpu_with_quip_worker(5_041, None),
+        directory.path(),
+        &quip,
+    );
+    assert_eq!(plan.prediction.vram.as_ref().unwrap().quip_worker_bytes, 0);
+    assert!(plan.prediction.error.is_some());
+    assert!(plan.notes[0].starts_with(
+        "Quip's own llama.cpp worker is on the GPU, but the driver does not report its memory"
+    ));
+}
+
+#[test]
+fn a_matched_or_stale_receipt_is_explained() {
+    let directory = tempfile::tempdir().unwrap();
+    let settings = Settings {
+        execution: ExecutionSettings::ManagedLlamaCpp(ManagedLlamaSettings::default()),
+        ..Settings::default()
+    };
+    let facts = linux_facts();
+    // A receipt measured on the plan's host, whose facts are not this test
+    // machine's.
+    let mut target = CapacityTarget::for_installation(&settings, directory.path()).unwrap();
+    target.profile.host = fingerprint(&facts.fingerprint_facts());
+    assert_ne!(target.profile.host, crate::capacity::host_fingerprint());
+    let receipt = CapacityReceipt::new(target.profile.clone(), 180_224, 1_765_324_800_000, "test");
+    write_receipt(directory.path(), &receipt).unwrap();
+    let plan = build(&settings, &facts, &qualified_gpu(24_066), directory.path());
+    assert_eq!(plan.receipt.state, "matched");
+    assert_eq!(plan.receipt.context_tokens, Some(180_224));
+    assert_eq!(plan.receipt.measured_on.as_deref(), Some("2025-12-10"));
+    assert_eq!(
+        plan.receipt.explanation,
+        "Measured 180,224 tokens with 1 instance on 2025-12-10."
+    );
+    assert!(!plan.fallback.applies);
+
+    let stale = CapacityReceipt::new(
+        CapacityProfile {
+            backend_revision: "an earlier build".into(),
+            ..target.profile.clone()
+        },
+        180_224,
+        1_765_324_800_000,
+        "test",
+    );
+    write_receipt(directory.path(), &stale).unwrap();
+    let plan = build(&settings, &facts, &qualified_gpu(24_066), directory.path());
+    assert_eq!(plan.receipt.state, "stale");
+    assert_eq!(plan.receipt.changes.len(), 1);
+    assert!(plan.receipt.changes[0].starts_with("backend revision an earlier build → "));
+    assert!(
+        plan.receipt
+            .explanation
+            .contains("is for another host or profile: backend revision")
+    );
+
+    // A receipt measured on this host under an earlier driver names the
+    // driver as the change from the plan's facts.
+    let earlier = HostFacts {
+        platform: PlatformFacts::Linux(LinuxFacts {
+            driver: Some("590.48.01".into()),
+            ..facts.linux().unwrap().clone()
+        }),
+        ..facts.clone()
+    };
+    let measured = CapacityReceipt::new(
+        CapacityProfile {
+            host: fingerprint(&earlier.fingerprint_facts()),
+            ..target.profile.clone()
+        },
+        180_224,
+        1_765_324_800_000,
+        "test",
+    );
+    write_receipt(directory.path(), &measured).unwrap();
+    write_report(directory.path(), &report_for(&measured, &earlier)).unwrap();
+    let plan = build(&settings, &facts, &qualified_gpu(24_066), directory.path());
+    assert_eq!(plan.receipt.state, "stale");
+    assert_eq!(plan.receipt.changes, ["driver 590.48.01 → 595.91.07"]);
+    // And a receipt for this test machine's own facts is for another host.
+    let local = CapacityReceipt::new(
+        CapacityProfile {
+            host: crate::capacity::host_fingerprint(),
+            ..target.profile.clone()
+        },
+        180_224,
+        1_765_324_800_000,
+        "test",
+    );
+    write_receipt(directory.path(), &local).unwrap();
+    let plan = build(&settings, &facts, &qualified_gpu(24_066), directory.path());
+    assert_eq!(plan.receipt.state, "stale");
+    assert_eq!(plan.receipt.changes.len(), 1);
+    assert!(
+        plan.receipt.changes[0].starts_with("host sha256:"),
+        "{:?}",
+        plan.receipt.changes
+    );
+}
+
+/// The report a probe writes with `receipt`, measured on `facts`.
+fn report_for(receipt: &CapacityReceipt, facts: &HostFacts) -> CapacityProbeReport {
+    CapacityProbeReport {
+        schema_version: crate::capacity::CAPACITY_RECORD_SCHEMA_VERSION,
+        run_id: "01run".into(),
+        probe_version: 1,
+        build: "quip 0.1.0 (0123456789ab)".into(),
+        measured_at_ms: receipt.measured_at_ms,
+        duration_ms: 1,
+        profile: receipt.profile.clone(),
+        host_facts: facts.fingerprint_facts(),
+        conditions: Default::default(),
+        steps: Vec::new(),
+        memory_model: None,
+        vram_model: None,
+        decision: crate::capacity::ProbeDecision {
+            context_tokens: receipt.context_tokens,
+            output_tokens: 1_024,
+            instances: 1,
+            parallel: 1,
+            quantization: Some("Q3_K_M".into()),
+            ple_ssd_offload: false,
+            limited_by: "free VRAM reserve".into(),
+            reasons: Vec::new(),
+        },
+        alternatives: Vec::new(),
+        quantizations: Vec::new(),
+    }
+}
+
+#[test]
+fn mac_external_and_unsupported_plans() {
+    let directory = tempfile::tempdir().unwrap();
+    let mac_facts = HostFacts {
+        os: "macos".into(),
+        arch: "aarch64".into(),
+        platform: PlatformFacts::Mac(MacFacts {
+            model: Some("Mac17,1".into()),
+            chip: Some("Apple M5 Max".into()),
+            memory_bytes: Some(128 * GIB),
+            os_version: Some("26.2".into()),
+            wired_limit_mb: Some(0),
+            translated: false,
+        }),
+    };
+    let gpus = FakeGpus::default();
+    // A fresh install plans the profile setup would install.
+    let plan = build(&Settings::default(), &mac_facts, &gpus, directory.path());
+    assert_eq!(plan.profile, "setup");
+    assert_eq!(plan.backend.as_deref(), Some("omlx"));
+    assert!(plan.eligibility.eligible);
+    assert_eq!(plan.prediction.instances, 1);
+    assert_eq!(plan.prediction.output_tokens, Some(32_768));
+    // The model limit at the estimates, an upper bound that the probe's own
+    // budget lowers by what other applications use.
+    assert_eq!(plan.prediction.context_tokens, Some(1_048_576));
+    assert_eq!(
+        plan.prediction.limited_by.as_deref(),
+        Some("the model limit; the probe's 12% host reserve can lower it")
+    );
+    assert!(plan.prediction.upper_bound);
+    assert!(plan.render().contains(
+        "\n  Context: at most 1,048,576 tokens, limited by the model limit; the probe's 12% \
+         host reserve can lower it\n"
+    ));
+    assert!(
+        plan.prediction
+            .reasons
+            .iter()
+            .any(|reason| reason.contains("keeps 12% of memory free beside what other")),
+        "{:?}",
+        plan.prediction.reasons
+    );
+    assert!(plan.prediction.estimate.is_some());
+    assert_eq!(plan.fallback.planned, 262_144);
+    assert_eq!(plan.fallback.current, 262_144);
+    assert!(plan.fallback.applies);
+    assert_eq!(plan.duration.expected_seconds, 480);
+    assert!(plan.notes[0].contains("quip setup would install"));
+    let text = plan.render();
+    assert!(text.contains("(the profile quip setup would install)"));
+    assert!(text.contains(
+        "Fallback without a matching receipt: 262,144 tokens, which sets this profile's \
+         ceiling until a probe measures it.\n"
+    ));
+    assert_eq!(plan.duration.worst_seconds, 45 * 60);
+    assert!(text.contains(
+        "Duration: a probe stops the model for about 8 minutes, usually under 20, at most 45 \
+         minutes; --plan stops nothing\n"
+    ));
+
+    // A pinned count is what runs.
+    let mut managed = ManagedOmlxSettings::new("/opt/python".into());
+    managed.instances = NonZeroU32::new(1);
+    managed.context_tokens = Some(65_536);
+    let settings = Settings {
+        execution: ExecutionSettings::ManagedOmlx(managed),
+        ..Settings::default()
+    };
+    let plan = build(&settings, &mac_facts, &gpus, directory.path());
+    assert_eq!(plan.pins.instances, Some(1));
+    assert_eq!(plan.prediction.context_tokens, Some(65_536));
+    // A launch at that context stages an eighth of it for output.
+    assert_eq!(plan.prediction.output_tokens, Some(8_192));
+    assert_eq!(
+        plan.prediction.limited_by.as_deref(),
+        Some("the context pin")
+    );
+    assert!(!plan.prediction.upper_bound);
+    assert!(
+        plan.render()
+            .contains("\n  Context: 65,536 tokens, limited by the context pin\n")
+    );
+
+    // Below the model limit at the estimated cost per token the context is
+    // an estimate, which a measured cost can raise.
+    let smaller = HostFacts {
+        platform: PlatformFacts::Mac(MacFacts {
+            memory_bytes: Some(96 * GIB),
+            ..mac_facts.mac().unwrap().clone()
+        }),
+        ..mac_facts.clone()
+    };
+    let plan = build(&Settings::default(), &smaller, &gpus, directory.path());
+    let tokens = plan.prediction.context_tokens.unwrap();
+    assert!((380_000..400_000).contains(&tokens), "{tokens}");
+    assert_eq!(
+        plan.prediction.limited_by.as_deref(),
+        Some(
+            "the memory budget at the estimated cost per token; the probe's 12% host reserve \
+             can lower it"
+        )
+    );
+    assert!(!plan.prediction.upper_bound);
+
+    // External endpoints are not probed.
+    let external = ExternalQwenSettings {
+        context_tokens: 65_536,
+        ..ExternalQwenSettings::default()
+    };
+    let settings = Settings {
+        execution: ExecutionSettings::ExternalQwen(external),
+        ..Settings::default()
+    };
+    let plan = build(&settings, &mac_facts, &gpus, directory.path());
+    assert_eq!(plan.backend.as_deref(), Some("external"));
+    assert_eq!(plan.prediction.context_tokens, Some(65_536));
+    assert_eq!(plan.fallback.planned, 65_536);
+    assert!(plan.render().contains(
+        "\n  The next daemon start uses 65,536 tokens (configured backend limit; not measured \
+         on this host).\n"
+    ));
+
+    // A Mac below the 96 GiB floor, or one whose memory is unknown, runs no
+    // instance: the plan says so instead of predicting a context.
+    for memory_bytes in [Some(64 * GIB), None] {
+        let small = HostFacts {
+            platform: PlatformFacts::Mac(MacFacts {
+                memory_bytes,
+                ..mac_facts.mac().unwrap().clone()
+            }),
+            ..mac_facts.clone()
+        };
+        let plan = build(&Settings::default(), &small, &gpus, directory.path());
+        assert!(!plan.eligibility.eligible);
+        assert_eq!(plan.prediction.instances, 0);
+        assert_eq!(plan.prediction.context_tokens, None);
+        assert_eq!(
+            plan.prediction.error.as_deref(),
+            Some("no instance of the model fits this Mac's memory")
+        );
+        let text = plan.render();
+        assert!(text.contains("  Cannot run: no instance of the model fits this Mac's memory\n"));
+        assert!(text.contains("  Managed oMLX needs at least 96 GiB of unified memory"));
+    }
+
+    // Another platform has nothing to plan.
+    let other = HostFacts {
+        os: "freebsd".into(),
+        arch: "x86_64".into(),
+        platform: PlatformFacts::Other,
+    };
+    let plan = build(&Settings::default(), &other, &gpus, directory.path());
+    assert_eq!(plan.profile, "none");
+    assert_eq!(plan.backend, None);
+    assert!(!plan.eligibility.eligible);
+}
+
+#[test]
+fn the_plan_never_shows_a_whole_gpu_uuid_or_host_fingerprint() {
+    let directory = tempfile::tempdir().unwrap();
+    let settings = Settings {
+        execution: ExecutionSettings::ManagedLlamaCpp(ManagedLlamaSettings::default()),
+        ..Settings::default()
+    };
+    let facts = linux_facts_with_gpu();
+    let whole = fingerprint(&facts.fingerprint_facts());
+    let plan = build(&settings, &facts, &qualified_gpu(24_066), directory.path());
+    assert_eq!(plan.host.fingerprint, format!("{}…", &whole[..15]));
+    let uuid = plan
+        .host
+        .facts
+        .iter()
+        .find(|fact| fact.name == "gpu.0.uuid")
+        .unwrap();
+    assert_eq!(
+        (uuid.label.as_str(), uuid.value.as_str()),
+        ("GPU UUID", "GPU-0b3c56a1…")
+    );
+    let json = serde_json::to_string(&plan).unwrap();
+    let text = plan.render();
+    for output in [&json, &text] {
+        assert!(!output.contains(KERNEL_UUID), "{output}");
+        assert!(!output.contains(&whole), "{output}");
+        assert!(!output.contains(&whole["sha256:".len()..]), "{output}");
+    }
+    assert!(json.contains(r#""value":"GPU-0b3c56a1…""#), "{json}");
+    assert!(text.contains("\n  GPU UUID: GPU-0b3c56a1…\n"), "{text}");
+    assert!(text.contains("\n  memory: 64 GiB\n"), "{text}");
+}
+
+#[test]
+fn the_json_plan_has_a_stable_shape() {
+    let directory = tempfile::tempdir().unwrap();
+    let settings = Settings {
+        execution: ExecutionSettings::ManagedLlamaCpp(ManagedLlamaSettings::default()),
+        ..Settings::default()
+    };
+    let plan = build(
+        &settings,
+        &linux_facts(),
+        &qualified_gpu(24_066),
+        directory.path(),
+    );
+    let json = serde_json::to_value(&plan).unwrap();
+    let keys = |value: &serde_json::Value| -> Vec<String> {
+        let mut keys: Vec<String> = value.as_object().unwrap().keys().cloned().collect();
+        keys.sort();
+        keys
+    };
+    assert_eq!(
+        keys(&json),
+        [
+            "backend",
+            "duration",
+            "eligibility",
+            "fallback",
+            "host",
+            "model",
+            "notes",
+            "pins",
+            "prediction",
+            "profile",
+            "receipt",
+            "schema"
+        ]
+    );
+    assert_eq!(json["schema"], "quip-probe-plan-v1");
+    assert_eq!(
+        keys(&json["prediction"]),
+        [
+            "context_tokens",
+            "error",
+            "estimate",
+            "instance_options",
+            "instances",
+            "limited_by",
+            "output_tokens",
+            "parallel",
+            "quantization",
+            "quantizations",
+            "reasons",
+            "upper_bound",
+            "vram"
+        ]
+    );
+    assert_eq!(
+        keys(&json["receipt"]),
+        [
+            "changes",
+            "context_tokens",
+            "effective_cause",
+            "effective_context_tokens",
+            "explanation",
+            "instances",
+            "measured_on",
+            "state"
+        ]
+    );
+    assert_eq!(keys(&json["host"]), ["arch", "facts", "fingerprint", "os"]);
+    assert_eq!(keys(&json["host"]["facts"][0]), ["label", "name", "value"]);
+    assert_eq!(
+        json["host"]["facts"][0],
+        serde_json::json!({"name": "os", "label": "operating system", "value": "linux"})
+    );
+    assert_eq!(
+        keys(&json["eligibility"]),
+        ["eligible", "gpu", "notices", "unmet"]
+    );
+    assert_eq!(
+        keys(&json["pins"]),
+        [
+            "context_tokens",
+            "instances",
+            "output_tokens",
+            "ple_ssd_offload",
+            "quantization"
+        ]
+    );
+    assert_eq!(
+        keys(&json["prediction"]["vram"]),
+        [
+            "available_bytes",
+            "fit",
+            "free_bytes",
+            "predicted_bytes",
+            "quip_worker_bytes"
+        ]
+    );
+    assert_eq!(keys(&json["fallback"]), ["applies", "current", "planned"]);
+    assert_eq!(
+        keys(&json["duration"]),
+        ["disruption", "expected_seconds", "worst_seconds"]
+    );
+    assert_eq!(json["prediction"]["context_tokens"], 184_320);
+    assert_eq!(json["prediction"]["quantizations"][1]["tier"], "Q3_K_M");
+    assert_eq!(json["prediction"]["vram"]["fit"]["bytes_per_token"], 27_567);
+}

@@ -512,7 +512,7 @@ fn supervisor(
     .unwrap();
     config.skill_settings.enabled = false;
     if engine_down {
-        config.engine_routes = Some(Arc::default());
+        config.engine_routes = Some(Arc::new(crate::engine::EngineRoutes::unpublished(&config)));
     }
     let live = settings.map(|settings| {
         let store = crate::settings::SettingsStore::open(&paths.config).unwrap();

@@ -184,9 +184,10 @@ pub struct ChatModelPreferences {
     pub revision: Revision,
     pub model: Option<String>,
     pub thinking: Option<ReasoningLevel>,
-    /// Requested per-chat context ceiling. `None` follows the daemon's
-    /// effective ceiling. A value above a later, smaller ceiling is kept but
-    /// clamped when displayed and routed.
+    /// Requested per-chat context ceiling. `None` follows the effective
+    /// ceiling of the backend generation that serves the chat. A value above
+    /// a later, smaller ceiling is kept but clamped when displayed and
+    /// routed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_tokens: Option<u64>,
     pub scoped_models: Vec<String>,
@@ -618,8 +619,9 @@ pub struct ChatModelState {
     /// `display.context_tokens` is the chat's effective ceiling: the requested
     /// value clamped to `context_limit`.
     pub display: DisplayProfile,
-    /// The daemon's effective context ceiling for this backend and host. Zero
-    /// when an older daemon omits it.
+    /// The effective context ceiling of the current backend generation on
+    /// this host. A managed engine's changes when it restarts with a new
+    /// capacity measurement. Zero when an older daemon omits it.
     #[serde(default)]
     pub context_limit: u64,
     /// Selectable per-chat ceilings in ascending order. The last entry is
@@ -634,6 +636,12 @@ pub struct ChatModelState {
     /// backend limit or a new capacity measurement. Empty from older daemons.
     #[serde(default)]
     pub context_hint: String,
+    /// `context_limit` is the conservative automatic ceiling of a host
+    /// without a capacity measurement, below the configured limit, so a chat
+    /// longer than it compacts at its next turn until `quip probe` measures
+    /// the host. False from older daemons.
+    #[serde(default)]
+    pub context_conservative: bool,
     /// The level this chat gets on its current model without a level of its
     /// own: the level saved for that model in `[thinking.models]`, else the
     /// saved `[thinking].default`, else the daemon's default, clamped to the
@@ -688,7 +696,7 @@ pub struct ChatModelUpdate {
 pub enum ChatModelChange {
     Model(String),
     Thinking(ReasoningLevel),
-    /// `None` follows the daemon's effective ceiling.
+    /// `None` follows the backend generation's effective ceiling.
     Context(Option<u64>),
     /// Also drops the scoped thinking levels of models it removes.
     Scope(Vec<String>),
@@ -743,6 +751,7 @@ mod tests {
         assert!(state.context_choices.is_empty());
         assert!(state.context_reason.is_empty());
         assert!(state.context_hint.is_empty());
+        assert!(!state.context_conservative);
         assert_eq!(state.default_thinking, None);
         assert_eq!(state.thinking_default, None);
         assert!(state.switch_thinking.is_empty());
@@ -776,6 +785,7 @@ mod tests {
             context_choices: vec![65_536],
             context_reason: String::new(),
             context_hint: String::new(),
+            context_conservative: false,
             default_thinking: Some(ReasoningLevel::High),
             thinking_default: Some("medium".into()),
             switch_thinking: BTreeMap::from([("local-qwen4-standard".into(), ReasoningLevel::Low)]),

@@ -3032,6 +3032,7 @@ dependencies = [
  "base64 0.22.1",
  "flate2",
  "fs2",
+ "libproc",
  "lzma-rust2",
  "plist",
  "quip-agent",

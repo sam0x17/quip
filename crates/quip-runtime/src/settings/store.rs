@@ -1190,7 +1190,7 @@ mod setup_tests {
             else {
                 unreachable!()
             };
-            managed.instances = 2.try_into().unwrap();
+            managed.instances = std::num::NonZeroU32::new(2);
         });
         let mut model = opened.clone();
         let crate::settings::ExecutionSettings::ManagedOmlx(managed) = &mut model.execution else {

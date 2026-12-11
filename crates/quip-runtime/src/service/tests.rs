@@ -287,6 +287,103 @@ async fn uncertain_commit_retries_the_exact_ticket_and_waits_for_its_receipt() {
     assert!(restored.operation_before.is_none());
 }
 
+/// Refuses every ordinary stop with the given reason, then reopens admission.
+struct RefusingStop {
+    status: LifecycleStatus,
+    reason: String,
+}
+
+impl RefusingStop {
+    fn status(&self, ticket: &ShutdownTicket, phase: ShutdownPhase) -> LifecycleStatus {
+        LifecycleStatus {
+            operation: Some(ShutdownOperation {
+                ticket: ticket.clone(),
+                phase,
+                reason: (phase == ShutdownPhase::Refused).then(|| self.reason.clone()),
+            }),
+            ..self.status.clone()
+        }
+    }
+}
+
+impl LifecycleControl for RefusingStop {
+    fn inspect(&self) -> LifecycleFuture<'_, Option<LifecycleStatus>> {
+        Box::pin(async { Ok(Some(self.status.clone())) })
+    }
+
+    fn prepare<'a>(&'a self, ticket: &'a ShutdownTicket) -> LifecycleFuture<'a, LifecycleStatus> {
+        Box::pin(async move { Ok(self.status(ticket, ShutdownPhase::Refused)) })
+    }
+
+    fn commit<'a>(&'a self, _: &'a ShutdownTicket) -> LifecycleFuture<'a, LifecycleStatus> {
+        Box::pin(async { panic!("a refused stop must not commit") })
+    }
+
+    fn abort<'a>(&'a self, ticket: &'a ShutdownTicket) -> LifecycleFuture<'a, LifecycleStatus> {
+        Box::pin(async move { Ok(self.status(ticket, ShutdownPhase::Aborted)) })
+    }
+
+    fn receipt<'a>(
+        &'a self,
+        _: &'a ShutdownTicket,
+    ) -> LifecycleFuture<'a, Option<ShutdownOperation>> {
+        Box::pin(async { Ok(None) })
+    }
+}
+
+#[tokio::test]
+async fn a_refused_stop_names_a_turn_waiting_for_the_gpu() {
+    let wait = "GPU has 1,100 MiB free; the 184,320-token context needs 23,968 MiB.";
+    for (reason, expected) in [
+        (
+            format!("{}{wait}", crate::lifecycle::GPU_WAIT_REFUSAL),
+            format!(
+                "active work prevents ordinary stop; a turn is waiting for the GPU: {wait} Cancel \
+                 that turn, or use --force to pause it."
+            ),
+        ),
+        (
+            "active or queued work prevents ordinary stop; use force to pause it".into(),
+            "active work prevents ordinary stop; use --force to pause it".into(),
+        ),
+    ] {
+        let mut fixture = Fixture::new();
+        fixture.manager.install().await.unwrap();
+        let manifest = ownership::read(&fixture.layout).unwrap().unwrap();
+        let identity = DaemonIdentity {
+            instance_id: CommandId::new(),
+            pid: 1234,
+            state_dir: fixture.layout.identity.state.clone(),
+            config_dir: fixture.layout.identity.config.clone(),
+            executable: manifest.current.executable.clone(),
+            service_id: Some(fixture.layout.identity.service_id.clone()),
+        };
+        *fixture.runner.live.lock().unwrap() = Some((
+            fixture.layout.identity.registration.clone(),
+            identity.clone(),
+        ));
+        fixture.manager = fixture.manager.with_lifecycle(Arc::new(RefusingStop {
+            status: LifecycleStatus {
+                identity,
+                generation: 0,
+                admission_open: true,
+                operation: None,
+                settings: None,
+                goals_paused_at_startup: 0,
+            },
+            reason,
+        }));
+        match fixture.manager.stop(false).await {
+            Err(ServiceError::Busy(message)) => assert_eq!(message, expected),
+            other => panic!("the stop must be refused as busy, not {other:?}"),
+        }
+        let restored = ownership::read(&fixture.layout).unwrap().unwrap();
+        assert_eq!(restored.current, manifest.current);
+        assert!(restored.shutdown_ticket.is_none());
+        assert_eq!(restored.pending, None);
+    }
+}
+
 /// Answers only `loginctl show-user` and counts every command.
 struct FakeLoginctl {
     reply: &'static str,

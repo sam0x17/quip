@@ -267,6 +267,7 @@ mod notice_tests {
             context_choices: Vec::new(),
             context_reason: String::new(),
             context_hint: String::new(),
+            context_conservative: false,
             default_thinking: None,
             thinking_default: None,
             switch_thinking: Default::default(),

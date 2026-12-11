@@ -1,10 +1,15 @@
 use super::{
     OMLX_VERSION, OmlxAdmission, OmlxConfig, OmlxEngine, OmlxError, check_python,
-    config::{check_capacity, maximum_instances_for_memory},
+    config::{Staging, check_capacity, maximum_instances_for_memory},
     verified_model_path,
 };
 use crate::{
     ExecutionConfig, Result as RuntimeResult, RuntimeError, RuntimePaths,
+    capacity::{
+        AppliedCapacity, CapacityTarget, ContextCapacity,
+        host::{HostFacts, ReadHostFacts},
+    },
+    engine::generations::{self, ProbeGenerations},
     execution::BackendModels,
     settings::{ManagedOmlxSettings, Settings, SettingsError, SettingsResult},
 };
@@ -16,10 +21,10 @@ use quip_models::{
 use quip_types::{CommandId, SessionId};
 use rustix::fs::{Mode, OFlags};
 use std::{
-    fs::{DirBuilder, File},
+    fs::{self, DirBuilder, File},
     io,
     net::{Ipv4Addr, TcpListener},
-    num::NonZeroU16,
+    num::{NonZeroU16, NonZeroU32},
     os::unix::fs::{DirBuilderExt, MetadataExt},
     path::{Path, PathBuf},
     sync::{
@@ -28,6 +33,10 @@ use std::{
     },
 };
 use tokio::sync::Semaphore;
+
+/// Previous generation directories kept beside the current one, whose
+/// `omlx.log` files help after a crash.
+const PREVIOUS_GENERATIONS_KEPT: usize = 3;
 
 /// Validated before registration and activated under the daemon's state lock.
 pub struct ManagedOmlxPlan {
@@ -38,9 +47,26 @@ pub struct ManagedOmlxPlan {
     exec_helper: PathBuf,
     weights: PathBuf,
     host_memory_bytes: u64,
+    /// Reads the host facts at each launch: `sudo sysctl
+    /// iogpu.wired_limit_mb=…` changes the GPU wired limit while the daemon
+    /// runs.
+    host: ReadHostFacts,
 }
 
 impl ManagedOmlxPlan {
+    /// The `[capacity]` settings the plan was built with.
+    pub(crate) fn capacity_settings(&self) -> crate::settings::CapacitySettings {
+        self.settings.capacity
+    }
+
+    /// The plan with `capacity` as the `[capacity]` settings, for the
+    /// probe controller's daemon tests, which run on Apple silicon only.
+    #[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
+    pub(crate) fn with_capacity(mut self, capacity: crate::settings::CapacitySettings) -> Self {
+        self.settings.capacity = capacity;
+        self
+    }
+
     pub(crate) fn new(
         settings: &Settings,
         managed: &ManagedOmlxSettings,
@@ -48,7 +74,7 @@ impl ManagedOmlxPlan {
         exec_helper: PathBuf,
     ) -> SettingsResult<Self> {
         let memory = host_memory()?;
-        check_capacity(managed.instances, memory)?;
+        check_capacity(managed.instance_count(), memory)?;
         check_python(&managed.python)?;
         if !exec_helper.is_absolute() || !exec_helper.is_file() {
             return Err(SettingsError::Invalid(
@@ -70,9 +96,76 @@ impl ManagedOmlxPlan {
             exec_helper,
             weights,
             host_memory_bytes: memory,
+            host: Arc::new(HostFacts::detect),
         })
     }
 
+    /// The capacity profile of these settings on this Mac as it is now,
+    /// whose memory bounds an automatic instance count.
+    pub(crate) fn capacity_target(&self) -> Option<CapacityTarget> {
+        CapacityTarget::omlx_with_maximum(
+            &self.managed,
+            maximum_instances_for_memory(self.host_memory_bytes).max(1),
+            &(self.host)(),
+        )
+    }
+
+    /// The profile a capacity probe measures and the host facts behind its
+    /// fingerprint, from one reading of the host.
+    /// Whether the settings read Qwen4's per-layer embeddings from the SSD.
+    pub(crate) fn ple_ssd_offload(&self) -> bool {
+        self.managed.qwen4_ple_ssd_offload
+    }
+
+    pub(crate) fn probe_target(&self) -> Option<(CapacityTarget, HostFacts)> {
+        let facts = (self.host)();
+        let target = CapacityTarget::omlx_with_maximum(
+            &self.managed,
+            maximum_instances_for_memory(self.host_memory_bytes).max(1),
+            &facts,
+        )?;
+        Some((target, facts))
+    }
+
+    /// This Mac's unified memory, as the plan read it.
+    pub(crate) fn host_memory_bytes(&self) -> u64 {
+        self.host_memory_bytes
+    }
+
+    /// The model's own context limit.
+    pub(crate) fn model_limit(&self) -> u64 {
+        u64::from(self.catalog.mac_profile.context_tokens)
+    }
+
+    /// The capacity a launch stages, from the receipts saved under `state`:
+    /// the context ceiling and the instance count.
+    pub(crate) fn resolve(&self, state: &Path) -> ContextCapacity {
+        self.resolve_launch(state).0
+    }
+
+    /// [`Self::resolve`], with the record of applying it from one reading of
+    /// the receipt.
+    fn resolve_launch(&self, state: &Path) -> (ContextCapacity, Option<AppliedCapacity>) {
+        let Some(target) = self.capacity_target() else {
+            return (
+                ContextCapacity::configured(u64::from(self.catalog.mac_profile.context_tokens)),
+                None,
+            );
+        };
+        let lookup = target.lookup(state);
+        let capacity = target.resolve_lookup(lookup.clone());
+        let applied = AppliedCapacity::new(
+            &target.profile,
+            &lookup,
+            &capacity,
+            capacity.instances,
+            crate::now_ms(),
+        );
+        (capacity, Some(applied))
+    }
+
+    /// Stage and start a generation with the capacity resolved now. Its
+    /// configuration's `capacity` is that resolution.
     pub(crate) async fn start(
         &self,
         paths: &RuntimePaths,
@@ -86,17 +179,23 @@ impl ManagedOmlxPlan {
             .map_err(engine_error)?;
         let root = paths.state.join("managed-omlx");
         owned_directory(&root).map_err(engine_error)?;
-        let process_lease = engine_lease(&root).map_err(engine_error)?;
+        // Production may have stopped for a probe that just ended.
+        let process_lease = settled_engine_lease(&root).await.map_err(engine_error)?;
         let cache = root.join(format!(
             "cache-{OMLX_VERSION}-{}-{}",
             self.catalog.id, self.catalog.mac_artifact.revision,
         ));
         owned_directory(&cache).map_err(engine_error)?;
+        // A pinned count ignores the receipt's; an automatic one adopts it.
+        let (capacity, launched) = self.resolve_launch(&paths.state);
+        let instances = NonZeroU32::new(capacity.instances).unwrap_or(NonZeroU32::MIN);
+        let context_tokens = u32::try_from(capacity.limit).unwrap_or(u32::MAX);
 
-        // Old generation logs and configuration stay under state. Cache data is
-        // kept by model revision and the single engine lease excludes overlap.
+        // Recent generation logs and configuration stay under state. Cache
+        // data is kept by model revision and the single engine lease excludes
+        // overlap.
         let mut attempts = 0;
-        let engine = loop {
+        let (engine, generation) = loop {
             attempts += 1;
             let port = match self.managed.port {
                 Some(port) => port,
@@ -106,15 +205,18 @@ impl ManagedOmlxPlan {
                 model_id: self.managed.model.clone(),
                 weights: weights.clone(),
                 port,
-                instances: self.managed.instances,
+                instances,
+                context_tokens,
                 idle_timeout_seconds: self.managed.idle_timeout_seconds,
             };
             let generation = root.join(format!("generation-{}", CommandId::new()));
             let prepared = config
-                .stage_with_cache(
+                .stage_as(
                     &generation,
                     self.host_memory_bytes,
-                    Some(&cache),
+                    Staging::Production {
+                        cache: Some(&cache),
+                    },
                     self.managed.qwen4_ple_ssd_offload,
                 )
                 .map_err(engine_error)?;
@@ -122,16 +224,26 @@ impl ManagedOmlxPlan {
                 .launch_with_lease(&self.managed.python, Some(process_lease.try_clone()?))
                 .await
             {
-                Ok(engine) => break engine,
-                Err(OmlxError::AddressInUse) if self.managed.port.is_none() && attempts < 5 => {}
+                Ok(engine) => break (engine, generation),
+                Err(OmlxError::AddressInUse) if self.managed.port.is_none() && attempts < 5 => {
+                    // Nothing ran in it, so it holds no log worth keeping.
+                    let _ = fs::remove_dir_all(&generation);
+                }
                 Err(error) => return Err(engine_error(error)),
             }
         };
+        // The healthy child holds the lease, so no other generation can
+        // belong to a running server, and no probe can be running.
+        generations::prune_previous(&root, &generation, PREVIOUS_GENERATIONS_KEPT, "oMLX");
+        generations::remove_leftover_probes(&root, "oMLX");
         // The child retains the inherited lease independently of this function.
         drop(process_lease);
         let admission = engine.admission();
         let first = admission.try_acquire(0).map_err(engine_error)?;
         let mut execution = self.execution(first.endpoint_config().map_err(engine_error)?)?;
+        execution.capacity = capacity;
+        execution.launched = launched;
+        // One slot per staged alias.
         execution.managed_inference = Some(ManagedInference::new(
             admission.clone(),
             execution.provider.clone(),
@@ -141,10 +253,109 @@ impl ManagedOmlxPlan {
         Ok((execution, engine))
     }
 
+    /// Take the oMLX engine lease for capacity probe `run` and create the
+    /// probe's directory under it. The production engine must have stopped,
+    /// since it holds the lease while it runs.
+    pub async fn begin_probe(
+        &self,
+        paths: &RuntimePaths,
+        run: &str,
+    ) -> RuntimeResult<ProbeGenerations> {
+        if paths.config != self.config_dir {
+            return Err(RuntimeError::State(
+                "managed oMLX preflight belongs to another config directory".into(),
+            ));
+        }
+        let root = paths.state.join("managed-omlx");
+        owned_directory(&root).map_err(engine_error)?;
+        // Production has just stopped for the probe.
+        let lease = settled_engine_lease(&root).await.map_err(engine_error)?;
+        ProbeGenerations::create(&root, lease, run).map_err(engine_error)
+    }
+
+    /// Stage and start one probe engine in `probe` with `instances` resident
+    /// copies of the model at `context_tokens`, the copies production runs
+    /// with that count, so a probe step measures their memory. The oracle
+    /// sends to the first. oMLX's idle timeout is off, its SSD cache is on in
+    /// a directory of the probe generation, it listens on an ephemeral port
+    /// even when the settings pin one, and its key is its own. Nothing routes
+    /// chats to it. The engine inherits the probe's engine lease and holds
+    /// the probe's engine claim until it has stopped, so a second probe
+    /// engine is refused while it runs. A count this Mac's memory does not
+    /// allow is refused before anything is staged.
+    pub async fn start_probe(
+        &self,
+        probe: &ProbeGenerations,
+        instances: NonZeroU32,
+        context_tokens: u32,
+    ) -> RuntimeResult<OmlxEngine> {
+        self.start_probe_with_offload(
+            probe,
+            instances,
+            context_tokens,
+            self.managed.qwen4_ple_ssd_offload,
+        )
+        .await
+    }
+
+    /// [`Self::start_probe`] with PLE SSD offload on or off, as a probe
+    /// measures the offload alternative the settings do not pin.
+    pub async fn start_probe_with_offload(
+        &self,
+        probe: &ProbeGenerations,
+        instances: NonZeroU32,
+        context_tokens: u32,
+        ple_ssd_offload: bool,
+    ) -> RuntimeResult<OmlxEngine> {
+        check_capacity(instances, self.host_memory_bytes).map_err(engine_error)?;
+        // One engine at a time: the lease keeps production out, not an
+        // earlier probe engine that has not stopped.
+        let claim = probe.claim_engine().map_err(engine_error)?;
+        let weights = verified_model_path(&self.config_dir, self.catalog.id, &self.weights)
+            .map_err(engine_error)?;
+        let mut attempts = 0;
+        loop {
+            attempts += 1;
+            let config = OmlxConfig {
+                model_id: self.managed.model.clone(),
+                weights: weights.clone(),
+                port: available_port().map_err(engine_error)?,
+                instances,
+                context_tokens,
+                idle_timeout_seconds: 0,
+            };
+            let generation = probe.next_generation();
+            let prepared = config
+                .stage_as(
+                    &generation,
+                    self.host_memory_bytes,
+                    Staging::Probe,
+                    ple_ssd_offload,
+                )
+                .map_err(engine_error)?;
+            match prepared
+                .launch_with_lease(&self.managed.python, Some(probe.lease()?))
+                .await
+            {
+                Ok(mut engine) => {
+                    engine.probe = Some(claim);
+                    return Ok(engine);
+                }
+                Err(OmlxError::AddressInUse) if attempts < 5 => {
+                    let _ = fs::remove_dir_all(&generation);
+                }
+                Err(error) => return Err(engine_error(error)),
+            }
+        }
+    }
+
+    /// The execution profile without a generation. Its compaction policy is
+    /// the model's limit, the backend's maximum; each route carries the
+    /// ceiling of the generation it reaches.
     pub(crate) fn execution(&self, endpoint: EndpointConfig) -> RuntimeResult<ExecutionConfig> {
         let mut execution = ExecutionConfig::for_backend(
             endpoint,
-            BackendModels::omlx(&self.managed, self.catalog),
+            BackendModels::omlx(self.catalog),
             self.exec_helper.clone(),
         )?;
         execution.max_active_runs = self.managed.max_active_runs;
@@ -154,30 +365,68 @@ impl ManagedOmlxPlan {
     }
 }
 
+#[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
+impl ManagedOmlxPlan {
+    /// The plan for `managed` on a Mac with `host_memory_bytes` of unified
+    /// memory, whose weights are sparse files recorded as verified.
+    pub(crate) fn fixture(
+        managed: ManagedOmlxSettings,
+        config_dir: &Path,
+        host_memory_bytes: u64,
+    ) -> Self {
+        let settings = Settings {
+            execution: crate::settings::ExecutionSettings::ManagedOmlx(managed.clone()),
+            ..Settings::default()
+        };
+        let catalog = quip_models::catalog::catalog_entry(&managed.model).unwrap();
+        let config_dir = config_dir.canonicalize().unwrap();
+        let weights = settings
+            .model_storage
+            .destination(&config_dir, catalog.id)
+            .unwrap();
+        super::verified_model::sparse_verified_fixture(&config_dir, catalog.id, &weights);
+        Self {
+            settings,
+            managed,
+            catalog,
+            config_dir,
+            exec_helper: "/fixture/quip-exec".into(),
+            weights,
+            host_memory_bytes,
+            host: Arc::new(HostFacts::detect),
+        }
+    }
+
+    /// Read the host facts with `host` instead of detecting them.
+    pub(crate) fn with_host(mut self, host: ReadHostFacts) -> Self {
+        self.host = host;
+        self
+    }
+
+    /// Run tools with `exec_helper`, which a daemon checks exists.
+    pub(crate) fn with_exec_helper(mut self, exec_helper: PathBuf) -> Self {
+        self.exec_helper = exec_helper;
+        self
+    }
+}
+
 /// Maximum number of resident slots supported by the Mac profile's RAM budget.
 pub fn maximum_instances() -> Result<u32, OmlxError> {
     Ok(maximum_instances_for_memory(host_memory()?))
 }
 
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+/// This Mac's unified memory, from the host facts.
 fn host_memory() -> Result<u64, OmlxError> {
-    use sysctl::Sysctl;
-    let memory = sysctl::Ctl::new("hw.memsize")
-        .and_then(|ctl| ctl.value())
-        .map_err(|_| OmlxError::Invalid("could not determine Apple Silicon unified memory"))?;
-    let bytes = match memory {
-        sysctl::CtlValue::U64(bytes) | sysctl::CtlValue::Ulong(bytes) => Some(bytes),
-        sysctl::CtlValue::S64(bytes) | sysctl::CtlValue::Long(bytes) => u64::try_from(bytes).ok(),
-        _ => None,
-    };
-    bytes
+    if !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        return Err(OmlxError::UnsupportedPlatform);
+    }
+    crate::capacity::host::HostFacts::detect()
+        .mac()
+        .and_then(|mac| mac.memory_bytes)
         .filter(|bytes| *bytes > 0)
-        .ok_or(OmlxError::Invalid("unexpected Apple Silicon memory report"))
-}
-
-#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
-fn host_memory() -> Result<u64, OmlxError> {
-    Err(OmlxError::UnsupportedPlatform)
+        .ok_or(OmlxError::Invalid(
+            "could not determine Apple Silicon unified memory",
+        ))
 }
 
 fn available_port() -> Result<NonZeroU16, OmlxError> {
@@ -201,6 +450,15 @@ fn owned_directory(path: &Path) -> Result<(), OmlxError> {
         return Err(OmlxError::Invalid("oMLX state directory is not owner-only"));
     }
     Ok(())
+}
+
+/// [`engine_lease`], waiting for a holder that has stopped to let it go.
+async fn settled_engine_lease(parent: &Path) -> Result<File, OmlxError> {
+    generations::settled_lease(
+        || engine_lease(parent),
+        |error| matches!(error, OmlxError::PreviousEngineAlive),
+    )
+    .await
 }
 
 fn engine_lease(parent: &Path) -> Result<File, OmlxError> {
@@ -377,7 +635,19 @@ mod tests {
             Err(OmlxError::PreviousEngineAlive)
         ));
         child.kill().await.unwrap();
-        assert!(engine_lease(&root).is_ok());
+        // A parallel test may fork while the lease descriptor is open. Such
+        // a child can retain the lease until it execs and closes inherited
+        // descriptors.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        loop {
+            match engine_lease(&root) {
+                Ok(_) => break,
+                Err(OmlxError::PreviousEngineAlive) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(error) => panic!("the lease stayed held after its child exited: {error}"),
+            }
+        }
     }
 
     #[test]
@@ -427,11 +697,198 @@ mod tests {
         assert_eq!(maximum_instances_for_memory(256 << 30), 3);
     }
 
+    /// A probe engine starts in the probe's directory under the production
+    /// lease, on its own port and key with no idle unload and its own SSD
+    /// cache, and the probe's directory goes when the probe ends.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[tokio::test]
+    async fn a_probe_engine_runs_under_the_engine_lease_on_its_own_port_and_key() {
+        use crate::{RuntimePaths, engine::omlx::tests::mock_python};
+        use std::{num::NonZeroU16, os::unix::fs::DirBuilderExt};
+
+        let root = tempfile::tempdir().unwrap();
+        let private = |name: &str| {
+            let path = root.path().join(name);
+            fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+            path.canonicalize().unwrap()
+        };
+        let (state, config) = (private("state with spaces"), private("config"));
+        let mut managed = ManagedOmlxSettings::new(mock_python(&private("python")));
+        managed.port = NonZeroU16::new(spare_port());
+        managed.qwen4_ple_ssd_offload = true;
+        let plan = ManagedOmlxPlan::fixture(managed.clone(), &config, 128 << 30);
+        let paths = RuntimePaths::new(&state, &config).unwrap();
+        let lease_directory = state.join("managed-omlx");
+
+        let probe = plan.begin_probe(&paths, "run-7").await.unwrap();
+        assert_eq!(probe.directory(), lease_directory.join("probe-run-7"));
+        let mut engine = plan
+            .start_probe(&probe, NonZeroU32::MIN, 262_144)
+            .await
+            .unwrap();
+        let generations: Vec<_> = fs::read_dir(probe.directory())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        let [generation] = generations.as_slice() else {
+            panic!("one probe generation: {generations:?}");
+        };
+        let read = |name: &str| -> serde_json::Value {
+            serde_json::from_slice(&fs::read(generation.join(name)).unwrap()).unwrap()
+        };
+        let settings = read("settings.json");
+        assert_ne!(
+            settings["server"]["port"],
+            managed.port.unwrap().get(),
+            "the probe listens on an ephemeral port"
+        );
+        assert!(settings["idle_timeout"]["idle_timeout_seconds"].is_null());
+        // The SSD cache is on, as in production, in the probe generation.
+        assert_eq!(settings["cache"]["enabled"], true);
+        let probe_cache = generation.join(super::super::config::PROBE_CACHE_DIRECTORY);
+        assert_eq!(
+            settings["cache"]["ssd_cache_dir"],
+            probe_cache.to_str().unwrap()
+        );
+        assert!(probe_cache.is_dir());
+        assert_eq!(settings["memory"]["memory_guard_tier"], "aggressive");
+        assert_eq!(settings["sampling"]["max_context_window"], 262_144);
+        let models = read("model_settings.json");
+        let models = models["models"].as_object().unwrap();
+        assert_eq!(models.len(), 1);
+        assert!(
+            models
+                .values()
+                .all(|model| model["qwen4_ple_ssd_offload"] == true)
+        );
+        assert_eq!(engine.admission().aliases(), ["local-qwen4"]);
+        let status = engine.status().await.unwrap().unwrap();
+        assert_eq!(status.discovered_models, 1);
+
+        // Neither a second probe engine nor production can start beside the
+        // probe engine.
+        assert!(
+            plan.start_probe(&probe, NonZeroU32::MIN, 262_144)
+                .await
+                .is_err()
+        );
+        assert_eq!(fs::read_dir(probe.directory()).unwrap().count(), 1);
+        assert!(matches!(
+            engine_lease(&lease_directory),
+            Err(OmlxError::PreviousEngineAlive)
+        ));
+        assert!(plan.start(&paths).await.is_err());
+        assert!(
+            !fs::read_dir(&lease_directory).unwrap().any(|entry| entry
+                .unwrap()
+                .file_name()
+                .to_str()
+                .unwrap()
+                .starts_with("generation-")),
+            "no production generation was staged"
+        );
+
+        // Once it has stopped, the next probe engine starts.
+        engine.stop(true).await.unwrap();
+        let mut next = plan
+            .start_probe(&probe, NonZeroU32::MIN, 131_072)
+            .await
+            .unwrap();
+        assert_eq!(fs::read_dir(probe.directory()).unwrap().count(), 2);
+        next.stop(true).await.unwrap();
+        probe.finish().unwrap();
+        assert!(!lease_directory.join("probe-run-7").exists());
+
+        // A production start removes a probe directory a crash left.
+        let stale = lease_directory.join("probe-crashed/generation-1/ssd-cache");
+        fs::create_dir_all(&stale).unwrap();
+        let (_, mut production) = plan.start(&paths).await.unwrap();
+        assert!(!lease_directory.join("probe-crashed").exists());
+        production.stop(true).await.unwrap();
+    }
+
+    /// A probe of two instances stages and starts both resident copies, as
+    /// production with that count runs them, and a count this Mac's memory
+    /// does not allow is refused before anything is staged.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[tokio::test]
+    async fn a_probe_engine_loads_the_instances_it_measures() {
+        use crate::{RuntimePaths, engine::omlx::tests::mock_python};
+        use std::os::unix::fs::DirBuilderExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let private = |name: &str| {
+            let path = root.path().join(name);
+            fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+            path.canonicalize().unwrap()
+        };
+        let managed = ManagedOmlxSettings::new(mock_python(&private("python")));
+        let two = NonZeroU32::new(2).unwrap();
+
+        // 128 GiB holds one instance.
+        let paths = RuntimePaths::new(private("small state"), private("small config")).unwrap();
+        let small = ManagedOmlxPlan::fixture(managed.clone(), &paths.config, 128 << 30);
+        let probe = small.begin_probe(&paths, "small").await.unwrap();
+        assert!(small.start_probe(&probe, two, 262_144).await.is_err());
+        assert_eq!(fs::read_dir(probe.directory()).unwrap().count(), 0);
+        probe.finish().unwrap();
+
+        // 256 GiB holds two.
+        let paths = RuntimePaths::new(private("large state"), private("large config")).unwrap();
+        let large = ManagedOmlxPlan::fixture(managed, &paths.config, 256 << 30);
+        let probe = large.begin_probe(&paths, "large").await.unwrap();
+        let mut engine = large.start_probe(&probe, two, 262_144).await.unwrap();
+        let generation = fs::read_dir(probe.directory())
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let models: serde_json::Value =
+            serde_json::from_slice(&fs::read(generation.join("model_settings.json")).unwrap())
+                .unwrap();
+        let mut aliases: Vec<_> = models["models"]
+            .as_object()
+            .unwrap()
+            .values()
+            .map(|model| {
+                assert_eq!(model["max_context_window"], 262_144);
+                model["model_alias"].as_str().unwrap().to_owned()
+            })
+            .collect();
+        aliases.sort();
+        assert_eq!(aliases, ["local-qwen4", "local-qwen4-2"]);
+        assert_eq!(
+            engine.admission().aliases(),
+            ["local-qwen4", "local-qwen4-2"]
+        );
+        assert_eq!(engine.status().await.unwrap().unwrap().discovered_models, 2);
+        // The oracle asks the first copy.
+        let oracle = super::super::OmlxOracle::new(&engine).unwrap();
+        assert_eq!(
+            crate::capacity::probe::Oracle::provider(&oracle)
+                .profile()
+                .model,
+            "local-qwen4"
+        );
+        engine.stop(true).await.unwrap();
+        probe.finish().unwrap();
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    fn spare_port() -> u16 {
+        TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    }
+
     /// A client without a daemon lists the managed model from the settings
-    /// with the limits the daemon would give it, receipt included.
+    /// with the limits the next launch gives it, receipt included.
     #[test]
     fn the_settings_catalog_matches_the_managed_execution() {
-        use crate::capacity::{CapacityReceipt, CapacityTarget, write_receipt};
+        use crate::execution::GenerationCapacity;
         let state = tempfile::tempdir().unwrap();
         let managed = ManagedOmlxSettings::new("/opt/quip-fixture/bin/python3".into());
         let settings = Settings {
@@ -446,19 +903,25 @@ mod tests {
             exec_helper: std::env::current_exe().unwrap(),
             weights: state.path().into(),
             host_memory_bytes: 128 << 30,
+            host: Arc::new(HostFacts::detect),
         };
         let endpoint = EndpointConfig::new("http://127.0.0.1:9/v1").unwrap();
         for receipt in [None, Some(65_536)] {
             if let Some(tokens) = receipt {
-                let target = CapacityTarget::omlx(&managed).unwrap();
-                let receipt =
-                    CapacityReceipt::new(target.profile, tokens, 1_796_774_400_000, "fixture");
-                write_receipt(state.path(), &receipt).unwrap();
+                let target = plan.capacity_target().unwrap();
+                let receipt = crate::capacity::CapacityReceipt::new(
+                    target.profile,
+                    tokens,
+                    1_796_774_400_000,
+                    "fixture",
+                );
+                crate::capacity::write_receipt(state.path(), &receipt).unwrap();
             }
             let mut execution = plan.execution(endpoint.clone()).unwrap();
-            execution.apply_capacity_receipt(state.path());
+            execution.capacity = plan.resolve(state.path());
+            let generation = GenerationCapacity::new(&execution);
             let listed = settings.chat_model_catalog(state.path()).unwrap();
-            assert_eq!(listed, execution.chat_model_catalog());
+            assert_eq!(listed.models, generation.models.to_vec());
             let [model] = &listed.models[..] else {
                 panic!("one managed model");
             };
@@ -466,7 +929,13 @@ mod tests {
                 (model.id.as_str(), model.provider.as_str()),
                 (quip_models::catalog::DEFAULT_MODEL_ID, "oMLX")
             );
-            assert_eq!(model.context_tokens, receipt.unwrap_or(1_048_576));
+            // Without a measurement the launch uses the conservative
+            // fallback, below the model's 1,048,576 tokens.
+            assert_eq!(model.context_tokens, execution.capacity.limit);
+            match receipt {
+                Some(tokens) => assert_eq!(model.context_tokens, tokens),
+                None => assert!(model.context_tokens < 1_048_576),
+            }
         }
     }
 
