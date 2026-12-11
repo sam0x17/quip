@@ -44,6 +44,17 @@ pub struct Scaffold<'a> {
     pub agents: bool,
 }
 
+impl Scaffold<'_> {
+    /// How many echoes the scaffold makes.
+    pub fn len(&self) -> usize {
+        usize::from(self.lite && !self.tools.is_empty()) + 1 + usize::from(self.agents)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        false
+    }
+}
+
 /// Checks the echoes of one inject: a fresh thread's scaffold, when
 /// `scaffold` is given, then `injected`. `Err` names the first difference
 /// by kind.

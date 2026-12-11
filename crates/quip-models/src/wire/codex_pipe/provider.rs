@@ -8,7 +8,7 @@ use super::{
     encode,
     pipe::{self, Busy, CodexPipe, Live, StepGuard},
     project::{self, MAX_ITEM_BYTES, Projected},
-    session::{Controls, EchoKey, LiveThread, Plan, Session, TurnState, echo_key, plan, watch},
+    session::{Controls, LiveThread, Plan, Session, TurnState, plan, watch},
     stream::{
         self, CodexPipeStream, Ending, PURITY, Park, StepSetup, StripRetry, ThreadUse, is_echo_turn,
     },
@@ -694,8 +694,8 @@ async fn inject(
     sent: &[Value],
 ) -> std::result::Result<(VecDeque<ThreadEvent>, usize), Opening> {
     let connection = Arc::clone(thread.connection());
-    let injected = chunks.iter().map(Vec::len).sum();
-    let last = chunks.last().and_then(|chunk| chunk.last()).map(echo_key);
+    let injected: usize = chunks.iter().map(Vec::len).sum();
+    let expected = scaffold.map_or(0, Scaffold::len) + injected;
     for chunk in chunks {
         watch(
             &connection,
@@ -706,7 +706,7 @@ async fn inject(
         .await
         .map_err(pipe_error)?;
     }
-    let (queued, echoes) = preflight(thread.route(), injected, last).await?;
+    let (queued, echoes) = preflight(thread.route(), expected).await?;
     if injected == 0 {
         // Nothing was injected, so Codex echoed nothing to check.
         return Err(stream::purity("a step with no history to check").into());
@@ -731,35 +731,33 @@ async fn start_turn(thread: &mut LiveThread, rpc: Duration) -> Result<TurnId> {
 }
 
 /// What the thread reports between the last inject answer and
-/// `turn/start` (CP §4.5 step 3, §12.1). Codex echoes the thread's scaffold
-/// and then each injected item, in order, with turn ids starting
-/// [`super::ECHO_TURN_PREFIX`]; the scaffold's size depends on the model,
-/// so the step waits, at most [`ECHO_WAIT`], for an echo of the last
-/// injected item (`last`, by [`echo_key`]) once at least `injected` echoes
-/// have arrived. An MCP server that reports starting for the thread
-/// meanwhile would put its tools in the request, so it fails the step as
-/// impure, as does a wait that runs out (CP §12.4). Returns the other
-/// events, for the stream, and the echoes, for the audit.
+/// `turn/start` (CP §4.5 step 3, §12.1). Codex echoes a fresh thread's
+/// scaffold and then each injected item, in order, with turn ids starting
+/// [`super::ECHO_TURN_PREFIX`]; the step waits, at most [`ECHO_WAIT`], for
+/// the `expected` echoes, the scaffold's ([`Scaffold::len`]) and the
+/// injected items', then takes whatever else has already arrived. An MCP
+/// server that reports starting for the thread meanwhile would put its
+/// tools in the request, so it ends the wait ([`Opening::Mcp`]); a wait
+/// that runs out with no echo at all fails the step as impure (CP §12.4),
+/// and one with fewer than expected leaves the audit to name what is
+/// missing. Returns the other events, for the stream, and the echoes, for
+/// the audit.
 ///
 /// A server whose status arrives only after `turn/start` still costs the
 /// request: the stream fails the step as impure once it sees the status.
 async fn preflight(
     route: &mut ThreadEvents,
-    injected: usize,
-    last: Option<EchoKey>,
+    expected: usize,
 ) -> std::result::Result<(VecDeque<ThreadEvent>, Vec<Value>), Opening> {
     let mut queued = VecDeque::new();
     let mut echoes = Vec::new();
     let deadline = tokio::time::Instant::now() + ECHO_WAIT;
-    let mut waiting = last.is_some();
     loop {
-        let event = if waiting {
+        let event = if echoes.len() < expected {
             match tokio::time::timeout_at(deadline, route.recv()).await {
                 Ok(Some(event)) => event,
                 Ok(None) => return Err(stream::closed(false).into()),
-                // Enough echoes came, but not the last item's as sent: the
-                // audit names what differs.
-                Err(_) if echoes.len() >= injected => break,
+                Err(_) if !echoes.is_empty() => break,
                 Err(_) => {
                     return Err(stream::purity("no pre-flight echo of the injected history").into());
                 }
@@ -779,9 +777,6 @@ async fn preflight(
                 if is_echo_turn(turn_id) =>
             {
                 echoes.push(item.clone());
-                if waiting && echoes.len() >= injected && last.as_ref() == Some(&echo_key(item)) {
-                    waiting = false;
-                }
             }
             ThreadEvent::Closed(reason) => {
                 return Err(stream::connection_lost(*reason, false).into());
