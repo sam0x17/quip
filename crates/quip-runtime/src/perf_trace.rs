@@ -42,8 +42,9 @@ use std::{
     time::Duration,
 };
 
-/// The environment variable that names the trace directory.
-pub const VARIABLE: &str = "QUIP_PERF_TRACE";
+/// The environment variable that names the trace directory. Environment
+/// snapshots leave it out under the same name.
+pub const VARIABLE: &str = crate::environment::PERF_TRACE_VARIABLE;
 /// Records the writer's channel holds before new records are dropped.
 pub const CAPACITY: usize = 4096;
 /// The action of a request whose frame names none that can be read.

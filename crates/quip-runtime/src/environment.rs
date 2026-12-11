@@ -54,8 +54,10 @@ fn invalid_environment() -> RuntimeError {
     RuntimeError::State("environment is invalid or exceeds the snapshot limit".into())
 }
 
-/// `perf_trace::VARIABLE`, which is behind the `client` feature.
-const PERF_TRACE_VARIABLE: &str = "QUIP_PERF_TRACE";
+/// The performance trace's directory variable. It is defined here, where
+/// every build takes snapshots, and `perf_trace::VARIABLE`, which only the
+/// `client` feature builds, is this constant.
+pub(crate) const PERF_TRACE_VARIABLE: &str = "QUIP_PERF_TRACE";
 
 /// This process's environment as a snapshot records it. A test build's fault
 /// plan variables stay out, so a plan for the daemon or a CLI never reaches the
@@ -465,7 +467,7 @@ mod tests {
             .args(["--exact", &helper, "--ignored", "--nocapture"])
             .env("QUIP_FAULTS", "daemon:tool.dispatch.after_start=pause")
             .env("QUIP_FAULT_MARKERS", directory.path())
-            .env(crate::perf_trace::VARIABLE, directory.path())
+            .env(PERF_TRACE_VARIABLE, directory.path())
             .env(CAPTURE_CONTROL, "kept")
             .env(CAPTURE_STATE, directory.path())
             .output()
@@ -480,7 +482,7 @@ mod tests {
             assert!(names.contains(&CAPTURE_STATE), "{line}");
             assert!(!names.contains(&"QUIP_FAULTS"), "{line}");
             assert!(!names.contains(&"QUIP_FAULT_MARKERS"), "{line}");
-            assert!(!names.contains(&crate::perf_trace::VARIABLE), "{line}");
+            assert!(!names.contains(&PERF_TRACE_VARIABLE), "{line}");
         }
     }
 
