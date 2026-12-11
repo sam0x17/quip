@@ -133,9 +133,13 @@ impl ModelChoice {
     /// or to the chat's current one without a choice; a
     /// model without levels takes none. A model change carries the level
     /// even when the chat has it, because a model switch without one takes
-    /// the saved level for the new model. Without a chosen level it carries
-    /// the chat's own, as a resumed session keeps its level when
-    /// `--model` gives none; a chat without one follows the saved levels.
+    /// the saved level for the new model. Without a chosen level a switch
+    /// to a local model carries the chat's own, as a resumed session keeps
+    /// its level when `--model` gives none; a chat without one follows the
+    /// saved levels. A switch to a Claude or Codex model carries no level the
+    /// flags did not choose, so the chat uses its own effort when the model
+    /// offers it, else the one `[thinking.models]` saves, else the model's
+    /// default, as after `/model`.
     pub fn change(&self, state: &ChatModelState) -> Option<ChatModelChange> {
         let mut changes = Vec::new();
         if let Some(id) = &self.model
@@ -146,7 +150,10 @@ impl ModelChoice {
         let switching = !changes.is_empty();
         let id = self.model.as_deref().unwrap_or(&state.display.model);
         let model = state.models.iter().find(|candidate| candidate.id == id);
-        let own = state.preferences.thinking.filter(|_| switching);
+        let own = state
+            .preferences
+            .thinking
+            .filter(|_| switching && model.is_some_and(|model| model.external.is_none()));
         if let Some(change) = self
             .thinking
             .or(own.map(ThinkingLevel::from))
@@ -672,5 +679,48 @@ mod tests {
             choice("qwen4-standard").change(&state(ChatModelPreferences::default())),
             Some(ChatModelChange::Model("qwen4-standard".into()))
         );
+    }
+
+    /// A switch to a Claude or Codex model without `--thinking` carries no
+    /// effort, as `/model` and Ctrl+P carry none: the chat's own level would
+    /// replace the chat's effort, the one `[thinking.models]` saves or the
+    /// model's default.
+    #[test]
+    fn a_switch_to_an_external_model_does_not_carry_the_chat_level() {
+        let claude = external("claude/opus", &["low", "medium", "high", "xhigh", "max"]);
+        let codex = external("codex/gpt", &["none", "low", "medium", "high", "xhigh"]);
+        for level in [ReasoningLevel::High, ReasoningLevel::Off] {
+            let mut chat = state(ChatModelPreferences {
+                revision: 3,
+                model: Some("qwen4-standard".into()),
+                thinking: Some(level),
+                effort: Some("medium".into()),
+                ..ChatModelPreferences::default()
+            });
+            chat.models.extend([claude.clone(), codex.clone()]);
+            for model in ["claude/opus", "codex/gpt"] {
+                let choice = ModelChoice {
+                    model: Some(model.into()),
+                    thinking: None,
+                };
+                assert_eq!(
+                    choice.change(&chat),
+                    Some(ChatModelChange::Model(model.into())),
+                    "{model} from {level:?}"
+                );
+            }
+            // `--thinking` still chooses the effort.
+            let choice = ModelChoice {
+                model: Some("claude/opus".into()),
+                thinking: Some(ThinkingLevel::High),
+            };
+            assert_eq!(
+                choice.change(&chat),
+                Some(ChatModelChange::Batch(vec![
+                    ChatModelChange::Model("claude/opus".into()),
+                    ChatModelChange::Effort(Some("high".into())),
+                ]))
+            );
+        }
     }
 }
