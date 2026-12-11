@@ -596,6 +596,7 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
             paths,
             chat,
             &setup,
+            &chat_flags,
             arguments.prompt,
             arguments.print,
             arguments.json,
@@ -742,6 +743,7 @@ async fn run_chat(
     paths: RuntimePaths,
     target: ChatTarget,
     setup: &ChatSetup,
+    flags: &ChatFlags,
     arguments: Vec<String>,
     print_requested: bool,
     json: bool,
@@ -764,6 +766,8 @@ async fn run_chat(
     }
     // Capture attachments before creating a session. Paths are never opened by the daemon.
     let cwd = std::env::current_dir()?;
+    // Print mode ignores the theme flags, as Pi applies them only to its terminal.
+    let presentation = flags.presentation(&cwd);
     let mut content = tokio::task::spawn_blocking(move || {
         quip_runtime::prompt::UserPrompt::with_files(&paths_to_read, &cwd)
     })
@@ -847,7 +851,7 @@ async fn run_chat(
         },
         terminal_mode,
         Arc::new(settings_tui::SettingsSource),
-        quip_tui::Presentation::default(),
+        presentation,
     )
     .await?;
     Ok(())

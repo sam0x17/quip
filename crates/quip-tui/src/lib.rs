@@ -67,9 +67,12 @@ impl From<LaunchMode> for Launch {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Presentation {
     /// Theme files or directories to load after every other theme source, in order. A name
-    /// another source already defined keeps that source's theme.
+    /// another source already defined keeps that source's theme. Each path is trimmed, a
+    /// leading `~` expands and a relative path starts at the working directory, as Pi's
+    /// resource loader reads them, every time the themes load.
     pub theme_paths: Vec<PathBuf>,
-    /// The theme setting for this run, a name or `light/dark`, in place of the saved one.
+    /// The theme setting for this run, a name or `light/dark`, in place of the saved one, as
+    /// [`parse_use_theme`] accepts it. Saving a theme chosen in `/settings` ends it.
     pub use_theme: Option<String>,
     /// Load no themes from `theme_paths` or the theme directories. `theme_paths` above still
     /// load.

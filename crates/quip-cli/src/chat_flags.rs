@@ -4,7 +4,7 @@
 use clap::{ArgAction, Args};
 use quip_runtime::chat_setup::{ChatSetup, Diagnostic, ModelRequest};
 use quip_types::PiThinkingLevel;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Args, Clone, Debug, Default, PartialEq, Eq)]
 pub struct ChatFlags {
@@ -138,6 +138,33 @@ impl ChatFlags {
         };
         (setup, diagnostics)
     }
+
+    /// The terminal's theme options for this run. The last `--use-theme`
+    /// with a theme name wins; [`ChatFlags::setup`] reports the others.
+    /// `--theme` paths are read as Pi's `resolveCliPaths` reads them: a
+    /// leading `~` and a `file://` URL expand, and a relative path starts at
+    /// `cwd`, so the paths name the same files each time the terminal loads
+    /// its themes.
+    pub fn presentation(&self, cwd: &Path) -> quip_tui::Presentation {
+        quip_tui::Presentation {
+            theme_paths: self
+                .theme_paths
+                .iter()
+                .map(|path| {
+                    cwd.join(
+                        path.to_str()
+                            .map_or_else(|| path.clone(), quip_runtime::normalize_path),
+                    )
+                })
+                .collect(),
+            use_theme: self
+                .use_theme
+                .iter()
+                .rev()
+                .find_map(|name| quip_tui::parse_use_theme(name).ok()),
+            no_themes: self.no_themes,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -231,6 +258,59 @@ mod tests {
     }
 
     #[test]
+    fn theme_flags_reach_the_terminal_as_pi_reads_them() {
+        let cwd = Path::new("/work");
+        for setting in ["light", "light/dark"] {
+            let flags = parse(&["--use-theme", setting, "hello"]);
+            assert!(errors(&flags).is_empty());
+            assert_eq!(
+                flags.presentation(cwd),
+                quip_tui::Presentation {
+                    use_theme: Some(setting.into()),
+                    ..quip_tui::Presentation::default()
+                }
+            );
+        }
+        // Each --theme adds a path, which may start with a dash, as Pi takes
+        // the next argument. A relative path starts at the working directory
+        // and a file URL becomes its path; the terminal resolves `..` and
+        // trims each path when it loads, as Pi's resource loader does.
+        let flags = parse(&[
+            "--theme",
+            "solarized.json",
+            "--theme",
+            "../shared",
+            "--theme",
+            "/abs/dark.json",
+            "--theme",
+            "file:///abs/my%20theme.json",
+            "--theme",
+            "--no-themes",
+            "--no-themes",
+            "--no-themes",
+        ]);
+        assert!(errors(&flags).is_empty());
+        assert_eq!(
+            flags.presentation(cwd),
+            quip_tui::Presentation {
+                theme_paths: vec![
+                    "/work/solarized.json".into(),
+                    "/work/../shared".into(),
+                    "/abs/dark.json".into(),
+                    "/abs/my theme.json".into(),
+                    "/work/--no-themes".into(),
+                ],
+                use_theme: None,
+                no_themes: true,
+            }
+        );
+        assert_eq!(
+            parse(&[]).presentation(cwd),
+            quip_tui::Presentation::default()
+        );
+    }
+
+    #[test]
     fn each_use_theme_without_a_theme_name_is_pis_error() {
         const ERROR: &str = "Error: --use-theme requires a theme name";
         for argv in [
@@ -298,6 +378,14 @@ mod tests {
         );
         assert_eq!(merged.use_theme, ["dark", "light"]);
         assert!(merged.no_themes);
+        assert_eq!(
+            merged.presentation(Path::new("/work")),
+            quip_tui::Presentation {
+                theme_paths: vec!["/work/a.json".into(), "/work/b.json".into()],
+                use_theme: Some("light".into()),
+                no_themes: true,
+            }
+        );
         assert!(!top.clone().then(ChatFlags::default()).no_themes);
         assert!(parse(&["--no-themes"]).then(top).no_themes);
         assert!(!parse(&["--no-themes"]).is_empty() && !parse(&["--use-theme"]).is_empty());
