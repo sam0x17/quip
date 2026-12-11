@@ -525,6 +525,26 @@ impl FakeRouter {
         }
         if method == "POST" && path == "/v1/chat/completions" {
             let request: Value = serde_json::from_slice(&body).unwrap();
+            let offers_tools = request["tools"]
+                .as_array()
+                .is_some_and(|tools| !tools.is_empty());
+            if self.with(|state| state.status) == "loaded"
+                && request["ignore_eos"] == true
+                && offers_tools
+                && request["tool_choice"] != "none"
+            {
+                // b13085 builds a tool-call grammar for a request that offers
+                // tools unless its tool choice is none, and refuses to ban
+                // end-of-generation tokens beside a grammar (checked on the
+                // RTX 4090 host).
+                let refusal = json!({"error": {
+                    "code": 400,
+                    "message": "Failed to initialize samplers: \
+                                EOG tokens cannot be banned when a grammar is set",
+                    "type": "invalid_request_error",
+                }});
+                return reply(stream, "400 Bad Request", &refusal.to_string()).await;
+            }
             if request["stream"] == true {
                 let answer = self.with(|state| {
                     (state.status == "loaded").then(|| {

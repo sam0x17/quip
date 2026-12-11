@@ -621,7 +621,8 @@ async fn a_probe_load_reads_the_memory_report_and_figures_and_recall_is_checked(
     assert!(reordered.complete && reordered.prompt_confirmed());
 
     // Every request generated its full output past the end-of-sequence
-    // token.
+    // token, beside the spec's tool, which the router accepts only because
+    // the requests choose no tool.
     let chats = harness.fake.with(|state| state.chats.clone());
     assert_eq!(chats, [(Some(true), Some(256)); 3]);
     // The router reports no effective figure once the model is gone.
