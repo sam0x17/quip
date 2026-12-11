@@ -3,7 +3,7 @@ use super::*;
 impl Executor {
     pub(super) async fn generate(
         &self,
-        provider: &OpenAiProvider,
+        provider: &ModelProvider,
         request: CompletionRequest,
         cancellation: &Cancellation,
         revoked: Option<&Cancellation>,
@@ -57,7 +57,12 @@ impl Executor {
     /// tokens, the plan uses its count instead of the estimate in `costs`.
     pub(super) async fn compact(
         &self,
-        (lease, provider, fixed): (RunLease, &OpenAiProvider, &FixedPrompt),
+        (lease, provider, estimator, fixed): (
+            RunLease,
+            &ModelProvider,
+            &dyn ContextEstimator,
+            &FixedPrompt,
+        ),
         loaded: &LoadedContext,
         policy: CompactionPolicy,
         costs: &ContextCosts,
@@ -65,14 +70,12 @@ impl Executor {
         (cancellation, revoked): (&Cancellation, Option<&Cancellation>),
     ) -> Result<Compacted, ExecutorError> {
         let mut costs = costs.clone();
-        if self.fixed_counts.get(fixed).is_none() {
+        if !costs.system_counted {
             match self
                 .count_fixed(provider, fixed, (cancellation, revoked))
                 .await
             {
-                FixedCount::Counted(tokens) => {
-                    costs.fixed = costs.fixed.with_counted_prompt(tokens);
-                }
+                FixedCount::Counted(tokens) => costs.count_system(tokens),
                 FixedCount::Unavailable => {}
                 FixedCount::Cancelled => {
                     return Err(ExecutorError::Invariant("compaction cancelled".into()));
@@ -91,11 +94,21 @@ impl Executor {
             .fixed
             .other
             .saturating_add(compaction::notes_tokens(&notes));
+        // As `/compact` does, fit the policy again to the costs with the
+        // count and the notes: a configured reserve that now crowds them out
+        // gives way to the automatic one.
+        let policy = policy.with_fixed_costs(costs.fixed);
+        // Say why when no summary can fit beside the system prompt and the
+        // notes.
+        policy
+            .check_fixed_fit(&costs)
+            .map_err(|error| ExecutorError::Context(error.to_string()))?;
         let plan = compaction::plan_compaction(
             &loaded.projection,
             loaded.branch.context_revision,
             policy,
             costs,
+            estimator,
             reason,
         )
         .map_err(|error| match error {
@@ -151,6 +164,42 @@ impl Executor {
         Ok(Compacted::Committed)
     }
 
+    /// Whether the compaction a request limit starts would bring the request
+    /// within its limits. It summarizes everything before the newest message
+    /// or tool group, so a limit that group exceeds on its own remains.
+    pub(super) fn compaction_clears_limit(
+        &self,
+        loaded: &LoadedContext,
+        policy: CompactionPolicy,
+        costs: &ContextCosts,
+        (estimator, options): (&dyn ContextEstimator, &RequestOptions),
+    ) -> bool {
+        let projection = &loaded.projection;
+        let Ok(Some(plan)) = compaction::plan_compaction(
+            projection,
+            loaded.branch.context_revision,
+            policy,
+            costs.clone(),
+            estimator,
+            CompactionReason::RequestLimit,
+        ) else {
+            return false;
+        };
+        let kept = plan
+            .first_kept
+            .and_then(|kept| projection.message_source_ids().position(|id| id == kept))
+            .unwrap_or(projection.messages.len());
+        bridge::prepare_request_from(projection, kept, &self.blobs, options).is_ok()
+    }
+
+    /// Whether the next model request blocks images.
+    pub(super) fn images_blocked(&self) -> bool {
+        match &self.image_policy {
+            Some(blocked) => blocked(),
+            None => self.request_options.block_images,
+        }
+    }
+
     pub(super) async fn compaction_failure(
         &self,
         lease: RunLease,
@@ -186,15 +235,17 @@ impl ImageSizes {
 }
 
 /// Prompt costs outside the serialized conversation text. The system prompt
-/// and tool schemas are fixed. Each image in a user message, tool result, or
-/// delivered queued input is charged to its message as its Qwen4 vision
-/// expansion for the provider's preprocessing, using the size in the stored
-/// header, so compaction frees it with the message. An unreadable header is
-/// charged that backend's largest image, never the blob's byte length.
+/// and tool schemas are fixed, sized by the route's estimator. Each image in
+/// a user message, tool result, or delivered queued input is charged to its
+/// message as its Qwen4 vision expansion for the provider's preprocessing,
+/// using the size in the stored header, so compaction frees it with the
+/// message. An unreadable header is charged that backend's largest image,
+/// never the blob's byte length.
 pub fn context_costs(
     projection: &NativeProjection,
     blobs: &BlobStore,
     images: ImageTokenProfile,
+    estimator: &dyn ContextEstimator,
     sizes: &mut ImageSizes,
 ) -> ContextCosts {
     let message_images = projection
@@ -214,10 +265,34 @@ pub fn context_costs(
         })
         .collect();
     ContextCosts {
-        fixed: FixedContextCosts::from_system(&projection.system, 0, 0),
+        fixed: estimator.fixed_costs(&projection.system),
         message_images,
+        system_counted: false,
     }
 }
+
+/// [`context_costs`] for a request that blocks images. Each message is
+/// charged the [`bridge::BLOCKED_IMAGE_TEXT`] placeholders the request sends
+/// in place of its images, instead of their vision tokens, and no image is
+/// read.
+pub fn blocked_image_costs(
+    projection: &NativeProjection,
+    estimator: &dyn ContextEstimator,
+) -> ContextCosts {
+    let placeholder = compaction::estimate_text(bridge::BLOCKED_IMAGE_TEXT).tokens;
+    ContextCosts {
+        fixed: estimator.fixed_costs(&projection.system),
+        message_images: projection
+            .messages
+            .iter()
+            .map(|message| {
+                placeholder.saturating_mul(bridge::blocked_image_placeholders(message) as u64)
+            })
+            .collect(),
+        system_counted: false,
+    }
+}
+
 /// The result of an in-turn compaction.
 pub(super) enum Compacted {
     /// A checkpoint was appended; reload the context.

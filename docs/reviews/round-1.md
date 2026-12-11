@@ -22,7 +22,7 @@ Line numbers refer to `/Users/sam/workspace/strapon/docs/implementation-plan.md`
 
 ## Overall impression
 
-This is a standalone implementation plan for a Rust rewrite of the qwen-pi harness, adding a daemon, durable goals, and coordinated subagents. Scope is fenced, feasibility risks are gated early with explicit failure branches, and recovery and concurrency are written as testable invariants. Two things are missing, each a few sentences long. The remaining items are one-line clarifications.
+This is a standalone implementation plan for a Rust rewrite of the legacy Qwen harness, adding a daemon, durable goals, and coordinated subagents. Scope is fenced, feasibility risks are gated early with explicit failure branches, and recovery and concurrency are written as testable invariants. Two things are missing, each a few sentences long. The remaining items are one-line clarifications.
 
 ## What stands out as working
 
@@ -30,7 +30,7 @@ This is a standalone implementation plan for a Rust rewrite of the qwen-pi harne
 - **Four separate controls (§6, line 116).** Splitting agents, resident engines, backend concurrency, and admission, plus "A queued or blocked agent must not hold an inference permit", turns the one-engine parent/child case into a named deadlock test (line 215).
 - **Capacity is measured, not read from metadata (lines 120, 228).** Context capacity is the minimum of model, backend, and tested hardware, and full context is "never inferred from a unit test".
 - **The Linux gate has a failure branch (line 126).** If neither backend qualifies, the plan records a release blocker and returns to the user; remote-only Linux is ruled out as a silent downgrade.
-- **Migration avoids guessing (lines 202–206).** Unknown context-affecting entries make a session read-only, import is idempotent by identity and digest, and rollback "does not ... pretend they have been converted back into Pi".
+- **Migration avoids guessing (lines 202–206).** Unknown context-affecting entries make a session read-only, import is idempotent by identity and digest, and rollback "does not ... pretend they have been converted back into the reference agent's format".
 
 ## Substantive observations
 

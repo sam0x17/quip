@@ -37,13 +37,13 @@ fn word_diffs_match_jsdiff() {
     }
 }
 
-/// Pi's `renderDiff` of its own diff of two files, against the lines drawn
+/// The upstream `renderDiff` of its own diff of two files, against the lines drawn
 /// from the unified patch of the same edit and the file facts the edit
 /// records. Every generated case is checked, including files of 9, 99 and
 /// 999 lines, files without a final line break, and changes four lines or
 /// fewer before the end.
 #[test]
-fn patches_draw_as_pi_draws_the_same_edit() {
+fn patches_draw_as_upstream_draws_the_same_edit() {
     let cases: Vec<Value> =
         serde_json::from_str(include_str!("diff_fixtures/render.json")).unwrap();
     assert!(cases.len() >= 160);
@@ -57,7 +57,7 @@ fn patches_draw_as_pi_draws_the_same_edit() {
             added: facts["added"].as_u64().unwrap(),
             removed: facts["removed"].as_u64().unwrap(),
         };
-        let expected = case["pi"]
+        let expected = case["rendered"]
             .as_array()
             .unwrap()
             .iter()
@@ -110,7 +110,7 @@ fn file(lines: u64, final_newline: bool) -> Option<EditFile> {
 #[test]
 fn line_numbers_are_padded_to_the_longer_files_line_breaks_plus_one() {
     let patch = "--- a/f\n+++ b/f\n@@ -1,5 +1,5 @@\n l1\n l2\n-l3\n+L3\n l4\n l5\n";
-    // Nine lines and a final break count as ten for Pi.
+    // Nine lines and a final break count as ten for upstream.
     assert_eq!(
         texts_of(patch, file(9, true))[..3],
         ["  1 l1", "  2 l2", "- 3 l3"]
@@ -150,7 +150,7 @@ fn a_final_skip_row_follows_the_last_hunk_only_when_lines_follow() {
 #[test]
 fn without_file_facts_the_end_of_a_file_is_inferred_from_the_patch() {
     // Four lines of context may or may not end the file; `...` is shown, as
-    // Pi does when more lines follow.
+    // upstream does when more lines follow.
     let full = "@@ -1,5 +1,5 @@\n-a\n+b\n c\n d\n e\n f\n";
     assert_eq!(texts(full).last().unwrap(), "   ...");
     let short = "@@ -1,4 +1,4 @@\n-a\n+b\n c\n d\n e\n";

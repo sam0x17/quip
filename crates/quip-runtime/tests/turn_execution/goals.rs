@@ -1,6 +1,6 @@
 use super::*;
 
-fn create(session_id: SessionId) -> GoalRequest {
+pub(super) fn create(session_id: SessionId) -> GoalRequest {
     GoalRequest {
         id: CommandId::new(),
         session_id,
@@ -57,7 +57,7 @@ pub(super) async fn await_status(
     .await
 }
 
-async fn say(stream: &mut TcpStream, text: &str) {
+pub(super) async fn say(stream: &mut TcpStream, text: &str) {
     reply(
         stream,
         &(delta(json!({"content": text}), json!("stop")) + "data: [DONE]\n\n"),
@@ -252,7 +252,7 @@ async fn restart_after_an_unsettled_tool_effect_blocks_the_goal_and_does_not_dis
     second_daemon.stop().await;
 }
 
-fn completion(assessment: &str, checks: &[&str]) -> String {
+pub(super) fn completion(assessment: &str, checks: &[&str]) -> String {
     format!(
         "{assessment}\n```quip-goal\n{}\n```",
         json!({"revision": 1, "criteria": {"1": {"assessment": assessment, "checks": checks}}})

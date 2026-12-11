@@ -41,7 +41,7 @@ const BRANCH: &str = "01937b2e-0000-7000-8000-000000000004";
 const GOAL: &str = "01937b2e-0000-7000-8000-000000000005";
 
 #[test]
-fn responses_keep_pis_keys_in_pis_order_and_add_quips_after_them() {
+fn responses_keep_the_upstream_keys_in_the_upstream_order_and_add_quips_after_them() {
     let started = RpcResponse::success(
         Some("r1".into()),
         "prompt",
@@ -80,8 +80,8 @@ fn responses_keep_pis_keys_in_pis_order_and_add_quips_after_them() {
 }
 
 #[test]
-fn responses_tell_absent_data_from_null_data_as_pi_does() {
-    // Pi's `abort` returns no `data`; its `cycle_model` with one model returns
+fn responses_tell_absent_data_from_null_data() {
+    // `abort` returns no `data`; `cycle_model` with one model returns
     // `data: null`.
     let aborted = RpcResponse::success(None, "abort", None);
     assert_golden(
@@ -96,7 +96,7 @@ fn responses_tell_absent_data_from_null_data_as_pi_does() {
 }
 
 #[test]
-fn pi_responses_read_as_responses_without_quip_keys() {
+fn upstream_responses_read_as_responses_without_quip_keys() {
     let state: RpcResponse = serde_json::from_value(json!({
         "id": "req_1",
         "type": "response",
@@ -135,7 +135,7 @@ fn pi_responses_read_as_responses_without_quip_keys() {
 }
 
 #[test]
-fn parse_failures_name_no_id_and_use_pis_prefix() {
+fn parse_failures_name_no_id_and_use_the_upstream_prefix() {
     let parse = RpcResponse::parse_failure(RpcErrorCode::ParseError, "expected value at line 1");
     assert_golden(
         &parse,
@@ -338,7 +338,7 @@ fn hello_picks_the_newest_shared_version_of_quip_rpc() {
     };
     assert_eq!(older.negotiated_version(), None);
     let other = HelloCommand {
-        protocol: "pi-rpc".into(),
+        protocol: "other-rpc".into(),
         ..without_capabilities
     };
     assert_eq!(other.negotiated_version(), None);
@@ -727,7 +727,7 @@ fn journal_event_records_carry_the_native_event_unchanged() {
 }
 
 #[test]
-fn pi_session_events_are_not_quip_records() {
+fn upstream_session_events_are_not_quip_records() {
     for event in [
         json!({"type": "agent_start"}),
         json!({"type": "message_update", "assistantMessageEvent": {"type": "text_delta"}}),

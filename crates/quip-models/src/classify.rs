@@ -4,11 +4,11 @@
 //! Invalid requests, authentication, quota and billing exhaustion, capacity
 //! errors (which have their own compaction path), protocol and limit
 //! violations, cancellation, and length truncation are never transient. The
-//! retry wording follows Pi 1.8's `RETRYABLE_PROVIDER_ERROR_PATTERN` and
+//! retry wording follows the upstream 1.8 `RETRYABLE_PROVIDER_ERROR_PATTERN` and
 //! `NON_RETRYABLE_PROVIDER_LIMIT_ERROR_PATTERN`. It is matched in the
 //! lowercase diagnostic body with `-`, `_` and whitespace removed from both
-//! sides, which stands in for Pi's separator-tolerant `.?`. Status numbers and
-//! socket error codes match only as whole tokens, as in Pi. The body is
+//! sides, which stands in for the upstream separator-tolerant `.?`. Status numbers and
+//! socket error codes match only as whole tokens. The body is
 //! unredacted, at most 64 KiB, and never shown.
 
 use crate::{ErrorKind, ProviderProtocol};
@@ -49,7 +49,7 @@ const CONTEXT: &[&str] = &[
 ];
 
 /// Quota, budget, and billing exhaustion: retrying cannot help. "usage limit"
-/// also covers Pi's `GoUsageLimitError`, `FreeUsageLimitError`, and the Sign in
+/// also covers the upstream `GoUsageLimitError`, `FreeUsageLimitError`, and the Sign in
 /// with ChatGPT `*_usage_limit_exceeded` codes.
 const QUOTA: &[&str] = &[
     "insufficient quota",
@@ -73,10 +73,10 @@ const SERVER: &[&str] = &[
     "gateway timeout",
 ];
 
-/// Wording that names a transient condition, anchored as Pi anchors it. Pi's
-/// bare `terminated` is not adopted, nor `retry delay`, which names Pi's own
+/// Wording that names a transient condition, anchored as upstream anchors it. The upstream
+/// bare `terminated` is not adopted, nor `retry delay`, which names the upstream
 /// provider-level retry. "temporarily unavailable", "connection reset" and
-/// "stream ended before" are a little broader than Pi's forms.
+/// "stream ended before" are a little broader than the upstream forms.
 const TRANSIENT: &[&str] = &[
     "overloaded",
     "server busy",
@@ -155,7 +155,7 @@ const SOCKET_CODES: &[&str] = &[
 /// Statuses whose failures are retried unless their body says otherwise.
 const RETRYABLE_STATUSES: &[u16] = &[500, 502, 503, 504, 520, 524, 525, 529];
 
-/// Status numbers that a status-less body's wording may name, as Pi lists them.
+/// Status numbers that a status-less body's wording may name, as upstream lists them.
 const STATUS_TOKENS: &[&str] = &["429", "500", "502", "503", "504", "520", "524", "525"];
 
 /// The fields of a backend error body, from `{"error": {...}}`, a bare error
@@ -303,7 +303,7 @@ fn token(text: &str, word: &str, underscore: bool) -> bool {
     })
 }
 
-/// Pi's `"code"\s*:\s*"?<code>(?![0-9])`, on squashed text.
+/// The upstream `"code"\s*:\s*"?<code>(?![0-9])`, on squashed text.
 fn json_code(squashed: &str, code: &str) -> bool {
     ["\"code\":", "\"code\":\""].iter().any(|prefix| {
         let needle = format!("{prefix}{code}");
@@ -313,7 +313,7 @@ fn json_code(squashed: &str, code: &str) -> bool {
     })
 }
 
-/// Node's fetch failure, Pi's `request to \S+ failed, reason:`.
+/// Node's fetch failure, the upstream `request to \S+ failed, reason:`.
 fn request_failed(text: &str) -> bool {
     text.match_indices("request to ").any(|(start, prefix)| {
         let rest = &text[start + prefix.len()..];
@@ -537,7 +537,7 @@ mod tests {
     }
 
     #[test]
-    fn status_less_bodies_use_pi_anchored_wording() {
+    fn status_less_bodies_use_upstream_anchored_wording() {
         for transient in [
             r#"{"error":{"message":"generation failed","type":"server_error"}}"#,
             r#"{"type":"server_error"}"#,
@@ -625,24 +625,24 @@ mod tests {
     }
 
     #[test]
-    fn status_less_wording_matches_pi_separators_tokens_and_phrases() {
+    fn status_less_wording_matches_upstream_separators_tokens_and_phrases() {
         for transient in [
             // A string code is a status, and a low code says nothing.
             r#"{"error":{"code":"503","message":"busy"}}"#,
             r#"{"error":{"code":"502"}}"#,
             r#"{"error":{"code":200,"message":"The server is overloaded"}}"#,
             r#"{"error":{"code":"204","message":"Service Unavailable"}}"#,
-            // Pi's status tokens.
+            // The upstream status tokens.
             r#"{"error":{"message":"upstream returned HTTP 503"}}"#,
             r#"{"error":{"message":"gateway error (status=429)"}}"#,
             r#"{"error":{"code":"upstream_525","message":"handshake"}}"#,
-            // Pi's `.?` separators.
+            // The upstream `.?` separators.
             r#"{"error":{"message":"Request was rate-limited"}}"#,
             r#"{"error":{"message":"ServiceUnavailable"}}"#,
             r#"{"error":{"message":"Internal-Error while sampling"}}"#,
             r#"{"error":{"message":"operation time-out"}}"#,
             r#"{"error":{"message":"upstream_request_failed"}}"#,
-            // Pi phrases.
+            // The upstream phrases.
             r#"{"error":{"message":"The connection to the provider was reset."}}"#,
             r#"{"error":{"message":"The provider reported a failure while generating the response."}}"#,
             r#"{"error":{"message":"TypeError: fetch failed"}}"#,
@@ -703,7 +703,7 @@ mod tests {
     }
 
     #[test]
-    fn pi_limit_wording_is_never_transient() {
+    fn upstream_limit_wording_is_never_transient() {
         for body in [
             r#"{"error":{"code":1308,"message":"plan limit reached"}}"#,
             r#"{"error":{"code":"1308","message":"plan limit reached"}}"#,

@@ -15,6 +15,8 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: "1"
+  # The external providers' HTTP layer refuses non-loopback destinations.
+  QUIP_TEST_DENY_EGRESS: "1"
 
 jobs:
   foundation:
@@ -214,6 +216,8 @@ jobs:
                   assert not reach.search(line), f"{path}:{number}: daemon code reaches the Pirate Face fallback: {line.strip()}"
           print(f"daemon: {len(daemon)} source files never reach the Pirate Face fallback")
           PY
+      - name: Check the reference name
+        run: python3 scripts/check-reference-name.py
       - name: Check package manifests and contents
         if: matrix.platform.runner == 'ubuntu-24.04' && matrix.toolchain == '1.100.0'
         run: |

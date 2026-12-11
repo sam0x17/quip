@@ -85,7 +85,7 @@ async fn refused(
 
 fn refusal_text(tool: &ToolInvocation) -> String {
     match tool.outcome.as_ref().unwrap().content.as_slice() {
-        [ContentBlock::Text { text }] => text.clone(),
+        [ContentBlock::Text { text, .. }] => text.clone(),
         content => panic!("expected one text block: {content:?}"),
     }
 }

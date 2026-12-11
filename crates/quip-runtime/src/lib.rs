@@ -59,16 +59,33 @@ pub mod prompt;
 mod resources;
 #[cfg(feature = "server")]
 mod server;
+/// Claude as this process's environment and working directory resolve it,
+/// for `quip provider`, `quip doctor` and the CLI's model flags (EP §6.8,
+/// §8.2).
+#[cfg(feature = "server")]
+pub mod providers {
+    pub use crate::execution::external::checks::*;
+    pub use crate::execution::external::codex_report::*;
+    pub use crate::execution::external::report::*;
+    pub use quip_external_config::codex::catalog::CatalogSource;
+    pub use quip_external_config::command::stop_all as stop_credential_commands;
+    pub use quip_external_config::{EnvView, Notice, ProcessSpawner, Spawner};
+    pub use quip_models::wire::anthropic::Reachability;
+}
 #[cfg(feature = "server")]
 pub mod service;
 #[cfg(feature = "server")]
 pub mod settings;
 #[cfg(feature = "server")]
 mod state;
+#[cfg(all(test, feature = "server"))]
+mod test_support;
 #[cfg(feature = "server")]
 mod transfer;
 #[cfg(feature = "client")]
 mod transfer_client;
+#[cfg(feature = "server")]
+pub mod trust;
 #[cfg(feature = "client")]
 pub mod turn;
 #[cfg(feature = "server")]
@@ -84,9 +101,9 @@ pub use environment::{EnvironmentStore, NameDiff, SessionCreation};
 pub use environment_purge::{SnapshotSurvey, list_offline, purge_offline, survey_offline};
 #[cfg(feature = "server")]
 pub use execution::{ExecutionConfig, JobConfig};
-pub use lifecycle::read_shutdown_receipt;
 #[cfg(feature = "client")]
 pub use lifecycle::{abort_shutdown, commit_shutdown, lifecycle_status, prepare_shutdown};
+pub use lifecycle::{goals_paused_notice, read_shutdown_receipt};
 pub use paths::RuntimePaths;
 pub use quip_types::AgentSettings;
 #[cfg(feature = "server")]
@@ -131,7 +148,7 @@ pub enum RuntimeError {
     WorkerStopped,
     /// A persistent chat a client selected has no directory to run in: its
     /// stored working directory is gone and no directory override that
-    /// exists stands in for it. Each client words this as Pi does.
+    /// exists stands in for it. Each client words this for its user.
     #[error("stored session working directory does not exist: {cwd}")]
     MissingStoredDirectory {
         session_id: quip_types::SessionId,

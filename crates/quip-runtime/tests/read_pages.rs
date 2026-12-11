@@ -110,7 +110,7 @@ impl Fixture {
 
     async fn import(&self, client: &mut Client, fixture: &str) -> Session {
         let source = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../fixtures/pi")
+            .join("../../fixtures/baseline")
             .join(format!("{fixture}.input.jsonl"));
         bounded(import_session(
             client,
@@ -350,7 +350,7 @@ async fn context_pages_stop_at_the_byte_limit_and_continue_from_the_next_offset(
         .iter()
         .chain(&rest.messages)
         .map(|message| match message.message.content.as_slice() {
-            [ContentBlock::Text { text }] => text.clone(),
+            [ContentBlock::Text { text, .. }] => text.clone(),
             other => panic!("expected one text block, got {other:?}"),
         })
         .collect();
@@ -486,7 +486,7 @@ async fn session_node_pages_read_every_branch_in_append_order() {
         assert_eq!(*stored, *node);
     }
     // Neither another chat's node nor an unknown one is found in this chat,
-    // so the session RPC can answer "Entry not found" as Pi does.
+    // so the session RPC can answer "Entry not found".
     let other = fixture.session(&mut client).await;
     for cursor in [read[0].id, NodeId::new()] {
         rejected(

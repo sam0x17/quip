@@ -12,7 +12,13 @@ use std::{
     },
 };
 
-const MAX_MANIFEST_BYTES: usize = 512 * 1024;
+pub(super) const MAX_MANIFEST_BYTES: usize = 512 * 1024;
+/// A pending setup holds the settings documents from before and after the
+/// change inline. Both are valid TOML, whose only raw control characters are
+/// tab, CR and LF, so JSON at most doubles each byte. The manifest budget
+/// covers the rest of the record.
+pub(super) const MAX_SETUP_RECORD_BYTES: usize =
+    4 * crate::settings::MAX_SETTINGS_BYTES + MAX_MANIFEST_BYTES;
 pub(super) const CHAT_IMPORT_RECORD: &str = "chat-import.json";
 const MAX_EXECUTABLE_BYTES: u64 = 512 * 1024 * 1024;
 const LOCK_MARKER: &[u8] = b"strapon service operation lock v1\n";
@@ -79,7 +85,7 @@ pub(super) struct OperationLock {
 }
 
 impl OperationLock {
-    /// Holds a flock already taken on `file`, such as the legacy qwen-pi
+    /// Holds a flock already taken on `file`, such as the earlier install's
     /// setup lock, and releases it the same way.
     pub(super) fn held(file: File) -> Self {
         Self { file }
@@ -335,7 +341,28 @@ pub(super) fn remove_update(layout: &Layout) -> ServiceResult<()> {
 }
 
 pub(super) fn read_setup(layout: &Layout) -> ServiceResult<Option<setup::PendingSetup>> {
-    match read_private(&layout.directory.join("setup.json"), MAX_MANIFEST_BYTES) {
+    read_setup_within(layout, MAX_SETUP_RECORD_BYTES)
+}
+
+/// Whether a setup record exists. The record may hold two large settings
+/// documents, so commands that only refuse to run during a setup check the
+/// file without reading it. Only setup and its recovery read the record.
+pub(super) fn setup_pending(layout: &Layout) -> ServiceResult<bool> {
+    match fs::symlink_metadata(layout.directory.join("setup.json")) {
+        Ok(metadata) => private_metadata(&metadata).map(|()| true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Read the setup record under `limit`. Builds before setup records had their
+/// own limit read them with `MAX_MANIFEST_BYTES`; tests use that to check what
+/// such a build reports for a larger record.
+pub(super) fn read_setup_within(
+    layout: &Layout,
+    limit: usize,
+) -> ServiceResult<Option<setup::PendingSetup>> {
+    match read_private(&layout.directory.join("setup.json"), limit) {
         Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
         Err(ServiceError::Io(error)) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
@@ -344,7 +371,7 @@ pub(super) fn read_setup(layout: &Layout) -> ServiceResult<Option<setup::Pending
 
 pub(super) fn save_setup(layout: &Layout, setup: &setup::PendingSetup) -> ServiceResult<()> {
     let bytes = serde_json::to_vec(setup)?;
-    if bytes.len() > MAX_MANIFEST_BYTES {
+    if bytes.len() > MAX_SETUP_RECORD_BYTES {
         return Err(ServiceError::Invalid(
             "service setup record exceeds size limit".into(),
         ));
@@ -372,7 +399,7 @@ pub(super) fn save_cutover(layout: &Layout, cutover: &cutover::Cutover) -> Servi
     let bytes = serde_json::to_vec(cutover)?;
     if bytes.len() > MAX_MANIFEST_BYTES {
         return Err(ServiceError::Invalid(
-            "qwen-pi cutover record exceeds size limit".into(),
+            "the takeover record exceeds its size limit".into(),
         ));
     }
     atomic_write(&layout.directory.join("cutover.json"), &bytes, false)

@@ -73,6 +73,16 @@ impl PrintExitError {
 
 impl fmt::Display for PrintExitError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // An unusable provider names its code and guidance (EP §6.11).
+        if !self.detached
+            && let Some(unavailable) = self.reason.as_deref().and_then(ProviderUnavailable::parse)
+        {
+            write!(f, "provider unavailable ({})", unavailable.code)?;
+            if !unavailable.guidance.is_empty() {
+                write!(f, ": {}", unavailable.guidance)?;
+            }
+            return Ok(());
+        }
         if self.detached {
             f.write_str("print client detached after interruption; the daemon retains the run and any pending cleanup")?;
         } else if let Some(state) = self.state {
@@ -107,7 +117,8 @@ pub async fn run(paths: RuntimePaths, options: PrintOptions) -> Result<()> {
         result = turn::select_session(&mut client, &paths, options.selection, &options.setup, true) => result.map_err(|error| selection_error(&paths, error))?,
         _ = interrupts.recv() => return Err(before_turn_interrupt()),
     };
-    // Pi cannot record such a choice, so this case has no Pi text.
+    // The upstream session format cannot record such a choice, so this case
+    // has no upstream text.
     if !ephemeral && let turn::Directory::Override(cwd_override) = turn::directory(&session) {
         eprintln!(
             "Using working directory {} (stored directory is missing)",
@@ -287,7 +298,7 @@ pub(super) async fn request_past_probe(
     }
 }
 
-/// Pi's error for a chat whose stored directory `cwd` no longer exists. The
+/// The upstream error for a chat whose stored directory `cwd` no longer exists. The
 /// session file line names the journal, as `/session` does.
 fn missing_directory(paths: &RuntimePaths, cwd: &str) -> Box<dyn Error> {
     match crate::process_cwd() {
@@ -301,7 +312,7 @@ fn missing_directory(paths: &RuntimePaths, cwd: &str) -> Box<dyn Error> {
     }
 }
 
-/// A selection's error, with Pi's text for a missing stored directory.
+/// A selection's error, with the upstream text for a missing stored directory.
 fn selection_error(paths: &RuntimePaths, error: RuntimeError) -> Box<dyn Error> {
     match error {
         RuntimeError::MissingStoredDirectory { cwd, .. } => missing_directory(paths, &cwd),
@@ -309,8 +320,8 @@ fn selection_error(paths: &RuntimePaths, error: RuntimeError) -> Box<dyn Error> 
     }
 }
 
-/// Pi checks the stored directory of a chat it resumes before it resolves
-/// the model flags. When those fail, print mode looks the chat up and
+/// The stored directory of a resumed chat is checked before
+/// the model flags resolve. When those fail, print mode looks the chat up and
 /// reports a missing stored directory with no usable override in their
 /// place. A chat that cannot be looked up, or that could run, leaves the
 /// flags' error to be reported.
@@ -353,7 +364,9 @@ async fn request(client: &mut Client, action: ClientAction) -> Result<ServerResu
 }
 
 /// Builds the turn as the terminal client would: a prompt naming one of its
-/// built-in commands is sent as written, not expanded as a template.
+/// built-in commands is sent as written, not expanded as a template. A
+/// `/skill:` command whose skill cannot be read writes the daemon's message
+/// to stderr.
 pub(super) async fn prepare_turn(
     client: &mut Client,
     session: &Session,
@@ -366,6 +379,7 @@ pub(super) async fn prepare_turn(
         run_id,
         prompt,
         quip_tui::prompt_template_name,
+        |message| eprintln!("{message}"),
     )
     .await?)
 }
@@ -587,13 +601,33 @@ async fn finish(
     user_interrupt: bool,
 ) -> Result<()> {
     if json {
+        // A typed error before the end of a run that an unusable provider
+        // blocked (EP §6.11).
+        if progress.run.state == RunState::Blocked
+            && let Some(unavailable) = progress
+                .run
+                .reason
+                .as_deref()
+                .and_then(ProviderUnavailable::parse)
+        {
+            output
+                .json(serde_json::json!({
+                    "version": 1,
+                    "type": "error",
+                    "run_id": progress.run.id,
+                    "error": "provider_unavailable",
+                    "code": unavailable.code,
+                    "guidance": unavailable.guidance,
+                }))
+                .await?;
+        }
         return output.json(serde_json::json!({"version":1,"type":"run_end","run_id":progress.run.id,"run":progress.run,"user_interrupt":user_interrupt})).await;
     }
     let mut wrote = false;
     let mut newline = false;
     for block in &progress.output {
         match block {
-            ContentBlock::Text { text } => {
+            ContentBlock::Text { text, .. } => {
                 if !text.is_empty() {
                     output.bytes(text.as_bytes().to_vec()).await?;
                     wrote = true;

@@ -56,6 +56,8 @@ pub const APPLY_CLASSES: &[(&str, ApplyClass)] = &[
     ("lightpanda", ApplyClass::Immediate),
     // The longest entry wins, so the rest of `[agents]` keeps its own class.
     ("agents.permissions", ApplyClass::Immediate),
+    // A project-trust read takes it from the file each time.
+    ("default_project_trust", ApplyClass::Immediate),
     ("agents", ApplyClass::NextUse),
     // The agent scheduler and every mail view read it at each decision, so
     // mail that arrives after a save follows the saved value.
@@ -63,6 +65,7 @@ pub const APPLY_CLASSES: &[(&str, ApplyClass)] = &[
     ("mcp", ApplyClass::NextUse),
     ("extensions", ApplyClass::NextUse),
     ("prompt_paths", ApplyClass::NextUse),
+    ("providers", ApplyClass::NextUse),
     // Every model download reads it when it starts.
     ("pirate_face_fallback", ApplyClass::NextUse),
     ("system_prompt", ApplyClass::NextTurn),
@@ -74,11 +77,17 @@ pub const APPLY_CLASSES: &[(&str, ApplyClass)] = &[
     ("model_storage", ApplyClass::DaemonStart),
     ("lightpanda_executable", ApplyClass::DaemonStart),
     ("lightpanda_idle_timeout_seconds", ApplyClass::DaemonStart),
-    ("context", ApplyClass::Unused),
-    ("thinking", ApplyClass::Unused),
-    ("goals", ApplyClass::Unused),
-    ("ui", ApplyClass::Unused),
-    ("images", ApplyClass::Unused),
+    ("context", ApplyClass::NextTurn),
+    ("thinking", ApplyClass::NextTurn),
+    // Goal recovery reads it when the daemon starts. That is a use, not a
+    // restart the save waits for, so no restart is reported for it.
+    ("goals", ApplyClass::NextUse),
+    // The terminal reads it when it starts.
+    ("ui", ApplyClass::Client),
+    // Runs read it before each model request.
+    ("images", ApplyClass::NextUse),
+    // Quip has no image resizer, so nothing reads it.
+    ("images.auto_resize", ApplyClass::Unused),
 ];
 
 /// The table entry for `path`, if one covers it.
@@ -132,10 +141,12 @@ pub fn changes(before: &Settings, after: &Settings) -> SettingsResult<Vec<Settin
         goals: _,
         ui: _,
         images: _,
+        providers: _,
         lightpanda: _,
         lightpanda_executable: _,
         lightpanda_idle_timeout_seconds: _,
         pirate_face_fallback: _,
+        default_project_trust: _,
     } = after;
     let before = settings_for_merge(before)?;
     let after = settings_for_merge(after)?;
@@ -223,6 +234,20 @@ fn record(path: &[String], changes: &mut Vec<SettingsChange>) {
         path: render(path),
         class: class_of(path),
     });
+}
+
+/// Whether two dotted keys name the same setting, however each quotes its
+/// keys, such as `thinking.models."qwen4"` and `thinking.models.qwen4`. A
+/// key that does not parse names none.
+pub fn same_path(first: &str, second: &str) -> bool {
+    let keys = |path: &str| {
+        toml_edit::Key::parse(path).ok().map(|keys| {
+            keys.iter()
+                .map(|key| key.get().to_owned())
+                .collect::<Vec<_>>()
+        })
+    };
+    keys(first).is_some_and(|first| Some(first) == keys(second))
 }
 
 /// A dotted key, quoting each key that is not bare.
@@ -376,6 +401,21 @@ fn saved_state(
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_path_names_one_setting_however_it_quotes_its_keys() {
+        assert!(same_path(
+            "thinking.models.\"qwen4\"",
+            "thinking.models.qwen4"
+        ));
+        assert!(same_path(
+            "thinking.models.\"qwen3.5\"",
+            &render(&["thinking".into(), "models".into(), "qwen3.5".into()])
+        ));
+        assert!(!same_path("thinking.models.qwen4", "thinking.models"));
+        assert!(!same_path("ui.tui_mode", "ui.tui_mode."));
+        assert!(!same_path("ui.", "ui."));
+    }
+
     fn paths(changes: &[SettingsChange]) -> Vec<(&str, ApplyClass)> {
         changes
             .iter()
@@ -397,6 +437,7 @@ lightpanda = false
 lightpanda_executable = "/bin/lightpanda"
 lightpanda_idle_timeout_seconds = 120
 pirate_face_fallback = false
+default_project_trust = "never"
 "#,
         ) + r#"
 [appearance]
@@ -429,6 +470,9 @@ url = "http://127.0.0.1:1/mcp"
 
 [extensions.example]
 command = "/bin/true"
+
+[providers.claude]
+enabled = "auto"
 "#;
         let mut settings = Settings::from_toml(&document).unwrap();
         settings.execution = crate::settings::ExecutionSettings::ExternalQwen(Default::default());
@@ -472,10 +516,12 @@ command = "/bin/true"
         ("external_editor", ApplyClass::Client),
         ("appearance", ApplyClass::Client),
         ("lightpanda", ApplyClass::Immediate),
+        ("default_project_trust", ApplyClass::Immediate),
         ("agents", ApplyClass::NextUse),
         ("mcp", ApplyClass::NextUse),
         ("extensions", ApplyClass::NextUse),
         ("prompt_paths", ApplyClass::NextUse),
+        ("providers", ApplyClass::NextUse),
         ("pirate_face_fallback", ApplyClass::NextUse),
         ("system_prompt", ApplyClass::NextTurn),
         ("skills", ApplyClass::NextTurn),
@@ -484,11 +530,11 @@ command = "/bin/true"
         ("model_storage", ApplyClass::DaemonStart),
         ("lightpanda_executable", ApplyClass::DaemonStart),
         ("lightpanda_idle_timeout_seconds", ApplyClass::DaemonStart),
-        ("context", ApplyClass::Unused),
-        ("thinking", ApplyClass::Unused),
-        ("goals", ApplyClass::Unused),
-        ("ui", ApplyClass::Unused),
-        ("images", ApplyClass::Unused),
+        ("context", ApplyClass::NextTurn),
+        ("thinking", ApplyClass::NextTurn),
+        ("goals", ApplyClass::NextUse),
+        ("ui", ApplyClass::Client),
+        ("images", ApplyClass::NextUse),
     ];
 
     /// Keys inside a field that have a row of their own, with the class
@@ -496,6 +542,7 @@ command = "/bin/true"
     const DOCUMENTED_NESTED: &[(&str, ApplyClass)] = &[
         ("agents.mail", ApplyClass::NextUse),
         ("agents.permissions", ApplyClass::Immediate),
+        ("images.auto_resize", ApplyClass::Unused),
     ];
 
     #[test]
@@ -513,7 +560,7 @@ command = "/bin/true"
         let mut rows = top;
         rows.sort_unstable();
         assert_eq!(rows, fields, "every field needs exactly one row");
-        let mut documented: Vec<&str> = DOCUMENTED.iter().map(|(field, _)| *field).collect();
+        let mut documented: Vec<&str> = DOCUMENTED.iter().map(|(path, _)| *path).collect();
         documented.sort_unstable();
         assert_eq!(documented, fields, "every field needs a documented class");
         for (field, class) in DOCUMENTED.iter().chain(DOCUMENTED_NESTED) {
@@ -573,7 +620,22 @@ command = "/bin/true"
             class_of(&path("mcp.servers.x.enabled")),
             ApplyClass::NextUse
         );
-        assert_eq!(class_of(&path("ui.tui_mode")), ApplyClass::Unused);
+        assert_eq!(class_of(&path("ui.tui_mode")), ApplyClass::Client);
+        assert_eq!(class_of(&path("images.block_images")), ApplyClass::NextUse);
+        assert_eq!(class_of(&path("images.auto_resize")), ApplyClass::Unused);
+        assert_eq!(
+            class_of(&path("context.reserve_tokens")),
+            ApplyClass::NextTurn
+        );
+        assert_eq!(class_of(&path("thinking.default")), ApplyClass::NextTurn);
+        assert_eq!(
+            class_of(&path("goals.resume_after_restart")),
+            ApplyClass::NextUse
+        );
+        assert_eq!(
+            class_of(&path("thinking.models.local-qwen4")),
+            ApplyClass::NextTurn
+        );
         assert_eq!(class_of(&path("appearance.theme")), ApplyClass::Client);
         assert_eq!(
             class_of(&path("lightpanda_executable")),
@@ -581,11 +643,41 @@ command = "/bin/true"
         );
         assert_eq!(class_of(&path("lightpanda")), ApplyClass::Immediate);
         assert_eq!(class_of(&path("unknown_table.x")), ApplyClass::DaemonStart);
+        // A chat reads `[providers]` again at every model request.
+        assert_eq!(
+            class_of(&path("providers.claude.enabled")),
+            ApplyClass::NextUse
+        );
         assert!(ApplyClass::DaemonStart > ApplyClass::NextTurn);
         assert!(ApplyClass::NextTurn > ApplyClass::NextUse);
         assert!(ApplyClass::NextUse > ApplyClass::Immediate);
         assert!(ApplyClass::Immediate > ApplyClass::Client);
         assert!(ApplyClass::Client > ApplyClass::Unused);
+    }
+
+    #[test]
+    fn blocking_images_applies_at_the_next_request_and_auto_resize_is_only_saved() {
+        let before = Settings::default();
+        let mut after = before.clone();
+        after.images.block_images = true;
+        let found = changes(&before, &after).unwrap();
+        assert_eq!(
+            paths(&found),
+            [("images.block_images", ApplyClass::NextUse)]
+        );
+        assert_eq!(activation(&found), "next_use");
+        assert!(restart_pending(&before, &after).unwrap().is_empty());
+
+        after.images.auto_resize = false;
+        let found = changes(&before, &after).unwrap();
+        assert_eq!(
+            paths(&found),
+            [
+                ("images.auto_resize", ApplyClass::Unused),
+                ("images.block_images", ApplyClass::NextUse),
+            ]
+        );
+        assert!(restart_pending(&before, &after).unwrap().is_empty());
     }
 
     #[test]
@@ -599,7 +691,7 @@ command = "/bin/true"
             paths(&found),
             [
                 ("system_prompt", ApplyClass::NextTurn),
-                ("thinking.models.\"qwen3.5\"", ApplyClass::Unused),
+                ("thinking.models.\"qwen3.5\"", ApplyClass::NextTurn),
             ]
         );
         assert_eq!(activation(&found), "next_turn");
@@ -853,7 +945,7 @@ command = "/bin/true"
             .unwrap();
         assert_eq!(
             paths(&changes(&after.settings, &moved.settings).unwrap()),
-            [("ui.autocomplete_max_visible", ApplyClass::Unused)]
+            [("ui.autocomplete_max_visible", ApplyClass::Client)]
         );
     }
 
@@ -871,6 +963,7 @@ command = "/bin/true"
             admission_open: true,
             operation: None,
             settings,
+            goals_paused_at_startup: 0,
         }
     }
 

@@ -633,8 +633,7 @@ pub(crate) mod linux {
             quote(&config.model_id),
             quote(runner.to_str().unwrap()),
         );
-        fs::write(&config.executable, wrapper).unwrap();
-        fs::set_permissions(&config.executable, Permissions::from_mode(0o700)).unwrap();
+        crate::test_support::write_executable(&config.executable, &wrapper);
     }
 
     /// An RTX 4090 with no compute process and 24,066 MiB free, as the

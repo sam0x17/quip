@@ -1,6 +1,6 @@
 use crate::vision::ImageTokenProfile;
-use quip_types::TokenUsage;
-pub use quip_types::TransientCause;
+pub use quip_types::{ItemTag, TransientCause};
+use quip_types::{ReasoningSeal, TimestampMs, TokenUsage};
 use std::fmt;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -18,6 +18,12 @@ pub enum ErrorKind {
     Protocol,
     LimitExceeded,
     Backend,
+    /// The account's quota, spend limit or plan usage is used up. Never retried
+    /// automatically; `resets_at` says when a plan limit ends, if known.
+    QuotaExhausted,
+    /// The provider or Quip declined the request on policy grounds, such as a
+    /// destination guard that refused to send a credential. Never retried.
+    Refused,
 }
 
 /// Transport and backend diagnostics are sanitized before entering this type.
@@ -35,6 +41,12 @@ pub struct ModelError {
     /// The numbers a backend's memory guard sent with a
     /// [`ErrorKind::MemoryAdmission`] refusal, when it sent any.
     pub memory: Option<MemoryRejection>,
+    /// When a [`ErrorKind::QuotaExhausted`] plan limit ends, in Unix
+    /// milliseconds, if the provider said.
+    pub resets_at: Option<TimestampMs>,
+    /// The provider's error type or code, scrubbed and at most 64 characters,
+    /// shown in parentheses after the message.
+    pub provider_code: Option<String>,
 }
 
 impl ModelError {
@@ -46,6 +58,8 @@ impl ModelError {
             transient: None,
             retry_after_ms: None,
             memory: None,
+            resets_at: None,
+            provider_code: None,
         }
     }
 
@@ -59,6 +73,18 @@ impl ModelError {
 
     pub fn is_transient(&self) -> bool {
         self.transient.is_some()
+    }
+
+    /// Whether a credential command (`apiKeyHelper`, the `ant` token or a
+    /// Codex `[auth]` command) failed, so nothing was sent. Another request
+    /// of the same turn would run it again and fail the same way (EP
+    /// §4.2.5).
+    pub fn is_credential_command_failure(&self) -> bool {
+        self.kind == ErrorKind::Authentication
+            && self
+                .provider_code
+                .as_deref()
+                .is_some_and(|code| quip_external_config::command::FAILURE_CODES.contains(&code))
     }
 }
 
@@ -217,6 +243,56 @@ pub enum FinishReason {
     Other(String),
 }
 
+/// One block of an assistant message, in the order the model produced it.
+#[derive(Clone, Debug, PartialEq)]
+pub enum AssistantPart {
+    /// Readable reasoning, with the seal its provider returned, if any.
+    Thinking {
+        text: String,
+        seal: Option<Box<ReasoningSeal>>,
+    },
+    /// Text, with what its Responses output item carried besides it.
+    Text {
+        text: String,
+        item: Option<Box<ItemTag>>,
+    },
+    /// A tool call, with what its Responses output item carried besides it.
+    ToolCall {
+        call: ToolCall,
+        item: Option<Box<ItemTag>>,
+    },
+}
+
+impl AssistantPart {
+    pub fn thinking(text: impl Into<String>) -> Self {
+        Self::Thinking {
+            text: text.into(),
+            seal: None,
+        }
+    }
+
+    /// Text without an item tag.
+    pub fn text(text: impl Into<String>) -> Self {
+        Self::Text {
+            text: text.into(),
+            item: None,
+        }
+    }
+
+    /// A tool call without an item tag.
+    pub fn tool_call(call: ToolCall) -> Self {
+        Self::ToolCall { call, item: None }
+    }
+}
+
+/// The kind of content block a [`ModelEvent::Boundary`] starts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlockKind {
+    Text,
+    Thinking,
+    ToolCall,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum ModelEvent {
     Text(String),
@@ -230,6 +306,12 @@ pub enum ModelEvent {
     Usage(TokenUsage),
     /// A provider finish signal; executable output still requires stream validation.
     Finish(FinishReason),
+    /// A new content block starts. Only a provider whose wire format has
+    /// separate blocks sends it; Chat Completions streams never do.
+    Boundary(BlockKind),
+    /// Seals the thinking block that started last. The payload is opaque and
+    /// is never shown.
+    Seal(Box<ReasoningSeal>),
 }
 
 /// Visible partial output cannot be dispatched as executable assistant tools.
@@ -257,6 +339,21 @@ pub struct AssistantResponse {
     pub tool_calls: Vec<ToolCall>,
     pub usage: TokenUsage,
     pub finish_reason: FinishReason,
+    /// The response's blocks in stream order, with any seals, from a provider
+    /// whose wire format has separate blocks. They hold the same text, thinking
+    /// and tool calls as the fields above, which stay filled: `text` is the
+    /// text parts concatenated and `thinking` the thinking parts, sealed or
+    /// not, concatenated, as their stream events were. Empty for Chat
+    /// Completions, whose message is its thinking, its text and then its tool
+    /// calls.
+    pub parts: Vec<AssistantPart>,
+    /// Set when the provider declined to continue and ended the turn
+    /// normally (Anthropic's `stop_reason: refusal`, finish
+    /// `ContentFilter`): the notice to show, such as "Claude declined to
+    /// continue (cyber)". A terminal turn, not an error (EP §9.1), whose
+    /// `tool_calls` and parts hold no tool call. Chat Completions never
+    /// sets it.
+    pub refusal: Option<String>,
 }
 
 /// Accuracy of the configured matching tokenizer endpoint's prompt contract.
@@ -269,6 +366,9 @@ pub enum TokenCountExactness {
     /// each image added the profile's vision-token estimate for its header
     /// dimensions. The image share has not been confirmed by a backend.
     BackendTextAndToolsWithEstimatedImages,
+    /// A hosted provider's own counting endpoint counted the whole request,
+    /// images included, such as Anthropic's `count_tokens`.
+    ProviderCounted,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

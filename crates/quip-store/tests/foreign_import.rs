@@ -160,6 +160,7 @@ fn history(turns: usize) -> Vec<PreparedForeignNode> {
                         call_id: call.clone(),
                         name: "bash".into(),
                         arguments: json!({"command": "echo synthetic"}),
+                        item: None,
                     },
                 ],
                 tool_call_id: None,
@@ -462,7 +463,7 @@ fn the_ledger_is_append_only() {
     assert!(
         connection
             .execute(
-                "INSERT INTO foreign_import_sources VALUES ('s2', 'pi', 'x', 'y', 'z', 0, 1)",
+                "INSERT INTO foreign_import_sources VALUES ('s2', 'other', 'x', 'y', 'z', 0, 1)",
                 [],
             )
             .is_err()
@@ -827,12 +828,25 @@ fn reseal(text: &str) -> String {
 
 /// The import transaction at its maximum, [`quip_store::MAX_FOREIGN_NODES`]
 /// nodes, must commit in under 2 s: an import holds the journal, and every
-/// chat waits for it. An optimized build checks that target:
-/// `cargo test --release -p quip-store --test foreign_import a_maximum`.
+/// chat waits for it. An optimized build checks that target in wall time,
+/// which is how long the journal is held, including the commit's wait for
+/// the disk: `cargo test --release -p quip-store --test foreign_import
+/// a_maximum`, run by hand on an otherwise idle machine. It has little room
+/// to spare: at load averages of 19 to 30 on an Apple M5 Max, the optimized
+/// import used 1.24 to 1.99 s of CPU time, and its wall time reached 8.4 s.
+///
 /// Unoptimized builds, which CI runs, commit a tenth of the maximum and
 /// must stay within the same rate allowing for an unoptimized SQLite
-/// ([`DEBUG_SLOWDOWN`]), so a slower transaction fails there too. The best
-/// of three runs counts, so a moment of load on the machine does not.
+/// ([`DEBUG_SLOWDOWN`]), so a slower transaction fails there too. That limit
+/// applies to the CPU time of the thread that runs the import, which does
+/// all of its work. Wall time also counts waiting for a core and for the
+/// disk, which grows with the machine's load rather than with the
+/// transaction: at a load average near 50, the same unoptimized import took
+/// from 0.6 to 3 s while its CPU time stayed between 0.51 and 0.55 s.
+///
+/// Either way the best of three runs counts, since a moment of load
+/// lengthens the wall time and a slower core uses more CPU time for the
+/// same work.
 #[test]
 fn a_maximum_import_commits_in_one_short_transaction() {
     const DEBUG_SLOWDOWN: u32 = 8;
@@ -855,20 +869,32 @@ fn a_maximum_import_commits_in_one_short_transaction() {
         let count = prepared.entries.len();
         assert!(count > nodes - 3 && count <= nodes);
         let started = std::time::Instant::now();
+        let cpu_started = thread_cpu_time();
         let outcome = journal
             .store
             .import_foreign(&request(), prepared, 2_000)
             .unwrap();
+        let work = thread_cpu_time() - cpu_started;
         let elapsed = started.elapsed();
-        eprintln!("committed {count} imported nodes in {elapsed:?}");
+        eprintln!("committed {count} imported nodes in {work:?} of CPU time, {elapsed:?} in all");
         assert_eq!(outcome.revision.entry_count, count as u64);
-        best = best.min(elapsed);
+        best = best.min(if optimized { elapsed } else { work });
         if best < limit {
             break;
         }
     }
+    let clock = if optimized { "" } else { " of CPU time" };
     assert!(
         best < limit,
-        "the import transaction took {best:?}, over {limit:?}"
+        "the import transaction took {best:?}{clock}, over {limit:?}"
     );
+}
+
+/// The CPU time the calling thread has used.
+fn thread_cpu_time() -> std::time::Duration {
+    let time = rustix::time::clock_gettime(rustix::time::ClockId::ThreadCPUTime);
+    std::time::Duration::new(
+        u64::try_from(time.tv_sec).unwrap(),
+        u32::try_from(time.tv_nsec).unwrap(),
+    )
 }

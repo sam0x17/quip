@@ -1,4 +1,4 @@
-//! `quip session import`: Quip exports and Pi sessions, and with `--from`
+//! `quip session import`: Quip exports and version 3 sessions, and with `--from`
 //! (or a file that is one) Claude Code sessions and Codex rollouts.
 
 use crate::{
@@ -45,11 +45,11 @@ found, 8 no daemon is running.";
 
 #[derive(Args, Clone, Debug, PartialEq)]
 pub struct ImportArgs {
-    /// A Quip JSONL export, a Pi v3 session, a Claude Code session or a
+    /// A Quip JSONL export, a version 3 session, a Claude Code session or a
     /// Codex rollout (`.jsonl` or `.jsonl.zst`).
     pub path: Option<PathBuf>,
     /// Directory the chat runs in. Defaults to the recorded directory when it
-    /// exists here (Quip and Pi) or is this one (Claude Code and Codex),
+    /// exists here (Quip and version 3 sessions) or is this one (Claude Code and Codex),
     /// otherwise the current directory.
     #[arg(long, conflicts_with = "use_recorded_cwd")]
     pub cwd: Option<PathBuf>,
@@ -153,7 +153,11 @@ pub async fn run(paths: &RuntimePaths, args: ImportArgs) -> Result<(), Box<dyn E
                 let receipt =
                     quip_runtime::import_session(&mut client, paths, path, args.cwd.as_deref())
                         .await?;
-                println!("{}", serde_json::to_string_pretty(&receipt)?);
+                // The receipt names the format as clients show it, not by its
+                // wire name.
+                let mut shown = serde_json::to_value(&receipt)?;
+                shown["format"] = receipt.format.name().into();
+                println!("{}", serde_json::to_string_pretty(&shown)?);
                 return Ok(());
             }
         },

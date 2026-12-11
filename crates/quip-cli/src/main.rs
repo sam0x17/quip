@@ -33,6 +33,7 @@ mod migration_cli;
 mod model_cli;
 mod print;
 mod probe_cli;
+mod provider_cli;
 mod release_update;
 mod session_env_cli;
 mod settings_cli;
@@ -65,9 +66,10 @@ struct Arguments {
     /// Override the global configuration directory.
     #[arg(long, global = true)]
     config_dir: Option<PathBuf>,
-    /// Choose how chat uses the terminal screen.
-    #[arg(long, global = true, value_enum, default_value = "fullscreen")]
-    tui_mode: TuiMode,
+    /// Choose how chat uses the terminal screen. Without it, chat uses the
+    /// saved ui.tui_mode setting, which defaults to fullscreen.
+    #[arg(long, global = true, value_enum)]
+    tui_mode: Option<TuiMode>,
     /// Initial prompt and any @file attachments. Quote paths or prompts containing spaces.
     #[arg(value_name = "PROMPT_OR_@FILE")]
     prompt: Vec<String>,
@@ -89,7 +91,7 @@ struct Arguments {
     /// Attach to this session (alias for `resume ID`).
     #[arg(long, conflicts_with_all = ["resume", "continue_last"])]
     session: Option<SessionId>,
-    /// Export a Quip or Pi session file to HTML and exit.
+    /// Export a Quip or version 3 session file to HTML and exit.
     #[arg(
         long,
         num_args = 1..=2,
@@ -136,7 +138,7 @@ impl From<ExportFormat> for SessionExportFormat {
     }
 }
 
-/// Pi's rule: a `.jsonl` destination selects JSONL, and anything else is HTML.
+/// A `.jsonl` destination selects JSONL, and anything else is HTML.
 /// An explicit format wins; without a path the file is named after the chat.
 fn export_destination(
     id: SessionId,
@@ -254,7 +256,7 @@ enum Action {
     },
     /// Check for updates and switch the installed CLI and daemon together.
     Update(update_cli::UpdateArgs),
-    /// Inspect qwen-pi sources before migration.
+    /// Inspect the chats and settings of your previous setup before migration.
     Migration {
         #[command(subcommand)]
         command: migration_cli::MigrationAction,
@@ -266,6 +268,11 @@ enum Action {
     },
     /// Show the running daemon and its durable event cursor.
     Status,
+    /// Inspect the external model providers: Claude Code's configuration as Quip uses it.
+    Provider {
+        #[command(subcommand)]
+        command: provider_cli::ProviderAction,
+    },
     /// Check local configuration, service status, and startup prerequisites.
     Doctor {
         /// Print the diagnostic report as JSON.
@@ -466,7 +473,7 @@ enum SessionAction {
     /// with `--to` as a new Claude Code session or Codex thread.
     #[command(after_long_help = export_cli::AFTER_HELP)]
     Export(export_cli::ExportArgs),
-    /// Create a new chat from a Quip JSONL export, a Pi v3 session file, or
+    /// Create a new chat from a Quip JSONL export, a version 3 session file, or
     /// a Claude Code session or Codex rollout (`--from`).
     #[command(after_long_help = import_cli::AFTER_HELP)]
     Import(import_cli::ImportArgs),
@@ -501,7 +508,7 @@ fn main() {
         if error.is::<doctor_cli::ChecksFailed>() {
             std::process::exit(1);
         }
-        // Pi's diagnostics are printed as they are, without the `quip:` prefix.
+        // Argument diagnostics are printed as they are, without the `quip:` prefix.
         if let Some(diagnostics) = error.downcast_ref::<diagnostics::CliDiagnostics>() {
             diagnostics.print();
             std::process::exit(exit::code_for(error.as_ref()).code());
@@ -565,19 +572,25 @@ fn launch() -> Result<(), Box<dyn std::error::Error>> {
     ) {
         export_cli::capture_local_offset();
     }
-    tokio::runtime::Builder::new_multi_thread()
+    let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
-        .build()?
-        .block_on(run(arguments))
+        .build()?;
+    let result = runtime.block_on(run(arguments));
+    // A credential command still running, such as a hung `apiKeyHelper`
+    // whose request was dropped, holds a thread of the blocking pool, and
+    // dropping the runtime waits for it: stop it first.
+    quip_runtime::providers::stop_credential_commands();
+    drop(runtime);
+    result
 }
 
 async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
-    // A chat needs the directory it starts in. Pi checks it before it reads
-    // any flag.
+    // A chat needs the directory it starts in. It is checked before any flag
+    // is read.
     if arguments.export.is_none() && matches!(chat_target(&arguments), Ok(Some(_))) {
         process_cwd()?;
     }
-    // Argument diagnostics come first, as in Pi: an invalid --thinking level
+    // Argument diagnostics come first: an invalid --thinking level
     // is a warning and is ignored.
     let chat_flags = arguments.chat_flags();
     let (setup, flag_diagnostics) = chat_flags.setup();
@@ -586,14 +599,14 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
         if arguments.command.is_some() || !arguments.prompt.is_empty() {
             return Err("--export takes a session file and an optional output path only".into());
         }
-        // Pi expands `~` and `file://` in both paths and prints the output as given.
+        // `~` and `file://` expand in both paths, and the output prints as given.
         let normalize = |path: &PathBuf| {
             path.to_str()
                 .map_or_else(|| path.clone(), quip_runtime::normalize_path)
         };
         let input = normalize(&export[0]);
         let output = offline_export_destination(&input, export.get(1).map(normalize));
-        // Pi's wording and exit status for `--export`.
+        // The upstream wording and exit status for `--export`.
         match tokio::task::spawn_blocking(move || {
             quip_runtime::render_session_file(&input, &output)
         })
@@ -638,8 +651,8 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
             )?
         }
     };
-    // Pi lists the models before it reads piped input or opens a chat, and
-    // exits 0 even when a model flag is wrong.
+    // The models are listed before piped input is read or a chat opens, and
+    // the command exits 0 even when a model flag is wrong.
     if let (Some(_), Some(search)) = (&chat, &chat_flags.list_models) {
         let print_mode = arguments.print || arguments.json;
         list_models::run(&paths, &setup, search.as_deref(), print_mode).await;
@@ -656,7 +669,7 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
             arguments.prompt,
             arguments.print,
             arguments.json,
-            arguments.tui_mode.into(),
+            arguments.tui_mode.map(Into::into),
             arguments.updated_from.is_some(),
         )
         .await;
@@ -689,6 +702,7 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
                 return Err(probe_cli::ProbeExit(probed).into());
             }
         }
+        Action::Provider { command } => provider_cli::run(&paths, command).await?,
         Action::Setup(args) => setup_cli::run(paths, args).await?,
         Action::Probe(args) => probe_cli::run(&paths, &args).await?,
         Action::Settings { command } => settings_cli::run(paths, command).await?,
@@ -772,6 +786,7 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
                 | Action::Restart { .. }
                 | Action::Engine { .. }
                 | Action::Doctor { .. }
+                | Action::Provider { .. }
                 | Action::Setup(_)
                 | Action::Probe(_)
                 | Action::Settings { .. }
@@ -835,7 +850,7 @@ async fn capacity_line(paths: &RuntimePaths, client: &mut Client) -> Option<Stri
 }
 
 /// This process's working directory. When it was removed, the error is
-/// Pi's, which `main` prints in red before exiting 1.
+/// the upstream one, which `main` prints in red before exiting 1.
 fn process_cwd() -> Result<PathBuf, Box<dyn std::error::Error>> {
     std::env::current_dir().map_err(|error| -> Box<dyn std::error::Error> {
         if error.kind() == std::io::ErrorKind::NotFound {
@@ -891,19 +906,19 @@ async fn run_chat(
     arguments: Vec<String>,
     print_requested: bool,
     json: bool,
-    terminal_mode: quip_tui::TerminalMode,
+    terminal_mode: Option<quip_tui::TerminalMode>,
     updated: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let stdin_is_terminal = std::io::stdin().is_terminal();
     let print_mode =
         print_requested || json || !stdin_is_terminal || !std::io::stdout().is_terminal();
     // The model flags resolve before any file, piped input or chat is read,
-    // so a bad --model stops with Pi's error before the terminal changes.
+    // so a bad --model stops with its error before the terminal changes.
     let chat_setup = match prepare_chat_setup(&paths, setup).await {
         Ok(prepared) => prepared,
         Err(error) => {
-            // Pi stops at a resumed chat's missing stored directory before
-            // it resolves the model flags.
+            // A resumed chat's missing stored directory stops the launch before
+            // the model flags resolve.
             if print_mode && let ChatTarget::Resume(Some(session_id)) = target {
                 print::check_stored_directory(&paths, session_id).await?;
             }
@@ -1009,7 +1024,7 @@ async fn run_chat(
     Ok(())
 }
 
-/// A launch the chat refused prints Pi's red error and exits 1.
+/// A launch the chat refused prints a red error and exits 1.
 fn chat_error(error: quip_tui::TuiError) -> Box<dyn std::error::Error> {
     match error {
         quip_tui::TuiError::Failure(message) => Box::new(diagnostics::Failure::new(message)),
@@ -1021,17 +1036,28 @@ fn chat_error(error: quip_tui::TuiError) -> Box<dyn std::error::Error> {
 const CATALOG_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Resolves `--provider`, `--model` and `--thinking` once for the process,
-/// as Pi does before it opens a session. Only a named model needs the
-/// daemon's catalog. Errors print as Pi prints them and exit 1.
+/// before a session opens. Only a named model needs the
+/// daemon's catalog. Errors print in red and exit 1.
 async fn prepare_chat_setup(
     paths: &RuntimePaths,
     setup: &ChatSetup,
 ) -> Result<PreparedSetup, Box<dyn std::error::Error>> {
     let (prepared, diagnostics) = if setup.needs_catalog() {
         let mut client = exit::connect(paths).await?;
-        tokio::time::timeout(CATALOG_TIMEOUT, chat_setup::prepare(&mut client, setup))
+        let catalog = tokio::time::timeout(CATALOG_TIMEOUT, chat_setup::catalog(&mut client))
             .await
-            .map_err(|_| "the daemon did not list its models in time")??
+            .map_err(|_| "the daemon did not list its models in time")??;
+        // A new chat here resolves Claude and Codex with this environment,
+        // so the flags see the rows it will list (EP §6.1).
+        let claude = provider_cli::flags_claude(paths);
+        let models = provider_cli::with_claude(catalog, claude.as_ref());
+        let codex = provider_cli::flags_codex(paths);
+        let models = provider_cli::with_codex(models, codex.as_ref());
+        let setup = ChatSetup {
+            models: provider_cli::resolve_aliases(&setup.models, claude.as_ref()),
+            ..setup.clone()
+        };
+        chat_setup::resolve(&setup, &models)
     } else {
         chat_setup::resolve(setup, &[])
     };
@@ -1434,7 +1460,7 @@ mod tests {
     }
 
     #[test]
-    fn a_refused_chat_launch_prints_as_a_pi_failure_and_exits_one() {
+    fn a_refused_chat_launch_prints_as_a_startup_failure_and_exits_one() {
         let message =
             "Error: wait for the current response to finish before changing the session tree";
         let error = chat_error(quip_tui::TuiError::Failure(message.into()));
@@ -1455,7 +1481,7 @@ mod tests {
     }
 
     #[test]
-    fn export_destinations_follow_pi_extension_rules() {
+    fn export_destinations_follow_the_extension_rules() {
         let id = SessionId::new();
         assert_eq!(
             export_destination(id, None, None),
@@ -1704,7 +1730,11 @@ mod tests {
         }
         assert!(Arguments::try_parse_from(["quip", "--resume", "--continue"]).is_err());
         let regular = Arguments::try_parse_from(["quip", "resume", "--tui-mode=regular"]).unwrap();
-        assert_eq!(regular.tui_mode, TuiMode::Regular);
+        assert_eq!(regular.tui_mode, Some(TuiMode::Regular));
+        // Without the flag, the terminal reads `[ui].tui_mode`; the flag is
+        // never saved.
+        let saved = Arguments::try_parse_from(["quip", "resume"]).unwrap();
+        assert_eq!(saved.tui_mode, None);
         assert_eq!(
             chat_target(&regular).unwrap(),
             Some(ChatTarget::Resume(None))

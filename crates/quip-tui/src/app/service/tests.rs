@@ -21,7 +21,7 @@ fn screen(app: &mut App, width: u16, height: u16) -> String {
 }
 
 #[test]
-fn pi_service_commands_explain_local_replacements() {
+fn upstream_service_commands_explain_local_replacements() {
     let (tx, _rx) = mpsc::channel(4);
     let mut app = attached();
     for (command, expected) in [
@@ -30,8 +30,11 @@ fn pi_service_commands_explain_local_replacements() {
             "Use /export to save this chat as a self-contained HTML page",
         ),
         ("/bug", "https://github.com/sam0x17/quip/issues"),
-        ("/login", "there is no provider login"),
-        ("/logout", "remove [execution.auth]"),
+        (
+            "/logout",
+            "No stored credentials to remove. Quip doesn't hold provider logins. Sign out in \
+             Claude Code (`claude auth logout`)",
+        ),
     ] {
         app.command(command, &tx);
         assert!(app.status.is_empty(), "{command}: {}", app.status);
@@ -39,7 +42,7 @@ fn pi_service_commands_explain_local_replacements() {
         assert!(text.contains(expected), "{command}: {text}");
         assert!(!text.contains("unavailable in this build"), "{command}");
     }
-    app.command("/pi-settings", &tx);
+    app.command("/settings", &tx);
     assert_eq!(app.status, "Global settings are unavailable.");
 }
 

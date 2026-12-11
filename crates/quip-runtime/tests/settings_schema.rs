@@ -8,8 +8,8 @@ use quip_runtime::{
     SettingsSnapshot, SettingsStore,
 };
 use quip_types::{
-    CommandId, ContextPreferences, DaemonIdentity, DoubleEscapeAction, QuietStartup,
-    ReasoningLevel, TreeFilterMode, TuiMode,
+    CommandId, ContextPreferences, DaemonIdentity, DoubleEscapeAction, QuietStartup, ThinkingLevel,
+    TreeFilterMode, TuiMode,
 };
 use std::{fs, os::unix::fs::DirBuilderExt, path::Path};
 
@@ -44,7 +44,7 @@ fn schema_one_documents_load_with_and_without_the_preference_tables() {
     assert!(!settings.context.auto_compaction);
     assert_eq!(settings.context.reserve_tokens, Some(32_768));
     assert_eq!(settings.context.keep_recent_tokens, None);
-    assert_eq!(settings.thinking.default, Some(ReasoningLevel::Xhigh));
+    assert_eq!(settings.thinking.default, Some(ThinkingLevel::Xhigh));
     assert_eq!(
         settings.thinking.models.get("qwen3.5").map(String::as_str),
         Some("medium")
@@ -70,6 +70,19 @@ fn schema_one_documents_load_with_and_without_the_preference_tables() {
         assert_eq!(
             Settings::from_toml(&document).unwrap().ui.quiet_startup,
             expected
+        );
+    }
+
+    // The saved default takes the levels that Quip's models lack, too.
+    for level in ["minimal", "medium", "max"] {
+        let document = format!("{COMMENTED}\n[thinking]\ndefault = \"{level}\"\n");
+        let settings = Settings::from_toml(&document).unwrap();
+        assert_eq!(settings.thinking.default, ThinkingLevel::parse(level));
+        assert!(
+            settings
+                .to_toml()
+                .unwrap()
+                .contains(&format!("default = \"{level}\""))
         );
     }
 
@@ -153,7 +166,7 @@ fn typed_updates_write_only_changed_preference_leaves_and_keep_comments() {
     // A commented value returned to its default loses only its key.
     let commented = changed.toml.replace(
         "tui_mode = \"regular\"",
-        "# Regular scrollback for this terminal.\ntui_mode = \"regular\" # Pi's name",
+        "# Regular scrollback for this terminal.\ntui_mode = \"regular\" # Upstream name",
     );
     let commented = store.update_document(&changed.stamp, &commented).unwrap();
     let mut settings = commented.settings.clone();
@@ -165,7 +178,7 @@ fn typed_updates_write_only_changed_preference_leaves_and_keep_comments() {
             .toml
             .contains("# Regular scrollback for this terminal.")
     );
-    assert!(restored.toml.contains("# Pi's name"));
+    assert!(restored.toml.contains("# Upstream name"));
     assert!(restored.toml.contains("keep_recent_tokens = 4096"));
     assert!(restored.settings.ui.is_default());
 }

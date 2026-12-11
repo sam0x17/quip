@@ -37,13 +37,22 @@ fn fixture_command(prepared: &PreparedOmlx) -> Command {
     command
 }
 
+/// Written by a mock server whose port was taken before it could listen.
+const PORT_TAKEN: &str = "port-taken";
+
 pub(crate) async fn start_mock(base: &Path) -> Result<OmlxEngine, OmlxError> {
-    // Other parallel tests can claim the ephemeral port after we release it.
+    // Other parallel tests can claim the ephemeral port after we release it:
+    // before the engine checks it, or, as the mock server reports, after the
+    // check and before the server listens, when it exits like a crash. An
+    // outgoing connection's local port is one such claim.
     for _ in 0..5 {
         let prepared = prepared(base, spare_port());
         let command = fixture_command(&prepared);
         match OmlxEngine::start(&prepared, command, Duration::from_secs(5)).await {
             Err(OmlxError::AddressInUse) => continue,
+            Err(OmlxError::StartupExit) if fs::remove_file(base.join(PORT_TAKEN)).is_ok() => {
+                continue;
+            }
             result => return result,
         }
     }
@@ -75,6 +84,34 @@ pub(crate) fn mock_python(directory: &Path) -> std::path::PathBuf {
     python
 }
 
+/// The route of the request on `stream`, whether it carries `api_key` and
+/// its body, or `None` if the connection fails or closes before its request
+/// line or its body ends.
+fn read_request(stream: &std::net::TcpStream, api_key: &str) -> Option<(String, bool, Vec<u8>)> {
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    reader.read_line(&mut line).ok()?;
+    let route = line.split_ascii_whitespace().nth(1)?.to_owned();
+    let mut authenticated = false;
+    let mut length = 0;
+    loop {
+        line.clear();
+        if reader.read_line(&mut line).ok()? == 0 || line == "\r\n" {
+            break;
+        }
+        if let Some((key, value)) = line.trim().split_once(':') {
+            authenticated |= key.eq_ignore_ascii_case("authorization")
+                && value.trim() == format!("Bearer {api_key}");
+            if key.eq_ignore_ascii_case("content-length") {
+                length = value.trim().parse().ok()?;
+            }
+        }
+    }
+    let mut body = vec![0; length];
+    std::io::Read::read_exact(&mut reader, &mut body).ok()?;
+    Some((route, authenticated, body))
+}
+
 #[test]
 #[ignore = "invoked as the managed child by lifecycle tests"]
 fn mock_server() {
@@ -93,7 +130,14 @@ fn mock_server() {
             std::process::exit(1);
         }
     }
-    let listen = TcpListener::bind((Ipv4Addr::LOCALHOST, port.parse::<u16>().unwrap())).unwrap();
+    let listen = match TcpListener::bind((Ipv4Addr::LOCALHOST, port.parse::<u16>().unwrap())) {
+        Ok(listen) => listen,
+        Err(error) if error.kind() == io::ErrorKind::AddrInUse => {
+            fs::write(PORT_TAKEN, &port).unwrap();
+            return;
+        }
+        Err(error) => panic!("mock server could not listen: {error}"),
+    };
     // A staged generation names its key and aliases. Without one, the
     // fixture's prepared launch uses the fixture key and two aliases.
     let staged = |name: &str| {
@@ -116,34 +160,19 @@ fn mock_server() {
                 .collect()
         },
     );
+    // A connection that fails or closes before its request line, such as a
+    // status check that timed out or another test's probe of a port it once
+    // held, is skipped: exiting would read as a crashed engine.
     for stream in listen.incoming() {
-        let mut stream = stream.unwrap();
-        let mut reader = BufReader::new(&stream);
-        let mut line = String::new();
-        reader.read_line(&mut line).unwrap();
-        let route = line.split_ascii_whitespace().nth(1).unwrap().to_owned();
-        let mut authenticated = false;
-        let mut length = 0;
-        loop {
-            line.clear();
-            if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
-                break;
-            }
-            authenticated |= line.trim().split_once(':').is_some_and(|(key, value)| {
-                key.eq_ignore_ascii_case("authorization")
-                    && value.trim() == format!("Bearer {api_key}")
-            });
-            if let Some((key, value)) = line.trim().split_once(':')
-                && key.eq_ignore_ascii_case("content-length")
-            {
-                length = value.trim().parse().unwrap();
-            }
-        }
+        let Ok(mut stream) = stream else {
+            continue;
+        };
+        let Some((route, authenticated, body)) = read_request(&stream, &api_key) else {
+            continue;
+        };
         // Inference goes to the test's model server named in the Python
         // directory's `upstream` file.
         if authenticated && matches!(route.as_str(), "/v1/chat/completions" | "/v1/tokenize") {
-            let mut body = vec![0; length];
-            std::io::Read::read_exact(&mut reader, &mut body).unwrap();
             let upstream = std::env::var("QUIP_OMLX_TEST_DIR")
                 .ok()
                 .and_then(|dir| fs::read_to_string(Path::new(&dir).join("upstream")).ok());

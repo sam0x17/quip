@@ -456,7 +456,8 @@ impl EngineRoutes {
                 cap.min(generation.capacity.capacity.limit)
             });
         Some(InferenceRoute {
-            provider,
+            estimator: None,
+            provider: provider.into(),
             permit: route.permit,
             gate: Some(Arc::new(HealthGate {
                 gate: route.gate,
@@ -466,6 +467,9 @@ impl EngineRoutes {
             reasoning: None,
             context_tokens: Some(generation.capacity.choices.effective(requested).min(limit)),
             context_limit: Some(limit),
+            model: None,
+            policy: None,
+            larger_policies: Vec::new(),
             revoked: generation.revoked.clone(),
             assignment: Box::new((route.assignment, run)),
         })

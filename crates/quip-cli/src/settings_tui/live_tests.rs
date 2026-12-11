@@ -389,7 +389,7 @@ async fn combined_saves_name_what_applied_and_what_waits() {
         (
             |draft| {
                 draft.model_alias = Some("qwen4-standard".into());
-                draft.appearance.hide_thinking = false;
+                draft.appearance.expand_tool_output = true;
             },
             Err(Unapplied::Busy),
             "Agent permissions and appearance applied. The model change was not applied because the daemon is busy. Retry Save and apply after the current work finishes.",
@@ -418,7 +418,7 @@ async fn combined_saves_name_what_applied_and_what_waits() {
         (
             |draft| {
                 draft.model_alias = Some("qwen4-standard".into());
-                draft.appearance.hide_thinking = false;
+                draft.appearance.expand_tool_output = true;
                 draft.auto_update = false;
             },
             Ok(Rest::ForegroundRestart),
@@ -475,7 +475,7 @@ async fn live_saves_say_when_the_permissions_apply() {
             AgentPermissions::RESEARCH,
             |draft| {
                 draft.agents.permissions = AgentPermissions::FULL;
-                draft.appearance.hide_thinking = false;
+                draft.appearance.expand_tool_output = true;
             },
             "Settings saved. Agent permissions apply at the next tool call, including in running chats.",
         ),
@@ -503,13 +503,13 @@ async fn live_saves_say_when_the_permissions_apply() {
         ),
         (
             AgentPermissions::FULL,
-            |draft| draft.appearance.hide_thinking = false,
+            |draft| draft.appearance.expand_tool_output = true,
             "Appearance saved.",
         ),
         (
             AgentPermissions::FULL,
             |draft| {
-                draft.appearance.hide_thinking = false;
+                draft.appearance.expand_tool_output = true;
                 draft.auto_update = false;
             },
             "Settings saved.",

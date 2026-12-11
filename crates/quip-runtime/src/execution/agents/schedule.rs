@@ -777,11 +777,12 @@ fn reply_text(blobs: &BlobStore, node: NodeId, message: &Message) -> FinalReply 
     let mut first = true;
     for block in &message.content {
         let (part, length) = match block {
-            ContentBlock::Text { text } => (text.clone(), text.len() as u64),
+            ContentBlock::Text { text, .. } => (text.clone(), text.len() as u64),
             ContentBlock::TextBlob {
                 source,
                 preview,
                 kind: TextBlobKind::Text,
+                ..
             } => {
                 let wanted = usize::try_from(source.byte_length)
                     .unwrap_or(usize::MAX)
@@ -1110,7 +1111,7 @@ fn message_text(message: &Message) -> String {
         .content
         .iter()
         .filter_map(|block| match block {
-            ContentBlock::Text { text } => Some(text.as_str()),
+            ContentBlock::Text { text, .. } => Some(text.as_str()),
             ContentBlock::TextBlob {
                 preview,
                 kind: TextBlobKind::Text,

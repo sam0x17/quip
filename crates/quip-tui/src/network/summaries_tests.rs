@@ -42,6 +42,7 @@ fn nodes(branch: &Branch, calls: &[&str], results: &[&str]) -> Vec<ConversationN
             call_id: (*call_id).into(),
             name: "bash".into(),
             arguments: serde_json::json!({"command": "true"}),
+            item: None,
         })
         .collect();
     let mut nodes = vec![node(Message {

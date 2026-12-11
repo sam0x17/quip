@@ -1,10 +1,10 @@
-//! The fullscreen transcript viewport, after Pi 1.8.0's `ScrollView` with
+//! The fullscreen transcript viewport, after the upstream 1.8.0 `ScrollView` with
 //! `follow: "end"`.
 //!
 //! The first visible row is the primary state, so rows that arrive between a
 //! key and the next frame never shift a scrolled view or shorten a page.
 //! Following is a separate flag: a search reveal on the last page holds the
-//! view still and stops following until the view next moves, as Pi's
+//! view still and stops following until the view next moves, as the upstream
 //! `scrollTo(row, { disableFollow: true })` does.
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -13,7 +13,7 @@ pub(super) struct Scroll {
     rows: usize,
     height: usize,
     following: bool,
-    /// Pi's `followSuppressedAtEnd`: on the last page without following.
+    /// The upstream `followSuppressedAtEnd`: on the last page without following.
     suppressed: bool,
 }
 
@@ -50,7 +50,7 @@ impl Scroll {
         self.rows.saturating_sub(self.height)
     }
 
-    /// Pi's `updateLayout`: settle the top row for a frame that shows
+    /// The upstream `updateLayout`: settle the top row for a frame that shows
     /// `height` of `rows` document rows.
     pub fn layout(&mut self, rows: usize, height: usize) {
         self.rows = rows;
@@ -69,7 +69,7 @@ impl Scroll {
         }
     }
 
-    /// Pi's `scrollTo`. Landing on the last page follows output unless
+    /// The upstream `scrollTo`. Landing on the last page follows output unless
     /// `disable_follow` is set.
     pub fn scroll_to(&mut self, top: usize, disable_follow: bool) {
         let end = self.end();
@@ -78,7 +78,7 @@ impl Scroll {
         self.following = !self.suppressed && self.top == end;
     }
 
-    /// Pi's `scrollBy`: negative deltas move up. Reaching the last page
+    /// The upstream `scrollBy`: negative deltas move up. Reaching the last page
     /// resumes following.
     pub fn scroll_by(&mut self, delta: isize) {
         if delta == 0 {
@@ -91,14 +91,14 @@ impl Scroll {
         self.suppressed = false;
     }
 
-    /// Pi's `scrollToStart`.
+    /// The upstream `scrollToStart`.
     pub fn scroll_to_start(&mut self) {
         self.top = 0;
         self.following = self.rows <= self.height;
         self.suppressed = false;
     }
 
-    /// Pi's `scrollToEnd`: follow output again.
+    /// The upstream `scrollToEnd`: follow output again.
     pub fn scroll_to_end(&mut self) {
         self.top = self.end();
         self.following = true;

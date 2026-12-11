@@ -1,6 +1,6 @@
 //! `--provider`, `--model` and `--thinking` against a scripted daemon: the
 //! flags resolve once before a chat opens, the selected chat gets one model
-//! change before its turn, and a bad flag stops with Pi's text and exit 1.
+//! change before its turn, and a bad flag stops with the upstream text and exit 1.
 
 use super::*;
 use crate::pty::{drain, terminal};
@@ -22,7 +22,7 @@ fn model(provider: &str, id: &str, levels: &[ReasoningLevel]) -> ChatModel {
     }
 }
 
-fn catalog() -> Vec<ChatModel> {
+pub(super) fn catalog() -> Vec<ChatModel> {
     vec![
         model("oMLX", "qwen4-abliterated", &QWEN),
         model("oMLX", "qwen4-standard", &QWEN),
@@ -30,7 +30,10 @@ fn catalog() -> Vec<ChatModel> {
     ]
 }
 
-fn chat_models(session_id: SessionId, preferences: ChatModelPreferences) -> ChatModelState {
+pub(super) fn chat_models(
+    session_id: SessionId,
+    preferences: ChatModelPreferences,
+) -> ChatModelState {
     ChatModelState {
         session_id,
         display: DisplayProfile {
@@ -41,6 +44,7 @@ fn chat_models(session_id: SessionId, preferences: ChatModelPreferences) -> Chat
             thinking: "high".into(),
             context_tokens: 65_536,
             automatic_compaction: true,
+            context_policy: None,
         },
         preferences,
         models: catalog(),
@@ -50,12 +54,15 @@ fn chat_models(session_id: SessionId, preferences: ChatModelPreferences) -> Chat
         context_hint: String::new(),
         context_conservative: false,
         default_thinking: Some(ReasoningLevel::High),
+        thinking_default: Some("high".into()),
+        switch_thinking: Default::default(),
+        providers: Vec::new(),
     }
 }
 
 /// Answers the catalog request, which comes on its own connection before
 /// any chat is selected.
-fn serve_catalog(listener: &UnixListener) {
+pub(super) fn serve_catalog(listener: &UnixListener) {
     let mut stream = accept(listener);
     let request = read(&mut stream);
     assert!(matches!(request.action, ClientAction::ListChatModels));
@@ -106,7 +113,7 @@ fn expect_change(fixture: &Fixture, stream: &mut BufReader<UnixStream>, expected
 }
 
 /// Starts the turn and completes it with `done`.
-fn complete_turn(fixture: &Fixture, mut stream: BufReader<UnixStream>) {
+pub(super) fn complete_turn(fixture: &Fixture, mut stream: BufReader<UnixStream>) {
     fixture.branch(&mut stream);
     let (mut stream, run, request) = fixture.turn(stream, Message::text(Role::User, "test input"));
     let ClientAction::StartTurn(command) = &request.action else {
@@ -203,7 +210,7 @@ fn a_thinking_flag_alone_reads_no_catalog_and_clamps_to_the_chats_model() {
 }
 
 #[test]
-fn an_unknown_model_stops_with_pi_text_before_a_prompt_is_needed_or_a_chat_opens() {
+fn an_unknown_model_stops_with_upstream_text_before_a_prompt_is_needed_or_a_chat_opens() {
     let fixture = Fixture::new();
     let mut command = fixture.base_command();
     command.args(["--print", "--thinking", "bogus", "--model", "nosuch"]);
@@ -272,8 +279,8 @@ fn a_provider_without_a_model_is_refused_without_a_daemon() {
     assert!(!state.exists() && !config.exists());
 }
 
-/// Pi checks a resumed chat's stored directory before it resolves the model
-/// flags, so a missing one is reported in place of a bad flag. A chat that
+/// A resumed chat's stored directory is checked before the model flags
+/// resolve, so a missing one is reported in place of a bad flag. A chat that
 /// could run leaves the flag's error, even through an override.
 #[test]
 fn a_missing_stored_directory_is_reported_before_a_bad_model_flag() {

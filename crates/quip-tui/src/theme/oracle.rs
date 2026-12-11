@@ -1,5 +1,5 @@
-//! Parity with Pi 1.8.0, checked against `tests/fixtures/pi-theme.json`, which
-//! `tests/fixtures/pi-theme.mjs` captures from Pi's own theme code.
+//! Parity with upstream 1.8.0, checked against `tests/fixtures/reference-theme.json`, which
+//! `tests/fixtures/reference-theme.mjs` captures from the upstream theme code.
 
 use super::{
     Appearance, BUILTINS, builtin,
@@ -15,7 +15,7 @@ use std::sync::OnceLock;
 fn oracle() -> &'static Value {
     static ORACLE: OnceLock<Value> = OnceLock::new();
     ORACLE.get_or_init(|| {
-        serde_json::from_str(include_str!("../../tests/fixtures/pi-theme.json")).unwrap()
+        serde_json::from_str(include_str!("../../tests/fixtures/reference-theme.json")).unwrap()
     })
 }
 
@@ -28,7 +28,7 @@ fn appearance(value: &Value) -> Option<Appearance> {
     }
 }
 
-/// An oracle color as Pi emitted it: a palette index, `default`, or `#rrggbb`.
+/// An oracle color as upstream emitted it: a palette index, `default`, or `#rrggbb`.
 fn emitted(value: &Value) -> Color {
     if let Some(index) = value.as_u64() {
         return Color::Indexed(index as u8);
@@ -64,7 +64,7 @@ fn assert_tokens(label: &str, theme: &file::ResolvedTheme, expected: &Value) {
     }
 }
 
-/// Pi's `getThemeExportColors`, where an unset color is absent.
+/// The upstream `getThemeExportColors`, where an unset color is absent.
 fn assert_export(label: &str, export: &file::ExportColors, expected: &Value) {
     let expected = expected
         .as_object()
@@ -104,15 +104,15 @@ fn oracle_holds_every_documented_case() {
 }
 
 #[test]
-fn oracle_was_captured_from_pi_1_8_0() {
+fn oracle_was_captured_from_upstream_1_8_0() {
     let oracle = oracle();
-    assert_eq!(oracle["pi_version"], "1.8.0");
+    assert_eq!(oracle["oracle_version"], "1.8.0");
     for path in [
         "dist/modes/interactive/theme/theme.js",
         "dist/modes/interactive/theme/theme-schema.js",
         "dist/modes/interactive/theme/theme-tokens.js",
-        "node_modules/@earendil-works/pi-tui/dist/colors.js",
-        "node_modules/@earendil-works/pi-tui/dist/oklab.js",
+        "node_modules/@earendil-works/<name>-tui/dist/colors.js",
+        "node_modules/@earendil-works/<name>-tui/dist/oklab.js",
     ] {
         assert!(oracle["sources"][path].is_string(), "{path}");
     }
@@ -120,7 +120,7 @@ fn oracle_was_captured_from_pi_1_8_0() {
     for (name, source) in BUILTINS {
         assert_eq!(
             source, oracle["builtins"][name]["source"],
-            "builtin/{name}.json differs from the file Pi loaded"
+            "builtin/{name}.json differs from the file upstream loaded"
         );
         let hash = oracle["sources"][format!("dist/modes/interactive/theme/{name}.json")]
             .as_str()
@@ -133,7 +133,7 @@ fn oracle_was_captured_from_pi_1_8_0() {
 }
 
 #[test]
-fn tokens_match_pi() {
+fn tokens_match_upstream() {
     let expected = oracle()["tokens"].as_array().unwrap();
     assert_eq!(expected.len(), TOKENS.len());
     for (token, expected) in TOKENS.iter().zip(expected) {
@@ -154,7 +154,7 @@ fn tokens_match_pi() {
 }
 
 #[test]
-fn colors_match_pi_in_hex_and_both_color_modes() {
+fn colors_match_upstream_in_hex_and_both_color_modes() {
     for case in oracle()["colors"].as_array().unwrap() {
         let value = &case["value"];
         let parsed = match value {
@@ -184,7 +184,7 @@ fn colors_match_pi_in_hex_and_both_color_modes() {
 }
 
 #[test]
-fn builtins_match_pi() {
+fn builtins_match_upstream() {
     for (name, _) in BUILTINS {
         let expected = &oracle()["builtins"][name];
         let theme = builtin(name).unwrap();
@@ -210,13 +210,13 @@ fn builtins_match_pi() {
 }
 
 #[test]
-fn theme_documents_load_or_fail_as_pi_does() {
+fn theme_documents_load_or_fail_as_upstream_does() {
     for case in oracle()["documents"].as_array().unwrap() {
         let label = case["label"].as_str().unwrap();
         let source = case["source"].as_str().unwrap();
         let result = file::parse(label, source.as_bytes());
         if label.starts_with("quip-parse-") {
-            // A deliberate difference (docs/development.md): serde_json refuses JSON that Pi
+            // A deliberate difference (docs/development.md): serde_json refuses JSON that upstream
             // loads, or rejects with a schema error.
             let actual = result.unwrap_err();
             let prefix = format!("Failed to parse theme {label}: ");
@@ -225,14 +225,14 @@ fn theme_documents_load_or_fail_as_pi_does() {
                 case["error"]
                     .as_str()
                     .is_none_or(|error| !error.starts_with(&prefix)),
-                "{label}: Pi also fails to parse it"
+                "{label}: upstream also fails to parse it"
             );
             continue;
         }
         if let Some(error) = case["error"].as_str() {
             let actual = result.unwrap_err();
             if label.starts_with("parse-") {
-                // The text after Pi's prefix is V8's, which Quip does not reproduce.
+                // The text after the upstream prefix is V8's, which Quip does not reproduce.
                 let prefix = format!("Failed to parse theme {label}: ");
                 assert!(error.starts_with(&prefix), "{label}: {error}");
                 assert!(actual.starts_with(&prefix), "{label}: {actual}");
@@ -255,7 +255,7 @@ fn theme_documents_load_or_fail_as_pi_does() {
 }
 
 #[test]
-fn theme_settings_resolve_as_pi_does() {
+fn theme_settings_resolve_as_upstream_does() {
     for case in oracle()["settings"].as_array().unwrap() {
         let value = case["value"].as_str().unwrap();
         let auto = setting::parse_auto(value);
@@ -286,7 +286,7 @@ fn theme_settings_resolve_as_pi_does() {
 }
 
 #[test]
-fn terminal_appearance_follows_pi() {
+fn terminal_appearance_follows_upstream() {
     for case in oracle()["terminal"].as_array().unwrap() {
         let color = |key: &str| {
             let hex = case[key].as_str()?;
@@ -307,7 +307,7 @@ fn terminal_appearance_follows_pi() {
 
 #[test]
 fn file_themes_render_without_dim_text() {
-    // Only Pi's generated system theme renders faint text; file themes carry plain colors.
+    // Only the generated system theme renders faint text; file themes carry plain colors.
     let theme = builtin("dark").unwrap();
     for style in theme.style_table(true).iter().skip(1) {
         assert!(style.add_modifier.is_empty());

@@ -765,6 +765,75 @@ impl SilentPeers {
     }
 }
 
+/// A loopback relay to a seeder that passes the seeder's first `pieces` piece
+/// messages, over all connections, and holds the rest until
+/// [`Self::release`], so a test can look at a transfer stopped part way
+/// through a file instead of racing it.
+struct PieceGate {
+    addr: SocketAddr,
+    open: tokio::sync::watch::Sender<bool>,
+    _tasks: tokio::task::JoinSet<()>,
+}
+
+impl PieceGate {
+    async fn start(seeder: SocketAddr, pieces: usize) -> Self {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (open, opened) = tokio::sync::watch::channel(false);
+        let passed = Arc::new(AtomicUsize::new(0));
+        let mut tasks = tokio::task::JoinSet::new();
+        tasks.spawn(async move {
+            let mut connections = tokio::task::JoinSet::new();
+            while let Ok((leecher, _)) = listener.accept().await {
+                let Ok(upstream) = tokio::net::TcpStream::connect(seeder).await else {
+                    continue;
+                };
+                let mut opened = opened.clone();
+                let passed = Arc::clone(&passed);
+                connections.spawn(async move {
+                    let (mut from_leecher, mut to_leecher) = leecher.into_split();
+                    let (mut from_seeder, mut to_seeder) = upstream.into_split();
+                    let requests = tokio::io::copy(&mut from_leecher, &mut to_seeder);
+                    let replies = async {
+                        // The 68-byte handshake, then length-prefixed
+                        // messages whose first byte is the ID; 7 is a piece.
+                        let mut handshake = [0; 68];
+                        from_seeder.read_exact(&mut handshake).await?;
+                        to_leecher.write_all(&handshake).await?;
+                        loop {
+                            let length = from_seeder.read_u32().await?;
+                            let mut message = vec![0; length as usize];
+                            from_seeder.read_exact(&mut message).await?;
+                            if message.first() == Some(&7)
+                                && passed.fetch_add(1, Ordering::SeqCst) >= pieces
+                                && opened.wait_for(|open| *open).await.is_err()
+                            {
+                                return Ok(());
+                            }
+                            to_leecher.write_all(&length.to_be_bytes()).await?;
+                            to_leecher.write_all(&message).await?;
+                        }
+                    };
+                    let _: std::io::Result<()> = tokio::select! {
+                        result = requests => result.map(drop),
+                        result = replies => result,
+                    };
+                });
+            }
+        });
+        Self {
+            addr,
+            open,
+            _tasks: tasks,
+        }
+    }
+
+    fn release(&self) {
+        self.open.send_replace(true);
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn librqbit_holds_each_of_eight_torrents_to_eight_peers() {
     let _serial = SERIAL.lock().await;
@@ -1473,13 +1542,17 @@ async fn the_middle_file_alone_completes_with_no_foreign_writes() {
         .file("README.md", &last);
     assert!(torrent.entries().iter().any(|entry| entry.attr.is_some()));
     let seeder = Seeder::start(&torrent, Seeding::Complete).await;
+    // The middle file has three pieces. The gate passes one and holds the
+    // rest, so the slot is claimed and cannot be published until the test
+    // has seen its sidecar.
+    let gate = PieceGate::start(seeder.addr, 1).await;
     let destination = private_directory();
     let slots = SwarmSlots::open(destination.path(), vec![artifact("model/b.bin", &middle)])
         .await
         .unwrap();
     // Record every name staging holds while the transfer runs.
     let done = std::sync::atomic::AtomicBool::new(false);
-    let config = finishing(peers(&[seeder.addr]));
+    let config = finishing(peers(&[gate.addr]));
     let plan = one(&torrent, &[(0, "weights/b.bin")]);
     let transfer = async {
         let run = swarm_run(&config, &plan, &slots).await;
@@ -1488,14 +1561,33 @@ async fn the_middle_file_alone_completes_with_no_foreign_writes() {
     };
     let watch = async {
         let mut during = BTreeSet::new();
+        let mut held = None;
         while !done.load(Ordering::Relaxed) {
-            during.extend(staging_names(destination.path()));
+            let names = staging_names(destination.path());
+            if held.is_none() && names.iter().any(|name| name.ends_with(".json")) {
+                held = Some((names.clone(), tree(destination.path())));
+                gate.release();
+            }
+            during.extend(names);
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
-        during
+        (during, held)
     };
-    let (run, during) = tokio::join!(transfer, watch);
+    let (run, (during, held)) = tokio::join!(transfer, watch);
     let summary = run.summary();
+    // While the gate held the transfer, staging had the lock, the slot and
+    // its sidecar, and nothing was published.
+    let (held, tree_held) = held.expect("the sidecar never appeared while the gate held");
+    let count = |names: &BTreeSet<String>, suffix: &str| {
+        names.iter().filter(|name| name.ends_with(suffix)).count()
+    };
+    assert_eq!(
+        (held.len(), count(&held, ".part"), count(&held, ".json")),
+        (3, 1, 1),
+        "{held:?}"
+    );
+    assert!(held.contains("lock"), "{held:?}");
+    assert_eq!(tree_held, ["model"]);
     assert_eq!(summary.published_files, 1);
     assert_eq!(
         fs::read(destination.path().join("model/b.bin")).unwrap(),
@@ -1504,8 +1596,11 @@ async fn the_middle_file_alone_completes_with_no_foreign_writes() {
     // Only the selected file's slot ever existed: no pad, neighbour or
     // torrent-named file, in staging or anywhere else. Sidecars are written
     // through a temporary file.
-    let count = |suffix: &str| during.iter().filter(|name| name.ends_with(suffix)).count();
-    assert_eq!((count(".part"), count(".json")), (1, 1), "{during:?}");
+    assert_eq!(
+        (count(&during, ".part"), count(&during, ".json")),
+        (1, 1),
+        "{during:?}"
+    );
     assert!(
         during.iter().all(|name| name == "lock"
             || name.ends_with(".part")
@@ -1518,6 +1613,7 @@ async fn the_middle_file_alone_completes_with_no_foreign_writes() {
         staging_names(destination.path()),
         BTreeSet::from(["lock".to_owned()])
     );
+    drop(gate);
     seeder.stop().await;
 }
 

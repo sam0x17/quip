@@ -117,6 +117,7 @@ fn loaded_views_carry_positions_and_no_sentinel() {
         home: &home,
         cwd: path("/work"),
         platform: Platform::Linux,
+        profile: None,
     });
     assert_clean(&config.errors);
     let shown = config.errors[0].to_string();

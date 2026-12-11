@@ -1,5 +1,5 @@
 use super::SkillError;
-use std::{collections::BTreeSet, io::BufRead};
+use std::{collections::BTreeSet, io::BufRead, ops::Range};
 use yaml_rust2::{
     Yaml,
     parser::{Event, Parser, Tag},
@@ -13,28 +13,82 @@ pub(super) struct Metadata {
     pub disable_model_invocation: bool,
 }
 
-/// Stop at the closing delimiter. Buffered filesystem reads may read ahead, but
-/// no instruction body is parsed, retained, or included in the catalog.
-pub(super) fn header(reader: &mut impl BufRead, limit: usize) -> Result<Vec<u8>, SkillError> {
+/// A skill file's frontmatter as discovery reads it.
+pub(super) struct Header {
+    /// The file's bytes through the closing line, whose digest loading checks.
+    pub source: Vec<u8>,
+    /// The YAML between the opening and closing lines, without either: a
+    /// closing `---` must not become a second YAML document, and indentation
+    /// inside a scalar must retain its meaning.
+    yaml: Range<usize>,
+}
+
+impl Header {
+    pub fn yaml(&self) -> &[u8] {
+        &self.source[self.yaml.clone()]
+    }
+}
+
+/// Read up to the line that closes the frontmatter where the reference agent
+/// 1.8.0's `extractFrontmatter` (`dist/utils/frontmatter.js`) closes it, so the
+/// frontmatter [`body`](super::body) strips is the one discovery read.
+///
+/// After at most one byte order mark, the first line must be `---`, and only
+/// whitespace may follow the dashes. The frontmatter ends at the next line
+/// that starts with `---`, whatever follows the dashes there; a YAML `...`
+/// line does not end it. A carriage return ends a line as a line feed does.
+/// The reference agent also opens frontmatter on a first line such as `----`
+/// or `--- # note`. Discovery refuses such a file, as it refuses some YAML
+/// that the reference agent reads.
+///
+/// Stop at the closing line. Buffered filesystem reads may read ahead, but no
+/// instruction body is parsed, retained, or included in the catalog.
+pub(super) fn header(reader: &mut impl BufRead, limit: usize) -> Result<Header, SkillError> {
     let mut source = Vec::new();
-    let first_end = line(reader, &mut source, limit)?;
-    let first = std::str::from_utf8(&source[..first_end])
-        .map_err(|_| SkillError::Invalid("skill frontmatter is not UTF-8"))?;
-    if first.trim_start_matches('\u{feff}').trim_end() != "---" {
+    let count = line(reader, &mut source, limit)?;
+    let text = utf8(&source)?;
+    let yaml_start = after_lone_returns(text).next().unwrap_or(count);
+    let first = &text[..yaml_start];
+    // One mark is dropped. After a second, the text does not start with dashes.
+    if first.strip_prefix('\u{feff}').unwrap_or(first).trim_end() != "---" {
         return Err(SkillError::Invalid("skill needs YAML frontmatter"));
     }
+    let mut start = yaml_start;
     loop {
-        let start = source.len();
-        let count = line(reader, &mut source, limit)?;
-        if count == 0 {
+        if let Some(end) = closing_line(&source, start)? {
+            return Ok(Header {
+                yaml: yaml_start..end,
+                source,
+            });
+        }
+        start = source.len();
+        if line(reader, &mut source, limit)? == 0 {
             return Err(SkillError::Invalid("skill frontmatter is unclosed"));
         }
-        let value = std::str::from_utf8(&source[start..])
-            .map_err(|_| SkillError::Invalid("skill frontmatter is not UTF-8"))?;
-        if matches!(value.trim_end(), "---" | "...") {
-            return Ok(source);
-        }
     }
+}
+
+/// The first line from `start` on that starts with `---`: the line at
+/// `start`, or one after a carriage return that is not part of a CRLF.
+fn closing_line(source: &[u8], start: usize) -> Result<Option<usize>, SkillError> {
+    let text = utf8(&source[start..])?;
+    Ok(std::iter::once(0)
+        .chain(after_lone_returns(text))
+        .find(|&at| text[at..].starts_with("---"))
+        .map(|at| start + at))
+}
+
+fn utf8(bytes: &[u8]) -> Result<&str, SkillError> {
+    std::str::from_utf8(bytes).map_err(|_| SkillError::Invalid("skill frontmatter is not UTF-8"))
+}
+
+/// Where a line starts after each carriage return in `text` that is not part
+/// of a CRLF, which is read as a line feed.
+fn after_lone_returns(text: &str) -> impl Iterator<Item = usize> + '_ {
+    let bytes = text.as_bytes();
+    bytes.iter().enumerate().filter_map(move |(at, &byte)| {
+        (byte == b'\r' && bytes.get(at + 1).is_some_and(|&next| next != b'\n')).then_some(at + 1)
+    })
 }
 
 fn line(
@@ -55,21 +109,10 @@ fn line(
     Ok(count)
 }
 
-pub(super) fn parse(header: &[u8], fallback_name: &str) -> Result<Metadata, SkillError> {
-    let text = std::str::from_utf8(header)
-        .map_err(|_| SkillError::Invalid("skill frontmatter is not UTF-8"))?;
-    // Both delimiters are removed. A closing --- must not become a second YAML
-    // document, and indentation inside a scalar must retain its meaning.
-    let start = text
-        .find('\n')
-        .ok_or(SkillError::Invalid("skill frontmatter is unclosed"))?
-        + 1;
-    let end = text
-        .trim_end_matches(['\r', '\n'])
-        .rfind('\n')
-        .ok_or(SkillError::Invalid("skill frontmatter is unclosed"))?
-        + 1;
-    let mut parser = Parser::new_from_str(&text[start..end]);
+/// `fallback_name` names a skill whose frontmatter has no `name`; `None`
+/// stands for a directory name that is not UTF-8.
+pub(super) fn parse(yaml: &[u8], fallback_name: Option<&str>) -> Result<Metadata, SkillError> {
+    let mut parser = Parser::new_from_str(utf8(yaml)?);
     let mut depth = 0usize;
     let mut documents = 0usize;
     let mut root_seen = false;
@@ -90,7 +133,12 @@ pub(super) fn parse(header: &[u8], fallback_name: &str) -> Result<Metadata, Skil
                 if !root_seen || depth != 0 || documents != 1 {
                     return Err(SkillError::Invalid("skill frontmatter must be one mapping"));
                 }
-                let name = name.unwrap_or_else(|| fallback_name.to_owned());
+                let name = match name {
+                    Some(name) => name,
+                    None => fallback_name
+                        .ok_or(SkillError::Invalid("skill directory name must be UTF-8"))?
+                        .to_owned(),
+                };
                 let description: String =
                     description.ok_or(SkillError::Invalid("skill description is missing"))?;
                 if name.trim().is_empty() || name.chars().any(char::is_control) {

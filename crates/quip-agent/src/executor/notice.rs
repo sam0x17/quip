@@ -39,7 +39,7 @@ const NOTE_START: &str = "[Quip] Agent permissions changed.";
 
 /// Whether `content`, a tool result's, ends with a note.
 fn ends_with_note(content: &[ContentBlock]) -> bool {
-    matches!(content.last(), Some(ContentBlock::Text { text }) if text.starts_with(NOTE_START))
+    matches!(content.last(), Some(ContentBlock::Text { text, .. }) if text.starts_with(NOTE_START))
 }
 
 /// The capabilities the section lists, in the order it lists them. Full

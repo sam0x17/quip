@@ -1,7 +1,7 @@
 //! Agent tool rows and mail rows (design 3.10) on whole screens: the launch
 //! tree, unchanged when the children finish (AR-02); one row per agent tool
 //! and its readable box (AR-03); mail of each of main's kinds as rows and as
-//! Pi's cards (AR-04); the route badge (AR-06); the same rows after a
+//! custom cards (AR-04); the route badge (AR-06); the same rows after a
 //! restart (AR-07); and plan rows with the `other` switch either way
 //! (AR-08). The chats are built here, with fixed IDs, since IDs show as
 //! short IDs in cards and in the names of agents the client cannot name.
@@ -170,6 +170,7 @@ impl Chat {
                 thinking: "high".into(),
                 context_tokens: 1_048_576,
                 automatic_compaction: true,
+                context_policy: None,
             }),
             clock: Clock::Fixed {
                 since_start: Duration::ZERO,
@@ -202,6 +203,7 @@ fn call(call_id: &str, name: &str, arguments: Value) -> ContentBlock {
         call_id: call_id.into(),
         name: name.into(),
         arguments,
+        item: None,
     }
 }
 
@@ -486,14 +488,17 @@ fn route_badge_screens_match_their_goldens() {
 }
 
 /// With every switch off and thinking hidden, each message's hidden
-/// thinking draws Pi's `Thinking...` row, before an agent row as before a
-/// box: nothing is absorbed, as in Pi, and Ctrl+O changes only the boxes.
+/// thinking draws the upstream `Thinking...` row, before an agent row as before a
+/// box: nothing is absorbed, as upstream does, and Ctrl+O changes only the boxes.
 #[test]
 fn hidden_thinking_screens_match_their_goldens() {
     let _palette = TestPalette::Dark.install();
     let mut goldens = Goldens::new();
     let family = family();
-    let thinking = |text: &str| ContentBlock::Thinking { text: text.into() };
+    let thinking = |text: &str| ContentBlock::Thinking {
+        text: text.into(),
+        seal: None,
+    };
     let mut chat = Chat::new(family.main, None, "");
     chat.user("Wait for the tester, then check the tree.")
         .assistant(vec![
@@ -513,7 +518,7 @@ fn hidden_thinking_screens_match_their_goldens() {
         .assistant(vec![ContentBlock::text(
             "The tester finished and the tree is clean.",
         )]);
-    let mut appearance = Appearance::pi();
+    let mut appearance = Appearance::full();
     appearance.hide_thinking = true;
     for (width, height) in SIZES {
         let mut app = chat.attached(appearance, &family.names);
@@ -533,9 +538,9 @@ fn hidden_thinking_screens_match_their_goldens() {
 
 /// AR-04 for main's kinds, in the root chat and in a child: updates,
 /// results and answers are one row; a question shows ten lines of its body
-/// and Pi's hint; a redirect into the child and the user's own message to
-/// it show their whole body. With `mail` off, as in the Pi preset, every
-/// message is Pi's `Agent activity` card with its origin, kind, sender and
+/// and the upstream hint; a redirect into the child and the user's own message to
+/// it show their whole body. With `mail` off, as in the full preset, every
+/// message is the upstream `Agent activity` card with its origin, kind, sender and
 /// short ID.
 #[test]
 fn mail_screens_match_their_goldens() {
@@ -582,10 +587,10 @@ fn mail_screens_match_their_goldens() {
     for (width, height) in SIZES {
         let mut app = root.attached(Appearance::default(), &family.names);
         goldens.check("agents-mail-01-rows", &mut app, width, height);
-        let mut app = root.attached(Appearance::pi(), &family.names);
+        let mut app = root.attached(Appearance::full(), &family.names);
         goldens.check("agents-mail-02-cards", &mut app, width, height);
     }
-    let mut app = root.attached(Appearance::pi(), &family.names);
+    let mut app = root.attached(Appearance::full(), &family.names);
     goldens.check("agents-mail-02-cards-tall", &mut app, 120, 80);
     let mut app = root.attached(Appearance::default(), &family.names);
     control(&mut app, 'o');

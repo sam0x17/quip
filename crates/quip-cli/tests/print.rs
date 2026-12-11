@@ -300,12 +300,11 @@ fn plain_print_emits_only_the_final_text_and_fetches_full_blob_bytes() {
             call_id: "call".into(),
             name: "ls".into(),
             arguments: serde_json::json!({}),
+            item: None,
         });
         let mut answer = Message::text(Role::Assistant, "");
         answer.content = vec![
-            ContentBlock::Thinking {
-                text: "private reasoning".into(),
-            },
+            ContentBlock::thinking("private reasoning"),
             ContentBlock::TextBlob {
                 source: BlobRef {
                     sha256: "b".repeat(64),
@@ -314,11 +313,15 @@ fn plain_print_emits_only_the_final_text_and_fetches_full_blob_bytes() {
                 },
                 preview: "thoughts".into(),
                 kind: TextBlobKind::Thinking,
+                seal: None,
+                item: None,
             },
             ContentBlock::TextBlob {
                 source: source.clone(),
                 preview: "truncated preview".into(),
                 kind: TextBlobKind::Text,
+                seal: None,
+                item: None,
             },
         ];
         reply(
@@ -509,6 +512,75 @@ fn json_stream_separates_preview_snapshots_and_durable_events() {
     assert!(output.stderr.is_empty());
 }
 
+/// A turn an unusable provider blocked ends with exit 3 and, in JSON mode,
+/// a typed `provider_unavailable` error before `run_end` (EP §6.11).
+#[test]
+fn an_unusable_provider_is_a_typed_error_with_exit_3() {
+    const REASON: &str = "provider_unavailable: claude.no_usable_credential. Quip found no \
+        Claude credential it can use in this chat's environment or your Claude settings.";
+    for json in [false, true] {
+        let fixture = Fixture::new();
+        let mut command = fixture.command(json);
+        let server = std::thread::spawn(move || {
+            let (mut stream, run, _) = fixture.handshake();
+            let request = read(&mut stream);
+            assert_events(&request);
+            let JournalEvent {
+                event: Event::RunChanged(mut blocked),
+                ..
+            } = ended(&run, 12, RunState::Blocked)
+            else {
+                unreachable!()
+            };
+            blocked.reason = Some(REASON.into());
+            reply(
+                &mut stream,
+                &request,
+                ServerResult::Events(vec![JournalEvent {
+                    version: JOURNAL_VERSION,
+                    sequence: 12,
+                    recorded_at: 0,
+                    session_id: run.session_id,
+                    event: Event::RunChanged(blocked),
+                }]),
+            );
+        });
+        let output = command.output().unwrap();
+        server.join().unwrap();
+        assert_eq!(output.status.code(), Some(3), "{output:?}");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        if json {
+            let records: Vec<serde_json::Value> = String::from_utf8(output.stdout)
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            let types: Vec<&str> = records
+                .iter()
+                .map(|record| record["type"].as_str().unwrap())
+                .collect();
+            assert_eq!(types, ["session_start", "event", "error", "run_end"]);
+            let error = &records[2];
+            assert_eq!(error["error"], "provider_unavailable");
+            assert_eq!(error["code"], "claude.no_usable_credential");
+            assert!(
+                error["guidance"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("Quip found no Claude credential")
+            );
+            assert_eq!(error["run_id"], records[3]["run_id"]);
+        } else {
+            assert!(output.stdout.is_empty());
+        }
+        assert_eq!(
+            stderr,
+            "quip: provider unavailable (claude.no_usable_credential): Quip found no Claude \
+             credential it can use in this chat's environment or your Claude settings.\n"
+        );
+    }
+}
+
 #[test]
 fn stopped_runs_print_partial_text_and_return_distinct_statuses() {
     for (state, code) in [
@@ -533,9 +605,7 @@ fn stopped_runs_print_partial_text_and_return_distinct_statuses() {
                         NodePayload::InterruptedAssistant {
                             run_id: run.id,
                             content: vec![
-                                ContentBlock::Thinking {
-                                    text: "hidden".into(),
-                                },
+                                ContentBlock::thinking("hidden"),
                                 ContentBlock::text("partial text"),
                             ],
                             model: None,
@@ -933,6 +1003,8 @@ fn large_piped_prompt_uploads_before_submission_and_keeps_exact_utf8() {
             source,
             preview: expected[..end].to_owned(),
             kind: TextBlobKind::Text,
+            seal: None,
+            item: None,
         }];
         let (mut stream, run, request) = fixture.turn(stream, message);
         let ClientAction::StartTurn(command) = &request.action else {
@@ -1269,6 +1341,16 @@ mod pty;
 #[path = "print/list_models.rs"]
 mod list_models;
 
+#[path = "print/providers.rs"]
+mod providers;
+
+#[path = "print/codex.rs"]
+mod codex;
+
+#[path = "../../quip-models/tests/support/fake_providers.rs"]
+#[allow(dead_code)]
+mod fake_providers;
+
 #[test]
 fn cli_prompts_expand_templates_once_and_preserve_unknown_and_builtin_commands() {
     for (input, query, expansion) in [
@@ -1299,7 +1381,7 @@ fn cli_prompts_expand_templates_once_and_preserve_unknown_and_builtin_commands()
                     let request = read(&mut stream);
                     assert!(matches!(
                         &request.action,
-                        ClientAction::ExpandPromptTemplate { session_id, input: typed }
+                        ClientAction::ExpandPromptTemplate { session_id, input: typed, templates_only: false }
                             if *session_id == fixture.session.id && typed == input.trim_start()
                     ));
                     reply(
@@ -1346,6 +1428,161 @@ fn cli_prompts_expand_templates_once_and_preserve_unknown_and_builtin_commands()
     }
 }
 
+fn reply_result(
+    stream: &mut BufReader<UnixStream>,
+    request: &ClientRequest,
+    result: Result<ServerResult, ProtocolError>,
+) {
+    serde_json::to_writer(
+        stream.get_mut(),
+        &ServerResponse {
+            version: PROTOCOL_VERSION,
+            request_id: request.request_id,
+            result,
+        },
+    )
+    .unwrap();
+    stream.get_mut().write_all(b"\n").unwrap();
+    stream.get_mut().flush().unwrap();
+}
+
+#[test]
+fn skill_commands_send_the_block_the_template_or_the_typed_text_after_a_skill_that_cannot_be_read()
+{
+    let block = "<skill name=\"fixture\" location=\"/s/SKILL.md\">\nReferences are relative to /s.\n\nBody\n</skill>\n\nx";
+    let unreadable = skill_block::skill_load_error("broken", "skill body exceeds its byte limit");
+    let refused = |message: &str| ProtocolError::new(ErrorCode::InvalidRequest, message);
+    let expanded = |text: Option<&str>| Ok(ServerResult::ExpandedPrompt(text.map(str::to_owned)));
+    // Each case is the command, the daemon's answers to its expansion and
+    // then to its expansion as a template only, the text sent, if any, and
+    // whether stderr reports the skill that could not be read.
+    for (input, answers, sent, reported) in [
+        (
+            "/skill:fixture x",
+            vec![expanded(Some(block))],
+            Some(block),
+            false,
+        ),
+        (
+            "/skill:missing x",
+            vec![expanded(None)],
+            Some("/skill:missing x"),
+            false,
+        ),
+        // The skill is reported and the command then expands as a template.
+        (
+            "/skill:broken x",
+            vec![Err(refused(&unreadable)), expanded(Some("template for x"))],
+            Some("template for x"),
+            true,
+        ),
+        (
+            "/skill:broken x",
+            vec![Err(refused(&unreadable)), expanded(None)],
+            Some("/skill:broken x"),
+            true,
+        ),
+        // A daemon from before `templates_only` answers the same error.
+        (
+            "/skill:broken x",
+            vec![Err(refused(&unreadable)), Err(refused(&unreadable))],
+            Some("/skill:broken x"),
+            true,
+        ),
+        // Any other refusal fails the run, as a template's does.
+        (
+            "/skill:broken x",
+            vec![
+                Err(refused(&unreadable)),
+                Err(refused("settings are invalid")),
+            ],
+            None,
+            true,
+        ),
+        (
+            "/skill:broken x",
+            vec![Err(refused(
+                "expanded skill command exceeds its byte limit",
+            ))],
+            None,
+            false,
+        ),
+        (
+            "/skill:fixture x",
+            vec![Err(refused(&unreadable))],
+            None,
+            false,
+        ),
+    ] {
+        for print in [true, false] {
+            let fixture = Fixture::new();
+            let mut command = fixture.base_command();
+            if print {
+                command.args([
+                    "--print",
+                    "--session",
+                    &fixture.session.id.to_string(),
+                    input,
+                ]);
+            } else {
+                command.args(["session", "prompt", &fixture.session.id.to_string(), input]);
+            }
+            let answers = answers.clone();
+            let server = std::thread::spawn(move || {
+                let mut stream = accept(&fixture.listener);
+                fixture.bind(&mut stream);
+                fixture.branch(&mut stream);
+                for (index, answer) in answers.into_iter().enumerate() {
+                    let request = read(&mut stream);
+                    assert!(matches!(
+                        &request.action,
+                        ClientAction::ExpandPromptTemplate { session_id, input: typed, templates_only }
+                            if *session_id == fixture.session.id
+                                && typed == input
+                                && *templates_only == (index > 0)
+                    ));
+                    reply_result(&mut stream, &request, answer);
+                }
+                let Some(sent) = sent else {
+                    assert_eq!(stream.read_line(&mut String::new()).unwrap(), 0);
+                    return;
+                };
+                let expected = Message::text(Role::User, sent);
+                let (mut stream, run, request) = fixture.turn(stream, expected);
+                let ClientAction::StartTurn(command) = &request.action else {
+                    unreachable!()
+                };
+                reply(&mut stream, &request, receipt(command.id, &run));
+                if print {
+                    let request = read(&mut stream);
+                    assert_events(&request);
+                    reply(
+                        &mut stream,
+                        &request,
+                        ServerResult::Events(vec![ended(&run, 12, RunState::Completed)]),
+                    );
+                }
+            });
+            let output = command.output().unwrap();
+            server.join().unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            // The skill that could not be read is reported on stderr, once,
+            // on a line of its own rather than as the run's failure.
+            assert_eq!(
+                stderr.lines().filter(|line| *line == unreadable).count(),
+                usize::from(reported),
+                "{stderr}"
+            );
+            if sent.is_none() {
+                assert!(!output.status.success());
+                assert!(!stderr.trim().is_empty());
+                continue;
+            }
+            assert!(output.status.success(), "{stderr}");
+        }
+    }
+}
+
 #[test]
 fn positional_files_and_piped_data_survive_template_expansion() {
     let fixture = Fixture::new();
@@ -1375,7 +1612,7 @@ fn positional_files_and_piped_data_survive_template_expansion() {
         let request = read(&mut stream);
         assert!(matches!(
             &request.action,
-            ClientAction::ExpandPromptTemplate { input, session_id }
+            ClientAction::ExpandPromptTemplate { input, session_id, templates_only: false }
                 if input == "/review local" && *session_id == fixture.session.id
         ));
         reply(
@@ -1439,6 +1676,112 @@ fn positional_files_and_piped_data_survive_template_expansion() {
     );
 }
 
+#[test]
+fn print_mode_sends_the_global_system_file_in_place_of_the_built_in_prompt() {
+    struct Daemon(Child);
+    impl Drop for Daemon {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let root = tempfile::Builder::new()
+        .prefix("quip-print-system-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let (home, work) = (root.path().join("home"), root.path().join("work"));
+    for directory in [&home, &work, &root.path().join("config")] {
+        std::fs::create_dir(directory).unwrap();
+        std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    std::fs::write(root.path().join("config/SYSTEM.md"), "print-system-file").unwrap();
+    let model = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("http://{}/v1/chat/completions", model.local_addr().unwrap());
+    let command = || {
+        let mut command = ProcessCommand::new(env!("CARGO_BIN_EXE_quip"));
+        command
+            .arg("--state-dir")
+            .arg(root.path().join("state"))
+            .arg("--config-dir")
+            .arg(root.path().join("config"))
+            .current_dir(&work)
+            .env("HOME", &home)
+            .env_remove(compat::AGENT_DIR_VAR)
+            .env_remove("CODEX_HOME")
+            .env_remove("CLAUDE_CONFIG_DIR")
+            .stdin(Stdio::null());
+        command
+    };
+    let mut daemon = Daemon(
+        command()
+            .args(["daemon", "run", "--endpoint", &endpoint])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let socket = root.path().join("state/daemon.sock");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while UnixStream::connect(&socket).is_err() {
+        assert!(
+            daemon.0.try_wait().unwrap().is_none(),
+            "daemon exited before binding"
+        );
+        assert!(Instant::now() < deadline, "daemon socket did not appear");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let server = std::thread::spawn(move || {
+        let (stream, _) = model.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut length = 0;
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            if line == "\r\n" {
+                break;
+            }
+            if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                length = value.trim().parse().unwrap();
+            }
+        }
+        let mut body = vec![0; length];
+        reader.read_exact(&mut body).unwrap();
+        let events = format!(
+            "data: {}\n\ndata: [DONE]\n\n",
+            serde_json::json!({"choices":[{"index":0,"delta":{"content":"print done"},"finish_reason":"stop"}]})
+        );
+        let mut stream = reader.into_inner();
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{events}",
+            events.len()
+        )
+        .unwrap();
+        serde_json::from_slice::<serde_json::Value>(&body).unwrap()
+    });
+    let output = command().args(["-p", "hello"]).output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "print done");
+    let request = server.join().unwrap();
+    assert_eq!(request["messages"][0]["role"], "system");
+    let system = request["messages"][0]["content"].as_str().unwrap();
+    // The file takes the built-in prompt's place; the index of the skills
+    // Quip ships still follows it as its own section.
+    let (first, rest) = system.split_once("\n\n").unwrap_or((system, ""));
+    assert_eq!(first, "print-system-file");
+    assert!(rest.starts_with("Available skills"), "{system}");
+    assert!(!system.contains("You are Quip"), "{system}");
+}
+
 /// The fixture's state directory, canonical as the client names it.
 fn state(fixture: &Fixture) -> std::path::PathBuf {
     std::fs::canonicalize(fixture.directory.path()).unwrap()
@@ -1454,7 +1797,7 @@ fn override_binding(cwd_override: &std::path::Path) -> SessionBinding {
 }
 
 #[test]
-fn a_missing_stored_directory_stops_print_mode_with_pis_error() {
+fn a_missing_stored_directory_stops_print_mode_with_the_upstream_error() {
     for with_override in [false, true] {
         let mut fixture = Fixture::new();
         let state = state(&fixture);
@@ -1570,7 +1913,7 @@ fn cleared(command_id: CommandId, session: &Session) -> ServerResult {
 }
 
 /// Once the stored directory exists again, print mode clears the override
-/// that an earlier "Continue in" left and runs there silently, as Pi does,
+/// that an earlier "Continue in" left and runs there silently,
 /// whether or not the override still exists.
 #[test]
 fn print_mode_clears_a_stale_override_and_runs_in_the_stored_directory() {

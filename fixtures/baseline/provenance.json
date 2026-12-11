@@ -1,0 +1,122 @@
+{
+  "fixture_format": 1,
+  "generated_utc_date": "2026-12-08",
+  "names": "Package names and paths write the first word of the upstream package names as <name>.",
+  "packages": [
+    {
+      "name": "@earendil-works/<name>-coding-agent",
+      "version": "1.8.0",
+      "license": "MIT"
+    },
+    {
+      "name": "@earendil-works/<name>-ai",
+      "version": "1.8.0",
+      "license": "MIT"
+    }
+  ],
+  "npm_registry_metadata": {
+    "tarball": "https://registry.npmjs.org/@earendil-works/<name>-coding-agent/-/<name>-coding-agent-1.8.0.tgz",
+    "integrity": "sha512-0ZsEDc+/Gl/ag6TNpPGecIWfC0DGsaVJonAT/8erGfBbSBwd8y/MQHZ+27uKT6SdWRsNjORQgcOz+dBILLep5g==",
+    "shasum": "510c76f32e26bfffe91f18b82f3dd3c036504b63",
+    "note": "Registry-advertised metadata fetched at capture time. Installed source hashes below identify the executed oracle; a whole-tarball-to-installation comparison was not performed."
+  },
+  "runtime": {
+    "node": "v24.23.0"
+  },
+  "source_files": [
+    {
+      "package_relative_path": "package.json",
+      "sha256": "c6cea1d1b7290cd596285ca4037deccb9c9a1e68ed801daa80ba6faea12874e8"
+    },
+    {
+      "package_relative_path": "dist/core/session-manager.js",
+      "sha256": "df73493eb63a0309db2bb1a080c5e8ccd6ab1196db787de058bc9bf2c575cef8"
+    },
+    {
+      "package_relative_path": "dist/core/messages.js",
+      "sha256": "47736f10fc5853e140a065b7acef7a9e59d85818b82678150b9a921f9ca0308b"
+    },
+    {
+      "package_relative_path": "docs/session-format.md",
+      "sha256": "c2e26cb0da0d72eab1f875ba19ac29d6c958314bc42302c0921d7c8afe4f8a0a"
+    },
+    {
+      "package_relative_path": "docs/message-types.md",
+      "sha256": "4dc1befb84d59716cfa561a52c3208cd7b9805409258ae296ecf507c3128e7c6"
+    },
+    {
+      "package_relative_path": "node_modules/@earendil-works/<name>-ai/package.json",
+      "sha256": "135df2ea836bf1727215f5dba13f2095129f58c2e38b687c51b9f9aa314924e8"
+    },
+    {
+      "package_relative_path": "node_modules/@earendil-works/<name>-ai/dist/utils/transcript.js",
+      "sha256": "f01f0d0350ad47b6b91ce5ff788a3321deb40f3a7ac657cce360a91e1590f74d"
+    },
+    {
+      "package_relative_path": "node_modules/@earendil-works/<name>-ai/dist/utils/text.js",
+      "sha256": "f27664e8761b986b64adc7c5aedf98449f68aa6b6b94e9fae43aa05b0a73aa52"
+    }
+  ],
+  "oracle_functions": [
+    "parseSessionEntries",
+    "loadEntriesFromFile",
+    "SessionManager.inMemory",
+    "SessionManager.open",
+    "SessionManager.createBranchedSession",
+    "SessionManager.getHeader",
+    "SessionManager.getLeafId",
+    "SessionManager.getSessionName",
+    "SessionManager.getTree",
+    "buildContextEntries",
+    "buildSessionProjection",
+    "buildSessionContext",
+    "convertToLlm",
+    "getCurrentSystemMessage",
+    "getCurrentSystemPrompt",
+    "getCurrentTools",
+    "resolveTranscript"
+  ],
+  "data_policy": "All session inputs are newly authored synthetic data. No private session, credential store, network provider, model inference, or executed shell tool was used.",
+  "fixtures": [
+    {
+      "name": "branches-v3",
+      "input": "branches-v3.input.jsonl",
+      "input_sha256": "dd7e6f4a9aae42170675e57243b9ca7106f43be64e5375a587cacabd48552f55",
+      "expected": "branches-v3.expected.json",
+      "expected_sha256": "4b15d49e54d8e2a4eeda4ecb5fa958ae501954314cb8daae5092942a72b7d552",
+      "cases": 6
+    },
+    {
+      "name": "compactions-v3",
+      "input": "compactions-v3.input.jsonl",
+      "input_sha256": "29fc4a4c225b314317da4b10d8850d5b37f8298acb41d33db8d19fc192e16db8",
+      "expected": "compactions-v3.expected.json",
+      "expected_sha256": "34cdf8dcd45c18383c93e444357c3958fbc0fdce985945234e65a4a2ad4838f4",
+      "cases": 6
+    },
+    {
+      "name": "unknown-and-null-v3",
+      "input": "unknown-and-null-v3.input.jsonl",
+      "input_sha256": "267143b72f194ccb7e9d02ff05ad0f72fa2069ddd0e72bd1a201874ecf9b9673",
+      "expected": "unknown-and-null-v3.expected.json",
+      "expected_sha256": "db1e8b017a3e17b14553154872124df296c17f27e82a462801e0a38bf0244aa4",
+      "cases": 2
+    },
+    {
+      "name": "fork-source-v3",
+      "input": "fork-source-v3.input.jsonl",
+      "input_sha256": "5743b56b311c5c3b09b3bb10b415b3cbfe7cfcf734c5ba378b405e86cf0bf671",
+      "expected": "fork-source-v3.expected.json",
+      "expected_sha256": "1c2a2d86bce7c006c15740c70ce78c9d545d1a9289e8d9e70a23686f369528d6",
+      "cases": 1
+    },
+    {
+      "name": "fork-extracted-v3",
+      "input": "fork-extracted-v3.input.jsonl",
+      "input_sha256": "74f7d01cb8dd669cc3ee8c1bf3ad71c539ee869c5c93964274b7475820bd02e6",
+      "expected": "fork-extracted-v3.expected.json",
+      "expected_sha256": "699100067c7cb0a16a1da9b57066ec5df330f0cb15fb0ec2814779034186c8fc",
+      "cases": 1
+    }
+  ]
+}

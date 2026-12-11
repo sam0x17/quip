@@ -5,7 +5,7 @@
 //! they apply without a restart, also when the rest waits for a restart that
 //! a busy daemon refuses.
 
-use super::{EditSession, deferred, draft, settings_applied};
+use super::{EditSession, current_profile, deferred, draft, settings_applied};
 use quip_runtime::{
     ApplyClass, Settings, SettingsSnapshot,
     settings::{
@@ -83,6 +83,13 @@ impl EditSession {
             None
         };
         let reads_turn = matches!(turn, Some(Ok(true)));
+        // The display profile shows the saved compaction and default level,
+        // so the terminal reads it again from a daemon that reads them at
+        // each turn, as a turn starting now reads them.
+        let refresh = reads_turn
+            && changed.iter().any(|change| {
+                matches!(change.path.split('.').next(), Some("context" | "thinking"))
+            });
         // Only `next_daemon_start` leaves wait for the rest, and the prompt
         // and skills unless the daemon reads them at each turn.
         let live = |change: &SettingsChange| applies_live(change, reads_turn);
@@ -101,9 +108,14 @@ impl EditSession {
             if let Some(message) = message {
                 control.begin_apply()?;
                 self.save_live(&baseline, &candidate).await?;
+                let profile = if refresh {
+                    current_profile(&self.paths).await
+                } else {
+                    None
+                };
                 return Ok(Applied {
                     message,
-                    profile: None,
+                    profile,
                     retry: None,
                 });
             }
@@ -138,7 +150,11 @@ impl EditSession {
             Ok(rest_settings) => rest(self, Some(rest_settings), control).await,
             Err(error) => Err(Unapplied::Failed(error.to_string())),
         };
-        Ok(summary.with_rest(result, model, &saved))
+        let mut applied = summary.with_rest(result, model, &saved);
+        if refresh && applied.profile.is_none() {
+            applied.profile = current_profile(&self.paths).await;
+        }
+        Ok(applied)
     }
 
     /// Writes the changes `edited` makes to `baseline` onto the current
@@ -205,6 +221,8 @@ enum Group {
     Skills,
     Appearance,
     AutoUpdate,
+    /// Goal recovery, which reads its setting when a daemon starts.
+    Goals,
     /// A setting the editor does not show.
     Other,
 }
@@ -222,6 +240,7 @@ impl Group {
             (Some("skills"), _) => Self::Skills,
             (Some("appearance"), _) => Self::Appearance,
             (Some("auto_update"), None) => Self::AutoUpdate,
+            (Some("goals"), _) => Self::Goals,
             _ => Self::Other,
         }
     }
@@ -236,6 +255,7 @@ impl Group {
             Self::Skills => ("Skill settings", "skill settings"),
             Self::Appearance => ("Appearance", "appearance"),
             Self::AutoUpdate => ("Automatic update setting", "automatic update setting"),
+            Self::Goals => ("Goal recovery setting", "goal recovery setting"),
             Self::Other => ("Settings", "settings"),
         }
     }
@@ -265,6 +285,7 @@ impl LiveChanges {
             Group::Skills,
             Group::Appearance,
             Group::AutoUpdate,
+            Group::Goals,
             Group::Other,
         ];
         groups.sort_by_key(|group| order.iter().position(|next| next == group));
@@ -308,6 +329,9 @@ impl LiveChanges {
             (None, [Group::Agents]) => "Agent settings saved.".into(),
             (None, [Group::Appearance]) => "Appearance saved.".into(),
             (None, [Group::Lightpanda]) => "Lightpanda setting saved.".into(),
+            (None, [Group::Goals]) => {
+                "Settings saved. Goal recovery uses it at the next daemon start.".into()
+            }
             _ => "Settings saved.".into(),
         }
     }

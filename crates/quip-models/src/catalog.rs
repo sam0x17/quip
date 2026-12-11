@@ -229,7 +229,7 @@ mod tests {
     }
 
     #[test]
-    fn reasoning_wire_names_and_sampling_match_pi_configuration() {
+    fn reasoning_wire_names_and_sampling_match_the_reference_configuration() {
         assert_eq!(ReasoningLevel::default(), ReasoningLevel::High);
         assert_eq!(
             QWEN_REASONING_LEVELS.map(ReasoningLevel::as_str),

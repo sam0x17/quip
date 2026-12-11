@@ -1,5 +1,6 @@
-//! The live settings status is an additive field on the lifecycle inspection
-//! reply. It needs no new client action and no protocol version change.
+//! The live settings status and the count of goals paused at startup are
+//! additive fields on the lifecycle inspection reply. They need no new client
+//! action and no protocol version change.
 
 use quip_types::*;
 use serde::Deserialize;
@@ -23,6 +24,7 @@ fn status(settings: Option<LiveSettingsStatus>) -> LifecycleStatus {
         admission_open: true,
         operation: None,
         settings,
+        goals_paused_at_startup: 0,
     }
 }
 
@@ -86,4 +88,27 @@ fn empty_restart_lists_and_absent_errors_are_omitted() {
     let decoded: LiveSettingsStatus =
         serde_json::from_value(json!({"structural": null, "hot": null})).unwrap();
     assert_eq!(decoded, LiveSettingsStatus::default());
+}
+
+#[test]
+fn goals_paused_at_startup_is_omitted_at_zero_and_ignored_by_older_clients() {
+    let mut current = status(None);
+    let encoded = serde_json::to_value(&current).unwrap();
+    assert!(
+        encoded.get("goals_paused_at_startup").is_none(),
+        "{encoded}"
+    );
+    // A reply from an older daemon has no count.
+    let decoded: LifecycleStatus = serde_json::from_value(encoded).unwrap();
+    assert_eq!(decoded.goals_paused_at_startup, 0);
+
+    current.goals_paused_at_startup = 3;
+    let encoded = serde_json::to_value(ServerResult::Lifecycle(current.clone())).unwrap();
+    assert_eq!(encoded["data"]["goals_paused_at_startup"], 3);
+    let older: OlderLifecycleStatus = serde_json::from_value(encoded["data"].clone()).unwrap();
+    assert_eq!(older.identity, current.identity);
+    let ServerResult::Lifecycle(decoded) = serde_json::from_value(encoded).unwrap() else {
+        panic!("expected a lifecycle reply");
+    };
+    assert_eq!(decoded, current);
 }

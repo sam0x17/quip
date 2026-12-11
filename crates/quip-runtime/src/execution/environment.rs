@@ -341,7 +341,7 @@ pub(crate) fn invalid_shell(session: &Session, ephemeral: bool) -> ProtocolError
     }
 }
 
-/// The refusal for a chat whose directory is missing, in Pi's words for its
+/// The refusal for a chat whose directory is missing, in the upstream words for its
 /// prompt. The path is the override when the chat has one.
 pub(crate) fn missing_directory(session: &Session) -> ProtocolError {
     let cwd_override = session

@@ -90,7 +90,15 @@ pub(crate) async fn run(config: &Path, action: &ModelAction) -> Result<()> {
         let token = DownloadCancellation::new();
         let operation = async {
             asset_download::run_model_fetch(fetch, &token).await?;
-            verify_model(&config, model, &destination, manifest.total_bytes(), &token).await
+            let shown = destination.display().to_string();
+            verify_model(
+                &config,
+                model,
+                (&destination, &shown),
+                manifest.total_bytes(),
+                &token,
+            )
+            .await
         };
         tokio::pin!(operation);
         tokio::select! {
@@ -164,14 +172,15 @@ fn destination(
     Err(SettingsError::Conflict.into())
 }
 
+/// Verify `model` in `directory`, which the progress line names as `shown`.
 pub(crate) async fn verify_model(
     config: &Path,
     model: &CatalogEntry,
-    directory: &Path,
+    (directory, shown): (&Path, &str),
     total_bytes: u64,
     token: &DownloadCancellation,
 ) -> Result<PathBuf> {
-    eprintln!("Verifying {} in {}", model_name(model), directory.display());
+    eprintln!("Verifying {} in {shown}", model_name(model));
     let config = config.to_path_buf();
     let model = model.id;
     let directory = directory.to_path_buf();

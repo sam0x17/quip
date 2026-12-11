@@ -6,12 +6,17 @@ mod extensions;
 pub(crate) mod filesystem;
 mod live;
 mod mcp;
+mod providers;
 mod store;
 mod tables;
 pub use apply::{AppliedState, ApplyClass, SettingsChange, applied_state};
 pub use extensions::{ExtensionSettings, ExtensionsSettings};
 pub use live::{HotSettings, LiveSettings, SettingsBaseline};
 pub use mcp::{McpServerSettings, McpSettings};
+pub use providers::{
+    CacheTtlSetting, ClaudeProviderSettings, CodexProviderSettings, MINIMUM_CLAUDE_CONTEXT,
+    ProviderEnabled, ProvidersSettings, ReasoningSummarySetting, ThinkingDisplaySetting,
+};
 pub use quip_types::Appearance;
 pub use store::SettingsStore;
 pub(crate) use store::{SettingsActivation, SetupSettings};
@@ -22,7 +27,7 @@ use quip_models::{EndpointConfig, catalog::catalog_entry};
 pub use quip_types::{
     ContextPreferences, GoalPreferences, ImagePreferences, ThinkingPreferences, UiPreferences,
 };
-use quip_types::{DaemonIdentity, TimestampMs};
+use quip_types::{DaemonIdentity, DefaultProjectTrust, TimestampMs};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -38,11 +43,11 @@ use std::{
 pub const SETTINGS_SCHEMA_VERSION: u32 = 1;
 /// The format of `applied-settings.json`, independent of the settings schema.
 pub const APPLIED_RECORD_VERSION: u32 = 1;
-/// qwen-pi's configuration limit: eight times its 1 MiB prompt limit, which
+/// The earlier install's configuration limit: eight times its 1 MiB prompt limit, which
 /// leaves room for TOML escaping of a long prompt.
 pub const MAX_SETTINGS_BYTES: usize = 8 * 1024 * 1024;
 /// Interim preview ceiling; larger custom prompts are rejected before saving.
-// Interim preview limit. TODO: restore qwen-pi's 1 MiB prompt capacity with
+// Interim preview limit. TODO: restore the earlier install's 1 MiB prompt capacity with
 // blob-backed system sections that preserve compaction and replay before
 // settings migration is complete. Oversized imports must fail, never truncate.
 pub const MAX_SYSTEM_PROMPT_BYTES: usize = 64 * 1024;
@@ -115,6 +120,9 @@ pub struct Settings {
     pub ui: UiPreferences,
     #[serde(default, skip_serializing_if = "ImagePreferences::is_default")]
     pub images: ImagePreferences,
+    /// `[providers]`: external providers whose models chats can use.
+    #[serde(default, skip_serializing_if = "ProvidersSettings::is_default")]
+    pub providers: ProvidersSettings,
     #[serde(default = "enabled_by_default", skip_serializing_if = "is_enabled")]
     pub lightpanda: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -124,6 +132,13 @@ pub struct Settings {
         skip_serializing_if = "lightpanda_default_timeout"
     )]
     pub lightpanda_idle_timeout_seconds: u64,
+    /// Whether a project folder's MCP servers and extensions start when
+    /// neither the chat's grant nor a saved decision decides the folder. `ask` (the default, which the file omits) starts
+    /// none until the user decides; `always` starts new and changed ones
+    /// without saving anything, unless the folder is decided untrusted;
+    /// `never` starts none and never asks.
+    #[serde(default, skip_serializing_if = "DefaultProjectTrust::is_ask")]
+    pub default_project_trust: DefaultProjectTrust,
     /// Continue a model download from the Pirate Face BitTorrent swarm when
     /// Hugging Face is unreachable or refuses it. Each model download reads
     /// it when it starts.
@@ -154,9 +169,11 @@ impl Default for Settings {
             goals: GoalPreferences::default(),
             ui: UiPreferences::default(),
             images: ImagePreferences::default(),
+            providers: ProvidersSettings::default(),
             lightpanda: enabled_by_default(),
             lightpanda_executable: None,
             lightpanda_idle_timeout_seconds: lightpanda_idle_seconds(),
+            default_project_trust: DefaultProjectTrust::Ask,
             pirate_face_fallback: enabled_by_default(),
             capacity: CapacitySettings::default(),
         }
@@ -642,6 +659,15 @@ pub struct SkillPreferences {
     pub codex: bool,
     pub claude: bool,
     pub claude_plugins: bool,
+    /// The user roots: `~/.quip/skills`, the compatible agent directory's
+    /// `skills` and `~/.agents/skills`. Written only when off.
+    #[serde(default = "enabled_by_default", skip_serializing_if = "is_enabled")]
+    pub user: bool,
+    /// The chat's project roots: `.quip/skills`, the legacy project
+    /// directory's `skills` and each `.agents/skills` up to the Git root.
+    /// Written only when off.
+    #[serde(default = "enabled_by_default", skip_serializing_if = "is_enabled")]
+    pub project: bool,
     /// The skills shipped with Quip (`conversation-transfer`). Written only
     /// when turned off, so older releases still read the file.
     #[serde(default = "enabled_by_default", skip_serializing_if = "is_enabled")]
@@ -657,6 +683,8 @@ impl Default for SkillPreferences {
             codex: true,
             claude: true,
             claude_plugins: true,
+            user: true,
+            project: true,
             builtin: true,
             additional_dirs: Vec::new(),
             disabled_skills: Vec::new(),
@@ -672,6 +700,8 @@ impl SkillPreferences {
             codex: self.codex,
             claude: self.claude,
             claude_plugins: self.claude_plugins,
+            user: self.user,
+            project: self.project,
             builtin: self.builtin,
             additional_dirs: self.additional_dirs.clone(),
             disabled_skills: self.disabled_skills.clone(),
@@ -805,6 +835,7 @@ impl Settings {
         self.context.validate().map_err(SettingsError::Invalid)?;
         self.thinking.validate().map_err(SettingsError::Invalid)?;
         self.ui.validate().map_err(SettingsError::Invalid)?;
+        self.providers.validate()?;
         if !self.agents.valid() {
             return Err(SettingsError::Invalid(
                 "agent limits or permissions are inconsistent",
@@ -997,7 +1028,13 @@ impl Settings {
         config.agents_from_settings = true;
         config.request_options.replay_thinking = replay_thinking;
         config.policy.replay_thinking = replay_thinking;
+        // Live settings replace these at each turn; a daemon without them
+        // keeps the values it started with.
+        config.policy = config.policy.with_overrides(self.context.into());
+        config.thinking = self.thinking.clone();
+        config.request_options.block_images = self.images.block_images;
         config.skill_settings = self.skills.skill_settings();
+        config.providers = self.providers.clone();
         config.lightpanda =
             self.lightpanda_executable
                 .clone()

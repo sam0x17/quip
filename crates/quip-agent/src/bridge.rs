@@ -8,16 +8,16 @@ use crate::{
     context::NativeProjection,
 };
 use quip_models::{
-    AssistantResponse, CompletionRequest, ErrorKind, FinishReason, ImageSource, ModelError,
-    OpenAiProvider, RequestMessage, ToolCall, UserContent,
+    AssistantPart, AssistantResponse, CompletionRequest, ErrorKind, FinishReason, ImageSource,
+    ModelError, ModelProvider, RequestMessage, ToolCall, UserContent,
     catalog::ReasoningLevel,
     vision::{self, ImageDimensions},
 };
 use quip_store::BlobStore;
 use quip_tools::{ToolError, ToolResult, native::ArtifactSink};
 use quip_types::{
-    BlobRef, ContentBlock, MAX_SKILL_BODY_BYTES, MAX_TEXT_BLOB_PREVIEW_BYTES, Message, Role,
-    TextBlobKind, ToolOutcome,
+    BlobRef, ContentBlock, ItemTag, MAX_SKILL_BODY_BYTES, MAX_TEXT_BLOB_PREVIEW_BYTES, Message,
+    ReasoningSeal, Role, TextBlobKind, ToolOutcome,
 };
 use std::{io::Read, sync::Arc};
 
@@ -35,6 +35,9 @@ pub enum BridgeError {
     Io(#[from] std::io::Error),
 }
 
+/// The text a blocked image is sent as, the upstream `blockImages` placeholder.
+pub const BLOCKED_IMAGE_TEXT: &str = "Image reading is disabled.";
+
 /// Request construction has a separate memory bound from the model's token
 /// window. The provider applies its own encoded-wire limits afterward.
 #[derive(Clone, Debug)]
@@ -44,6 +47,11 @@ pub struct RequestOptions {
     /// Generic endpoints can explicitly exclude reasoning history while the
     /// complete historical message remains in storage.
     pub replay_thinking: bool,
+    /// Send each image in user input and tool results as
+    /// [`BLOCKED_IMAGE_TEXT`], merging consecutive copies, as upstream does with
+    /// `images.blockImages`. Images are not read, and the stored messages
+    /// keep them.
+    pub block_images: bool,
     pub max_messages: usize,
     pub max_text_bytes: usize,
     pub max_image_bytes: usize,
@@ -57,6 +65,7 @@ impl Default for RequestOptions {
             reasoning: Some(ReasoningLevel::High),
             max_output_tokens: Some(32_768),
             replay_thinking: true,
+            block_images: false,
             max_messages: 100_000,
             max_text_bytes: 32 * 1024 * 1024,
             max_image_bytes: 16 * 1024 * 1024,
@@ -71,10 +80,23 @@ pub fn prepare_request(
     blobs: &BlobStore,
     options: &RequestOptions,
 ) -> Result<CompletionRequest, BridgeError> {
+    prepare_request_from(projection, 0, blobs, options)
+}
+
+/// [`prepare_request`] with only the projection's messages from index
+/// `first` on, as a compaction that keeps them would leave the request
+/// before its summary is added.
+pub fn prepare_request_from(
+    projection: &NativeProjection,
+    first: usize,
+    blobs: &BlobStore,
+    options: &RequestOptions,
+) -> Result<CompletionRequest, BridgeError> {
     if !projection.issues.is_empty() {
         return Err(BridgeError::UnresolvedContext(projection.issues.len()));
     }
-    if projection.messages.len() >= options.max_messages {
+    let conversation = projection.messages.get(first..).unwrap_or_default();
+    if conversation.len() >= options.max_messages {
         return Err(BridgeError::Limit("message count"));
     }
     let mut budget = Budget {
@@ -83,58 +105,85 @@ pub fn prepare_request(
         image_bytes: options.max_total_image_bytes,
     };
     // Charge each existing string before allocating the combined prompt.
-    budget.text(projection.system.content.len())?;
-    for (_, text) in &projection.system.sections {
+    budget.text(projection.system.base_text().len())?;
+    for text in projection.system.prompt_sections() {
         budget.text(text.len().saturating_add(2))?;
     }
     let prompt = projection.system.render_prompt();
-    budget.text(
-        projection
-            .messages
-            .len()
-            .saturating_add(1)
-            .saturating_mul(128),
-    )?;
-    let mut messages = Vec::with_capacity(projection.messages.len() + 1);
+    budget.text(conversation.len().saturating_add(1).saturating_mul(128))?;
+    let mut messages = Vec::with_capacity(conversation.len() + 1);
     if !prompt.is_empty() {
         messages.push(RequestMessage::system(prompt));
     }
-    for message in &projection.messages {
+    for message in conversation {
         let mut text = String::new();
-        let mut thinking = String::new();
         let mut tool_text_seen = false;
         let mut thinking_seen = false;
-        let mut calls = Vec::new();
+        // An assistant message keeps each block in order, with its seal.
+        let mut parts = Vec::new();
         let mut images = Vec::new();
         let mut user_content = Vec::new();
+        let mut blocked = if options.block_images {
+            BlockedImages::of(message)
+        } else {
+            None
+        };
         for block in &message.content {
             budget.text(64)?;
-            match block {
-                ContentBlock::Text { text: value } => {
-                    budget.text(value.len())?;
+            match blocked.as_mut().map(|blocked| blocked.next(block)) {
+                Some(Blocked::Merged) => continue,
+                Some(Blocked::Placeholder) => {
+                    budget.text(BLOCKED_IMAGE_TEXT.len())?;
                     if message.role == Role::User {
-                        user_content.push(UserContent::Text(value.clone()));
+                        user_content.push(UserContent::Text(BLOCKED_IMAGE_TEXT.to_owned()));
                     } else {
-                        if message.role == Role::Tool {
-                            join_boundary(&mut text, &mut tool_text_seen, &mut budget)?;
+                        join_boundary(&mut text, &mut tool_text_seen, &mut budget)?;
+                        text.push_str(BLOCKED_IMAGE_TEXT);
+                    }
+                    continue;
+                }
+                Some(Blocked::Kept) | None => {}
+            }
+            match block {
+                ContentBlock::Text { text: value, item } => {
+                    budget.text(value.len())?;
+                    match message.role {
+                        Role::User => user_content.push(UserContent::Text(value.clone())),
+                        Role::Assistant => {
+                            charge_item(item.as_deref(), &mut budget)?;
+                            parts.push(AssistantPart::Text {
+                                text: value.clone(),
+                                item: item.clone(),
+                            });
                         }
-                        text.push_str(value);
+                        Role::Tool | Role::System => {
+                            if message.role == Role::Tool {
+                                join_boundary(&mut text, &mut tool_text_seen, &mut budget)?;
+                            }
+                            text.push_str(value);
+                        }
                     }
                 }
-                ContentBlock::Thinking { text: value } => {
+                ContentBlock::Thinking { text: value, seal } => {
                     if message.role != Role::Assistant {
                         return Err(BridgeError::Invalid("reasoning requires an assistant role"));
                     }
                     if options.replay_thinking {
                         budget.text(value.len())?;
-                        join_boundary(&mut thinking, &mut thinking_seen, &mut budget)?;
-                        thinking.push_str(value);
+                        charge_seal(seal.as_deref(), &mut budget)?;
+                        charge_boundary(&mut thinking_seen, &mut budget)?;
+                        parts.push(AssistantPart::Thinking {
+                            text: value.clone(),
+                            seal: seal.clone(),
+                        });
                     }
                 }
                 ContentBlock::TextBlob {
                     source,
                     preview,
                     kind,
+                    seal,
+                    item,
                 } => {
                     if preview.len() > MAX_TEXT_BLOB_PREVIEW_BYTES {
                         return Err(BridgeError::Limit("text blob preview byte"));
@@ -149,17 +198,33 @@ pub fn prepare_request(
                             continue;
                         }
                     }
+                    if *kind == TextBlobKind::Thinking {
+                        charge_seal(seal.as_deref(), &mut budget)?;
+                    }
                     let body = load_text(source, "text/plain", None, blobs, &mut budget)?;
                     if *kind == TextBlobKind::Thinking {
-                        join_boundary(&mut thinking, &mut thinking_seen, &mut budget)?;
-                        thinking.push_str(&body);
-                    } else if message.role == Role::User {
-                        user_content.push(UserContent::Text(body));
+                        charge_boundary(&mut thinking_seen, &mut budget)?;
+                        parts.push(AssistantPart::Thinking {
+                            text: body,
+                            seal: seal.clone(),
+                        });
                     } else {
-                        if message.role == Role::Tool {
-                            join_boundary(&mut text, &mut tool_text_seen, &mut budget)?;
+                        match message.role {
+                            Role::User => user_content.push(UserContent::Text(body)),
+                            Role::Assistant => {
+                                charge_item(item.as_deref(), &mut budget)?;
+                                parts.push(AssistantPart::Text {
+                                    text: body,
+                                    item: item.clone(),
+                                });
+                            }
+                            Role::Tool | Role::System => {
+                                if message.role == Role::Tool {
+                                    join_boundary(&mut text, &mut tool_text_seen, &mut budget)?;
+                                }
+                                text.push_str(&body);
+                            }
                         }
-                        text.push_str(&body);
                     }
                 }
                 ContentBlock::Skill {
@@ -196,6 +261,7 @@ pub fn prepare_request(
                     call_id,
                     name,
                     arguments,
+                    item,
                 } => {
                     if message.role != Role::Assistant || !arguments.is_object() {
                         return Err(BridgeError::Invalid(
@@ -205,10 +271,14 @@ pub fn prepare_request(
                     // Bound before cloning the caller's JSON value.
                     charge_json(arguments, &mut budget)?;
                     budget.text(call_id.len().saturating_add(name.len()))?;
-                    calls.push(ToolCall {
-                        id: call_id.clone(),
-                        name: name.clone(),
-                        arguments: arguments.clone(),
+                    charge_item(item.as_deref(), &mut budget)?;
+                    parts.push(AssistantPart::ToolCall {
+                        call: ToolCall {
+                            id: call_id.clone(),
+                            name: name.clone(),
+                            arguments: arguments.clone(),
+                        },
+                        item: item.clone(),
                     });
                 }
                 ContentBlock::Image { source } => {
@@ -227,13 +297,15 @@ pub fn prepare_request(
                     description,
                 } => {
                     let reference = resource_text(source, description, &mut budget)?;
-                    if message.role == Role::User {
-                        user_content.push(UserContent::Text(reference));
-                    } else {
-                        if message.role == Role::Tool {
-                            join_boundary(&mut text, &mut tool_text_seen, &mut budget)?;
+                    match message.role {
+                        Role::User => user_content.push(UserContent::Text(reference)),
+                        Role::Assistant => parts.push(AssistantPart::text(reference)),
+                        Role::Tool | Role::System => {
+                            if message.role == Role::Tool {
+                                join_boundary(&mut text, &mut tool_text_seen, &mut budget)?;
+                            }
+                            text.push_str(&reference);
                         }
-                        text.push_str(&reference);
                     }
                 }
             }
@@ -247,11 +319,7 @@ pub fn prepare_request(
             Role::User => RequestMessage::User {
                 content: user_content,
             },
-            Role::Assistant => RequestMessage::Assistant {
-                text,
-                thinking: (!thinking.is_empty()).then_some(thinking),
-                tool_calls: calls,
-            },
+            Role::Assistant => RequestMessage::Assistant { parts },
             Role::Tool => {
                 let call_id = message
                     .tool_call_id
@@ -290,6 +358,9 @@ pub fn prepare_request(
 }
 
 /// Only complete provider output can become an executable assistant message.
+/// A response with parts keeps their order and seals; its tool calls, its
+/// text and its thinking must agree with the response's fields, which decide
+/// whether the turn continues and what the live preview showed.
 pub fn assistant_message(
     response: AssistantResponse,
     model: String,
@@ -312,29 +383,78 @@ pub fn assistant_message(
             "provider returned no answer or tool calls",
         ));
     }
-    let mut call_ids = std::collections::BTreeSet::new();
-    let mut content = Vec::new();
-    if !response.thinking.is_empty() {
-        content.push(ContentBlock::Thinking {
-            text: response.thinking,
+    let parts = if response.parts.is_empty() {
+        let mut parts = Vec::with_capacity(response.tool_calls.len() + 2);
+        parts.push(AssistantPart::thinking(response.thinking));
+        parts.push(AssistantPart::text(response.text));
+        parts.extend(
+            response
+                .tool_calls
+                .into_iter()
+                .map(AssistantPart::tool_call),
+        );
+        parts
+    } else {
+        let calls = response.parts.iter().filter_map(|part| match part {
+            AssistantPart::ToolCall { call, .. } => Some(call),
+            _ => None,
         });
-    }
-    if !response.text.is_empty() {
-        content.push(ContentBlock::text(response.text));
-    }
-    for call in response.tool_calls {
-        if call.id.is_empty()
-            || call.name.is_empty()
-            || !call.arguments.is_object()
-            || !call_ids.insert(call.id.clone())
+        let text = response
+            .parts
+            .iter()
+            .filter_map(|part| match part {
+                AssistantPart::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<String>();
+        // Sealed or not, thinking streams into one field, as text does.
+        let thinking = response
+            .parts
+            .iter()
+            .filter_map(|part| match part {
+                AssistantPart::Thinking { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<String>();
+        if !calls.eq(response.tool_calls.iter())
+            || text != response.text
+            || thinking != response.thinking
         {
-            return Err(BridgeError::Invalid("provider tool call is incomplete"));
+            return Err(BridgeError::Invalid(
+                "provider response parts disagree with its output",
+            ));
         }
-        content.push(ContentBlock::ToolCall {
-            call_id: call.id,
-            name: call.name,
-            arguments: call.arguments,
-        });
+        response.parts
+    };
+    let mut call_ids = std::collections::BTreeSet::new();
+    let mut content = Vec::with_capacity(parts.len());
+    for part in parts {
+        match part {
+            // Redacted reasoning has no readable text, only its seal.
+            AssistantPart::Thinking { text, seal } if !text.is_empty() || seal.is_some() => {
+                content.push(ContentBlock::Thinking { text, seal });
+            }
+            AssistantPart::Thinking { .. } => {}
+            AssistantPart::Text { text, item } if !text.is_empty() => {
+                content.push(ContentBlock::Text { text, item });
+            }
+            AssistantPart::Text { .. } => {}
+            AssistantPart::ToolCall { call, item } => {
+                if call.id.is_empty()
+                    || call.name.is_empty()
+                    || !call.arguments.is_object()
+                    || !call_ids.insert(call.id.clone())
+                {
+                    return Err(BridgeError::Invalid("provider tool call is incomplete"));
+                }
+                content.push(ContentBlock::ToolCall {
+                    call_id: call.id,
+                    name: call.name,
+                    arguments: call.arguments,
+                    item,
+                });
+            }
+        }
     }
     Ok(Message {
         role: Role::Assistant,
@@ -382,11 +502,11 @@ pub fn tool_message(call_id: String, outcome: &ToolOutcome) -> Message {
 
 pub struct StoredArtifacts(pub Arc<BlobStore>);
 
-/// Compaction uses the same transport as normal inference. Admission remains
+/// Compaction uses the same provider as normal inference. Admission remains
 /// the runtime caller's responsibility; dropping preparation drops this stream.
-pub struct OpenAiSummarizer<'a>(pub &'a OpenAiProvider);
+pub struct ProviderSummarizer<'a>(pub &'a ModelProvider);
 
-impl SummaryProvider for OpenAiSummarizer<'_> {
+impl SummaryProvider for ProviderSummarizer<'_> {
     async fn summarize(
         &mut self,
         request: SummaryRequest<'_>,
@@ -397,16 +517,16 @@ impl SummaryProvider for OpenAiSummarizer<'_> {
 
 /// The executor's summarizer for in-turn compaction. It keeps the model error
 /// of a transient summary failure, so the turn backs off and retries instead
-/// of blocking. Its failures read exactly as [`OpenAiSummarizer`]'s, and
+/// of blocking. Its failures read exactly as [`ProviderSummarizer`]'s, and
 /// manual compaction and branch summaries keep using that one.
 pub(crate) struct InTurnSummarizer<'a> {
-    provider: &'a OpenAiProvider,
+    provider: &'a ModelProvider,
     /// The latest request's transient failure, if it had one.
     pub(crate) transient: Option<ModelError>,
 }
 
 impl<'a> InTurnSummarizer<'a> {
-    pub(crate) fn new(provider: &'a OpenAiProvider) -> Self {
+    pub(crate) fn new(provider: &'a ModelProvider) -> Self {
         Self {
             provider,
             transient: None,
@@ -428,7 +548,7 @@ impl SummaryProvider for InTurnSummarizer<'_> {
 
 /// `failed` receives the model error behind a provider failure.
 async fn summarize(
-    provider: &OpenAiProvider,
+    provider: &ModelProvider,
     request: SummaryRequest<'_>,
     failed: &mut Option<ModelError>,
 ) -> Result<SummaryResponse, SummaryFailure> {
@@ -454,10 +574,7 @@ async fn summarize(
     let request = CompletionRequest {
         messages,
         tools: Vec::new(),
-        reasoning: provider
-            .profile()
-            .qwen_reasoning
-            .then_some(ReasoningLevel::Off),
+        reasoning: provider.summary_reasoning(),
         sampling: None,
         max_output_tokens: Some(max_output_tokens),
         ignore_eos: false,
@@ -542,17 +659,100 @@ struct Budget {
     image_bytes: usize,
 }
 
+/// How many times `message` carries [`BLOCKED_IMAGE_TEXT`] in a request that
+/// blocks images: once for each image that follows neither another image nor
+/// that text.
+pub fn blocked_image_placeholders(message: &Message) -> usize {
+    BlockedImages::of(message).map_or(0, |mut blocked| {
+        message
+            .content
+            .iter()
+            .filter(|block| blocked.next(block) == Blocked::Placeholder)
+            .count()
+    })
+}
+
+/// The upstream `blockImages` rewrite of one user or tool message, block by block
+/// (`sdk.js:161-190`): each image becomes [`BLOCKED_IMAGE_TEXT`], and that
+/// text right after the same text is dropped, so consecutive copies merge.
+/// Only messages that have images are rewritten.
+struct BlockedImages {
+    /// The previous block was, or became, the placeholder text.
+    after_placeholder: bool,
+}
+
+/// What [`BlockedImages`] makes of one block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Blocked {
+    /// Sent as it is.
+    Kept,
+    /// An image, sent as the placeholder text.
+    Placeholder,
+    /// The placeholder text, from an image or the message itself, right after
+    /// the same text. It is not sent.
+    Merged,
+}
+
+impl BlockedImages {
+    /// `None` when the rewrite leaves `message` as it is.
+    fn of(message: &Message) -> Option<Self> {
+        (matches!(message.role, Role::User | Role::Tool)
+            && message
+                .content
+                .iter()
+                .any(|block| matches!(block, ContentBlock::Image { .. })))
+        .then_some(Self {
+            after_placeholder: false,
+        })
+    }
+
+    fn next(&mut self, block: &ContentBlock) -> Blocked {
+        let (placeholder, image) = match block {
+            ContentBlock::Image { .. } => (true, true),
+            ContentBlock::Text { text, .. } => (text == BLOCKED_IMAGE_TEXT, false),
+            _ => (false, false),
+        };
+        let after_placeholder = std::mem::replace(&mut self.after_placeholder, placeholder);
+        if placeholder && after_placeholder {
+            Blocked::Merged
+        } else if image {
+            Blocked::Placeholder
+        } else {
+            Blocked::Kept
+        }
+    }
+}
+
 fn join_boundary(
     text: &mut String,
     seen: &mut bool,
     budget: &mut Budget,
 ) -> Result<(), BridgeError> {
-    if *seen {
-        budget.text(1)?;
+    if charge_boundary(seen, budget)? {
         text.push('\n');
     }
-    *seen = true;
     Ok(())
+}
+
+/// Charge the newline that joins a block to the previous one of its kind, as
+/// Chat Completions sends them. Returns whether one was charged.
+/// A seal is cloned into the request, whatever its target later sends.
+fn charge_seal(seal: Option<&ReasoningSeal>, budget: &mut Budget) -> Result<(), BridgeError> {
+    seal.map_or(Ok(()), |seal| budget.text(seal.byte_length()))
+}
+
+/// So is an item tag.
+fn charge_item(item: Option<&ItemTag>, budget: &mut Budget) -> Result<(), BridgeError> {
+    item.map_or(Ok(()), |item| budget.text(item.byte_length()))
+}
+
+fn charge_boundary(seen: &mut bool, budget: &mut Budget) -> Result<bool, BridgeError> {
+    let joined = *seen;
+    if joined {
+        budget.text(1)?;
+    }
+    *seen = true;
+    Ok(joined)
 }
 impl Budget {
     fn text(&mut self, length: usize) -> Result<(), BridgeError> {

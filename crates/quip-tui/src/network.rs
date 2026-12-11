@@ -8,15 +8,21 @@ mod environment;
 mod extensions;
 mod goals;
 mod images;
+mod mcp;
 mod names;
 mod patches;
 mod picker;
+mod providers;
+mod resources;
 mod shell;
 mod summaries;
 mod tree;
 
 pub(crate) use directory::{DirectoryChoice, DirectoryQuestion, Refused, asks_at_launch};
 pub(crate) use environment::{EnvironmentReport, SnapshotState};
+#[cfg(test)]
+pub(crate) use mcp::LOST as MCP_LOST;
+pub(crate) use mcp::{McpCommand, McpReconnect, McpSwitch, McpUpdate};
 pub(crate) use picker::PickerRow;
 
 use crate::{Launch, LaunchMode, TuiError, goal};
@@ -45,7 +51,13 @@ pub(crate) enum Action {
     Attach(SessionId),
     Picker,
     CheckEphemeral,
-    ReloadResources(SessionId),
+    /// Reads the attached chat's inventory again, as after a `/settings`
+    /// save, without a status. It arrives as [`Update::Resources`].
+    ReadResources(SessionId),
+    /// `/reload` for the attached chat: restarts its extensions and reloads
+    /// its resources in the daemon. The answer arrives as
+    /// [`Update::Reloaded`].
+    Reload(SessionId),
     /// Lists the chat's extension commands again after the agent permissions
     /// changed, without reloading them.
     RefreshExtensionCommands(SessionId),
@@ -53,6 +65,31 @@ pub(crate) enum Action {
     RunExtensionCommand(ExtensionCommandRequest),
     /// Closes the running command's connection, which cancels it.
     CancelExtensionCommand(SessionId),
+    /// The `/mcp` manager opened, which connects the chat's enabled servers.
+    /// The chat's view arrives as updates until the manager drops the sender
+    /// of `closed`, however it closes.
+    McpPanel {
+        session_id: SessionId,
+        closed: tokio::sync::oneshot::Receiver<()>,
+    },
+    /// One `/mcp` control, sent on the manager's connection.
+    McpControl(McpSessionRequest),
+    /// An `/mcp` Enable or Disable, saved after the switches before it and
+    /// then applied to the chat.
+    McpSwitch(McpSwitch),
+    /// A `/mcp` subcommand, which the chat's view answers once the
+    /// connects that attaching it started settled.
+    McpCommand {
+        session_id: SessionId,
+        command: McpCommand,
+    },
+    /// `/mcp reconnect`'s server; the view after its attempt settled
+    /// arrives as an update.
+    McpReconnect(McpReconnect),
+    /// The chat's resources were reloaded: connect its servers again and report
+    /// on them once they settle, as the reference agent's reload starts its
+    /// session again.
+    McpReloaded(SessionId),
     ReadChatModels(SessionId),
     SetChatModels(ChatModelUpdate),
     /// A capacity request the user made: `/probe`, its subcommands and the
@@ -62,6 +99,12 @@ pub(crate) enum Action {
     /// A capacity status read in the background: for the banner, after a
     /// settings save and when `/model` opens. Its refusal is not a notice.
     CapacityCheck,
+    /// `/login`'s Recheck. Runs on a separate connection; the report
+    /// arrives as an update.
+    CheckProvider {
+        session_id: SessionId,
+        provider: ExternalProviderId,
+    },
     ReadTree {
         session_id: SessionId,
         after: Option<NodeId>,
@@ -149,7 +192,7 @@ pub(crate) enum Action {
     /// that records a directory missing here waits for [`Action::CommitImport`].
     Import {
         path: PathBuf,
-        /// The path as typed, which Pi repeats in its messages.
+        /// The path as typed, which upstream repeats in its messages.
         display: String,
     },
     /// Create the chat for the staged import in the current directory.
@@ -252,7 +295,11 @@ pub(crate) enum Update {
     Resources {
         session_id: SessionId,
         inventory: ResourceInventory,
-        reloaded: bool,
+    },
+    /// The daemon's answer to `/reload`, or why it could not be had.
+    Reloaded {
+        session_id: SessionId,
+        result: Result<ResourceReload, String>,
     },
     ActiveEphemeral(Vec<SessionId>),
     ExtensionCommands {
@@ -275,11 +322,24 @@ pub(crate) enum Update {
         session_id: SessionId,
         command: String,
     },
+    /// A chat's MCP view, why the manager's request failed, or a switch
+    /// that was not saved.
+    McpSession {
+        session_id: SessionId,
+        update: McpUpdate,
+    },
     ChatModels {
         session_id: SessionId,
         state: Option<Box<ChatModelState>>,
         change: Option<ChatModelChange>,
         error: Option<String>,
+    },
+    ProviderCheck {
+        session_id: SessionId,
+        provider: ExternalProviderId,
+        /// `Err` means the client could not deliver the check or read its
+        /// report.
+        result: Result<Box<ProviderCheckReport>, String>,
     },
     GoalCard {
         session_id: SessionId,
@@ -351,9 +411,9 @@ pub(crate) enum Update {
         draft: Option<String>,
     },
     Status(String),
-    /// An export or import finished; Pi reports this as a status line.
+    /// An export or import finished; upstream reports this as a status line.
     Transferred(String),
-    /// An export or import failed; Pi reports this as an error line.
+    /// An export or import failed; upstream reports this as an error line.
     TransferFailed(String),
     /// A verified import records a working directory that does not exist
     /// here. The worker keeps it staged until the user chooses.
@@ -361,6 +421,10 @@ pub(crate) enum Update {
         recorded: String,
         fallback: String,
     },
+    /// A `/skill:` command names a skill the daemon could not read. The
+    /// reference agent reports it as an error line and then sends the command
+    /// as typed.
+    SkillLoadFailed(String),
     /// Image dimensions by SHA-256. `None` means the header named none, the
     /// daemon refused the read, or the read lost its connection three times in
     /// a row. Images a lost connection left come in a later update, once the
@@ -371,10 +435,10 @@ pub(crate) enum Update {
     /// A chat about to be shown has no directory to run in. It is shown
     /// only after the user's choice.
     DirectoryMissing(Box<DirectoryQuestion>),
-    /// Pi's status line after the chat a choice opened is shown.
+    /// The upstream status line after the chat a choice opened is shown.
     StatusNotice(String),
     /// No choice could be made. In a chat the message is the status; at
-    /// launch the client exits 1 and prints it in red, as Pi does.
+    /// launch the client exits 1 and prints it in red, as upstream does.
     DirectoryFailed {
         message: String,
         startup: bool,
@@ -469,6 +533,20 @@ impl Pending {
     }
 }
 
+/// The daemon's error for a `/skill:` command whose skill `name` it found but
+/// could not read.
+fn skill_load_error<'a>(name: &str, error: &'a TuiError) -> Option<&'a str> {
+    match error {
+        TuiError::Runtime(RuntimeError::Remote(error))
+            if error.code == ErrorCode::InvalidRequest
+                && skill_block::is_skill_load_error(name, &error.message) =>
+        {
+            Some(&error.message)
+        }
+        _ => None,
+    }
+}
+
 fn prompt_pending(
     session: Session,
     branch: Branch,
@@ -541,6 +619,9 @@ pub(crate) async fn work(
         unread_images: Default::default(),
         clipboard: Default::default(),
         extensions: Default::default(),
+        mcp: Default::default(),
+        resources: Default::default(),
+        provider_checks: Default::default(),
         viewing_older: false,
         staged_import: None,
         gpu_wait: GpuWaitPoll::default(),
@@ -630,6 +711,9 @@ struct Worker {
     unread_images: images::Unread,
     clipboard: clipboard::Queue,
     extensions: extensions::Tasks,
+    mcp: mcp::Watch,
+    resources: resources::Reads,
+    provider_checks: providers::Checks,
     viewing_older: bool,
     staged_import: Option<StagedImport>,
     gpu_wait: GpuWaitPoll,
@@ -679,7 +763,7 @@ struct GpuWaitPoll {
     backend: Option<EngineBackend>,
 }
 
-/// The directory Pi offers for an import whose recorded one is missing.
+/// The directory upstream offers for an import whose recorded one is missing.
 fn current_directory() -> PathBuf {
     std::env::current_dir()
         .map(|cwd| cwd.canonicalize().unwrap_or(cwd))
@@ -710,16 +794,37 @@ async fn connect(paths: &RuntimePaths) -> Result<Client, TuiError> {
     )
 }
 
+/// How long the worker's connection waits for most replies. A reply that
+/// takes longer drops the connection, and with it an ephemeral chat that no
+/// running work holds.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
+
 async fn exchange(client: &mut Client, action: ClientAction) -> Result<ServerResult, TuiError> {
-    Ok(
-        tokio::time::timeout(Duration::from_secs(2), client.request(action))
-            .await
-            .map_err(|_| TuiError::Message("daemon response timed out; reconnecting".into()))??,
-    )
+    exchange_within(client, action, REQUEST_TIMEOUT).await
+}
+
+async fn exchange_within(
+    client: &mut Client,
+    action: ClientAction,
+    limit: Duration,
+) -> Result<ServerResult, TuiError> {
+    Ok(tokio::time::timeout(limit, client.request(action))
+        .await
+        .map_err(|_| TuiError::Message("daemon response timed out; reconnecting".into()))??)
 }
 
 impl Worker {
     async fn ask(&mut self, action: ClientAction) -> Result<ServerResult, TuiError> {
+        self.ask_within(action, REQUEST_TIMEOUT).await
+    }
+
+    /// Asks on the worker's own connection, waiting up to `limit` for the
+    /// reply instead of the usual two seconds.
+    async fn ask_within(
+        &mut self,
+        action: ClientAction,
+        limit: Duration,
+    ) -> Result<ServerResult, TuiError> {
         let scope_change = matches!(
             action,
             ClientAction::OpenEphemeral { .. } | ClientAction::BindSession { .. }
@@ -745,7 +850,7 @@ impl Worker {
                 self.emit(Update::ToolPatchSupport(true)).await;
             }
         }
-        let result = exchange(self.client.as_mut().expect("connected"), action).await;
+        let result = exchange_within(self.client.as_mut().expect("connected"), action, limit).await;
         if result.as_ref().is_err_and(|error| {
             scope_change || !matches!(error, TuiError::Runtime(RuntimeError::Remote(_)))
         }) {
@@ -857,31 +962,6 @@ impl Worker {
         .await;
     }
 
-    async fn resources(&mut self, session_id: SessionId, reloaded: bool) {
-        let inventory = match self
-            .ask(ClientAction::GetSessionResources { session_id })
-            .await
-        {
-            Ok(ServerResult::SessionResources(resources)) => resources,
-            result => {
-                let diagnostic = match result {
-                    Ok(_) => "unexpected resource inventory response".into(),
-                    Err(error) => error.to_string(),
-                };
-                ResourceInventory {
-                    diagnostics: vec![diagnostic],
-                    ..Default::default()
-                }
-            }
-        };
-        self.emit(Update::Resources {
-            session_id,
-            inventory,
-            reloaded,
-        })
-        .await;
-    }
-
     fn editor_prompt(
         &self,
         session: SessionId,
@@ -897,12 +977,19 @@ impl Worker {
         prompt
     }
 
+    /// The daemon's expansion of `prompt` as a `/skill:` command or a prompt
+    /// template, or `None` to send it as typed. `editor` marks the editor's
+    /// submitted or queued text: the reference agent's editor trims it before
+    /// expansion, and the listing named its template, so a daemon without one
+    /// reports a stale listing. A launch prompt is expanded as given, as the
+    /// reference agent's initial message is, and sent as typed when nothing has
+    /// its name.
     async fn expand_template(
         &mut self,
         session_id: SessionId,
         branch_id: BranchId,
         prompt: &UserPrompt,
-        required: bool,
+        editor: bool,
     ) -> Result<Option<String>, TuiError> {
         if self
             .attached
@@ -919,13 +1006,42 @@ impl Worker {
         else {
             return Ok(None);
         };
-        match self
-            .ask(ClientAction::ExpandPromptTemplate {
-                session_id,
-                input: input.to_owned(),
-            })
-            .await?
+        // A trailing newline or tab would otherwise end a skill's name.
+        let input = if editor {
+            input.trim_end_matches(fuzzy::is_js_whitespace)
+        } else {
+            input
+        };
+        // The reference agent sends a `/skill:` command as typed when neither a
+        // skill nor a template has its name. The daemon runs skill discovery
+        // for the command, which can take as long as an inventory read.
+        let skill = skill_block::split_skill_command(input).map(|(name, _)| name);
+        let ask = |templates_only| ClientAction::ExpandPromptTemplate {
+            session_id,
+            input: input.to_owned(),
+            templates_only,
+        };
+        let mut result = match skill {
+            Some(_) => self.ask_within(ask(false), resources::REPLY_TIMEOUT).await,
+            None => self.ask(ask(false)).await,
+        };
+        // The reference agent reports a skill it could not read, and then
+        // expands the command as a template.
+        if let Some(name) = skill
+            && let Err(error) = &result
+            && let Some(message) = skill_load_error(name, error)
         {
+            self.emit(Update::SkillLoadFailed(message.to_owned())).await;
+            result = self.ask_within(ask(true), resources::REPLY_TIMEOUT).await;
+            // A daemon from before `templates_only` answers the same.
+            if result
+                .as_ref()
+                .is_err_and(|error| skill_load_error(name, error).is_some())
+            {
+                return Ok(None);
+            }
+        }
+        match result? {
             ServerResult::ExpandedPrompt(Some(text))
                 if text.len()
                     <= MAX_STORED_TEXT_BYTES.saturating_sub(prompt.input_prefix().len())
@@ -936,7 +1052,7 @@ impl Worker {
             ServerResult::ExpandedPrompt(Some(_)) => Err(TuiError::Message(
                 "Expanded template is empty or exceeds 4 MiB.".into(),
             )),
-            ServerResult::ExpandedPrompt(None) if !required => Ok(None),
+            ServerResult::ExpandedPrompt(None) if !editor || skill.is_some() => Ok(None),
             ServerResult::ExpandedPrompt(None) => Err(TuiError::Message(
                 "This template is no longer available. Use /reload to refresh commands.".into(),
             )),
@@ -1059,6 +1175,54 @@ impl Worker {
             self.cancel_extension_command(session_id).await;
             return Ok(());
         }
+        // So does the `/mcp` manager.
+        if let Action::McpPanel { session_id, closed } = action {
+            self.mcp_panel(session_id, closed);
+            return Ok(());
+        }
+        if let Action::McpControl(request) = action {
+            self.mcp_control(request);
+            return Ok(());
+        }
+        if let Action::McpSwitch(switch) = action {
+            self.mcp_switch(switch);
+            return Ok(());
+        }
+        if let Action::McpCommand {
+            session_id,
+            command,
+        } = action
+        {
+            self.mcp_command(session_id, command);
+            return Ok(());
+        }
+        if let Action::McpReconnect(request) = action {
+            self.mcp_reconnect(request);
+            return Ok(());
+        }
+        if let Action::McpReloaded(session_id) = action {
+            self.mcp_reloaded(session_id);
+            return Ok(());
+        }
+        // So do a chat's inventory reads and reloads, except an idle
+        // ephemeral chat's, which use the worker's connection.
+        if let Action::ReadResources(session_id) = action {
+            self.read_resources(session_id).await;
+            return Ok(());
+        }
+        if let Action::Reload(session_id) = action {
+            self.reload_resources(session_id).await;
+            return Ok(());
+        }
+        // So does `/login`'s Recheck.
+        if let Action::CheckProvider {
+            session_id,
+            provider,
+        } = action
+        {
+            self.check_provider(session_id, provider).await;
+            return Ok(());
+        }
         if let Action::RefreshExtensionCommands(session_id) = action {
             self.refresh_extension_commands(session_id);
             return Ok(());
@@ -1146,7 +1310,7 @@ impl Worker {
                 }
                 .await;
                 self.emit(match exported {
-                    // Pi prints an HTML destination as given and a JSONL one resolved.
+                    // Upstream prints an HTML destination as given and a JSONL one resolved.
                     Ok(exported) => Update::Transferred(format!(
                         "Session exported to: {}",
                         match format {
@@ -1231,20 +1395,19 @@ impl Worker {
             | Action::SetChatModels(_)
             | Action::Capacity(_)
             | Action::CapacityCheck
+            | Action::CheckProvider { .. }
             | Action::RunExtensionCommand(_)
             | Action::CancelExtensionCommand(_)
+            | Action::McpPanel { .. }
+            | Action::McpControl(_)
+            | Action::McpSwitch(_)
+            | Action::McpCommand { .. }
+            | Action::McpReconnect(_)
+            | Action::McpReloaded(_)
+            | Action::ReadResources(_)
+            | Action::Reload(_)
             | Action::RefreshExtensionCommands(_) => {
                 unreachable!("handled before action admission")
-            }
-            Action::ReloadResources(id) => {
-                if self
-                    .attached
-                    .as_ref()
-                    .is_some_and(|session| session.id == id)
-                {
-                    self.resources(id, true).await;
-                    self.list_extension_commands(id, true);
-                }
             }
             Action::CheckEphemeral => {
                 let mut client = connect(&self.paths).await?;
@@ -1957,6 +2120,7 @@ impl Worker {
             None => None,
         };
         self.leave_extension_command(Some(id));
+        self.leave_mcp(Some(id));
         let branch = self.branch(session.active_branch).await?;
         let nodes = self.history(branch.id, None).await?;
         self.attached = Some(session.clone());
@@ -1990,7 +2154,7 @@ impl Worker {
             self.emit(Update::Status(warning.into())).await;
         }
         if let Some(error) = setup_error {
-            // As in Pi, the launch message goes only to the model the flags
+            // As upstream does, the launch message goes only to the model the flags
             // chose. When they did not apply, it waits in the editor.
             match self
                 .deferred_prompt
@@ -2005,8 +2169,9 @@ impl Worker {
         }
         self.chat_model_state = None;
         self.chat_models(id, None, false).await;
-        self.resources(id, false).await;
+        self.read_resources(id).await;
         self.list_extension_commands(id, false);
+        self.mcp_attached(id);
         self.input_queue = None;
         self.refresh_input_queue(session.id, session.active_branch)
             .await?;
@@ -2133,6 +2298,7 @@ impl Worker {
         };
         let id = session.id;
         self.leave_extension_command(None);
+        self.leave_mcp(None);
         self.branch = None;
         self.run = None;
         self.goal_card = None;

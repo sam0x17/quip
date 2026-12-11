@@ -34,8 +34,7 @@ const MORE_NEWS: &str = "The second directory has two fixtures.";
 /// `bash` call that may detach after 200 ms.
 fn job_config(fixture: &Fixture, endpoint: &str, (runs, slots): (usize, usize)) -> ExecutionConfig {
     let helper = fixture.paths.state.with_file_name("exec-helper");
-    fs::write(&helper, EXEC_HELPER).unwrap();
-    fs::set_permissions(&helper, fs::Permissions::from_mode(0o755)).unwrap();
+    crate::write_executable(&helper, EXEC_HELPER);
     let mut config = ExecutionConfig::qwen(endpoint, "fixture-qwen", helper, 65_536, 4096).unwrap();
     config.max_active_runs = runs;
     config.inference_slots = slots;
@@ -455,7 +454,7 @@ async fn update_mail_never_detaches() {
     let outcome = tool_now(&mut client, &build).await.outcome.unwrap();
     assert_eq!(outcome.structured_content["exit_code"], 0, "{outcome:?}");
     assert!(outcome.structured_content.get("status").is_none());
-    let [ContentBlock::Text { text }] = &outcome.content[..] else {
+    let [ContentBlock::Text { text, .. }] = &outcome.content[..] else {
         panic!("expected one text block: {outcome:?}");
     };
     assert!(text.contains("built"), "{text}");
@@ -592,7 +591,7 @@ async fn a_paused_chat_shows_its_held_job_exit() {
     let note = &shown.unread[0];
     assert_eq!((note.from, note.to), (root.id, root.id));
     assert_eq!(note.origin, AgentMailOrigin::System);
-    let short = job.id.to_string().chars().take(8).collect::<String>();
+    let short = &job.id.to_string()[28..];
     assert!(
         note.preview.starts_with(&format!(
             "Background job {short} failed with exit code 7: echo building;"
@@ -933,9 +932,13 @@ async fn detached_job_timeout_is_a_known_failure() {
     start_turn(&mut client, &root).await;
     let (mut call, _) = requests.root().await;
     const SLOW: &str = "echo started; sleep 30";
+    // The call must still run when the test sees it start and when the mail
+    // detaches it, each a step with the fixture's bound, so its timeout is
+    // as long as one such bound. The timeout's length is not what the test
+    // checks.
     reply(
         &mut call,
-        &tool("slow", "bash", json!({"command": SLOW, "timeout": 2})),
+        &tool("slow", "bash", json!({"command": SLOW, "timeout": 10})),
     )
     .await;
     let (_, build) = running_bash(&mut client, root.id).await;
@@ -944,6 +947,12 @@ async fn detached_job_timeout_is_a_known_failure() {
     let job = detached(&mut client, &build).await;
     close(&mut client, root.id, call, "It runs.").await;
 
+    // The job cannot exit before its timeout, so the fixture's bound on the
+    // notice starts there.
+    let ends = std::time::UNIX_EPOCH + Duration::from_millis(job.timeout_at);
+    if let Ok(left) = ends.duration_since(std::time::SystemTime::now()) {
+        sleep(left).await;
+    }
     let (call, body) = requests.root().await;
     let (event, text) = job_notice(&mut client, root.id, &body).await;
     assert!(
@@ -956,7 +965,7 @@ async fn detached_job_timeout_is_a_known_failure() {
     );
     assert!(
         text.starts_with(&format!(
-            "Your background command `{SLOW}` (job {}) reached its timeout and was stopped, a failure. Its call's 2-second limit still applied",
+            "Your background command `{SLOW}` (job {}) reached its timeout and was stopped, a failure. Its call's 10-second limit still applied",
             job.id
         )),
         "{text}"
@@ -1969,9 +1978,17 @@ async fn a_chatty_job_keeps_writing_across_a_restart() {
         }
     })
     .await;
-    sleep(Duration::from_millis(800)).await;
+    // The spool grows by more than four ticks. A loaded machine can take
+    // hundreds of milliseconds a tick, so the test waits for the ticks
+    // rather than for a time that would hold enough of them.
+    bounded(async {
+        while spooled() <= before + 20 {
+            assert_eq!(liveness(&chatty.process), Liveness::Running);
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
     assert_eq!(liveness(&chatty.process), Liveness::Running);
-    assert!(spooled() > before + 20, "{before} {}", spooled());
 
     // The next daemon reports the ended job with its output.
     let (daemon, mut client) = fixture

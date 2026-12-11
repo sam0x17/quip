@@ -738,7 +738,7 @@ pub fn import_report(
 
 /// Whether a file given to `quip session import FILE` is a Claude Code
 /// session or a Codex rollout, judged from its name and first lines. `None`
-/// leaves it to the Quip and Pi importers.
+/// leaves it to the Quip and version 3 session importers.
 pub fn sniff_transcript(path: &Path) -> io::Result<Option<ExternalAgent>> {
     let name = path
         .file_name()
@@ -778,9 +778,9 @@ pub fn sniff_transcript(path: &Path) -> io::Result<Option<ExternalAgent>> {
     let claude_named = name
         .strip_suffix(".jsonl")
         .is_some_and(claude::is_session_id);
-    let quip_or_pi = probe
+    let quip_or_legacy = probe
         .as_ref()
         .and_then(|probe| probe.kind.as_deref())
         .is_some_and(|kind| matches!(kind, "quip_session" | "session"));
-    Ok((claude_named && !quip_or_pi).then_some(ExternalAgent::ClaudeCode))
+    Ok((claude_named && !quip_or_legacy).then_some(ExternalAgent::ClaudeCode))
 }

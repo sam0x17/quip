@@ -1,6 +1,8 @@
-//! The text of a format 2 mail node: each message with its sender, time and
-//! the exact call that answers it, then what the recipient owes and awaits.
-//! Everything shown comes from the node, so the text never changes.
+//! The text of a format 2 or 3 mail node: each message with its sender, time
+//! and the exact call that answers it, then what the recipient owes and
+//! awaits. Everything shown comes from the node, so the text never changes.
+//! Format 3 names a message or session by the last eight characters of its
+//! ID, format 2 by the first eight.
 
 use super::native::Shown;
 use quip_types::*;
@@ -45,16 +47,16 @@ pub(super) fn render(
             match (owed.waiting, owed.asked_at) {
                 (true, Some(at)) => format!(
                     "{} ({name}, waiting {})",
-                    short(owed.question),
+                    parties.short(owed.question),
                     duration(envelope.staged_at.saturating_sub(at))
                 ),
-                (true, None) => format!("{} ({name}, waiting)", short(owed.question)),
+                (true, None) => format!("{} ({name}, waiting)", parties.short(owed.question)),
                 (false, Some(at)) => format!(
                     "{} ({name}, asked {} ago)",
-                    short(owed.question),
+                    parties.short(owed.question),
                     duration(envelope.staged_at.saturating_sub(at))
                 ),
-                (false, None) => format!("{} ({name})", short(owed.question)),
+                (false, None) => format!("{} ({name})", parties.short(owed.question)),
             }
         })
         .collect::<Vec<_>>();
@@ -66,10 +68,10 @@ pub(super) fn render(
             match awaited.asked_at {
                 Some(at) => format!(
                     "{} (answer from {name}, asked {} ago)",
-                    short(awaited.question),
+                    parties.short(awaited.question),
                     duration(envelope.staged_at.saturating_sub(at))
                 ),
-                None => format!("{} (answer from {name})", short(awaited.question)),
+                None => format!("{} (answer from {name})", parties.short(awaited.question)),
             }
         })
         .collect::<Vec<_>>();
@@ -114,7 +116,7 @@ fn entry(
     let mail = &item.item.mail;
     let context = item.context.as_ref();
     let kind = mail.kind.as_str();
-    let id = short(mail.id);
+    let id = parties.short(mail.id);
     let sender = parties.describe(mail.from);
     let header = match context.map(|context| (context.origin, context.event.as_ref())) {
         None => format!("{kind} {id} from {sender} (origin unknown)"),
@@ -128,7 +130,7 @@ fn entry(
         )) => format!(
             "{} {} from the user, acting as you, to {} (copy for your information)",
             copied_kind.as_str(),
-            short(copied),
+            parties.short(copied),
             parties.describe(*peer)
         ),
         Some((AgentMailOrigin::System, _)) if mail.from == mail.to => {
@@ -147,7 +149,7 @@ fn entry(
     };
     let _ = write!(text, "{number}. {header}");
     if let Some(reply_to) = mail.reply_to {
-        let _ = write!(text, ", replying to {}", short(reply_to));
+        let _ = write!(text, ", replying to {}", parties.short(reply_to));
     }
     if context.is_some_and(|context| context.captured) {
         let _ = write!(
@@ -304,7 +306,7 @@ impl Parties<'_> {
     /// A session's name, or its short ID when the envelope does not name it.
     fn name(&self, id: SessionId) -> String {
         self.party(id)
-            .map_or_else(|| short(id), |party| party.name.clone())
+            .map_or_else(|| self.short(id), |party| party.name.clone())
     }
 
     /// A session as the recipient sees it.
@@ -316,13 +318,24 @@ impl Parties<'_> {
                 MailRelation::Child => format!("{} (your child agent)", party.name),
                 MailRelation::Other => party.name.clone(),
             },
-            None => short(id),
+            None => self.short(id),
         }
     }
-}
 
-fn short(id: impl std::fmt::Display) -> String {
-    id.to_string().chars().take(8).collect()
+    /// The eight characters of an ID the node shows. IDs are UUIDv7s: the
+    /// first eight characters are the time an ID was made and are shared by
+    /// every ID made within about a minute, and the last eight are random.
+    /// Format 2 nodes showed the first eight and still do, so their text
+    /// never changes; later nodes show the last eight, as the terminal does.
+    fn short(&self, id: impl std::fmt::Display) -> String {
+        let id = id.to_string();
+        if self.0.format <= 2 {
+            id.chars().take(8).collect()
+        } else {
+            let skip = id.chars().count().saturating_sub(8);
+            id.chars().skip(skip).collect()
+        }
+    }
 }
 
 fn list(entries: &[String]) -> String {

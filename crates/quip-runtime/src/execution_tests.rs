@@ -1390,7 +1390,7 @@ async fn agent_mail_read_returns_whole_messages_the_session_may_read() {
             .content
             .iter()
             .filter_map(|block| match block {
-                ContentBlock::Text { text } => Some(text.as_str()),
+                ContentBlock::Text { text, .. } => Some(text.as_str()),
                 _ => None,
             })
             .collect::<String>();
@@ -1415,7 +1415,7 @@ async fn agent_mail_read_returns_whole_messages_the_session_may_read() {
                 text,
                 format!(
                     "Not read: {} is not a message you sent or received. Nothing was read.",
-                    &stranger.to_string()[..8]
+                    &stranger.to_string()[28..]
                 )
             ),
             other => panic!("expected a refusal, got {other:?}"),

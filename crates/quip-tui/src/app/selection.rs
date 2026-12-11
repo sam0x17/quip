@@ -1,4 +1,4 @@
-//! Fullscreen mouse selection, after Pi 1.8.0's `TuiAltScreen`.
+//! Fullscreen mouse selection, after the upstream 1.8.0 `TuiAltScreen`.
 //!
 //! A left drag selects transcript text cell by cell, a double click selects a word and a triple
 //! click a line; a drag after either extends the selection by whole words or lines. Dragging
@@ -20,15 +20,15 @@ use tokio::sync::mpsc;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-/// Pi's `DOUBLE_CLICK_INTERVAL_MS`: presses on the same word this close together count up.
+/// The upstream `DOUBLE_CLICK_INTERVAL_MS`: presses on the same word this close together count up.
 const CLICK_INTERVAL: Duration = Duration::from_millis(500);
 /// A drag held on the transcript's first or last row scrolls it one row this often.
 const AUTO_SCROLL_INTERVAL: Duration = Duration::from_millis(50);
-/// How long a flash shows: Pi's default, and its `COPY_ERROR_FLASH_DURATION_MS` for a copy that
+/// How long a flash shows: the upstream default, and its `COPY_ERROR_FLASH_DURATION_MS` for a copy that
 /// failed.
 pub(super) const FLASH_DURATION: Duration = Duration::from_millis(1000);
 pub(super) const ERROR_FLASH_DURATION: Duration = Duration::from_millis(5000);
-/// iTerm2's default word characters, which Pi's fullscreen word selection joins words across.
+/// iTerm2's default word characters, which the upstream fullscreen word selection joins words across.
 const JOINERS: [&str; 7] = ["/", "-", "+", "\\", "~", "_", "."];
 
 /// A cell of the document: an absolute row and a display column.
@@ -87,7 +87,7 @@ struct AutoScroll {
     next: Instant,
 }
 
-/// Pi's selection state: an anchor and a head that the pointer moves, with the unit a press
+/// The upstream selection state: an anchor and a head that the pointer moves, with the unit a press
 /// chose.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Selection {
@@ -103,7 +103,7 @@ pub(super) struct Selection {
     auto_scroll: Option<AutoScroll>,
 }
 
-/// A transient message at the top right of the fullscreen view, an entry of Pi's
+/// A transient message at the top right of the fullscreen view, an entry of the upstream
 /// `AltScreenFlashContainer`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Flash {
@@ -122,9 +122,9 @@ impl<'a> Rows<'a> {
         Self { lines, width }
     }
 
-    /// A row's text as the frame laid it out, cut at the frame's width. Pi pads text and
+    /// A row's text as the frame laid it out, cut at the frame's width. Upstream pads text and
     /// Markdown lines to the full width with spaces, so a row with any text is padded the same
-    /// way, while an empty row stays empty, as Pi's spacers do.
+    /// way, while an empty row stays empty, as the upstream spacers do.
     pub fn text(&self, row: usize) -> String {
         let Some(line) = self.lines.get(row) else {
             return String::new();
@@ -147,7 +147,7 @@ impl<'a> Rows<'a> {
         text
     }
 
-    /// A row as the screen shows it, which the highlight reads. With the scrollbar, that is Pi's
+    /// A row as the screen shows it, which the highlight reads. With the scrollbar, that is the upstream
     /// screen line after `paintScrollbar`: the row cut before the last column and padded up to
     /// it, then the scrollbar's cell, so every row reaches the scrollbar, a blank one included.
     fn screen_text(&self, row: usize, scrollbar: bool) -> String {
@@ -163,7 +163,7 @@ impl<'a> Rows<'a> {
 }
 
 impl Selection {
-    /// Pi's left press: count the click, then anchor a cell, or select the word or the line
+    /// The upstream left press: count the click, then anchor a cell, or select the word or the line
     /// under it for a second or third click on the same word.
     pub fn press(&mut self, point: DocPoint, rows: &Rows<'_>, now: Instant) {
         self.auto_scroll = None;
@@ -187,7 +187,7 @@ impl Selection {
         self.dragged = false;
     }
 
-    /// Pi's `getClickCount`: presses on the same word within the interval count one to
+    /// The upstream `getClickCount`: presses on the same word within the interval count one to
     /// three, then start over. A press with no word under it counts one and is forgotten.
     fn count_click(&mut self, row: usize, word: Option<(DocPoint, DocPoint)>, now: Instant) -> u8 {
         let word = word.map(|(start, end)| (start.col, end.col));
@@ -235,7 +235,7 @@ impl Selection {
         Some(!self.dragged && self.unit == Unit::Char && anchor.same_cell(point))
     }
 
-    /// Pi's `updateSelectionFocus`: move the head to `point`, or for a word or line selection,
+    /// The upstream `updateSelectionFocus`: move the head to `point`, or for a word or line selection,
     /// to the end of the word or line there that lies away from the one first selected.
     pub fn extend(&mut self, point: DocPoint, rows: &Rows<'_>) {
         let Some(initial) = self.initial.filter(|_| self.unit != Unit::Char) else {
@@ -271,7 +271,7 @@ impl Selection {
         }
     }
 
-    /// Pi's `getActiveSelectionText`: each row's selected cells without trailing whitespace,
+    /// The upstream `getActiveSelectionText`: each row's selected cells without trailing whitespace,
     /// joined with newlines. Wrapped rows stay separate lines. `None` when that is empty.
     pub fn text(&self, rows: &Rows<'_>) -> Option<String> {
         let (start, end) = self.bounds()?;
@@ -288,7 +288,7 @@ impl Selection {
         (!text.is_empty()).then_some(text)
     }
 
-    /// Pi's `clearTextSelection`: drop the selection and any press or drag, but keep the click
+    /// The upstream `clearTextSelection`: drop the selection and any press or drag, but keep the click
     /// history.
     pub fn clear(&mut self) {
         *self = Self {
@@ -297,12 +297,12 @@ impl Selection {
         };
     }
 
-    /// Pi's `resetTextSelection`: also forget the last click.
+    /// The upstream `resetTextSelection`: also forget the last click.
     pub fn reset(&mut self) {
         *self = Self::default();
     }
 
-    /// Pi's focus-out handling: a drag in progress ends and its selection goes, while a
+    /// The upstream focus-out handling: a drag in progress ends and its selection goes, while a
     /// selection already released stays. Returns whether the screen must redraw.
     pub fn focus_lost(&mut self) -> bool {
         let pressed = self.pressed;
@@ -320,7 +320,7 @@ impl Selection {
         visible
     }
 
-    /// Pi's `updateSelectionAutoScroll`: a drag on the first transcript row scrolls up and one
+    /// The upstream `updateSelectionAutoScroll`: a drag on the first transcript row scrolls up and one
     /// on the last row scrolls down, one row per interval while it stays there.
     fn hold_edge(&mut self, direction: isize, pointer: (u16, u16), now: Instant) {
         if direction == 0 {
@@ -354,7 +354,7 @@ fn columns(text: &str) -> usize {
     text.graphemes(true).map(UnicodeWidthStr::width).sum()
 }
 
-/// Pi's `getGraphemeCellRange`: the cells of the grapheme drawn at `column`.
+/// The upstream `getGraphemeCellRange`: the cells of the grapheme drawn at `column`.
 fn grapheme_cells(text: &str, column: usize) -> Option<(usize, usize)> {
     let mut start = 0;
     for grapheme in text.graphemes(true) {
@@ -367,7 +367,7 @@ fn grapheme_cells(text: &str, column: usize) -> Option<(usize, usize)> {
     None
 }
 
-/// Pi's `getWordSelection`: the word segment at `column` and the selectable segments joined to
+/// The upstream `getWordSelection`: the word segment at `column` and the selectable segments joined to
 /// it, or the other segment there, such as a run of spaces. `None` past the end of the text.
 /// A segment is selectable when it holds a letter or digit or is a joiner, and two selectable
 /// neighbors join when either is a joiner.
@@ -408,7 +408,7 @@ fn word_at(text: &str, column: usize) -> Option<(usize, usize)> {
     Some((segments[first].start, segments[last].end))
 }
 
-/// Pi's `getSelectionColumns`: the cells of `line`, document row `row`, that `bounds` covers
+/// The upstream `getSelectionColumns`: the cells of `line`, document row `row`, that `bounds` covers
 /// between `min` and `max`. The first row starts at the whole grapheme under its point, and
 /// the last row ends after the grapheme under its point, or at its boundary.
 fn selected_columns(
@@ -446,7 +446,7 @@ impl App {
         Rows::new(&self.view.document, usize::from(self.view.area.width))
     }
 
-    /// Pi's `getScrollSelectionPoint`: the document cell under a screen cell, with the row held
+    /// The upstream `getScrollSelectionPoint`: the document cell under a screen cell, with the row held
     /// to the transcript rows on screen and the column to the transcript's width.
     fn document_point(&self, column: u16, row: u16) -> Option<DocPoint> {
         let area = self.view.area;
@@ -514,7 +514,7 @@ impl App {
                 let point = self.document_point(mouse.column, mouse.row)?;
                 let rows = Rows::new(&self.view.document, usize::from(self.view.area.width));
                 let released = self.selection.release(point, &rows);
-                // Pi's order for a click, a left press and release on one cell with no drag
+                // The upstream order for a click, a left press and release on one cell with no drag
                 // between them: the OSC 8 link under it opens (PX13), then the item it hit
                 // toggles, and a click nothing takes drops the selection. A click's selection is
                 // a single cell, which shows nothing, so it is dropped either way.
@@ -522,7 +522,7 @@ impl App {
                     self.click(mouse.column, mouse.row);
                     self.selection.clear();
                 } else if let Some(text) = self.selection.text(&rows) {
-                    // Pi copies on release while `fullscreenCopyOnSelect` is on, its default.
+                    // Upstream copies on release while `fullscreenCopyOnSelect` is on, its default.
                     // The worker copies, so a slow clipboard tool never holds the screen.
                     if actions.try_send(Action::CopyText(text)).is_err() {
                         self.screen_flash("Copy failed", ERROR_FLASH_DURATION);
@@ -534,7 +534,7 @@ impl App {
         }
     }
 
-    /// Pi's focus-out: a drag in progress ends, and a transcript search label loses its hover
+    /// The upstream focus-out: a drag in progress ends, and a transcript search label loses its hover
     /// underline. Returns whether the screen must redraw.
     pub(super) fn focus_lost(&mut self) -> bool {
         let selection = self.selection.focus_lost();
@@ -545,7 +545,7 @@ impl App {
         selection || hover
     }
 
-    /// Pi's fullscreen `flash`: show `text` at the top right for `lasts`, below any flash
+    /// The upstream fullscreen `flash`: show `text` at the top right for `lasts`, below any flash
     /// already showing.
     pub(super) fn screen_flash(&mut self, text: &str, lasts: Duration) {
         self.flashes.push(Flash {
@@ -554,7 +554,7 @@ impl App {
         });
     }
 
-    /// Report a copy the worker finished: Pi flashes `Copied!`, or the error, or `Copy failed`
+    /// Report a copy the worker finished: upstream flashes `Copied!`, or the error, or `Copy failed`
     /// when the error has no message.
     pub(super) fn copied(&mut self, result: Result<(), String>) {
         match result {
@@ -583,7 +583,7 @@ impl App {
         self.auto_scroll(now) || expired
     }
 
-    /// Pi's `autoScrollSelection`: scroll one row for each interval that passed and move the
+    /// The upstream `autoScrollSelection`: scroll one row for each interval that passed and move the
     /// head to the pointer, or stop when the view cannot move. Returns whether to redraw.
     fn auto_scroll(&mut self, now: Instant) -> bool {
         let mut redraw = false;
@@ -607,7 +607,7 @@ impl App {
     }
 
     /// Reverse the selected cells on screen. `top` is the first document row the frame shows.
-    /// Pi paints the selection after the scrollbar and the overlays, up to the transcript's
+    /// Upstream paints the selection after the scrollbar and the overlays, up to the transcript's
     /// right edge, so it covers transcript search's panel, the jump button and the scrollbar's
     /// cell too. Search highlights alone stop before the scrollbar.
     pub(super) fn draw_selection(&self, buffer: &mut Buffer, top: usize) {
@@ -616,7 +616,7 @@ impl App {
         };
         let area = self.view.area;
         let width = usize::from(area.width);
-        // Pi composites the search panel into its rows' screen lines, which pads them to the
+        // Upstream composites the search panel into its rows' screen lines, which pads them to the
         // full width, so a blank row behind the panel is selected across.
         let panel = self
             .search
@@ -642,7 +642,7 @@ impl App {
         }
     }
 
-    /// Pi's `compositeFlashes`, the last layer of a frame: each flash takes a row from the top,
+    /// The upstream `compositeFlashes`, the last layer of a frame: each flash takes a row from the top,
     /// right-aligned, as ` {text} ` in reverse video, cut to the width. Only the newest flashes
     /// that fit are shown.
     pub(super) fn draw_flashes(&self, buffer: &mut Buffer, area: Rect) {
@@ -666,13 +666,13 @@ impl App {
         }
     }
 
-    /// Clear the selection whenever the transcript is replaced rather than extended, as Pi does
+    /// Clear the selection whenever the transcript is replaced rather than extended, as upstream does
     /// before it renders a session's entries again.
     pub(super) fn reset_selection(&mut self) {
         self.selection.reset();
     }
 
-    /// Pi drops the selection and its flashes before the terminal leaves fullscreen.
+    /// Upstream drops the selection and its flashes before the terminal leaves fullscreen.
     pub(super) fn reset_pointer(&mut self) {
         self.selection.reset();
         self.flashes.clear();

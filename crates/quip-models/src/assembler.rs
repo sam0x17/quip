@@ -269,7 +269,7 @@ impl Assembler {
                     "model output reached its length limit",
                 ));
             }
-            // Pi retries these, as OpenRouter and similar gateways send them
+            // These are retried, as OpenRouter and similar gateways send them
             // when an upstream fails mid-stream.
             Some(FinishReason::Other(reason)) if reason == "error" || reason == "network_error" => {
                 return Err(ModelError::transient(
@@ -311,6 +311,8 @@ impl Assembler {
             tool_calls: calls,
             usage: self.partial.usage.clone(),
             finish_reason: reason,
+            parts: Vec::new(),
+            refusal: None,
         })
     }
 }

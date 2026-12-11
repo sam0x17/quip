@@ -12,7 +12,7 @@ pub struct ImageDimensions {
 
 /// Read the stored pixel dimensions from a PNG, JPEG, GIF or WebP header
 /// without decoding the image. Returns `None` for other formats and for
-/// truncated or inconsistent headers. EXIF orientation is ignored, as in Pi's
+/// truncated or inconsistent headers. EXIF orientation is ignored, as in the
 /// image fallback text; the vision-token estimates in `quip-models` are
 /// symmetric in width and height.
 pub fn read_image_dimensions<R: Read + Seek>(reader: R) -> Option<ImageDimensions> {

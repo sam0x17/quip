@@ -3,6 +3,7 @@
 
 use crate::keymap::{Keymap, Platform, conflicts, file};
 use quip_runtime::RuntimePaths;
+use quip_types::compat::{AGENT_DIR_VAR, HOME_AGENT_DIR};
 use std::{
     env,
     ffi::OsString,
@@ -15,34 +16,34 @@ pub(crate) struct Loaded {
 }
 
 /// The keybinding file in use, what it sets, and what is wrong with it. Messages leave out the
-/// file's path: `path` heads them wherever they are listed, as Pi heads a theme's diagnostics.
+/// file's path: `path` heads them wherever they are listed, as a theme's diagnostics are headed.
 pub(crate) struct Keybindings {
-    /// The file the keymap came from: `<config>/keybindings.toml` or `.json`, or Pi's
+    /// The file the keymap came from: `<config>/keybindings.toml` or `.json`, or the compatible
     /// `<agent dir>/keybindings.json`. `None` when there is no file.
     pub path: Option<PathBuf>,
-    /// Pi's defaults for the platform with the file applied, or why the file could not be read,
+    /// The upstream defaults for the platform with the file applied, or why the file could not be read,
     /// such as a parse error with the parser's line and column.
     pub keymap: Result<Keymap, String>,
     /// Entries the file sets that have no effect, conflicts, and an ignored second file.
     pub issues: Vec<String>,
 }
 
-/// Read the presentation files for `paths`, finding Pi's agent directory from this process's
+/// Read the presentation files for `paths`, finding the compatible agent directory from this process's
 /// environment.
 pub(crate) fn load(paths: &RuntimePaths, platform: Platform) -> Loaded {
-    let pi = pi_agent_dir(|name| env::var_os(name));
+    let agent_dir = compat_agent_dir(|name| env::var_os(name));
     Loaded {
-        keybindings: keybindings(&paths.config, pi.as_deref(), platform),
+        keybindings: keybindings(&paths.config, agent_dir.as_deref(), platform),
     }
 }
 
 /// Read the first keybinding file that exists (see [`file::locate`]).
 pub(crate) fn keybindings(
     config: &Path,
-    pi_agent_dir: Option<&Path>,
+    compat_agent_dir: Option<&Path>,
     platform: Platform,
 ) -> Keybindings {
-    let located = file::locate(config, pi_agent_dir);
+    let located = file::locate(config, compat_agent_dir);
     let mut issues = Vec::new();
     if located.ignored_json {
         issues.push(file::IGNORED_JSON.to_owned());
@@ -67,17 +68,17 @@ pub(crate) fn keybindings(
     }
 }
 
-/// Pi's agent directory, by the daemon's rule: `PI_CODING_AGENT_DIR` with a leading `~`
-/// expanded, else `$HOME/.pi/agent`. Empty variables count as unset.
-pub(crate) fn pi_agent_dir(var: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+/// The compatible agent directory, by the daemon's rule: [`AGENT_DIR_VAR`] with a leading `~`
+/// expanded, else [`HOME_AGENT_DIR`] under `$HOME`. Empty variables count as unset.
+pub(crate) fn compat_agent_dir(var: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
     let get = |name: &str| {
         var(name)
             .filter(|value| !value.is_empty())
             .map(PathBuf::from)
     };
     let home = get("HOME");
-    let Some(dir) = get("PI_CODING_AGENT_DIR") else {
-        return home.map(|home| home.join(".pi/agent"));
+    let Some(dir) = get(AGENT_DIR_VAR) else {
+        return home.map(|home| home.join(HOME_AGENT_DIR));
     };
     match (home, dir.strip_prefix("~")) {
         (Some(home), Ok(tail)) => Some(home.join(tail)),
@@ -96,7 +97,7 @@ mod tests {
     }
 
     #[test]
-    fn finds_pi_agent_dir_as_the_daemon_does() {
+    fn finds_the_compatible_agent_dir_as_the_daemon_does() {
         let env = |pairs: &'static [(&'static str, &'static str)]| {
             move |name: &str| {
                 pairs
@@ -106,29 +107,26 @@ mod tests {
             }
         };
         assert_eq!(
-            pi_agent_dir(env(&[("HOME", "/home/u")])),
-            Some(PathBuf::from("/home/u/.pi/agent"))
+            compat_agent_dir(env(&[("HOME", "/home/u")])),
+            Some(Path::new("/home/u").join(HOME_AGENT_DIR))
         );
         assert_eq!(
-            pi_agent_dir(env(&[("HOME", "/home/u"), ("PI_CODING_AGENT_DIR", "")])),
-            Some(PathBuf::from("/home/u/.pi/agent"))
+            compat_agent_dir(env(&[("HOME", "/home/u"), (AGENT_DIR_VAR, "")])),
+            Some(Path::new("/home/u").join(HOME_AGENT_DIR))
         );
         assert_eq!(
-            pi_agent_dir(env(&[
-                ("HOME", "/home/u"),
-                ("PI_CODING_AGENT_DIR", "~/π agent")
-            ])),
+            compat_agent_dir(env(&[("HOME", "/home/u"), (AGENT_DIR_VAR, "~/π agent")])),
             Some(PathBuf::from("/home/u/π agent"))
         );
         assert_eq!(
-            pi_agent_dir(env(&[("HOME", "/home/u"), ("PI_CODING_AGENT_DIR", "~pi")])),
-            Some(PathBuf::from("~pi"))
+            compat_agent_dir(env(&[("HOME", "/home/u"), (AGENT_DIR_VAR, "~other")])),
+            Some(PathBuf::from("~other"))
         );
         assert_eq!(
-            pi_agent_dir(env(&[("PI_CODING_AGENT_DIR", "/srv/pi")])),
-            Some(PathBuf::from("/srv/pi"))
+            compat_agent_dir(env(&[(AGENT_DIR_VAR, "/srv/agent")])),
+            Some(PathBuf::from("/srv/agent"))
         );
-        assert_eq!(pi_agent_dir(env(&[])), None);
+        assert_eq!(compat_agent_dir(env(&[])), None);
     }
 
     #[test]
@@ -141,16 +139,16 @@ mod tests {
     }
 
     #[test]
-    fn reads_pi_keybindings_when_quip_has_none() {
+    fn reads_compatible_keybindings_when_quip_has_none() {
         let config = tempfile::tempdir().unwrap();
-        let pi = tempfile::tempdir().unwrap();
-        let path = pi.path().join("keybindings.json");
+        let agent_dir = tempfile::tempdir().unwrap();
+        let path = agent_dir.path().join("keybindings.json");
         fs::write(
             &path,
             r#"{"app.session.new": "ctrl+l", "selectModel": "alt+m", "app.sesion.new": "x"}"#,
         )
         .unwrap();
-        let loaded = keybindings(config.path(), Some(pi.path()), Platform::default());
+        let loaded = keybindings(config.path(), Some(agent_dir.path()), Platform::default());
         assert_eq!(loaded.path, Some(path));
         let keymap = loaded.keymap.unwrap();
         assert_eq!(keys(&keymap, Action::AppSessionNew), ["ctrl+l"]);

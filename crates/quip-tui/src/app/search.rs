@@ -1,8 +1,8 @@
-//! Pi 1.8.0 fullscreen transcript search (`tui.altScreen.search`).
+//! Upstream 1.8.0 fullscreen transcript search (`tui.altScreen.search`).
 //!
 //! The panel floats over the top-right corner of the transcript with its own
 //! single-line input, so the chat draft stays untouched. Matching, selection,
-//! scrolling and the panel layout follow Pi's `alt-screen-search.js` and
+//! scrolling and the panel layout follow the upstream `alt-screen-search.js` and
 //! `tui-alt-screen.js`.
 
 mod index;
@@ -131,7 +131,7 @@ impl Default for Search {
 }
 
 impl Search {
-    /// Edit the query with Pi's single-line input bindings.
+    /// Edit the query with the upstream single-line input bindings.
     pub fn key(&mut self, key: KeyEvent) {
         let before = self.input.text().to_owned();
         let none = KeyModifiers::NONE;
@@ -179,7 +179,7 @@ impl Search {
         }
     }
 
-    /// Pi keeps a pasted query on one line and expands tabs to four spaces.
+    /// Upstream keeps a pasted query on one line and expands tabs to four spaces.
     pub fn paste(&mut self, text: &str) {
         let text = text.replace(['\r', '\n'], "").replace('\t', "    ");
         let before = self.input.text().len();
@@ -262,7 +262,7 @@ impl Search {
         } else {
             before
         };
-        // Like Pi, every reveal stops following output, even when the match
+        // Like upstream, every reveal stops following output, even when the match
         // is already on screen; on the last page that holds the view still.
         scroll.scroll_to(target, true);
         scroll.top() != before
@@ -357,7 +357,7 @@ impl Search {
         )
     }
 
-    /// Draw the panel over everything else, as Pi composites overlays last.
+    /// Draw the panel over everything else, as upstream composites overlays last.
     pub fn draw(&mut self, frame: &mut Frame) {
         let area = frame.area();
         self.buttons = None;
@@ -424,7 +424,7 @@ impl Search {
         }
     }
 
-    /// Pi's focus-out: no navigation label stays underlined. Returns whether one was.
+    /// The upstream focus-out: no navigation label stays underlined. Returns whether one was.
     pub fn clear_hover(&mut self) -> bool {
         self.hover.take().is_some()
     }
@@ -461,7 +461,7 @@ impl Search {
     }
 }
 
-/// Pi's overlay options `{ anchor: "top-right", width: "40%", minWidth: 32, margin: 1 }`.
+/// The upstream overlay options `{ anchor: "top-right", width: "40%", minWidth: 32, margin: 1 }`.
 pub(super) fn overlay_rect(area: Rect) -> Option<Rect> {
     let available = area.width.saturating_sub(2).max(1);
     let width = ((u32::from(area.width) * 2 / 5) as u16)
@@ -471,7 +471,7 @@ pub(super) fn overlay_rect(area: Rect) -> Option<Rect> {
     (x + width <= area.right() && area.height > 1).then(|| Rect::new(x, area.y + 1, width, 3))
 }
 
-/// Pi's `Input` with prompt `" "`: horizontal scrolling around a reversed
+/// The upstream `Input` with prompt `" "`: horizontal scrolling around a reversed
 /// cursor cell, or a dim placeholder whose first cell carries the cursor.
 fn input_spans(text: &str, cursor: usize, width: usize) -> Vec<Span<'static>> {
     let available = width.saturating_sub(1);
@@ -528,7 +528,7 @@ fn input_spans(text: &str, cursor: usize, width: usize) -> Vec<Span<'static>> {
     spans
 }
 
-/// Pi's strict `sliceByColumn`: graphemes that start inside the range and
+/// The upstream strict `sliceByColumn`: graphemes that start inside the range and
 /// end within it. Returns a contiguous slice of `text`.
 pub(super) fn slice_columns(text: &str, start: usize, length: usize) -> &str {
     let end = start + length;

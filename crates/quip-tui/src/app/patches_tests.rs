@@ -9,7 +9,7 @@ use ratatui::{Terminal, backend::TestBackend};
 
 const PATCH: &str = "--- a/f.txt\n+++ b/f.txt\n@@ -1,2 +1,2 @@\n-old line\n+new line\n same\n";
 
-/// An attached app that draws edits in Pi's box, with the `changes` switch
+/// An attached app that draws edits in the full box, with the `changes` switch
 /// off, so they show their diffs.
 fn boxed_edits() -> App {
     let mut app = attached();
@@ -56,6 +56,7 @@ fn edit_nodes(app: &App, count: usize) -> (Vec<ConversationNode>, Vec<ToolSummar
                 call_id: call_id.clone(),
                 name: "edit".into(),
                 arguments: serde_json::json!({"path": format!("file_{index:02}.txt")}),
+                item: None,
             }],
             ..Message::text(Role::Assistant, "")
         }));
