@@ -79,6 +79,8 @@ fn chat_with_state() -> (App, tempfile::TempDir) {
         branch,
         nodes,
         older: false,
+        summaries: Vec::new(),
+        names: Default::default(),
     });
     app.fullscreen = true;
     draw(&mut app, 60, 20);

@@ -177,6 +177,85 @@ pub(crate) fn logo() -> [Style; 2] {
         .unwrap_or_else(|| logo_styles(None, false))
 }
 
+/// A palette for screen tests. It is installed in the test thread's slot, so
+/// a screen never depends on a probe or on which tests ran before it.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TestPalette {
+    /// Solved from the color replies of the PTY harness's terminal: a dark
+    /// background, xterm's 16 colors and truecolor.
+    Dark,
+    /// A terminal that answers no color query: Pi's ANSI fallback.
+    Fallback,
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_PALETTE: std::cell::Cell<Option<TestPalette>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+impl TestPalette {
+    /// Install this palette on the current thread until the guard drops. Like
+    /// [`install`], it starts a new [`generation`].
+    pub(crate) fn install(self) -> InstalledPalette {
+        self.install_styles(self.styles())
+    }
+
+    /// [`install`](Self::install), with the `name` role's style replaced by `style`.
+    pub(crate) fn install_with(self, name: &str, style: Style) -> InstalledPalette {
+        let styles = self.styles();
+        let mut table: StyleTable = std::array::from_fn(|index| styles.role(index));
+        table[role_index(name).expect("a known role")] = style;
+        self.install_styles(ActiveStyles {
+            table: Some(Arc::new(table)),
+            ..styles
+        })
+    }
+
+    fn styles(self) -> ActiveStyles {
+        match self {
+            Self::Dark => ActiveStyles::system(&fixtures::dark(), true),
+            Self::Fallback => ActiveStyles::system(&Reports::default(), false),
+        }
+    }
+
+    fn install_styles(self, styles: ActiveStyles) -> InstalledPalette {
+        let mut styles = Some(Arc::new(styles));
+        write_slot(|slot| {
+            let previous = slot.styles.take();
+            slot.install(styles.take());
+            styles = previous;
+        });
+        InstalledPalette {
+            palette: TEST_PALETTE.replace(Some(self)),
+            styles,
+        }
+    }
+
+    /// The palette installed on the current thread.
+    pub(crate) fn installed() -> Option<Self> {
+        TEST_PALETTE.get()
+    }
+}
+
+/// Restores the previously installed styles when dropped.
+#[cfg(test)]
+#[must_use = "the palette is uninstalled when the guard drops"]
+pub(crate) struct InstalledPalette {
+    palette: Option<TestPalette>,
+    styles: Option<Arc<ActiveStyles>>,
+}
+
+#[cfg(test)]
+impl Drop for InstalledPalette {
+    fn drop(&mut self) {
+        let styles = self.styles.take();
+        write_slot(|slot| slot.install(styles));
+        TEST_PALETTE.set(self.palette.take());
+    }
+}
+
 fn logo_styles(background: Option<Rgb>, truecolor: bool) -> [Style; 2] {
     const DARK_TERMINAL: [Rgb; 2] = [[0xa1, 0x78, 0xff], [0x49, 0xa7, 0xff]];
     const LIGHT_TERMINAL: [Rgb; 2] = [[0x69, 0x37, 0xd4], [0x14, 0x67, 0xc2]];
@@ -746,6 +825,27 @@ mod tests {
         assert_style(&midpoint, "accent", Some([230, 197, 228]), None);
         assert_style(&midpoint, "toolPendingBg", None, Some([118; 3]));
         assert_style(&midpoint, "text", Some([255; 3]), None);
+    }
+
+    #[test]
+    fn test_palettes_stay_on_their_thread_and_nest() {
+        assert_eq!(TestPalette::installed(), None);
+        let dark = TestPalette::Dark.install();
+        assert_eq!(TestPalette::installed(), Some(TestPalette::Dark));
+        assert_eq!(role("toolSuccessBg").bg, Some(Color::Rgb(27, 49, 25)));
+        assert_eq!(logo()[0].fg, Some(Color::Rgb(0xa1, 0x78, 0xff)));
+        std::thread::spawn(|| assert_eq!(TestPalette::installed(), None))
+            .join()
+            .unwrap();
+        {
+            let _fallback = TestPalette::Fallback.install();
+            assert_eq!(role("toolSuccessBg").bg, None);
+            assert_eq!(role("thinkingText").add_modifier, Modifier::DIM);
+            assert_eq!(logo(), logo_styles(None, false));
+        }
+        assert_eq!(TestPalette::installed(), Some(TestPalette::Dark));
+        drop(dark);
+        assert_eq!(TestPalette::installed(), None);
     }
 
     #[test]

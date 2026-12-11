@@ -63,6 +63,8 @@ pub const APPLY_CLASSES: &[(&str, ApplyClass)] = &[
     ("mcp", ApplyClass::NextUse),
     ("extensions", ApplyClass::NextUse),
     ("prompt_paths", ApplyClass::NextUse),
+    // Every model download reads it when it starts.
+    ("pirate_face_fallback", ApplyClass::NextUse),
     ("system_prompt", ApplyClass::NextTurn),
     ("skills", ApplyClass::NextTurn),
     ("execution", ApplyClass::DaemonStart),
@@ -129,6 +131,7 @@ pub fn changes(before: &Settings, after: &Settings) -> SettingsResult<Vec<Settin
         lightpanda: _,
         lightpanda_executable: _,
         lightpanda_idle_timeout_seconds: _,
+        pirate_face_fallback: _,
     } = after;
     let before = settings_for_merge(before)?;
     let after = settings_for_merge(after)?;
@@ -389,10 +392,11 @@ external_editor = "editor"
 lightpanda = false
 lightpanda_executable = "/bin/lightpanda"
 lightpanda_idle_timeout_seconds = 120
+pirate_face_fallback = false
 "#,
         ) + r#"
 [appearance]
-hide_thinking = true
+hide_thinking = false
 
 [skills]
 codex = false
@@ -465,6 +469,7 @@ command = "/bin/true"
         ("mcp", ApplyClass::NextUse),
         ("extensions", ApplyClass::NextUse),
         ("prompt_paths", ApplyClass::NextUse),
+        ("pirate_face_fallback", ApplyClass::NextUse),
         ("system_prompt", ApplyClass::NextTurn),
         ("skills", ApplyClass::NextTurn),
         ("execution", ApplyClass::DaemonStart),

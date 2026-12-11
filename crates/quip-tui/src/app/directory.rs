@@ -659,6 +659,8 @@ mod tests {
             branch,
             nodes: Vec::new(),
             run,
+            summaries: Vec::new(),
+            names: Default::default(),
         });
     }
 

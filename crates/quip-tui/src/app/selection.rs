@@ -514,10 +514,12 @@ impl App {
                 let point = self.document_point(mouse.column, mouse.row)?;
                 let rows = Rows::new(&self.view.document, usize::from(self.view.area.width));
                 let released = self.selection.release(point, &rows);
-                // Pi's order for a click: the OSC 8 link under it opens (PX13), then the item it
-                // hit toggles (transcript-UI regions), and a click nothing takes drops the
-                // selection.
+                // Pi's order for a click, a left press and release on one cell with no drag
+                // between them: the OSC 8 link under it opens (PX13), then the item it hit
+                // toggles, and a click nothing takes drops the selection. A click's selection is
+                // a single cell, which shows nothing, so it is dropped either way.
                 if released? {
+                    self.click(mouse.column, mouse.row);
                     self.selection.clear();
                 } else if let Some(text) = self.selection.text(&rows) {
                     // Pi copies on release while `fullscreenCopyOnSelect` is on, its default.

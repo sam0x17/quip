@@ -257,6 +257,25 @@ async fn detached(client: &mut Client, call: &ToolInvocation) -> JobRecord {
     assert_eq!(shown["pid"], job.process.pid);
     assert_eq!(job.state, JobState::Running);
     assert_eq!(Some(&job.process), tool.process.as_ref());
+    // The call's display facts say that its command still runs as the job,
+    // with no exit of its own yet.
+    match bounded(client.request(ClientAction::GetToolSummaries {
+        session_id: tool.session_id,
+        call_ids: vec![tool.call_id.clone()],
+    }))
+    .await
+    {
+        Ok(ServerResult::ToolSummaries { summaries, .. }) => {
+            assert_eq!(
+                summaries
+                    .iter()
+                    .map(|summary| (summary.job, summary.exit_code, summary.is_error))
+                    .collect::<Vec<_>>(),
+                [(Some(job.id), None, Some(false))]
+            );
+        }
+        other => panic!("expected tool summaries, got {other:?}"),
+    }
     job
 }
 

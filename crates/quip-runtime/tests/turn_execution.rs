@@ -62,6 +62,10 @@ mod retry;
 mod settings;
 #[path = "turn_execution/settings_reads.rs"]
 mod settings_reads;
+#[path = "turn_execution/tool_patch.rs"]
+mod tool_patch;
+#[path = "turn_execution/tool_summaries.rs"]
+mod tool_summaries;
 
 async fn bounded<T>(future: impl Future<Output = T>) -> T {
     timeout(Duration::from_secs(10), future)

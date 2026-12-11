@@ -1,0 +1,40 @@
+  ⣠⣤⣤⣤⣤⣄⡀
+ ⣾⣿⠋⠉⠉⠙⢿⣿⡄   v<version>
+ ⣿⣿  ⢤⣤⣌⠻⡇   escape interrupt · ctrl+c/ctrl+d clear/exit · / commands · ! bash · ctrl+o more
+ ⠻⢿⣷⣶⣶⣿⣿⣷⡀    Press ctrl+o to show full startup help and loaded resources.
+   ⠉⠉⠉⠉⠉⠛⠛⠂
+ Quip can explain its own features and look up its docs. Ask it how to use or extend Quip.
+
+
+
+ Review and test the store migration.
+
+
+ Starting a reviewer and a tester.
+
+ ⏺ 2 agents started (/agents to manage)
+    ├ Reviewer  Review the migration in crates/quip-store for data-loss risks
+    └ Tester    Run the store tests and report failures
+ ⏺ Reviewer reported its result: No data-loss risks: every drop has a backfill.
+ ⏺ Tester reported its result: All 212 store tests pass.
+
+ Both agents finished; the migration is safe.
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+/work/fixture/project (main)
+0.0%/1.0M (auto)                                                                                      local-qwen4 • high

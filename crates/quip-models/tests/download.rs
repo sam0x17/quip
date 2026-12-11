@@ -2,7 +2,7 @@
 
 use quip_models::download::{
     Artifact, ArtifactManifest, DownloadCancellation, DownloadError, DownloadOptions,
-    DownloadProgress, DownloadSummary, Downloader,
+    DownloadProgress, DownloadSummary, Downloader, FileOutcome, RetryPolicy, TransportFailure,
 };
 use sha2::{Digest, Sha256};
 use std::{fs, os::unix::fs::PermissionsExt, path::Path, sync::Arc, time::Duration};
@@ -175,9 +175,25 @@ fn manifest(url: &str, bytes: &[u8]) -> ArtifactManifest {
     ArtifactManifest::new("fixture-revision", vec![artifact]).unwrap()
 }
 
+/// One request per file, so each scripted reply answers one attempt.
 fn downloader() -> Downloader {
     Downloader::new(DownloadOptions {
         read_timeout: DEADLINE,
+        retry: RetryPolicy::none(),
+        ..DownloadOptions::default()
+    })
+    .unwrap()
+}
+
+/// The default retries without their delays.
+fn retrying_downloader() -> Downloader {
+    Downloader::new(DownloadOptions {
+        read_timeout: DEADLINE,
+        retry: RetryPolicy {
+            backoff: vec![Duration::ZERO],
+            dns_confirm: Some(Duration::ZERO),
+            ..RetryPolicy::default()
+        },
         ..DownloadOptions::default()
     })
     .unwrap()
@@ -534,4 +550,87 @@ async fn manifest_bounds_workers_and_aggregates_cached_and_transferred_bytes() {
     assert_eq!(progress.verified_bytes, progress.total_bytes);
     assert_eq!(progress.transferred_bytes, summary.transferred_bytes);
     assert_eq!(progress.eta, Some(Duration::ZERO));
+}
+
+#[tokio::test]
+async fn an_interrupted_transfer_is_retried_with_a_range_and_counted_once() {
+    let destination = private_directory();
+    let bytes = model();
+    let mut server = Fixture::serve(vec![
+        Reply::interrupted(&bytes),
+        Reply::range(&bytes, ORIGINAL),
+    ])
+    .await;
+    let manifest = manifest(&server.url, &bytes);
+    let mut last = None;
+    let summary = timeout(
+        DEADLINE,
+        retrying_downloader().download(
+            &manifest,
+            destination.path(),
+            &DownloadCancellation::new(),
+            |progress| last = Some(progress),
+        ),
+    )
+    .await
+    .expect("download deadline")
+    .unwrap();
+    server.request().await.assert_full();
+    server.request().await.assert_resume();
+    server.finish().await;
+    assert_eq!(summary.downloaded_files, 1);
+    assert_eq!(summary.transferred_bytes, bytes.len() as u64);
+    let last = last.unwrap();
+    assert_eq!(last.transferred_bytes, bytes.len() as u64);
+    assert_eq!(last.available_bytes, bytes.len() as u64);
+    assert_eq!(fs::read(destination.path().join(MODEL)).unwrap(), bytes);
+}
+
+#[tokio::test]
+async fn the_report_names_each_outcome_and_the_transport_cause() {
+    let destination = private_directory();
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let unreachable = format!("http://{}/model", closed.local_addr().unwrap());
+    drop(closed);
+    let bytes = b"cached artifact";
+    fs::write(destination.path().join("cached"), bytes).unwrap();
+    let artifacts = ["cached", "missing", "later"]
+        .map(|path| Artifact::new(path, &unreachable, bytes.len() as u64, &sha256(bytes)).unwrap());
+    let manifest = ArtifactManifest::new("fixture-revision", artifacts.into()).unwrap();
+    let downloader = Downloader::new(DownloadOptions {
+        max_concurrency: 1,
+        retry: RetryPolicy::none(),
+        ..DownloadOptions::default()
+    })
+    .unwrap();
+    let report = timeout(
+        DEADLINE,
+        downloader.download_report(
+            &manifest,
+            destination.path(),
+            &DownloadCancellation::new(),
+            |_| {},
+        ),
+    )
+    .await
+    .expect("download deadline")
+    .unwrap();
+    assert!(matches!(report.outcomes[0], FileOutcome::Verified));
+    let FileOutcome::Failed(error) = &report.outcomes[1] else {
+        panic!("the second file failed: {:?}", report.outcomes[1]);
+    };
+    assert!(matches!(
+        error,
+        DownloadError::Artifact { source, .. }
+            if matches!(**source, DownloadError::Transport(TransportFailure::Connect))
+    ));
+    assert_eq!(
+        error.to_string(),
+        "artifact missing: artifact download transport failed: connection failed (127.0.0.1)"
+    );
+    assert!(error.fallback_reason().is_some());
+    assert!(matches!(report.outcomes[2], FileOutcome::NotStarted));
+    assert_eq!(report.first_failure, Some(1));
+    assert_eq!(report.summary.cached_files, 1);
+    assert_eq!(report.summary.downloaded_files, 0);
 }

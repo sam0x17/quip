@@ -1,13 +1,18 @@
-use super::{Artifact, DownloadError, DownloadOptions};
+use super::{
+    Artifact, DownloadError, DownloadOptions, TransportFailure,
+    resolve::{ClassifyingResolver, DnsFailure, chain_contains},
+};
 use crate::ProxyPolicy;
 use reqwest::{
     Client, Response, StatusCode, Url,
+    dns::Resolve,
     header::{
         ACCEPT_ENCODING, AUTHORIZATION, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE, ETAG,
         HeaderMap, HeaderName, HeaderValue, IF_RANGE, RANGE,
     },
     redirect::Policy,
 };
+use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
 const MAX_REDIRECTS: usize = 10;
@@ -19,12 +24,34 @@ pub(super) struct Transfer {
     pub etag: Option<String>,
 }
 
-pub(super) fn client(options: &DownloadOptions) -> Result<Client, DownloadError> {
+/// How the client reaches servers. Production uses the system resolver and
+/// the redirect rules below; tests script DNS and may redirect between
+/// loopback origins, which stand in for a CDN host.
+#[derive(Clone)]
+pub(crate) struct Network {
+    pub resolver: Arc<dyn Resolve>,
+    pub loopback_redirects: bool,
+}
+
+impl Network {
+    pub(crate) fn system() -> Self {
+        Self {
+            resolver: ClassifyingResolver::system(),
+            loopback_redirects: false,
+        }
+    }
+}
+
+pub(super) fn client(
+    options: &DownloadOptions,
+    network: &Network,
+) -> Result<Client, DownloadError> {
     if options.connect_timeout.is_zero() || options.read_timeout.is_zero() {
         return Err(DownloadError::InvalidOptions(
             "download timeouts must be nonzero",
         ));
     }
+    let loopback_redirects = network.loopback_redirects;
     let builder = Client::builder()
         .connect_timeout(options.connect_timeout)
         .read_timeout(options.read_timeout)
@@ -34,10 +61,11 @@ pub(super) fn client(options: &DownloadOptions) -> Result<Client, DownloadError>
         .no_brotli()
         .no_deflate()
         .no_zstd()
-        .redirect(Policy::custom(|attempt| {
+        .dns_resolver(ClassifyingResolver::wrapping(network.resolver.clone()))
+        .redirect(Policy::custom(move |attempt| {
             if let Some(previous) = attempt.previous().last()
                 && attempt.previous().len() <= MAX_REDIRECTS
-                && allowed_redirect(previous, attempt.url())
+                && allowed_redirect(previous, attempt.url(), loopback_redirects)
             {
                 return attempt.follow();
             }
@@ -51,10 +79,41 @@ pub(super) fn client(options: &DownloadOptions) -> Result<Client, DownloadError>
                 .map_err(|_| DownloadError::InvalidOptions("invalid download proxy"))?,
         ),
     };
-    builder.build().map_err(|_| DownloadError::Transport)
+    builder
+        .build()
+        .map_err(|_| DownloadError::Transport(TransportFailure::Other))
 }
 
-fn allowed_redirect(previous: &Url, next: &Url) -> bool {
+/// Classify a failed request by its cause. The order matters: a DNS or TLS
+/// failure also counts as a connect failure to reqwest.
+pub(crate) fn classify_request_error(error: &reqwest::Error) -> TransportFailure {
+    if chain_contains(error, &|cause| cause.is::<DnsFailure>()) {
+        TransportFailure::Dns
+    } else if chain_contains(error, &|cause| cause.is::<rustls::Error>()) {
+        TransportFailure::Tls
+    } else if error.is_timeout() {
+        TransportFailure::Timeout
+    } else if error.is_connect() {
+        TransportFailure::Connect
+    } else if error.is_request() {
+        // The connection was established, then closed or reset before a
+        // complete response arrived.
+        TransportFailure::Interrupted
+    } else {
+        TransportFailure::Other
+    }
+}
+
+/// Classify a failed body read: a timeout, or a connection cut mid-transfer.
+pub(crate) fn classify_body_error(error: &reqwest::Error) -> TransportFailure {
+    if error.is_timeout() {
+        TransportFailure::Timeout
+    } else {
+        TransportFailure::Interrupted
+    }
+}
+
+fn allowed_redirect(previous: &Url, next: &Url, loopback_redirects: bool) -> bool {
     if next.host_str().is_none()
         || !next.username().is_empty()
         || next.password().is_some()
@@ -66,21 +125,26 @@ fn allowed_redirect(previous: &Url, next: &Url) -> bool {
     // Authorization. For loopback HTTP fixtures require the same origin.
     match previous.scheme() {
         "https" => next.scheme() == "https",
+        "http" if loopback_redirects => next.scheme() == "http" && super::is_loopback(next),
         "http" => next.origin() == previous.origin(),
         _ => false,
     }
 }
 
+/// Start a transfer. `host` is updated to the host of each request that
+/// answered or failed, which can be a redirect target. Only the host is kept:
+/// redirect URLs can carry signed query strings.
 pub(super) async fn transfer(
     client: &Client,
     artifact: &Artifact,
     resume: Option<(u64, &str)>,
     cancel: &CancellationToken,
+    host: &mut Option<String>,
 ) -> Result<Transfer, DownloadError> {
     if let Some((offset, etag)) =
         resume.filter(|(offset, etag)| (1..artifact.size).contains(offset) && strong_etag(etag))
     {
-        let response = request(client, artifact, Some((offset, etag)), cancel).await?;
+        let response = request(client, artifact, Some((offset, etag)), cancel, host).await?;
         match response.status() {
             StatusCode::PARTIAL_CONTENT => {
                 if validate_resume(response.headers(), offset, artifact.size, etag).is_ok() {
@@ -98,7 +162,7 @@ pub(super) async fn transfer(
         // A validator or representation mismatch invalidates the attempted
         // append. Retry once without Range, before opening the partial for writes.
     }
-    let response = request(client, artifact, None, cancel).await?;
+    let response = request(client, artifact, None, cancel, host).await?;
     full_transfer(response, artifact.size)
 }
 
@@ -107,6 +171,7 @@ async fn request(
     artifact: &Artifact,
     resume: Option<(u64, &str)>,
     cancel: &CancellationToken,
+    host: &mut Option<String>,
 ) -> Result<Response, DownloadError> {
     let mut request = client
         .get(artifact.url.clone())
@@ -122,10 +187,24 @@ async fn request(
             .header(RANGE, format!("bytes={offset}-"))
             .header(IF_RANGE, validator);
     }
-    tokio::select! {
+    let response = tokio::select! {
         biased;
-        _ = cancel.cancelled() => Err(DownloadError::Cancelled),
-        response = request.send() => response.map_err(|_| DownloadError::Transport),
+        _ = cancel.cancelled() => return Err(DownloadError::Cancelled),
+        response = request.send() => response,
+    };
+    match response {
+        Ok(response) => {
+            *host = response.url().host_str().map(str::to_owned);
+            Ok(response)
+        }
+        Err(error) => {
+            *host = error
+                .url()
+                .unwrap_or(&artifact.url)
+                .host_str()
+                .map(str::to_owned);
+            Err(DownloadError::Transport(classify_request_error(&error)))
+        }
     }
 }
 
@@ -284,7 +363,7 @@ mod tests {
     fn redirects_preserve_transport_constraints() {
         let https = Url::parse("https://models.example/path?token=origin-secret").unwrap();
         let http = Url::parse("http://127.0.0.1:8123/artifact?fixture=true").unwrap();
-        let can_follow = |origin, next| allowed_redirect(origin, &Url::parse(next).unwrap());
+        let can_follow = |origin, next| allowed_redirect(origin, &Url::parse(next).unwrap(), false);
         assert!(can_follow(&https, "https://cdn.example/download"));
         assert!(can_follow(&http, "http://127.0.0.1:8123/download"));
         assert!(!can_follow(&https, "http://cdn.example/download"));
@@ -295,6 +374,11 @@ mod tests {
         assert!(!can_follow(&https, "https://cdn.example/download#fragment"));
         assert!(!can_follow(&http, "http://127.0.0.1:8124/download"));
         assert!(!can_follow(&http, "https://127.0.0.1:8123/download"));
+        // Only tests may stand a second loopback origin in for a CDN host.
+        let loopback = |next| allowed_redirect(&http, &Url::parse(next).unwrap(), true);
+        assert!(loopback("http://localhost:8124/download"));
+        assert!(!loopback("http://cdn.example/download"));
+        assert!(!loopback("https://127.0.0.1:8123/download"));
     }
 
     #[tokio::test]
@@ -314,7 +398,7 @@ mod tests {
             read_timeout: Duration::from_secs(30),
             ..DownloadOptions::default()
         };
-        let client = client(&options).unwrap();
+        let client = client(&options, &Network::system()).unwrap();
         let cancel = CancellationToken::new();
         let (received, waiting) = oneshot::channel();
         let (finished, hold) = oneshot::channel();
@@ -334,7 +418,7 @@ mod tests {
             cancel.cancel();
         };
         let download = async {
-            let result = transfer(&client, &artifact, None, &cancel).await;
+            let result = transfer(&client, &artifact, None, &cancel, &mut None).await;
             finished.send(()).unwrap();
             result
         };

@@ -132,6 +132,13 @@ pub struct Snapshot {
 pub trait Session: Send + Sync {
     fn validate(&self, draft: &Draft) -> Result<(), String>;
 
+    /// Whether a settings file exists. Without one the draft holds the
+    /// defaults, and a save creates the file with all of them, which only
+    /// an explicit `/settings` save should do.
+    fn exists(&self) -> bool {
+        true
+    }
+
     /// `None` applies the saved revision without revising it.
     fn save(self: Arc<Self>, draft: Option<Draft>) -> SaveFuture;
 
@@ -168,6 +175,11 @@ pub enum SaveStatus {
         phase: &'static str,
         percent: u8,
         detail: String,
+        /// Messages for the rest of the transfer, oldest first, shown above
+        /// the bar: why a model download continues from Pirate Face, and the
+        /// privacy notice before it joins the swarm. One message may span
+        /// several lines. When the panel is short the newest is kept first.
+        notices: Vec<String>,
     },
     Cancelling,
     Applying,
@@ -195,20 +207,67 @@ impl SaveControl {
         &self.cancellation
     }
 
+    /// Show a transfer's progress. Its notices stay.
     pub fn transfer(&self, phase: &'static str, percent: u8, detail: String) {
-        self.status.send_if_modified(|state| {
-            if matches!(state, SaveStatus::Preparing | SaveStatus::Transfer { .. }) {
-                let next = SaveStatus::Transfer {
+        let percent = percent.min(100);
+        self.status.send_if_modified(|state| match state {
+            SaveStatus::Preparing => {
+                *state = SaveStatus::Transfer {
                     phase,
-                    percent: percent.min(100),
+                    percent,
                     detail,
+                    notices: Vec::new(),
                 };
-                if *state != next {
-                    *state = next;
-                    return true;
-                }
+                true
             }
-            false
+            SaveStatus::Transfer {
+                phase: shown_phase,
+                percent: shown_percent,
+                detail: shown_detail,
+                ..
+            } => {
+                if (*shown_phase, *shown_percent, shown_detail.as_str())
+                    == (phase, percent, detail.as_str())
+                {
+                    return false;
+                }
+                *shown_phase = phase;
+                *shown_percent = percent;
+                *shown_detail = detail;
+                true
+            }
+            _ => false,
+        });
+    }
+
+    /// Add the message `text` below the transfer's earlier ones.
+    pub fn notice(&self, text: &str) {
+        self.status.send_if_modified(|state| {
+            if matches!(state, SaveStatus::Preparing) {
+                *state = SaveStatus::Transfer {
+                    phase: "Downloading",
+                    percent: 0,
+                    detail: String::new(),
+                    notices: Vec::new(),
+                };
+            }
+            let SaveStatus::Transfer { notices, .. } = state else {
+                return false;
+            };
+            notices.push(text.to_owned());
+            true
+        });
+    }
+
+    /// Replace the transfer's detail line until its next progress, such as
+    /// with a countdown.
+    pub fn detail(&self, text: String) {
+        self.status.send_if_modified(|state| match state {
+            SaveStatus::Transfer { detail, .. } if *detail != text => {
+                *detail = text;
+                true
+            }
+            _ => false,
         });
     }
 

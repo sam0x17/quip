@@ -585,6 +585,21 @@ pub enum ClientAction {
         after: Option<ToolInvocationId>,
         limit: u32,
     },
+    /// Display facts for up to [`MAX_TOOL_SUMMARY_IDS`] of a chat's tool
+    /// calls, without their arguments or output. Unknown IDs are left out.
+    /// A daemon too old for this request answers `InvalidRequest`.
+    GetToolSummaries {
+        session_id: SessionId,
+        call_ids: Vec<String>,
+    },
+    /// The patch an `edit` call displayed, cut to at most `max_bytes` (1 to
+    /// [`MAX_TOOL_PATCH_BYTES`]) at a line boundary. Its arguments and other
+    /// output are never sent. A daemon too old for this request answers
+    /// `InvalidRequest`.
+    GetToolPatch {
+        tool_id: ToolInvocationId,
+        max_bytes: u32,
+    },
     ReadBranch {
         branch_id: BranchId,
         before: Option<NodeId>,
@@ -740,6 +755,26 @@ pub enum ServerResult {
     Runs(Vec<Run>),
     Tool(ToolInvocation),
     Tools(Vec<ToolInvocation>),
+    /// `more` lists requested IDs left out to keep the summaries within
+    /// [`MAX_TOOL_SUMMARY_BYTES`]; ask for them again.
+    ToolSummaries {
+        summaries: Vec<ToolSummary>,
+        more: Vec<String>,
+    },
+    /// `patch` is `None` for a call that recorded none: another tool, a failed
+    /// edit, or one still running. `truncated` is set when the edit displayed
+    /// only the head of its patch or the reply was cut at `max_bytes`; `blob`
+    /// is the artifact holding the edit's whole patch, when it saved one.
+    /// `display` holds the edit's display facts, sent with a patch so a
+    /// client can number its lines as Pi numbers an edit's diff; an older
+    /// daemon or edit has none.
+    ToolPatch {
+        patch: Option<String>,
+        truncated: bool,
+        blob: Option<BlobRef>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        display: Option<ToolDisplay>,
+    },
     Nodes(Vec<ConversationNode>),
     Events(Vec<JournalEvent>),
     Mail(Vec<MailItem>),

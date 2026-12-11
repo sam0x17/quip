@@ -23,6 +23,8 @@ mod pi_import;
 mod schema;
 mod session_stats;
 mod session_tree;
+mod tool_patch;
+mod tool_summaries;
 mod transfer;
 mod user_shell;
 
@@ -57,6 +59,7 @@ pub use pi_import::{
 };
 pub use quip_types::AgentTurnTrigger;
 pub use schema::SCHEMA_VERSION;
+pub use tool_patch::{PatchSource, ToolPatchRecord, ToolPatchText};
 pub use transfer::{
     HtmlHeader, IMPORTED_SYSTEM_PROMPT, InspectedSessionExport, MAX_EXPORT_BLOBS,
     MAX_EXPORT_BRANCHES, MAX_EXPORT_NODES, SessionExportSummary, SessionImportRequest,

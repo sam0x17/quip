@@ -1,0 +1,40 @@
+ ⣿⣿  ⢤⣤⣌⠻⡇   escape interrupt · ctrl+c/ctrl+d clear/exit · / commands · ! bash · ctrl+o more
+ ⠻⢿⣷⣶⣶⣿⣿⣷⡀    Press ctrl+o to show full startup help and loaded resources.
+   ⠉⠉⠉⠉⠉⠛⠛⠂
+ Quip can explain its own features and look up its docs. Ask it how to use or extend Quip.
+
+
+
+ Run the tests and fix whatever is broken in src/calc.py.
+
+
+ Thinking...
+
+ I'll look around the project first.
+
+ Ran 1 command, read 2 files
+
+ Thinking...
+
+ Now let me run the test suite.
+
+ Ran python3 tests/run_tests.py (58 lines) · exit 1
+   ⎿  56 checks, 4 failed
+
+ Two bugs: mean uses floor division and round_money truncates. Fixing both.
+
+ Edited src/calc.py (+6 -4)
+
+ Adding edge-case tests.
+
+ Created tests/test_edge.py (32 lines)
+
+ Re-running the suite.
+
+ Ran sleep 3; python3 tests/run_tests.py && python3 tests/test_edge.py (62 lines, 3.1s)
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+/work/fixture/project (main)
+↑10k ↓320 0.2%/1.0M (auto)                                                                            local-qwen4 • high

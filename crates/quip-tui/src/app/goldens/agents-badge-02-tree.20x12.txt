@@ -1,0 +1,12 @@
+ test it on yours.
+
+
+ ⏺ 2 agents started
+    ├ Reviewer  Re…
+    └ Tester    Ru…
+
+────────────────────
+
+────────────────────
+/work/fixture/pro...
+0.0%/1.0M (auto)  lo

@@ -8,8 +8,11 @@ mod environment;
 mod extensions;
 mod goals;
 mod images;
+mod names;
+mod patches;
 mod picker;
 mod shell;
+mod summaries;
 mod tree;
 
 pub(crate) use directory::{DirectoryChoice, DirectoryQuestion, Refused, asks_at_launch};
@@ -146,6 +149,16 @@ pub(crate) enum Action {
     CommitImport,
     /// Discard the staged import.
     CancelImport,
+    /// Fetch these edit patches of the attached chat, in this order,
+    /// instead of any asked for before.
+    ToolPatches {
+        session_id: SessionId,
+        tool_ids: Vec<ToolInvocationId>,
+        /// The serial of the last patch the terminal took in. A listed
+        /// patch answered at or before it was dropped from the cache and is
+        /// wanted again.
+        seen: u64,
+    },
     /// Read the dimensions of tool-result images from their stored headers.
     /// The reads run beside a pending chat command.
     ImageDimensions(Vec<BlobRef>),
@@ -188,12 +201,36 @@ pub(crate) enum Update {
         branch: Branch,
         nodes: Vec<ConversationNode>,
         run: Option<Run>,
+        /// Every display fact known for the calls in `nodes`.
+        summaries: Vec<ToolSummary>,
+        /// The names of the agents `nodes` refer to.
+        names: crate::transcript::AgentNames,
     },
     History {
         branch: Branch,
         nodes: Vec<ConversationNode>,
         older: bool,
+        /// Every display fact known for the calls in `nodes`.
+        summaries: Vec<ToolSummary>,
+        /// The names of the agents `nodes` refer to.
+        names: crate::transcript::AgentNames,
     },
+    /// Display facts that changed for calls already painted.
+    ToolSummaries(Vec<ToolSummary>),
+    /// An edit's patch, converted for display. `None`: the daemon has none.
+    ToolPatch {
+        tool_id: ToolInvocationId,
+        view: Option<std::sync::Arc<crate::transcript::DiffView>>,
+        /// Counts the patch task's answers, this one included.
+        serial: u64,
+    },
+    /// The daemon could not send this patch; it is not asked for again
+    /// until the worker reconnects.
+    ToolPatchFailed(ToolInvocationId),
+    /// Whether the daemon can send patches; it is too old when it cannot.
+    /// `true` after a reconnection also means patches that failed are worth
+    /// asking for again.
+    ToolPatchSupport(bool),
     Session(Session),
     Renamed(Session),
     Deleted(Session),
@@ -488,6 +525,9 @@ pub(crate) async fn work(
         extensions: Default::default(),
         viewing_older: false,
         staged_import: None,
+        tool_summaries: Default::default(),
+        patches: Default::default(),
+        agent_names: Default::default(),
         directory: Default::default(),
     };
     let initial = match mode {
@@ -572,6 +612,9 @@ struct Worker {
     extensions: extensions::Tasks,
     viewing_older: bool,
     staged_import: Option<StagedImport>,
+    tool_summaries: summaries::Summaries,
+    patches: patches::Patches,
+    agent_names: names::Names,
     directory: directory::State,
 }
 
@@ -632,6 +675,10 @@ impl Worker {
                 }
             }
             self.client = Some(client);
+            self.patches.reconnected();
+            if self.tool_summaries.reconnected() {
+                self.emit(Update::ToolPatchSupport(true)).await;
+            }
         }
         let result = exchange(self.client.as_mut().expect("connected"), action).await;
         if result.as_ref().is_err_and(|error| {
@@ -854,6 +901,15 @@ impl Worker {
         if let Action::CancelSummary(id) = action {
             return self.cancel_summary(id).await;
         }
+        if let Action::ToolPatches {
+            session_id,
+            tool_ids,
+            seen,
+        } = action
+        {
+            self.want_patches(session_id, tool_ids, seen);
+            return Ok(());
+        }
         if let Action::CancelImport = action {
             // Closing the transfer connection discards the staged file.
             self.staged_import = None;
@@ -1038,7 +1094,10 @@ impl Worker {
                     .await;
                 }
             },
-            Action::CancelImport | Action::ImageDimensions(_) | Action::CopyText(_) => {
+            Action::CancelImport
+            | Action::ToolPatches { .. }
+            | Action::ImageDimensions(_)
+            | Action::CopyText(_) => {
                 unreachable!("handled before action admission")
             }
             Action::Picker => self.picker().await?,
@@ -1369,10 +1428,17 @@ impl Worker {
                             .await;
                     } else {
                         self.viewing_older = true;
+                        let summaries = self.summaries_for(branch.session_id, &nodes).await;
+                        let names = match self.attached.clone() {
+                            Some(session) => self.names_for(&session, &nodes).await,
+                            None => Default::default(),
+                        };
                         self.emit(Update::History {
                             branch,
                             nodes,
                             older: true,
+                            summaries,
+                            names,
                         })
                         .await;
                     }
@@ -1767,6 +1833,8 @@ impl Worker {
         self.preview = None;
         self.viewing_older = false;
         self.refresh_runs().await?;
+        let summaries = self.summaries_for(id, &nodes).await;
+        let names = self.names_for(&session, &nodes).await;
         self.pending_attach = None;
         self.launch_setup = None;
         self.emit(Update::Attached {
@@ -1775,6 +1843,8 @@ impl Worker {
             branch,
             nodes,
             run: self.run.clone(),
+            summaries,
+            names,
         })
         .await;
         self.directory_shown(id).await;
@@ -1938,6 +2008,9 @@ impl Worker {
         self.input_queue = None;
         self.shell = None;
         self.viewing_older = false;
+        self.tool_summaries.forget();
+        self.patches.forget();
+        self.agent_names.forget();
         if self.pending_attach == Some(id) {
             self.pending_attach = None;
         }
@@ -2008,10 +2081,14 @@ impl Worker {
         {
             if !self.viewing_older {
                 let nodes = self.history(branch.id, None).await?;
+                let summaries = self.summaries_for(session.id, &nodes).await;
+                let names = self.names_for(&session, &nodes).await;
                 self.emit(Update::History {
                     branch: branch.clone(),
                     nodes,
                     older: false,
+                    summaries,
+                    names,
                 })
                 .await;
             }
@@ -2051,6 +2128,7 @@ impl Worker {
                 self.emit(Update::Preview(preview)).await;
             }
         }
+        self.retry_summaries().await;
         self.refresh_mailbox(session.id).await;
         if self.goal_refresh.is_some_and(|at| Instant::now() >= at) {
             self.refresh_goal_card(session.id).await;

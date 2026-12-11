@@ -1,33 +1,79 @@
 use super::{
-    Entry, EntryKind, MAX_SCAN_BYTES, MUTED, Rows, ToolPreview, fragment, json_preview, sanitize,
+    EditDiff, Item, MAX_SCAN_BYTES, Rows, agent,
+    diff::{DiffRole, DiffView},
+    fragment,
+    group::CallView,
+    json_preview, sanitize,
 };
-use ratatui::{style::Style, text::Span};
+use quip_types::{ToolState, ToolSummary};
+use ratatui::{
+    style::{Modifier, Style},
+    text::Span,
+};
 
-pub(super) fn render_tool(
-    rows: &mut Rows,
-    width: u16,
-    name: &str,
-    call: &ToolPreview,
-    args: &str,
-    result: Option<&Entry>,
-    expanded: bool,
-) {
-    let failed =
-        result.is_some_and(|entry| matches!(entry.kind, EntryKind::Tool { failed: true, .. }));
-    let base = match (result, failed) {
-        (None, _) => rows.theme.tool_pending,
+const LOADING: &str = "Loading diff…";
+const UNAVAILABLE: &str = "Diff unavailable from this daemon; quip restart to update";
+const FAILED: &str = "Diff unavailable: the daemon could not send it";
+
+/// How a call's box is drawn besides the call itself.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) struct BoxState {
+    /// Pi's expanded level rather than its collapsed one.
+    pub(super) expanded: bool,
+    /// What a settled edit's box shows below its title.
+    pub(super) diff: Option<EditDiff>,
+    /// The call's outcome is unknown and the chat is ephemeral, which
+    /// changes how the box says to settle it.
+    pub(super) ephemeral: bool,
+    /// The single call's row the box was opened from. A click on the box at
+    /// its last level returns to that row (design 3.1).
+    pub(super) row: Option<Item>,
+}
+
+/// A Pi tool box: a separator row, then a padded box of the title and body.
+/// A settled edit's body is its diff, as in Pi, whatever `expanded` says. An
+/// agent tool's body says in words what it asked for and what it recorded,
+/// names standing for agent IDs, with Pi's ten-line fallback cap while
+/// collapsed. A call whose outcome is unknown, which only a call with facts
+/// can be, is an error box followed by a line on settling it.
+pub(super) fn render_tool(rows: &mut Rows, width: u16, view: &CallView<'_>, state: &BoxState) {
+    let BoxState {
+        expanded,
+        ref diff,
+        ephemeral,
+        ref row,
+    } = *state;
+    let CallView {
+        name,
+        preview: call,
+        args,
+        result,
+        summary,
+        ..
+    } = *view;
+    let failed = view.failed();
+    let unknown = view.unknown();
+    let base = match (result, failed || unknown) {
         (_, true) => rows.theme.tool_error,
-        (_, false) => rows.theme.tool_success,
+        (None, false) => rows.theme.tool_pending,
+        (Some(_), false) => rows.theme.tool_success,
     };
+    let start = rows.pushed;
     rows.blank(Style::new());
     rows.blank(base);
     let shell = matches!(name, "bash" | "shell");
     let title_name = if shell { "$" } else { name };
+    let agent = view.agent().is_some();
+    let (detail, range) = if agent {
+        agent::title(view)
+    } else {
+        (call.detail.clone(), call.range.clone())
+    };
     let mut title = vec![Span::styled(title_name, rows.theme.tool_title)];
-    if !call.detail.is_empty() {
+    if !detail.is_empty() {
         title.push(Span::raw(" "));
         title.push(Span::styled(
-            call.detail.as_str(),
+            detail.as_str(),
             if shell {
                 rows.theme.tool_title
             } else {
@@ -35,9 +81,9 @@ pub(super) fn render_tool(
             },
         ));
     }
-    if !call.range.is_empty() {
+    if !range.is_empty() {
         title.push(Span::styled(
-            call.range.as_str(),
+            range.as_str(),
             if name == "read" {
                 rows.theme.warning
             } else {
@@ -46,39 +92,86 @@ pub(super) fn render_tool(
         ));
     }
     rows.styled(&title, width, base, true);
-    if name == "write" && !args.is_empty() {
+    if agent {
+        // A failure shows what was asked only when expanded, above Pi's
+        // error output; a success or pending call shows it with what the
+        // result recorded.
+        let (mut lines, done) = agent::details(view);
+        if failed {
+            lines.retain(|_| expanded);
+        } else if result.is_some() {
+            lines.extend(done);
+        }
+        if !lines.is_empty() {
+            rows.blank(base);
+            let limit = if expanded { usize::MAX } else { 10 };
+            let output = lines.join("\n");
+            render_tool_body(
+                rows,
+                width,
+                &output,
+                limit,
+                false,
+                base,
+                rows.theme.tool_output,
+            );
+        }
+    } else if name == "write" && !args.is_empty() {
         rows.blank(base);
-        render_tool_body(
-            rows,
-            width,
-            args,
-            if expanded { usize::MAX } else { 10 },
-            false,
-            base,
-            rows.theme.tool_output,
-        );
+        render_write_body(rows, width, args, expanded, base);
     } else if expanded && call.detail.is_empty() && !args.is_empty() {
         rows.blank(base);
         rows.padded(args, width, rows.theme.tool_output, base, false);
     }
-    if let Some(result) = result {
+    let edited = name == "edit" && result.is_some() && !failed;
+    if agent && !failed {
+        // Its result is in the body above.
+    } else if edited {
+        if let Some(diff) = diff {
+            rows.blank(base);
+            let dim = crate::palette::role("dim");
+            match diff {
+                EditDiff::Loading => rows.padded(LOADING, width, dim, base, true),
+                EditDiff::Unavailable => rows.padded(UNAVAILABLE, width, dim, base, true),
+                EditDiff::Failed => rows.padded(FAILED, width, dim, base, true),
+                EditDiff::Ready(view) => render_diff(rows, width, view, base),
+            }
+        }
+    } else if let Some(result) = result {
+        // Pi draws a failed call's result with its tool's renderer too, so
+        // a failure takes its tool's cap: the last 5 lines of a command,
+        // the first 15 of grep and 20 of find or ls, 10 of read, and the
+        // whole error of an edit or a write.
         let limit = match (expanded, failed, name) {
             (true, false, "write") => 0,
             (true, _, _) => usize::MAX,
-            (_, true, _) => 10,
+            (_, true, "edit" | "write") => usize::MAX,
             (_, _, "bash" | "shell") => 5,
             (_, _, "grep") => 15,
             (_, _, "find" | "ls") => 20,
-            (_, _, _) => 0,
+            (_, true, "read") => 10,
+            (_, _, "read" | "write") => 0,
+            // Pi's fallback for a tool without a renderer of its own, such
+            // as web_fetch or an MCP tool (`FALLBACK_PREVIEW_LINES`).
+            (_, _, _) => 10,
         };
         if limit > 0 {
-            let output = result
+            let mut output = result
                 .sections
                 .iter()
                 .map(|section| section.body.trim_end_matches('\n'))
                 .filter(|body| !body.is_empty())
                 .collect::<Vec<_>>()
                 .join("\n");
+            if shell && !unknown {
+                let final_newline = result
+                    .sections
+                    .iter()
+                    .rev()
+                    .find(|section| !section.body.trim_end_matches('\n').is_empty())
+                    .is_some_and(|section| section.body.ends_with('\n'));
+                output = pi_shell_output(output, final_newline, view.exit_failure());
+            }
             if !output.is_empty() {
                 rows.blank(base);
                 let color = if failed && matches!(name, "edit" | "write") {
@@ -91,6 +184,103 @@ pub(super) fn render_tool(
         }
     }
     rows.blank(base);
+    // A settled call's box is clickable between its padding rows, inside its
+    // padding columns, as in Pi; the separator above it is not part of it.
+    // So is a pending box a click opened from its live row.
+    if let Some(id) = &call.id
+        && (result.is_some() || row.is_some())
+    {
+        // An edit shows the same diff at both levels, and a pending box has
+        // no output to expand, so their boxes return to their rows at once.
+        let closes = row
+            .clone()
+            .filter(|_| expanded || name == "edit" || result.is_none());
+        rows.closing_region(
+            start + 2..rows.pushed - 1,
+            true,
+            Item::Tool(id.clone()),
+            expanded,
+            (closes, row.clone()),
+        );
+    }
+    if let Some(summary) = summary.filter(|_| unknown) {
+        rows.padded(
+            &unknown_hint(summary, ephemeral),
+            width,
+            crate::palette::role("dim"),
+            Style::default(),
+            true,
+        );
+    }
+}
+
+/// What Pi's bash renderer shows of a settled command (`bash.js`): its
+/// output, or `(no output)` when it printed nothing, then, when it exited
+/// with a non-zero status, a blank line and `Command exited with code N`,
+/// all trimmed as Pi trims the result's text. Pi appends the status to the
+/// output as printed, so output that ends with a line break leaves two
+/// blank lines above it.
+fn pi_shell_output(output: String, final_newline: bool, exit: Option<i32>) -> String {
+    let mut text = if output.is_empty() {
+        "(no output)".to_owned()
+    } else {
+        output
+    };
+    if let Some(code) = exit {
+        if final_newline {
+            text.push('\n');
+        }
+        text.push_str(&format!("\n\nCommand exited with code {code}"));
+    }
+    text.trim().to_owned()
+}
+
+/// How to settle an unknown outcome. `quip run reconcile-effect` settles
+/// only an ephemeral chat's call whose outcome is still unknown: it reads the
+/// ephemeral effects, not a saved chat's calls, and a call recorded as
+/// settled whose result still reports an unknown effect has nothing left for
+/// it to settle. Otherwise the line only says to check the effect.
+fn unknown_hint(summary: &ToolSummary, ephemeral: bool) -> String {
+    if !ephemeral || summary.state != ToolState::OutcomeUnknown {
+        return "Outcome unknown. Check the effect before you continue.".into();
+    }
+    match summary.run_id {
+        Some(run) => format!(
+            "Outcome unknown. Check the effect, then settle it: quip run reconcile-effect {run} {} succeeded|failed",
+            summary.tool_id
+        ),
+        None => "Outcome unknown. Check the effect, then settle it with quip run reconcile-effect; quip run uncertain-effects lists the IDs".into(),
+    }
+}
+
+/// Pi's `renderDiff` lines, wrapped like its `Text`.
+fn render_diff(rows: &mut Rows, width: u16, view: &DiffView, base: Style) {
+    for line in &view.lines {
+        let style = match line.role {
+            DiffRole::Added => rows.theme.diff_added,
+            DiffRole::Removed => rows.theme.diff_removed,
+            DiffRole::Context => rows.theme.diff_context,
+        };
+        let mut spans = Vec::with_capacity(line.inverse.len() * 2 + 1);
+        let mut at = 0;
+        for range in &line.inverse {
+            if range.start > at {
+                spans.push(Span::styled(&line.text[at..range.start], style));
+            }
+            spans.push(Span::styled(
+                &line.text[range.clone()],
+                style.add_modifier(Modifier::REVERSED),
+            ));
+            at = range.end;
+        }
+        if at < line.text.len() {
+            spans.push(Span::styled(&line.text[at..], style));
+        }
+        rows.styled(&spans, width, base, true);
+    }
+    if let Some(end) = &view.truncated {
+        rows.padded(end, width, crate::palette::role("dim"), base, true);
+    }
 }
 
 fn render_tool_body(
@@ -111,13 +301,7 @@ fn render_tool_body(
         wrapped.padded(text, width, style, base, true);
         let hidden = wrapped.rows.len().saturating_sub(limit) + usize::from(wrapped.omitted);
         if hidden > 0 {
-            rows.padded(
-                &format!("... ({hidden} earlier lines, ctrl+o to expand)"),
-                width,
-                MUTED,
-                base,
-                true,
-            );
+            expand_hint(rows, width, &format!("... ({hidden} earlier lines,"), base);
         }
         let count = wrapped.rows.len().saturating_sub(limit);
         for line in wrapped.rows.into_iter().skip(count) {
@@ -131,12 +315,43 @@ fn render_tool_body(
     }
     let hidden = lines.len().saturating_sub(limit);
     if hidden > 0 {
-        rows.padded(
-            &format!("... ({hidden} more lines, ctrl+o to expand)"),
+        expand_hint(rows, width, &format!("... ({hidden} more lines,"), base);
+    }
+}
+
+/// Pi's hint under a shortened box: `text` muted, then its key hint, the key
+/// dim and ` to expand)` muted.
+pub(super) fn expand_hint(rows: &mut Rows, width: u16, text: &str, base: Style) {
+    let muted = crate::palette::role("muted");
+    let spans = [
+        Span::styled(text, muted),
+        Span::raw(" "),
+        Span::styled("ctrl+o", crate::palette::role("dim")),
+        Span::styled(" to expand", muted),
+        Span::styled(")", muted),
+    ];
+    rows.styled(&spans, width, base, true);
+}
+
+/// Pi's preview of a write's content: its lines without the empty ones at
+/// the end, the first 10 unless expanded, then how many more there are of
+/// how many in all.
+fn render_write_body(rows: &mut Rows, width: u16, content: &str, expanded: bool, base: Style) {
+    let mut lines: Vec<&str> = content.split('\n').collect();
+    while lines.last() == Some(&"") {
+        lines.pop();
+    }
+    let shown = if expanded { lines.len() } else { 10 };
+    for line in lines.iter().take(shown) {
+        rows.padded(line, width, rows.theme.tool_output, base, true);
+    }
+    let hidden = lines.len().saturating_sub(shown);
+    if hidden > 0 {
+        expand_hint(
+            rows,
             width,
-            MUTED,
+            &format!("... ({hidden} more lines, {} total,", lines.len()),
             base,
-            true,
         );
     }
 }

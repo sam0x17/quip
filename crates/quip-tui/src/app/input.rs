@@ -1,6 +1,6 @@
 //! Pi 1.8.0 keyboard actions and editor dispatch.
 
-use super::{Action, App, QueuedInputKind, Screen, completion::Menu, search};
+use super::{Action, App, QueuedInputKind, Screen, completion::Menu, patches::Change, search};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{style::Style, text::Line};
 use std::time::{Duration, Instant};
@@ -74,6 +74,10 @@ impl App {
         // and pause (env-robustness 4.5).
         if self.directory_prompt.is_some() {
             return self.directory_key(key, ctrl_c, actions);
+        }
+        // Alt+O's item focus takes its keys first, and gives up any other.
+        if self.focus.is_some() && self.focus_key(key) {
+            return false;
         }
         if search::toggle_key(key) {
             if self.fullscreen {
@@ -275,6 +279,10 @@ impl App {
             KeyCode::Char('t') if control && !alt => {
                 self.thinking = !self.thinking;
                 self.transcript.set_visibility(self.thinking, self.tools);
+                if let (Some(source), Some(paths)) = (&self.settings_source, &self.paths) {
+                    self.thinking_save
+                        .save(source.clone(), paths.clone(), !self.thinking);
+                }
                 self.transcript.add_notice(
                     if self.thinking {
                         "Thinking blocks: visible".into()
@@ -283,6 +291,10 @@ impl App {
                     },
                     true,
                 );
+            }
+            KeyCode::Char('o') if alt && !control => {
+                self.start_focus();
+                return false;
             }
             KeyCode::Char('o') if control && !alt => self.toggle_tool_output(),
             KeyCode::PageUp if !control => self.scroll.scroll_by(-REGULAR_PAGE),
@@ -363,11 +375,12 @@ impl App {
 
     /// Ctrl+O, which Pi's questions in a chat pass on too.
     pub(super) fn toggle_tool_output(&mut self) {
-        self.tools = !self.tools;
-        self.transcript.set_visibility(self.thinking, self.tools);
-        let state = if self.tools { "expanded" } else { "collapsed" };
-        self.transcript
-            .add_notice(format!("Tool output: {state}"), true);
+        // A second Ctrl+O while the first waits for patches leaves the
+        // transcript as it is.
+        match self.prefetch.as_ref().map(|prefetch| &prefetch.change) {
+            Some(Change::Tools(_)) => self.prefetch = None,
+            _ => self.change_display(Change::Tools(!self.tools)),
+        }
     }
 
     fn toggle_search(&mut self) {
