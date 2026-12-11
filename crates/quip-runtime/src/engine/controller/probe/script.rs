@@ -11,7 +11,7 @@ use crate::{
     RuntimePaths,
     capacity::{
         ProbeAlternative, ProbeConditions, ProbeStep, ProbeStepKind, ProbeStepOutcome,
-        probe::{MeasureContext, Measured, Measurement, ProbeResult, StepProgress},
+        probe::{MeasureContext, Measured, Measurement, ProbeResult, ProbeTrigger, StepProgress},
     },
 };
 use std::{
@@ -42,6 +42,9 @@ pub(crate) struct ScriptedProbe {
     /// Keep a cancelled measurement and its probe engine running while
     /// set, as an engine that takes long to stop does.
     hold_cancel: watch::Sender<bool>,
+    /// What started the last measurement, which decides whether a cold
+    /// page cache refuses it.
+    trigger: Mutex<Option<ProbeTrigger>>,
 }
 
 /// Shared between a test and the daemon it runs.
@@ -62,7 +65,13 @@ impl ScriptedProbe {
             hold_launch: watch::channel(false).0,
             launching: watch::channel(false).0,
             hold_cancel: watch::channel(false).0,
+            trigger: Mutex::new(None),
         })
+    }
+
+    /// What started the last measurement, once one has run.
+    pub fn trigger(&self) -> Option<ProbeTrigger> {
+        *self.trigger.lock().unwrap()
     }
 
     pub fn set_result(&self, result: Option<ScriptedResult>) {
@@ -152,6 +161,7 @@ impl ScriptedMeasurement {
 
 impl Measurement for ScriptedMeasurement {
     async fn measure(&mut self, cx: &mut MeasureContext<'_>) -> Measured {
+        *self.script.trigger.lock().unwrap() = Some(cx.trigger);
         let probe = match &*self.plan {
             EnginePlan::Omlx(plan) => plan.begin_probe(&self.paths, cx.run_id),
             EnginePlan::Llama(plan) => plan.begin_probe(&self.paths, cx.run_id),

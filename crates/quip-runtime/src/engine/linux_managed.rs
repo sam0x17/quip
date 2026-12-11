@@ -495,6 +495,13 @@ impl ManagedLlamaPlan {
         self.launch = Some(launch);
         self
     }
+
+    /// The plan with `capacity` as the `[capacity]` settings.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn with_capacity(mut self, capacity: crate::settings::CapacitySettings) -> Self {
+        self.settings.capacity = capacity;
+        self
+    }
 }
 
 #[cfg(test)]
@@ -925,6 +932,64 @@ mod tests {
         let directory = probe.directory().to_owned();
         probe.finish().unwrap();
         assert!(!directory.exists());
+    }
+
+    /// A probe router's placement keys follow the probe request's
+    /// `allow_partial_offload`, never the saved setting: the search for the
+    /// ceiling always loads with full offload, and only the partial-offload
+    /// step lets llama.cpp fit the model.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_probe_router_s_placement_keys_follow_the_request_not_the_setting() {
+        use super::super::llama::tests::linux::launch_fixture_probe_router;
+        let root = tempfile::tempdir().unwrap();
+        let (mut plan, _) = fixture_plan(
+            &private(root.path().join("plan")),
+            ManagedLlamaSettings::default(),
+        );
+        linux_provision::sparse_installed_fixture(&plan.state_dir.join(ENVIRONMENTS));
+        let paths = RuntimePaths::new(plan.state_dir.clone(), plan.config_dir.clone()).unwrap();
+        for setting in [true, false] {
+            plan.settings.capacity.allow_partial_offload = setting;
+            let probe = plan.begin_probe(&paths, &format!("run-{setting}")).unwrap();
+            let generations = || -> std::collections::BTreeSet<PathBuf> {
+                std::fs::read_dir(probe.directory())
+                    .unwrap()
+                    .map(|entry| entry.unwrap().path())
+                    .collect()
+            };
+            let mut presets = Vec::new();
+            for (context, partial) in [(184_320, false), (262_144, true)] {
+                let before = generations();
+                let runtime = private(root.path().join(format!("router {setting} {context}")));
+                let mut router = plan
+                    .start_probe_with(&probe, context, partial, |config, preset| {
+                        launch_fixture_probe_router(config, preset, runtime)
+                    })
+                    .await
+                    .unwrap();
+                router.stop().await.unwrap();
+                let added: Vec<_> = generations().difference(&before).cloned().collect();
+                let [generation] = added.as_slice() else {
+                    panic!("one new probe generation: {added:?}");
+                };
+                presets.push(std::fs::read_to_string(generation.join("models.ini")).unwrap());
+            }
+            let [search, spill] = presets.as_slice() else {
+                unreachable!("two probe routers")
+            };
+            assert!(
+                search.contains("device = CUDA0\nn-gpu-layers = all\nfit = off\n")
+                    && !search.contains("fit-target"),
+                "setting {setting}: {search}"
+            );
+            assert!(
+                spill.contains("device = CUDA0\nfit-target = 1024\n")
+                    && !spill.contains("fit = off"),
+                "setting {setting}: {spill}"
+            );
+            probe.finish().unwrap();
+        }
     }
 
     /// An RTX 4090 host with NVIDIA driver `driver`.

@@ -2025,6 +2025,11 @@ async fn an_idle_daemon_probes_an_unmeasured_host_once_its_window_passes() {
     assert_eq!(run.phase, CapacityPhase::Applied, "{run:?}");
     // The limits before it tell clients this daemon ran it.
     assert!(run.before.is_some(), "{run:?}");
+    // Its measurement knows it is automatic, so a cold page cache defers it.
+    assert_eq!(
+        harness.script.trigger(),
+        Some(crate::capacity::probe::ProbeTrigger::Automatic)
+    );
     assert_eq!(run.after.as_ref().unwrap().context_tokens, 524_288);
     assert_eq!(harness.receipt().unwrap().context_tokens, 524_288);
     let record = crate::capacity::auto_probe::read_auto_probe(&harness.paths.state)

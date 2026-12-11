@@ -790,6 +790,12 @@ fn backend_error(status: Option<u16>, bytes: &[u8], redactor: &Redactor) -> Mode
         "context length",
         "context overflow",
         "prompt too long",
+        // llama.cpp's server: `exceed_context_size_error`, "request (N
+        // tokens) exceeds the available context size (M tokens)" and
+        // "input (N tokens) is larger than the max context size".
+        "exceed_context_size",
+        "available context size",
+        "max context size",
     ]
     .iter()
     .any(|s| classification.contains(s))
@@ -853,6 +859,38 @@ mod tests {
             assert!(!format!("{config:?} {error:?} {error}").contains(secret));
         }
         assert!(error.message.contains("redacted"));
+    }
+
+    /// The pinned llama.cpp server's context overflows are capacity
+    /// errors, so the executor compacts and the engine's health counts
+    /// them. Its `code` is the HTTP status, so the type names the error.
+    #[test]
+    fn llama_cpp_context_overflows_are_typed() {
+        let redactor = Redactor::new(&EndpointConfig::new("http://localhost/v1").unwrap());
+        for message in [
+            "request (190000 tokens) exceeds the available context size (184320 tokens), try \
+             increasing it",
+            "input (190000 tokens) is larger than the max context size (184320 tokens). skipping",
+        ] {
+            let body = serde_json::json!({
+                "error": {
+                    "code": 400,
+                    "message": message,
+                    "type": "exceed_context_size_error",
+                    "n_prompt_tokens": 190_000,
+                    "n_ctx": 184_320,
+                }
+            });
+            let error = backend_error(Some(400), body.to_string().as_bytes(), &redactor);
+            assert_eq!(error.kind, ErrorKind::ContextOverflow, "{message}");
+            assert_eq!(error.message, message);
+            // The type alone is enough.
+            let typed = serde_json::json!({
+                "error": {"code": 400, "message": "", "type": "exceed_context_size_error"}
+            });
+            let error = backend_error(Some(400), typed.to_string().as_bytes(), &redactor);
+            assert_eq!(error.kind, ErrorKind::ContextOverflow);
+        }
     }
 
     #[test]

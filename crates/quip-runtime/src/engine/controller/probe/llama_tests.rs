@@ -20,7 +20,7 @@ use crate::{
         },
     },
     server::{ServeOptions, serve_with_options},
-    settings::ManagedLlamaSettings,
+    settings::{CapacitySettings, ManagedLlamaSettings},
 };
 use quip_types::*;
 use std::{
@@ -287,6 +287,126 @@ async fn a_llama_probe_stages_its_context_for_the_router_and_rolls_back_a_failed
     let stopped = engine(&mut client, EngineCommand::Stop { force: false }).await;
     assert_eq!((stopped.process_id, stopped.inhibited), (None, true));
     drop(engine_lease(&lease).unwrap());
+    drop(client);
+    shutdown.send(()).unwrap();
+    bounded(daemon).await.unwrap().unwrap();
+}
+
+/// Under `auto_probe = "idle"` a daemon with a managed llama.cpp engine
+/// probes an unmeasured host by itself once nothing has run for the idle
+/// window: the run is automatic, its measurement is started with the
+/// automatic trigger, which refuses a cold page cache, and production
+/// relaunches with the receipt it applied. The run record names it, so the
+/// next automatic probe waits a day.
+#[tokio::test]
+async fn an_idle_llama_daemon_probes_an_unmeasured_host_by_itself() {
+    use crate::capacity::probe::ProbeTrigger;
+    let root = tempfile::tempdir().unwrap();
+    let config = private(root.path().join("config dir"));
+    let state = private(root.path().join("state dir"));
+    let runtimes = private(root.path().join("router runtimes"));
+    let (plan, _) = ManagedLlamaPlan::fixture(
+        config.clone(),
+        state.clone(),
+        ManagedLlamaSettings::default(),
+        std::env::current_exe().unwrap(),
+    );
+    let plan = plan.with_capacity(CapacitySettings {
+        auto_probe: AutoProbe::Idle,
+        ..CapacitySettings::default()
+    });
+    let paths = RuntimePaths::new(state.clone(), config).unwrap();
+    bounded(crate::server::serve(paths.clone(), async {}))
+        .await
+        .unwrap();
+    linux_provision::sparse_installed_fixture(&state.join("llama-environments"));
+    let profile = plan.probe_target().unwrap().0.profile;
+    let launch: RouterLaunch = {
+        let launches = Arc::new(AtomicU32::new(0));
+        Arc::new(move |config| {
+            let launch = launches.fetch_add(1, Ordering::SeqCst);
+            let runtime = private(runtimes.join(format!("launch {launch}")));
+            Box::pin(async move { launch_fixture_router(config, runtime).await })
+        })
+    };
+    let script = ProbeScript::new(Some(ScriptedResult {
+        context_tokens: 184_320,
+        instances: 1,
+    }));
+    script.release();
+    let window = Duration::from_millis(1_500);
+    let (shutdown, stopped) = oneshot::channel::<()>();
+    let options = ServeOptions {
+        managed_llama: Some(plan.with_launch(launch)),
+        probe_script: Some(script.clone()),
+        auto_probe_idle: Some(window),
+        ..ServeOptions::default()
+    };
+    let started = std::time::Instant::now();
+    let daemon = tokio::spawn({
+        let paths = paths.clone();
+        async move {
+            serve_with_options(paths, options, async {
+                let _ = stopped.await;
+            })
+            .await
+        }
+    });
+    let connected = bounded(async {
+        loop {
+            match Client::connect(&paths).await {
+                Ok(client) => return Some(client),
+                Err(_) if !daemon.is_finished() => {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Err(_) => return None,
+            }
+        }
+    })
+    .await;
+    let Some(mut client) = connected else {
+        panic!("the daemon did not start: {:?}", daemon.await.unwrap());
+    };
+    let lease = state.join("managed-llama");
+    assert_eq!(staged(&lease), "ctx-size = 32768\npredict = 4096");
+    let status = capacity(&mut client, CapacityCommand::Status).await;
+    assert_eq!(status.auto_probe, AutoProbe::Idle);
+    assert!(status.run.is_none(), "{status:?}");
+
+    let run = bounded(async {
+        loop {
+            if let Some(run) = capacity(&mut client, CapacityCommand::Status).await.run
+                && run.automatic
+                && run.phase.is_finished()
+            {
+                return run;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(started.elapsed() >= window, "{:?}", started.elapsed());
+    assert_eq!(run.phase, CapacityPhase::Applied, "{run:?}");
+    assert_eq!(run.before.unwrap().context_tokens, 32_768);
+    assert_eq!(run.after.unwrap().context_tokens, 184_320);
+    assert_eq!(script.trigger(), Some(ProbeTrigger::Automatic));
+    assert_eq!(staged(&lease), "ctx-size = 184320\npredict = 23040");
+    assert_eq!(
+        crate::capacity::current_receipt(&state, &profile)
+            .unwrap()
+            .context_tokens,
+        184_320
+    );
+    let record = crate::capacity::auto_probe::read_auto_probe(&state)
+        .unwrap()
+        .unwrap();
+    assert_eq!(record.run_id, run.run_id);
+    assert_eq!(
+        (record.backend.as_str(), record.model.as_str()),
+        (profile.backend.as_str(), profile.model.as_str())
+    );
+    assert!(directories(&lease, "probe-").is_empty());
+
     drop(client);
     shutdown.send(()).unwrap();
     bounded(daemon).await.unwrap().unwrap();
