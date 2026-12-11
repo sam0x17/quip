@@ -7,6 +7,7 @@
 #![allow(dead_code)]
 
 pub(crate) mod color;
+pub(crate) mod controller;
 pub(crate) mod file;
 pub(crate) mod registry;
 pub(crate) mod setting;
