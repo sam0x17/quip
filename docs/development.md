@@ -3475,9 +3475,11 @@ applies the switch, the status line reads `Switched to NAME`, with
 
 These options open a chat or set it up, in the terminal and in print mode.
 All but `-c`, `-r`, `--session`, `--fork` and `--ephemeral` are also options
-of `quip resume` and `quip continue`, and any other subcommand refuses the
-model, tool and name flags with `quip: chat flags apply to chat commands
-only`. The paragraphs below, and
+of `quip resume` and `quip continue`. Given before any other subcommand, the
+model, tool and name flags are refused with `quip: chat flags apply to chat
+commands only` and exit 1; given after one, they get the parser's error and
+exit 2. Before another subcommand, a flag Quip does not support, such as
+`-e`, prints its own refusal instead. The paragraphs below, and
 [Saved tool selections](#saved-tool-selections) for the tool flags, describe
 each one:
 
@@ -3501,8 +3503,10 @@ each one:
 
 A prompt after the flags goes to the chat they open once it is shown, as
 [Development chats](#development-chats) describes. Errors in the flags exit 1
-before the terminal changes, and warnings print on stderr before it starts or
-as `Warning:` lines once the chat is shown, as the paragraphs below say.
+before the terminal changes, except that two of `-c`, `-r`, `--session` and
+`--ephemeral` given together keep the parser's own error and exit 2. Warnings
+print on stderr before the terminal starts or as `Warning:` lines once the
+chat is shown, as the paragraphs below say.
 `.local/verification/quip-cli-flags-pty.py` drives them in a real terminal
 (see [Terminal screen tests](#terminal-screen-tests)).
 
