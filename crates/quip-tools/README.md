@@ -275,8 +275,8 @@ produce bounded diagnostics rather than an unbounded scan.
 
 Plugin discovery uses `plugins/installed_plugins.json` under the supplied Claude
 directory, with `settings.json` enable flags. Only `user` records qualify. An
-explicit `false` disables a plugin; an absent flag retains qwen-pi's enabled-by-
-installation behavior. Cache and marketplace directories are never scanned for
+explicit `false` disables a plugin; an absent flag leaves an installed plugin
+enabled. Cache and marketplace directories are never scanned for
 plugins. Malformed settings exclude plugin skills and report a diagnostic while
 other sources remain available. Loading rechecks the plugin registration.
 
@@ -340,8 +340,8 @@ cargo build -p quip-hello-extension
 
 Tests use synthetic temporary projects and processes. They do not run inference,
 install engines, or modify live user files. The behavior contract comes from the
-pinned Pi baseline recorded in the repository's implementation plan; the native
-implementation does not invoke Pi.
+pinned reference baseline recorded in the repository's implementation plan; the
+native implementation runs no upstream code.
 
 To exercise the installed Lightpanda binary and local web fixtures, set
 `QUIP_TEST_LIGHTPANDA` to the absolute binary path and run

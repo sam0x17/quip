@@ -4,9 +4,9 @@
 > `cargo install --locked quip-cli`. This crate serves Quip's own crates, and
 > its API may change in any 0.x release.
 
-The terminal interface follows Pi 1.8.0. The pinned upstream license is retained in [src/PI-LICENSE](src/PI-LICENSE).
+Parts of the terminal interface derive from MIT-licensed code by Earendil Inc., pinned at version 1.8.0. The upstream license is retained in [src/UPSTREAM-LICENSE](src/UPSTREAM-LICENSE).
 
-Pi-inspired terminal client for Quip. Model and tool execution stays in the
+Terminal client for Quip. Model and tool execution stays in the
 daemon; closing this interface detaches without stopping an accepted turn.
 
 `run(paths, LaunchMode)` opens a new chat, attaches a specific session, opens the

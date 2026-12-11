@@ -1,9 +1,11 @@
 # Development
 
 The workspace is an implementation in progress. These checks cover the Rust
-workspace and synthetic fixtures; passing them does not establish Pi feature
-parity, managed installation, or inference qualification. The
-[implementation plan](implementation-plan.md) defines those gates.
+workspace and synthetic fixtures; passing them does not establish feature
+parity with the reference agent, managed installation, or inference
+qualification. The [implementation plan](implementation-plan.md) defines those
+gates. The reference agent is Earendil's TypeScript coding agent, version
+1.8.0, whose terminal interface and v3 session format Quip follows.
 
 Use Rust 1.100.0 for development, as pinned in `rust-toolchain.toml`. The minimum
 supported Rust version (MSRV) is 1.89.0, and every crate uses edition 2024. Install
@@ -71,9 +73,7 @@ for that prompt, tool set, model, reasoning setting and output limit, as the
 next sections describe. A turn whose system prompt and tools leave no room for
 a summary below the compaction trigger stops before calling the model. The
 message names the context that would hold them, the browser's share when its
-tools are loaded, and the tokenizer setting when the costs are estimates. Pi
-counts from the last usage the model reported, estimates four characters per
-token after it, and does not check tool schemas against the window.
+tools are loaded, and the tokenizer setting when the costs are estimates.
 
 Tokenizer routes accept only text. When images are in context, Quip counts the
 request with its image parts removed and adds an estimate for each image. Each
@@ -83,16 +83,13 @@ is added to the text estimate. An external endpoint, saved or given with
 `--endpoint`, may not downscale like the oMLX server. It is charged the largest
 of the oMLX, unscaled processor, and llama.cpp counts: 11,752 tokens for a
 4000 x 3000 photo instead of oMLX's 3,074. An unreadable header costs the
-profile's largest image (16,386 tokens for an unmanaged endpoint). Unlike Pi,
-which resizes images to at most 2000 x 2000 pixels before sending them, Quip
+profile's largest image (16,386 tokens for an unmanaged endpoint). Quip
 sends stored images unchanged and leaves resizing to the server.
-`[images] auto_resize` is saved for Pi's **Auto-resize images**, but nothing
-reads it yet.
+`[images] auto_resize` is saved, but nothing reads it yet.
 
-With `[images] block_images = true`, as with Pi's **Block images**, a model
-request carries the text `Image reading is disabled.` in place of each image in
-user input and tool results. Consecutive copies in one message become one, as
-in Pi. The images are not read, so the image count and size limits do not
+With `[images] block_images = true`, a model request carries the text `Image reading is disabled.` in place of each image in
+user input and tool results. Consecutive copies in one message become one.
+The images are not read, so the image count and size limits do not
 apply to them, and the chat keeps them: turning the setting off sends them
 again. The daemon reads the setting before each model request, so a change
 also applies to the next request of a running turn. A turn's token estimates,
@@ -123,7 +120,7 @@ reserve, so it runs, compacts or fails as it would without the setting. A chat
 ceiling too small for the system prompt and tool schemas is judged the same
 way, and the larger ceiling it names is the smallest that holds them under the
 configured reserve. With automatic compaction off, a request over the trigger
-is sent as it is, as in Pi. A request that would need compaction to fit blocks
+is sent as it is. A request that would need compaction to fit blocks
 instead: a token count or generation that reports the context over capacity, a
 request over a size limit that compaction would clear, or an estimate that
 leaves no room for the output. The run stops with "Context exceeds the model's
@@ -400,11 +397,11 @@ reads = true    # read, grep, find, ls, web_search, web_fetch, load_skill, agent
 shell = true    # bash and shell, including commands that exit with a non-zero status
 changes = true  # edit and write
 other = true    # MCP, extension and any other tool
-mail = true     # agent mail, one row per message instead of Pi's card
+mail = true     # agent mail, one row per message instead of a card
 ```
 
 A switch that is on draws its kind's successful calls as one-line rows (see
-[Terminal controls](#terminal-controls)); one that is off draws them in Pi's
+[Terminal controls](#terminal-controls)); one that is off draws each in its
 box. Settings apply in the terminal as soon as the panel saves them. The table
 is written only when a switch differs from its default.
 
@@ -539,7 +536,8 @@ Settings also accept the preference tables `[context]` (`auto_compaction`,
 `[thinking.models]` map of model IDs to levels), `[goals]`
 (`resume_after_restart`), `[ui]` (`tui_mode`, `double_escape_action`,
 `tree_filter_mode`, `quiet_startup`, `editor_padding_x`,
-`autocomplete_max_visible`, with Pi's values) and `[images]` (`auto_resize`,
+`autocomplete_max_visible`, with the values listed under "Terminal
+preferences") and `[images]` (`auto_resize`,
 `block_images`). The daemon applies `[context]` at the next turn, as the
 compaction section above describes, and `[thinking]` at the next turn, as the
 chat model section below describes. It reads `[goals]` when it starts, as
@@ -553,7 +551,7 @@ same rollback limit applies: a build from before these tables refuses a file
 that contains one, even an empty one, and names it, so remove them before
 rolling back. A build that has the tables but does not read `[ui]` accepts the
 table and ignores it, and reports its apply class as `unused`.
-`[thinking].default` takes any of Pi's levels, `off`, `minimal`, `low`,
+`[thinking].default` takes any of seven levels, `off`, `minimal`, `low`,
 `medium`, `high`, `xhigh` and `max`. A build from before that refuses a file
 whose default is `minimal`, `medium` or `max` with "invalid settings: unknown
 fields or invalid field types" and leaves the file unchanged, and its daemon
@@ -747,7 +745,7 @@ they apply at once while the rest waits for a restart or a busy service.
 
 #### Changing the permissions
 
-`/permissions` opens a selector laid out as Pi's `/thinking` selector, with
+`/permissions` opens a selector laid out as the `/thinking` selector is, with
 three presets: `full` (the default), `no-shell` (files, the browser and
 sub-agents, without shell commands) and `read-only` (reading files, the
 browser and sub-agents). Each row says what it leaves out, MCP and extension
@@ -756,7 +754,7 @@ preset get a first `custom` row, which Enter leaves as it is. Type to filter
 the rows, Enter to choose one and Esc to close. `/permissions full`, `no-shell`
 or `read-only` sets a preset without the selector, also while the terminal
 waits for the daemon to answer another command. The status line then says
-`Agent permissions: full`, as Pi says a thinking level. After a narrowing it
+`Agent permissions: full`, as it does for a new thinking level. After a narrowing it
 adds `Commands already running are not stopped.`, and after `no-shell` also
 `Goals that change files need shell commands to verify them.` `quip settings
 permissions` prints the saved preset, or `custom (...)` for another value,
@@ -786,10 +784,9 @@ shell commands). Use /permissions to change them.` A file that keeps them
 from applying as it says shows the note above in its place. The line goes
 once the permissions are full again, set in this terminal or elsewhere.
 Under full access nothing changes on screen. Your own `!` and `!!` commands
-run whatever the agent permissions allow, as in Pi: you are the one running
+run whatever the agent permissions allow: you are the one running
 them. `/permissions` is a built-in command, so it runs in place of a prompt
-template or extension command with that name, which Pi would run; rename one
-to keep it.
+template or extension command with that name; rename one to keep it.
 
 #### Sub-agents
 
@@ -1083,14 +1080,16 @@ typed before its listing arrives keeps its draft, and the status line says
 again in a moment.`
 
 In the terminal, extension commands appear in the `/` menu after built-in
-commands and prompt templates, tagged `[u]` like Pi's user-scope extension
+commands and prompt templates, tagged `[u]` as user-scope extension
 commands. A command whose name matches a built-in, Quip's own such as
-`/permissions` included, is skipped with Pi's warning.
+`/permissions` included, is skipped with the warning `Extension command
+'/NAME' conflicts with built-in interactive command. Skipping in
+autocomplete.`
 The first extension diagnostic appears in the status line, and ctrl+o lists
 them all under `[Extension issues]`. When names collide, an extension command
-runs instead of a prompt template, as in Pi. When two extensions declare the
+runs instead of a prompt template. When two extensions declare the
 same command, Quip keeps the one whose extension name sorts first and reports
-the other; Pi offers both as `/name:1` and `/name:2`. Output appears in the
+the other. Output appears in the
 transcript as a notice and failures as error lines. A panel appears as a card
 titled with the extension name. Commands and panels are shown only to you; they
 do not enter the model's context.
@@ -1122,7 +1121,8 @@ On Apple Silicon with macOS 15 or newer and at least 96 GiB of unified memory,
 daemon. It installs Lightpanda when enabled. `quip setup --model qwen4-standard`
 chooses that model for activation. A rerun uses the saved model and verifies
 existing files. If the default model directory is absent, setup looks for the
-same pinned model in qwen-pi and can reuse it from its original location.
+same pinned model in the legacy harness and can reuse it from its original
+location.
 
 To reduce unified memory use, run `quip settings edit` and set
 `qwen4_ple_ssd_offload = true` under `[execution]` for managed oMLX. After the
@@ -1484,31 +1484,33 @@ cargo test -p quip-models --features mirror --lib \
   mirror::tests::api::live_pirate_face_catalog_listings -- --ignored --nocapture
 ```
 
-### Import qwen-pi settings
+### Import legacy settings
 
-`quip setup --import-qwen-pi --review-import` inventories legacy settings, chats,
+The legacy harness is the Qwen coding agent that Quip replaces. It runs the
+reference agent against an oMLX server managed by a launch agent.
+`quip setup --import-legacy --review-import` inventories its settings, chats,
 and model directories. The review includes source digests and names of mapped
 and unmapped preferences. It omits preference values and chat contents.
 
-`quip setup --import-qwen-pi` prints the review and applies compatible
+`quip setup --import-legacy` prints the review and applies compatible
 preferences with the normal setup transaction. Use `--source-runtime` and
-`--source-config` to select another qwen-pi installation. A `--model` argument
+`--source-config` to select another legacy installation. A `--model` argument
 overrides the source's model choice. Model destinations already saved in Quip
 retain precedence. Setup can reuse legacy weights after verifying their digests.
-If a qwen-pi `settings.toml` value falls outside Quip's supported range, setup
+If a legacy `settings.toml` value falls outside Quip's supported range, setup
 reports the validation error before activation. The source installation stays
 available for chat import.
 
-Setup also reads Pi's `settings.json` in the qwen-pi runtime's `pi` directory
-and maps these keys:
+Setup also reads the reference agent's `settings.json` in the legacy runtime's
+agent directory and maps these keys:
 
-| Pi `settings.json` | Quip setting |
+| Agent `settings.json` | Quip setting |
 |---|---|
 | `externalEditor` | `external_editor` |
 | `defaultThinkingLevel` | `[thinking] default` |
 | `modelThinkingLevels["PROVIDER/ID"]` | `[thinking.models]` entry `ID`, when `ID` is a model in Quip's catalog |
 | `compaction.enabled` | `[context] auto_compaction` |
-| `compaction.reserveTokens`, `compaction.keepRecentTokens` | `[context] reserve_tokens`, `keep_recent_tokens`, except qwen-pi's bundled 65,536 and 16,384, which keep Quip's budgets |
+| `compaction.reserveTokens`, `compaction.keepRecentTokens` | `[context] reserve_tokens`, `keep_recent_tokens`, except the legacy harness's bundled 65,536 and 16,384, which keep Quip's budgets |
 | `hideThinkingBlock` | `[appearance] hide_thinking` |
 | `quietStartup`, `doubleEscapeAction`, `treeFilterMode`, `editorPaddingX`, `autocompleteMaxVisible`, `tuiMode` | `[ui] quiet_startup`, `double_escape_action`, `tree_filter_mode`, `editor_padding_x`, `autocomplete_max_visible`, `tui_mode` |
 | `images.autoResize`, `images.blockImages` | `[images] auto_resize`, `block_images` |
@@ -1516,35 +1518,35 @@ and maps these keys:
 A mapped value replaces Quip's. A `modelThinkingLevels` entry replaces only
 the level of its own model, and the provider before the slash does not
 matter; if two providers give one model different levels, the first applies.
-A key is read only inside its object, as Pi reads it, so a top-level key
-such as `"compaction.enabled"` is an unknown key. qwen-pi's bundled compaction
-budgets equal Quip's automatic reserve and recent tail at 1,048,576 tokens, so
+A key is read only inside its object, so a top-level key
+such as `"compaction.enabled"` is an unknown key. The legacy harness's bundled
+compaction budgets equal Quip's automatic reserve and recent tail at 1,048,576 tokens, so
 for them a stock installation keeps the automatic budgets and a budget already
-saved in Quip stays; the review lists them as unmapped with the reason
-`(qwen-pi default)`. Pi's other keys are listed as unmapped. A value Quip
-cannot take is listed as unmapped with the reason, such as
-`pi.editorPaddingX (out of range)` for a padding of 5; a name Quip does not
+saved in Quip stays; the review lists them as unmapped with a reason that names them as the
+legacy harness's defaults. The file's other keys are listed as unmapped. A
+value Quip cannot take is listed as unmapped with its key and the reason, such
+as `out of range` for an `editorPaddingX` of 5; a name Quip does not
 know, such as an unknown tree filter, is out of range too. Quip keeps its own
 setting for such a value, and nothing is clamped. The review names a
 `modelThinkingLevels` key only when its model is in Quip's catalog or is
-qwen-pi's `local-qwen4` alias, and shows a provider that is not a plain name
-as `<provider>`. Any other key, which can name a private provider, endpoint
-or model, is listed as `pi.modelThinkingLevels.<model>`. qwen-pi names its
-model `omlx/local-qwen4`, which Quip calls by its catalog ID, so a level Pi
-saved for it is listed as `(not a Quip model)`. Set it again with
+the legacy harness's `local-qwen4` alias, and shows a provider that is not a
+plain name as `<provider>`. Any other key, which can name a private provider,
+endpoint or model, is listed as `modelThinkingLevels` with `<model>` in place
+of the key. The legacy harness names its model `omlx/local-qwen4`, which Quip
+calls by its catalog ID, so a level saved for it is listed as
+`(not a Quip model)`. Set it again with
 `quip settings set 'thinking.models."qwen4-abliterated"' LEVEL`, or
 `qwen4-standard` for the standard model. A value of the wrong JSON type stops
-the review with an error that names its key, such as
-`Pi settings.json: pi.editorPaddingX has the wrong JSON type` for a string
-padding; a file that is not a JSON object stops it as malformed. A JSON
+the review with an error that names the file and the key and says the key
+has the wrong JSON type, such as for a string `editorPaddingX`; a file that is not a JSON object stops it as malformed. A JSON
 `null` counts as an unset key. Setup saves the imported values through the
 settings store, which changes only those keys of an existing settings file and
 keeps its comments.
 
-### Hand over the qwen-pi service
+### Hand over the legacy service
 
-On Apple Silicon, close Pi and other clients using the legacy oMLX server,
-then run `quip setup --import-qwen-pi --cutover`. Setup verifies the launch
+On Apple Silicon, close the legacy harness and other clients using the legacy
+oMLX server, then run `quip setup --import-legacy --cutover`. Setup verifies the launch
 agent, checks that inference is idle, and disables the old agent before Quip
 takes over port 8000. The old launch agent file, runtime, and weights stay in
 place. Omit `--cutover` to install an independent Quip service while importing
@@ -1553,11 +1555,11 @@ settings or chats. Add `--review-import` to preview the import before setup.
 Rerun `quip setup` after an interrupted activation. To restore the old service
 after a successful handover, let Quip finish its active work and run
 `quip migration rollback`. The command stops Quip, inhibits its service, and
-restores the recorded qwen-pi launch state. Quip keeps its journal and settings,
+restores the recorded legacy launch state. Quip keeps its journal and settings,
 including imported chats. Rerun `quip migration rollback` if restoration is
 interrupted. Run `quip setup` to start Quip again on a separate port.
 
-### Import qwen-pi chats
+### Import legacy chats
 
 Run `quip migration inventory` to see which chats, settings files, and model
 directories Quip found. The command reports source paths, digests, session
@@ -1565,10 +1567,10 @@ sizes, and compatibility findings. It reads the existing installation and can
 run without a daemon or destination state directory. Use `--source-runtime`
 and `--source-config` for a nondefault installation.
 
-Add `--import-chat 'project/chat.jsonl=DIGEST'` to `quip setup --import-qwen-pi`
+Add `--import-chat 'project/chat.jsonl=DIGEST'` to `quip setup --import-legacy`
 to import a reviewed chat. Repeat the flag to select multiple chats. Use the
-path relative to `pi/sessions` in the source runtime and the SHA-256 from the
-inventory. Add `--review-import` to check the selection before setup. For a
+path and the SHA-256 the inventory prints; the path is relative to the session
+directory in the source runtime. Add `--review-import` to check the selection before setup. For a
 different digest of an already imported source, append the latest import
 revision as `:REVISION` after the digest.
 
@@ -1601,7 +1603,7 @@ revision as `--expected-revision`. New revisions add branches. Quip preserves
 the current branch and its native edits. Use `quip migration branches
 SOURCE_IDENTITY REVISION` while the daemon is stopped to find imported branch
 IDs, then `quip session select-branch SESSION_ID BRANCH_ID` after starting it.
-`quip migration export-pi SOURCE_IDENTITY REVISION` writes the original JSONL
+`quip migration export-original SOURCE_IDENTITY REVISION` writes the original JSONL
 bytes to standard output while the daemon is stopped.
 
 The first import advances the destination journal to schema 2 and saves a
@@ -1653,43 +1655,41 @@ quip session import chat.jsonl --cwd /absolute/project/path
 quip --export path/to/session.jsonl [page.html]   # no daemon needed
 ```
 
-Inside a chat, `/export [path]` and `/import <path>` do the same. As in Pi, a
+Inside a chat, `/export [path]` and `/import <path>` do the same. A
 destination ending in `.jsonl` writes JSONL and any other name writes HTML.
 Without a path, `/export` writes `quip-session-CHAT_ID.html` in the terminal's
 working directory. Quote a path that contains spaces. `/export`, `/import` and
-`quip --export` expand `~`, `~/...` and a `file://` URL as Pi does. A JSONL
+`quip --export` expand `~`, `~/...` and a `file://` URL. A JSONL
 export creates missing directories; an HTML export does not. The CLI's
 `--format` overrides the extension. Ephemeral chats are not saved, so they
 cannot be exported, and `/import` is unavailable in them. Exported files are
 written atomically with mode 0600.
 
-`/import` follows Pi 1.8.0's prompts. It first asks "Replace current session
-with PATH?"; No, Escape or Ctrl+C prints `Import cancelled`. Failures are
-Pi's red `Error:` lines in the transcript, and the command leaves the editor:
+`/import` first asks "Replace current session with PATH?"; No, Escape or
+Ctrl+C prints `Import cancelled`. Failures are red `Error:` lines in the
+transcript, and the command leaves the editor:
 a missing file reports `Error: Failed to import session: File not found: PATH`
 with the resolved path. If the file records a directory that does not exist on this machine,
-Quip asks "Session cwd does not exist: DIR" and offers Pi's "Fork into CWD (new
-session ID, original kept)" or Cancel. Pi also offers "Continue", which keeps
-the original session ID. Quip has no equivalent, because every import creates
-a new chat. The daemon holds the verified file while the prompt is open, for
+Quip asks "Session cwd does not exist: DIR" and offers "Fork into CWD (new
+session ID, original kept)" or Cancel. There is no choice that keeps the
+original session ID, because every import creates a new chat. The daemon holds the verified file while the prompt is open, for
 up to an hour, and discards it on Cancel. `quip session import` does not
 prompt.
 
-The HTML page is one file with no scripts or remote resources. Like Pi's
-export, it has a sidebar tree of every entry, drawn with Pi's connectors and
-indentation, with the active path marked, labels, and Pi's Default, No-tools,
-User, Labeled and All filters. Selecting an entry jumps to it. The transcript
+The HTML page is one file with no scripts or remote resources. It has a
+sidebar tree of every entry, drawn with tree connectors and indentation, with
+the active path marked, labels, and Default, No-tools, User, Labeled and All
+filters. Selecting an entry jumps to it. The transcript
 shows the active branch first, then every other branch as runs that each name
 the entry they continue from, so nothing in the chat is left out. Text is
 rendered as Markdown with headings, lists, tables, code blocks, links and
 images shown as their alt text. Raw HTML in Markdown is escaped, and links
-keep only the schemes Pi allows: http, https, mailto, tel, ftp and relative
-links. The first system prompt on a branch appears with its available tools
+keep only these schemes: http, https, mailto, tel, ftp and relative links. The first system prompt on a branch appears with its available tools
 and their parameters, with a global `SYSTEM.md` in place of the built-in
 instructions it replaced; later system entries show the sections and tools
 they change. Tool calls are collapsible and show their results. A result pairs with
 the latest earlier call that has the same ID and no result yet. A failed model
-attempt ends with Pi's `Error:` line and the provider's diagnostic, after a box
+attempt ends with an `Error:` line and the provider's diagnostic, after a box
 naming each tool call it had started; other
 interrupted output ends with `Interrupted (not executed)` and its reason. A checkbox
 hides thinking, and images up to 8 MiB are embedded as data URIs. The header
@@ -1697,11 +1697,11 @@ gives the chat's dates, directory, models, message and token counts, and how
 many entries are on the active branch. Quip escapes all recorded text, and the
 page's content security policy allows only inline styles and data images.
 Text attachments larger than 4 MiB show only their preview. `quip --export`
-reads a Quip JSONL export or a Pi v3 session file and writes
+reads a Quip JSONL export or a v3 session file and writes
 `quip-session-FILE.html` by default. The page names the session ID recorded in
 the file, and the update time when the file records one. The command prints
 `Exported to: PATH` with the path as given, or `Error: MESSAGE` and exits with
-status 1, like Pi.
+status 1.
 
 The JSONL export is version 1 of Quip's native envelope. One record per line:
 
@@ -1711,8 +1711,9 @@ The JSONL export is version 1 of Quip's native envelope. One record per line:
 - `branch`: every branch with its head.
 - `node`: every entry in its original order, with its branch, parent, time and
   payload. Labels, context edits and compaction checkpoints are entries too.
-- `pi_revision`, `pi_entry`, `pi_branch`: reviewed Pi import provenance for an
-  imported chat, including its read-only state and the original Pi JSONL bytes.
+- Three import provenance records, for the import revision, its entries and
+  its branches: reviewed provenance for a chat imported from a v3 session,
+  including its read-only state and the original JSONL bytes.
 - `blob` followed by `blob_chunk` records: each referenced attachment, in
   base64 chunks, checked against its SHA-256.
 - `end`: the SHA-256 of every preceding byte.
@@ -1726,7 +1727,7 @@ was typed into the chat or printed by a tool is in the file.
 Importing never runs anything. Each import creates a new chat with new chat,
 branch and entry IDs. Quip derives each new ID from the new chat ID and the
 original ID, so parents, labels, context edits, compaction boundaries, branch
-summaries and Pi mappings stay consistent. The chat uses the `--cwd`
+summaries and v3 session mappings stay consistent. The chat uses the `--cwd`
 directory, or else the recorded directory if it exists on this machine, or
 else the current directory. It binds a new environment snapshot captured from
 the importing client. The chat opens as idle history. It runs only after you
@@ -1749,29 +1750,29 @@ The checksum detects accidental damage, such as a truncated download or a
 corrupted copy. It is not a signature: anyone who edits a file can recompute
 it. Quip validates the content as untrusted input, but it cannot tell whether
 the recorded history is what really happened. Quip drops the system prompt
-records of an imported Quip or Pi file and the system state saved with its
-compactions, keeping only a marker in the tree, so an imported chat runs under
-this machine's system prompt and tools. `quip migration` keeps them, because
-it reads your own Pi sessions. The rest of its history, including tool results, becomes
+records of an imported Quip export or v3 session file and the system state
+saved with its compactions, keeping only a marker in the tree, so an imported
+chat runs under this machine's system prompt and tools. `quip migration` keeps
+them, because it reads your own legacy sessions. The rest of its history, including tool results, becomes
 model context once you continue the chat. Import only files you would trust
 as your own history.
 
-`/import` and `quip session import` also accept a Pi v3 session file up to
-64 MiB. Quip converts it with the reviewed Pi importer, keeps the original
-bytes, and records the source as `pi-file:SHA256`. As with Quip exports, the
-same bytes return the same chat and a changed file creates another. Use
-[`quip migration`](#import-qwen-pi-chats) to follow one Pi session across
-revisions as branches of one chat. Such a chat exports with every revision
-and imports again as one chat. Other Pi session versions are rejected.
-Quip does not convert native chats to Pi's format, and Pi cannot read Quip's
-envelope.
+`/import` and `quip session import` also accept a v3 session file from the
+reference agent, up to 64 MiB. Quip converts it with the reviewed v3 importer,
+keeps the original bytes, and records the source by the file's SHA-256. As
+with Quip exports, the same bytes return the same chat and a changed file
+creates another. Use [`quip migration`](#import-legacy-chats) to follow one
+session across revisions as branches of one chat. Such a chat exports with
+every revision and imports again as one chat. Other session format versions
+are rejected. Quip does not convert native chats to the v3 format, and the
+reference agent cannot read Quip's envelope.
 
 A native export can be up to 512 MiB, 1,000,000 entries, 1,000,000 branches
 and 100,000 attachments. Each line can be up to 1 MiB plus 64 KiB of envelope.
 Readers and writers handle one record at a time. They keep attachment digests
 and the IDs of entries and branches in memory, about 40 bytes per entry, so
 references can be checked. The HTML renderer keeps about 21 bytes per entry
-for the tree. A Pi file is read whole, which is why its limit is smaller. Files move
+for the tree. A v3 session file is read whole, which is why its limit is smaller. Files move
 between client and daemon in 1 MiB chunks. The daemon stages them in a private
 `transfers` directory under its state directory. It deletes each staged file
 when the transfer ends and removes leftovers when it starts. The first native
@@ -1783,7 +1784,8 @@ not repeat the backup. Exporting does not change the schema.
 Two unfinished drafts preceded this design. One staged transfers through the
 daemon, and the other defined a streaming archive codec. Quip uses a single
 envelope with a trailing digest, staged on the daemon and checked by the store
-in one transaction. A Pi chat stays in Pi's own format inside that envelope.
+in one transaction. A chat imported from a v3 session keeps that format
+inside the envelope.
 
 Current limits:
 
@@ -1803,7 +1805,7 @@ Current limits:
   on a request they cannot read; the client reports that with the same hint. A
   terminal still open from an older build gets a mismatch from an updated
   daemon; open it again. Run `quip restart` after updating.
-- A Pi file is committed before its environment is bound. If binding fails,
+- A v3 session file is committed before its environment is bound. If binding fails,
   the chat stays unbound; run `quip session refresh-env SESSION_ID --cwd DIR`
   while the daemon runs, or `quip migration bind-session` while it is stopped.
 - The HTML page has no syntax highlighting and no search, which need
@@ -1893,8 +1895,8 @@ or `archived_sessions/`), `--latest` (the newest session recorded in the
 current folder, subagents left out) or a FILE. A FILE without `--from` is
 sniffed: a `.zst` name, a first line of type `session_meta` or a rollout file
 name is Codex; a first line with a `sessionId`, or a `<uuid>.jsonl` name whose
-first line is not a Quip or Pi header, is Claude Code; anything else goes to
-the Quip and Pi importers exactly as before, which refuse the options below
+first line is not a Quip or v3 session header, is Claude Code; anything else
+goes to the Quip and v3 session importers exactly as before, which refuse the options below
 that only apply to Claude Code and Codex (exit 2).
 
 The client reads a snapshot of the file up to its last newline (a compressed
@@ -2265,7 +2267,8 @@ on the prepared nodes and fields, so what it would refuse, such as a thinking
 block too large for one record, is refused by the inspection before anything
 is confirmed. Harness text,
 empty and redacted thinking are dropped and counted; images are admitted by
-signature and size as for Pi imports, and a rejected one leaves a placeholder.
+signature and size as for v3 session imports, and a rejected one leaves a
+placeholder.
 Codex tool namespaces go into the entry's provenance, never the tool name, and
 a call recorded without a name is named `unnamed_tool`. The prepared nodes are
 checked with the native projector, and any issue makes the import read-only.
@@ -2281,7 +2284,7 @@ parts, so repeated compaction neither drops nor rewrites them. Only text that
 is exactly what Quip generates counts as a notice: a start notice must parse
 and regenerate to the same text, and an end notice at the bottom counts only
 under a kept start notice. A summary line that starts like a notice gets a
-backslash in front, a Pi custom message of the boundary kind becomes
+backslash in front, a v3 session's custom message of the boundary kind becomes
 `foreign:quip.import_boundary`, and a copied chat keeps only genuine notices
 (single-text messages in the exact template) under that kind.
 
@@ -2608,7 +2611,7 @@ attempt in a row.
 A running recipient reads mail in its next model request. Mail accepted during
 a tool group is in the request after that group, and mail accepted while the
 session waits for an inference slot is in the request it is waiting to send.
-Queued steering is applied first, so it comes before the mail, as in Pi. Mail
+Queued steering is applied first, so it comes before the mail. Mail
 that arrives while the session writes its final response, or during a tool
 group that registers an `agent_wait`, continues the same run: the next request
 carries it after that response or group, and the wait stays registered. An
@@ -2790,7 +2793,7 @@ worktree child whose checkout may exist but whose registration did not commit
 settings), and a `git_integrate` or `git_worktree` call whose Git command may
 have run.
 
-In the terminal, the pending area shows agent mail below Pi's queued
+In the terminal, the pending area shows agent mail below the queued
 messages and their Alt+Up hint, which do not change. The terminal reads the
 chat's mailbox every 250 ms. A question shows as `Agent question (Builder ·
 5d1e9a7c): ...` with the message's short ID, followed by `↳ /agents reply
@@ -2815,7 +2818,7 @@ records where it was staged, so these labels need no guessing. A message an
 answer run sent says so in its recipient's transcript, and each message there
 shows its kind, origin, sender and short ID: the last 8 characters, which
 differ between IDs made within the same minute. Esc still only aborts the
-turn, as in Pi.
+turn.
 
 `/agents` lists the chat's direct agents with their state and pause cause,
 whether each is answering mail in a one-turn run, its unread mail in both
@@ -2959,10 +2962,10 @@ preview carries once the generation ends. Oversized saved text shows a
 bounded preview and its blob reference. Full text remains stored for model
 replay and print output.
 
-An image in a tool result shows Pi's fallback line, such as
-`[Image: [image/png] 800x600]`, wherever Pi shows the tool's output. As in Pi,
-a result's image lines come right after the last of its text, in the order the
-images appear. Lines Pi does not show, such as resource references, keep their
+An image in a tool result shows a fallback line, such as
+`[Image: [image/png] 800x600]`, wherever the tool's output is shown. A
+result's image lines come right after the last of its text, in the order the
+images appear. Other content lines, such as resource references, keep their
 place. The client reads the dimensions from the first 64 KiB of the stored
 image, up to eight images per request, and remembers them by content hash while
 it runs. Until the read returns, the line is `[Image: [image/png]]`, and it
@@ -2971,18 +2974,17 @@ a JPEG whose frame header lies beyond the first 64 KiB, or bytes of another
 format than the image's media type. A read that loses its connection is made
 again once the client next reaches the daemon; an image whose read loses it
 three times in a row, with no image read in between, also keeps the line
-without a size. Images in user messages keep Quip's
-`[Image: <type>, <bytes> bytes, blob <hash>]` line, where Pi shows only the
-message text. The terminal does not draw images inline yet.
+without a size. Images in user messages keep the
+`[Image: <type>, <bytes> bytes, blob <hash>]` line. The terminal does not draw images inline yet.
 
-Colors follow Pi's generated `system` theme. At startup the client asks the
+Colors follow a generated `system` theme. At startup the client asks the
 terminal for its foreground, background and 16 palette colors. It draws with
-Pi's ANSI fallbacks until they arrive, then repaints everything, including
+ANSI fallback colors until they arrive, then repaints everything, including
 saved Markdown, with colors solved from them. Transcript notices and labels
-use the theme tokens of their Pi counterparts: status and history notices,
+use these theme tokens: status and history notices,
 truncation notes and imported-entry notes use `dim`, interrupted output `error`,
 unexecuted tool fragments `warning`, and the labels of custom messages, skills,
-panels and agent activity a bold `customMessageLabel`. As in Pi, the text of
+panels and agent activity a bold `customMessageLabel`. The text of
 those cards uses `customMessageText`, but their labels and the headings, quotes
 and code in their Markdown do not. The Q logo keeps its own colors.
 
@@ -2998,12 +3000,12 @@ and code in their Markdown do not. The Q logo keeps its own colors.
 | Up / Down | Move through the draft or browse input history |
 | Alt-Up | Restore queued messages to the editor |
 | Tab | Complete a slash command |
-| Ctrl-T / Ctrl-O | Toggle reasoning / tool display. Ctrl-O opens every row into Pi's expanded boxes, a group under its row, while reads and fetched pages stay at Pi's collapsed header as long as the `reads` switch is on, and clears what clicks opened. Ctrl-T's choice is saved as the default |
+| Ctrl-T / Ctrl-O | Toggle reasoning / tool display. Ctrl-O opens every row into expanded boxes, a group under its row, while reads and fetched pages stay at their collapsed header as long as the `reads` switch is on, and clears what clicks opened. Ctrl-T's choice is saved as the default |
 | Page Up / Page Down | Scroll the transcript. Fullscreen pages keep four rows of overlap. While the completion menu is open, they move its selection instead |
 | Ctrl-Home / Ctrl-End | Fullscreen only: scroll to the top or bottom of the transcript |
 | Ctrl-Up / Ctrl-Down | Fullscreen only: move the previous or next prompt to the top. Ctrl-Shift-Up and Ctrl-Shift-Down do the same except on WSL |
 | Ctrl-Shift-F | Fullscreen only: search the transcript. On WSL, use Ctrl-F |
-| Click | Fullscreen only: show one more level of one item. A row of several calls opens into Pi's collapsed boxes under it, and a click on the row closes them again. A row of one call becomes its collapsed box, then its expanded box, then its row again; an edit's row and its diff box toggle. A settled tool box, thinking block, or skill, compaction or branch-summary card toggles as Pi's click does. A click is a left press and release on one cell without a drag, and drops any text selection; a second press on the same word within 500 ms is a double click, which selects the word instead. A box or card is clickable inside its padding. Ctrl-O resets the rows, boxes and cards, and Ctrl-T the thinking blocks |
+| Click | Fullscreen only: show one more level of one item. A row of several calls opens into collapsed boxes under it, and a click on the row closes them again. A row of one call becomes its collapsed box, then its expanded box, then its row again; an edit's row and its diff box toggle. A click toggles a settled tool box, thinking block, or skill, compaction or branch-summary card between its collapsed and expanded forms. A click is a left press and release on one cell without a drag, and drops any text selection; a second press on the same word within 500 ms is a double click, which selects the word instead. A box or card is clickable inside its padding. Ctrl-O resets the rows, boxes and cards, and Ctrl-T the thinking blocks |
 | Alt-O | Inspect items, the keyboard's click, in either mode. The newest item on screen takes the selection background; Up and Down move to the previous or next item, and Enter or Space shows one more level of it, as a click does. Esc or Alt-O leaves without interrupting a turn, and any other key or a paste leaves and is then handled as usual. In regular mode it reaches only the items the next frame can redraw. On macOS, the key is Option-O |
 | Mouse drag | Fullscreen only: select transcript text and copy it when the button comes up |
 | Double / triple click | Fullscreen only: select a word or a line and copy it. Keep the button down and drag to extend by words or lines |
@@ -3017,8 +3019,8 @@ Ctrl-G uses `external_editor` from `~/.quip/settings.toml`, then `$VISUAL`,
 file to close, as in `external_editor = "code --wait"`. Saving and exiting
 returns the text to the draft for review before submission.
 
-Transcript search follows Pi 1.8. Its panel opens at the top right of the
-fullscreen chat and shows the selected match number and the match count. Enter
+Transcript search opens a panel at the top right of the
+fullscreen chat that shows the selected match number and the match count. Enter
 or Ctrl-G selects the next match and Shift-Enter or Ctrl-Shift-G the previous
 one. Both wrap around, and you can also click the arrows at the bottom of the
 panel. Matching is literal and ignores case. Whitespace in the query matches
@@ -3026,7 +3028,7 @@ any run of spaces or a line wrap, so a phrase can span rows. A match that is
 off screen scrolls to one third of the way down. Selecting a match also stops
 the view from following new output, even when the match is already on screen.
 The draft stays unchanged. Esc or Ctrl-Shift-F closes the search and keeps the
-current scroll position. As in Pi, the search field ignores Ctrl-C, so close
+current scroll position. The search field ignores Ctrl-C, so close
 the search before pressing Ctrl-C to clear the draft or Ctrl-C twice to detach. Search also closes when the client suspends or opens
 the external editor.
 
@@ -3039,7 +3041,7 @@ each user prompt and at each reply without tool calls, including one that is
 still streaming.
 
 By default the transcript draws each successful tool call on one row, as
-Claude Code does, instead of in Pi's box. Consecutive reads, searches,
+Claude Code does, instead of in a box. Consecutive reads, searches,
 listings, web calls, shell commands and other calls share an activity row,
 across assistant messages, that counts them by verb in the order they were
 first made, with the counts in bold: `Read 3 files, searched 2 patterns, ran 2
@@ -3069,13 +3071,13 @@ facts](#tool-display-facts)); without them, from an older daemon or an
 invocation recorded before them, a row names its target and leaves the counts
 out. A row never wraps. When it is too wide, the target is cut with `…` first,
 then the time and the line count are dropped, then the verb phrase is cut, and
-the diff counts and failure marks go last. These stay in Pi's boxes whatever
+the diff counts and failure marks go last. These stay in boxes whatever
 the switches say: failed calls other than a shell command's exit, including
 refusals and cancellations, and a command whose exit is not known, which
 includes one Quip stopped at its timeout or output limit: its box keeps the
 note that says so. A failed
-call's box, as Pi draws a failure with its tool's own renderer, shows the cap
-of that tool while collapsed: a command's last five lines, grep's first
+call's box is drawn by its tool's own renderer and shows that tool's cap
+while collapsed: a command's last five lines, grep's first
 fifteen, find's and ls's first twenty, read's first ten, an edit's or a
 write's whole error, and the first ten of a tool without a renderer. A call
 whose outcome is unknown is an error box followed by a dim line. In an
@@ -3086,7 +3088,7 @@ ephemeral chats' effects. A saved chat's call has no such command yet, and a
 call recorded as settled whose result still reports an unknown effect has
 nothing left to settle, so for those the line says to check the effect before
 you continue. With every switch off, as in the `full` preset, the call is
-Pi's box as Pi draws it, with no line.
+its box alone, with no line.
 
 While a run is live, a call that has not settled is a live row at the end of
 the transcript: Quip's spinner, the call's verb in the present tense with its
@@ -3098,8 +3100,8 @@ Editing src/calc.py…`, `⠋ Running cargo test · 12s`, `⠋ Starting Reviewer
 calls in order, so the calls after it wait, and they, like a call the model is
 still streaming, show no time. A write's or edit's text is not shown, hence
 the `…`. The row is cut as other rows are. With the kind's switch off, or while
-Ctrl-O is on, the call is Pi's pending box instead, with
-Pi's write preview. The rows before the first such call are drawn once; the
+Ctrl-O is on, the call is its pending box instead, with
+a write's preview. The rows before the first such call are drawn once; the
 calls after it are drawn on every frame, before the notices that follow them,
 so the spinner and the time move without drawing the transcript again. A call
 the model is still streaming is drawn the same way under the streaming reply.
@@ -3112,26 +3114,27 @@ time it was last drawn with, since a change there would take a full reprint on
 every frame; the live rows still on the screen keep moving.
 
 Ctrl-O shows everything a row folds, as Claude Code's show-all view does, but
-in place, as Pi's Ctrl-O does. A row of one call becomes the call's box at
-Pi's expanded level. A row of several calls stays as a header, and each call's
-box follows it, with the `Thinking...` rows the row absorbed between them, as
-Pi draws each message. A read or a fetched page stays at Pi's collapsed level,
+in place. A row of one call becomes the call's box at its expanded level. A
+row of several calls stays as a header, and each call's box follows it, with
+the `Thinking...` rows the row absorbed between them. A read or a fetched page
+stays at its collapsed level,
 its `read <path>` header without the file or the page's first ten lines, while
 the `reads` switch is on, so Ctrl-O never prints a whole file; with `reads`
-off it shows the file, as Pi does. An edit's box shows its diff. A second
-Ctrl-O folds every row again, and each Ctrl-O clears what clicks opened, as
-Pi's does. With every switch off, as in the `full` preset, there are no
-rows but agent rows, and Ctrl-O is Pi's.
+off it shows the file. An edit's box shows its diff. A second
+Ctrl-O folds every row again, and each Ctrl-O clears what clicks opened.
+With every switch off, as in the `full` preset, there are no rows but agent
+rows, and Ctrl-O expands or collapses every box.
 
 A click shows one more level of one item, as a click on a folded row does in
-Claude Code, and then Pi's click takes over. A row of several calls opens into
-each call's box at Pi's collapsed level: a command's last five lines, a
-search's first fifteen, a read's header without the file, and for a tool
-without a Pi renderer of its own, such as `web_fetch` or an MCP tool, Pi's
-fallback of its first ten lines. A click on one of those boxes toggles it as
-Pi's click does, so a second click on a read shows the file. A click on the
-row closes the group. A row of one call becomes its box at Pi's collapsed
-level, a second click shows Pi's expanded level, and a third returns the row.
+Claude Code, and then toggles boxes between their two levels. A row of
+several calls opens into each call's box at its collapsed level: a command's
+last five lines, a search's first fifteen, a read's header without the file,
+and for a tool without a renderer of its own, such as `web_fetch` or an MCP
+tool, the fallback of its first ten lines. A click on one of those boxes
+toggles it between its collapsed and expanded levels, so a second click on a
+read shows the file. A click on the row closes the group. A row of one call
+becomes its box at the collapsed level, a second click shows the expanded
+level, and a third returns the row.
 An edit's diff is the same at both levels, so its row and its diff box simply
 toggle. Under Ctrl-O a click on an open group's row closes it, and a click on
 a single call's expanded box returns its row.
@@ -3167,8 +3170,7 @@ in scrollback keep it, as a live row there keeps its spinner frame, until a
 full reprint for another reason, such as Ctrl-O, draws them again.
 
 Agent tools have rows of their own, as Claude Code's background agents do.
-Pi has no agent tools, so no switch governs these rows, and the `full`
-preset draws them too. Each is drawn from the call, its result and the names
+No switch governs these rows, and the `full` preset draws them too. Each is drawn from the call, its result and the names
 of the chat's parent and children alone, never from an agent's current state,
 so it never changes once drawn and reads the same after a restart. A spawn is
 a launch block, `⏺ Reviewer(<the objective's first line>)` over `⎿  Started
@@ -3199,9 +3201,9 @@ steps · 2 sub-agents on other models (plan 7f3a91c2)`, `⏺ Plan not approved:
 keep planning`, `⏺ Plan declined`, or `⏺ Plan not shown: <reason>`; a result
 it does not recognise is quoted, `⏺ Plan: <its first line>`, rather than read
 as an answer. A refused
-or failed agent call stays Pi's error box. A row too wide for the terminal
+or failed agent call stays an error box. A row too wide for the terminal
 cuts the objective or message with `…`, then drops the model, then `/agents to
-manage`. Ctrl-O or a click opens an agent row into Pi's box, which says in
+manage`. Ctrl-O or a click opens an agent row into a box, which says in
 words, never in JSON, what the call asked for and what its result recorded:
 a spawn's objective, workspace, model and permissions; a message's body and
 `Sent to Tester · mail 1ae917e2`; a result's summary, changed paths, checks
@@ -3211,7 +3213,7 @@ keeps at most 8 KiB of what it recorded in the window: a list keeps its first
 unresolved items and changed paths before the start of its summary, and the
 box counts what was left out, such as `… 8 more agents`. A result that does
 not read as one, such as a result over 16 KiB that the executor saved as a
-blob, shows its stored text with Pi's ten-line fallback cap instead.
+blob, shows its stored text with the ten-line fallback cap instead.
 
 Rows name agents as the chats do: the root chat is `main`, and a child goes by
 its spawn's `name`. Before it paints a history window, the terminal asks the
@@ -3224,10 +3226,10 @@ characters of its ID.
 With the `mail` switch on, delivered agent mail is one row per message: `⏺
 Tester: <first line>` for an update, `⏺ Tester reported its result: …` and `⏺
 Reviewer answered: …`. A question shows its body under its row, up to ten
-lines and Pi's hint. A parent's redirect, `⏺ main redirected you:`, and your
+lines and the expand hint. A parent's redirect, `⏺ main redirected you:`, and your
 own message to a child, `⏺ You, from main:`, show their whole body, from its
 first line that is not blank. With
-`mail` off, as in the `full` preset, each message is Pi's custom card titled
+`mail` off, as in the `full` preset, each message is a custom card titled
 `Agent activity`, over its origin (`Agent`, `User`, or `Legacy` for mail
 older than coordinated agents), kind, sender and short ID, and the Markdown
 body. Ctrl-O or a click opens a mail row into that card.
@@ -3246,9 +3248,8 @@ transcript keeps, so older pieces whose rows would be dropped are neither
 drawn nor kept, and the edits whose patches the terminal fetches are read from
 the pieces last drawn while nothing has changed.
 
-An edit in Pi's box, which is where an edit is with the `changes` switch off or
-while Ctrl-O is on, shows its diff as Pi 1.8 does, whether tool output is
-expanded or not: removed lines as `-12 text`, added lines as `+12 text`, four
+An edit's box, which is where an edit is with the `changes` switch off or
+while Ctrl-O is on, shows its diff whether tool output is expanded or not: removed lines as `-12 text`, added lines as `+12 text`, four
 lines of context as ` 13 text`, and `...` where lines are skipped. When one
 line is replaced by one line, the words that changed are shown in inverse
 video, chosen as jsdiff's `diffWords` chooses them. The diff comes from the
@@ -3263,24 +3264,25 @@ until the terminal reconnects. A patch the edit displayed only in part ends
 with `... (diff truncated; the full patch is saved as blob <sha12>)`. The patch
 arrives with the edit's display facts, which give the file's length after the
 edit, so line numbers are padded to the longer file's line breaks plus one and
-a final `...` is shown only when lines follow the last change, as in Pi. An
+a final `...` is shown only when lines follow the last change. An
 edit recorded before those facts, or one sent by an older daemon, pads to the
 last line a hunk covers and shows a final `...` after four lines of context.
-Two differences from Pi remain open. `similar`, which produces Quip's patch,
-and jsdiff, which produces Pi's, can choose different hunks around repeated
-lines. Once a pending edit's arguments are final, Pi draws its diff before the
-tool runs, computed from the file in its own process. Quip's terminal does not
+Two differences from the reference agent remain open. `similar`, which
+produces Quip's patch, and jsdiff, which the reference agent uses, can choose
+different hunks around repeated lines. Once a pending edit's arguments are
+final, the reference agent draws its diff before the tool runs, computed from
+the file in its own process. Quip's terminal does not
 read the project's files, and the daemon has no request for such a preview yet,
 so a pending edit's box, such as that of an edit waiting behind a running
-command, shows only its title until the call settles, as Pi's does while the
+command, shows only its title until the call settles, as it does while the
 arguments stream. This difference is not one of the deviations the design
 permits: closing it needs a daemon request that the design does not define yet.
-The local `pending` PTY scenario compares that state with Pi and reports it as
-a known gap. A pending write's box shows Pi's preview of its content: the first
+The local `pending` PTY scenario compares that state with the reference agent
+and reports it as a known gap. A pending write's box shows a preview of its
+content: the first
 ten lines, without empty lines at the end, then `... (N more lines, M total,
-ctrl+o to expand)`. Pi highlights a write's lines when the path names a
-language; Quip draws them in the tool output color, as Pi does for other paths.
-Every shortened box ends with Pi's hint: the count muted, then `ctrl+o` dim and
+ctrl+o to expand)`. Quip draws a write's lines in the tool output color,
+without syntax highlighting. Every shortened box ends with a hint: the count muted, then `ctrl+o` dim and
 ` to expand)` muted.
 
 Patches are fetched by a task of their own, on separate connections, so the
@@ -3305,13 +3307,12 @@ history window or that are off screen once the window's diffs no longer fit
 the cache, are not waited for. Fullscreen has no scrollback to reprint and
 changes at once.
 
-Fullscreen mode captures the mouse, so Quip selects text itself, as Pi 1.8
-does. Drag over the transcript to select it cell by cell; wide characters are
+Fullscreen mode captures the mouse, so Quip selects text itself. Drag over the transcript to select it cell by cell; wide characters are
 selected whole. A double click selects a word and a triple click a line, and a
 fourth click starts over. Words run across `/`, `-`, `+`, `\`, `~`, `_` and
 `.`, iTerm2's word characters, so a path or a hyphenated name is one word.
 Words follow Unicode's default word bounds, so in Japanese or Chinese text a
-double click selects one ideograph where Pi's dictionary picks a whole word.
+double click selects one ideograph rather than a dictionary word.
 Dragging onto the first or last transcript row scrolls one row every 50 ms.
 The selection stays on its text while the view scrolls or output arrives, and
 the wheel still scrolls. When the button comes up, Quip copies the selected
@@ -3320,7 +3321,7 @@ lines stay separate, without trailing spaces. ` Copied! ` then shows for a secon
 top right of the screen; a failed copy shows the clipboard's error, or `Copy
 failed`, for five seconds. A plain click, a press below the transcript,
 switching chats or branches, and suspending the client clear the selection. A
-resize keeps it on the same rows and columns, as Pi does, even when the
+resize keeps it on the same rows and columns, even when the
 transcript wraps again under it. Fullscreen also asks the terminal to report
 focus changes: losing focus ends a drag in progress and drops what it
 selected, while a finished selection stays. Regular mode leaves the mouse to
@@ -3336,7 +3337,7 @@ paste, and any other key cancel. Ctrl-C twice still detaches. In the resume
 picker, Ctrl-D (or Ctrl-Backspace with an empty search) asks the same question
 for the selected row in the header, with the keys on the row below so a long
 name cannot hide them. The picker refuses the attached chat, delegated agent
-rows, and rows that are still working. As in Pi, a refusal shows in red in
+rows, and rows that are still working. A refusal shows in red in
 the header for three seconds and a result for two. A picker delete removes the
 row and keeps the search text, scope, and nearest selection. After `/delete`, Quip
 returns to the picker and shows `Deleted chat NAME.` An unnamed chat goes by
@@ -3371,7 +3372,7 @@ backup of the previous schema. A build from before chat deletion refuses that
 journal by its schema version. Use a schema 11 binary when rolling back a daemon
 that has deleted a chat, or restore the backup.
 
-Pi's hosted-service commands explain their local replacements instead of
+The hosted-service commands explain their local replacements instead of
 reporting that they are unavailable. `/share` says that Quip does not host
 shared chats and points to `/export` for an HTML page or a JSONL file another
 Quip can import. `/bug` asks for `quip doctor` output in a GitHub
@@ -3380,10 +3381,9 @@ issue. `/login` and `/logout` describe endpoint credentials in
 installed version and source revision with a link to the commit history.
 `/appearance` opens the Appearance page of `/settings`.
 
-`/hotkeys` and `/help` show the keyboard shortcuts in the transcript. Pi's
-Other table gains one row, Alt-O's, since it works in both modes. In
-fullscreen mode a Fullscreen table follows Pi's tables. It is a Quip
-addition, since Pi has no fullscreen mode, and regular mode leaves it out
+`/hotkeys` and `/help` show the keyboard shortcuts in the transcript. The
+Other table includes Alt-O, since it works in both modes. In fullscreen mode a
+Fullscreen table follows the other tables. Regular mode leaves it out
 because its keys work only in fullscreen.
 Available commands also include `/settings`, `/permissions`, `/model`, `/effort`, `/goal`, `/tree`,
 `/fork`, `/clone`, `/new`, `/delete`,
@@ -3399,13 +3399,12 @@ An ephemeral chat keeps it in memory for the lifetime of the chat.
 Agent mail lines follow the hint; see **Coordinated agents and agent mail**.
 Use `/run-resume` to continue a paused or interrupted turn.
 
-`/debug` writes Pi's diagnostic log to `logs/quip-debug.log` in the state
-directory, replacing the previous one, and adds a notice with its path. Pi
-names the same log `pi-debug.log`. As in Pi, the log records the terminal
-size, then every row of the chat at the current width with its visible width
+`/debug` writes a diagnostic log to `logs/quip-debug.log` in the state
+directory, replacing the previous one, and adds a notice with its path. The
+log records the terminal size, then every row of the chat at the current width with its visible width
 and its styled text as a JSON string, then the messages of the loaded history
 page, one JSON object per line. Each row is recorded as drawn, cut at the
-terminal width, so no `w=` exceeds the width, as no Pi row can. Quip adds the
+terminal width, so no `w=` exceeds the width. It also records the
 client version, protocol,
 layout, `TERM`, `TERM_PROGRAM`, whether colors are 24-bit, and the attached
 chat, branch and run. Nothing is fetched for the log, so stored images and
@@ -3418,21 +3417,20 @@ chat, every row and the messages read `<omitted: ephemeral chat>`, and only
 the row widths remain. The rows are left out the same way while the resume
 picker names an ephemeral chat, in a row, a row's rename or delete prompt, or
 the note that it was deleted; a persistent chat's messages are still written.
-As in Pi, `/debug` works while a turn runs, is not in the slash menu or the
+`/debug` works while a turn runs, is not in the slash menu or the
 input history, and only the exact text counts: `/debug` with arguments is
 ordinary input, so a prompt template named `debug` still runs. Alt+Enter
-during a turn queues `/debug` as a follow-up message instead, as Pi does. A
+during a turn queues `/debug` as a follow-up message instead. A
 write that fails shows `Debug log failed:` and the error in the
-status line. Pi always has a session open; Quip writes the log only while a
+status line. Quip writes the log only while a
 chat is attached, and without one `/debug` asks you to open a chat.
 
-Shift-Ctrl-D writes the same log, like Pi's global debug key, even over the
+Shift-Ctrl-D writes the same log from anywhere in the chat, even over the
 tree, settings, dialogs and transcript search, which stay open. It is not a
-key binding, and `/hotkeys` does not list it, as in Pi. Only terminals that
+key binding, and `/hotkeys` does not list it. Only terminals that
 report Shift with Ctrl can send it, such as kitty, Ghostty, WezTerm, or iTerm2
-with CSI u reporting. Elsewhere the press arrives as Ctrl-D, as in Pi. Without
-an attached chat, as in the picker `quip resume` opens, the key does nothing,
-as in Pi's `--resume` selector.
+with CSI u reporting. Elsewhere the press arrives as Ctrl-D. Without
+an attached chat, as in the picker `quip resume` opens, the key does nothing.
 
 `/model` opens one panel for the chat's model, reasoning effort and context
 ceiling. Type to search the model list. When the chat has a saved model scope,
@@ -3450,7 +3448,7 @@ panel stays open with the refreshed values. Rows you did not change,
 including the model, follow the other client's save, and Enter applies only
 your changes. `/model ID` switches directly when the ID matches one model.
 `/effort` opens the same panel on the effort row, and `/effort LEVEL` sets the
-level directly. `/thinking` keeps Pi's thinking selector, with Pi's
+level directly. `/thinking` opens the thinking selector, with its
 "Shift+Tab cycles thinking levels in-session" line and key hint, and it marks
 the default level, the chat model state's `thinking_default`, with ` · default`.
 Enter sets the chat's level. Ctrl+S closes the selector and opens `/settings`
@@ -3462,28 +3460,28 @@ the status says why and the selector stays open. Ctrl+P and Shift+Tab still
 cycle models and levels.
 
 A chat without a level of its own uses the level saved for its model in
-`[thinking.models]`, when that is one of Pi's levels, else `[thinking].default`,
-else the backend's default, `high`. Each is clamped to the levels the model
-offers as Pi clamps them: the level itself, else the first offered level above
+`[thinking.models]`, when that is one of the seven levels, else
+`[thinking].default`, else the backend's default, `high`. Each is clamped to
+the levels the model offers: the level itself, else the first offered level above
 it, else the nearest below. On Quip's models `minimal` gives `low`, `medium`
 gives `high` and `max` gives `xhigh`. A chat's own level is clamped the same
 way, and a model without levels gets none. A `[thinking.models]` value that is
-not one of Pi's levels, such as an external provider's effort name, is kept
-but ignored here. As in Pi, a model switch in a chat that does not also set
+not one of the seven levels, such as an external provider's effort name, is
+kept but ignored here. A model switch in a chat that does not also set
 a level, such as Ctrl+P, `/model ID` or a `/model` save with the effort row
 unchanged, drops the chat's own level when a saved level or default applies
 to the new model. The chat then follows the saved levels, so a later save
 reaches it. Otherwise the chat keeps its own level, saved clamped to the new
-model as Pi saves it, so the next switch starts from the clamped level; a
+model, so the next switch starts from the clamped level; a
 model without levels leaves `off`. A switch that sets a level keeps it. The
-launch flags differ, as Pi's do: `--model` without a level on a chat with its
+launch flags differ: `--model` without a level on a chat with its
 own level, after `resume`, `continue` or `--session`, keeps that level clamped
-to the model, as Pi keeps a resumed session's level. The daemon reads
+to the model. The daemon reads
 `[thinking]` again when each turn starts, so a saved change applies from the
 next turn without a restart, and a running turn keeps its levels. A chat's
 model state reports `default_thinking`, the level the chat gets on its current
 model without its own, and `thinking_default`, the saved default as saved, or
-the backend's default, which Pi's selector marks. Its `switch_thinking` gives
+the backend's default, which the thinking selector marks. Its `switch_thinking` gives
 the level a switch to each other model with levels would leave the chat,
 which `/model` shows. `GetDisplayProfile` reports the level a new chat gets on
 the daemon's default model. Choose them under **Default thinking** and
@@ -3491,28 +3489,28 @@ the daemon's default model. Choose them under **Default thinking** and
 with `quip settings set thinking.default medium` and `quip settings set
 thinking.models.ID LEVEL`, quoting an ID that contains a dot.
 
-The launch flags choose a model and level before the chat's first turn, as
-Pi's do. `--model PATTERN` takes an exact model ID, `provider/ID` or a pattern
+The launch flags choose a model and level before the chat's first turn.
+`--model PATTERN` takes an exact model ID, `provider/ID` or a pattern
 that matches one of the daemon's models, with an optional `:LEVEL` suffix.
 `--provider NAME` narrows the search and needs `--model`. `--thinking LEVEL`
-takes Pi's levels `off`, `minimal`, `low`, `medium`, `high`, `xhigh` and
+takes the levels `off`, `minimal`, `low`, `medium`, `high`, `xhigh` and
 `max`, and overrides the suffix. Without `--model` it applies to the chat's
 current model. A level is clamped to the levels the model offers. The last of
 each flag wins, including after `resume` or `continue`. The flags apply to the
 chat that `quip`, `resume`, `continue`, `--session` or `--print` opens, or to
 the first chat chosen in the picker, as one saved change. An unknown model,
-or `--provider` without `--model`, prints Pi's error and exits 1 before the
-terminal changes or piped input is read. An invalid level prints Pi's warning
-and is ignored. Other subcommands refuse the flags. `quip daemon run --model`
+or `--provider` without `--model`, prints an error and exits 1 before the
+terminal changes or piped input is read. An invalid level prints a warning
+that lists the valid levels and is ignored. Other subcommands refuse the flags. `quip daemon run --model`
 is a different option, which names the endpoint's model.
 
-`--list-models [SEARCH]` prints Pi's table of the daemon's models, sorted by
+`--list-models [SEARCH]` prints a table of the daemon's models, sorted by
 provider and ID: the context ceiling, the request output limit, and whether
 each model offers thinking levels and images. The next argument is the search
-unless it starts with `-` or `@`, and Pi's fuzzy filter matches it against the
+unless it starts with `-` or `@`, and a fuzzy filter matches it against the
 provider and ID. The model flags' diagnostics print first. The command exits 0,
 even after a model error, before piped input is read. With `--print` or
-`--json` the table goes to stderr, as Pi's does in print mode, where stdout
+`--json` the table goes to stderr, since in print mode stdout
 belongs to the answer. When no daemon is running, it lists the models the saved settings
 give a daemon, after any capacity receipt, without resolving a credential. If
 the daemon refuses the request, a warning says so and the settings' models are
@@ -3543,30 +3541,29 @@ Use `/compact [INSTRUCTIONS]` in an idle chat to summarize older context
 while keeping recent messages and the original transcript. Optional
 instructions guide the summary. Press Esc during compaction to cancel.
 
-A model request that fails shows as Pi shows a failed reply: whatever the model
+A model request that fails shows as a failed reply: whatever the model
 sent before the failure, then a red `Error:` line with the provider's
 diagnostic. A tool call the failed reply had started appears as a red tool box
 whose result is that diagnostic, without a separate `Error:` line; the call
-never runs, and no tool result pairs with its box. The box names the tool only:
-unlike Pi, which also shows the arguments the call had received, Quip keeps
-those partial arguments in saved history. Interrupted output that is not a
+never runs, and no tool result pairs with its box. The box names the tool only;
+Quip keeps the partial arguments the call had received in saved history. Interrupted output that is not a
 model failure, such as a reply cut off by Esc, keeps its "Interrupted assistant
 output (not executed)" header. While the daemon waits to retry a failed
 request, the row above the editor reads
-`Retrying (1/2) in 2s... (escape to cancel)` in Pi's words, with the spinner in
+`Retrying (1/2) in 2s... (escape to cancel)`, with the spinner in
 the theme's warning color, and counts down from the delay the daemon scheduled.
 A client that attaches during the wait shows the seconds that remain. Esc
 cancels the wait as it interrupts any turn. When the retries end without an
-answer, Pi's `Error: Retry failed after 2 attempts: …` line follows, or
-`… Retry cancelled` after Esc, below the attempt the run saved last. Like Pi's,
-that line is not saved, so only a client that watched the retry shows it. The
+answer, an `Error: Retry failed after 2 attempts: …` line follows, or
+`… Retry cancelled` after Esc, below the attempt the run saved last. That
+line is not saved, so only a client that watched the retry shows it. The
 resume picker marks a chat that waits to retry `retrying`. The daemon does not
 retry failed requests yet, so today only the `Error:` lines appear, and a
 failed request blocks the turn as before.
 
 Use `--tui-mode=regular`, or `[ui] tui_mode = "regular"` in settings, to keep
 the chat on the main terminal screen. The flag wins over the setting.
-As in Pi, a change to rows that have scrolled into scrollback, such as Ctrl+O
+A change to rows that have scrolled into scrollback, such as Ctrl+O
 or Ctrl+T on a long chat, and a terminal resize clear the screen and
 scrollback and print the whole chat again. The resume picker opens on that screen
 before entering the default fullscreen chat. `quip resume` opens the All view
@@ -3669,8 +3666,8 @@ printf 'A failing test log\n' | "$QUIP_DEV_BIN" 'Find the cause'
 ```
 
 Redirected stdin or stdout selects print mode automatically. Piped input must be
-UTF-8 and precedes the explicit prompt without an inserted separator, matching
-Pi. Combined input is limited to 4 MiB; larger inline messages are uploaded as
+UTF-8 and precedes the explicit prompt without an inserted separator.
+Combined input is limited to 4 MiB; larger inline messages are uploaded as
 text blobs before the turn is submitted. Input above the limit is rejected. Plain
 output retrieves the full final text from stored blobs when needed.
 
@@ -3685,8 +3682,8 @@ expand. Print mode, like the terminal, sends a prompt that names one of the
 terminal's built-in commands, such as `/model`, as written.
 
 Print mode attached to a chat whose stored directory no longer exists stops
-before it applies model flags or starts a turn, prints Pi's error in red on
-stderr and exits 1. Pi checks the directory before it resolves `--model` and
+before it applies model flags or starts a turn, prints an error in red on
+stderr and exits 1. It checks the directory before it resolves `--model` and
 `--provider`, so a chat resumed with `--session` reports its missing
 directory in place of an unknown model or a `--provider` without `--model`,
 when a daemon runs to look the chat up. The session file line names the
@@ -3698,20 +3695,19 @@ Session file: /state/directory/journal.sqlite3
 Current working directory: /current/directory
 ```
 
-A chat with a directory override, as after Pi's "Continue in", runs in that
+A chat with a directory override, as after "Continue in", runs in that
 directory while it exists instead, and print mode writes `Using working
-directory DIR (stored directory is missing)` on stderr. Pi cannot record such
-a choice, so it has no such case. Once the stored directory exists again,
+directory DIR (stored directory is missing)` on stderr. Once the stored
+directory exists again,
 print mode clears the override, for the chat and for the agent chats that
-share it, and the turn runs in the stored directory without a note, as Pi
-runs a chat there whenever it exists. Ephemeral chats are not checked, as Pi
-does not check in-memory sessions. `--continue` still matches the stored
+share it, and the turn runs in the stored directory without a note. Ephemeral chats
+are not checked. `--continue` still matches the stored
 directory, so an override does not move a chat to another project. A chat,
 in print mode or in the terminal, started from a directory that was removed
-prints Pi's `Error: The current working directory no longer exists. Change to
+prints `Error: The current working directory no longer exists. Change to
 an existing directory and try again.` in red and exits 1 before any flag is
 read. `.local/verification/env-print-missing-cwd.py` compares both cases with
-Pi 1.8.0, the first also with a bad `--model` and a lone `--provider`, with
+the reference agent 1.8.0, the first also with a bad `--model` and a lone `--provider`, with
 temporary directories and a journal-only daemon.
 
 `--json` emits versioned JSONL records for session start, durable journal events,
@@ -3734,10 +3730,9 @@ clears it. A failed attempt in an `interrupted_assistant` node carries
 `failure` with the diagnostic, its cause and the retry it scheduled.
 Diagnostics go to stderr. `rpc` proxies the versioned request/response protocol
 as JSONL without adding human-readable text to stdout.
-A session-level RPC modeled on Pi's `--mode rpc` is in development. Its records,
+A session-level JSONL RPC is in development. Its records,
 error codes and limits are `quip-rpc` version 1 in `quip_types::rpc`, versioned
-separately from the daemon's local protocol. Unlike Pi, which repeats any `id`
-and runs the command, it refuses an `id` that is not a string of at most 256
+separately from the daemon's local protocol. It refuses an `id` that is not a string of at most 256
 bytes with an `invalid_request` failure that names the command but has no `id`.
 The daemon already serves that RPC's long-poll as the local action
 `WaitEvents`: one chat's journal events after a cursor, with the newest preview
@@ -3759,7 +3754,7 @@ executor's limits, so a client caches the total by branch and context revision;
 a context past those limits answers a conflict with the executor's reason.
 `ReadSessionNodes` pages all of a chat's nodes, on every branch, in the order
 they were appended, which puts each after its parent; a cursor that is not one
-of the chat's nodes is not found, as Pi's `get_entries` reports. While a `!`
+of the chat's nodes is not found. While a `!`
 command runs, the daemon decodes its output as UTF-8 read by read, replacing
 invalid bytes with U+FFFD as a lossy decode of the whole output would and
 holding back a character until its last byte arrives, and keeps the newest
@@ -3924,14 +3919,14 @@ parses. A blob it cannot read, for example one whose file is no longer
 private, is answered `Internal` (or `Busy`), never `InvalidRequest`, which a
 client takes to mean the daemon is too old for the request. `max_bytes` is 1 to 1 MiB; a longer patch is cut after its last whole
 line, and `truncated` is set. With a patch, `display` carries the edit's
-display facts, so the terminal can number the patch's lines as Pi numbers an
-edit's diff; it is absent for an edit recorded before them and from an older
+display facts, so the terminal can number the patch's lines across the whole
+file; it is absent for an edit recorded before them and from an older
 daemon. The scope is that of `GetTool`: an ephemeral
 chat's patches are read only on its bound connection. The tests are in
 `crates/quip-store/tests/tool_patch.rs` and
 `crates/quip-runtime/tests/turn_execution/tool_patch.rs`. The terminal's side
 is tested in `crates/quip-tui/src/transcript/diff_tests.rs` (against 160
-fixtures generated from Pi's own modules by `diff_fixtures/generate.mjs`, none
+fixtures generated from the reference agent's modules by `diff_fixtures/generate.mjs`, none
 left out, with jsdiff's patch standing in for `similar`'s),
 `crates/quip-tui/src/app/patches_tests.rs` and
 `crates/quip-tui/src/network/patches_tests.rs`.
@@ -3972,8 +3967,8 @@ skills on, it writes the file to
 owner-only (0700), the file 0644, through a temporary file and a rename, and
 only when the bytes on disk differ. Discovery searches that root after every
 other one, so a skill of your own named `conversation-transfer` replaces it
-without a warning, and the frontmatter keeps to the Agent Skills fields Pi
-accepts (`name`, `description`, `license`, `compatibility`, string
+without a warning, and the frontmatter keeps to the Agent Skills fields
+(`name`, `description`, `license`, `compatibility`, string
 `metadata`). `builtin = false` stops both the writing and the offering, and
 `disabled_skills = ["conversation-transfer"]` hides it alone. Like the other
 roots, it is searched only for chats whose captured environment has `HOME`.
@@ -3983,7 +3978,7 @@ rolling back to one.
 
 Each chat records the revision of its environment snapshot, starting at 1, and
 `quip session show` prints it once it changes. A chat runs in its directory
-override when it has one, as after Pi's "Continue in", and otherwise in its
+override when it has one, as after "Continue in", and otherwise in its
 stored directory, which the override leaves as it was. The `bash` tool, `!`
 commands, extensions, project instructions, prompt templates and skill
 discovery all use that directory; MCP servers keep the directory their
@@ -4127,20 +4122,20 @@ environment, opens it from a terminal where a variable differs and checks
 directories and a loopback stub endpoint that no request reaches.
 
 The terminal client asks before it shows a chat whose stored directory no
-longer exists, as Pi does: for `quip resume ID` and `--session ID`, a chat
+longer exists: for `quip resume ID` and `--session ID`, a chat
 chosen in the launch picker or in `/resume`, and a chat opened with `/agents
-open ID` or `/agents parent`. The question is Pi's, "Session cwd does not
+open ID` or `/agents parent`. The question is "Session cwd does not
 exist: DIR", with "Continue in CWD (asks again next time)", "Fork into CWD
 (new session ID, original kept)" and Cancel. At launch CWD is the terminal's
 directory and the question is all the screen shows. In a chat it is the
 directory the chat shown runs in, or the terminal's when that is gone too, and
 the question takes the editor's place. Up or `k` and Down or `j` move, Enter
 selects, and Escape or Ctrl+C cancels; in a chat Ctrl+O still toggles tool
-output and Ctrl+C twice still detaches. As in Pi, only a missing path asks: a
+output and Ctrl+C twice still detaches. Only a missing path asks: a
 stored path that is a regular file opens, and its first turn is refused.
 Ephemeral and deleted chats are never asked about, and neither is the chat a
-`/tree` move, fork or clone or a branch summary's jump opens, since Pi asks
-only when it switches to or imports a session.
+`/tree` move, fork or clone or a branch summary's jump opens: the question
+comes only when a client switches to or imports a chat.
 
 - Continue sets the chat's directory override to CWD, also for its agent chats
   that work in its directory, and opens it. The stored directory stays, so the
@@ -4150,14 +4145,14 @@ only when it switches to or imports a session.
   into a new chat in CWD bound to it, so it also works for an imported chat
   that was never bound. A chat with nothing to copy becomes a new empty chat
   with its name. In a chat the status is `Forked into new session ID in CWD`.
-  Pi copies every branch of the session file; Quip copies the active path, as
-  `/clone` does, and the other branches stay in the original chat.
+  Quip copies the active path, as `/clone` does, and the other branches stay
+  in the original chat.
 - Cancel exits 0 at launch and leaves nothing on the screen. In a chat it
   shows `Resume cancelled`, and the chat shown stays.
 
 A fork the daemon refuses, because a response is being generated or the path
-holds unresolved read-only Pi history, deletes the snapshot captured for it.
-At launch the client then prints the refusal as Pi's red `Error:` line and
+holds unresolved read-only imported history, deletes the snapshot captured for
+it. At launch the client then prints the refusal as a red `Error:` line and
 exits 1; in a chat the refusal is the status. A lost reply or a busy daemon
 sends the same command again, so a fork that committed returns its receipt.
 When the daemon fails internally, or a retry meets a daemon that cannot read
@@ -4166,7 +4161,7 @@ have committed: the snapshot is kept, as `quip session refresh-env` keeps its
 own, and the error adds that the fork may already exist. A chat that another
 client changed meanwhile is read again and the choice tried once more. When
 the terminal's own directory is gone too, there is nothing to offer: at launch
-the client prints Pi's error for a removed working directory and exits 1, and
+the client prints the error for a removed working directory and exits 1, and
 in a chat that error is the status. Opening a chat whose stored directory
 exists again clears its override, and the override of the agent chats that
 share it, without a question or a status.
@@ -4196,7 +4191,7 @@ is drawn in place below the shell prompt in both modes, as the launch picker
 is, and fullscreen starts once a chat is shown.
 `.local/verification/env-missing-cwd-startup.py` and
 `env-missing-cwd-resume.py` compare the question, its choices and their
-statuses with Pi 1.8.0 at 80 and 50 columns, in both modes, with temporary
+statuses with the reference agent 1.8.0 at 80 and 50 columns, in both modes, with temporary
 directories and a journal-only daemon.
 
 ```sh
@@ -4281,11 +4276,13 @@ each chat in its override directory.
 ### Project instructions and prompt templates
 
 Quip reads instructions when a turn starts or resumes. It puts the custom
-system prompt after its built-in instructions, then adds files from the Pi
+system prompt after its built-in instructions, then adds files from the legacy
 agent directory, the Quip config directory, and each ancestor of the chat's
-working directory, ending with the working directory itself. The Pi agent
-directory defaults to `~/.pi/agent`. The chat's captured `HOME` and
-`PI_CODING_AGENT_DIR` determine that path.
+working directory, ending with the working directory itself. The legacy agent
+directory is the reference agent's global configuration directory, which the
+legacy harness also uses. Its default location is under the chat's captured
+`HOME`, and the reference agent's directory variable in the chat's captured
+environment overrides it.
 
 Each directory contributes its first readable instruction file. Quip checks
 `AGENTS.override.md`, `AGENTS.md`, `AGENTS.MD`, `CLAUDE.md`, and `CLAUDE.MD`
@@ -4293,16 +4290,16 @@ in that order.
 In a linked worktree nested inside the main checkout, the worktree copy
 supersedes the main checkout's file of the same name.
 
-Pi's system prompt files work as user overrides. A global `SYSTEM.md`
+System prompt files work as user overrides. A global `SYSTEM.md`
 replaces Quip's built-in instructions, and a global `APPEND_SYSTEM.md`
 follows the custom system prompt. Quip reads each from `~/.quip`, or from
-the Pi agent directory when `~/.quip` has none. Only the first file that
+the legacy agent directory when `~/.quip` has none. Only the first file that
 exists is used, so an empty `~/.quip/SYSTEM.md` keeps the built-in
-instructions even when the Pi agent directory has a `SYSTEM.md`. A
+instructions even when the legacy agent directory has a `SYSTEM.md`. A
 delegated agent's assignment follows `SYSTEM.md` as it follows the built-in
 instructions. In the directory where you launch the chat,
-`.quip/APPEND_SYSTEM.md`, or `.pi/APPEND_SYSTEM.md` when there is no Quip
-file, is read like an instruction file and comes before the other
+`.quip/APPEND_SYSTEM.md`, or the `APPEND_SYSTEM.md` in the reference agent's
+project folder when there is no Quip file, is read like an instruction file and comes before the other
 instruction files. A project `SYSTEM.md` is not used, because it would
 replace Quip's own instructions; the startup header reports it as a
 diagnostic. Each file may be up to 64 KiB. Quip skips a larger, unreadable,
@@ -4311,13 +4308,11 @@ or non-UTF-8 file with a diagnostic and uses the next candidate.
 Instructions therefore take precedence in this order: Quip's built-in
 instructions or the global `SYSTEM.md`, the custom system prompt, the
 global `APPEND_SYSTEM.md`, the project `APPEND_SYSTEM.md`, the instruction
-files, and then the user's task. Pi uses a single `APPEND_SYSTEM.md`, the
-project's in a trusted folder, where Quip applies both. Pi replaces its
-prompt with a whitespace-only `SYSTEM.md` and adds a whitespace-only
-`APPEND_SYSTEM.md` as an addendum; Quip ignores both, although `[Context]`
-still lists them. Edits to these files take effect when the chat next
-executes. Ctrl+O lists the selected system prompt files first under
-`[Context]`, as Pi does.
+files, and then the user's task. Quip applies both `APPEND_SYSTEM.md` files.
+It ignores a whitespace-only `SYSTEM.md` or `APPEND_SYSTEM.md`, although
+`[Context]` still lists them. Edits to these files take effect when the chat
+next executes. Ctrl+O lists the selected system prompt files first under
+`[Context]`.
 
 Save a template as `.quip/prompts/review.md` in the directory where you
 launch the chat. This example defines a `/review` command.
@@ -4338,10 +4333,11 @@ containing a literal `$1` keeps that spelling. Only the selected template
 enters the conversation.
 
 Quip looks for `*.md` directly under the working directory's `.quip/prompts`
-and `.pi/prompts`, then under `prompts` in the Quip config and Pi agent
-directories. The first matching name wins. Built-in commands keep their
-names, including those Pi does not have, such as `/permissions`, `/goal` and
-`/agents`: a Pi template with one of those names needs another in Quip.
+and the `prompts` folder of the reference agent's project folder, then under
+`prompts` in the Quip config and legacy agent directories. The first matching
+name wins. Built-in commands keep their names, including Quip's own, such as
+`/permissions`, `/goal` and `/agents`: a template with one of those names
+needs another name.
 For more templates, set `prompt_paths = ["~/more prompts", "review.md"]`
 at the top level of `~/.quip/settings.toml`. These additional files and
 directories are searched last. Relative paths start at the chat's working
@@ -4517,8 +4513,8 @@ scenario below. They use the dark palette at 120x40 and 80x24 and at a tall
 size for the long screens, and the fallback palette at 120x40. The test also
 checks that the pending, success, custom message and user message backgrounds
 appear on given screens, so the goldens cannot lose them unnoticed. They record
-the transcript as it was before the transcript-ui work, except for the Pi
-parity fixes: a running tool call shows once, and an edit shows its diff. The
+the transcript as it was before the transcript-ui work, except for two
+fixes: a running tool call shows once, and an edit shows its diff. The
 walk applies the `full` preset, sends the calls' display facts with each
 history page and answers the patch the terminal asks for, so the edit shows
 its diff. The `compact-baseline-*` goldens take the same walk with the default
@@ -4528,8 +4524,8 @@ The `compact-calc-*` goldens draw `goldens/compact.json`, the chat of the local
 `compact` scenario: the calc fix turn of design 3.12 and a second turn of calls
 whose messages hold only hidden thinking. They check the turn at 120x40, 80x24,
 40x20 and 20x12, where rows are cut in the documented order, the whole turn on
-a tall screen, which is 30 rows from the prompt to the answer where Pi 1.8 with
-thinking hidden takes 112, and the second turn before and after Ctrl-T. The
+a tall screen, which is 30 rows from the prompt to the answer, and the second
+turn before and after Ctrl-T. The
 `compact-ctrl-o-*` goldens draw the turn after Ctrl-O, before and after the
 edit's patch arrives, at 120x40, 80x24 and a tall 120x260 (TX-02),
 and the `compact-click-*` goldens draw the clicks of TX-03: the group opened
@@ -4557,7 +4553,7 @@ focus in reverse video with the fallback palette. Unit tests in
 `crates/quip-tui/src/app/focus_tests.rs` cover which keys focus takes.
 
 Regular mode has its own model test. The inline renderer plans each update
-(unchanged, rows repainted in place, a reprint from a row, or Pi's full
+(unchanged, rows repainted in place, a reprint from a row, or a full
 render) and then writes it. Tests in `crates/quip-tui/src/terminal/model.rs`
 and the baseline walk, which draws after every update and key as the run loop
 does, feed the written bytes to a small terminal with scrollback and check that
@@ -4573,21 +4569,19 @@ The cursor can climb only over the document rows still on the screen: at most
 one row less than the terminal's height, and fewer after the document shrinks,
 because the rows above it have scrolled into scrollback. A change above that
 window, such as Ctrl+O on a long chat or a diff arriving late for an edit drawn
-earlier, and a new terminal width or height take Pi's full render, as in Pi's
-`doRender`: one synchronized update (`ESC[?2026h` ... `ESC[?2026l`) that clears
+earlier, and a new terminal width or height take a full render: one
+synchronized update (`ESC[?2026h` ... `ESC[?2026l`) that clears
 the screen, homes the cursor, clears the scrollback and prints the whole
 document. On a short terminal, so does a call that settles into an activity row
 already in scrollback, as when `Ran 1 command, read 1 file` becomes `Ran 2
-commands, read 1 file`; Pi likewise renders everything again when a pending box
-in scrollback settles and changes its background. Clearing the document before
+commands, read 1 file`. Clearing the document before
 a suspend only rewinds over the rows on screen. A randomized test applies
 appends, edits, insertions, removals, truncations and resizes to a document
 printed below a shell prompt. The logo animates in regular mode only while all
 of it is on screen, since a frame that changed a row in scrollback would take a
 full render. The draw that moves it off the screen also returns it to its front
 face, so no turned frame freezes into scrollback, and quitting rewrites no row
-there. Pi does not draw on exit, and a full render on exit would clear the
-terminal's scrollback.
+there, since a full render on exit would clear the terminal's scrollback.
 
 The PTY goldens run a debug `quip` in a pseudo-terminal against a scripted fake
 model and are kept out of Git in `.local/verification/transcript-ui/`. The
@@ -4611,7 +4605,7 @@ spinner frames are masked. Each run leaves raw captures, request and daemon
 logs in `out/<scenario>/`. `fixture.py` turns the baseline and compact
 scenarios' recorded histories into `goldens/baseline.json` and
 `goldens/compact.json`, with the local user name replaced. The `baseline`,
-`clicks`, `edit_diffs` and `regular` scenarios, and `pi_oracle.py`, run with
+`clicks`, `edit_diffs` and `regular` scenarios, and the reference oracle script, run with
 the `full` preset written by `quip settings init --stdin`. The `compact`
 scenario runs without settings: the calc turn as rows, absorbed thinking,
 Ctrl-T creating no settings file, and Ctrl-T's saved choice holding in a new
@@ -4626,21 +4620,23 @@ and returns the row, leaves with Esc while the turn goes on, moves to an edit
 and opens its diff, and leaves on a typed character that reaches the editor.
 In regular mode on a 12-row terminal it keeps focus on an edit that the
 answer pushes into scrollback, and counts one scrollback clear for the toggle,
-with the diff in, and none for leaving. `pi_oracle.py` compares Quip with Pi
-1.8 through `.local/verification/pi-ui-oracle`; it needs Pi under
-`~/.local/lib/node_modules` and the harness's virtual environment with `pyte`.
-The `edit_diffs` scenario (TX-06 with today's layout) runs Pi 1.8 from there and
-Quip, both in regular mode, through the same eight scripted edits and fails
+with the diff in, and none for leaving. The reference oracle script in the
+same directory compares Quip with the reference agent 1.8 through the local UI
+oracle under `.local/verification/`; it needs the reference agent installed
+under `~/.local/lib/node_modules` and the harness's virtual environment with
+`pyte`. The `edit_diffs` scenario (TX-06 with today's layout) runs the
+reference agent 1.8 from there and Quip, both in regular mode, through the same eight scripted edits and fails
 unless every edit's box has the same text and style runs in both. Three of
 them need the edit's file facts: a change four lines before the end of its
 file, a nine-line file and a file without a final line break. The
 harness's terminal erases with the current background, as xterm does, so
-rows Quip pads with an erase compare equal to rows Pi pads with spaces. The
-`pending` scenario (TX-06 with the preset) runs Pi and Quip through a write, an
+rows Quip pads with an erase compare equal to rows the reference agent pads
+with spaces. The `pending` scenario (TX-06 with the preset) runs the reference
+agent and Quip through a write, an
 edit and a bash call whose replies the fake model holds after the last delta,
 before the finish chunk, so each call is pending with its arguments streamed.
-It fails unless each pending box matches Pi's, except Pi's `Elapsed` row under
-a running command, the existing timer gap. A blank cell compares only its
+It fails unless each pending box matches the reference agent's, except its
+`Elapsed` row under a running command, the existing timer gap. A blank cell compares only its
 background and the attributes visible on it.
 
 ## Fixtures and live qualification
@@ -4648,108 +4644,113 @@ background and the attributes visible on it.
 Use synthetic sessions and fake providers for automated tests. Keep temporary
 runtime state outside the working tree or under ignored `.local/`; never point a
 test at a live installation's state directory. The
-[Pi baseline](baseline-parity.md) records the fixture source and expected
+[session baseline](baseline-parity.md) records the fixture source and expected
 projection behavior. Its committed fixtures can be consumed without installing
-Pi; recapturing them requires the pinned Pi and Node versions recorded there.
+the reference agent; recapturing them requires the pinned reference agent and
+Node versions recorded there.
 
-The terminal's theme reader follows Pi 1.8.0's theme code, recorded in
-`crates/quip-tui/tests/fixtures/pi-theme.json`. The `pi-theme.mjs` script next to
-it produced that file by running the installed Pi on synthetic input. The file
-holds:
+The terminal's theme reader follows the reference agent 1.8.0's theme code,
+recorded in `crates/quip-tui/tests/fixtures/reference-theme.json`. The
+`reference-theme.mjs` script next to it produced that file by running the
+installed reference agent on synthetic input. The file holds:
 
-- Pi's 56 theme tokens;
+- the 56 theme tokens;
 - 90 colors in hex, 256-color and truecolor form;
-- the text of Pi's built-in `dark` and `light` themes, with their colors per token
+- the text of the built-in `dark` and `light` themes, with their colors per token
   and their HTML export colors;
-- the result or exact error for 101 theme documents loaded through Pi's own file
-  loader, with the HTML export colors of each one that loads;
+- the result or exact error for 101 theme documents loaded through the
+  reference agent's own file loader, with the HTML export colors of each one that loads;
 - 21 theme settings and 28 `COLORFGBG` values;
 - 32 reported terminal backgrounds and foregrounds, with and without
   `COLORFGBG`, classified as light or dark;
-- the SHA-256 of every Pi module that ran.
+- the SHA-256 of every reference agent module that ran.
 
 Unit tests compare the Rust reader with it and check these counts, so a
 truncated recapture fails. The committed file was captured with Node v26.14.0,
 which its `node` field records; recapture with that version to reproduce it byte
 for byte. The script needs `module.registerHooks`, which arrived in Node 22.15
 and 23.5, and stops with an error on older releases. Recapture it with the pinned
-Pi:
+reference agent, setting `AGENT_PACKAGE` to its installed coding-agent package
+directory under `~/.local/lib/node_modules/@earendil-works/`:
 
 ```bash
-HOME="$(mktemp -d)" node crates/quip-tui/tests/fixtures/pi-theme.mjs \
-  ~/.local/lib/node_modules/@earendil-works/pi-coding-agent \
-  > crates/quip-tui/tests/fixtures/pi-theme.json
+HOME="$(mktemp -d)" node crates/quip-tui/tests/fixtures/reference-theme.mjs \
+  "$AGENT_PACKAGE" \
+  > crates/quip-tui/tests/fixtures/reference-theme.json
 ```
 
-The script fails unless Pi is 1.8.0. Copy `dark.json` and `light.json` from the
+The script fails unless the package is version 1.8.0. Copy `dark.json` and `light.json` from the
 same release into `crates/quip-tui/src/theme/builtin/` and record their hashes in
 the README there.
 
-The theme reader differs from Pi's in three ways:
+The theme reader differs from the reference agent's in three ways:
 
-- JSON syntax errors keep Pi's `Failed to parse theme <path>: ` prefix, and the
+- JSON syntax errors keep the `Failed to parse theme <path>: ` prefix, and the
   rest of the message is serde_json's.
 - serde_json refuses three things that `JSON.parse` reads: a lone UTF-16
   surrogate escape such as `\ud800`, a number outside the f64 range such as
   `1e400`, and nesting deeper than 128 levels. Quip reports a parse error for
-  them, so it rejects some files that Pi loads. Pi accepts a lone surrogate in
-  any string. It accepts the other two where its schema leaves the value
+  them, so it rejects some files that the reference agent loads. The reference
+  agent accepts a lone surrogate in any string. It accepts the other two where its schema leaves the value
   unchecked, under a `vars` key that contains a line break, and reports a schema
-  error elsewhere. The oracle's `quip-parse-*` documents record Pi's result for
-  each case.
+  error elsewhere. The oracle's `quip-parse-*` documents record the reference
+  agent's result for each case.
 - Quip skips theme files over 256 KiB and rejects names over 1024 bytes, which
-  Pi does not.
+  the reference agent does not.
 
-The terminal's key bindings follow Pi 1.8.0's keybinding code, recorded in
-`crates/quip-tui/tests/fixtures/pi-keys.json` by the `pi-keys.mjs` script next
-to it. Pi picks its default keys when its keybindings module loads, so the
+The terminal's key bindings follow the reference agent 1.8.0's keybinding code,
+recorded in `crates/quip-tui/tests/fixtures/reference-keys.json` by the
+`reference-keys.mjs` script next to it. The reference agent picks its default
+keys when its keybindings module loads, so the
 script loads that module once each for Linux, macOS and WSL. The file holds:
 
-- Pi's 90 actions on each platform, in Pi's order, with their default keys,
+- its 90 actions on each platform, in its order, with their default keys,
   descriptions and hint text;
-- Pi's 59 legacy action names;
-- Pi's verdict on 121 values under its keybinding schema;
-- 40 key lists in Pi's hint text, as shown on Linux and on macOS;
-- 28 keybinding documents loaded through Pi's file loader on each platform, with
+- its 59 legacy action names;
+- its verdict on 121 values under its keybinding schema;
+- 40 key lists in its hint text, as shown on Linux and on macOS;
+- 28 keybinding documents loaded through its file loader on each platform, with
   the keys each action ends up with;
 - 36 terminal inputs, each as legacy bytes and as a CSI-u sequence, with the
-  keys Pi matches for each, with and without a Windows Terminal session;
-- Pi's `/hotkeys` text for its default keys and for a fixture keybinding file,
+  keys it matches for each, with and without a Windows Terminal session;
+- its `/hotkeys` text for its default keys and for a fixture keybinding file,
   on Linux and on macOS;
-- the SHA-256 of every Pi module that ran.
+- the SHA-256 of every reference agent module that ran.
 
 Unit tests check the same counts. Recapture it as the theme file is captured:
 
 ```bash
-HOME="$(mktemp -d)" node crates/quip-tui/tests/fixtures/pi-keys.mjs \
-  ~/.local/lib/node_modules/@earendil-works/pi-coding-agent \
-  > crates/quip-tui/tests/fixtures/pi-keys.json
+HOME="$(mktemp -d)" node crates/quip-tui/tests/fixtures/reference-keys.mjs \
+  "$AGENT_PACKAGE" \
+  > crates/quip-tui/tests/fixtures/reference-keys.json
 ```
 
 crossterm reads some legacy bytes and the CSI-u report of another key as the
-same key event, so Quip matches every key that Pi matches for either. Tab is
+same key event, so Quip matches every key that the reference agent matches for
+either. Tab is
 also Ctrl+I, Enter Ctrl+M and Esc Ctrl+[. Ctrl+J is also Enter. Ctrl+4, Ctrl+5
 and Ctrl+7 are also Ctrl+\, Ctrl+] and Ctrl+_ or Ctrl+-. Ctrl+H is also
 Backspace, or Ctrl+Backspace in Windows Terminal. With Alt, Alt+Tab is also
 Ctrl+Alt+I, Alt+Enter Ctrl+Alt+M, Ctrl+Alt+4, Ctrl+Alt+5 and Ctrl+Alt+7 are
 also Ctrl+Alt+\, Ctrl+Alt+] and Ctrl+Alt+_ or Ctrl+Alt+-, and Ctrl+Alt+H is
-also Alt+Backspace. Ctrl+Alt+J is not Alt+Enter, because Pi reads only ESC CR
-as Alt+Enter. A legacy terminal sends ESC ESC for Ctrl+Alt+[, which Pi matches
-as `ctrl+alt+[`, but crossterm reads those bytes as a plain Esc, so there the
+also Alt+Backspace. Ctrl+Alt+J is not Alt+Enter, because only ESC CR reads
+as Alt+Enter. A legacy terminal sends ESC ESC for Ctrl+Alt+[, which the
+reference agent matches as `ctrl+alt+[`, but crossterm reads those bytes as a plain Esc, so there the
 press acts as Esc and a `ctrl+alt+[` binding never runs. Alt+B and Alt+F, with
 or without Shift, are also Alt+Left and Alt+Right, and Alt+P and Alt+N are also
 Alt+Up and Alt+Down. In addition, a key such as `!` that a terminal types with
-Shift also matches when the terminal reports the Shift, which Pi's CSI-u
-reading does not.
+Shift also matches when the terminal reports the Shift, which the reference
+agent's CSI-u reading does not.
 
 At startup the terminal reads `keybindings.toml` or `keybindings.json` from the
-config directory, or else Pi's `keybindings.json` from its agent directory
-(`PI_CODING_AGENT_DIR`, else `~/.pi/agent`). It notes each entry Pi would
-ignore, and each key that two actions on the same screen both claim when the
-file set one of them. A file that cannot be read or parsed leaves Pi's
-defaults in place, and a parse error gives the parser's line and column. The
+config directory, or else `keybindings.json` from the legacy agent directory
+(see [Project instructions and prompt
+templates](#project-instructions-and-prompt-templates)). It notes each entry
+that the reference agent would ignore, and each key that two actions on the same screen both claim when the
+file set one of them. A file that cannot be read or parsed leaves the
+default keys in place, and a parse error gives the parser's line and column. The
 notes leave out the file's path, which is kept beside them to head the list, as
-Pi lists a theme file's diagnostics under its path. Key handling does not read
+a theme file's diagnostics are listed under its path. Key handling does not read
 this keymap yet, so the file has no effect.
 
 Model downloads, backend installation, live browser checks, long-context tests,
