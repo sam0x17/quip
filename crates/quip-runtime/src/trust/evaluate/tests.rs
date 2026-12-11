@@ -120,13 +120,14 @@ impl Fixture {
             },
             Decider::Tui,
             &unknown,
+            Eviction::UntrustedGrants,
         )
     }
 
     /// Saves an explicit record for `path` as `quip trust` would.
     fn record(&self, path: &Path, trusted: bool, approved: Option<ApprovedManifest>) {
         self.store
-            .update(&unknown, |change| {
+            .update(&unknown, Eviction::UntrustedGrants, |change| {
                 change.set_record(path.to_str().unwrap(), trusted, DecidedBy::Cli, approved);
                 Ok(())
             })
@@ -480,7 +481,7 @@ fn the_nearest_explicit_parent_decides_a_folder_without_its_own_record() {
     // An untrusted parent disables the folder.
     fixture
         .store
-        .update(&unknown, |change| {
+        .update(&unknown, Eviction::UntrustedGrants, |change| {
             change.remove_record(&fixture.root_text());
             Ok(())
         })
@@ -532,7 +533,7 @@ fn trust_parent_folder_applies_only_while_the_parent_stays_explicitly_trusted() 
     // Revoking the parent stops the derived record from applying.
     let stopped = fixture
         .store
-        .update(&unknown, |change| {
+        .update(&unknown, Eviction::UntrustedGrants, |change| {
             let before = change.file().clone();
             change.remove_record(parent);
             Ok(before.derived_stopped(change.file()))
@@ -572,6 +573,7 @@ fn a_record_that_follows_a_parent_stops_applying_under_a_nearer_untrusted_folder
         },
         &|| false,
         &unknown,
+        Eviction::UntrustedGrants,
     )
     .unwrap();
     assert_eq!(outcome, BaselineOutcome::Written { parent: top.into() });
@@ -589,7 +591,7 @@ fn a_record_that_follows_a_parent_stops_applying_under_a_nearer_untrusted_folder
     // `deny --parent` would count the record that stops applying.
     let stopped = fixture
         .store
-        .update(&unknown, |change| {
+        .update(&unknown, Eviction::UntrustedGrants, |change| {
             let before = change.file().clone();
             change.set_record(&fixture.root_text(), false, DecidedBy::Cli, None);
             Ok(before.derived_stopped(change.file()))
@@ -630,7 +632,7 @@ fn a_record_that_follows_a_parent_stops_applying_under_a_nearer_untrusted_folder
     assert_eq!(state(&evaluate_sub(&fixture), NOTES), APPROVED);
     fixture
         .store
-        .update(&unknown, |change| {
+        .update(&unknown, Eviction::UntrustedGrants, |change| {
             change.remove_record(&fixture.root_text());
             Ok(())
         })
@@ -683,7 +685,7 @@ fn trust_parent_folder_chosen_in_a_trusted_folder_keeps_what_follows_it_applying
     // Revoking the folder above stops both.
     let stopped = fixture
         .store
-        .update(&unknown, |change| {
+        .update(&unknown, Eviction::UntrustedGrants, |change| {
             let before = change.file().clone();
             change.remove_record(top);
             Ok(before.derived_stopped(change.file()))
@@ -826,6 +828,7 @@ fn a_parent_baseline_never_replaces_another_chats_grant() {
         },
         &|| false,
         &unknown,
+        Eviction::UntrustedGrants,
     )
     .unwrap();
     assert_eq!(
@@ -973,6 +976,7 @@ fn a_baseline_replaces_a_grant_only_where_the_decision_it_follows_does() {
             },
             &|| false,
             &unknown,
+            Eviction::UntrustedGrants,
         )
         .unwrap();
         assert!(matches!(outcome, BaselineOutcome::Written { .. }));
@@ -1021,6 +1025,7 @@ fn an_ephemeral_chats_grant_stays_in_memory() {
             },
             Decider::Tui,
             &unknown,
+            Eviction::UntrustedGrants,
         )
         .unwrap()
     };
@@ -1081,6 +1086,7 @@ fn a_decision_saved_after_the_store_was_moved_aside_or_restored_replaces_an_ephe
             },
             Decider::Tui,
             &unknown,
+            Eviction::UntrustedGrants,
         )
         .unwrap();
         let ChoiceOutcome::EphemeralGrant(grant) = outcome else {
@@ -1091,7 +1097,7 @@ fn a_decision_saved_after_the_store_was_moved_aside_or_restored_replaces_an_ephe
     // `quip trust deny` from another process, with a store of its own.
     let deny = |fixture: &Fixture| {
         TrustStore::new(&fixture.top.join("state"))
-            .update(&unknown, |change| {
+            .update(&unknown, Eviction::UntrustedGrants, |change| {
                 change.set_record(&fixture.root_text(), false, DecidedBy::Cli, None);
                 Ok(())
             })
@@ -1317,6 +1323,7 @@ fn a_child_follows_only_what_its_root_admits() {
         },
         Decider::Tui,
         &unknown,
+        Eviction::UntrustedGrants,
     );
     assert_eq!(result, Err(TrustError::Child));
     assert_eq!(
@@ -1396,7 +1403,13 @@ fn resources_past_the_manifest_limit_never_start_and_cannot_be_approved() {
 impl Fixture {
     /// A `quip trust` choice for the folder.
     fn save(&self, choice: FolderChoice<'_>) -> Result<FolderOutcome, TrustError> {
-        save_folder_choice(&self.store, choice, Decider::Cli, &unknown)
+        save_folder_choice(
+            &self.store,
+            choice,
+            Decider::Cli,
+            &unknown,
+            Eviction::UntrustedGrants,
+        )
     }
 
     fn allow(&self, scan: &ProjectScan, parent: bool) -> Result<FolderOutcome, TrustError> {
@@ -1579,6 +1592,81 @@ fn a_folder_decision_from_quip_trust_replaces_older_grants_and_a_grant_can_be_re
 }
 
 #[test]
+fn a_full_store_under_always_refuses_a_chat_decision_rather_than_drop_a_refusal() {
+    let fixture = Fixture::with_project();
+    let root = fixture.root_text();
+    let scan = fixture.scan();
+    // The oldest chat decision refuses the folder; the rest fill the store.
+    let refused = SessionId::new();
+    fixture
+        .store
+        .update(&unknown, Eviction::UntrustedGrants, |change| {
+            change.set_grant(refused, &root, false, None);
+            Ok(())
+        })
+        .unwrap();
+    fixture
+        .store
+        .update(&unknown, Eviction::UntrustedGrants, |change| {
+            for _ in 1..crate::trust::MAX_GRANTS {
+                change.set_grant(SessionId::new(), &root, false, None);
+            }
+            Ok(())
+        })
+        .unwrap();
+    let choose = |choice, policy| {
+        let session = SessionId::new();
+        apply_choice(
+            &fixture.store,
+            &ChoiceChat {
+                session_id: session,
+                root_id: session,
+                ephemeral: false,
+                scan: &scan,
+            },
+            &ProjectTrustUpdate {
+                session_id: session,
+                choice,
+                root: root.clone(),
+                expected_manifest_digest: scan.manifest_digest.clone(),
+            },
+            Decider::Tui,
+            &unknown,
+            Eviction::under(policy),
+        )
+    };
+    let refusal = || fixture.store.snapshot().grant(refused).cloned();
+
+    // Under "always" another chat's decision is refused, and the refusal
+    // keeps the folder's resources off in its chat.
+    let before = fixture.store_bytes();
+    for choice in [
+        ProjectTrustChoice::UntrustSession,
+        ProjectTrustChoice::TrustSession,
+    ] {
+        assert_eq!(
+            choose(choice, DefaultProjectTrust::Always),
+            Err(TrustError::StoreFull)
+        );
+    }
+    assert_eq!(fixture.store_bytes(), before);
+    let kept = fixture.evaluate(refusal().as_ref(), DefaultProjectTrust::Always);
+    assert_eq!(state(&kept, NOTES), DISABLED);
+    assert_eq!(state(&kept, LINT), DISABLED);
+
+    // Under "ask" the refusal makes room. Its chat is then undecided, so
+    // setting "always" later starts the folder's resources in it.
+    assert!(matches!(
+        choose(ProjectTrustChoice::UntrustSession, DefaultProjectTrust::Ask),
+        Ok(ChoiceOutcome::Saved { .. })
+    ));
+    assert_eq!(refusal(), None);
+    let dropped = fixture.evaluate(refusal().as_ref(), DefaultProjectTrust::Always);
+    assert_eq!(state(&dropped, NOTES), NEW_ADMITTED);
+    assert_eq!(state(&dropped, LINT), NEW_ADMITTED);
+}
+
+#[test]
 fn an_unreadable_store_admits_nothing_under_always() {
     let fixture = Fixture::with_project();
     fs::create_dir_all(fixture.store.path().parent().unwrap()).unwrap();
@@ -1677,7 +1765,14 @@ fn a_new_chat_under_a_trusted_parent_records_its_baseline() {
     let session = SessionId::new();
     let scan = fixture.scan();
     let baseline = |chat: BaselineChat<'_>, acted: &dyn Fn() -> bool| {
-        baseline_new_chat(&fixture.store, &chat, acted, &unknown).unwrap()
+        baseline_new_chat(
+            &fixture.store,
+            &chat,
+            acted,
+            &unknown,
+            Eviction::UntrustedGrants,
+        )
+        .unwrap()
     };
     let chat = BaselineChat {
         session_id: session,
@@ -1792,7 +1887,14 @@ fn a_baseline_is_skipped_unless_every_condition_holds() {
         };
         let before = fixture.store_bytes();
         assert_eq!(
-            baseline_new_chat(&fixture.store, &chat, &has_acted, &unknown).unwrap(),
+            baseline_new_chat(
+                &fixture.store,
+                &chat,
+                &has_acted,
+                &unknown,
+                Eviction::UntrustedGrants,
+            )
+            .unwrap(),
             BaselineOutcome::Skipped,
             "{case:?}"
         );
@@ -1824,6 +1926,7 @@ fn a_baseline_that_cannot_be_written_leaves_the_resources_pending() {
         },
         &|| false,
         &unknown,
+        Eviction::UntrustedGrants,
     )
     .unwrap_err();
     assert_eq!(

@@ -1,5 +1,5 @@
 use super::*;
-use quip_runtime::trust::{ChatPresence, DecidedBy, TrustStore};
+use quip_runtime::trust::{ChatPresence, DecidedBy, Eviction, TrustStore};
 use std::path::Path;
 
 const NOTE_TOOL: &str = "mcp__notes__write_note";
@@ -377,10 +377,14 @@ async fn a_revocation_saved_elsewhere_refuses_the_next_call() {
     assert!(has_tool(&first));
     // The CLI saves the folder as untrusted while the model answers.
     TrustStore::new(&fixture.paths.state)
-        .update(&|_| ChatPresence::Unknown, |change| {
-            change.set_record(&view.root, false, DecidedBy::Cli, None);
-            Ok(())
-        })
+        .update(
+            &|_| ChatPresence::Unknown,
+            Eviction::UntrustedGrants,
+            |change| {
+                change.set_record(&view.root, false, DecidedBy::Cli, None);
+                Ok(())
+            },
+        )
         .unwrap();
     reply(&mut stream, &tool("revoked", NOTE_TOOL, json!({}))).await;
     let (mut stream, second) = request(&listener).await;

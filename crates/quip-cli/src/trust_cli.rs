@@ -14,11 +14,12 @@
 use crate::exit::{CliExit, ExitCode};
 use clap::{Args, Subcommand};
 use quip_runtime::{
-    Client, EnvironmentStore, RuntimeError, RuntimePaths, SettingsStore,
+    Client, EnvironmentStore, RuntimeError, RuntimePaths, SettingsError, SettingsStore,
     TOOL_PROCESS_TRUST_REFUSAL, TOOL_PROCESS_VARIABLE,
     trust::{
-        self, ChatPresence, Decider, Evaluation, FolderChoice, FolderOutcome, IdentityCache,
-        ProjectLaunch, ProjectScan, Record, ScanError, ScanInput, TrustError, TrustStore,
+        self, ChatPresence, Decider, Evaluation, Eviction, FolderChoice, FolderOutcome,
+        IdentityCache, ProjectLaunch, ProjectScan, Record, ScanError, ScanInput, TrustError,
+        TrustStore,
     },
     turn,
 };
@@ -118,13 +119,14 @@ pub(crate) async fn run(paths: RuntimePaths, action: TrustAction) -> Result<()> 
         TrustAction::Deny { dir, parent } => {
             refuse_tool_process()?;
             let root = folder_root(&folder_path(dir)?)?;
-            let outcome = save(&paths, move |store| {
+            let outcome = save(&paths, move |store, eviction| {
                 save_choice(
                     store,
                     FolderChoice::Deny {
                         root: &root,
                         parent,
                     },
+                    eviction,
                 )
             })
             .await?;
@@ -138,7 +140,7 @@ pub(crate) async fn run(paths: RuntimePaths, action: TrustAction) -> Result<()> 
             refuse_tool_process()?;
             match session {
                 Some(session_id) => {
-                    let (grant, revision) = save(&paths, move |store| {
+                    let (grant, revision) = save(&paths, move |store, _| {
                         trust::revoke_grant(store, session_id, &unknown)
                     })
                     .await?;
@@ -149,13 +151,14 @@ pub(crate) async fn run(paths: RuntimePaths, action: TrustAction) -> Result<()> 
                 }
                 None => {
                     let root = revoke_root(&paths, &folder_path(dir)?, parent).await?;
-                    let outcome = save(&paths, move |store| {
+                    let outcome = save(&paths, move |store, eviction| {
                         save_choice(
                             store,
                             FolderChoice::Revoke {
                                 root: &root,
                                 parent,
                             },
+                            eviction,
                         )
                     })
                     .await?;
@@ -304,7 +307,7 @@ async fn allow(
             .into());
         }
     };
-    let outcome = save(paths, move |store| {
+    let outcome = save(paths, move |store, eviction| {
         save_choice(
             store,
             FolderChoice::Allow {
@@ -313,6 +316,7 @@ async fn allow(
                 expected_root: &reviewed,
                 expected_manifest_digest: &current,
             },
+            eviction,
         )
     })
     .await?;
@@ -538,6 +542,20 @@ fn scan_and_evaluate(input: &Input) -> std::result::Result<(ProjectScan, Evaluat
     Ok((scan, evaluation))
 }
 
+/// What a write may evict to stay within the store's limits: untrusted chat
+/// decisions only while the settings file sets `default_project_trust` to
+/// `ask` or `never`, or there is none. Under `always` a chat that lost one
+/// would start the resources it refused, and a settings file that cannot be
+/// read keeps them too, since a daemon may still apply the `always` it last
+/// read.
+fn eviction(config: &Path) -> Eviction {
+    match SettingsStore::open(config).and_then(|store| store.load()) {
+        Ok(snapshot) => Eviction::under(snapshot.settings.default_project_trust),
+        Err(SettingsError::Missing) => Eviction::under(DefaultProjectTrust::Ask),
+        Err(_) => Eviction::KeepGrants,
+    }
+}
+
 /// `default_project_trust` as the settings file saves it; `ask` without a
 /// readable file, as for a daemon that never read one.
 fn policy(config: &Path) -> DefaultProjectTrust {
@@ -702,17 +720,22 @@ fn unknown(_: SessionId) -> ChatPresence {
 fn save_choice(
     store: &TrustStore,
     choice: FolderChoice<'_>,
+    eviction: Eviction,
 ) -> std::result::Result<FolderOutcome, TrustError> {
-    trust::save_folder_choice(store, choice, Decider::Cli, &unknown)
+    trust::save_folder_choice(store, choice, Decider::Cli, &unknown, eviction)
 }
 
-/// Runs a store write on a blocking thread, under the store's lock.
-async fn save<T: Send + 'static>(
-    paths: &RuntimePaths,
-    write: impl FnOnce(&TrustStore) -> std::result::Result<T, TrustError> + Send + 'static,
-) -> Result<T> {
+/// Runs a store write on a blocking thread, under the store's lock, with
+/// what it may evict under the settings file's `default_project_trust`,
+/// read before the write takes the lock.
+async fn save<T, W>(paths: &RuntimePaths, write: W) -> Result<T>
+where
+    T: Send + 'static,
+    W: FnOnce(&TrustStore, Eviction) -> std::result::Result<T, TrustError> + Send + 'static,
+{
     let store = TrustStore::new(&paths.state);
-    tokio::task::spawn_blocking(move || write(&store))
+    let config = paths.config.clone();
+    tokio::task::spawn_blocking(move || write(&store, eviction(&config)))
         .await?
         .map_err(trust_error)
 }
@@ -794,6 +817,30 @@ mod tests {
             through_nearest_folder(&folder.path().join("gone/deeper")),
             Some(canonical.join("gone/deeper").to_str().unwrap().to_owned())
         );
+    }
+
+    #[test]
+    fn writes_keep_untrusted_chat_decisions_under_always_or_unreadable_settings() {
+        let root = tempfile::tempdir().unwrap();
+        let config = root.path().join("config");
+        // No settings file means the defaults, `ask`.
+        assert_eq!(eviction(&config), Eviction::UntrustedGrants);
+        let store = SettingsStore::open(&config).unwrap();
+        let mut saved = store.initialize(quip_runtime::Settings::default()).unwrap();
+        for (policy, expected) in [
+            (DefaultProjectTrust::Always, Eviction::KeepGrants),
+            (DefaultProjectTrust::Never, Eviction::UntrustedGrants),
+            (DefaultProjectTrust::Ask, Eviction::UntrustedGrants),
+        ] {
+            let mut settings = saved.settings.clone();
+            settings.default_project_trust = policy;
+            saved = store.update(&saved.stamp, settings).unwrap();
+            assert_eq!(eviction(&config), expected, "{policy:?}");
+        }
+        // A daemon may still apply the `always` it last read.
+        std::fs::write(config.join("settings.toml"), "[unclosed").unwrap();
+        assert!(store.load().is_err());
+        assert_eq!(eviction(&config), Eviction::KeepGrants);
     }
 
     #[test]

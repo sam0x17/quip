@@ -100,7 +100,7 @@ fn decisions_round_trip_through_a_private_file() {
     );
     let session = SessionId::new();
     let revision = store
-        .update(&unknown, |change| {
+        .update(&unknown, Eviction::UntrustedGrants, |change| {
             change.set_record("/work", true, DecidedBy::Tui, None);
             change.set_record(
                 "/work/foo",
@@ -177,7 +177,7 @@ fn every_write_takes_a_higher_revision_and_an_unchanged_one_writes_nothing() {
     for index in 1..=3 {
         let earliest = now_us();
         let revision = store
-            .update(&unknown, |change| {
+            .update(&unknown, Eviction::UntrustedGrants, |change| {
                 change.set_record(&format!("/p{index}"), true, DecidedBy::Cli, None);
                 Ok(change.revision())
             })
@@ -188,7 +188,7 @@ fn every_write_takes_a_higher_revision_and_an_unchanged_one_writes_nothing() {
     }
     let before = fs::read(store.path()).unwrap();
     store
-        .update(&unknown, |change| {
+        .update(&unknown, Eviction::UntrustedGrants, |change| {
             assert!(change.remove_record("/missing").is_none());
             Ok(())
         })
@@ -209,7 +209,7 @@ fn every_write_takes_a_higher_revision_and_an_unchanged_one_writes_nothing() {
     let ahead = u64::MAX - 1;
     plant(&store, &file_with(ahead));
     let revision = store
-        .update(&unknown, |change| {
+        .update(&unknown, Eviction::UntrustedGrants, |change| {
             change.set_record("/q", true, DecidedBy::Cli, None);
             Ok(change.revision())
         })
@@ -217,7 +217,7 @@ fn every_write_takes_a_higher_revision_and_an_unchanged_one_writes_nothing() {
     assert_eq!(revision, u64::MAX);
     assert_eq!(
         store
-            .update(&unknown, |change| {
+            .update(&unknown, Eviction::UntrustedGrants, |change| {
                 change.set_record("/r", true, DecidedBy::Cli, None);
                 Ok(())
             })
@@ -231,7 +231,7 @@ fn a_write_after_the_file_was_moved_aside_or_restored_is_newer_than_every_earlie
     let (state, store) = new_store();
     let write = |store: &TrustStore, path: &str| {
         store
-            .update(&unknown, |change| {
+            .update(&unknown, Eviction::UntrustedGrants, |change| {
                 change.set_record(path, false, DecidedBy::Cli, None);
                 Ok(change.revision())
             })
@@ -273,14 +273,14 @@ fn a_write_applies_on_top_of_another_writers_change() {
     let (state, first) = new_store();
     let second = TrustStore::new(state.path());
     first
-        .update(&unknown, |change| {
+        .update(&unknown, Eviction::UntrustedGrants, |change| {
             change.set_record("/a", true, DecidedBy::Tui, None);
             Ok(())
         })
         .unwrap();
     assert_eq!(second.snapshot().file.records.len(), 1);
     second
-        .update(&unknown, |change| {
+        .update(&unknown, Eviction::UntrustedGrants, |change| {
             change.set_record("/b", false, DecidedBy::Cli, None);
             Ok(())
         })
@@ -289,7 +289,7 @@ fn a_write_applies_on_top_of_another_writers_change() {
     // lock.
     let second_revision = second.snapshot().file.revision;
     let third_revision = first
-        .update(&unknown, |change| {
+        .update(&unknown, Eviction::UntrustedGrants, |change| {
             assert_eq!(change.file().revision, second_revision);
             assert!(change.file().records.contains_key("/b"));
             change.set_record("/c", true, DecidedBy::Tui, None);
@@ -308,14 +308,16 @@ fn a_write_applies_on_top_of_another_writers_change() {
 #[test]
 fn a_write_waits_for_the_store_lock() {
     let (state, store) = new_store();
-    store.update(&unknown, |_| Ok(())).unwrap();
+    store
+        .update(&unknown, Eviction::UntrustedGrants, |_| Ok(()))
+        .unwrap();
     let directory = Directory::create(&state.path().join("trust")).unwrap();
     let held = directory.lock(LOCK).unwrap();
     let (sender, receiver) = mpsc::channel();
     let path = state.path().to_path_buf();
     let writer = thread::spawn(move || {
         TrustStore::new(&path)
-            .update(&unknown, |change| {
+            .update(&unknown, Eviction::UntrustedGrants, |change| {
                 change.set_record("/x", true, DecidedBy::Cli, None);
                 Ok(())
             })
@@ -367,7 +369,7 @@ fn an_invalid_store_is_reported_never_overwritten_and_refuses_writes() {
         assert!(snapshot.unreadable, "{name}: no good parse in this process");
         assert!(snapshot.file.records.is_empty());
         let error = store
-            .update(&unknown, |change| {
+            .update(&unknown, Eviction::UntrustedGrants, |change| {
                 change.set_record("/x", true, DecidedBy::Cli, None);
                 Ok(())
             })
@@ -388,7 +390,7 @@ fn an_invalid_store_is_reported_never_overwritten_and_refuses_writes() {
 fn a_store_readable_by_others_is_refused() {
     let (_state, store) = new_store();
     store
-        .update(&unknown, |change| {
+        .update(&unknown, Eviction::UntrustedGrants, |change| {
             change.set_record("/x", true, DecidedBy::Cli, None);
             Ok(())
         })
@@ -400,7 +402,7 @@ fn a_store_readable_by_others_is_refused() {
     assert!(snapshot.problem.as_deref().unwrap().contains("private"));
     assert!(snapshot.unreadable);
     assert!(matches!(
-        fresh.update(&unknown, |_| Ok(())),
+        fresh.update(&unknown, Eviction::UntrustedGrants, |_| Ok(())),
         Err(TrustError::StoreInvalid(_))
     ));
     assert_eq!(fs::read(store.path()).unwrap(), before);
@@ -412,7 +414,7 @@ fn a_trust_directory_or_lock_readable_by_others_is_refused_with_its_path() {
     for (name, relative, refused) in [("directory", "", 0o755), ("lock", "lock", 0o644)] {
         let (state, store) = new_store();
         store
-            .update(&unknown, |change| {
+            .update(&unknown, Eviction::UntrustedGrants, |change| {
                 change.set_record("/x", true, DecidedBy::Cli, None);
                 Ok(())
             })
@@ -423,7 +425,7 @@ fn a_trust_directory_or_lock_readable_by_others_is_refused_with_its_path() {
         fs::set_permissions(&path, fs::Permissions::from_mode(refused)).unwrap();
         let fresh = TrustStore::new(state.path());
         let error = fresh
-            .update(&unknown, |change| {
+            .update(&unknown, Eviction::UntrustedGrants, |change| {
                 change.set_record("/y", false, DecidedBy::Cli, None);
                 Ok(())
             })
@@ -455,7 +457,7 @@ fn a_trust_directory_or_lock_readable_by_others_is_refused_with_its_path() {
 fn a_change_to_the_trust_directorys_mode_shows_at_the_next_read() {
     let (state, store) = new_store();
     store
-        .update(&unknown, |change| {
+        .update(&unknown, Eviction::UntrustedGrants, |change| {
             change.set_record("/x", true, DecidedBy::Cli, None);
             Ok(())
         })
@@ -490,7 +492,7 @@ fn a_change_to_the_trust_directorys_mode_shows_at_the_next_read() {
 fn readers_keep_the_last_good_decisions_when_the_file_turns_invalid() {
     let (_state, store) = new_store();
     store
-        .update(&unknown, |change| {
+        .update(&unknown, Eviction::UntrustedGrants, |change| {
             change.set_record("/x", false, DecidedBy::Tui, None);
             Ok(())
         })
@@ -523,7 +525,7 @@ fn readers_keep_the_last_good_decisions_when_the_file_turns_invalid() {
 fn an_unchanged_file_is_parsed_once() {
     let (_state, store) = new_store();
     store
-        .update(&unknown, |change| {
+        .update(&unknown, Eviction::UntrustedGrants, |change| {
             change.set_record("/x", true, DecidedBy::Tui, None);
             Ok(())
         })
@@ -669,7 +671,7 @@ fn malformed_contents_are_named_without_quoting_the_file() {
 fn a_change_that_readers_would_refuse_is_not_written() {
     let (_state, store) = new_store();
     store
-        .update(&unknown, |change| {
+        .update(&unknown, Eviction::UntrustedGrants, |change| {
             change.set_record("/p", true, DecidedBy::Tui, None);
             Ok(())
         })
@@ -677,7 +679,7 @@ fn a_change_that_readers_would_refuse_is_not_written() {
     let before = fs::read(store.path()).unwrap();
     for path in ["relative", "/p/../q", "/p/"] {
         let error = store
-            .update(&unknown, |change| {
+            .update(&unknown, Eviction::UntrustedGrants, |change| {
                 change.set_record(path, true, DecidedBy::Cli, None);
                 Ok(())
             })
@@ -688,7 +690,7 @@ fn a_change_that_readers_would_refuse_is_not_written() {
         );
     }
     let error = store
-        .update(&unknown, |change| {
+        .update(&unknown, Eviction::UntrustedGrants, |change| {
             change.set_record(
                 "/p/q",
                 true,
@@ -750,10 +752,14 @@ fn grants_of_missing_chats_and_moved_folders_are_collected() {
 
     // Any write collects, but never the grant it sets.
     store
-        .update(&|_| ChatPresence::Missing, |change| {
-            change.set_grant(missing, "/p", true, None);
-            Ok(())
-        })
+        .update(
+            &|_| ChatPresence::Missing,
+            Eviction::UntrustedGrants,
+            |change| {
+                change.set_grant(missing, "/p", true, None);
+                Ok(())
+            },
+        )
         .unwrap();
     assert_eq!(
         store
@@ -803,7 +809,7 @@ fn a_full_store_evicts_the_oldest_grants_that_admit_nothing_and_never_trusted_on
         root: None,
     };
     let add = |store: &TrustStore, trusted: bool| {
-        store.update(&presence, |change| {
+        store.update(&presence, Eviction::UntrustedGrants, |change| {
             change.set_grant(SessionId::new(), "/p", trusted, None);
             Ok(())
         })
@@ -849,6 +855,76 @@ fn a_full_store_evicts_the_oldest_grants_that_admit_nothing_and_never_trusted_on
 }
 
 #[test]
+fn a_full_store_under_always_refuses_a_grant_rather_than_evict_an_untrusted_one() {
+    let (_state, store) = new_store();
+    let mut file = file_with(MAX_DERIVED_RECORDS as u64 + 10);
+    file.records
+        .insert("/p".into(), record(true, 1, DecidedBy::Tui));
+    for index in 0..MAX_DERIVED_RECORDS {
+        let mut derived = record(true, 2 + index as u64, DecidedBy::Parent("/p".into()));
+        derived.approved = Some(manifest(0, 0));
+        file.records.insert(format!("/p/{index:04}"), derived);
+    }
+    // Untrusted grants in a folder with no decision, which admit nothing:
+    // the lower the index, the older.
+    let ids: Vec<SessionId> = (0..MAX_GRANTS).map(|_| SessionId::new()).collect();
+    for (index, id) in ids.iter().enumerate() {
+        file.sessions
+            .insert(*id, test_grant("/q", false, 5, 1 + index as u64));
+    }
+    plant(&store, &file);
+    let add_grant = |store: &TrustStore, eviction, trusted| {
+        store.update(&unknown, eviction, |change| {
+            change.set_grant(SessionId::new(), "/q", trusted, None);
+            Ok(())
+        })
+    };
+
+    // Under "always" a chat whose untrusted grant went would start its
+    // pending resources, so no grant makes room for another.
+    let always = Eviction::under(DefaultProjectTrust::Always);
+    assert_eq!(always, Eviction::KeepGrants);
+    let before = fs::read(store.path()).unwrap();
+    for trusted in [false, true] {
+        assert_eq!(
+            add_grant(&store, always, trusted).unwrap_err(),
+            TrustError::StoreFull
+        );
+    }
+    assert_eq!(fs::read(store.path()).unwrap(), before);
+    // Derived records still go, the oldest first, and every grant stays.
+    store
+        .update(&unknown, always, |change| {
+            change.set_record(
+                "/p/new",
+                true,
+                DecidedBy::Parent("/p".into()),
+                Some(manifest(0, 0)),
+            );
+            Ok(())
+        })
+        .unwrap();
+    let file = store.snapshot().file.clone();
+    assert!(!file.records.contains_key("/p/0000"), "the oldest went");
+    assert!(file.records.contains_key("/p/0001") && file.records.contains_key("/p/new"));
+    assert_eq!(file.sessions.len(), MAX_GRANTS);
+    assert!(ids.iter().all(|id| file.sessions.contains_key(id)));
+
+    // Under "ask" and "never" the oldest untrusted grant makes room.
+    for (victim, policy) in [DefaultProjectTrust::Ask, DefaultProjectTrust::Never]
+        .into_iter()
+        .enumerate()
+    {
+        assert_eq!(Eviction::under(policy), Eviction::UntrustedGrants);
+        add_grant(&store, Eviction::under(policy), false).unwrap();
+        let sessions = &store.snapshot().file.sessions;
+        assert_eq!(sessions.len(), MAX_GRANTS, "{policy:?}");
+        assert!(!sessions.contains_key(&ids[victim]), "{policy:?}");
+        assert!(sessions.contains_key(&ids[victim + 1]), "{policy:?}");
+    }
+}
+
+#[test]
 fn derived_records_are_evicted_oldest_first_and_explicit_ones_never() {
     let (_state, store) = new_store();
     let mut file = file_with(MAX_DERIVED_RECORDS as u64 + 10);
@@ -861,7 +937,7 @@ fn derived_records_are_evicted_oldest_first_and_explicit_ones_never() {
     }
     plant(&store, &file);
     store
-        .update(&unknown, |change| {
+        .update(&unknown, Eviction::UntrustedGrants, |change| {
             change.set_record(
                 "/p/new",
                 true,
@@ -884,7 +960,7 @@ fn derived_records_are_evicted_oldest_first_and_explicit_ones_never() {
     plant(&store, &file);
     let before = fs::read(store.path()).unwrap();
     let error = store
-        .update(&unknown, |change| {
+        .update(&unknown, Eviction::UntrustedGrants, |change| {
             change.set_record("/e/more", false, DecidedBy::Cli, None);
             Ok(())
         })
@@ -925,7 +1001,7 @@ fn the_byte_budget_evicts_grants_that_admit_nothing_then_derived_records() {
 
     // One byte too many: the oldest grant that admits nothing goes.
     let mut trimmed = file.clone();
-    fit(&mut trimmed, &kept, full - 1).unwrap();
+    fit(&mut trimmed, &kept, Eviction::UntrustedGrants, full - 1).unwrap();
     assert!(!trimmed.sessions.contains_key(&untrusted_old));
     assert_eq!(trimmed.sessions.len(), 4);
     assert_eq!(trimmed.records.len(), 3);
@@ -933,7 +1009,13 @@ fn the_byte_budget_evicts_grants_that_admit_nothing_then_derived_records() {
     // Room for all but about half an item: both such grants, then the
     // oldest derived record, never the one this write set.
     let mut trimmed = file.clone();
-    let bytes = fit(&mut trimmed, &kept, full - item / 2).unwrap();
+    let bytes = fit(
+        &mut trimmed,
+        &kept,
+        Eviction::UntrustedGrants,
+        full - item / 2,
+    )
+    .unwrap();
     assert_eq!(
         trimmed.sessions.keys().copied().collect::<BTreeSet<_>>(),
         BTreeSet::from([trusted_old, trusted_new, held])
@@ -945,7 +1027,69 @@ fn the_byte_budget_evicts_grants_that_admit_nothing_then_derived_records() {
     // Explicit records, trusted grants, a grant that keeps a trusted
     // folder off and what this write set stay.
     let mut trimmed = file.clone();
-    assert_eq!(fit(&mut trimmed, &kept, 100), Err(TrustError::StoreFull));
+    assert_eq!(
+        fit(&mut trimmed, &kept, Eviction::UntrustedGrants, 100),
+        Err(TrustError::StoreFull)
+    );
+}
+
+#[test]
+fn the_byte_budget_under_always_evicts_derived_records_and_never_a_grant() {
+    let big = || Some(manifest(8, 64));
+    let mut file = file_with(100);
+    let [trusted, untrusted_old, untrusted_new] = std::array::from_fn(|_| SessionId::new());
+    for (id, is_trusted, used) in [
+        (trusted, true, 1),
+        (untrusted_old, false, 2),
+        (untrusted_new, false, 3),
+    ] {
+        let mut grant = test_grant("/q", is_trusted, 5, used);
+        grant.approved = big().filter(|_| is_trusted);
+        file.sessions.insert(id, grant);
+    }
+    file.records
+        .insert("/p".into(), record(true, 1, DecidedBy::Tui));
+    for (path, revision) in [("/p/old", 2), ("/p/new", 3)] {
+        let mut derived = record(true, revision, DecidedBy::Parent("/p".into()));
+        derived.approved = big();
+        file.records.insert(path.into(), derived);
+    }
+    let mut kept = BTreeSet::new();
+    kept.insert(Key::Record("/p/new".into()));
+    let full = encode(&file).len();
+    let always = Eviction::under(DefaultProjectTrust::Always);
+    let ask = Eviction::under(DefaultProjectTrust::Ask);
+
+    // One byte too many: the oldest derived record goes, where under "ask"
+    // the oldest untrusted grant does.
+    let mut trimmed = file.clone();
+    let bytes = fit(&mut trimmed, &kept, always, full - 1).unwrap();
+    assert_eq!(trimmed.sessions, file.sessions);
+    assert!(!trimmed.records.contains_key("/p/old"));
+    assert!(trimmed.records.contains_key("/p/new"));
+    assert_eq!(bytes, encode(&trimmed));
+    let mut asked = file.clone();
+    fit(&mut asked, &kept, ask, full - 1).unwrap();
+    assert!(!asked.sessions.contains_key(&untrusted_old));
+    assert!(asked.records.contains_key("/p/old"));
+
+    // Just more than the derived record that may go frees: "always" refuses
+    // the write, while "ask" also evicts both untrusted grants.
+    let old = serde_json::to_vec(&("/p/old", &file.records["/p/old"]))
+        .unwrap()
+        .len();
+    let mut trimmed = file.clone();
+    assert_eq!(
+        fit(&mut trimmed, &kept, always, full - old - 16),
+        Err(TrustError::StoreFull)
+    );
+    let mut asked = file.clone();
+    fit(&mut asked, &kept, ask, full - old - 16).unwrap();
+    assert_eq!(
+        asked.sessions.keys().copied().collect::<Vec<_>>(),
+        [trusted]
+    );
+    assert!(!asked.records.contains_key("/p/old"));
 }
 
 #[test]
@@ -963,7 +1107,7 @@ fn a_write_past_eight_mebibytes_of_explicit_records_is_refused() {
     plant(&store, &file);
     let before = fs::read(store.path()).unwrap();
     let error = store
-        .update(&unknown, |change| {
+        .update(&unknown, Eviction::UntrustedGrants, |change| {
             change.set_record("/e/more", true, DecidedBy::Cli, Some(manifest(64, 128)));
             Ok(())
         })
@@ -972,7 +1116,7 @@ fn a_write_past_eight_mebibytes_of_explicit_records_is_refused() {
     assert_eq!(fs::read(store.path()).unwrap(), before);
     // A small decision still fits.
     store
-        .update(&unknown, |change| {
+        .update(&unknown, Eviction::UntrustedGrants, |change| {
             change.set_record("/e/small", false, DecidedBy::Cli, None);
             Ok(())
         })

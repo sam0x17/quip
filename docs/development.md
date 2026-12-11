@@ -2238,20 +2238,26 @@ would pass a limit first removes untrusted chat decisions, from Do not trust
 decisions that follow a parent, the oldest first. An untrusted chat decision
 starts nothing, so removing one leaves its chat with the decision below it,
 usually none: the terminal asks about the folder again, and nothing starts
-meanwhile unless `default_project_trust` is `"always"`. One made after a
-trusted decision saved for its own folder stays, since removing it would
-start what that decision approved in its chat. Trusted chat decisions and
-decisions that users saved for folders are never removed. When they alone
-fill the store, a save is refused with `trust store is full; remove decisions
-with quip trust revoke (see quip trust list)`. A chat decision lasts until it
-is revoked or removed or its chat is deleted, and archiving the chat keeps it.
-One made for a folder the chat no longer runs in, after its environment moved
-it, is ignored. The daemon drops the decisions of deleted chats and of chats
-whose folder changed when it starts and when it next saves a decision. Each
-write takes a revision above every earlier one and at least the current time
-in microseconds, so a decision saved after the file was moved aside or
-restored from a backup still counts as newer than every chat decision made
-before it.
+meanwhile. That holds only while `default_project_trust` is not `"always"`,
+which would start the chat's pending resources, so while it is `"always"` a
+write removes only folder decisions that follow a parent. The daemon and `quip
+trust` read the setting just before each write, and `quip trust` keeps
+untrusted chat decisions when it cannot read the settings file. A chat
+decision removed under `"ask"` or `"never"` stays removed, so setting
+`"always"` later starts that chat's pending resources. An untrusted chat
+decision made after a trusted decision saved for its own folder always stays,
+since removing it would start what that decision approved in its chat. Trusted
+chat decisions and decisions that users saved for folders are never removed.
+When the decisions that must stay fill the store, a save is refused with
+`trust store is full; remove decisions with quip trust revoke (see quip trust
+list)`. A chat decision lasts until it is revoked or removed or its chat is
+deleted, and archiving the chat keeps it. One made for a folder the chat no
+longer runs in, after its environment moved it, is ignored. The daemon drops
+the decisions of deleted chats and of chats whose folder changed when it
+starts and when it next saves a decision. Each write takes a revision above
+every earlier one and at least the current time in microseconds, so a decision
+saved after the file was moved aside or restored from a backup still counts as
+newer than every chat decision made before it.
 
 A store that cannot be read, is invalid, has an unknown version or is not
 private to its owner never widens anything. The daemon keeps the decisions it

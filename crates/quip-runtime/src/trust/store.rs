@@ -4,11 +4,11 @@
 //! or an import, and the CLI can edit it without a daemon. The daemon and the
 //! CLI serialize writes on `<state>/trust/lock`. A write reads the file under
 //! the lock, applies its change, removes the grants of chats that no longer
-//! exist, evicts what it must to stay within the limits, and replaces the
-//! file atomically with the next store revision. Reads are cached by the
-//! status of the file and of `<state>/trust/`, so an unchanged file is never
-//! parsed twice, and a directory made readable by others, or private again,
-//! is noticed at the next read.
+//! exist, evicts what its [`Eviction`] allows to stay within the limits, and
+//! replaces the file atomically with the next store revision. Reads are
+//! cached by the status of the file and of `<state>/trust/`, so an unchanged
+//! file is never parsed twice, and a directory made readable by others, or
+//! private again, is noticed at the next read.
 //!
 //! Grants and records are ordered by revision, and an ephemeral chat's grant
 //! is never written, so revisions must keep rising when the file is moved
@@ -23,7 +23,7 @@
 
 use super::{ProjectScan, ResourceKind, scan::MAX_MANIFEST_ENTRIES};
 use crate::settings::{SettingsError, filesystem::Directory};
-use quip_types::SessionId;
+use quip_types::{DefaultProjectTrust, SessionId};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -42,7 +42,8 @@ pub const MAX_EXPLICIT_RECORDS: usize = 2048;
 /// Most records that follow a trusted parent folder.
 pub const MAX_DERIVED_RECORDS: usize = 2048;
 /// Most chat grants. Past it, the oldest grants that admit nothing are
-/// evicted; trusted grants never are.
+/// evicted, unless the write keeps grants ([`Eviction::KeepGrants`]);
+/// trusted grants never are.
 pub const MAX_GRANTS: usize = 512;
 /// Largest approved entry, as compact JSON.
 pub const MAX_ENTRY_BYTES: usize = 640;
@@ -235,6 +236,37 @@ pub enum ChatPresence {
     /// The journal cannot be read here: the grant is kept and counts as a
     /// live chat's.
     Unknown,
+}
+
+/// What a write may evict to stay within the store's limits.
+///
+/// Evicting an untrusted grant returns its chat to the decision below it,
+/// usually none. Under `default_project_trust = "ask"` or `"never"` the chat
+/// then starts nothing the grant kept off, but `"always"` admits its pending
+/// resources. A writer therefore passes the mode for the policy in force
+/// when it writes, read before it takes the store lock, and one that cannot
+/// read the policy keeps grants. A grant evicted under `"ask"` or `"never"`
+/// stays gone: once the policy becomes `"always"`, that chat's pending
+/// resources start. The same holds when the policy changes between the
+/// writer's read and its write.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Eviction {
+    /// The oldest untrusted grants that may go (see `grant_victims`), then
+    /// derived records: for a write under `"ask"` or `"never"`.
+    UntrustedGrants,
+    /// Derived records only, so every grant stays: for a write under
+    /// `"always"`, or by a writer that cannot read the policy.
+    KeepGrants,
+}
+
+impl Eviction {
+    /// The mode for a write while `policy` is in force.
+    pub fn under(policy: DefaultProjectTrust) -> Self {
+        match policy {
+            DefaultProjectTrust::Always => Self::KeepGrants,
+            DefaultProjectTrust::Ask | DefaultProjectTrust::Never => Self::UntrustedGrants,
+        }
+    }
 }
 
 /// Why a store operation or a choice failed. The texts are display-safe.
@@ -451,12 +483,17 @@ impl TrustStore {
     /// `chats` reports missing, or whose folder changed, are removed in the
     /// same write. Before the write would pass a limit it evicts, in order,
     /// the untrusted grants that keep off nothing a trusted decision for
-    /// their folder approved (see `grant_victims` for the `"always"` policy)
-    /// and derived records, each oldest first, never what `change` wrote;
-    /// when that is not enough the write is refused.
+    /// their folder approved, when `eviction` is
+    /// [`Eviction::UntrustedGrants`], and derived records, each oldest
+    /// first, never what `change` wrote; when that is not enough the write
+    /// is refused with [`TrustError::StoreFull`]. The caller passes the
+    /// [`Eviction`] for the `default_project_trust` in force, read before
+    /// this call, so that under `"always"` no untrusted grant is evicted. A
+    /// write that only removes never has to evict.
     pub fn update<T>(
         &self,
         chats: &dyn Fn(SessionId) -> ChatPresence,
+        eviction: Eviction,
         change: impl FnOnce(&mut Change<'_>) -> Result<T, TrustError>,
     ) -> Result<T, TrustError> {
         let directory =
@@ -495,7 +532,7 @@ impl TrustStore {
             return Ok(value);
         }
         file.revision = revision;
-        let bytes = fit(&mut file, &kept, MAX_STORE_BYTES)?;
+        let bytes = fit(&mut file, &kept, eviction, MAX_STORE_BYTES)?;
         // A file the readers would refuse is never written.
         validate(&file).map_err(TrustError::Unsavable)?;
         directory.write(FILE, &bytes, || Ok(())).map_err(io_error)?;
@@ -515,7 +552,9 @@ impl TrustStore {
 
     /// Removes the grants of chats that `chats` reports missing or whose
     /// folder changed, writing only when there are some. The daemon runs it
-    /// when it starts. Returns how many it removed.
+    /// when it starts. Returns how many it removed. It only removes, so it
+    /// never has to evict, and it keeps grants as a writer that does not
+    /// read the policy must.
     pub fn collect_garbage(
         &self,
         chats: &dyn Fn(SessionId) -> ChatPresence,
@@ -533,7 +572,9 @@ impl TrustStore {
         if stale(&snapshot.file) == 0 {
             return Ok(0);
         }
-        self.update(chats, |change| Ok(stale(change.file())))
+        self.update(chats, Eviction::KeepGrants, |change| {
+            Ok(stale(change.file()))
+        })
     }
 
     fn stat(&self) -> Option<Seen> {
@@ -803,11 +844,12 @@ fn stale(grant: &Grant, presence: &ChatPresence) -> bool {
     }
 }
 
-/// Evicts until the file is within its count limits and `max_bytes`, and
-/// returns its bytes.
+/// Evicts what `eviction` allows until the file is within its count limits
+/// and `max_bytes`, and returns its bytes.
 fn fit(
     file: &mut StoreFile,
     kept: &BTreeSet<Key>,
+    eviction: Eviction,
     max_bytes: usize,
 ) -> Result<Vec<u8>, TrustError> {
     let explicit = file.records.values().filter(|r| r.is_explicit()).count();
@@ -821,7 +863,7 @@ fn fit(
         file.records.remove(&victim);
     }
     while file.sessions.len() > MAX_GRANTS {
-        let victim = grant_victims(file, kept)
+        let victim = grant_victims(file, kept, eviction)
             .next()
             .ok_or(TrustError::StoreFull)?;
         file.sessions.remove(&victim);
@@ -833,7 +875,7 @@ fn fit(
         }
         // Free at least the excess, item by item, then measure again.
         let mut excess = bytes.len() - max_bytes;
-        let grants: Vec<SessionId> = grant_victims(file, kept).collect();
+        let grants: Vec<SessionId> = grant_victims(file, kept, eviction).collect();
         let records: Vec<String> = derived_victims(file, kept).collect();
         let mut freed_any = false;
         for victim in grants
@@ -885,23 +927,28 @@ fn derived_victims<'a>(
 /// trust (this session only)" and `--no-approve`), which admit nothing.
 /// Losing one returns its chat to the decision below it, usually none,
 /// which starts nothing the grant kept off unless `default_project_trust`
-/// is `"always"`: that policy then admits the chat's pending resources. The
-/// store does not read the policy, so it evicts such a grant under every
-/// policy. The exception is a grant made after a trusted decision saved for
-/// its own folder, which it keeps off in that chat: removing it would start
-/// what that decision approved, so it stays. A trusted grant is never
-/// evicted, since its chat would lose resources it runs.
+/// is `"always"`: that policy then admits the chat's pending resources. A
+/// write under `"always"` therefore passes [`Eviction::KeepGrants`], and
+/// then there are none: only derived records may go. A grant made after a
+/// trusted decision saved for its own folder, which it keeps off in that
+/// chat, always stays, since removing it would start what that decision
+/// approved. A trusted grant is never evicted, since its chat would lose
+/// resources it runs.
 fn grant_victims<'a>(
     file: &'a StoreFile,
     kept: &'a BTreeSet<Key>,
+    eviction: Eviction,
 ) -> impl Iterator<Item = SessionId> + use<'a> {
-    let mut victims: Vec<(u64, u64, SessionId)> = file
-        .sessions
-        .iter()
-        .filter(|(id, _)| !kept.contains(&Key::Grant(**id)))
-        .filter(|(_, grant)| !grant.trusted && !file.holds_off_trusted_folder(grant))
-        .map(|(id, grant)| (grant.last_used_ms, grant.revision, *id))
-        .collect();
+    let mut victims: Vec<(u64, u64, SessionId)> = match eviction {
+        Eviction::KeepGrants => Vec::new(),
+        Eviction::UntrustedGrants => file
+            .sessions
+            .iter()
+            .filter(|(id, _)| !kept.contains(&Key::Grant(**id)))
+            .filter(|(_, grant)| !grant.trusted && !file.holds_off_trusted_folder(grant))
+            .map(|(id, grant)| (grant.last_used_ms, grant.revision, *id))
+            .collect(),
+    };
     victims.sort();
     victims.into_iter().map(|(.., id)| id)
 }

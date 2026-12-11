@@ -10,7 +10,7 @@
 //! and of the settings file.
 
 use super::{
-    BaselineChat, ChatPresence, ChoiceChat, ChoiceOutcome, Decider, Evaluation, Grant,
+    BaselineChat, ChatPresence, ChoiceChat, ChoiceOutcome, Decider, Evaluation, Eviction, Grant,
     IdentityCache, ProjectScan, ScanError, ScanInput, TrustError, TrustStore, apply_choice,
     baseline_diagnostic, baseline_new_chat, child_directory, discovery_root, evaluate,
     evaluate_child, folder_decision, scan_directory,
@@ -134,6 +134,14 @@ impl ProjectTrust {
             }
             Err(_) => last.unwrap_or_default(),
         }
+    }
+
+    /// What a store write may evict under the policy in force now, read
+    /// before the write takes the store lock: no untrusted grant while it
+    /// is `always`, which would admit the pending resources of the grant's
+    /// chat.
+    fn eviction(&self) -> Eviction {
+        Eviction::under(self.policy())
     }
 
     /// The chat's grant: an ephemeral chat's from memory, a persistent
@@ -328,6 +336,7 @@ impl ProjectTrust {
                     &update,
                     Decider::Tui,
                     &presence,
+                    trust.eviction(),
                 )?;
                 if let Some(cell) = &context.ephemeral {
                     // A choice saved for the folder replaces the chat's own
@@ -474,6 +483,7 @@ impl ProjectTrust {
             },
             &has_acted,
             &presence,
+            self.eviction(),
         )
         .map(drop)
         .map_err(|error| baseline_diagnostic(&error))
