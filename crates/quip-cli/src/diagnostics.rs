@@ -47,10 +47,14 @@ pub fn report(diagnostics: Vec<Diagnostic>) -> Result<(), CliDiagnostics> {
     Ok(())
 }
 
-/// Warnings the terminal shows itself, after its first chat. Those it was
-/// not handed with [`Deferred::take`], because the process stopped before
-/// the terminal started, print on stderr when this is dropped, before the
-/// error that stopped it, so none is lost.
+/// Warnings the terminal shows itself, after the first chat it shows.
+/// Those it was not handed with [`Deferred::take`], because the process
+/// stopped before the terminal started, print on stderr when this is
+/// dropped, before the error that stopped it. A caller that ends the process
+/// with [`std::process::exit`] drops this first. Once handed over, a
+/// warning shows only with a chat: a terminal that exits before it shows
+/// one, as when the startup picker is cancelled, shows none, as the
+/// reference reports its diagnostics only once it has a session.
 #[derive(Debug)]
 pub struct Deferred(Vec<Diagnostic>);
 

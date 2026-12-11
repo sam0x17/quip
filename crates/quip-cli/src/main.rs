@@ -965,7 +965,12 @@ async fn run_chat(
         }
     };
     update_cli::on_launch(&paths);
-    release_update::before_chat(&paths, updated).await;
+    if let Some(code) = release_update::before_chat(&paths, updated).await {
+        // The update prompt ends the process before the terminal starts, so
+        // the warnings it would have shown print now, as `exit` drops nothing.
+        drop(warnings);
+        std::process::exit(code);
+    }
     quip_tui::run_with_settings(
         paths,
         quip_tui::Launch {
