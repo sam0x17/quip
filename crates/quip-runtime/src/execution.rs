@@ -532,11 +532,6 @@ impl Supervisor {
             || self.extensions.has_chats()
     }
 
-    /// Project trust, for the daemon's connections to share with turns.
-    pub(crate) fn project_trust(&self) -> Arc<ProjectTrust> {
-        self.trust.clone()
-    }
-
     /// Notified when a turn adds a chat to the MCP or extension table, from
     /// its own task, so the daemon evaluates [`Supervisor::has_tool_sessions`]
     /// again.
@@ -1042,6 +1037,7 @@ impl Supervisor {
             &self.config,
             self.live_settings.clone(),
             self.builtin_skills.clone(),
+            self.trust.clone(),
         )
     }
 

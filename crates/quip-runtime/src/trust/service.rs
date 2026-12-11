@@ -27,8 +27,8 @@ use quip_tools::native::{
     CONFIG_DIR_VARIABLE, Cancellation, SESSION_ID_VARIABLE, STATE_DIR_VARIABLE,
 };
 use quip_types::{
-    CommandResult, DefaultProjectTrust, ErrorCode, ProjectTrustUpdate, ProtocolError, ServerResult,
-    Session, SessionId,
+    ClientAction, Command, CommandResult, DefaultProjectTrust, ErrorCode, ProjectTrustUpdate,
+    ProtocolError, ServerResult, Session, SessionId,
 };
 use std::{
     collections::{HashMap, VecDeque},
@@ -276,13 +276,46 @@ impl ProjectTrust {
         Ok(self.answer(session_id, evaluation))
     }
 
+    /// Starts the baseline of the persistent chat that `result`, the answer
+    /// to a request [`creates_chat`] matched, created, before the daemon
+    /// sends the answer.
+    pub(crate) fn begin_created(
+        self: &Arc<Self>,
+        result: &Result<ServerResult, ProtocolError>,
+        durable: &JournalHandle,
+    ) {
+        if let Ok(result) = result
+            && let Some(session) = created_session(result)
+        {
+            self.begin_baseline(session.clone(), durable.clone(), durable.clone(), None);
+        }
+    }
+
+    /// Starts the baseline of the ephemeral chat that `receipt` opened,
+    /// before the daemon sends the receipt.
+    pub(crate) fn begin_opened(
+        self: &Arc<Self>,
+        chat: &Arc<EphemeralChat>,
+        receipt: &ServerResult,
+        durable: &JournalHandle,
+    ) {
+        if let Some(session) = created_session(receipt) {
+            self.begin_baseline(
+                session.clone(),
+                chat.journal.clone(),
+                durable.clone(),
+                Some(chat),
+            );
+        }
+    }
+
     /// Records a new root chat's folder resources as approved when an
     /// explicitly trusted parent folder governs it, in a task of its own, so
     /// the creation's reply never waits for it. An evaluation of the chat
     /// waits for it first, for up to 10 seconds. A failure leaves the
     /// resources pending and adds a diagnostic to the chat's view. `journal`
     /// holds the chat, and `durable` the chats whose grants the store keeps.
-    pub(crate) fn begin_baseline(
+    fn begin_baseline(
         self: &Arc<Self>,
         session: Session,
         journal: JournalHandle,
@@ -501,8 +534,17 @@ impl ProjectTrust {
     }
 }
 
+/// Whether `action` creates a persistent chat, whose baseline
+/// [`ProjectTrust::begin_created`] starts. A connection bound to an
+/// ephemeral chat creates none.
+pub(crate) fn creates_chat(action: &ClientAction, bound: bool) -> bool {
+    !bound
+        && matches!(action, ClientAction::Execute(command)
+            if matches!(command.command, Command::CreateSession { .. }))
+}
+
 /// The chat a creation's result holds, if the result is one.
-pub(crate) fn created_session(result: &ServerResult) -> Option<&Session> {
+fn created_session(result: &ServerResult) -> Option<&Session> {
     match result {
         ServerResult::Command(outcome) => match &outcome.result {
             CommandResult::Session(session) => Some(session),

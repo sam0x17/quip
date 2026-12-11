@@ -326,12 +326,7 @@ async fn nothing_but_an_ephemeral_chat_keeps_its_grant() {
         .await
         .unwrap();
     let session = created_session(&receipt).unwrap().clone();
-    fixture.trust.begin_baseline(
-        session.clone(),
-        chat.journal.clone(),
-        durable.clone(),
-        Some(&chat),
-    );
+    fixture.trust.begin_opened(&chat, &receipt, &durable);
     let pending = view(
         fixture
             .trust

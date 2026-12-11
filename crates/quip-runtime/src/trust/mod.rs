@@ -34,7 +34,7 @@ pub use store::{
     Record, STORE_VERSION, Snapshot, StoreFile, TrustError, TrustStore,
 };
 
-pub(crate) use service::{GrantCell, ProjectTrust, TrustContext, TurnScan, created_session};
+pub(crate) use service::{GrantCell, ProjectTrust, TrustContext, TurnScan, creates_chat};
 
 use serde::{Deserialize, Serialize};
 use std::path::{Component, Path};

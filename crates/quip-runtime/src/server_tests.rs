@@ -59,7 +59,6 @@ async fn disconnected_client_does_not_release_an_accepted_journal_jobs_admission
     let admission = Admission::new();
     let services = ConnectionServices {
         resources: crate::resources::SessionResources::new(&paths, None),
-        trust: Arc::new(ProjectTrust::new(&paths)),
         ephemeral_chats: EphemeralChats::default(),
         journal: JournalHandle::new(sender),
         display_profile: None,
@@ -135,7 +134,6 @@ async fn queued_turn_holds_admission_until_control_dispatch_or_rejection() {
     let admission = Admission::new();
     let services = ConnectionServices {
         resources: crate::resources::SessionResources::new(&paths, None),
-        trust: Arc::new(ProjectTrust::new(&paths)),
         ephemeral_chats: EphemeralChats::default(),
         journal: JournalHandle::new(sender),
         display_profile: None,

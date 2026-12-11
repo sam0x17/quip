@@ -10,6 +10,7 @@ use crate::{
     journal::JournalHandle,
     preparation,
     settings::LiveSettings,
+    trust::ProjectTrust,
 };
 use budget::Omitted;
 use quip_tools::{
@@ -84,6 +85,8 @@ pub(crate) struct TurnResources {
     /// Whether the agent permissions in settings decide if extensions run,
     /// as they do for every daemon started from settings.
     agents_from_settings: bool,
+    /// The project trust the turns evaluate.
+    trust: Arc<ProjectTrust>,
 }
 
 impl TurnResources {
@@ -91,11 +94,13 @@ impl TurnResources {
         config: &ExecutionConfig,
         live: Option<Arc<LiveSettings>>,
         builtin: BuiltinSkills,
+        trust: Arc<ProjectTrust>,
     ) -> Self {
         Self {
             skills: TurnSkills::new(config, builtin),
             live,
             agents_from_settings: config.agents_from_settings,
+            trust,
         }
     }
 
@@ -239,20 +244,33 @@ pub(crate) struct SessionResources {
     /// not be opened at startup is opened again on each query.
     settings: Option<SettingsStore>,
     admission: Arc<Semaphore>,
+    /// The turns' project trust, or without inference the daemon's own, so
+    /// that a choice applies to the next turn at once.
+    trust: Arc<ProjectTrust>,
 }
 
 impl SessionResources {
     pub fn new(paths: &RuntimePaths, turns: Option<TurnResources>) -> Self {
+        let trust = turns.as_ref().map_or_else(
+            || Arc::new(ProjectTrust::new(paths)),
+            |turns| turns.trust.clone(),
+        );
         Self {
             paths: paths.clone(),
             turns: turns.map(Arc::new),
             settings: SettingsStore::open(&paths.config).ok(),
             admission: Arc::new(Semaphore::new(4)),
+            trust,
         }
     }
 
     pub fn paths(&self) -> &RuntimePaths {
         &self.paths
+    }
+
+    /// The daemon's project trust, which its connections serve.
+    pub(crate) fn trust(&self) -> &Arc<ProjectTrust> {
+        &self.trust
     }
 
     /// The chat's inventory without `input`, or the expansion of `input` as
