@@ -205,8 +205,8 @@ the newest valid saved revision whose other settings are in effect.
 restart: only `next_daemon_start` paths, so a permission or other live change
 saved since the daemon started never makes it look out of date. If the saved
 file becomes invalid or is removed, the daemon keeps its last valid
-`system_prompt` and `[skills]` and reports the error, which names keys but
-never values.
+`system_prompt`, `[skills]` and `[security]` and reports the error, which names
+keys but never values.
 `[agents]`, the `lightpanda` switch, `[mcp]` and `[extensions]` are read on
 their own. A removed file means their defaults: full access, the switch on,
 and no MCP servers or extensions. An invalid one follows
