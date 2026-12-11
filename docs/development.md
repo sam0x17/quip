@@ -2522,10 +2522,10 @@ the exit status. `finish` reports when the program exited and whether it left
 line editing and echo as it found them. `pty::keys` encodes keys, including
 `CSI u` with modifiers.
 
-Run the package's self-tests with:
+Run the package's self-tests, including those of the `pty` feature, with:
 
 ```sh
-cargo test -p quip-test-support --all-targets --locked
+cargo test -p quip-test-support --all-targets --all-features --locked
 ```
 
 ### Performance
