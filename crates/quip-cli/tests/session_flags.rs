@@ -432,6 +432,33 @@ fn each_fork_of_a_file_starts_from_the_files_history() {
     assert_eq!(texts(&model.next()).len(), 5);
 }
 
+/// `--fork FILE` imports the file into the current directory, not the one
+/// the file records, so `-c` there still continues the most recent chat it
+/// had, and `-c` here continues the fork, which is newer than the import.
+#[test]
+fn a_fork_of_a_file_leaves_the_files_directory_as_it_was() {
+    let fixture = Fixture::new();
+    let (_daemon, model) = start(&fixture);
+    let old = fixture.print("other", &["--print", "--name", "a-old"]);
+    model.next();
+    let file = fixture.export(old, "a.jsonl");
+    let latest = fixture.print("other", &["--print", "--name", "b-latest"]);
+    model.next();
+
+    let fork = fixture.print("work", &["--fork", "a.jsonl"]);
+    model.next();
+    assert_eq!(cwd_of(&fixture.show(fork)), fixture.path("work"));
+    assert_eq!(fixture.print("other", &["-c"]), latest);
+    model.next();
+    assert_eq!(fixture.print("work", &["-c"]), fork);
+    model.next();
+    // The import the fork copied runs here too, and `--session` opens it.
+    let import = fixture.print("work", &["--session", file.to_str().unwrap()]);
+    model.next();
+    assert!(![old, latest, fork].contains(&import), "{import}");
+    assert_eq!(cwd_of(&fixture.show(import)), fixture.path("work"));
+}
+
 /// A chat with nothing to copy gives a new empty chat here with its name.
 #[test]
 fn an_empty_chat_forks_into_a_new_empty_chat() {

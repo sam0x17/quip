@@ -3560,9 +3560,12 @@ in the current directory, bound to a new snapshot of this process's
 environment. The copy keeps the source's name, model choices and saved tool
 selection, which the launch's model and tool flags then change as for any
 chat they open, and `--name` renames it. The source, a deleted one included,
-stays as it was. A file is imported as for `--session`, and that import is
-copied, so each `--fork FILE` gives a new chat that starts from what the
-import holds: the file's history, plus any turns `--session FILE` added. A
+stays as it was. A file is imported as for `--session`, but into the current
+directory when it was not imported before, and that import is copied, so each
+`--fork FILE` gives a new chat that starts from what the import holds: the
+file's history, plus any turns `--session FILE` added. The first `--fork FILE`
+in a directory thus leaves the import there beside the copy, and no new chat in
+the directory the file records; `-c` continues the copy, which is newer. A
 chat with nothing to copy gives a new empty chat in the current directory
 with its name and saved tool selection. A chat that changes while it is
 copied is read again once. When the journal refuses the copy, the process

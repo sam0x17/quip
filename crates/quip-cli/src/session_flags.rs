@@ -117,11 +117,12 @@ async fn lookup(
 }
 
 /// The chat to attach for `named`: with `fork`, a new chat in `cwd` that
-/// copies it, otherwise the chat itself. A file is imported first, where
-/// `quip session import` would put it, or found when it was imported
-/// before. That import stands in for the file, as the file itself does for
-/// the reference CLI: `--session` opens it, and each `--fork` copies it, so
-/// every fork starts from the file's history.
+/// copies it, otherwise the chat itself. A file is imported first, or found
+/// when it was imported before: `--session` imports it where `quip session
+/// import` would put it, and `--fork` into `cwd`, so a fork leaves no new
+/// chat in another directory. That import stands in for the file, as the
+/// file itself does for the reference CLI: `--session` opens it, and each
+/// `--fork` copies it, so every fork starts from the file's history.
 pub async fn open(
     paths: &RuntimePaths,
     named: Named,
@@ -137,9 +138,10 @@ pub async fn open(
         Named::Chat(session) => *session,
         Named::Later(reference) => lookup(&mut client, &reference, cwd).await?,
         Named::File(path) => {
-            let imported = session_reference::import(&mut client, paths, &path, None)
-                .await
-                .map_err(failure)?;
+            let imported =
+                session_reference::import(&mut client, paths, &path, fork.then_some(cwd))
+                    .await
+                    .map_err(failure)?;
             if !fork {
                 return Ok(imported.id);
             }
