@@ -1526,6 +1526,9 @@ async fn parent_wait_after_reading(configuration: (usize, usize)) {
     let mut waiting_run = None;
     let mut refusal = None;
     let mut parent_done = false;
+    // The child's question, kept by its ID: once the child completes, its
+    // status mail follows the question in the parent's inbox.
+    let mut question = None;
     while !(parent_done && child_turns.last() == Some(&"report")) {
         let (mut stream, body) = request(&listener).await;
         let text = body["messages"].to_string();
@@ -1542,11 +1545,16 @@ async fn parent_wait_after_reading(configuration: (usize, usize)) {
             }
             continue;
         }
-        let question = inbox(&mut client, parent.id).await.pop().unwrap();
-        let question = question.context.unwrap().id;
         if parent_turns.is_empty() {
             // The parent reads the question, then tries to wait on the child.
             assert_model_mail(&body, QUESTION, AgentMailOrigin::Agent);
+            let [asked] = <[_; 1]>::try_from(inbox(&mut client, parent.id).await)
+                .unwrap_or_else(|mail| panic!("expected only the question: {mail:?}"));
+            assert_eq!(
+                (asked.item.mail.kind, asked.item.mail.from),
+                (MailKind::Question, child.id)
+            );
+            question = Some(asked.item.mail.id);
             parent_turns.push("wait");
             waiting_run = Some(active_run(&mut client, parent.id).await.id);
             wait_for_child(&mut stream, child.id, "deadlocked-wait").await;
@@ -1559,28 +1567,17 @@ async fn parent_wait_after_reading(configuration: (usize, usize)) {
         } else if text.contains("Not waiting: answer question") {
             parent_turns.push("refused");
             refusal = Some(known_refusal(&mut client, waiting_run.unwrap()).await);
-            answer_child(&mut stream, child.id, question).await;
+            answer_child(&mut stream, child.id, question.unwrap()).await;
         } else {
             assert!(text.contains("is still unanswered"), "{configuration:?}");
             parent_turns.push("woken");
-            answer_child(&mut stream, child.id, question).await;
+            answer_child(&mut stream, child.id, question.unwrap()).await;
         }
     }
-    let short: String = inbox(&mut client, parent.id)
-        .await
-        .pop()
-        .unwrap()
-        .context
-        .unwrap()
-        .id
-        .to_string()
-        .chars()
-        .take(8)
-        .collect();
+    let question = question.unwrap();
+    let short: String = question.to_string().chars().take(8).collect();
     match parent_turns.as_slice() {
         ["wait", "refused", "close"] => {
-            let question = inbox(&mut client, parent.id).await.pop().unwrap();
-            let question = question.context.unwrap().id;
             assert_eq!(
                 refusal.unwrap(),
                 format!(
