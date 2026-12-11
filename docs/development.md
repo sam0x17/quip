@@ -2011,12 +2011,14 @@ regular` or `TUI mode: fullscreen`; while transcript search, the model panel,
 `/settings`, `/tree` or a dialog is open, the row keeps its value and the
 status says `Close active overlays before changing TUI mode`. Leaving
 fullscreen returns to the regular screen as it was, and the chat continues
-below it. Successful saves print nothing else. A save goes through only while
-the file still holds the value the list showed: if another client changed that
-key, the row and its effect revert and the status says `Settings changed
-elsewhere. Reopen /pi-settings.` Any other failure reverts them with `Could
-not save settings: <reason>`. Saves still running when the list closes
-finish, and report a failure the same way.
+below it. Quitting from fullscreen after a switch prints the chat over that
+regular screen, so the scrollback holds it once. Successful saves print
+nothing else. A save goes through only while the file still holds the value
+the list showed: if another client changed that key, the row and its effect
+revert and the status says `Settings changed elsewhere. Reopen /pi-settings.`
+Any other failure reverts them with `Could not save settings: <reason>`. Saves
+still running when the list closes finish, and report a failure the same way.
+Quitting waits up to five seconds for the saves not finished yet.
 
 **Default thinking level per model** opens Pi's two-step submenu. Step 1
 lists the chat's models as `<id> [<provider>]`, the chat's model first, then
@@ -2028,10 +2030,12 @@ reverts to. Choosing a level saves `[thinking.models]` and returns to step 1;
 Esc on step 2 returns to step 1, and Esc on step 1 returns to the list, whose
 row reads `none` or `N configured`. A level chosen for the chat's model also
 becomes the chat's level, and clearing it gives the chat the global default
-clamped to the model's levels, as Pi does, without a status. Clearing the
-last level removes the emptied `[thinking.models]` and `[thinking]` tables
-unless a comment is attached to them. Without models from the daemon, step 1
-shows `No models available` and says to start the daemon or run `quip setup`.
+clamped to the model's levels, as Pi does, without a status. When that save
+is refused, the chat returns to the level it had, unless its level changed
+again in the meantime. Clearing the last level removes the emptied
+`[thinking.models]` and `[thinking]` tables unless a comment is attached to
+them. Without models from the daemon, step 1 shows `No models available` and
+says to start the daemon or run `quip setup`.
 
 ### Print, piped input, and JSONL
 
