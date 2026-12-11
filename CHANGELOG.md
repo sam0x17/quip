@@ -119,7 +119,15 @@ journal format or the library APIs.
 
 - `quip setup --import-legacy` is the new name of the setup flag that imports
   the legacy Qwen harness, and `quip migration export-original` the new name
-  of the command that writes an imported session's original JSONL.
+  of the command that writes an imported session's original JSONL. Their JSON
+  output renames the fields that named the harness's agent: `quip migration
+  inventory` gives a session's own ID as `original_session_id`, a settings
+  file's kind as `launcher` or `agent`, and an unreadable session as
+  `invalid_session`; the import review names preferences `launcher.KEY` and
+  `agent.KEY`; `quip migration rollback` reports `restored_previous_setup`;
+  and `quip daemon status` shows a rollback in progress as
+  `rolling_back_previous_setup`. Journals, export files and the daemon
+  protocol are unchanged.
 - Verified downloads (models, Lightpanda and backend files) retry DNS
   failures once and connection failures, timeouts, cut transfers and HTTP 5xx
   up to three times, and a transport error names its cause and host. Download

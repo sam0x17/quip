@@ -5,7 +5,8 @@ workspace and synthetic fixtures; passing them does not establish feature
 parity with the reference agent, managed installation, or inference
 qualification. The [implementation plan](implementation-plan.md) defines those
 gates. The reference agent is Earendil's TypeScript coding agent, version
-1.8.0, whose terminal interface and v3 session format Quip follows.
+1.8.0, whose terminal interface and v3 session format Quip follows. Code
+comments and file names, such as `UPSTREAM-LICENSE`, call it upstream.
 
 Use Rust 1.100.0 for development, as pinned in `rust-toolchain.toml`. The minimum
 supported Rust version (MSRV) is 1.89.0, and every crate uses edition 2024. Install
@@ -25,7 +26,17 @@ RUSTDOCFLAGS='-D warnings' cargo doc --workspace --no-deps --all-features --lock
 cargo +1.89.0 check --workspace --all-targets --all-features --locked
 cargo +1.89.0 test --workspace --all-targets --all-features --locked
 cargo +1.89.0 test --workspace --doc --all-features --locked
+python3 scripts/check-reference-name.py
 ```
+
+The last command keeps the reference agent's name out of the tree. It splits
+every tracked text file, and every tracked path, into words, camelCase parts
+included, and fails on the name in any case. The only exceptions are exact
+literals, listed per file with their reasons in the script, that Quip must
+read or write unchanged: the directories, variables and launch agent label of
+older installations, and the persisted or wire names that existing journals,
+export files and daemon clients still use. It also fails when one of those
+literals no longer occurs, so an exception goes when its need does.
 
 Keep `Cargo.lock` checked in. Dependency updates must pass on both compilers;
 raising the MSRV requires an explicit change to the workspace metadata, CI,
@@ -1522,23 +1533,23 @@ A key is read only inside its object, so a top-level key
 such as `"compaction.enabled"` is an unknown key. The legacy harness's bundled
 compaction budgets equal Quip's automatic reserve and recent tail at 1,048,576 tokens, so
 for them a stock installation keeps the automatic budgets and a budget already
-saved in Quip stays; the review lists them as unmapped with a reason that names them as the
-legacy harness's defaults. The file's other keys are listed as unmapped. A
-value Quip cannot take is listed as unmapped with its key and the reason, such
-as `out of range` for an `editorPaddingX` of 5; a name Quip does not
+saved in Quip stays; the review lists them as unmapped with the reason
+`(previous setup's default)`. The file's other keys are listed as unmapped. A
+value Quip cannot take is listed as unmapped with the reason, such as
+`agent.editorPaddingX (out of range)` for a padding of 5; a name Quip does not
 know, such as an unknown tree filter, is out of range too. Quip keeps its own
 setting for such a value, and nothing is clamped. The review names a
 `modelThinkingLevels` key only when its model is in Quip's catalog or is
 the legacy harness's `local-qwen4` alias, and shows a provider that is not a
 plain name as `<provider>`. Any other key, which can name a private provider,
-endpoint or model, is listed as `modelThinkingLevels` with `<model>` in place
-of the key. The legacy harness names its model `omlx/local-qwen4`, which Quip
-calls by its catalog ID, so a level saved for it is listed as
-`(not a Quip model)`. Set it again with
+endpoint or model, is listed as `agent.modelThinkingLevels.<model>`. The legacy
+harness names its model `omlx/local-qwen4`, which Quip calls by its catalog
+ID, so a level saved for it is listed as `(not a Quip model)`. Set it again with
 `quip settings set 'thinking.models."qwen4-abliterated"' LEVEL`, or
 `qwen4-standard` for the standard model. A value of the wrong JSON type stops
-the review with an error that names the file and the key and says the key
-has the wrong JSON type, such as for a string `editorPaddingX`; a file that is not a JSON object stops it as malformed. A JSON
+the review with an error that names its key, such as
+`settings.json: agent.editorPaddingX has the wrong JSON type` for a string
+padding; a file that is not a JSON object stops it as malformed. A JSON
 `null` counts as an unset key. Setup saves the imported values through the
 settings store, which changes only those keys of an existing settings file and
 keeps its comments.
@@ -4413,14 +4424,16 @@ runtime client redacts listings with it, and `quip-agent` re-exports it as
 [Checks](../.github/workflows/checks.yml) runs on macOS 15 ARM64 and Ubuntu 24.04
 x86_64 with Rust 1.100.0 and 1.89.0. It verifies the runner architecture, builds
 and tests the workspace, checks the client and SDK configurations, builds the
-example extension with only the SDK, and builds the TUI in isolation with its
-normal/build/development dependency boundary enforced. On Linux it also mounts
+example extension with only the SDK, builds the TUI in isolation with its
+normal/build/development dependency boundary enforced, and runs the reference
+name check. On Linux it also mounts
 a 64 KiB tmpfs and checks that writing a Claude Code or Codex session file
 there reports the full file system and leaves nothing behind
 (`QUIP_TEST_TINY_FS`).
 Formatting,
 Clippy, and rustdoc use the development compiler. The small dependency and
-package inspectors use the hosted runner's Python 3 standard library.
+package inspectors and the reference name check use the hosted runner's
+Python 3 standard library.
 
 The Pirate Face swarm client (`librqbit` with `rust-tls`) brings `aws-lc-rs`,
 whose `aws-lc-sys` 0.47.0 compiles AWS-LC from C. It picks its `cc` builder

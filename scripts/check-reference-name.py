@@ -4,7 +4,8 @@
 Every file `git ls-files` lists is read, except binary ones. Each run of letters and
 digits is split at camelCase boundaries, and a word that equals the reference agent's
 two-letter name, ignoring case, is reported as `path:line` unless it lies inside a
-literal that the allowlist names for that exact file.
+literal that the allowlist names for that exact file. An allowlisted literal that no
+longer covers any occurrence is reported too, so the allowlist cannot outlive its need.
 """
 
 import re
@@ -92,13 +93,14 @@ def hits(line):
 
 
 def allowed(path, line, column):
+    """Return the allowlisted literal of `path` that covers `column`, if any."""
     for literal in ALLOWED.get(path, ()):
         start = line.find(literal)
         while start != -1:
             if start <= column < start + len(literal):
-                return True
+                return literal
             start = line.find(literal, start + 1)
-    return False
+    return None
 
 
 def main():
@@ -120,12 +122,15 @@ def main():
             continue
         for number, line in enumerate(text.split("\n"), 1):
             for column in hits(line):
-                if allowed(path, line, column):
-                    used.add(path)
-                else:
+                literal = allowed(path, line, column)
+                if literal is None:
                     failures.append(f"{path}:{number}: {line.strip()[:160]}")
-    for path in sorted(set(ALLOWED) - used):
-        failures.append(f"{path}: allowlisted, but nothing in it needs the allowlist")
+                else:
+                    used.add((path, literal))
+    for path, literals in sorted(ALLOWED.items()):
+        for literal in literals:
+            if (path, literal) not in used:
+                failures.append(f"{path}: allowlisted {literal!r}, but nothing in it needs it")
     if failures:
         print("\n".join(failures), file=sys.stderr)
         print(f"{len(failures)} problem(s); see scripts/check-reference-name.py", file=sys.stderr)

@@ -3,7 +3,7 @@
 //! Native callers provide a branch path or a previously selected checkpoint/tail.
 //! The legacy session importer preserves its original representation until a separate import
 //! transaction can assign native IDs and materialize inline attachments as blobs.
-//! Source attribution for its compatibility rules is retained in the notice file beside this module.
+//! Source attribution for its compatibility rules is retained in `UPSTREAM-NOTICE.md` beside this module.
 
 pub mod counters;
 mod groups;
