@@ -428,8 +428,6 @@ fn json_stream_separates_preview_snapshots_and_durable_events() {
     assert!(output.stderr.is_empty());
 }
 
-/// A turn an unusable provider blocked ends with exit 3 and, in JSON mode,
-/// a typed `provider_unavailable` error before `run_end` (EP §6.11).
 /// Plays a running run whose two previews both carry `notice`, then its
 /// end.
 fn serve_notice(fixture: Fixture, notice: &'static str) {
@@ -522,6 +520,8 @@ fn a_provider_notice_is_a_warning_on_stderr_once_in_print_mode_and_a_record_in_j
     assert_eq!(records.last().unwrap()["type"], "run_end");
 }
 
+/// A turn an unusable provider blocked ends with exit 3 and, in JSON mode,
+/// a typed `provider_unavailable` error before `run_end` (EP §6.11).
 #[test]
 fn an_unusable_provider_is_a_typed_error_with_exit_3() {
     const REASON: &str = "provider_unavailable: claude.no_usable_credential. Quip found no \
