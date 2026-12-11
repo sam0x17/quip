@@ -1067,10 +1067,11 @@ by `quip engine stop` refuses setup's and automatic probes with a conflict.
   process group when it leads one, SIGKILL after 10 seconds. It then removes
   the engine's directory when that lies inside a `probe-*` directory, and
   reports the recovered run as the last one.
-- Protocol. `PROTOCOL_VERSION` stays 3. An older daemon answers the new
-  action with a decodable invalid-request error that names `quip restart`,
-  and older clients ignore the new `probe` field of `EngineStatus`; a version
-  bump would refuse every request between a new client and an older daemon.
+- Protocol. The capacity requests do not change `PROTOCOL_VERSION`. An
+  older daemon answers the new action with a decodable invalid-request error
+  that names `quip restart`, and older clients ignore the new `probe` field
+  of `EngineStatus`; a version bump would refuse every request between a new
+  client and an older daemon.
   A run phase this client does not know, from a later daemon, reads as
   `unknown`, so engine status still decodes during that daemon's probes.
 
