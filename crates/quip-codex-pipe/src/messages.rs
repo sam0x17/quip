@@ -365,8 +365,25 @@ pub enum ConnectionEvent {
         primary_used_percent: Option<i64>,
         secondary_used_percent: Option<i64>,
     },
-    /// The daemon sent a request the pipe doesn't serve; it was declined.
+    /// A request on one of Quip's threads that the pipe doesn't serve. It
+    /// was declined.
     Declined {
+        method: String,
+    },
+    /// A request on one of Quip's threads that nobody can take: a tool call
+    /// on a thread already released, or one whose parameters didn't parse.
+    /// Any answer would make Codex sample again, so it was left unanswered
+    /// and its turn interrupted instead; `interrupted` is false when the
+    /// request named no turn.
+    Abandoned {
+        method: String,
+        interrupted: bool,
+    },
+    /// A request that names no thread this connection started, such as a
+    /// daemon-wide one. Codex takes the first answer from any connection and
+    /// another client may own it, so it was left unanswered; Codex times it
+    /// out.
+    Unanswered {
         method: String,
     },
     Closed(CloseReason),
@@ -676,6 +693,31 @@ fn rate_limits(params: &str) -> Option<ConnectionEvent> {
     })
 }
 
+/// The thread and turn a request from the daemon names, when its parameters
+/// carry them as strings. Anything else in them is skipped.
+pub(crate) fn request_scope(params: Option<&RawValue>) -> (Option<ThreadId>, Option<TurnId>) {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Scope {
+        #[serde(default)]
+        thread_id: Option<Value>,
+        #[serde(default)]
+        turn_id: Option<Value>,
+    }
+    let Some(scope) = params.and_then(|params| serde_json::from_str::<Scope>(params.get()).ok())
+    else {
+        return (None, None);
+    };
+    let text = |value: Option<Value>| match value {
+        Some(Value::String(text)) => Some(text),
+        _ => None,
+    };
+    (
+        text(scope.thread_id).map(ThreadId::new),
+        text(scope.turn_id).map(TurnId::new),
+    )
+}
+
 /// Parses an `item/tool/call` request's parameters.
 pub(crate) fn tool_call(id: RequestId, params: &RawValue) -> Option<(ThreadId, ToolCall)> {
     #[derive(Deserialize)]
@@ -830,6 +872,26 @@ mod tests {
             (auth_mode.as_deref(), plan_type.as_deref()),
             (Some("chatgpt"), Some("plus"))
         );
+    }
+
+    #[test]
+    fn requests_name_their_thread_and_turn_when_they_carry_them() {
+        let scope = |text: &str| request_scope(Some(&raw(text)));
+        assert_eq!(
+            scope(r#"{"threadId":"a","turnId":"u","callId":"c","arguments":{"x":[1]}}"#),
+            (Some(ThreadId::new("a")), Some(TurnId::new("u")))
+        );
+        assert_eq!(
+            scope(r#"{"reason":"unauthorized","previousAccountId":null}"#),
+            (None, None)
+        );
+        assert_eq!(
+            scope(r#"{"threadId":"a","turnId":7}"#),
+            (Some(ThreadId::new("a")), None)
+        );
+        assert_eq!(scope(r#"{"threadId":null}"#), (None, None));
+        assert_eq!(scope("[1]"), (None, None));
+        assert_eq!(request_scope(None), (None, None));
     }
 
     #[test]

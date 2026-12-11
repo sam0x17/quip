@@ -27,7 +27,7 @@ const UPGRADE_URI: &str = "ws://localhost/";
 /// The response header in which the daemon advertises its inbound limit.
 const MAX_FRAME_HEADER: &str = "x-codex-websocket-max-unfragmented-message-bytes";
 
-/// The JSON-RPC code the client declines the daemon's other requests with.
+/// The JSON-RPC code the client declines requests on its own threads with.
 const DECLINED: i64 = -32601;
 
 /// Events for threads whose start is still pending, held until the route
@@ -65,7 +65,6 @@ impl ConnectOptions {
 /// [`ThreadEvent::Closed`].
 pub struct Connection {
     shared: Arc<Shared>,
-    outgoing: mpsc::UnboundedSender<Outgoing>,
     info: ServerInfo,
     max_outbound: usize,
     events: Mutex<Option<ConnectionEvents>>,
@@ -104,8 +103,8 @@ impl ThreadEvents {
     }
 }
 
-/// Connection-wide events: account changes, rate limits, declined requests
-/// and the close.
+/// Connection-wide events: account changes, rate limits, the daemon's
+/// requests the client didn't hand to a thread, and the close.
 #[derive(Debug)]
 pub struct ConnectionEvents {
     receiver: mpsc::UnboundedReceiver<ConnectionEvent>,
@@ -134,22 +133,38 @@ struct Reply {
 
 struct Pending {
     method: &'static str,
-    /// `None` once the caller stopped waiting.
+    /// `None` once the caller stopped waiting, and for the router's own
+    /// requests.
     reply: Option<oneshot::Sender<Result<Reply, Error>>>,
+}
+
+/// A thread this connection started.
+struct Thread {
+    /// `None` once the thread is released.
+    route: Option<mpsc::UnboundedSender<ThreadEvent>>,
 }
 
 struct Shared {
     state: Mutex<State>,
+    outgoing: mpsc::UnboundedSender<Outgoing>,
 }
 
 struct State {
     next_id: i64,
     pending: HashMap<i64, Pending>,
-    routes: HashMap<ThreadId, mpsc::UnboundedSender<ThreadEvent>>,
+    /// Every thread this connection started, kept while it lasts: a request
+    /// for a released thread still has to be told from another client's.
+    threads: HashMap<ThreadId, Thread>,
     starts_pending: usize,
     early: Vec<(ThreadId, ThreadEvent)>,
     events: mpsc::UnboundedSender<ConnectionEvent>,
     closed: Option<CloseReason>,
+}
+
+impl State {
+    fn event(&self, event: ConnectionEvent) {
+        let _ = self.events.send(event);
+    }
 }
 
 impl Shared {
@@ -194,24 +209,24 @@ impl Connection {
             });
 
         let (events_sender, events) = mpsc::unbounded_channel();
+        let (outgoing, outgoing_receiver) = mpsc::unbounded_channel();
         let shared = Arc::new(Shared {
             state: Mutex::new(State {
                 next_id: 1,
                 pending: HashMap::new(),
-                routes: HashMap::new(),
+                threads: HashMap::new(),
                 starts_pending: 0,
                 early: Vec::new(),
                 events: events_sender,
                 closed: None,
             }),
+            outgoing,
         });
         let (sink, stream) = websocket.split();
-        let (outgoing, outgoing_receiver) = mpsc::unbounded_channel();
         tokio::spawn(write_loop(sink, outgoing_receiver));
-        let reader = tokio::spawn(read_loop(stream, Arc::clone(&shared), outgoing.clone()));
+        let reader = tokio::spawn(read_loop(stream, Arc::clone(&shared)));
         let mut connection = Self {
             shared,
-            outgoing,
             info: ServerInfo {
                 user_agent: String::new(),
                 codex_home: codex_home.to_owned(),
@@ -336,7 +351,9 @@ impl Connection {
         &self,
         thread_id: &ThreadId,
     ) -> Result<UnsubscribeStatus, Error> {
-        self.shared.lock().routes.remove(thread_id);
+        if let Some(thread) = self.shared.lock().threads.get_mut(thread_id) {
+            thread.route = None;
+        }
         let reply = self
             .call(Request::ThreadUnsubscribe {
                 thread_id: thread_id.clone(),
@@ -358,7 +375,7 @@ impl Connection {
 
     /// Closes the connection.
     pub fn close(&self) {
-        let _ = self.outgoing.send(Outgoing::Close);
+        let _ = self.shared.outgoing.send(Outgoing::Close);
     }
 
     fn send(&self, frame: String) -> Result<(), Error> {
@@ -371,7 +388,8 @@ impl Connection {
                 limit: self.max_outbound,
             });
         }
-        self.outgoing
+        self.shared
+            .outgoing
             .send(Outgoing::Frame(frame))
             .map_err(|_| Error::Closed(CloseReason::Dropped))
     }
@@ -417,7 +435,7 @@ impl Connection {
             id,
             armed: true,
         };
-        if self.outgoing.send(Outgoing::Frame(frame)).is_err() {
+        if self.shared.outgoing.send(Outgoing::Frame(frame)).is_err() {
             return Err(Error::Closed(CloseReason::Dropped));
         }
         let reply = receiver
@@ -430,7 +448,7 @@ impl Connection {
 
 impl Drop for Connection {
     fn drop(&mut self) {
-        let _ = self.outgoing.send(Outgoing::Close);
+        let _ = self.shared.outgoing.send(Outgoing::Close);
         self.reader.abort();
         self.shared.close(CloseReason::Dropped);
     }
@@ -471,14 +489,10 @@ async fn write_loop(mut sink: Sink, mut outgoing: mpsc::UnboundedReceiver<Outgoi
     let _ = sink.close().await;
 }
 
-async fn read_loop(
-    mut stream: Stream,
-    shared: Arc<Shared>,
-    outgoing: mpsc::UnboundedSender<Outgoing>,
-) {
+async fn read_loop(mut stream: Stream, shared: Arc<Shared>) {
     let reason = loop {
         match stream.next().await {
-            Some(Ok(Message::Text(text))) => shared.dispatch(text.as_str(), &outgoing),
+            Some(Ok(Message::Text(text))) => shared.dispatch(text.as_str()),
             Some(Ok(Message::Close(_))) | None => break CloseReason::Closed,
             Some(Ok(_)) => {}
             Some(Err(tungstenite::Error::Capacity(_))) => break CloseReason::FrameTooLarge,
@@ -490,24 +504,20 @@ async fn read_loop(
         }
     };
     shared.close(reason);
-    let _ = outgoing.send(Outgoing::Close);
+    let _ = shared.outgoing.send(Outgoing::Close);
 }
 
 impl Shared {
-    fn dispatch(&self, text: &str, outgoing: &mpsc::UnboundedSender<Outgoing>) {
+    fn dispatch(&self, text: &str) {
         match Inbound::parse(text) {
-            Some(Inbound::Response { id, outcome }) => self.answer(id, outcome, outgoing),
-            Some(Inbound::Request { id, method, params }) => {
-                self.serve(id, &method, params, outgoing)
-            }
+            Some(Inbound::Response { id, outcome }) => self.answer(id, outcome),
+            Some(Inbound::Request { id, method, params }) => self.serve(id, &method, params),
             Some(Inbound::Notification { method, params }) => {
                 match messages::notification(&method, params) {
                     Some(Routed::Thread(thread_id, note)) => {
                         self.route(thread_id, ThreadEvent::Notification(note))
                     }
-                    Some(Routed::Connection(event)) => {
-                        let _ = self.lock().events.send(event);
-                    }
+                    Some(Routed::Connection(event)) => self.lock().event(event),
                     None => {}
                 }
             }
@@ -515,12 +525,7 @@ impl Shared {
         }
     }
 
-    fn answer(
-        &self,
-        id: RequestId,
-        outcome: Result<Option<&RawValue>, rpc::WireError>,
-        outgoing: &mpsc::UnboundedSender<Outgoing>,
-    ) {
+    fn answer(&self, id: RequestId, outcome: Result<Option<&RawValue>, rpc::WireError>) {
         let RequestId::Integer(id) = id else {
             return;
         };
@@ -554,7 +559,12 @@ impl Shared {
                         state.early.push((event_thread, event));
                     }
                 }
-                state.routes.insert(thread_id.clone(), sender);
+                state.threads.insert(
+                    thread_id.clone(),
+                    Thread {
+                        route: Some(sender),
+                    },
+                );
                 let route = ThreadEvents {
                     thread_id: thread_id.clone(),
                     receiver,
@@ -565,8 +575,7 @@ impl Shared {
                 });
                 if let Err(Ok(_)) = reply.send(result) {
                     // The caller went away between the two locks.
-                    state.routes.remove(&thread_id);
-                    unsubscribe(&mut state, thread_id, outgoing);
+                    self.unsubscribe(&mut state, thread_id);
                 }
             }
             (Some(reply), None) => {
@@ -575,7 +584,12 @@ impl Shared {
                     route: None,
                 }));
             }
-            (None, Some(thread_id)) => unsubscribe(&mut state, thread_id, outgoing),
+            (None, Some(thread_id)) => {
+                state
+                    .threads
+                    .insert(thread_id.clone(), Thread { route: None });
+                self.unsubscribe(&mut state, thread_id);
+            }
             (None, None) => {}
         }
         if state.starts_pending == 0 {
@@ -583,49 +597,92 @@ impl Shared {
         }
     }
 
-    /// The daemon's requests: tool calls go to their thread; everything else
-    /// is declined.
-    fn serve(
-        &self,
-        id: RequestId,
-        method: &str,
-        params: Option<&RawValue>,
-        outgoing: &mpsc::UnboundedSender<Outgoing>,
-    ) {
-        if method == "item/tool/call"
-            && let Some((thread_id, call)) =
-                params.and_then(|params| messages::tool_call(id.clone(), params))
-        {
-            let mut state = self.lock();
-            if let Some(route) = state.routes.get(&thread_id) {
+    /// The daemon's requests (CP §15.2). Only a request that names one of
+    /// this connection's threads is ever answered. Codex sends some requests
+    /// to every connection, its token refresh among them, and takes the first
+    /// answer from any of them, so an answer to anything else could beat the
+    /// client that owns it; Codex times those out itself.
+    fn serve(&self, id: RequestId, method: &str, params: Option<&RawValue>) {
+        let label = || method.chars().take(80).collect::<String>();
+        let (thread_id, turn_id) = messages::request_scope(params);
+        let mut state = self.lock();
+        let Some((thread_id, thread)) = thread_id
+            .and_then(|thread_id| state.threads.get_mut(&thread_id).map(|t| (thread_id, t)))
+        else {
+            state.event(ConnectionEvent::Unanswered { method: label() });
+            return;
+        };
+        if let Some(route) = &thread.route {
+            if method != "item/tool/call" {
+                if let Ok(frame) =
+                    rpc::error_frame(&id, DECLINED, "Quip does not serve this request")
+                {
+                    let _ = self.outgoing.send(Outgoing::Frame(frame));
+                }
+                state.event(ConnectionEvent::Declined { method: label() });
+                return;
+            }
+            if let Some((_, call)) = params.and_then(|params| messages::tool_call(id, params)) {
                 if route.send(ThreadEvent::ToolCall(call)).is_ok() {
                     return;
                 }
-                state.routes.remove(&thread_id);
+                thread.route = None;
             }
         }
-        if let Ok(frame) = rpc::error_frame(&id, DECLINED, "Quip does not serve this request") {
-            let _ = outgoing.send(Outgoing::Frame(frame));
+        // Nobody can take it. Any answer, an error included, makes Codex hand
+        // the model a result and sample again; an interrupt resolves the
+        // request as a turn change, after which Codex sends nothing more.
+        let interrupted = turn_id.is_some();
+        if let Some(turn_id) = turn_id {
+            self.fire(&mut state, Request::TurnInterrupt { thread_id, turn_id });
         }
-        let method: String = method.chars().take(80).collect();
-        let _ = self
-            .lock()
-            .events
-            .send(ConnectionEvent::Declined { method });
+        state.event(ConnectionEvent::Abandoned {
+            method: label(),
+            interrupted,
+        });
     }
 
     fn route(&self, thread_id: ThreadId, event: ThreadEvent) {
         let mut state = self.lock();
-        if let Some(route) = state.routes.get(&thread_id) {
-            if route.send(event).is_ok() {
-                return;
+        if let Some(thread) = state.threads.get_mut(&thread_id) {
+            if let Some(route) = &thread.route
+                && route.send(event).is_err()
+            {
+                thread.route = None;
             }
-            state.routes.remove(&thread_id);
             return;
         }
         if state.starts_pending > 0 && state.early.len() < EARLY_EVENTS {
             state.early.push((thread_id, event));
         }
+    }
+
+    /// Unsubscribes a thread nobody waits for any more.
+    fn unsubscribe(&self, state: &mut State, thread_id: ThreadId) {
+        if let Some(thread) = state.threads.get_mut(&thread_id) {
+            thread.route = None;
+        }
+        self.fire(state, Request::ThreadUnsubscribe { thread_id });
+    }
+
+    /// Sends one of the router's own requests. Its answer is dropped.
+    fn fire(&self, state: &mut State, request: Request) {
+        if state.closed.is_some() {
+            return;
+        }
+        let id = state.next_id;
+        state.next_id += 1;
+        let Ok(frame) = request.frame(id) else {
+            return;
+        };
+        state.pending.insert(
+            id,
+            Pending {
+                method: request.method(),
+                reply: None,
+            },
+        );
+        let _ = self.outgoing.send(Outgoing::Frame(frame));
     }
 
     fn close(&self, reason: CloseReason) {
@@ -639,30 +696,15 @@ impl Shared {
                 let _ = reply.send(Err(Error::Closed(reason)));
             }
         }
-        for (_, route) in state.routes.drain() {
-            let _ = route.send(ThreadEvent::Closed(reason));
+        for thread in state.threads.values_mut() {
+            if let Some(route) = thread.route.take() {
+                let _ = route.send(ThreadEvent::Closed(reason));
+            }
         }
         state.early.clear();
         state.starts_pending = 0;
-        let _ = state.events.send(ConnectionEvent::Closed(reason));
+        state.event(ConnectionEvent::Closed(reason));
     }
-}
-
-/// Unsubscribes a thread nobody waits for any more. Its answer is dropped.
-fn unsubscribe(state: &mut State, thread_id: ThreadId, outgoing: &mpsc::UnboundedSender<Outgoing>) {
-    let id = state.next_id;
-    state.next_id += 1;
-    let Ok(frame) = (Request::ThreadUnsubscribe { thread_id }).frame(id) else {
-        return;
-    };
-    state.pending.insert(
-        id,
-        Pending {
-            method: "thread/unsubscribe",
-            reply: None,
-        },
-    );
-    let _ = outgoing.send(Outgoing::Frame(frame));
 }
 
 #[cfg(test)]

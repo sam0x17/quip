@@ -20,8 +20,12 @@
 //!   advertises less). A larger inbound frame closes the connection; a larger
 //!   outbound one is refused before anything is sent.
 //! - **Router.** Responses are matched by id. Notifications and the daemon's
-//!   `item/tool/call` requests go to the thread they name; every other request
-//!   from the daemon is declined; unknown notifications are dropped.
+//!   `item/tool/call` requests go to the thread they name; unknown
+//!   notifications are dropped. Only a request on one of this connection's
+//!   threads is ever answered: Codex sends some requests to every connection
+//!   and takes the first answer. Other requests on Quip's threads are
+//!   declined, and a tool call nobody can take gets its turn interrupted
+//!   instead of an answer, which would make Codex sample again.
 //! - **Privacy.** `account/read` keeps the account's type and plan alone,
 //!   `modelProvider/list` keeps ids, names and kinds, and parse errors carry
 //!   positions, never the text that failed. Nothing here logs.

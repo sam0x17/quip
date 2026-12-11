@@ -9,10 +9,10 @@ use std::time::Duration;
 
 use quip_codex_pipe::tools::{DynamicTool, ToolNamespace, decode_name};
 use quip_codex_pipe::{
-    AccountKind, AccountSummary, CloseReason, ConnectOptions, Connection, ConnectionEvent, Error,
-    MAX_FRAME_BYTES, OPTED_OUT_NOTIFICATIONS, ProviderKind, RequestId, ServiceTier, ThreadConfig,
-    ThreadEvent, ThreadEvents, ThreadNotification, ThreadStart, ToolCallAnswer, ToolOutput, TurnId,
-    UnsubscribeStatus,
+    AccountKind, AccountSummary, CloseReason, ConnectOptions, Connection, ConnectionEvent,
+    ConnectionEvents, Error, MAX_FRAME_BYTES, OPTED_OUT_NOTIFICATIONS, ProviderKind, RequestId,
+    ServiceTier, ThreadConfig, ThreadEvent, ThreadEvents, ThreadNotification, ThreadStart,
+    ToolCallAnswer, ToolOutput, TurnId, UnsubscribeStatus,
 };
 use serde_json::{Value, json};
 use support::{FakeDaemon, SIXTEEN_MIB, Script};
@@ -21,6 +21,33 @@ const WAIT: Duration = Duration::from_secs(10);
 
 async fn connect(fake: &FakeDaemon) -> Connection {
     fake.connect(ConnectOptions::new("0.1.0")).await.unwrap()
+}
+
+/// Makes sure the client has read every frame the fake sent before now, and
+/// the fake every frame the client wrote before now: the fake answers in
+/// order, and the client reads in order.
+async fn round_trip(connection: &Connection) {
+    connection.model_providers().await.unwrap();
+    connection.model_providers().await.unwrap();
+}
+
+/// The connection events that arrived so far.
+fn drain(events: &mut ConnectionEvents) -> Vec<ConnectionEvent> {
+    std::iter::from_fn(|| events.try_recv()).collect()
+}
+
+fn answers_to(fake: &FakeDaemon, id: &Value) -> Vec<Value> {
+    fake.frames()
+        .into_iter()
+        .filter(|frame| frame["id"] == *id && frame.get("method").is_none())
+        .collect()
+}
+
+fn frames_named(fake: &FakeDaemon, method: &str) -> Vec<Value> {
+    fake.frames()
+        .into_iter()
+        .filter(|frame| frame["method"] == method)
+        .collect()
 }
 
 fn tools() -> ToolNamespace {
@@ -428,7 +455,7 @@ async fn injected_items_echo_on_their_thread() {
 }
 
 #[tokio::test]
-async fn tool_calls_reach_their_thread_and_other_requests_are_declined() {
+async fn tool_calls_reach_their_thread_and_other_requests_on_it_are_declined() {
     let fake = FakeDaemon::start(Script::default()).await;
     let connection = connect(&fake).await;
     let mut events = connection.events().unwrap();
@@ -468,31 +495,160 @@ async fn tool_calls_reach_their_thread_and_other_requests_are_declined() {
     fake.request(
         json!("approval-1"),
         "item/commandExecution/requestApproval",
-        json!({"threadId": "thr-1", "command": "sentinel"}),
+        json!({"threadId": "thr-1", "turnId": "turn-1", "command": "sentinel"}),
     );
+    let declined = fake.wait_frame(|frame| frame["id"] == "approval-1").await;
+    assert_eq!(declined["error"]["code"], -32601);
+    assert!(declined.get("result").is_none());
+
+    // A tool call for a thread this connection never started is another
+    // client's to answer.
     fake.request(
         json!(8),
         "item/tool/call",
         json!({"threadId": "thr-unknown", "turnId": "t", "callId": "c", "tool": "read",
                "arguments": {}}),
     );
-    for id in [json!("approval-1"), json!(8)] {
-        let declined = fake.wait_frame(|frame| frame["id"] == id).await;
-        assert_eq!(declined["error"]["code"], -32601);
-        assert!(declined.get("result").is_none());
-    }
-    let mut declined = Vec::new();
-    while declined.len() < 2 {
-        let event = tokio::time::timeout(WAIT, events.recv()).await.unwrap();
-        if let Some(ConnectionEvent::Declined { method }) = event {
-            declined.push(method);
-        }
-    }
+    round_trip(&connection).await;
+    assert!(answers_to(&fake, &json!(8)).is_empty());
+    assert!(frames_named(&fake, "turn/interrupt").is_empty());
     assert_eq!(
-        declined,
-        ["item/commandExecution/requestApproval", "item/tool/call"]
+        drain(&mut events),
+        [
+            ConnectionEvent::Declined {
+                method: "item/commandExecution/requestApproval".into()
+            },
+            ConnectionEvent::Unanswered {
+                method: "item/tool/call".into()
+            },
+        ]
     );
     assert!(route.try_recv().is_none());
+}
+
+#[tokio::test]
+async fn daemon_wide_requests_and_other_clients_requests_get_no_answer() {
+    let fake = FakeDaemon::start(Script::default()).await;
+    let connection = connect(&fake).await;
+    let mut events = connection.events().unwrap();
+    let (_, mut route) = connection.thread_start(start_params()).await.unwrap();
+
+    // Codex sends its token refresh to every connection and takes the first
+    // answer, so any answer from Quip would beat the client that owns the
+    // tokens.
+    fake.request(
+        json!(9001),
+        "account/chatgptAuthTokens/refresh",
+        json!({"reason": "unauthorized", "previousAccountId": null}),
+    );
+    fake.request(
+        json!(9002),
+        "item/commandExecution/requestApproval",
+        json!({"threadId": "thr-other", "turnId": "t", "command": "sentinel"}),
+    );
+    fake.request(json!(9003), "attestation/generate", json!({}));
+    round_trip(&connection).await;
+    for id in [9001, 9002, 9003] {
+        assert!(answers_to(&fake, &json!(id)).is_empty(), "{id}");
+    }
+    assert_eq!(
+        drain(&mut events),
+        [
+            ConnectionEvent::Unanswered {
+                method: "account/chatgptAuthTokens/refresh".into()
+            },
+            ConnectionEvent::Unanswered {
+                method: "item/commandExecution/requestApproval".into()
+            },
+            ConnectionEvent::Unanswered {
+                method: "attestation/generate".into()
+            },
+        ]
+    );
+    assert!(route.try_recv().is_none());
+    assert!(fake.violations().is_empty(), "{:?}", fake.violations());
+}
+
+#[tokio::test]
+async fn a_tool_call_nobody_can_take_interrupts_its_turn_instead_of_an_answer() {
+    let fake = FakeDaemon::start(Script::default()).await;
+    let connection = connect(&fake).await;
+    let mut events = connection.events().unwrap();
+
+    // Released: an answer, even an error, would make Codex sample again.
+    let (first, _first_route) = connection.thread_start(start_params()).await.unwrap();
+    let turn = connection.turn_start(&first.thread_id).await.unwrap();
+    connection
+        .thread_unsubscribe(&first.thread_id)
+        .await
+        .unwrap();
+    fake.request(
+        json!(43),
+        "item/tool/call",
+        json!({"threadId": "thr-1", "turnId": turn.as_str(), "callId": "call-1",
+               "tool": "read", "arguments": {}}),
+    );
+    let interrupt = fake
+        .wait_frame(|frame| frame["method"] == "turn/interrupt")
+        .await;
+    assert_eq!(
+        interrupt["params"],
+        json!({"threadId": "thr-1", "turnId": "turn-1"})
+    );
+
+    // Routed, but its parameters don't parse.
+    let (second, mut route) = connection.thread_start(start_params()).await.unwrap();
+    let turn = connection.turn_start(&second.thread_id).await.unwrap();
+    fake.request(
+        json!(44),
+        "item/tool/call",
+        json!({"threadId": "thr-2", "turnId": turn.as_str(), "callId": 5}),
+    );
+    // Released, and the call names no turn: nothing to interrupt either.
+    fake.request(
+        json!(45),
+        "item/tool/call",
+        json!({"threadId": "thr-1", "callId": "call-2", "tool": "read"}),
+    );
+    round_trip(&connection).await;
+    for id in [43, 44, 45] {
+        assert!(answers_to(&fake, &json!(id)).is_empty(), "{id}");
+    }
+    let interrupts: Vec<Value> = frames_named(&fake, "turn/interrupt")
+        .into_iter()
+        .map(|frame| frame["params"].clone())
+        .collect();
+    assert_eq!(
+        interrupts,
+        [
+            json!({"threadId": "thr-1", "turnId": "turn-1"}),
+            json!({"threadId": "thr-2", "turnId": "turn-2"}),
+        ]
+    );
+    let abandoned = |interrupted| ConnectionEvent::Abandoned {
+        method: "item/tool/call".into(),
+        interrupted,
+    };
+    assert_eq!(
+        drain(&mut events),
+        [abandoned(true), abandoned(true), abandoned(false)]
+    );
+    // The route sees its turn start and end, and no tool call.
+    let mut seen = Vec::new();
+    while seen.len() < 2 {
+        seen.push(next(&mut route).await);
+    }
+    assert!(
+        matches!(
+            &seen[..],
+            [
+                ThreadEvent::Notification(ThreadNotification::TurnStarted { .. }),
+                ThreadEvent::Notification(ThreadNotification::TurnCompleted { .. }),
+            ]
+        ),
+        "{seen:?}"
+    );
+    assert!(fake.violations().is_empty(), "{:?}", fake.violations());
 }
 
 #[tokio::test]

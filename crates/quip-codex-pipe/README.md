@@ -19,9 +19,9 @@ attaches to the one already running for a `CODEX_HOME`.
 - **Closed method set.** The client can send `initialize`, `initialized`,
   `account/read`, `modelProvider/list`, `thread/start`, `thread/inject_items`,
   `turn/start`, `turn/interrupt` and `thread/unsubscribe`, answers to
-  `item/tool/call`, and refusals of every other request the daemon makes.
-  Each request is a variant of a private enum with typed parameters; no
-  function takes a method name. `account/read` always sends
+  `item/tool/call`, and refusals of the daemon's other requests on Quip's own
+  threads. Each request is a variant of a private enum with typed parameters;
+  no function takes a method name. `account/read` always sends
   `refreshToken: false`. `thread/start` always asks for an ephemeral thread
   with approval policy `never`, a read-only sandbox, no execution
   environments, raw events and the per-thread overrides that switch off
@@ -33,10 +33,18 @@ attaches to the one already running for a `CODEX_HOME`.
   anything is sent.
 - **Router.** Answers are matched by id. Notifications and `item/tool/call`
   requests go to the thread they name, from the moment `thread/start`
-  answers; connection-wide notifications (`account/updated`,
+  answers. Only a request that names one of the connection's threads is ever
+  answered: Codex sends some requests, its token refresh among them, to
+  every connection and takes the first answer, so the client leaves the rest
+  for the client that owns them. A tool call nobody can take, on a released
+  thread or with parameters that don't parse, gets its turn interrupted
+  rather than an answer, which would make Codex sample again. A thread
+  whose start nobody waits for any more is unsubscribed when the answer
+  arrives.
+  Connection-wide notifications (`account/updated`,
   `account/rateLimits/updated`) go to the connection's events. `initialize`
-  opts out of the lifecycle broadcasts about every thread in the daemon, which
-  carry the user's own threads' previews and names.
+  opts out of the lifecycle broadcasts about every thread in the daemon,
+  which carry the user's own threads' previews and names.
 - **Tools.** Quip's tools go out as one `quip` namespace, under Codex's
   dynamic-tool naming rules. Codex reserves the `mcp__` prefix that Quip's MCP
   and browser tools carry, so those names travel as `mcp-…` and the model's
