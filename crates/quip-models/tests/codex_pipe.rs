@@ -816,24 +816,3 @@ fn the_pipe_provider_names_nothing_outside_the_client() {
     }
     assert!(scanned >= 8, "{scanned}");
 }
-
-/// Compares `actual` with the golden `name`, or rewrites the golden under
-/// `QUIP_UPDATE_GOLDENS=1`. Key order counts.
-fn golden(name: &str, actual: &Value) {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/external/codex_pipe")
-        .join(format!("{name}.json"));
-    let rendered = format!("{}\n", serde_json::to_string_pretty(actual).unwrap());
-    if std::env::var("QUIP_UPDATE_GOLDENS").as_deref() == Ok("1") {
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(&path, rendered).unwrap();
-        return;
-    }
-    let expected = std::fs::read_to_string(&path).unwrap_or_else(|_| {
-        panic!(
-            "missing golden {}; run with QUIP_UPDATE_GOLDENS=1",
-            path.display()
-        )
-    });
-    assert_eq!(rendered, expected, "golden {name} differs");
-}

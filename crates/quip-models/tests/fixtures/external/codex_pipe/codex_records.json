@@ -1,0 +1,175 @@
+[
+  {
+    "type": "additional_tools",
+    "id": "at_codex",
+    "role": "developer",
+    "tools": [
+      {
+        "type": "namespace",
+        "name": "quip",
+        "description": "Quip tools",
+        "tools": [
+          {
+            "type": "function",
+            "name": "read"
+          },
+          {
+            "type": "function",
+            "name": "write"
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "type": "message",
+    "id": "msg_codex",
+    "role": "developer",
+    "content": [
+      {
+        "type": "input_text",
+        "text": "You are Quip."
+      }
+    ]
+  },
+  {
+    "type": "message",
+    "role": "user",
+    "content": [
+      {
+        "type": "input_text",
+        "text": "Look at these."
+      },
+      {
+        "type": "input_image",
+        "image_url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAQAAAADCAYAAAC09K7GAAAAPklEQVR4AQEzAMz/AChQeP8oUHj/KFB4/yhQeP8AKFB4/yhQeP8oUHj/KFB4/wAoUHj/KFB4/yhQeP8oUHj/P/EXNSvJTRsAAAAASUVORK5CYII="
+      },
+      {
+        "type": "input_image",
+        "image_url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAEElEQVR4AQEFAPr/AChQeP8DhAHwYchg3gAAAABJRU5ErkJggg=="
+      },
+      {
+        "type": "input_image",
+        "image_url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAACAAAAAAHCAYAAACcTa3vAAABZklEQVR4Ae3AA6AkWZbG8f937o3IzKdyS2Oubdu2bdu2bdu2bWmMnpZKr54yMyLu+Xa3anqmhztr1a8++q0/2Vx11VVXXXXVVVddddVVV1111VVXXXXVVVddddVVV1111VVXXXXVVf+bEVx11VVXXXXVVVddddVVV1111VVXXXXVVVddddVVV1111VVXXXXVVf/bEVx11VVXXXXVVVddddVVV1111VVXXXXVVVddddVVV1111VVXXXXVVf/bEVx11VVXXXXVVVddddVVV1111VVXXXXVVVddddVVV1111VVXXXXVVf/bEVx11VVXXXXVVVddddVVV1111VVXXXXVVVddddVVV1111VVXXXXVVf/bEVx11VVXXXXVVVddddVVV1111VVXXXXVVVddddVVV1111VVXXXXVVf/bEVx11VVXXXXVVVddddVVV1111VVXXXXVVVddddVVV1111VVXXXXVVf/b8Y/hkAIAMfELpgAAAABJRU5ErkJggg=="
+      }
+    ],
+    "id": "msg_codex01"
+  },
+  {
+    "type": "reasoning",
+    "id": "rs_golden_1",
+    "summary": [
+      {
+        "type": "summary_text",
+        "text": "Planned."
+      }
+    ],
+    "encrypted_content": "gAAAA-golden-rs_golden_1",
+    "content": null
+  },
+  {
+    "type": "message",
+    "id": "msg_golden_1",
+    "status": "completed",
+    "role": "assistant",
+    "content": [
+      {
+        "type": "output_text",
+        "text": "See the docs.",
+        "annotations": [
+          {
+            "type": "url_citation",
+            "start_index": 8,
+            "end_index": 12,
+            "url": "https://docs.invalid/",
+            "title": "Docs"
+          }
+        ]
+      }
+    ],
+    "phase": "commentary"
+  },
+  {
+    "type": "function_call",
+    "id": "fc_golden_1",
+    "status": "completed",
+    "call_id": "call_golden_1",
+    "name": "read",
+    "arguments": "{\"path\": \"a.txt\",  \"n\": 1}",
+    "namespace": "quip"
+  },
+  {
+    "type": "function_call_output",
+    "call_id": "call_golden_1",
+    "output": "contents of a.txt",
+    "id": "fco_codex02"
+  },
+  {
+    "type": "message",
+    "role": "developer",
+    "content": [
+      {
+        "type": "input_text",
+        "text": "The user stepped away."
+      }
+    ],
+    "id": "msg_codex03"
+  },
+  {
+    "type": "message",
+    "role": "assistant",
+    "content": [
+      {
+        "type": "output_text",
+        "text": "See the docs."
+      }
+    ],
+    "phase": "final_answer",
+    "id": "msg_codex04"
+  },
+  {
+    "type": "message",
+    "role": "user",
+    "content": [
+      {
+        "type": "input_text",
+        "text": "And now?"
+      }
+    ],
+    "id": "msg_codex05"
+  },
+  {
+    "type": "function_call",
+    "call_id": "toolu_01GoldenImported",
+    "name": "write",
+    "arguments": "{\"n\":2}",
+    "namespace": "quip",
+    "id": "fc_codex06"
+  },
+  {
+    "type": "function_call_output",
+    "call_id": "toolu_01GoldenImported",
+    "output": [
+      {
+        "type": "input_text",
+        "text": "written"
+      },
+      {
+        "type": "input_image",
+        "image_url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAHUlEQVR4AQESAO3/AChQeP8oUHj/AChQeP8oUHj/QFQHvXS6LicAAAAASUVORK5CYII="
+      }
+    ],
+    "id": "fco_codex07"
+  },
+  {
+    "type": "message",
+    "role": "user",
+    "content": [
+      {
+        "type": "input_text",
+        "text": "Go on."
+      }
+    ],
+    "id": "msg_codex08"
+  }
+]

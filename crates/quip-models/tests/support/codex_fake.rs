@@ -19,7 +19,7 @@ use quip_types::ToolDefinition;
 use serde_json::{Value, json};
 use std::{
     io::{BufRead, BufReader, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Child, ChildStdin, ChildStdout, Command, Stdio},
     sync::Arc,
     time::{Duration, Instant},
@@ -362,4 +362,25 @@ pub fn texts(events: &[ModelEvent]) -> Vec<&str> {
 
 pub fn input_text(item: &Value) -> Option<&str> {
     item["content"][0]["text"].as_str()
+}
+
+/// Compares `actual` with the golden `name`, or rewrites the golden under
+/// `QUIP_UPDATE_GOLDENS=1`. Key order counts.
+pub fn golden(name: &str, actual: &Value) {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/external/codex_pipe")
+        .join(format!("{name}.json"));
+    let rendered = format!("{}\n", serde_json::to_string_pretty(actual).unwrap());
+    if std::env::var("QUIP_UPDATE_GOLDENS").as_deref() == Ok("1") {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, rendered).unwrap();
+        return;
+    }
+    let expected = std::fs::read_to_string(&path).unwrap_or_else(|_| {
+        panic!(
+            "missing golden {}; run with QUIP_UPDATE_GOLDENS=1",
+            path.display()
+        )
+    });
+    assert_eq!(rendered, expected, "golden {name} differs");
 }
