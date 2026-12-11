@@ -110,7 +110,7 @@ impl Fixture {
 
     async fn import(&self, client: &mut Client, fixture: &str) -> Session {
         let source = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../fixtures/pi")
+            .join("../../fixtures/baseline")
             .join(format!("{fixture}.input.jsonl"));
         bounded(import_session(
             client,
@@ -486,7 +486,7 @@ async fn session_node_pages_read_every_branch_in_append_order() {
         assert_eq!(*stored, *node);
     }
     // Neither another chat's node nor an unknown one is found in this chat,
-    // so the session RPC can answer "Entry not found" as Pi does.
+    // so the session RPC can answer "Entry not found".
     let other = fixture.session(&mut client).await;
     for cursor in [read[0].id, NodeId::new()] {
         rejected(

@@ -236,7 +236,7 @@ impl Supervisor {
             ));
         }
         // The user's own commands run whatever the agent permissions allow,
-        // as in Pi: the user is the one acting.
+        // because the user is the one acting.
         let session = journal
             .get_session(scope.session_id)
             .await

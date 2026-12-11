@@ -396,6 +396,11 @@ pub struct ToolDefinition {
     pub parameters: Value,
 }
 
+/// The system prompt section holding the user's global `SYSTEM.md`. While
+/// present, its value replaces the patched `text` as the prompt's base text.
+/// The colon keeps the name apart from every section Quip generates or imports.
+pub const SYSTEM_OVERRIDE_SECTION: &str = "quip:system";
+
 /// Ordered sections preserve prompt replay order. None removes a section.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct SystemPatch {
@@ -506,6 +511,20 @@ pub enum NodePayload {
         source_format: String,
         original: Value,
     },
+}
+
+/// The `source_format` of an [`NodePayload::ImportedOpaque`] entry from a
+/// version 3 session file. Journals keep the format's first name, so it is
+/// written and read as it is and shown through [`source_format_name`].
+pub const LEGACY_SOURCE_FORMAT: &str = "pi-v3";
+
+/// The name a client shows for an imported entry's source format.
+pub fn source_format_name(source_format: &str) -> &str {
+    if source_format == LEGACY_SOURCE_FORMAT {
+        "version 3 session"
+    } else {
+        source_format
+    }
 }
 
 impl NodePayload {

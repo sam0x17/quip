@@ -1,6 +1,6 @@
 //! `--provider`, `--model` and `--thinking` against a scripted daemon: the
 //! flags resolve once before a chat opens, the selected chat gets one model
-//! change before its turn, and a bad flag stops with Pi's text and exit 1.
+//! change before its turn, and a bad flag stops with the upstream text and exit 1.
 
 use super::*;
 use crate::pty::{drain, terminal};
@@ -44,6 +44,7 @@ pub(super) fn chat_models(
             thinking: "high".into(),
             context_tokens: 65_536,
             automatic_compaction: true,
+            context_policy: None,
         },
         preferences,
         models: catalog(),
@@ -52,6 +53,8 @@ pub(super) fn chat_models(
         context_reason: String::new(),
         context_hint: String::new(),
         default_thinking: Some(ReasoningLevel::High),
+        thinking_default: Some("high".into()),
+        switch_thinking: Default::default(),
         providers: Vec::new(),
     }
 }
@@ -206,7 +209,7 @@ fn a_thinking_flag_alone_reads_no_catalog_and_clamps_to_the_chats_model() {
 }
 
 #[test]
-fn an_unknown_model_stops_with_pi_text_before_a_prompt_is_needed_or_a_chat_opens() {
+fn an_unknown_model_stops_with_upstream_text_before_a_prompt_is_needed_or_a_chat_opens() {
     let fixture = Fixture::new();
     let mut command = fixture.base_command();
     command.args(["--print", "--thinking", "bogus", "--model", "nosuch"]);
@@ -275,8 +278,8 @@ fn a_provider_without_a_model_is_refused_without_a_daemon() {
     assert!(!state.exists() && !config.exists());
 }
 
-/// Pi checks a resumed chat's stored directory before it resolves the model
-/// flags, so a missing one is reported in place of a bad flag. A chat that
+/// A resumed chat's stored directory is checked before the model flags
+/// resolve, so a missing one is reported in place of a bad flag. A chat that
 /// could run leaves the flag's error, even through an override.
 #[test]
 fn a_missing_stored_directory_is_reported_before_a_bad_model_flag() {

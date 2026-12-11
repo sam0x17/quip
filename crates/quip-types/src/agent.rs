@@ -1133,10 +1133,13 @@ impl MailBadges {
     }
 }
 
-/// What a mail node of format 2 shows beside its messages: who they are
-/// from, when they arrived and what the recipient owes and awaits. It is
+/// What a mail node of format 2 or 3 shows beside its messages: who they
+/// are from, when they arrived and what the recipient owes and awaits. It is
 /// captured when the node is staged, so the node's text never changes.
-/// Nodes without it render as format 1.
+/// Nodes without it render as format 1. Format 3 names messages by the last
+/// eight characters of their IDs, which are random; format 2 named them by
+/// the first eight, which are the time an ID was made and are shared by IDs
+/// made within about a minute.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MailEnvelope {
     pub format: u8,
@@ -1164,7 +1167,7 @@ pub struct MailEnvelope {
 }
 
 impl MailEnvelope {
-    pub const FORMAT: u8 = 2;
+    pub const FORMAT: u8 = 3;
 }
 
 /// Which part of its recipient's run staged a mail node, so that a

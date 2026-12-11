@@ -281,7 +281,7 @@ impl Conversation {
                 NodePayload::BranchSummary { summary, .. } => turn.items.push(Item::Note {
                     text: summary.clone(),
                 }),
-                // An answer run's framing and a format 2 envelope are
+                // An answer run's framing and a mail envelope are
                 // Quip's own wording around the messages, not part of them.
                 NodePayload::AgentMail { items, .. } => {
                     for item in items {

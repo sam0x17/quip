@@ -11,9 +11,7 @@ use crate::{
     palette::{editor_border, logo, role},
     transcript::{Live, safe_text, wrap_preview},
 };
-use quip_types::{
-    ModelRetryStatus, QueuedInputKind, Run, RunState, SessionShellActivity, TurnPhase,
-};
+use quip_types::{QueuedInputKind, RunState, SessionShellActivity, TurnPhase};
 use ratatui::{
     Frame,
     layout::Rect,
@@ -21,6 +19,7 @@ use ratatui::{
     text::{Line, Span},
 };
 use std::{
+    borrow::Cow,
     collections::HashMap,
     path::Path,
     time::{Duration, Instant},
@@ -28,7 +27,7 @@ use std::{
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-/// Pi 1.8.0 `scrollToEndIndicator`, centered on the last transcript row while
+/// Upstream 1.8.0 `scrollToEndIndicator`, centered on the last transcript row while
 /// a scrolled fullscreen view is not following new output.
 const JUMP_TO_LATEST: &str = " ↓ Jump to latest message · Ctrl+End ";
 
@@ -139,7 +138,7 @@ impl App {
         self.view.area = Rect::new(area.x, area.y, area.width, document_height);
         self.view.document = std::mem::take(&mut surface.document);
         render_rows(frame, area, 0, document);
-        // Pi highlights the scroll view before compositing overlays, and
+        // Upstream highlights the scroll view before compositing overlays, and
         // leaves the scrollbar column alone.
         if let Some(search) = &self.search
             && document_height > 0
@@ -354,7 +353,6 @@ impl App {
                 cursor: cursor.map(|(column, row)| (column, row.saturating_add(2))),
             };
         }
-
         if let Some(tree) = &mut self.tree
             && tree.summary_progress().is_none()
         {
@@ -371,55 +369,49 @@ impl App {
         let max_visible_lines = (height.saturating_mul(3) / 10)
             .max(5)
             .min(height.saturating_sub(5).max(1));
-        let view = self
-            .editor
-            .display(width.saturating_sub(1).max(1), max_visible_lines);
+        let columns = self.editor_columns(width);
+        let view = columns.view(&self.editor, max_visible_lines);
         let working = self
             .run
             .as_ref()
             .is_some_and(|run| matches!(run.state, RunState::Running | RunState::Waiting));
         let mut dock = vec![Line::raw("")];
+        // The upstream status indicator: manual compaction, a retry's backoff, then
+        // automatic compaction or plain work.
         let progress = self
             .compaction
             .as_ref()
-            .map(|compaction| std::borrow::Cow::Borrowed(compaction.progress()))
+            .map(|state| ("accent", Cow::Borrowed(state.progress())))
+            .or_else(|| {
+                self.retry_progress()
+                    .map(|message| ("warning", Cow::Owned(message)))
+            })
             .or_else(|| {
                 working.then(|| match self.preview.as_ref() {
-                    Some(preview) if preview.phase == TurnPhase::Compacting => {
-                        "Auto-compacting... (esc to cancel)".into()
-                    }
-                    Some(preview) if preview.phase == TurnPhase::WaitingForSettings => format!(
-                        "Waiting for settings.toml ({}). quip doctor shows the problem.",
-                        preview.settings_keys.as_deref().unwrap_or("unreadable")
-                    )
-                    .into(),
-                    Some(preview) if preview.settings_keys.is_some() => format!(
-                        "Working. settings.toml ({}): wider permissions wait until it is fixed.",
-                        preview.settings_keys.as_deref().unwrap_or_default()
-                    )
-                    .into(),
-                    _ => "Working".into(),
+                    Some(preview) if preview.phase == TurnPhase::Compacting => (
+                        "accent",
+                        Cow::Borrowed("Auto-compacting... (esc to cancel)"),
+                    ),
+                    Some(preview) if preview.phase == TurnPhase::WaitingForSettings => (
+                        "accent",
+                        Cow::Owned(format!(
+                            "Waiting for settings.toml ({}). quip doctor shows the problem.",
+                            preview.settings_keys.as_deref().unwrap_or("unreadable")
+                        )),
+                    ),
+                    Some(preview) if preview.settings_keys.is_some() => (
+                        "accent",
+                        Cow::Owned(format!(
+                            "Working. settings.toml ({}): wider permissions wait until it is fixed.",
+                            preview.settings_keys.as_deref().unwrap_or_default()
+                        )),
+                    ),
+                    _ => ("accent", Cow::Borrowed("Working")),
                 })
             });
-        let retry = self
-            .run
-            .as_ref()
-            .filter(|_| self.compaction.is_none())
-            .and_then(|run| retry_message(run, quip_runtime::now_ms()));
-        if let Some(message) = retry {
+        if let Some((spinner, message)) = progress {
             dock.push(clip_line(
-                Line::from(vec![
-                    Span::raw(" "),
-                    Span::styled(self.spinner().to_string(), role("warning")),
-                    Span::raw(" "),
-                    Span::styled(message, role("muted")),
-                ]),
-                usize::from(width),
-            ));
-            dock.push(Line::raw(""));
-        } else if let Some(message) = progress {
-            dock.push(clip_line(
-                super::tree::summary::progress_row(self.spinner(), message),
+                super::tree::summary::progress_row(self.spinner(), spinner, message),
                 usize::from(width),
             ));
             dock.push(Line::raw(""));
@@ -449,15 +441,23 @@ impl App {
         }
         dock.push(rule(width, self.border_style()));
         let editor_row = dock.len() as u16;
-        dock.extend(view.lines.into_iter().map(Line::raw));
+        dock.extend(
+            view.lines
+                .into_iter()
+                .map(|line| columns.indent(Line::raw(line))),
+        );
         dock.push(rule(width, self.border_style()));
-        dock.extend(self.completion_rows(width, role("accent"), role("muted")));
+        dock.extend(
+            self.completion_rows(columns.content, role("accent"), role("muted"))
+                .into_iter()
+                .map(|line| columns.indent(line)),
+        );
 
         // Keys go to the focused item, not the editor.
-        let cursor = self
-            .focus
-            .is_none()
-            .then_some((view.cursor.0, view.cursor.1.saturating_add(editor_row)));
+        let cursor = self.focus.is_none().then_some((
+            view.cursor.0.saturating_add(columns.padding),
+            view.cursor.1.saturating_add(editor_row),
+        ));
         dock.extend(self.footer(width));
         Surface {
             document,
@@ -468,7 +468,12 @@ impl App {
     }
 
     fn document(&mut self, width: u16) -> (Vec<Line<'static>>, Vec<usize>) {
-        let mut lines = header(width, self.tools, self.logo_frame);
+        let mut lines = header(
+            width,
+            self.tools,
+            self.logo_frame,
+            self.preferences.quiet_startup,
+        );
         lines.extend_from_slice(self.loaded_resources(width));
         let offset = lines.len();
         // The calls of a live run that have not settled are drawn on every
@@ -558,7 +563,11 @@ impl App {
             .and_then(super::tree::Picker::summary_progress)
         {
             lines.push(Line::raw(""));
-            lines.push(super::tree::summary::progress_row(self.spinner(), message));
+            lines.push(super::tree::summary::progress_row(
+                self.spinner(),
+                "accent",
+                message,
+            ));
         }
         if let Some((branch_id, items)) = &self.input_queue
             && !items.is_empty()
@@ -611,6 +620,7 @@ impl App {
             (false, _) => 1,
         };
         self.screen == Screen::Chat
+            && self.preferences.quiet_startup != quip_types::QuietStartup::On
             && self.settings.is_none()
             && self.models.modal.is_none()
             && self.permissions.selector.is_none()
@@ -638,11 +648,11 @@ impl App {
         self.logo_visible = height > 0 && self.logo_in_view(width, first_visible);
         // A logo that stops turning goes back to its front face while its
         // rows can still be rewritten. Otherwise a turned frame would freeze
-        // into scrollback, where only Pi's full reprint, which also clears
+        // into scrollback, where only the upstream full reprint, which also clears
         // the terminal's scrollback, could change it.
         if !self.logo_visible && self.logo_frame != 0 && top_on_screen {
             self.logo_frame = 0;
-            let rows = header(width, self.tools, 0);
+            let rows = header(width, self.tools, 0, self.preferences.quiet_startup);
             for (line, row) in surface.document.iter_mut().zip(rows) {
                 *line = row;
             }
@@ -650,7 +660,7 @@ impl App {
         compose(self.dock_only(), surface)
     }
 
-    /// Every row at this size, as Pi's `render(width)` returns them: the document, then the
+    /// Every row at this size, as the upstream `render(width)` returns them: the document, then the
     /// dock with the editor cursor drawn in. The standalone picker has only its dock. Regular
     /// mode writes these rows, and `/debug` records them.
     pub(super) fn composed_lines(&mut self, width: u16, height: u16) -> Vec<Line<'static>> {
@@ -690,7 +700,7 @@ impl App {
 
     /// The document the terminal is left with on exit, with the logo on its
     /// front face. Regular mode turns it back only while its rows are on the
-    /// screen: Pi does not draw on exit, and a logo row in scrollback could
+    /// screen: upstream does not draw on exit, and a logo row in scrollback could
     /// change only through a full reprint, which would also clear the
     /// terminal's scrollback. A logo that left the screen is already on its
     /// front face ([`App::inline_document`]).
@@ -867,10 +877,10 @@ impl App {
             .map(|preview| preview.tools.len())
     }
 
-    /// The streaming reply, and its prompt mark: like Pi's streaming
-    /// assistant message, a reply without tool calls marks its first row.
+    /// The streaming reply, and its prompt mark: like the upstream
+    /// streaming assistant message, a reply without tool calls marks its first row.
     /// Its calls are drawn as the transcript draws calls that have not
-    /// settled: live rows, or Pi's pending boxes. Also returns the ID of
+    /// settled: live rows, or pending boxes. Also returns the ID of
     /// each call drawn, with the first of its rows. The notices that arrived
     /// while it streamed follow its text and the tool calls it showed then,
     /// also once it stopped until it is saved.
@@ -1049,7 +1059,7 @@ impl App {
         let deleting = self.picker_delete.as_ref().map(|(session, _)| session.id);
         let confirming = self.picker_delete.as_ref().filter(|_| !self.pending);
         let (first_hint, second_hint) = if let Some((session, ephemeral)) = confirming {
-            // Pi's confirmation header, with Quip's default-No keys.
+            // The upstream confirmation header, with Quip's default-No keys.
             let [question, keys] = self.picker_delete_hint(session, *ephemeral, usize::from(width));
             (question, clip_line(keys, usize::from(width)))
         } else if let Some(flash) = self.live_flash() {
@@ -1146,6 +1156,11 @@ impl App {
                 .join(" ");
             let state = match row.run.as_ref().map(|run| run.state) {
                 Some(RunState::Running) => " running",
+                Some(RunState::Waiting)
+                    if row.run.as_ref().is_some_and(super::retry::backing_off) =>
+                {
+                    " retrying"
+                }
                 Some(RunState::Waiting) => " waiting",
                 Some(RunState::Paused) => " paused",
                 Some(RunState::Blocked) => " blocked",
@@ -1343,7 +1358,7 @@ fn paint_inline_cursor(line: &mut Line<'static>, column: usize) {
 }
 
 /// Draw the jump button on `row` between `area` and the scrollbar column at
-/// `right`, the way Pi composites it over the transcript.
+/// `right`, the way upstream composites it over the transcript.
 fn jump_button(
     buffer: &mut ratatui::buffer::Buffer,
     area: Rect,
@@ -1399,8 +1414,18 @@ fn rule(width: u16, style: Style) -> Line<'static> {
 }
 
 /// The reference agent's startup header: the version, key hints and intro. The
-/// listing of the chat's resources follows it.
-fn header(width: u16, expanded: bool, frame: usize) -> Vec<Line<'static>> {
+/// listing of the chat's resources follows it. The upstream `quietStartup`
+/// trims it: `header` keeps the logo, version and key hints, and `true` draws
+/// no header at all. Either way the listing then shows only its diagnostics.
+fn header(
+    width: u16,
+    expanded: bool,
+    frame: usize,
+    quiet: quip_types::QuietStartup,
+) -> Vec<Line<'static>> {
+    if quiet == quip_types::QuietStartup::On {
+        return Vec::new();
+    }
     let version = format!("v{}", env!("CARGO_PKG_VERSION"));
     let intro =
         "Quip can explain its own features and look up its docs. Ask it how to use or extend Quip.";
@@ -1458,12 +1483,14 @@ fn header(width: u16, expanded: bool, frame: usize) -> Vec<Line<'static>> {
             first.push(Span::styled(format!(" {text}"), role("muted")));
         }
         lines.push(Line::from(first));
+        let onboarding = if quiet == quip_types::QuietStartup::Off {
+            "Press ctrl+o to show full startup help and loaded resources."
+        } else {
+            "Press ctrl+o to show full startup help."
+        };
         lines.push(Line::from(vec![
             Span::raw(" "),
-            Span::styled(
-                "Press ctrl+o to show full startup help and loaded resources.",
-                role("dim"),
-            ),
+            Span::styled(onboarding, role("dim")),
         ]));
     }
     lines.push(Line::raw(""));
@@ -1499,24 +1526,6 @@ fn add_header_logo(lines: &mut [Line<'static>], width: u16, expanded: bool, fram
             line.spans.splice(0..0, mark.spans);
         }
     }
-}
-
-/// The retry indicator while a model retry waits out its backoff (EP
-/// §9.3): `Retrying (1/3) in 5s... (escape to cancel)`, counted down from
-/// the daemon's `eligible_at`.
-pub(super) fn retry_message(run: &Run, now: u64) -> Option<String> {
-    if run.state != RunState::Waiting {
-        return None;
-    }
-    let retry = run.model_retry.as_ref()?;
-    let ModelRetryStatus::Scheduled { eligible_at, .. } = retry.status else {
-        return None;
-    };
-    let seconds = eligible_at.saturating_sub(now).div_ceil(1_000);
-    Some(format!(
-        "Retrying ({}/{}) in {seconds}s... (escape to cancel)",
-        retry.attempt, retry.max_attempts
-    ))
 }
 
 fn footer_stats(stats: String, model: &str, width: usize) -> Line<'static> {
@@ -1557,7 +1566,7 @@ fn clip_line(line: Line<'static>, width: usize) -> Line<'static> {
     Line::from(spans)
 }
 
-fn pad_line(line: Line<'static>, style: Style) -> Line<'static> {
+pub(super) fn pad_line(line: Line<'static>, style: Style) -> Line<'static> {
     Line::from(vec![Span::raw(" "), Span::styled(line.to_string(), style)])
 }
 
@@ -1628,4 +1637,189 @@ fn prompt_tokens(usage: &quip_types::TokenUsage) -> u64 {
         .input
         .saturating_add(usage.cache_read)
         .saturating_add(usage.cache_write)
+}
+
+#[cfg(test)]
+mod header_tests {
+    use super::*;
+    use quip_types::{QuietStartup, ResourceInventory};
+
+    fn rows(lines: &[Line<'_>]) -> Vec<String> {
+        lines
+            .iter()
+            .map(|line| line.to_string().trim_end().to_owned())
+            .collect()
+    }
+
+    fn quiet_rows(quiet: QuietStartup, expanded: bool) -> Vec<String> {
+        rows(&header(100, expanded, 0, quiet))
+    }
+
+    fn resources() -> ResourceInventory {
+        ResourceInventory {
+            instructions: vec!["/project/AGENTS.md".into()],
+            templates: vec![quip_types::PromptTemplateInfo {
+                name: "review".into(),
+                description: "Review".into(),
+                argument_hint: None,
+                path: "/project/.quip/prompts/review.md".into(),
+                scope: None,
+            }],
+            diagnostics: vec!["Context file is too large".into()],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn quiet_startup_trims_the_header_or_drops_it() {
+        let off = quiet_rows(QuietStartup::Off, false);
+        assert!(off.iter().any(|row| {
+            row.ends_with(" Press ctrl+o to show full startup help and loaded resources.")
+        }));
+
+        // `header`: the logo, version and hints stay, and the onboarding line
+        // drops " and loaded resources".
+        let trimmed = quiet_rows(QuietStartup::Header, false);
+        let version = format!("v{}", env!("CARGO_PKG_VERSION"));
+        assert!(trimmed.iter().any(|row| row.ends_with(&version)));
+        assert!(trimmed.iter().any(|row| row.ends_with("ctrl+o more")));
+        assert!(
+            trimmed
+                .iter()
+                .any(|row| row.ends_with(" Press ctrl+o to show full startup help."))
+        );
+        assert!(!trimmed.iter().any(|row| row.contains("loaded resources")));
+        assert_eq!(trimmed.len(), off.len());
+        let expanded = quiet_rows(QuietStartup::Header, true);
+        assert!(
+            expanded
+                .iter()
+                .any(|row| row.ends_with(" ctrl+z to suspend"))
+        );
+        assert_eq!(expanded.last().map(String::as_str), Some(""));
+
+        // `true`: no header at all.
+        assert!(quiet_rows(QuietStartup::On, false).is_empty());
+        assert!(quiet_rows(QuietStartup::On, true).is_empty());
+    }
+
+    #[test]
+    fn a_quiet_startup_lists_only_the_diagnostics_below_the_header_without_ctrl_o() {
+        let mut app = crate::app::tests::attached();
+        app.status.clear();
+        app.resources = resources();
+        app.extension_issues = vec!["Extension broken: extension could not start".into()];
+        // A full startup lists the resources too, below the header.
+        app.tools = true;
+        let header_rows = quiet_rows(QuietStartup::Off, true);
+        let (document, _) = app.document(100);
+        let listed = rows(&document[header_rows.len()..]);
+        for label in [
+            "[Context]",
+            "[Prompts]",
+            "[Extension issues]",
+            "[Resource diagnostics]",
+        ] {
+            assert!(listed.iter().any(|row| row == label), "{label} {listed:?}");
+        }
+        let diagnostics = [
+            "[Extension issues]",
+            "  Extension broken: extension could not start",
+            "",
+            "[Resource diagnostics]",
+            "  Context file is too large",
+            "",
+        ];
+        for quiet in [QuietStartup::Header, QuietStartup::On] {
+            app.preferences.quiet_startup = quiet;
+            for expanded in [false, true] {
+                app.tools = expanded;
+                let header_rows = quiet_rows(quiet, expanded);
+                let (document, _) = app.document(100);
+                let shown = rows(&document);
+                assert_eq!(shown[..header_rows.len()], header_rows[..], "{quiet:?}");
+                assert_eq!(
+                    shown[header_rows.len()..],
+                    diagnostics,
+                    "{quiet:?} {expanded}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_quiet_startup_draws_no_logo_and_starts_with_the_transcript() {
+        let mut app = crate::app::tests::attached();
+        app.status.clear();
+        app.preferences.quiet_startup = QuietStartup::On;
+        let (document, _) = app.document(100);
+        assert!(document.is_empty(), "{document:?}");
+        assert!(!app.logo_in_view(100, 0));
+        app.preferences.quiet_startup = QuietStartup::Header;
+        assert!(app.logo_in_view(100, 0));
+        let (document, _) = app.document(100);
+        let version = format!("v{}", env!("CARGO_PKG_VERSION"));
+        assert!(
+            document
+                .iter()
+                .any(|line| line.to_string().contains(&version))
+        );
+    }
+}
+
+#[cfg(test)]
+mod editor_padding_tests {
+    use super::*;
+
+    #[test]
+    fn editor_padding_indents_the_draft_its_cursor_and_the_menu() {
+        let mut app = crate::app::tests::attached();
+        app.status.clear();
+        app.preferences.ui.editor_padding_x = 2;
+        let text = "x".repeat(37);
+        app.editor.set_text(&text).unwrap();
+        let surface = app.surface(40, 30);
+        // A blank row and the border precede the editor.
+        let rows: Vec<String> = surface.dock.iter().map(ToString::to_string).collect();
+        assert_eq!(rows[2], format!("  {}", "x".repeat(36)));
+        assert_eq!(rows[3], "  x");
+        assert_eq!(surface.cursor, Some((3, 3)));
+        assert!(rows[4].starts_with('─'));
+
+        // A draft that fills the row keeps one row, with the cursor in the
+        // right padding, as upstream does.
+        app.editor.set_text(&text[1..]).unwrap();
+        let surface = app.surface(40, 30);
+        let rows: Vec<String> = surface.dock.iter().map(ToString::to_string).collect();
+        assert_eq!(rows[2], format!("  {}", "x".repeat(36)));
+        assert!(rows[3].starts_with('─'));
+        assert_eq!(surface.cursor, Some((38, 2)));
+
+        app.editor.set_text("/").unwrap();
+        app.refresh_completion();
+        let surface = app.surface(40, 30);
+        let rows: Vec<String> = surface.dock.iter().map(ToString::to_string).collect();
+        assert_eq!(surface.cursor, Some((3, 2)));
+        assert!(rows[4].starts_with("  → settings"), "{rows:?}");
+        assert!(rows[5].starts_with("    model"), "{rows:?}");
+        // The selected row's accent stays off the padding.
+        assert_eq!(surface.dock[4].spans[0].style, Style::default());
+        assert_eq!(surface.dock[4].spans[1].style, role("accent"));
+
+        app.preferences.ui.editor_padding_x = 0;
+        let surface = app.surface(40, 30);
+        let rows: Vec<String> = surface.dock.iter().map(ToString::to_string).collect();
+        assert_eq!(rows[2], "/");
+        assert!(rows[4].starts_with("→ settings"), "{rows:?}");
+        assert_eq!(surface.cursor, Some((1, 2)));
+
+        // Without padding, the reserved last column holds the cursor.
+        app.editor.set_text(&"x".repeat(39)).unwrap();
+        app.refresh_completion();
+        let surface = app.surface(40, 30);
+        let rows: Vec<String> = surface.dock.iter().map(ToString::to_string).collect();
+        assert_eq!(rows[2], "x".repeat(39));
+        assert!(rows[3].starts_with('─'));
+        assert_eq!(surface.cursor, Some((39, 2)));
+    }
 }

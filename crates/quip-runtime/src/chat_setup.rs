@@ -1,5 +1,5 @@
-//! Applies a process's model flags and chat name to the chats it opens, as
-//! Pi applies `--provider`, `--model`, `--thinking` and `--name` to a new
+//! Applies a process's model flags and chat name to the chats it opens:
+//! `--provider`, `--model`, `--thinking` and `--name` apply to a new
 //! session.
 //!
 //! The flags resolve once against the daemon's catalog, before any chat
@@ -11,7 +11,7 @@
 use crate::{Client, Result, RuntimeError, model_select};
 use quip_types::{
     ChatModel, ChatModelChange, ChatModelState, ChatModelUpdate, ClientAction, Command,
-    CommandRequest, ErrorCode, PiThinkingLevel, ProtocolError, ServerResult, SessionId,
+    CommandRequest, ErrorCode, ProtocolError, ServerResult, SessionId, ThinkingLevel,
 };
 
 /// `--provider`, `--model` and `--thinking` as given.
@@ -20,14 +20,14 @@ pub struct ModelRequest {
     pub provider: Option<String>,
     /// A pattern, `provider/id`, or either with a `:<level>` suffix.
     pub model: Option<String>,
-    pub thinking: Option<PiThinkingLevel>,
+    pub thinking: Option<ThinkingLevel>,
 }
 
 /// What one process applies to the chats it opens.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ChatSetup {
     pub models: ModelRequest,
-    /// Applied once, to the first chat, as Pi applies `--name`.
+    /// Applied once, to the first chat, as `--name` is.
     pub name: Option<String>,
 }
 
@@ -37,7 +37,7 @@ pub enum DiagnosticKind {
     Error,
 }
 
-/// A message for stderr or a notice, printed as Pi prints it.
+/// A message for stderr or a notice, printed as it is.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Diagnostic {
     pub kind: DiagnosticKind,
@@ -74,11 +74,11 @@ impl std::fmt::Display for Diagnostic {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ModelChoice {
     pub model: Option<String>,
-    pub thinking: Option<PiThinkingLevel>,
+    pub thinking: Option<ThinkingLevel>,
 }
 
 impl ModelRequest {
-    /// Chooses a model and level from the daemon's catalog, as Pi's
+    /// Chooses a model and level from the daemon's catalog, as the upstream
     /// `buildSessionOptions` does without `--models`: `--provider` needs
     /// `--model`, a `:<level>` suffix supplies the level, and `--thinking`
     /// overrides it. A `--thinking` without a model applies to the chat's
@@ -130,8 +130,16 @@ impl ChatSetup {
 impl ModelChoice {
     /// The change that gives a chat this choice, or `None` when its saved
     /// preferences already match. The level is clamped to the chosen model,
-    /// or to the chat's current one without a choice, as Pi clamps it; a
-    /// model without levels takes none.
+    /// or to the chat's current one without a choice; a
+    /// model without levels takes none. A model change carries the level
+    /// even when the chat has it, because a model switch without one takes
+    /// the saved level for the new model. Without a chosen level a switch
+    /// to a local model carries the chat's own, as a resumed session keeps
+    /// its level when `--model` gives none; a chat without one follows the
+    /// saved levels. A switch to a Claude or Codex model carries no level the
+    /// flags did not choose, so the chat uses its own effort when the model
+    /// offers it, else the one `[thinking.models]` saves, else the model's
+    /// default, as after `/model`.
     pub fn change(&self, state: &ChatModelState) -> Option<ChatModelChange> {
         let mut changes = Vec::new();
         if let Some(id) = &self.model
@@ -139,11 +147,17 @@ impl ModelChoice {
         {
             changes.push(ChatModelChange::Model(id.clone()));
         }
+        let switching = !changes.is_empty();
         let id = self.model.as_deref().unwrap_or(&state.display.model);
         let model = state.models.iter().find(|candidate| candidate.id == id);
+        let own = state
+            .preferences
+            .thinking
+            .filter(|_| switching && model.is_some_and(|model| model.external.is_none()));
         if let Some(change) = self
             .thinking
-            .and_then(|level| thinking_change(level, model, state))
+            .or(own.map(ThinkingLevel::from))
+            .and_then(|level| thinking_change(level, model, state, switching))
         {
             changes.push(change);
         }
@@ -155,13 +169,15 @@ impl ModelChoice {
     }
 }
 
-/// The change that applies Pi's `level` to the chat once `model` is
+/// The change that applies the thinking `level` to the chat once `model` is
 /// selected, clamped to the levels that model offers, or `None` when it
-/// offers none or the chat already has the clamped level.
+/// offers none or, without a model switch, the chat already has the
+/// clamped level.
 fn thinking_change(
-    level: PiThinkingLevel,
+    level: ThinkingLevel,
     model: Option<&ChatModel>,
     state: &ChatModelState,
+    switching: bool,
 ) -> Option<ChatModelChange> {
     // An external model takes efforts instead of levels (EP §6.3).
     if let Some(external) = model.and_then(|model| model.external.as_ref()) {
@@ -173,17 +189,17 @@ fn thinking_change(
     let offered = model.map_or(&[][..], |model| &model.thinking_levels[..]);
     level
         .clamp(offered)
-        .filter(|level| state.preferences.thinking != Some(*level))
+        .filter(|level| switching || state.preferences.thinking != Some(*level))
         .map(ChatModelChange::Thinking)
 }
 
 /// The thinking level an effort stands for: its own spelling, and Codex's
 /// `none` for `off`. Efforts with no level's spelling are never chosen by a
 /// flag.
-fn effort_level(effort: &str) -> Option<PiThinkingLevel> {
+fn effort_level(effort: &str) -> Option<ThinkingLevel> {
     match effort {
-        "none" => Some(PiThinkingLevel::Off),
-        effort => PiThinkingLevel::parse(effort),
+        "none" => Some(ThinkingLevel::Off),
+        effort => ThinkingLevel::parse(effort),
     }
 }
 
@@ -362,6 +378,7 @@ mod tests {
                 thinking: "high".into(),
                 context_tokens: 65_536,
                 automatic_compaction: true,
+                context_policy: None,
             },
             preferences,
             models: catalog(),
@@ -370,6 +387,8 @@ mod tests {
             context_reason: String::new(),
             context_hint: String::new(),
             default_thinking: Some(ReasoningLevel::High),
+            thinking_default: Some("high".into()),
+            switch_thinking: Default::default(),
             providers: Vec::new(),
         }
     }
@@ -411,7 +430,12 @@ mod tests {
         let change = |level: &str, model: &ChatModel, effort: Option<&str>| {
             let mut chat = chat.clone();
             chat.preferences.effort = effort.map(Into::into);
-            thinking_change(PiThinkingLevel::parse(level).unwrap(), Some(model), &chat)
+            thinking_change(
+                ThinkingLevel::parse(level).unwrap(),
+                Some(model),
+                &chat,
+                false,
+            )
         };
         let effort = |id: &str| Some(ChatModelChange::Effort(Some(id.into())));
         // The level clamps: itself, else the first above, else the nearest below.
@@ -427,7 +451,7 @@ mod tests {
         // Switching from a local model sends the model and its effort together.
         let choice = ModelChoice {
             model: Some("claude/opus".into()),
-            thinking: Some(PiThinkingLevel::Off),
+            thinking: Some(ThinkingLevel::Off),
         };
         assert_eq!(
             choice.change(&chat),
@@ -446,12 +470,12 @@ mod tests {
         ModelRequest {
             provider: provider.map(Into::into),
             model: model.map(Into::into),
-            thinking: thinking.map(|level| PiThinkingLevel::parse(level).unwrap()),
+            thinking: thinking.map(|level| ThinkingLevel::parse(level).unwrap()),
         }
     }
 
     #[test]
-    fn thinking_flags_beat_the_suffix_and_errors_use_pi_text() {
+    fn thinking_flags_beat_the_suffix_and_errors_use_the_upstream_text() {
         let catalog = catalog();
         let resolve =
             |provider, model, thinking| request(provider, model, thinking).resolve(&catalog);
@@ -460,21 +484,21 @@ mod tests {
             (
                 ModelChoice {
                     model: Some("qwen4-standard".into()),
-                    thinking: Some(PiThinkingLevel::Low),
+                    thinking: Some(ThinkingLevel::Low),
                 },
                 Vec::new()
             )
         );
         assert_eq!(
             resolve(None, Some("standard:low"), Some("max")).0.thinking,
-            Some(PiThinkingLevel::Max)
+            Some(ThinkingLevel::Max)
         );
         // --thinking alone applies to the chat's current model.
         assert_eq!(
             resolve(None, None, Some("medium")).0,
             ModelChoice {
                 model: None,
-                thinking: Some(PiThinkingLevel::Medium),
+                thinking: Some(ThinkingLevel::Medium),
             }
         );
         let (choice, diagnostics) = resolve(Some("omlx"), None, None);
@@ -502,7 +526,7 @@ mod tests {
             request(None, Some("qwen"), None).resolve(&[]).1,
             [Diagnostic::error(model_select::NO_MODELS)]
         );
-        // An empty --model chooses nothing, as in Pi.
+        // An empty --model chooses nothing.
         assert_eq!(
             resolve(None, Some(""), None),
             (ModelChoice::default(), Vec::new())
@@ -517,23 +541,23 @@ mod tests {
             thinking: Some(ReasoningLevel::High),
             ..ChatModelPreferences::default()
         };
-        let choice = |model: Option<&str>, thinking: Option<PiThinkingLevel>| ModelChoice {
+        let choice = |model: Option<&str>, thinking: Option<ThinkingLevel>| ModelChoice {
             model: model.map(Into::into),
             thinking,
         };
         assert_eq!(choice(None, None).change(&state(saved.clone())), None);
         // `medium` clamps up to `high`, which the chat already has.
         assert_eq!(
-            choice(Some("qwen4-standard"), Some(PiThinkingLevel::Medium))
+            choice(Some("qwen4-standard"), Some(ThinkingLevel::Medium))
                 .change(&state(saved.clone())),
             None
         );
         assert_eq!(
-            choice(None, Some(PiThinkingLevel::Max)).change(&state(saved.clone())),
+            choice(None, Some(ThinkingLevel::Max)).change(&state(saved.clone())),
             Some(ChatModelChange::Thinking(ReasoningLevel::Xhigh))
         );
         assert_eq!(
-            choice(Some("qwen4-abliterated"), Some(PiThinkingLevel::Minimal))
+            choice(Some("qwen4-abliterated"), Some(ThinkingLevel::Minimal))
                 .change(&state(saved.clone())),
             Some(ChatModelChange::Batch(vec![
                 ChatModelChange::Model("qwen4-abliterated".into()),
@@ -542,18 +566,18 @@ mod tests {
         );
         // A model without levels takes none.
         assert_eq!(
-            choice(Some("plain"), Some(PiThinkingLevel::High)).change(&state(saved.clone())),
+            choice(Some("plain"), Some(ThinkingLevel::High)).change(&state(saved.clone())),
             Some(ChatModelChange::Model("plain".into()))
         );
         // The level is clamped to the chosen model, not the chat's current
         // one: `low` exists on qwen4-standard, but plain takes no level.
         assert_eq!(
-            choice(Some("plain"), Some(PiThinkingLevel::Low)).change(&state(saved.clone())),
+            choice(Some("plain"), Some(ThinkingLevel::Low)).change(&state(saved.clone())),
             Some(ChatModelChange::Model("plain".into()))
         );
         // `max` would be `xhigh` on qwen4-standard but is `off` on off-only.
         assert_eq!(
-            choice(Some("off-only"), Some(PiThinkingLevel::Max)).change(&state(saved.clone())),
+            choice(Some("off-only"), Some(ThinkingLevel::Max)).change(&state(saved.clone())),
             Some(ChatModelChange::Batch(vec![
                 ChatModelChange::Model("off-only".into()),
                 ChatModelChange::Thinking(ReasoningLevel::Off),
@@ -568,7 +592,7 @@ mod tests {
             ..ChatModelPreferences::default()
         };
         assert_eq!(
-            choice(Some("qwen4-standard"), Some(PiThinkingLevel::High))
+            choice(Some("qwen4-standard"), Some(ThinkingLevel::High))
                 .change(&state(off_only.clone())),
             Some(ChatModelChange::Batch(vec![
                 ChatModelChange::Model("qwen4-standard".into()),
@@ -577,17 +601,126 @@ mod tests {
         );
         // Without a chosen model, the chat's current one decides.
         assert_eq!(
-            choice(None, Some(PiThinkingLevel::High)).change(&state(off_only)),
+            choice(None, Some(ThinkingLevel::High)).change(&state(off_only)),
             None
+        );
+        // A model switch carries the level the chat already has, so a level
+        // saved for the new model does not replace it.
+        assert_eq!(
+            choice(Some("qwen4-abliterated"), Some(ThinkingLevel::High))
+                .change(&state(saved.clone())),
+            Some(ChatModelChange::Batch(vec![
+                ChatModelChange::Model("qwen4-abliterated".into()),
+                ChatModelChange::Thinking(ReasoningLevel::High),
+            ]))
         );
         // A chat following the daemon default still saves an explicit choice.
         assert_eq!(
-            choice(Some("qwen4-abliterated"), Some(PiThinkingLevel::High))
+            choice(Some("qwen4-abliterated"), Some(ThinkingLevel::High))
                 .change(&state(ChatModelPreferences::default())),
             Some(ChatModelChange::Batch(vec![
                 ChatModelChange::Model("qwen4-abliterated".into()),
                 ChatModelChange::Thinking(ReasoningLevel::High),
             ]))
         );
+    }
+
+    /// A resumed session keeps its own level when `--model` gives none, so
+    /// a model switch without a chosen level carries the chat's own level,
+    /// clamped to the new model, and a saved level does not replace it.
+    #[test]
+    fn a_model_without_a_level_carries_the_chat_level() {
+        let choice = |model: &str| ModelChoice {
+            model: Some(model.into()),
+            thinking: None,
+        };
+        let own = |model: Option<&str>, level| ChatModelPreferences {
+            revision: 3,
+            model: model.map(Into::into),
+            thinking: Some(level),
+            ..ChatModelPreferences::default()
+        };
+        // The chat follows the daemon default, which is the named model.
+        assert_eq!(
+            choice("qwen4-abliterated").change(&state(own(None, ReasoningLevel::Xhigh))),
+            Some(ChatModelChange::Batch(vec![
+                ChatModelChange::Model("qwen4-abliterated".into()),
+                ChatModelChange::Thinking(ReasoningLevel::Xhigh),
+            ]))
+        );
+        assert_eq!(
+            choice("qwen4-standard")
+                .change(&state(own(Some("qwen4-abliterated"), ReasoningLevel::Low))),
+            Some(ChatModelChange::Batch(vec![
+                ChatModelChange::Model("qwen4-standard".into()),
+                ChatModelChange::Thinking(ReasoningLevel::Low),
+            ]))
+        );
+        // Clamped to the model's levels; a model without levels takes none.
+        assert_eq!(
+            choice("off-only").change(&state(own(None, ReasoningLevel::Xhigh))),
+            Some(ChatModelChange::Batch(vec![
+                ChatModelChange::Model("off-only".into()),
+                ChatModelChange::Thinking(ReasoningLevel::Off),
+            ]))
+        );
+        assert_eq!(
+            choice("plain").change(&state(own(None, ReasoningLevel::Xhigh))),
+            Some(ChatModelChange::Model("plain".into()))
+        );
+        // Without a switch nothing changes, and a chat without its own level
+        // follows the saved levels for the new model.
+        assert_eq!(
+            choice("qwen4-standard")
+                .change(&state(own(Some("qwen4-standard"), ReasoningLevel::Xhigh))),
+            None
+        );
+        assert_eq!(
+            choice("qwen4-standard").change(&state(ChatModelPreferences::default())),
+            Some(ChatModelChange::Model("qwen4-standard".into()))
+        );
+    }
+
+    /// A switch to a Claude or Codex model without `--thinking` carries no
+    /// effort, as `/model` and Ctrl+P carry none: the chat's own level would
+    /// replace the chat's effort, the one `[thinking.models]` saves or the
+    /// model's default.
+    #[test]
+    fn a_switch_to_an_external_model_does_not_carry_the_chat_level() {
+        let claude = external("claude/opus", &["low", "medium", "high", "xhigh", "max"]);
+        let codex = external("codex/gpt", &["none", "low", "medium", "high", "xhigh"]);
+        for level in [ReasoningLevel::High, ReasoningLevel::Off] {
+            let mut chat = state(ChatModelPreferences {
+                revision: 3,
+                model: Some("qwen4-standard".into()),
+                thinking: Some(level),
+                effort: Some("medium".into()),
+                ..ChatModelPreferences::default()
+            });
+            chat.models.extend([claude.clone(), codex.clone()]);
+            for model in ["claude/opus", "codex/gpt"] {
+                let choice = ModelChoice {
+                    model: Some(model.into()),
+                    thinking: None,
+                };
+                assert_eq!(
+                    choice.change(&chat),
+                    Some(ChatModelChange::Model(model.into())),
+                    "{model} from {level:?}"
+                );
+            }
+            // `--thinking` still chooses the effort.
+            let choice = ModelChoice {
+                model: Some("claude/opus".into()),
+                thinking: Some(ThinkingLevel::High),
+            };
+            assert_eq!(
+                choice.change(&chat),
+                Some(ChatModelChange::Batch(vec![
+                    ChatModelChange::Model("claude/opus".into()),
+                    ChatModelChange::Effort(Some("high".into())),
+                ]))
+            );
+        }
     }
 }

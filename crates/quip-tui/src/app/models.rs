@@ -1,15 +1,18 @@
-//! Chat-local model controls based on Pi 1.8.0's selectors and shortcuts.
-//! See ../../PI-LICENSE for the upstream MIT notice.
+//! Chat-local model controls based on the upstream 1.8.0 selectors and shortcuts.
+//! See ../../UPSTREAM-LICENSE for the upstream MIT notice.
 //!
 //! `/model` opens one panel for the model, its reasoning effort, and the
 //! chat's context ceiling. `/effort` opens the same panel on the effort row.
+//! `/thinking` opens the thinking selector, where Ctrl+S sets the chat's
+//! level, as Enter does, and opens the default thinking level for new chats
+//! in `/settings` on that level.
 
-use super::{App, completion::match_score, input::dialog_key, render::format_tokens};
-use crate::{editor::Editor, network::Action, palette::role, transcript::safe_text};
+use super::{App, completion::match_score, input::dialog_key, keys, render::format_tokens};
+use crate::{editor::Editor, network::Action, transcript::safe_text};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use quip_types::{
     ChatModel, ChatModelChange, ChatModelState, ChatModelUpdate, DisplayProfile,
-    ExternalProviderId, PiThinkingLevel, ProviderState, ReasoningLevel, SessionId,
+    ExternalProviderId, ProviderState, ReasoningLevel, SessionId, ThinkingLevel,
 };
 use ratatui::{
     style::Modifier,
@@ -17,6 +20,14 @@ use ratatui::{
 };
 use tokio::sync::mpsc;
 use unicode_width::UnicodeWidthStr;
+
+// Without a probed terminal, the fallback styles give `dim`, `muted` and
+// every other neutral role the same DIM style, so unit tests resolve each
+// role to a color of its own to tell which role a line uses.
+#[cfg(not(test))]
+use crate::palette::role;
+#[cfg(test)]
+use tests::role;
 
 const VISIBLE_ITEMS: usize = 10;
 /// Rows the panel draws besides its model list, plus the surrounding dock.
@@ -30,6 +41,12 @@ pub(super) struct Controls {
     saving: bool,
     /// The pending thinking change came from `/effort`, so report it as effort.
     effort_alias: bool,
+    /// The pending level or effort change came from a level `/settings`
+    /// saved for the chat's model, which reports only a refusal.
+    quiet: bool,
+    /// Why Ctrl+S in `/thinking` could not open `/settings`, which the
+    /// receipt of the chat change it sent reports beside the chat's level.
+    default_refused: Option<String>,
 }
 
 pub(super) enum Request {
@@ -82,6 +99,9 @@ enum Effect {
     Stay,
     Close,
     Change(ChatModelChange),
+    /// Ctrl+S in the thinking selector: the chat's level or effort, and
+    /// where `/settings` saves it as a default.
+    OpenDefault(ChatModelChange),
 }
 
 struct Item {
@@ -99,6 +119,17 @@ impl Controls {
 
     pub(super) fn state(&self) -> Option<&ChatModelState> {
         self.state.as_deref()
+    }
+
+    /// Shows a changed `[context].auto_compaction` in the footer at once,
+    /// until the chat's model state is read again.
+    pub(super) fn show_automatic_compaction(&mut self, automatic: bool) {
+        if let Some(state) = &mut self.state {
+            state.display.automatic_compaction = automatic;
+            if let Some(policy) = &mut state.display.context_policy {
+                policy.automatic = automatic;
+            }
+        }
     }
 
     pub(super) fn reasoning_visible(&self) -> bool {
@@ -333,6 +364,62 @@ impl App {
         }
     }
 
+    /// Whether a change of the chat's model or level, or another request,
+    /// waits for its answer, which a quiet level change does not cut into.
+    pub(super) fn chat_change_pending(&self) -> bool {
+        self.models.saving || self.pending
+    }
+
+    /// Sets the chat's level or effort, `change`, without a status of its
+    /// own, as a level `/settings` saves for the chat's model applies, and
+    /// says whether it sent the change. A change already waiting for its
+    /// receipt keeps the chat's level; the saved level still applies to the
+    /// chats that follow it.
+    pub(super) fn set_chat_thinking_quietly(
+        &mut self,
+        actions: &mpsc::Sender<Action>,
+        change: ChatModelChange,
+    ) -> bool {
+        if self.chat_change_pending() {
+            return false;
+        }
+        let status = self.status.clone();
+        self.set_chat_model(actions, change);
+        if self.models.saving {
+            self.status = status;
+            self.models.quiet = true;
+        }
+        self.models.saving
+    }
+
+    /// Ctrl+S in the thinking selector: sets the chat's level at once, as
+    /// Enter does, and opens `/settings` on the default thinking level with
+    /// that level selected, so the panel's save stays the only writer of
+    /// `[thinking].default`. A Claude or Codex model's effort, which that
+    /// default does not reach, goes as `ChatModelChange::Effort` and opens
+    /// the model's own page of the thinking level per model instead. When
+    /// `/settings` cannot open, the selector stays until the receipt, and
+    /// the status says why, then adds the chat's level once the receipt is
+    /// in.
+    fn set_default_thinking(&mut self, actions: &mpsc::Sender<Action>, change: ChatModelChange) {
+        let opened = match &change {
+            ChatModelChange::Thinking(level) => self.open_default_thinking((*level).into()),
+            ChatModelChange::Effort(Some(effort)) => {
+                let model = self.models.state().map(|state| state.display.model.clone());
+                model.is_some_and(|model| self.open_model_effort(&model, effort))
+            }
+            _ => false,
+        };
+        let refused = (!opened).then(|| std::mem::take(&mut self.status));
+        self.set_chat_model(actions, change);
+        if let Some(reason) = refused
+            && self.models.saving
+        {
+            self.status = reason.clone();
+            self.models.default_refused = Some(reason);
+        }
+    }
+
     pub(super) fn chat_models_update(
         &mut self,
         session_id: SessionId,
@@ -362,6 +449,10 @@ impl App {
         // Only an acknowledgment settles the pending wording; a refresh from
         // another client can arrive first.
         let effort_alias = change.is_some() && std::mem::take(&mut self.models.effort_alias);
+        let quiet = change.is_some() && std::mem::take(&mut self.models.quiet);
+        let refused = change
+            .as_ref()
+            .and_then(|_| self.models.default_refused.take());
         if change.is_some() {
             self.models.saving = false;
         }
@@ -390,18 +481,23 @@ impl App {
                 self.models.modal = None;
                 self.status = format!("Model: {}", safe_text(display_label(state)));
             }
+            Some(ChatModelChange::Thinking(_) | ChatModelChange::Effort(_)) if quiet => {}
             Some(ChatModelChange::Thinking(_)) => {
                 self.models.modal = None;
-                let noun = if effort_alias {
-                    "Effort"
-                } else {
-                    "Thinking level"
+                let level = safe_text(&state.display.thinking);
+                self.status = match refused {
+                    Some(reason) => format!("Thinking level: {level} · {reason}"),
+                    None if effort_alias => format!("Effort: {level}"),
+                    None => format!("Thinking level: {level}"),
                 };
-                self.status = format!("{noun}: {}", safe_text(&state.display.thinking));
             }
             Some(ChatModelChange::Effort(_)) => {
                 self.models.modal = None;
-                self.status = format!("Effort: {}", safe_text(&state.display.thinking));
+                let effort = safe_text(&state.display.thinking);
+                self.status = match refused {
+                    Some(reason) => format!("Effort: {effort} · {reason}"),
+                    None => format!("Effort: {effort}"),
+                };
             }
             Some(ChatModelChange::Context(_)) => {
                 self.models.modal = None;
@@ -445,6 +541,7 @@ impl App {
                     self.status.clear();
                 }
             }
+            Effect::OpenDefault(change) => self.set_default_thinking(actions, change),
             Effect::Change(change) => {
                 self.set_chat_model(actions, change);
                 // The panel labels thinking as effort.
@@ -606,14 +703,27 @@ impl Panel {
         let Some(model) = self.target(state) else {
             return changes;
         };
-        if model.id != state.display.model {
+        let switching = model.id != state.display.model;
+        if switching {
             changes.push(ChatModelChange::Model(model.id.clone()));
         }
-        // The saved preference survives a model switch, so an effort the
+        // A switch to a local model without a level takes the level saved
+        // for the new model, as upstream does, and a switch to a Claude or
+        // Codex model can take an effort `[thinking.models]` saves for it,
+        // which the preview does not show. So a level or effort the user
+        // chose on a model that offers a choice goes with the switch even
+        // when it matches the preview. Otherwise an effort or level the
         // daemon would choose anyway needs no change.
+        let offered = model
+            .external
+            .as_ref()
+            .map_or(model.thinking_levels.len(), |external| {
+                external.efforts.len()
+            });
+        let chosen = switching && offered > 1;
         if self.effort_changed
             && let Some(effort) = clamp_effort(&self.effort, model)
-            && Some(&effort) != resolved_effort(state, model).as_ref()
+            && (chosen || Some(&effort) != resolved_effort(state, model).as_ref())
         {
             if model.external.is_some() {
                 changes.push(ChatModelChange::Effort(Some(effort)));
@@ -884,13 +994,17 @@ impl Modal {
             Mode::Thinking => thinking_levels(state)
                 .iter()
                 .map(|level| {
-                    let description = level_description(*level);
+                    // Upstream marks the global default, which the daemon reports.
+                    let mut description = level_description(*level).to_owned();
+                    if state.thinking_default.as_deref() == Some(level.as_str()) {
+                        description.push_str(" · default");
+                    }
                     Item {
                         value: ChatModelChange::Thinking(*level),
                         label: level.as_str().into(),
-                        description: description.into(),
-                        marked: level.as_str() == state.display.thinking,
                         search: format!("{} {description}", level.as_str()).to_lowercase(),
+                        description,
+                        marked: level.as_str() == state.display.thinking,
                     }
                 })
                 .collect(),
@@ -941,6 +1055,16 @@ impl Modal {
                 return Effect::Stay;
             }
             _ => {}
+        }
+        // `app.thinking.save` (keys::THINKING_SAVE) sets the chat's level and
+        // opens the default level for new chats in `/settings` on it.
+        if matches!(self.mode, Mode::Thinking) && ctrl && !alt && key.code == KeyCode::Char('s') {
+            return match items.get(selected).map(|item| &item.value) {
+                Some(
+                    change @ (ChatModelChange::Thinking(_) | ChatModelChange::Effort(Some(_))),
+                ) => Effect::OpenDefault(change.clone()),
+                _ => Effect::Stay,
+            };
         }
         if let Mode::Scope { enabled } = &mut self.mode
             && let Some(change) = edit_scope(enabled, state, &items, selected, key)
@@ -1089,6 +1213,8 @@ impl Modal {
             Mode::Panel(panel) => Some(panel),
             _ => None,
         };
+        let muted = role("muted");
+        let accent = role("accent");
         let (title, context, hint) = match &self.mode {
             Mode::Panel(panel) => (
                 "Select Model",
@@ -1098,26 +1224,43 @@ impl Modal {
                     "All models · tab for scoped models"
                 } else {
                     "Models available from this daemon"
-                },
-                if panel.focus == Focus::List {
-                    "↑↓ navigate · enter apply · escape cancel"
-                } else {
-                    "←→ adjust · ↑↓ navigate · enter apply · escape cancel"
-                },
+                }
+                .to_owned(),
+                Line::styled(
+                    if panel.focus == Focus::List {
+                        " ↑↓ navigate · enter apply · escape cancel"
+                    } else {
+                        " ←→ adjust · ↑↓ navigate · enter apply · escape cancel"
+                    },
+                    muted,
+                ),
             ),
+            // Both lines are built from the keybindings.
             Mode::Thinking => (
                 "Thinking Level",
-                "Shift+Tab cycles thinking levels in this chat",
-                "↑↓ navigate · enter select · escape cancel",
+                format!(
+                    "{} cycles thinking levels in-session",
+                    keys::display(keys::THINKING_CYCLE)
+                ),
+                Line::styled(
+                    format!(
+                        "  {} to select · {} to set as default in /settings · {} to cancel",
+                        keys::display(keys::SELECT_CONFIRM),
+                        keys::display(keys::THINKING_SAVE),
+                        keys::display(keys::SELECT_CANCEL)
+                    ),
+                    role("dim"),
+                ),
             ),
             Mode::Scope { .. } => (
                 "Scoped Models",
-                "Choose which models Ctrl+P cycles in this chat",
-                "enter toggle · ctrl+a all · ctrl+x clear · ctrl+p provider · alt+↑/↓ reorder · escape close",
+                "Choose which models Ctrl+P cycles in this chat".to_owned(),
+                Line::styled(
+                    " enter toggle · ctrl+a all · ctrl+x clear · ctrl+p provider · alt+↑/↓ reorder · escape close",
+                    muted,
+                ),
             ),
         };
-        let muted = role("muted");
-        let accent = role("accent");
         let view = self.search.display(width.saturating_sub(3).max(1), 1);
         let mut rows = vec![
             Line::raw(""),
@@ -1195,7 +1338,7 @@ impl Modal {
             self.panel_rows(panel, state, width, &mut rows);
         }
         rows.push(Line::raw(""));
-        rows.push(Line::styled(format!(" {hint}"), muted));
+        rows.push(hint);
         (rows, cursor)
     }
 
@@ -1400,7 +1543,7 @@ fn context_slider(view: &ContextView, chosen: usize, width: usize) -> Vec<Span<'
     spans
 }
 
-fn grouped(value: u64) -> String {
+pub(super) fn grouped(value: u64) -> String {
     let digits = value.to_string();
     let mut text = String::new();
     for (index, digit) in digits.chars().enumerate() {
@@ -1458,7 +1601,7 @@ fn level_rank(level: ReasoningLevel) -> u8 {
     }
 }
 
-fn level_description(level: ReasoningLevel) -> &'static str {
+pub(super) fn level_description(level: ReasoningLevel) -> &'static str {
     match level {
         ReasoningLevel::Off => "No reasoning",
         ReasoningLevel::Low => "Light reasoning",
@@ -1497,14 +1640,19 @@ fn clamp_level(level: ReasoningLevel, levels: &[ReasoningLevel]) -> Option<Reaso
         })
 }
 
-/// The level the daemon selects for `model` from the chat's saved
-/// preference and the daemon default, as in its own model selection.
+/// The level the daemon selects for `model`: the chat's level on its
+/// current model, or the level the daemon reports a switch to another model
+/// gives. A daemon from before `switch_thinking` keeps the chat's saved
+/// level on a model that offers it, else uses its default there, else the
+/// model's first level.
 fn resolved_level(state: &ChatModelState, model: &ChatModel) -> Option<ReasoningLevel> {
     let levels = &model.thinking_levels;
-    if model.id == state.display.model
-        && let Some(level) =
-            parse_level(&state.display.thinking).filter(|level| levels.contains(level))
-    {
+    let reported = if model.id == state.display.model {
+        parse_level(&state.display.thinking)
+    } else {
+        state.switch_thinking.get(&model.id).copied()
+    };
+    if let Some(level) = reported.filter(|level| levels.contains(level)) {
         return Some(level);
     }
     state
@@ -1537,10 +1685,10 @@ fn effort_ids(model: &ChatModel) -> Vec<String> {
 }
 
 /// The thinking level an effort id stands for; Codex's `none` is `off`.
-fn effort_level(effort: &str) -> Option<PiThinkingLevel> {
+fn effort_level(effort: &str) -> Option<ThinkingLevel> {
     match effort {
-        "none" => Some(PiThinkingLevel::Off),
-        effort => PiThinkingLevel::parse(effort),
+        "none" => Some(ThinkingLevel::Off),
+        effort => ThinkingLevel::parse(effort),
     }
 }
 
@@ -1568,7 +1716,9 @@ fn clamp_effort(effort: &str, model: &ChatModel) -> Option<String> {
 
 /// The effort the daemon selects for `model`: the chat's shown one for its
 /// own model, else the saved preference when offered, else the model's
-/// default (EP §6.3).
+/// default (EP §6.3). The chat model state does not carry the efforts
+/// `[thinking.models]` saves, so for another Claude or Codex model this
+/// predicts the model's default where the daemon applies a saved effort.
 fn resolved_effort(state: &ChatModelState, model: &ChatModel) -> Option<String> {
     let Some(external) = &model.external else {
         return resolved_level(state, model).map(|level| level.as_str().to_owned());
@@ -1764,3 +1914,6 @@ fn model_id(item: &Item) -> Option<&String> {
         _ => None,
     }
 }
+
+#[cfg(test)]
+pub(super) mod tests;

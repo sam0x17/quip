@@ -82,6 +82,8 @@ pub mod service;
 pub mod settings;
 #[cfg(feature = "server")]
 mod state;
+#[cfg(all(test, feature = "server"))]
+mod test_support;
 #[cfg(feature = "server")]
 mod transfer;
 #[cfg(feature = "client")]
@@ -102,9 +104,9 @@ pub use environment::{EnvironmentStore, NameDiff, SessionCreation};
 pub use environment_purge::{SnapshotSurvey, list_offline, purge_offline, survey_offline};
 #[cfg(feature = "server")]
 pub use execution::{ExecutionConfig, JobConfig};
-pub use lifecycle::read_shutdown_receipt;
 #[cfg(feature = "client")]
 pub use lifecycle::{abort_shutdown, commit_shutdown, lifecycle_status, prepare_shutdown};
+pub use lifecycle::{goals_paused_notice, read_shutdown_receipt};
 pub use paths::RuntimePaths;
 pub use quip_types::AgentSettings;
 #[cfg(feature = "server")]
@@ -149,7 +151,7 @@ pub enum RuntimeError {
     WorkerStopped,
     /// A persistent chat a client selected has no directory to run in: its
     /// stored working directory is gone and no directory override that
-    /// exists stands in for it. Each client words this as Pi does.
+    /// exists stands in for it. Each client words this for its user.
     #[error("stored session working directory does not exist: {cwd}")]
     MissingStoredDirectory {
         session_id: quip_types::SessionId,

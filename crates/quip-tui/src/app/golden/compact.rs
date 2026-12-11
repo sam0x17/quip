@@ -161,6 +161,7 @@ pub(super) fn attached(count: usize) -> App {
             thinking: "high".into(),
             context_tokens: 1_048_576,
             automatic_compaction: true,
+            context_policy: None,
         }),
         clock: Clock::Fixed {
             since_start: Duration::ZERO,
@@ -189,7 +190,7 @@ pub(super) fn attached(count: usize) -> App {
 
 /// TX-01 at 120x40 and 80x24, and TX-15 at 40x20 and 20x12: the calc turn
 /// as rows, cut in 3.3's order where they do not fit, before its answer. A tall screen holds the
-/// whole turn: 30 rows from the prompt to the answer, where Pi 1.8 with
+/// whole turn: 30 rows from the prompt to the answer, where upstream 1.8 with
 /// thinking hidden takes 112 (design 3.12). TX-05: the second turn absorbs
 /// its hidden thinking, and Ctrl+T shows every run.
 #[test]
@@ -306,7 +307,7 @@ fn click(app: &mut App, actions: &mpsc::Sender<Action>, width: u16, height: u16,
         found = shown(&mut terminal, app);
     }
     let row = found.unwrap_or_else(|| panic!("no screen row shows {on:?}"));
-    // A click a while after the last one: two on the same word within Pi's
+    // A click a while after the last one: two on the same word within the upstream
     // click interval are a double-click, which selects the word instead.
     app.selection.reset();
     for kind in [
@@ -333,9 +334,9 @@ pub(super) fn transcript_text(app: &mut App, width: u16) -> Vec<String> {
         .collect()
 }
 
-/// TX-02 (D9): Ctrl+O on the calc turn opens its rows into Pi's expanded
+/// TX-02 (D9): Ctrl+O on the calc turn opens its rows into the expanded
 /// boxes, the group under its row, the reads at their `read <path>` header,
-/// and the edit's box with Pi's diff once its patch arrives. A second Ctrl+O
+/// and the edit's box with the upstream diff once its patch arrives. A second Ctrl+O
 /// returns the rows exactly, with its status line.
 #[test]
 fn ctrl_o_screens_match_their_goldens() {
@@ -367,7 +368,7 @@ fn ctrl_o_screens_match_their_goldens() {
     goldens.finish("compact-ctrl-o-");
 }
 
-/// TX-03 (D10): clicks show one more level. The group row opens into Pi's
+/// TX-03 (D10): clicks show one more level. The group row opens into the
 /// collapsed boxes, with no line of a file; the read's box then shows the
 /// file, and the group's row closes the group. The re-run's row goes to its
 /// last 5 lines, then all of them, then back to its row; the edit's row
@@ -867,9 +868,9 @@ fn regular_mode_ctrl_o_waits_for_the_diff_and_reprints_once() {
     let (plan, _) = draw(&mut app);
     assert_eq!(plan, InlinePlan::Unchanged);
 
-    // The `Pi 1.8` preset, saved in the settings, shows the edit's box with
+    // The `full` preset, saved in the settings, shows the edit's box with
     // its diff, whose patch is in the cache: one reprint, at once.
-    app.change_display(Change::Appearance(Appearance::pi()));
+    app.change_display(Change::Appearance(Appearance::full()));
     assert!(app.prefetch.is_none());
     let (plan, text) = draw(&mut app);
     assert_eq!(plan, InlinePlan::Full);
@@ -877,7 +878,7 @@ fn regular_mode_ctrl_o_waits_for_the_diff_and_reprints_once() {
     assert!(!shows(&text, "Loading diff"));
 }
 
-/// The `Pi 1.8` preset saved in regular mode waits for the edit's patch
+/// The `full` preset saved in regular mode waits for the edit's patch
 /// as Ctrl+O does, then reprints once with the diff (TX-12).
 #[test]
 fn regular_mode_preset_waits_for_the_diff_and_reprints_once() {
@@ -904,7 +905,7 @@ fn regular_mode_preset_waits_for_the_diff_and_reprints_once() {
             .collect::<Vec<_>>()
     };
     let compact = draw(&mut app);
-    app.change_display(Change::Appearance(Appearance::pi()));
+    app.change_display(Change::Appearance(Appearance::full()));
     assert!(app.prefetch.is_some());
     assert_eq!(draw(&mut app), compact);
     serve_patches(&mut app, &actions, &mut asked);
@@ -916,6 +917,6 @@ fn regular_mode_preset_waits_for_the_diff_and_reprints_once() {
         "{text:#?}"
     );
     assert!(!text.iter().any(|row| row.contains("Loading diff")));
-    // Pi shows thinking.
+    // Upstream shows thinking.
     assert!(!text.iter().any(|row| row.contains("Thinking...")));
 }

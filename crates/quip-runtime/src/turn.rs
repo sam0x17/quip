@@ -1,5 +1,5 @@
 //! Turn preparation that clients without a terminal share: choosing the chat
-//! a turn runs in, checking its stored directory as Pi does and giving it the
+//! a turn runs in, checking its stored directory and giving it the
 //! process's model flags, freezing a prompt template's expansion against the
 //! branch revision it was read at, uploading large text and images, and
 //! reading stored text blobs back.
@@ -54,15 +54,15 @@ pub async fn request(client: &mut Client, action: ClientAction) -> Result<Server
 /// found is left as it was, and so is one a check refuses between the two
 /// steps.
 ///
-/// That check is Pi's for a persistent chat's stored working directory, made
+/// That check is the one for a persistent chat's stored working directory, made
 /// here so that every client that selects a chat makes it before the flags
 /// change the chat's model or name. A chat whose stored directory is gone,
 /// with no directory override that exists, is refused with
-/// [`RuntimeError::MissingStoredDirectory`] for each client to word as Pi
-/// does. One whose stored directory exists again has the override an earlier
+/// [`RuntimeError::MissingStoredDirectory`] for each client to word. One
+/// whose stored directory exists again has the override an earlier
 /// "Continue in" left cleared, with those of the agent chats that share it,
-/// because Pi runs a chat in its stored directory whenever that exists. Pi
-/// has no stored directory for an in-memory chat, so an ephemeral chat is
+/// because a chat runs in its stored directory whenever that exists. There is
+/// no stored directory for an in-memory chat, so an ephemeral chat is
 /// not checked.
 pub async fn select_session(
     client: &mut Client,
@@ -169,8 +169,8 @@ pub async fn bind_session(client: &mut Client, session_id: SessionId) -> Result<
     }
 }
 
-/// Where a persistent chat runs. Pi runs a chat in its stored directory and
-/// refuses one whose stored directory no longer exists. A chat that the
+/// Where a persistent chat runs. A chat runs in its stored directory, which is
+/// refused once it no longer exists. A chat that the
 /// terminal client continued in another directory runs in that override
 /// while the stored directory is missing.
 #[derive(Debug, PartialEq, Eq)]
@@ -184,7 +184,7 @@ pub enum Directory<'a> {
     Missing,
 }
 
-/// Where `session` runs, by Pi's `existsSync` test of its stored directory.
+/// Where `session` runs, by an `existsSync` test of its stored directory.
 pub fn directory(session: &Session) -> Directory<'_> {
     let cwd_override = session
         .binding
@@ -460,7 +460,7 @@ mod tests {
             Some("review-λ")
         );
         assert_eq!(template_candidate("/Review-λ"), Some("Review-λ"));
-        // U+0085 is whitespace to Rust but not to Pi's template split, so it
+        // U+0085 is whitespace to Rust but not to the template split, so it
         // stays in the name, and a control character refuses the name.
         assert_eq!(template_candidate("/review\u{0085}main"), None);
     }

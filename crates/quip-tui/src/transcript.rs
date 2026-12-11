@@ -54,7 +54,7 @@ const ROW_NOTICE: &str = "[Earlier display rows omitted; saved history is unchan
 const MUTED: Style = Style::new().add_modifier(Modifier::DIM);
 
 /// Styles shared by journal entries and the live preview, from the installed theme's tokens.
-/// Before the terminal reports its colors, they are Pi's ANSI palette fallbacks.
+/// Before the terminal reports its colors, they are the ANSI palette fallbacks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct TranscriptTheme {
     /// The [`crate::palette::generation`] these styles came from. Rows that look tokens up as
@@ -63,7 +63,7 @@ pub(crate) struct TranscriptTheme {
     pub(crate) user: Style,
     /// The background of custom message cards, which every row of a card carries.
     pub(crate) custom: Style,
-    /// Pi's `customMessageText`: the text of custom message cards. Labels do not inherit it.
+    /// The `customMessageText` token: the text of custom message cards. Labels do not inherit it.
     pub(crate) custom_text: Style,
     pub(crate) tool_pending: Style,
     pub(crate) tool_success: Style,
@@ -73,7 +73,7 @@ pub(crate) struct TranscriptTheme {
     pub(crate) tool_title: Style,
     pub(crate) accent: Style,
     pub(crate) muted: Style,
-    /// Pi's bold `customMessageLabel`: the `[label]` of custom messages, skills and panels.
+    /// The bold `customMessageLabel` token: the `[label]` of custom messages, skills and panels.
     pub(crate) custom_label: Style,
     pub(crate) dim: Style,
     pub(crate) error: Style,
@@ -122,7 +122,7 @@ impl TranscriptTheme {
     }
 }
 
-/// What an edit's box shows below its title: Pi shows the diff.
+/// What an edit's box shows below its title: the diff.
 #[derive(Clone, Debug)]
 pub(crate) enum EditDiff {
     /// The patch was asked for and has not arrived.
@@ -152,7 +152,7 @@ pub(crate) struct Region {
     /// Rows of [`Transcript::rows`].
     pub(crate) rows: Range<usize>,
     /// Whether the first and last columns are left out, as they are from
-    /// the inside of a Pi box.
+    /// the inside of a tool box.
     pub(crate) inner: bool,
     pub(crate) item: Item,
     /// Whether the item is drawn open: a box expanded, a row opened into
@@ -162,7 +162,7 @@ pub(crate) struct Region {
     /// instead of toggling the box: a single call's row opened into its
     /// box, which is at its most detailed level (design 3.1).
     pub(crate) closes: Option<Item>,
-    /// The single call's row a box was opened from, at either of Pi's
+    /// The single call's row a box was opened from, at either of its
     /// levels, which Alt+O's focus follows from the row to its box.
     pub(crate) from: Option<Item>,
 }
@@ -195,14 +195,14 @@ impl<'a> Drawn<'a> {
     }
 }
 
-/// What a click toggles, as Pi's `MouseRegion`s do.
+/// What a click toggles, as the upstream `MouseRegion`s do.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Item {
-    /// A settled tool call's box, by call ID: Pi's collapsed or expanded
+    /// A settled tool call's box, by call ID: its collapsed or expanded
     /// level.
     Tool(String),
     /// An activity or change row, by its first call's message and section:
-    /// folded, or opened into Pi's boxes.
+    /// folded, or opened into tool boxes.
     Row { node: NodeId, section: usize },
     /// The `run`th thinking run of an assistant message.
     Thinking { node: NodeId, run: usize },
@@ -280,7 +280,7 @@ struct Section {
     body: String,
     kind: Kind,
     tone: Tone,
-    /// A tool-result image, whose body is Pi's fallback line. The line gains the image's
+    /// A tool-result image, whose body is the fallback line. The line gains the image's
     /// dimensions once the client reads them from its stored header.
     image: Option<BlobRef>,
 }
@@ -296,9 +296,16 @@ struct ToolPreview {
     agent: Option<Box<agent::AgentCall>>,
 }
 
+/// `Failed` holds a failed model attempt's sanitized diagnostic and the
+/// error result each of its tool calls shows; the entry is drawn as upstream draws
+/// an assistant message whose `stopReason` is `"error"`.
 enum EntryKind {
     User,
     Assistant,
+    Failed {
+        message: String,
+        result: Box<Entry>,
+    },
     Diagnostic,
     Custom {
         collapsed: Option<&'static str>,
@@ -472,7 +479,7 @@ enum NoticeContent {
     DebugLog(String),
 }
 
-/// A declarative extension panel, shown like Pi's custom message card.
+/// A declarative extension panel, shown like a custom message card.
 struct Panel {
     label: String,
     title: String,
@@ -498,7 +505,7 @@ pub(crate) struct Transcript {
     /// What each edit's box shows, by call ID.
     diffs: HashMap<String, EditDiff>,
     /// Items a click expanded or collapsed against Ctrl+T or Ctrl+O, which
-    /// clear them, as Pi's toggles reset its components.
+    /// clear them, as the upstream toggles reset its components.
     overrides: HashMap<Item, bool>,
     /// Which kinds of successful call fold into rows.
     collapse: Collapse,
@@ -559,7 +566,7 @@ impl Default for Transcript {
             cached_regions: Vec::new(),
             diffs: HashMap::new(),
             overrides: HashMap::new(),
-            // Pi 1.8's transcript until the app applies the appearance.
+            // The full transcript until the app applies the appearance.
             collapse: Collapse::none(),
             summaries: HashMap::new(),
             ephemeral: false,
@@ -591,7 +598,7 @@ impl Transcript {
         for node in &nodes[start..] {
             self.append(node);
         }
-        // Clicks hold for items still in the window, as Pi keeps the
+        // Clicks hold for items still in the window, as upstream keeps the
         // components of the session it shows.
         let mut overrides = std::mem::take(&mut self.overrides);
         overrides.retain(|item, _| match item.node() {
@@ -704,9 +711,9 @@ impl Transcript {
 
     /// Show one more level of the item drawn at `column` of transcript row
     /// `row`, as the last `rows` call drew it `width` columns wide, or the
-    /// least once it shows everything (design 3.1). A row opens into Pi's
+    /// least once it shows everything (design 3.1). A row opens into the
     /// collapsed boxes and an open group's row closes it; a box, thinking
-    /// run or card toggles as Pi's click does, except that a single call's
+    /// run or card toggles as the upstream click does, except that a single call's
     /// box at its last level returns to its row. Returns whether an item was
     /// there. Inside a box or card, the padding columns are not part of it.
     /// Rows count from the transcript's first as drawn with the live
@@ -878,7 +885,7 @@ impl Transcript {
         }
     }
 
-    /// Call IDs of the window's edits that succeeded and are drawn in Pi's
+    /// Call IDs of the window's edits that succeeded and are drawn in the full
     /// box, which shows the diff, newest first. An edit on a change row
     /// needs only its counts. The pieces of the last `rows` call are used
     /// while nothing has changed since.
@@ -1130,17 +1137,31 @@ impl Transcript {
         self.push_notice(NoticeContent::Hotkeys(fullscreen));
     }
 
-    /// Pi's notice after `/debug`: a padded check line in `accent` and the log's path in `muted`.
+    /// The notice after `/debug`: a padded check line in `accent` and the log's path in `muted`.
     pub(crate) fn add_debug_log(&mut self, path: &str) {
         self.push_notice(NoticeContent::DebugLog(safe_text(path)));
     }
 
-    /// Pi shows command and extension failures as error-colored lines.
+    /// Command and extension failures show as error-colored lines.
     pub(crate) fn add_error(&mut self, message: String) {
         self.push_notice(NoticeContent::Error(safe_text(&message)));
     }
 
-    /// Pi's `showWarning`: a `Warning: ` line in the warning color.
+    /// Move the newest error line reading `message` below the entry `after`,
+    /// for an error added before that entry reached the window.
+    pub(crate) fn move_error(&mut self, message: &str, after: NodeId) {
+        let message = safe_text(message);
+        let index = self.notices.iter().rposition(
+            |notice| matches!(&notice.content, NoticeContent::Error(text) if *text == message),
+        );
+        if let Some(mut notice) = index.and_then(|index| self.notices.remove(index)) {
+            notice.after = Some(after);
+            self.notices.push_back(notice);
+            self.cached_width = None;
+        }
+    }
+
+    /// The upstream `showWarning`: a `Warning: ` line in the warning color.
     pub(crate) fn add_warning(&mut self, message: String) {
         self.push_notice(NoticeContent::Warning(safe_text(&message)));
     }
@@ -1194,7 +1215,7 @@ impl Transcript {
     fn render_notices(&self, rows: &mut Rows, width: u16, shown: impl Fn(&Notice) -> bool) {
         for notice in self.notices.iter().filter(|notice| shown(notice)) {
             rows.push(Line::raw(""));
-            // Pi draws these with `Text`, which wraps at word boundaries, so a
+            // These are drawn as a `Text` component, which wraps at word boundaries, so a
             // URL or config key stays on one row when it fits.
             match &notice.content {
                 NoticeContent::Status(message) | NoticeContent::Text(message) => {
@@ -1231,7 +1252,7 @@ impl Transcript {
                 }
                 NoticeContent::Hotkeys(fullscreen) => rows.hotkeys(width, *fullscreen),
                 NoticeContent::Session(info) => info.render(rows, width),
-                // Pi's `Text` with one row of padding above and below.
+                // A `Text` component with one row of padding above and below.
                 NoticeContent::DebugLog(path) => {
                     rows.push(Line::raw(""));
                     let (accent, muted) = (rows.theme.accent, rows.theme.muted);
@@ -1289,8 +1310,8 @@ impl Transcript {
         &self.cached_regions
     }
 
-    /// Rows from the last `rows` call where Pi places an OSC 133 prompt
-    /// mark: the first row of each user message and of each assistant
+    /// Rows from the last `rows` call where an OSC 133 prompt
+    /// mark goes: the first row of each user message and of each assistant
     /// message without tool calls. Fullscreen prompt jumps stop there.
     pub(crate) fn prompt_rows(&self) -> &[usize] {
         &self.cached_prompts
@@ -1321,6 +1342,14 @@ impl Transcript {
 }
 
 impl Entry {
+    /// The error result each tool call of a failed reply shows.
+    fn failure(&self) -> Option<&Entry> {
+        match &self.kind {
+            EntryKind::Failed { result, .. } => Some(result),
+            _ => None,
+        }
+    }
+
     fn images(&self) -> impl Iterator<Item = &BlobRef> {
         self.sections
             .iter()
@@ -1331,7 +1360,10 @@ impl Entry {
     /// `absorb` leaves out hidden thinking inside a folded run.
     fn render_text(&self, rows: &mut Rows, width: u16, display: &Display<'_>, absorb: bool) {
         if self.sections.is_empty()
-            && !matches!(self.kind, EntryKind::Tool { .. } | EntryKind::Shell(_))
+            && !matches!(
+                self.kind,
+                EntryKind::Tool { .. } | EntryKind::Shell(_) | EntryKind::Failed { .. }
+            )
         {
             return;
         }
@@ -1372,7 +1404,7 @@ impl Entry {
                 }
                 rows.blank(style);
             }
-            EntryKind::Assistant | EntryKind::Diagnostic => {
+            EntryKind::Assistant | EntryKind::Diagnostic | EntryKind::Failed { .. } => {
                 let first = rows.pushed;
                 let mut needs_spacer = true;
                 let mut run = 0;
@@ -1402,7 +1434,7 @@ impl Entry {
                             if needs_spacer {
                                 rows.blank(base);
                             }
-                            // Pi's click toggles one run, across its width.
+                            // A click toggles one run, across its width.
                             let item = Item::Thinking { node: self.id, run };
                             run += 1;
                             let start = rows.pushed;
@@ -1456,7 +1488,7 @@ impl Entry {
                         }
                     }
                 }
-                // Pi renders the assistant's whole message before its tool cards,
+                // The assistant's whole message renders before its tool cards,
                 // even when the provider interleaves calls and text in one
                 // response. The calls are pieces of their own.
                 let tool_calls = self
@@ -1464,6 +1496,25 @@ impl Entry {
                     .iter()
                     .any(|section| matches!(section.kind, Kind::Tool(_)));
                 if matches!(self.kind, EntryKind::Assistant) && !tool_calls {
+                    rows.mark(first);
+                }
+                // A failed reply without tool calls ends with its error.
+                if let EntryKind::Failed { message, .. } = &self.kind
+                    && !tool_calls
+                {
+                    let message = if message.is_empty() {
+                        "Unknown error"
+                    } else {
+                        message
+                    };
+                    rows.blank(base);
+                    rows.padded(
+                        &format!("Error: {message}"),
+                        width,
+                        rows.theme.error,
+                        base,
+                        true,
+                    );
                     rows.mark(first);
                 }
             }
@@ -1489,7 +1540,7 @@ impl Entry {
                         rows.styled(&spans, width, card, true);
                         break;
                     }
-                    // Pi colors a card's Markdown text, not its headings, quotes or code.
+                    // A card colors its Markdown text, not its headings, quotes or code.
                     let options = MarkdownOptions::default().text(text);
                     rows.markdown_with(&section.body, width, card, options);
                 }
@@ -1526,6 +1577,60 @@ impl Entry {
             EntryKind::Mail(_) => {}
         }
     }
+}
+
+/// The error result given to each tool call of a failed reply.
+fn failed_result(message: &str) -> Entry {
+    let body = if message.is_empty() { "Error" } else { message };
+    Entry {
+        id: NodeId::new(),
+        kind: EntryKind::Tool {
+            id: None,
+            failed: true,
+            last_line: body
+                .lines()
+                .rev()
+                .find(|line| !line.trim().is_empty())
+                .map(str::to_owned),
+            receipt: None,
+        },
+        sections: vec![Section {
+            title: String::new(),
+            body: body.to_owned(),
+            kind: Kind::Plain,
+            tone: Tone::Default,
+            image: None,
+        }],
+        bytes: 0,
+        model: None,
+        turn: TurnMark::default(),
+    }
+}
+
+/// The tool calls a failed reply had started, as the executor saves them in
+/// `partial_response.tool_calls`. Each is drawn as a tool box whose result is
+/// the failure. Their partial arguments stay in saved blobs, so a box shows
+/// the tool's name only. No box keeps its call ID, so no result pairs with it.
+fn failed_calls(builder: &mut Builder, partial_response: &serde_json::Value) {
+    let calls = partial_response
+        .get("tool_calls")
+        .and_then(serde_json::Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
+    for call in calls.iter().take(MAX_BLOCKS) {
+        let name = call
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        let call = ToolPreview {
+            id: None,
+            detail: String::new(),
+            range: String::new(),
+            target: None,
+            agent: None,
+        };
+        builder.section(&fragment(name), "", Kind::Tool(call), Tone::Warning);
+    }
+    builder.omitted |= calls.len() > MAX_BLOCKS;
 }
 
 fn bounded_call_id(id: &str) -> Option<String> {
@@ -1589,7 +1694,7 @@ impl Rows {
     }
 
     fn hotkeys(&mut self, width: u16, fullscreen: bool) {
-        // Pi 1.8.0 interactive-mode.js uses a bordered, padded Markdown table.
+        // The upstream 1.8.0 interactive-mode.js uses a bordered, padded Markdown table.
         let border = Line::styled(
             "─".repeat(usize::from(width)),
             crate::palette::role("border"),
@@ -1605,7 +1710,7 @@ impl Rows {
         self.push(Line::raw(""));
         self.push(Line::raw(""));
         let mut bindings = include_str!("transcript/hotkeys.md").to_owned();
-        // Pi has no fullscreen mode. Quip adds its keys only where they work.
+        // Upstream has no fullscreen mode. Quip adds its keys only where they work.
         if fullscreen {
             bindings.push('\n');
             bindings.push_str(include_str!("transcript/hotkeys-fullscreen.md"));
@@ -1614,7 +1719,7 @@ impl Rows {
             bindings = bindings.replace("Alt+", "Option+");
         }
         if crate::keymap::Platform::detect().wsl {
-            // Pi 1.8.0 binds fewer fullscreen keys on Windows and WSL.
+            // Upstream 1.8.0 binds fewer fullscreen keys on Windows and WSL.
             for (key, windows) in [
                 ("Ctrl+Up/Ctrl+Shift+Up", "Ctrl+Up"),
                 ("Ctrl+Down/Ctrl+Shift+Down", "Ctrl+Down"),
@@ -1837,7 +1942,7 @@ struct Builder {
     reasoning_remaining: usize,
     reasoning_scan_remaining: usize,
     omitted: bool,
-    /// Draw images as Pi's tool-result fallback lines rather than Quip's blob marker.
+    /// Draw images as the tool-result fallback lines rather than Quip's blob marker.
     tool_result: bool,
 }
 
@@ -1928,8 +2033,8 @@ impl Builder {
             .take(MAX_BLOCKS)
             .filter(|block| matches!(block, ContentBlock::ToolCall { .. }))
             .count();
-        // Pi's getTextOutput lists a tool result's images after all of its text, so their lines go
-        // right after the last text. Lines Pi lacks, such as resource references, keep their place.
+        // The upstream getTextOutput lists a tool result's images after all of its text, so their lines go
+        // right after the last text. Lines upstream lacks, such as resource references, keep their place.
         let images: Vec<&BlobRef> = blocks
             .iter()
             .take(MAX_BLOCKS)
@@ -2187,7 +2292,7 @@ fn turn_mark(node: &ConversationNode) -> TurnMark {
                 .filter(|item| item.item.mail.from != item.item.mail.to)
             {
                 let name = mail_party(envelope.as_deref(), item.item.mail.from)
-                    .unwrap_or_else(|| item.item.mail.from.to_string().chars().take(8).collect());
+                    .unwrap_or_else(|| crate::agents::short(item.item.mail.from));
                 if !senders.contains(&name) {
                     senders.push(name);
                 }
@@ -2282,6 +2387,25 @@ fn entry(node: &ConversationNode) -> Entry {
         }
         NodePayload::InterruptedAssistant {
             content,
+            partial_response,
+            failure: Some(failure),
+            ..
+        } => {
+            // A failed assistant message: the partial content, then the
+            // error, with no interrupted-output header. The store keeps tool
+            // calls out of `content`; the calls the reply had started are in
+            // `partial_response`.
+            builder.content(content, true, Tone::Default, true);
+            failed_calls(&mut builder, partial_response);
+            let message = safe_text(&failure.message);
+            builder.bytes += message.len();
+            kind = EntryKind::Failed {
+                result: Box::new(failed_result(&message)),
+                message,
+            };
+        }
+        NodePayload::InterruptedAssistant {
+            content,
             reason,
             partial_response,
             ..
@@ -2344,7 +2468,7 @@ fn entry(node: &ConversationNode) -> Entry {
             "Imported entry",
             &format!(
                 "Unsupported {} payload remains in saved history.",
-                fragment(source_format)
+                fragment(quip_types::source_format_name(source_format))
             ),
             Kind::Plain,
             Tone::Dim,
@@ -2355,7 +2479,7 @@ fn entry(node: &ConversationNode) -> Entry {
     entry
 }
 
-/// Pi's `imageFallback` for a tool-result image, without a file name.
+/// The upstream `imageFallback` for a tool-result image, without a file name.
 fn image_fallback(media_type: &str, dimensions: Option<ImageDimensions>) -> String {
     let media_type = fragment(media_type);
     match dimensions {
@@ -2452,7 +2576,7 @@ pub(crate) fn safe_text(text: &str) -> String {
     output
 }
 
-/// Rows for Pi's `Text` component with one column of padding: terminal-safe
+/// Rows for a `Text` component with one column of padding: terminal-safe
 /// text wrapped at word boundaries, a long word broken where it must be.
 pub(crate) fn text_rows(text: &str, width: u16, style: Style) -> Vec<Line<'static>> {
     let width = width.max(1);
@@ -2461,7 +2585,7 @@ pub(crate) fn text_rows(text: &str, width: u16, style: Style) -> Vec<Line<'stati
     rows.finish(width)
 }
 
-/// [`text_rows`] for one line of differently styled spans, such as Pi's key
+/// [`text_rows`] for one line of differently styled spans, such as the key
 /// hints. Each span keeps its style; newlines become spaces. It is here
 /// beside [`text_rows`] because both use `Rows`; `app/dialog.rs`'s
 /// selector draws its options and hints with it.
@@ -2691,7 +2815,7 @@ mod tests {
     }
 
     #[test]
-    fn notices_wrap_at_word_boundaries_like_pi_text() {
+    fn notices_wrap_at_word_boundaries_like_text_components() {
         let mut transcript = Transcript::new();
         let url = "https://github.com/sam0x17/quip/issues";
         transcript.add_notice(format!("Report bugs and feature requests at {url}"), false);
@@ -2846,7 +2970,7 @@ mod tests {
     }
 
     #[test]
-    fn assistant_and_tool_rows_match_the_pi_reference_geometry() {
+    fn assistant_and_tool_rows_match_the_reference_geometry() {
         let user = Message::text(Role::User, "Read note.txt then reply.");
         let mut assistant = Message::text(Role::Assistant, "");
         assistant.content = vec![
@@ -3118,6 +3242,193 @@ mod tests {
         assert!(lines(&mut transcript, 120).contains("retained summary"));
     }
 
+    fn failed_attempt(content: Vec<ContentBlock>, message: &str) -> ConversationNode {
+        node(NodePayload::InterruptedAssistant {
+            run_id: RunId::new(),
+            content,
+            model: None,
+            usage: None,
+            reason: format!("Backend: {message}"),
+            partial_response: serde_json::json!({"raw_tool_argument":"secret fragment"}),
+            failure: Some(quip_types::AttemptFailure {
+                message: message.into(),
+                cause: Some(quip_types::TransientCause::ServerError),
+                retry_attempt: Some(1),
+                ..Default::default()
+            }),
+        })
+    }
+
+    fn trimmed(transcript: &mut Transcript, width: u16) -> Vec<String> {
+        transcript
+            .rows(width)
+            .iter()
+            .map(|line| line.to_string().trim_end().to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn failed_attempts_end_with_an_error_line_after_their_partial_content() {
+        let mut transcript = Transcript::new();
+        transcript.set_theme(TranscriptTheme {
+            error: Style::new().fg(Color::Rgb(204, 102, 102)),
+            ..TranscriptTheme::default()
+        });
+        transcript.replace(&[failed_attempt(
+            vec![
+                ContentBlock::thinking("Planning the answer."),
+                ContentBlock::text("Partial answer"),
+            ],
+            "Service Unavailable\x1b[31m",
+        )]);
+        let rows = trimmed(&mut transcript, 80);
+        assert_eq!(
+            rows,
+            [
+                "",
+                " Planning the answer.",
+                "",
+                " Partial answer",
+                "",
+                " Error: Service Unavailable",
+            ]
+        );
+        let lines = transcript.rows(80);
+        let error = lines.last().unwrap();
+        assert!(
+            error
+                .spans
+                .iter()
+                .any(|span| span.content == "Error: Service Unavailable"
+                    && span.style.fg == Some(Color::Rgb(204, 102, 102))),
+            "{error:?}"
+        );
+        // Like an accepted reply without tool calls, the failure is a prompt stop.
+        assert_eq!(transcript.prompt_rows(), [0]);
+
+        // A request that failed before any output shows only the error, and
+        // an empty diagnostic reads as the fallback.
+        transcript.replace(&[failed_attempt(Vec::new(), "")]);
+        assert_eq!(trimmed(&mut transcript, 80), ["", " Error: Unknown error"]);
+    }
+
+    /// A failed attempt as the executor's `persist_partial` saves it: tool
+    /// calls only in `partial_response`, each with its arguments in a blob.
+    fn failed_tool_attempt(text: &str, calls: &[(&str, &str)], message: &str) -> ConversationNode {
+        let calls: Vec<_> = calls
+            .iter()
+            .enumerate()
+            .map(|(index, (id, name))| {
+                let blob = BlobRef {
+                    sha256: "a".repeat(64),
+                    byte_length: 24,
+                    media_type: "text/plain".into(),
+                };
+                serde_json::json!({"index":index,"id":id,"name":name,"arguments_blob":blob})
+            })
+            .collect();
+        let mut node = failed_attempt(vec![ContentBlock::text(text)], message);
+        if let NodePayload::InterruptedAssistant {
+            partial_response,
+            failure: Some(failure),
+            ..
+        } = &mut node.payload
+        {
+            *partial_response = serde_json::json!({"tool_calls":calls,"finish_reason":"None"});
+            failure.cause = Some(quip_types::TransientCause::StreamTruncated);
+        }
+        node
+    }
+
+    #[test]
+    fn failed_attempt_tool_fragments_are_error_boxes_with_the_failure() {
+        let mut transcript = Transcript::new();
+        let error = Style::new().fg(Color::Rgb(204, 102, 102));
+        let error_background = Color::Rgb(60, 30, 30);
+        transcript.set_theme(TranscriptTheme {
+            error,
+            tool_error: Style::new().bg(error_background),
+            ..TranscriptTheme::default()
+        });
+        transcript.replace(&[failed_tool_attempt(
+            "Writing the file.",
+            &[("fragment-1", "write"), ("fragment-2", "read")],
+            "stream ended before [DONE]",
+        )]);
+        let rows = trimmed(&mut transcript, 80);
+        assert_eq!(
+            rows,
+            [
+                "",
+                " Writing the file.",
+                "",
+                "",
+                " write",
+                "",
+                " stream ended before [DONE]",
+                "",
+                "",
+                "",
+                " read",
+                "",
+                " stream ended before [DONE]",
+                "",
+            ]
+        );
+        let lines = transcript.rows(80);
+        for row in [3, 4, 5, 6, 7, 9, 10, 11, 12, 13] {
+            assert_eq!(lines[row].style.bg, Some(error_background), "row {row}");
+        }
+        // A failed write's result is colored as an error.
+        assert!(
+            lines[6]
+                .spans
+                .iter()
+                .any(|span| span.content == "stream ended before [DONE]"
+                    && span.style.fg == error.fg),
+            "{:?}",
+            lines[6]
+        );
+        // A reply with tool calls is not a prompt stop.
+        assert!(transcript.prompt_rows().is_empty());
+
+        // Expanded tool output shows nothing more: the arguments stay saved.
+        transcript.set_visibility(true, true);
+        assert_eq!(trimmed(&mut transcript, 80), rows);
+    }
+
+    #[test]
+    fn failed_attempt_boxes_never_take_a_tool_result() {
+        // A result with the failed call's ID and no accepted call to own it
+        // stays a result of its own; the failed box keeps the failure.
+        let mut result = Message::text(Role::Tool, "orphan output");
+        result.tool_call_id = Some("call_0".into());
+        let mut transcript = Transcript::new();
+        transcript.replace(&[
+            failed_tool_attempt("Reading.", &[("call_0", "read")], "Service Unavailable"),
+            node(NodePayload::Message(result)),
+        ]);
+        transcript.set_visibility(true, true);
+        let rows = trimmed(&mut transcript, 80);
+        let failed = rows
+            .iter()
+            .position(|row| row == " read")
+            .expect("failed call box");
+        assert_eq!(rows[failed + 2], " Service Unavailable", "{rows:#?}");
+        let result = rows
+            .iter()
+            .position(|row| row == " Tool result call_0")
+            .expect("the result renders on its own");
+        assert!(result > failed);
+        assert_eq!(rows[result + 2], " orphan output", "{rows:#?}");
+        assert_eq!(
+            rows.iter()
+                .filter(|row| row.contains("orphan output"))
+                .count(),
+            1
+        );
+    }
+
     #[test]
     fn coordinated_mail_renders_as_agent_activity_with_typed_provenance() {
         let recipient = SessionId::new();
@@ -3142,7 +3453,7 @@ mod tests {
                 state: None,
             }
         };
-        // With `mail` off, as in the Pi preset, each message is its card.
+        // With `mail` off, as in the full preset, each message is its card.
         let mut transcript = Transcript::new();
         transcript.set_collapse(Collapse::none());
         transcript.append(&node(NodePayload::AgentMail {
@@ -3206,7 +3517,7 @@ mod tests {
     }
 
     #[test]
-    fn tool_result_images_show_pi_fallback_text_and_gain_their_dimensions_once_read() {
+    fn tool_result_images_show_fallback_text_and_gain_their_dimensions_once_read() {
         let png = image('a', "image/png");
         let jpeg = image('c', "image/jpeg");
         let mut user = Message::text(Role::User, "describe this");
@@ -3242,7 +3553,7 @@ mod tests {
         transcript.replace(&nodes);
         transcript.set_visibility(true, true);
         let before = lines(&mut transcript, 160);
-        // User messages keep Quip's marker; Pi shows only their text.
+        // User messages keep Quip's marker, where upstream shows only their text.
         assert!(
             before.contains(&format!(
                 "[Image: image/png, 120 bytes, blob {}]",
@@ -3288,7 +3599,7 @@ mod tests {
     }
 
     #[test]
-    fn tool_result_images_follow_all_of_the_result_text_as_in_pi() {
+    fn tool_result_images_follow_all_of_the_result_text() {
         let first = image('a', "image/png");
         let second = image('b', "image/gif");
         let nodes = [
@@ -3412,7 +3723,7 @@ mod tests {
         assert!(shown.contains("[Image: [image/webp]]"), "{shown}");
     }
 
-    /// Mail from `from` to `to`, named in a format 2 envelope.
+    /// Mail from `from` to `to`, named in a mail envelope.
     fn named_mail(
         (from, from_name): (SessionId, &str),
         to: SessionId,
@@ -3852,7 +4163,7 @@ mod tests {
     }
 
     #[test]
-    fn items_are_clickable_where_pi_draws_them() {
+    fn items_are_clickable_where_they_are_drawn() {
         let (mut transcript, nodes) = clickable();
         let rows: Vec<String> = transcript
             .rows(80)
@@ -3889,7 +4200,7 @@ mod tests {
         assert!(rows[read.rows.end].trim().is_empty());
         assert_eq!(card.item, Item::Card(nodes[2].id));
         assert!(card.inner && text(card).contains("[compaction]"));
-        // The unsettled bash call is not clickable, as in Pi.
+        // The unsettled bash call is not clickable.
         assert!(rows.iter().any(|row| row.contains("$ make")));
         // Padding columns of a box are not part of it; a thinking run's are.
         assert!(!transcript.click(read.rows.start, 0, 80));
@@ -4051,9 +4362,9 @@ mod tests {
     }
 
     #[test]
-    fn notices_and_labels_draw_with_pi_theme_tokens() {
+    fn notices_and_labels_draw_with_theme_tokens() {
         use crate::palette::{self, ActiveStyles, fixtures, role};
-        // Each row Quip once drew in a fixed color uses the token of its Pi counterpart, both
+        // Each row Quip once drew in a fixed color uses the token of its upstream counterpart, both
         // with the ANSI fallback and with colors solved from the terminal's reports.
         let check = || {
             let bold = |name| role(name).add_modifier(Modifier::BOLD);
@@ -4101,7 +4412,7 @@ mod tests {
             };
             // Card rows carry only the card's background. Labels are bold customMessageLabel,
             // never faint card text, and Markdown headings, code and quotes keep their own
-            // styles, as in Pi's Box with a Markdown default text color.
+            // styles, as in the upstream Box with a Markdown default text color.
             let card = |style: Style| role("customMessageBg").patch(style);
             let text = role("customMessageText");
             assert_eq!(cell("[skill]"), card(bold("customMessageLabel")));
@@ -4128,7 +4439,7 @@ mod tests {
                 card(role("mdQuote").add_modifier(Modifier::ITALIC))
             );
             assert_eq!(cell("[hello]"), card(bold("customMessageLabel")));
-            // A panel's title is bold card text, as Pi draws a `**title**` in a card.
+            // A panel's title is bold card text, as upstream draws a `**title**` in a card.
             assert_eq!(cell("Greeting"), card(text.add_modifier(Modifier::BOLD)));
             assert_eq!(cell("panel line"), card(text));
             assert_eq!(cell("[Preview truncated"), role("text").patch(role("dim")));
@@ -4153,7 +4464,7 @@ mod tests {
             assert!(matches!(role("text").fg, Some(Color::Rgb(..))));
             check();
         });
-        // Pi's themes share colors between some tokens; a theme with one color per token tells
+        // The upstream themes share colors between some tokens; a theme with one color per token tells
         // custom labels from the accent and dim text from muted text.
         palette::with_styles(fixtures::distinct(), || {
             assert_ne!(role("customMessageLabel"), role("accent"));

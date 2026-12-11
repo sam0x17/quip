@@ -2,67 +2,47 @@
 //! compaction removes.
 //!
 //! Without a count they are estimated ([`FixedContextCosts::from_system`]).
-//! Where the engine counts tokens, the executor counts them only when the
-//! estimate matters: before it plans a compaction, and before it refuses a
-//! chat whose estimate leaves no room for a summary. Each count is kept for
-//! the daemon's lifetime, keyed by everything the count depends on, so a
-//! fixed prompt is counted once, never once per request.
+//! Where the engine counts tokens, they are counted only when the estimate
+//! matters: before a request whose estimate is above
+//! [`MEASURED_SYSTEM_TOKENS`](crate::compaction::MEASURED_SYSTEM_TOKENS),
+//! before the executor or `/compact` plans a compaction, and before the
+//! executor refuses a chat whose estimate leaves no room for a summary. Each
+//! count is kept in the daemon's [`SystemTokenCache`], keyed by everything
+//! the count depends on, so a fixed prompt is counted once, never once per
+//! request. A failed count is not sent again for
+//! [`SYSTEM_COUNT_RETRY_AFTER`](crate::compaction::SYSTEM_COUNT_RETRY_AFTER);
+//! the requests meanwhile charge the estimate.
 //!
 //! Only a local engine counts here. A model a Claude or Codex endpoint serves
 //! keeps its own estimate, from its route's estimator (EP §5.5).
 
 use super::{browser::is_browser_tool, *};
+use crate::compaction::{ConfiguredPrompt, SYSTEM_COUNT_USER_MESSAGE, SystemKey};
 use crate::context::SystemState;
 use quip_models::{RequestMessage, UserContent};
-use sha2::{Digest, Sha256};
-use std::sync::{Mutex, PoisonError};
-
-/// The engine's counts of fixed prompts, shared by the runs of one daemon.
-#[derive(Clone, Debug, Default)]
-pub struct FixedPromptCounts(Arc<Mutex<HashMap<[u8; 32], u64>>>);
-
-impl FixedPromptCounts {
-    /// Distinct fixed prompts kept at once. Past it the cache starts over.
-    const LIMIT: usize = 256;
-
-    pub(super) fn get(&self, prompt: &FixedPrompt) -> Option<u64> {
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&prompt.key)
-            .copied()
-    }
-
-    fn insert(&self, prompt: &FixedPrompt, tokens: u64) {
-        let mut counts = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        if counts.len() >= Self::LIMIT && !counts.contains_key(&prompt.key) {
-            counts.clear();
-        }
-        counts.insert(prompt.key, tokens);
-    }
-}
+use std::time::Instant;
 
 /// What the engine counts for a projection's fixed costs: the system prompt
-/// and tools as its next request sends them, beside a one-space user message.
+/// and tools as its next request sends them, beside the one-space user
+/// message [`SYSTEM_COUNT_USER_MESSAGE`].
 pub(super) struct FixedPrompt {
     request: CompletionRequest,
-    key: [u8; 32],
+    key: SystemKey,
+    configured: ConfiguredPrompt,
 }
 
 impl FixedPrompt {
+    /// `model` is the chat model the request serves. It keys the count with
+    /// the prompt, the tools, the provider's protocol and the request's
+    /// reasoning level and output limit.
     pub(super) fn new(
         provider: &ModelProvider,
+        model: &str,
         system: &SystemState,
         options: &RequestOptions,
     ) -> Self {
         // As `bridge::prepare_request` renders the system message.
         let prompt = system.render_prompt();
-        let mut digest = Sha256::new();
-        let mut field = |bytes: &[u8]| {
-            digest.update((bytes.len() as u64).to_le_bytes());
-            digest.update(bytes);
-        };
-        field(provider.model().as_bytes());
         let protocol = match provider {
             ModelProvider::OpenAiChat(provider) => format!("{:?}", provider.profile().protocol),
             // Never counted (see `count_fixed`); the key only has to differ
@@ -70,16 +50,12 @@ impl FixedPrompt {
             ModelProvider::Anthropic(_) => "anthropic".into(),
             ModelProvider::Responses(_) => "responses".into(),
         };
-        field(protocol.as_bytes());
-        field(format!("{:?}", options.reasoning).as_bytes());
-        field(&options.max_output_tokens.unwrap_or(0).to_le_bytes());
-        field(prompt.as_bytes());
-        for tool in &system.tools {
-            field(tool.name.as_bytes());
-            field(tool.description.as_bytes());
-            field(tool.parameters.to_string().as_bytes());
-        }
-        let key = digest.finalize().into();
+        let settings = format!(
+            "{protocol}\n{:?}\n{}",
+            options.reasoning,
+            options.max_output_tokens.unwrap_or(0)
+        );
+        let key = SystemKey::with_settings(model, system, &settings);
         let mut messages = Vec::with_capacity(2);
         if !prompt.is_empty() {
             messages.push(RequestMessage::system(prompt));
@@ -87,7 +63,7 @@ impl FixedPrompt {
         // A request needs a user message with text; one space is about a
         // token, which only adds to the count.
         messages.push(RequestMessage::User {
-            content: vec![UserContent::Text(" ".into())],
+            content: vec![UserContent::Text(SYSTEM_COUNT_USER_MESSAGE.into())],
         });
         Self {
             request: CompletionRequest {
@@ -98,15 +74,85 @@ impl FixedPrompt {
                 max_output_tokens: options.max_output_tokens,
             },
             key,
+            configured: ConfiguredPrompt::of(system),
         }
+    }
+
+    /// The count `cache` keeps for this prompt.
+    pub(super) fn cached(&self, cache: &SystemTokenCache) -> Option<u64> {
+        cache.get(&self.key)
+    }
+
+    /// Whether counting this prompt can be tried now: the provider counts
+    /// tokens and no count of it failed recently.
+    fn countable(&self, cache: &SystemTokenCache, provider: &ModelProvider) -> bool {
+        provider.supports_token_counting() && !cache.failed_recently(&self.key, Instant::now())
+    }
+
+    /// Count this prompt with `provider` and keep the count in `cache`, or
+    /// remember that counting it failed. The count is a
+    /// [`CountTokens`](perf::Kind::CountTokens) span.
+    async fn count(&self, cache: &SystemTokenCache, provider: &ModelProvider) -> Option<u64> {
+        let counted = perf::timed_with(
+            perf::Kind::CountTokens,
+            || provider.count_tokens(&self.request),
+            |count| count.input_tokens,
+        )
+        .await;
+        match counted {
+            Ok(count) => {
+                cache.insert(self.key.clone(), self.configured, count.input_tokens);
+                Some(count.input_tokens)
+            }
+            Err(_) => {
+                cache.insert_failure(self.key.clone(), Instant::now());
+                None
+            }
+        }
+    }
+}
+
+/// What counting a request's system prompt and tools needs outside a turn,
+/// such as for a manual compaction.
+#[derive(Clone, Copy)]
+pub struct SystemCount<'a> {
+    pub cache: &'a SystemTokenCache,
+    pub provider: &'a ModelProvider,
+    /// The chat model of the request, which keys the count.
+    pub model: &'a str,
+    /// The request's options, so the count uses its reasoning level and
+    /// output limit.
+    pub options: &'a RequestOptions,
+}
+
+/// Replace the estimated system prompt and tool schemas in `costs` with the
+/// engine's count before a compaction outside a turn, such as `/compact`,
+/// as a turn counts them before it compacts: the cached count when there is
+/// one, otherwise a new count where the provider counts tokens and no count
+/// of this prompt failed recently. A failed count keeps the estimate.
+pub async fn measure_system_costs(
+    costs: &mut ContextCosts,
+    system: &SystemState,
+    count: SystemCount<'_>,
+) {
+    let prompt = FixedPrompt::new(count.provider, count.model, system, count.options);
+    let counted = match prompt.cached(count.cache) {
+        Some(tokens) => Some(tokens),
+        None if prompt.countable(count.cache, count.provider) => {
+            prompt.count(count.cache, count.provider).await
+        }
+        None => None,
+    };
+    if let Some(tokens) = counted {
+        costs.count_system(tokens);
     }
 }
 
 /// How counting a fixed prompt ended.
 pub(super) enum FixedCount {
     Counted(u64),
-    /// The engine does not count tokens, or this count failed. The estimate
-    /// stays, so a failed count never fails the turn.
+    /// The engine does not count tokens, or this count failed now or
+    /// recently. The estimate stays, so a failed count never fails the turn.
     Unavailable,
     Cancelled,
     Revoked,
@@ -123,29 +169,19 @@ impl Executor {
         prompt: &FixedPrompt,
         (cancellation, revoked): (&Cancellation, Option<&Cancellation>),
     ) -> FixedCount {
-        if let Some(tokens) = self.fixed_counts.get(prompt) {
+        if let Some(tokens) = prompt.cached(&self.system_tokens) {
             return FixedCount::Counted(tokens);
         }
-        if !provider.supports_token_counting() {
+        if !prompt.countable(&self.system_tokens, provider) {
             return FixedCount::Unavailable;
         }
         let count = tokio::select! {
             biased;
             _ = cancellation.cancelled() => return FixedCount::Cancelled,
             _ = wait_for_engine_revoke(revoked) => return FixedCount::Revoked,
-            count = perf::timed_with(
-                perf::Kind::CountTokens,
-                || provider.count_tokens(&prompt.request),
-                |count| count.input_tokens,
-            ) => count,
+            count = prompt.count(&self.system_tokens, provider) => count,
         };
-        match count {
-            Ok(count) => {
-                self.fixed_counts.insert(prompt, count.input_tokens);
-                FixedCount::Counted(count.input_tokens)
-            }
-            Err(_) => FixedCount::Unavailable,
-        }
+        count.map_or(FixedCount::Unavailable, FixedCount::Counted)
     }
 
     /// `reason`, from [`CompactionPolicy::ceiling_shortfall`] or

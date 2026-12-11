@@ -6,14 +6,14 @@ const BASE_SCHEMA_VERSION: u32 = 1;
 // Each entry advances the version once. Keep shipped migrations in this list
 // so a store can open a journal written by any supported older release.
 const MIGRATIONS: &[&str] = &[
-    include_str!("pi_import/schema.sql"),
+    include_str!("legacy_import/schema.sql"),
     include_str!("goals/schema.sql"),
     include_str!("agents/schema.sql"),
     include_str!("ephemeral/schema.sql"),
     include_str!("input_queue.sql"),
     include_str!("user_shell.sql"),
     include_str!("chat_models.sql"),
-    include_str!("pi_import/reconversion.sql"),
+    include_str!("legacy_import/reconversion.sql"),
     include_str!("transfer/schema.sql"),
     include_str!("archive.sql"),
     include_str!("foreign_import/schema.sql"),
@@ -24,14 +24,14 @@ const MIGRATIONS: &[&str] = &[
     include_str!("environment_binding.sql"),
 ];
 pub const SCHEMA_VERSION: u32 = BASE_SCHEMA_VERSION + MIGRATIONS.len() as u32;
-pub(super) const PI_IMPORT_SCHEMA_VERSION: u32 = 2;
+pub(super) const LEGACY_IMPORT_SCHEMA_VERSION: u32 = 2;
 pub(super) const GOAL_SCHEMA_VERSION: u32 = 3;
 pub(super) const AGENT_SCHEMA_VERSION: u32 = 4;
 pub(super) const EPHEMERAL_EFFECT_SCHEMA_VERSION: u32 = 5;
 pub(super) const INPUT_QUEUE_SCHEMA_VERSION: u32 = 6;
 pub(super) const USER_SHELL_SCHEMA_VERSION: u32 = 7;
 pub(super) const CHAT_MODELS_SCHEMA_VERSION: u32 = 8;
-pub(super) const PI_RECONVERSION_SCHEMA_VERSION: u32 = 9;
+pub(super) const LEGACY_RECONVERSION_SCHEMA_VERSION: u32 = 9;
 pub(super) const SESSION_TRANSFER_SCHEMA_VERSION: u32 = 10;
 pub(super) const ARCHIVE_SCHEMA_VERSION: u32 = 11;
 pub(super) const INTERCHANGE_SCHEMA_VERSION: u32 = 12;
@@ -136,22 +136,25 @@ pub(super) fn initialize_with_migrations(
     Ok(())
 }
 
-pub(super) fn activate_pi_import(tx: &Transaction<'_>, path: Option<&Path>) -> Result<()> {
+pub(super) fn activate_legacy_import(tx: &Transaction<'_>, path: Option<&Path>) -> Result<()> {
     apply_steps(
         tx,
         path,
         validate(tx, SCHEMA_VERSION)?,
-        PI_IMPORT_SCHEMA_VERSION,
+        LEGACY_IMPORT_SCHEMA_VERSION,
         MIGRATIONS,
     )
 }
 
-pub(super) fn activate_pi_reconversion(tx: &Transaction<'_>, path: Option<&Path>) -> Result<()> {
+pub(super) fn activate_legacy_reconversion(
+    tx: &Transaction<'_>,
+    path: Option<&Path>,
+) -> Result<()> {
     apply_steps(
         tx,
         path,
         validate(tx, SCHEMA_VERSION)?,
-        PI_RECONVERSION_SCHEMA_VERSION,
+        LEGACY_RECONVERSION_SCHEMA_VERSION,
         MIGRATIONS,
     )
 }
@@ -596,11 +599,11 @@ mod tests {
         std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         let path = directory.path().join("journal.sqlite3");
         let mut connection = Connection::open(&path).unwrap();
-        let released = (PI_RECONVERSION_SCHEMA_VERSION - BASE_SCHEMA_VERSION) as usize;
+        let released = (LEGACY_RECONVERSION_SCHEMA_VERSION - BASE_SCHEMA_VERSION) as usize;
         initialize_with_migrations(&mut connection, Some(&path), &MIGRATIONS[..released]).unwrap();
         assert_eq!(
             version(&connection).unwrap(),
-            PI_RECONVERSION_SCHEMA_VERSION
+            LEGACY_RECONVERSION_SCHEMA_VERSION
         );
         let mut store = Store {
             connection,
@@ -666,10 +669,10 @@ mod tests {
         assert_eq!(saved.len(), 1, "{saved:?}");
         assert!(saved[0].starts_with("journal.sqlite3.pre-v9-"), "{saved:?}");
         assert!(matches!(
-            validate(&store.connection, PI_RECONVERSION_SCHEMA_VERSION),
+            validate(&store.connection, LEGACY_RECONVERSION_SCHEMA_VERSION),
             Err(StoreError::UnsupportedSchema {
                 found: ARCHIVE_SCHEMA_VERSION,
-                supported: PI_RECONVERSION_SCHEMA_VERSION,
+                supported: LEGACY_RECONVERSION_SCHEMA_VERSION,
             })
         ));
 
@@ -1384,7 +1387,7 @@ mod tests {
         std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         let path = directory.path().join("journal.sqlite3");
         let mut connection = Connection::open(&path).unwrap();
-        let released = (PI_RECONVERSION_SCHEMA_VERSION - BASE_SCHEMA_VERSION) as usize;
+        let released = (LEGACY_RECONVERSION_SCHEMA_VERSION - BASE_SCHEMA_VERSION) as usize;
         initialize_with_migrations(&mut connection, Some(&path), &MIGRATIONS[..released]).unwrap();
         let mut store = Store {
             connection,
@@ -1418,7 +1421,7 @@ mod tests {
             assert!(store.execute(&CommandRequest::new(command), 2).is_err());
             assert_eq!(
                 version(&store.connection).unwrap(),
-                PI_RECONVERSION_SCHEMA_VERSION
+                LEGACY_RECONVERSION_SCHEMA_VERSION
             );
         }
         let backups: Vec<_> = std::fs::read_dir(directory.path())

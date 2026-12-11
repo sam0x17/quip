@@ -11,7 +11,7 @@
 use super::*;
 use std::time::Duration;
 
-/// The reason a run pauses when its backoff is cancelled (Pi's `finalError`).
+/// The reason a run pauses when its backoff is cancelled (upstream `finalError`).
 pub const RETRY_CANCELLED_REASON: &str = "Retry cancelled";
 
 /// The reason a run blocks when the journal refuses a retry because a tool of
@@ -19,7 +19,7 @@ pub const RETRY_CANCELLED_REASON: &str = "Retry cancelled";
 const UNSETTLED_TOOL_REASON: &str =
     "a model retry cannot be scheduled while a tool of this run is unsettled";
 
-/// Pi's agent-level `retry.*` settings.
+/// The agent-level `retry.*` settings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RetryPolicy {
     pub enabled: bool,
@@ -32,8 +32,8 @@ pub struct RetryPolicy {
 }
 
 impl RetryPolicy {
-    /// The qwen-pi baseline: two retries, after 2 s and 4 s.
-    pub const QWEN_PI: Self = Self {
+    /// The baseline of the earlier install: two retries, after 2 s and 4 s.
+    pub const BASELINE: Self = Self {
         enabled: true,
         max_retries: 2,
         base_delay_ms: 2_000,
@@ -44,10 +44,10 @@ impl RetryPolicy {
     pub const DISABLED: Self = Self {
         enabled: false,
         max_retries: 0,
-        ..Self::QWEN_PI
+        ..Self::BASELINE
     };
 
-    /// Retries this policy allows for one request (Pi's `maxAttempts`).
+    /// Retries this policy allows for one request (upstream `maxAttempts`).
     pub fn ceiling(&self) -> u32 {
         if self.enabled {
             self.max_retries.min(MAX_MODEL_RETRIES)
@@ -56,7 +56,7 @@ impl RetryPolicy {
         }
     }
 
-    /// Pi's `retryDelayMs`, `min(base * 2^(attempt - 1), max)`, raised to the
+    /// The upstream `retryDelayMs`, `min(base * 2^(attempt - 1), max)`, raised to the
     /// server's `Retry-After` and capped at `max_delay_ms` and the journal's
     /// ten minutes. It saturates instead of overflowing.
     pub fn delay_ms(&self, attempt: u32, retry_after_ms: Option<u64>) -> u64 {
@@ -91,7 +91,9 @@ pub(super) struct RequestRetry {
     pub recovered_capacity: bool,
     /// A generation reported the request over capacity and the compaction it
     /// started failed transiently. The retried request compacts before it is
-    /// sent, so a request known to overflow is not generated again.
+    /// sent, so a request known to overflow is not generated again. With
+    /// automatic compaction off the overflow blocks instead, so this stays
+    /// unset.
     pub compact_first: bool,
     /// A retried request is in flight; its accepted response clears the record.
     pub live: bool,
@@ -149,7 +151,7 @@ pub(super) struct ModelFailure {
 }
 
 impl Executor {
-    /// The live policy, sampled at each failure as Pi reads its settings.
+    /// The live policy, sampled at each failure, as settings are read.
     pub(super) fn sample_retry_policy(&self) -> RetryPolicy {
         self.retry_policy
             .as_ref()
@@ -341,7 +343,7 @@ mod tests {
     fn delays_double_up_to_the_cap_and_honor_retry_after() {
         let policy = RetryPolicy {
             max_retries: 5,
-            ..RetryPolicy::QWEN_PI
+            ..RetryPolicy::BASELINE
         };
         let delays = (1..=5)
             .map(|attempt| policy.delay_ms(attempt, None))
@@ -375,8 +377,11 @@ mod tests {
             Decision::Retry { delay_ms, .. } => delay_ms,
             Decision::Final { .. } => panic!("an overloaded failure is retried"),
         };
-        assert_eq!(delay(RetryPolicy::QWEN_PI, &overloaded(None)), 5_000);
-        assert_eq!(delay(RetryPolicy::QWEN_PI, &overloaded(Some(7_000))), 7_000);
+        assert_eq!(delay(RetryPolicy::BASELINE, &overloaded(None)), 5_000);
+        assert_eq!(
+            delay(RetryPolicy::BASELINE, &overloaded(Some(7_000))),
+            7_000
+        );
         let later = RequestRetry {
             attempt: 3,
             ..RequestRetry::default()
@@ -384,7 +389,7 @@ mod tests {
         let generous = RetryPolicy {
             max_retries: 5,
             max_delay_ms: 60_000,
-            ..RetryPolicy::QWEN_PI
+            ..RetryPolicy::BASELINE
         };
         assert_eq!(
             decide(generous, &later, &overloaded(None)),
@@ -397,7 +402,7 @@ mod tests {
         );
         let tight = RetryPolicy {
             max_delay_ms: 3_000,
-            ..RetryPolicy::QWEN_PI
+            ..RetryPolicy::BASELINE
         };
         assert_eq!(
             delay(tight, &overloaded(None)),
@@ -405,7 +410,7 @@ mod tests {
             "capped by the policy"
         );
         assert_eq!(
-            delay(RetryPolicy::QWEN_PI, &transient(None)),
+            delay(RetryPolicy::BASELINE, &transient(None)),
             2_000,
             "other causes keep the schedule"
         );
@@ -415,13 +420,13 @@ mod tests {
     fn a_retry_after_beyond_the_maximum_delay_fails_at_once() {
         let first = RequestRetry::default();
         assert_eq!(
-            decide(RetryPolicy::QWEN_PI, &first, &transient(Some(30_000))),
+            decide(RetryPolicy::BASELINE, &first, &transient(Some(30_000))),
             Decision::Final {
-                max_attempts: RetryPolicy::QWEN_PI.ceiling()
+                max_attempts: RetryPolicy::BASELINE.ceiling()
             }
         );
         assert!(matches!(
-            decide(RetryPolicy::QWEN_PI, &first, &transient(Some(10_000))),
+            decide(RetryPolicy::BASELINE, &first, &transient(Some(10_000))),
             Decision::Retry {
                 delay_ms: 10_000,
                 ..
@@ -433,7 +438,7 @@ mod tests {
     fn decisions_follow_the_sampled_ceiling() {
         let first = RequestRetry::default();
         assert_eq!(
-            decide(RetryPolicy::QWEN_PI, &first, &transient(None)),
+            decide(RetryPolicy::BASELINE, &first, &transient(None)),
             Decision::Retry {
                 attempt: 1,
                 max_attempts: 2,
@@ -445,7 +450,7 @@ mod tests {
             ..RequestRetry::default()
         };
         assert_eq!(
-            decide(RetryPolicy::QWEN_PI, &second, &transient(Some(5_000))),
+            decide(RetryPolicy::BASELINE, &second, &transient(Some(5_000))),
             Decision::Retry {
                 attempt: 2,
                 max_attempts: 2,
@@ -457,7 +462,7 @@ mod tests {
             ..RequestRetry::default()
         };
         assert_eq!(
-            decide(RetryPolicy::QWEN_PI, &at_ceiling, &transient(None)),
+            decide(RetryPolicy::BASELINE, &at_ceiling, &transient(None)),
             Decision::Final { max_attempts: 2 }
         );
         assert_eq!(
@@ -466,7 +471,7 @@ mod tests {
         );
         let switched_off = RetryPolicy {
             enabled: false,
-            ..RetryPolicy::QWEN_PI
+            ..RetryPolicy::BASELINE
         };
         assert_eq!(
             decide(switched_off, &first, &transient(None)),
@@ -474,7 +479,7 @@ mod tests {
         );
         let zero = RetryPolicy {
             max_retries: 0,
-            ..RetryPolicy::QWEN_PI
+            ..RetryPolicy::BASELINE
         };
         assert_eq!(
             decide(zero, &first, &transient(None)),
@@ -482,12 +487,12 @@ mod tests {
         );
         let lasting = ModelError::new(ErrorKind::Authentication, "unauthorized");
         assert_eq!(
-            decide(RetryPolicy::QWEN_PI, &first, &lasting),
+            decide(RetryPolicy::BASELINE, &first, &lasting),
             Decision::Final { max_attempts: 2 }
         );
         let excessive = RetryPolicy {
             max_retries: 50,
-            ..RetryPolicy::QWEN_PI
+            ..RetryPolicy::BASELINE
         };
         assert_eq!(excessive.ceiling(), MAX_MODEL_RETRIES);
         let exhausted = RequestRetry {

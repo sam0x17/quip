@@ -152,10 +152,10 @@ fn summary_source(
             "finish the unfinished turn before summarizing a branch".into(),
         ));
     }
-    pi_import::require_executable(c, &chat, &active)?;
+    legacy_import::require_executable(c, &chat, &active)?;
     commands::unused(c, "branches", &request.branch_id.to_string())?;
     commands::unused(c, "nodes", &request.summary_node_id.to_string())?;
-    pi_import::require_editable(
+    legacy_import::require_editable(
         c,
         &Branch {
             id: request.branch_id,

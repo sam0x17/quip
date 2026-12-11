@@ -46,6 +46,7 @@ fn costs(estimator: &ExternalEstimator, projection: &NativeProjection) -> Contex
     ContextCosts {
         fixed: estimator.fixed_costs(&projection.system),
         message_images: Vec::new(),
+        system_counted: false,
     }
 }
 

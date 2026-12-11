@@ -251,6 +251,16 @@ impl EnvironmentStore {
             version: 1,
             variables: encode_variables(variables)?,
         };
+        // Encoded whole, then written at once: the encoder writes each byte
+        // of a value as its own number, so writing straight to the file made
+        // a system call for every few characters, and a few kilobytes of
+        // environment took seconds on a busy machine.
+        let encoded = serde_json::to_vec(&snapshot)?;
+        if encoded.len() as u64 > MAX_FILE_BYTES {
+            return Err(RuntimeError::State(
+                "encoded environment snapshot is too large".into(),
+            ));
+        }
         let id = EnvironmentId::new();
         let target = self.directory.join(format!("{id}.json"));
         let temporary = self.directory.join(format!("{id}.tmp"));
@@ -260,13 +270,7 @@ impl EnvironmentStore {
                 .write(true)
                 .mode(0o600)
                 .open(&temporary)?;
-            serde_json::to_writer(&mut file, &snapshot)?;
-            file.flush()?;
-            if file.metadata()?.len() > MAX_FILE_BYTES {
-                return Err(RuntimeError::State(
-                    "encoded environment snapshot is too large".into(),
-                ));
-            }
+            file.write_all(&encoded)?;
             file.sync_all()?;
             fs::rename(&temporary, &target)?;
             File::open(&self.directory)?.sync_all()?;

@@ -20,7 +20,7 @@ use quip_tools::{
         SkillSettings, SkillSource,
     },
 };
-use quip_types::*;
+use quip_types::{compat, *};
 use std::{
     ffi::{OsStr, OsString},
     path::{Path, PathBuf},
@@ -432,7 +432,7 @@ fn load(
                 .collect()
         })
         .unwrap_or_default();
-    ProjectResources::load(cwd, &paths.config, roots.pi.as_deref(), &extra)
+    ProjectResources::load(cwd, &paths.config, roots.agent.as_deref(), &extra)
         .map_err(|e| e.to_string())
 }
 
@@ -681,9 +681,9 @@ fn one_line(description: &str) -> String {
 }
 
 pub(crate) struct ResourceRoots {
-    /// The legacy agent directory, which may be relative to the chat's
+    /// The compatible agent directory, which may be relative to the chat's
     /// working directory.
-    pi: Option<PathBuf>,
+    agent: Option<PathBuf>,
     home: Option<PathBuf>,
 }
 
@@ -697,17 +697,22 @@ impl ResourceRoots {
                 .filter(|v| !v.is_empty())
         };
         let home = get("HOME").map(PathBuf::from);
-        let mut roots = Self { pi: None, home };
-        roots.pi = get("PI_CODING_AGENT_DIR")
+        let mut roots = Self { agent: None, home };
+        roots.agent = get(compat::AGENT_DIR_VAR)
             .map(|path| roots.expand(Path::new(path)))
-            .or_else(|| roots.home.as_ref().map(|home| home.join(".pi/agent")));
+            .or_else(|| {
+                roots
+                    .home
+                    .as_ref()
+                    .map(|home| home.join(compat::HOME_AGENT_DIR))
+            });
         roots
     }
 
-    /// The legacy agent directory for a chat in `cwd`, as instruction
+    /// The compatible agent directory for a chat in `cwd`, as instruction
     /// discovery resolves it.
     fn compat_agent(&self, cwd: &Path) -> Option<PathBuf> {
-        self.pi.as_ref().map(|directory| cwd.join(directory))
+        self.agent.as_ref().map(|directory| cwd.join(directory))
     }
 
     fn expand(&self, path: &Path) -> PathBuf {
@@ -720,12 +725,17 @@ impl ResourceRoots {
         }
     }
 
-    pub fn instructions(&self, cwd: &Path, config: &Path) -> Result<String, String> {
-        ProjectResources::load_instructions(cwd, config, self.pi.as_deref())
-            .map(|resources| resources.instruction_prompt())
+    /// The system prompt files and project instructions for one execution.
+    pub fn prompt_resources(&self, cwd: &Path, config: &Path) -> Result<ProjectResources, String> {
+        ProjectResources::load_instructions(cwd, config, self.agent.as_deref())
             .map_err(|e| e.to_string())
     }
 }
+
+// A `SYSTEM.md` or `APPEND_SYSTEM.md` may be as long as the custom prompt in settings.
+const _: () = assert!(
+    quip_tools::resources::MAX_SYSTEM_FILE_BYTES == crate::settings::MAX_SYSTEM_PROMPT_BYTES
+);
 
 #[cfg(test)]
 mod tests {

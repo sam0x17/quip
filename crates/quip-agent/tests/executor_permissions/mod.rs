@@ -721,6 +721,7 @@ impl InferenceRouter for SmallContext {
                 gate: None,
                 reasoning: None,
                 context_tokens: Some(65_536),
+                model: None,
                 policy: None,
                 larger_policies: Vec::new(),
                 revoked: Cancellation::new(),

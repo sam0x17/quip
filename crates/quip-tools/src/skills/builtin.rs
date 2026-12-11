@@ -184,12 +184,12 @@ mod tests {
         })
     }
 
-    /// The Agent Skills constraints Pi applies: a lowercase-and-hyphen name
+    /// The Agent Skills constraints upstream applies: a lowercase-and-hyphen name
     /// of at most 64 characters matching the directory, a description of at
     /// most 1,024 characters, optional `license`, `compatibility` (at most
     /// 500) and string-to-string `metadata`, and no `allowed-tools`.
     #[test]
-    fn built_in_frontmatter_keeps_to_the_agent_skills_fields_pi_accepts() {
+    fn built_in_frontmatter_keeps_to_the_agent_skills_fields_upstream_accepts() {
         for skill in BUILTIN_SKILLS {
             let (mapping, body) = frontmatter(skill.markdown);
             for key in mapping.keys() {

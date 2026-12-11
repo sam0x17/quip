@@ -1,6 +1,6 @@
-//! Pi 1.8's debug log (`handleDebugCommand` in `interactive-mode.js`): the rendered screen with
+//! Upstream 1.8's debug log (`handleDebugCommand` in `interactive-mode.js`): the rendered screen with
 //! each row's visible width, then the loaded messages as JSON lines. Quip adds a section of client
-//! state. The exact submitted text `/debug` and Shift+Ctrl+D write it, as in Pi.
+//! state. The exact submitted text `/debug` and Shift+Ctrl+D write it, as upstream does.
 
 use super::{App, Screen};
 use crate::{
@@ -20,7 +20,7 @@ use std::{
 };
 use time::OffsetDateTime;
 
-/// The log's name in `<state>/logs`. Pi writes `pi-debug.log` in its agent directory.
+/// The log's name in `<state>/logs`. Upstream writes its debug log in its agent directory.
 const FILE_NAME: &str = "quip-debug.log";
 /// The status a failed write leaves, before the error.
 const FAILED: &str = "Debug log failed: ";
@@ -33,17 +33,17 @@ const MAX_LOG_BYTES: usize = 64 * 1024 * 1024;
 /// What an ephemeral chat's rows and messages are replaced by.
 const OMITTED: &str = "<omitted: ephemeral chat>";
 
-/// pi-tui's global debug key. Pi hardcodes it rather than binding it as an action.
+/// The upstream TUI's global debug key. Upstream hardcodes it rather than binding it as an action.
 static KEY: LazyLock<KeyId> =
-    LazyLock::new(|| KeyId::parse("shift+ctrl+d").expect("Pi's debug key follows its grammar"));
+    LazyLock::new(|| KeyId::parse("shift+ctrl+d").expect("the debug key follows the key grammar"));
 
 /// Whether a key press is Shift+Ctrl+D. Only terminals that report Shift with Ctrl can send it;
-/// elsewhere it arrives as Ctrl+D, as in Pi.
+/// elsewhere it arrives as Ctrl+D, as upstream does.
 pub(super) fn is_key(event: &KeyEvent, platform: &Platform) -> bool {
     KEY.matches(event, platform)
 }
 
-/// Whether a submitted draft is `/debug`: Pi compares the text trimmed of JavaScript whitespace,
+/// Whether a submitted draft is `/debug`: upstream compares the text trimmed of JavaScript whitespace,
 /// so `/debug` with arguments stays ordinary input, such as a template named `debug`.
 pub(super) fn is_command(text: &str) -> bool {
     text.trim_matches(|ch: char| (ch.is_whitespace() && ch != '\u{0085}') || ch == '\u{feff}')
@@ -69,7 +69,7 @@ struct Report<'a> {
     client: Client,
 }
 
-/// Quip's client state, which follows Pi's sections.
+/// Quip's client state, which follows the upstream sections.
 struct Client {
     fullscreen: bool,
     term: Option<String>,
@@ -82,7 +82,7 @@ struct Client {
     scroll: usize,
 }
 
-/// Write the log: Pi's three parts byte for byte, then Quip's client state. The file ends with a
+/// Write the log: the upstream three parts byte for byte, then Quip's client state. The file ends with a
 /// newline.
 fn write(out: &mut impl Write, report: &Report<'_>) -> io::Result<()> {
     write_limited(out, report, MAX_LOG_BYTES)
@@ -102,7 +102,7 @@ fn write_limited(out: &mut impl Write, report: &Report<'_>, limit: usize) -> io:
     let private_rows = report.ephemeral || report.lists_ephemeral;
     for (index, line) in report.lines.iter().enumerate() {
         // Rows are recorded as drawn, cut at the terminal's width, so none is wider than the
-        // terminal, as Pi's rows never are.
+        // terminal, as the upstream rows never are.
         let (text, columns) = line_to_ansi(line, width);
         let text: &str = if private_rows { OMITTED } else { &text };
         writeln!(out, "[{index}] (w={columns}) {}", json(text))?;
@@ -189,7 +189,7 @@ fn save(state: &Path, report: &Report<'_>) -> io::Result<PathBuf> {
 }
 
 impl App {
-    /// Pi's `handleDebugCommand`: record the screen as it is now, then add the notice. A failure
+    /// The upstream `handleDebugCommand`: record the screen as it is now, then add the notice. A failure
     /// shows in the status line and adds nothing.
     pub(super) fn write_debug_log(&mut self) {
         let Some(state) = self.paths.as_ref().map(|paths| paths.state.clone()) else {

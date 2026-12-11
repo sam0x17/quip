@@ -603,7 +603,7 @@ fn images_become_placeholders_and_thinking_is_dropped() {
 fn notes_become_user_messages_and_a_model_is_written_only_when_named() {
     let mut chat = small_chat();
     chat.push(NodePayload::CustomMessage {
-        kind: "pi.note".into(),
+        kind: "other.note".into(),
         content: vec![ContentBlock::text("Remember the staging server.")],
         display: true,
     });
@@ -652,7 +652,7 @@ fn notes_become_user_messages_and_a_model_is_written_only_when_named() {
 fn requests_in_a_row_are_one_codex_turn_as_they_are_one_claude_message() {
     let mut chat = small_chat();
     chat.push(NodePayload::CustomMessage {
-        kind: "pi.note".into(),
+        kind: "other.note".into(),
         content: vec![ContentBlock::text("Remember the staging server.")],
         display: true,
     });
@@ -1088,7 +1088,7 @@ fn an_earlier_unanswered_call_is_kept_when_anything_else_follows_it() {
     let mut noted = small_chat();
     unanswered(&mut noted, "call_noted");
     noted.push(NodePayload::CustomMessage {
-        kind: "pi.note".into(),
+        kind: "other.note".into(),
         content: vec![ContentBlock::text("Remember the staging server.")],
         display: true,
     });

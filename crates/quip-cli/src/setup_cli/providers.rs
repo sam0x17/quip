@@ -370,8 +370,8 @@ mod tests {
     }
 
     /// A HOME whose `bin` holds the fake `claude` and `codex`, logging each
-    /// run to `fake-cli.log`. `None` outside a Git checkout without the
-    /// repository's shared fixtures, as in a package, which leaves them out.
+    /// run to `fake-cli.log`. `None` outside a Git checkout, such as from a
+    /// package, which has no shared `fixtures/`.
     fn fake_clis(home: &Home) -> Option<Vec<(&'static str, String)>> {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let fixtures = root.join("fixtures");

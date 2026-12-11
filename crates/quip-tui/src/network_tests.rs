@@ -956,12 +956,15 @@ async fn initial_template_with_files_survives_reconnect_and_rejected_expansion()
                         display: DisplayProfile {
                             model: "fixture".into(), thinking: "off".into(), context_tokens: 4_096,
                             automatic_compaction: false,
+                            context_policy: None,
                         },
                         context_limit: 4_096,
                         context_choices: vec![4_096],
                         context_reason: "configured backend limit".into(),
                         context_hint: String::new(),
                         default_thinking: None,
+                        thinking_default: None,
+                        switch_thinking: Default::default(),
                         providers: Vec::new(),
                     }),
                     (ClientAction::GetQueuedInputs { .. }, 5) => ServerResult::QueuedInputs(Vec::new()),
@@ -5473,12 +5476,15 @@ fn launch_chat_models(session_id: SessionId, revision: u64) -> ChatModelState {
             thinking: "high".into(),
             context_tokens: 4_096,
             automatic_compaction: false,
+            context_policy: None,
         },
         context_limit: 4_096,
         context_choices: vec![4_096],
         context_reason: String::new(),
         context_hint: String::new(),
         default_thinking: Some(ReasoningLevel::High),
+        thinking_default: Some("high".into()),
+        switch_thinking: Default::default(),
         providers: Vec::new(),
     }
 }
@@ -5550,7 +5556,7 @@ async fn the_launch_flags_apply_to_the_first_chat_before_it_is_shown_and_only_on
         worker.launch_setup = Some(PreparedSetup {
             models: chat_setup::ModelChoice {
                 model: Some("qwen4-standard".into()),
-                thinking: Some(PiThinkingLevel::Minimal),
+                thinking: Some(ThinkingLevel::Minimal),
             },
             name: None,
         });
@@ -5886,7 +5892,7 @@ async fn image_headers_are_read_one_chunk_each_during_a_pending_command() {
         let sources = vec![
             reference('a', png.len() as u64, "image/png"),
             reference('b', 1_000_000, "image/jpeg"),
-            // Pi reads the header the media type names.
+            // Upstream reads the header the media type names.
             reference('c', png.len() as u64, "image/jpeg"),
             reference('d', 40, "image/png"),
             reference('e', 40, "image/png"),
@@ -6528,7 +6534,7 @@ async fn a_chat_whose_directory_is_gone_asks_at_launch_and_continue_runs_it_in_t
         let session = shown(&updates).expect("the chat is shown");
         assert_eq!(session.cwd, case.gone.cwd);
         assert_eq!(session.effective_cwd(), process);
-        assert!(notices(&updates).is_empty(), "Pi shows no status at launch");
+        assert!(notices(&updates).is_empty(), "no status shows at launch");
         assert!(question_absent(&updates));
 
         // The stored directory is still gone, so the next attach asks again.
@@ -6635,8 +6641,8 @@ async fn a_refused_fork_discards_its_snapshot_and_reports_the_store_text() {
             ),
             (
                 false,
-                "conflict: branch contains unresolved read-only Pi history",
-                "branch contains unresolved read-only Pi history",
+                "conflict: branch contains unresolved read-only imported history",
+                "branch contains unresolved read-only imported history",
             ),
         ] {
             let mut case = directory_case(startup).await;
@@ -7332,7 +7338,7 @@ async fn moving_in_the_tree_of_a_continued_chat_asks_nothing() {
             })
         };
 
-        // /tree navigation shows the same chat again, as Pi's navigateTree,
+        // /tree navigation shows the same chat again, as the upstream navigateTree,
         // which never asks.
         let node = NodeId::new();
         case.worker.pending = Some(Pending {
@@ -7371,7 +7377,7 @@ async fn moving_in_the_tree_of_a_continued_chat_asks_nothing() {
         assert!(applied(&updates, None));
         assert!(case.worker.deferred_tree.is_none());
 
-        // Opening the chat again from /resume asks, as Pi's switchSession.
+        // Opening the chat again from /resume asks, as the upstream switchSession.
         case.ask().await;
     })
     .await
@@ -7388,7 +7394,7 @@ async fn continuing_an_unbound_chat_whose_directory_is_gone_then_asks_for_a_bind
             notices(&updates),
             [format!("Resumed session in {}", case.here)]
         );
-        // After Pi's status, so neither replaces the other.
+        // After the upstream status, so neither replaces the other.
         let notice = updates
             .iter()
             .position(|update| matches!(update, Update::StatusNotice(_)))

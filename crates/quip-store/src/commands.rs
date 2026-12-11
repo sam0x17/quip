@@ -170,7 +170,7 @@ fn apply_with_waiting(
         } => {
             let mut session = writable_session(c, *session_id)?;
             let mut branch = own_branch(c, *session_id, *branch_id)?;
-            pi_import::require_editable(c, &branch)?;
+            legacy_import::require_editable(c, &branch)?;
             revision(branch.context_revision, *expected_revision)?;
             actor(
                 c,
@@ -539,7 +539,7 @@ fn apply_with_waiting(
                 ));
             }
             let branch = own_branch(c, run.session_id, run.branch_id)?;
-            pi_import::require_executable(c, &chat, &branch)?;
+            legacy_import::require_executable(c, &chat, &branch)?;
             if session_has_unknown(c, run.session_id)? {
                 return Err(StoreError::Conflict(
                     "unknown tool outcomes require reconciliation before resume".into(),
@@ -909,7 +909,7 @@ pub(super) fn begin_run(
     let session = writable_session(c, session_id)?;
     agents::require_execution(c, session_id, branch_id)?;
     let branch = own_branch(c, session_id, branch_id)?;
-    let imported = pi_import::require_executable(c, &session, &branch)?;
+    let imported = legacy_import::require_executable(c, &session, &branch)?;
     if imported && !append_user_message {
         // Imported tool calls are history. A run must append its own user
         // turn before the executor can treat a call as pending work.
@@ -948,7 +948,7 @@ pub(super) fn begin_answer_run(
 ) -> Result<Run> {
     let session = writable_session(c, session_id)?;
     let branch = own_branch(c, session_id, branch_id)?;
-    if pi_import::require_executable(c, &session, &branch)? {
+    if legacy_import::require_executable(c, &session, &branch)? {
         return Err(StoreError::Conflict(
             "start imported history with a new user turn".into(),
         ));

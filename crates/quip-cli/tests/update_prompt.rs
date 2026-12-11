@@ -40,6 +40,28 @@ fn next() -> String {
     format!("{}.{}.{}", parts[0], parts[1], parts[2])
 }
 
+/// Writes an executable script through a child `sh`, so this process never
+/// holds it open for writing. A descriptor opened here would be copied into
+/// any process another test thread is starting at that moment, and Linux
+/// refuses to execute a file that is open for writing anywhere ("Text file
+/// busy").
+fn write_executable(path: &Path, script: &str) {
+    use std::io::Write;
+    let mut writer = Command::new("/bin/sh")
+        .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
+        .arg(path)
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    writer
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(script.as_bytes())
+        .unwrap();
+    assert!(writer.wait().unwrap().success());
+}
+
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -200,9 +222,7 @@ printf '%s' '{tracker}' > "$root/.crates2.json""#,
             "#!/bin/sh\nfor argument in \"$@\"; do printf '%s\\n' \"$argument\"; done >> '{log}'\necho --- >> '{log}'\n{action}\n",
             log = log.display()
         );
-        let path = self.fake_bin().join("cargo");
-        fs::write(&path, script).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        write_executable(&self.fake_bin().join("cargo"), &script);
     }
 
     fn proxied(&self) -> Vec<String> {
@@ -519,12 +539,10 @@ fn ctrl_c_during_the_build_or_the_check_cancels_the_update() {
     let fixture = Fixture::new();
     let stalled = fixture.root.path().join("stalled");
     let stall = fixture.root.path().join("stall");
-    fs::write(
+    write_executable(
         &stall,
-        format!("#!/bin/sh\ntouch '{}'\nexec sleep 30\n", stalled.display()),
-    )
-    .unwrap();
-    fs::set_permissions(&stall, fs::Permissions::from_mode(0o755)).unwrap();
+        &format!("#!/bin/sh\ntouch '{}'\nexec sleep 30\n", stalled.display()),
+    );
     let tracker = fs::read(fixture.cargo_root().join(".crates2.json")).unwrap();
     let launcher = fs::read(fixture.cargo_root().join("bin/quip")).unwrap();
     // The build stalls; then the build installs a binary whose --version
@@ -577,17 +595,15 @@ fn update_now_builds_installs_and_continues_on_the_new_binary() {
     // otherwise records its arguments and runs the real client with them.
     let installed = fixture.root.path().join("next-quip");
     let started = fixture.root.path().join("started-with");
-    fs::write(
+    write_executable(
         &installed,
-        format!(
+        &format!(
             "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'quip {next}'; exit 0; fi\nprintf '%s\\n' \"$@\" > '{started}'\nexec '{real}' \"$@\"\n",
             next = next(),
             started = started.display(),
             real = env!("CARGO_BIN_EXE_quip"),
         ),
-    )
-    .unwrap();
-    fs::set_permissions(&installed, fs::Permissions::from_mode(0o755)).unwrap();
+    );
     fixture.fake_cargo(Cargo::Installs(&installed));
     let mut session = Session::start(fixture.command());
     session.wait_for("Skip this version");

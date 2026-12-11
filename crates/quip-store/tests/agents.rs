@@ -118,6 +118,12 @@ impl Fixture {
     }
 }
 
+/// The eight characters Quip's prose shows for an ID: its random end.
+fn short_id(id: impl std::fmt::Display) -> String {
+    let id = id.to_string();
+    id[id.len() - 8..].to_owned()
+}
+
 fn child_request(parent: SessionId) -> AgentRequest {
     AgentRequest {
         id: CommandId::new(),
@@ -288,7 +294,7 @@ fn a_spawned_child_runs_on_its_parents_selected_model() {
                 thinking: Some(ReasoningLevel::Low),
                 context_tokens: Some(32_768),
                 scoped_models: vec![opus.into(), "fixture-qwen".into()],
-                scoped_thinking: [("fixture-qwen".into(), PiThinkingLevel::High)].into(),
+                scoped_thinking: [("fixture-qwen".into(), ThinkingLevel::High)].into(),
                 effort: Some("max".into()),
                 context_by_model: [
                     (opus.into(), 1_000_000),
@@ -2278,7 +2284,15 @@ fn child_wait_is_admitted_while_the_question_is_unread() {
         .register_agent_wait(root_lease, read, &wait, 10)
         .unwrap_err();
     let id = question.context.id;
-    let short: String = id.to_string().chars().take(8).collect();
+    let short = short_id(id);
+    // The question and the child were made within the same minute, so the
+    // first eight characters of their IDs, the time, are the same; the
+    // short ID is the random end of the question's.
+    assert!(
+        !child.id.to_string().contains(&short),
+        "{short} {}",
+        child.id
+    );
     assert!(
         matches!(&error, StoreError::Conflict(text) if *text == format!(
             "Not waiting: answer question {short} from Research child first. Research child is waiting for your answer, so waiting for it to finish would never end. Reply with agent_send {{\"recipient\": \"{}\", \"kind\": \"answer\", \"reply_to\": \"{id}\", \"body\": \"...\"}}.",
@@ -2729,7 +2743,7 @@ fn cycle_notice(
 /// The first cycle notice's text: what the recipient owes, why nothing else
 /// would wake either side, and the call that answers.
 fn first_notice(asker: &str, asker_id: SessionId, question: MailId) -> String {
-    let short: String = question.to_string().chars().take(8).collect();
+    let short = short_id(question);
     format!(
         "Question {short} from {asker} is still unanswered. {asker} is waiting for your answer, and you are waiting for {asker}, so neither of you would run again. Reply with agent_send {{\"recipient\": \"{asker_id}\", \"kind\": \"answer\", \"reply_to\": \"{question}\", \"body\": \"...\"}}."
     )
@@ -3330,7 +3344,7 @@ fn an_answer_wait_on_a_question_that_replies_to_earlier_mail_is_admitted() {
         .store
         .register_agent_wait(lease, refused, &wrong, 9)
         .unwrap_err();
-    let short: String = update.context.id.to_string().chars().take(8).collect();
+    let short = short_id(update.context.id);
     assert!(
         matches!(&error, StoreError::Invalid(text) if *text == format!(
             "Not waiting: {short} is not a question you sent. Your open questions: {}.",

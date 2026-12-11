@@ -297,7 +297,7 @@ async fn the_bash_tool_and_user_shell_commands_see_the_chat_id() {
 }
 
 /// T37: the user's own `!` commands run whatever the agent permissions
-/// allow, as Pi runs them: the user is the one acting. `quip settings
+/// allow: the user is the one acting. `quip settings
 /// permissions` turns the agent's shell off while the daemon runs.
 #[tokio::test(flavor = "multi_thread")]
 async fn user_shell_commands_run_while_the_agent_has_no_shell() {

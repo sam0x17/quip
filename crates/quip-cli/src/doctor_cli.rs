@@ -5,7 +5,7 @@ use quip_runtime::{
     applied_state,
     capacity::{CapacityTarget, grouped},
     engine::omlx::{OmlxError, provision},
-    lifecycle_status,
+    goals_paused_notice, lifecycle_status,
     service::{
         CommandRunner, ManagerState, ServiceError, ServiceManager, ServiceSpec, ServiceStatus,
         SystemCommandRunner,
@@ -151,6 +151,7 @@ pub(crate) async fn run(
         credential_mode,
         live_context,
     );
+    check_goals(&mut report, status.as_ref());
     check_providers(&mut report, paths).await;
     environments::check(&mut report, paths).await;
 
@@ -818,6 +819,26 @@ fn check_applied(
     report.record("applied_settings", status, detail);
 }
 
+/// Goals the running daemon paused when it started, because the settings it
+/// started from do not resume goals after a restart. The count stays for the
+/// daemon's life, so the hint covers only goals that are still paused.
+fn check_goals(report: &mut Report, daemon: Option<&LifecycleStatus>) {
+    let Some(paused) = daemon
+        .map(|daemon| daemon.goals_paused_at_startup)
+        .filter(|paused| *paused > 0)
+    else {
+        return;
+    };
+    report.record(
+        "goals",
+        Status::Notice,
+        format!(
+            "{}. Resume any goal still paused with /goal resume in its chat or quip goal SESSION_ID resume.",
+            goals_paused_notice(paused)
+        ),
+    );
+}
+
 /// Up to four paths, then a count of the rest.
 fn summarize(paths: &[String]) -> String {
     let mut shown = paths.iter().take(4).cloned().collect::<Vec<_>>().join(", ");
@@ -1023,5 +1044,63 @@ mod tests {
             assert_eq!(seen.len(), 1);
             assert_eq!(seen[0][0], "show-user");
         }
+    }
+
+    fn goal_report(paused: u64) -> Vec<(Status, String)> {
+        let daemon = LifecycleStatus {
+            identity: quip_types::DaemonIdentity {
+                instance_id: quip_types::CommandId::new(),
+                pid: 42,
+                state_dir: "/state".into(),
+                config_dir: "/config".into(),
+                executable: "/bin/quip".into(),
+                service_id: None,
+            },
+            generation: 0,
+            admission_open: true,
+            operation: None,
+            settings: None,
+            goals_paused_at_startup: paused,
+        };
+        let mut report = Report {
+            version: "test",
+            os: "linux",
+            architecture: "x86_64",
+            checks: Vec::new(),
+        };
+        check_goals(&mut report, Some(&daemon));
+        check_goals(&mut report, None);
+        report
+            .checks
+            .into_iter()
+            .inspect(|check| assert_eq!(check.name, "goals"))
+            .map(|check| (check.status, check.detail))
+            .collect()
+    }
+
+    #[test]
+    fn doctor_names_the_goals_the_daemon_paused_at_startup() {
+        let resume = " Resume any goal still paused with /goal resume in its chat or quip goal SESSION_ID resume.";
+        let reports = [1, 3].map(goal_report);
+        assert!(
+            reports[0]
+                == [(
+                    Status::Notice,
+                    format!(
+                        "1 goal paused at startup because goals.resume_after_restart is false.{resume}"
+                    )
+                )]
+        );
+        assert!(
+            reports[1]
+                == [(
+                    Status::Notice,
+                    format!(
+                        "3 goals paused at startup because goals.resume_after_restart is false.{resume}"
+                    )
+                )]
+        );
+        // A daemon that paused nothing, or none at all, adds no check.
+        assert!(goal_report(0).is_empty());
     }
 }

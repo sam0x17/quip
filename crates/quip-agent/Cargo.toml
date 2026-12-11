@@ -14,14 +14,14 @@ readme = "README.md"
 include = [
     "src/**",
     "tests/**",
-    # Tests that read the repository's shared fixtures/ or load another
-    # crate's test files need the workspace; they run in CI, not from the
-    # package.
+    # Tests that read the repository's shared fixtures/, or share
+    # quip-models' fake providers, need the workspace; they run in CI, not
+    # from the package.
     "!tests/context_projection.rs",
     "!tests/executor.rs",
     "!tests/executor_*/**",
     "!tests/interchange.rs",
-    "!tests/pi_conversion.rs",
+    "!tests/legacy_conversion.rs",
     "Cargo.toml",
     "README.md",
     "LICENSE",

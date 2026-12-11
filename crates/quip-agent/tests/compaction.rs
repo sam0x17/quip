@@ -326,6 +326,453 @@ fn per_chat_ceilings_only_lower_the_configured_window() {
     assert!(mac.with_ceiling(Some(1)).is_err());
 }
 
+fn overrides(reserve: Option<u64>, keep_recent: Option<u64>) -> ContextOverrides {
+    ContextOverrides {
+        automatic: true,
+        reserve,
+        keep_recent,
+    }
+}
+
+fn budgets(policy: CompactionPolicy) -> (u64, Option<ContextClamp>, u64, Option<ContextClamp>) {
+    (
+        policy.reserve_tokens,
+        policy.reserve_clamp,
+        policy.keep_recent_tokens,
+        policy.keep_recent_clamp,
+    )
+}
+
+#[test]
+fn context_overrides_default_to_the_automatic_policy() {
+    let defaults = ContextOverrides::default();
+    assert!(defaults.automatic);
+    assert_eq!((defaults.reserve, defaults.keep_recent), (None, None));
+    let policy = CompactionPolicy::for_capacity_with(1_048_576, 32_768, defaults).unwrap();
+    assert_eq!(policy, CompactionPolicy::mac_qwen());
+    assert_eq!(policy.trigger_tokens(), 983_040);
+    assert_eq!(budgets(policy), (65_536, None, 16_384, None));
+    assert!(policy.automatic());
+    for capacity in [2, 16, 4_096, 32_768, 184_320] {
+        assert_eq!(
+            CompactionPolicy::for_capacity_with(capacity, 32_768, defaults),
+            CompactionPolicy::for_capacity(capacity, 32_768)
+        );
+    }
+    let off = ContextOverrides {
+        automatic: false,
+        ..defaults
+    };
+    let policy = CompactionPolicy::for_capacity_with(1_048_576, 32_768, off).unwrap();
+    assert!(!policy.automatic());
+    assert_eq!(policy.trigger_tokens(), 983_040, "only the switch changes");
+}
+
+#[test]
+fn configured_budgets_are_clamped_to_the_window_and_say_so() {
+    let at = |window, reserve, keep_recent| {
+        CompactionPolicy::for_capacity_with(window, 32_768, overrides(reserve, keep_recent))
+            .unwrap()
+    };
+    let backend = Some(ContextClamp::Backend);
+    // Values inside the bounds apply as configured, smaller or larger than
+    // the automatic ones.
+    let policy = at(1_048_576, Some(32_768), Some(8_000));
+    assert_eq!(budgets(policy), (32_768, None, 8_000, None));
+    assert_eq!(policy.trigger_tokens(), 1_015_808);
+    assert_eq!(
+        budgets(at(1_048_576, Some(131_072), Some(40_000))),
+        (131_072, None, 40_000, None)
+    );
+    // A reserve stays between the output limit and a quarter of the window,
+    // so the trigger never falls below three quarters of it.
+    assert_eq!(budgets(at(1_048_576, Some(1_000), None)).0, 32_768);
+    assert_eq!(at(1_048_576, Some(1_000), None).reserve_clamp, backend);
+    let largest = at(1_048_576, Some(1 << 24), None);
+    assert_eq!(budgets(largest), (262_144, backend, 16_384, None));
+    assert_eq!(largest.trigger_tokens(), 786_432);
+    // A recent tail stays between one token and a sixteenth of the window.
+    assert_eq!(
+        budgets(at(1_048_576, None, Some(1 << 24))),
+        (65_536, None, 65_536, backend)
+    );
+    assert_eq!(
+        budgets(at(1_048_576, None, Some(0))),
+        (65_536, None, 1, backend)
+    );
+    // The default reserve on the 32,768-token llama.cpp profile and at a
+    // 16,384-token chat ceiling still leaves a policy that runs a turn.
+    for (window, reserve, tail) in [(32_768, 8_192, 2_048), (16_384, 4_096, 1_024)] {
+        let policy = at(window, Some(65_536), Some(16_384));
+        assert_eq!(budgets(policy), (reserve, backend, tail, backend));
+        assert!(policy.output_tokens <= policy.reserve_tokens);
+        assert!(policy.summary_retry_output_tokens < policy.trigger_tokens());
+        let history = projection(vec![
+            Message::text(Role::User, "first request"),
+            Message::text(Role::Assistant, "first answer"),
+            Message::text(Role::User, "second request"),
+        ]);
+        assert!(manual(&history, policy).messages_to_summarize().len() >= 2);
+    }
+}
+
+#[test]
+fn overrides_survive_a_lower_ceiling_or_backend_window() {
+    let configured = ContextOverrides {
+        automatic: false,
+        reserve: Some(65_536),
+        keep_recent: Some(16_384),
+    };
+    let mut maximum = CompactionPolicy::for_capacity_with(1_048_576, 32_768, configured).unwrap();
+    maximum.replay_thinking = false;
+    assert_eq!(budgets(maximum), (65_536, None, 16_384, None));
+    assert_eq!(maximum.with_ceiling(Some(4_194_304)).unwrap(), maximum);
+    let backend = Some(ContextClamp::Backend);
+    for (ceiling, reserve, tail) in [
+        (262_144, 65_536, 16_384),
+        (32_768, 8_192, 2_048),
+        (16_384, 4_096, 1_024),
+    ] {
+        let chat = maximum.with_ceiling(Some(ceiling)).unwrap();
+        assert_eq!(chat.overrides, configured);
+        assert!(!chat.automatic());
+        assert!(!chat.replay_thinking);
+        let clamp = (ceiling < 262_144).then_some(ContextClamp::Backend);
+        assert_eq!(budgets(chat), (reserve, clamp, tail, clamp));
+        // Lowering further rebuilds from the configured values, not from the
+        // clamped ones.
+        let again = chat.with_ceiling(Some(16_384)).unwrap();
+        assert_eq!(budgets(again), (4_096, backend, 1_024, backend));
+        assert_eq!(again.overrides, configured);
+    }
+}
+
+#[test]
+fn a_reserve_that_crowds_out_the_system_prompt_gives_way_to_the_automatic_one() {
+    let fixed = |system_prompt| FixedContextCosts {
+        system_prompt,
+        tool_schemas: 10_000,
+        images: 0,
+        other: 0,
+    };
+    let configured =
+        CompactionPolicy::for_capacity_with(1_048_576, 32_768, overrides(Some(262_144), None))
+            .unwrap();
+    assert_eq!(configured.trigger_tokens(), 786_432);
+    // Room below the configured trigger for the fixed costs and a summary:
+    // the configured reserve stays.
+    assert_eq!(configured.with_fixed_costs(fixed(760_000)), configured);
+    // No room below it, but room below the automatic trigger.
+    let fitted = configured.with_fixed_costs(fixed(800_000));
+    assert_eq!(fitted.reserve_tokens, 65_536);
+    assert_eq!(fitted.reserve_clamp, Some(ContextClamp::SystemPrompt));
+    assert_eq!(fitted.trigger_tokens(), 983_040);
+    assert_eq!(fitted.overrides, configured.overrides);
+    assert_eq!(fitted.with_fixed_costs(fixed(800_000)), fitted);
+    // Whether or not the automatic trigger holds them, the request plans as
+    // it would without an override, where the configured trigger cannot
+    // hold the fixed costs at all.
+    let history = projection(vec![
+        Message::text(Role::User, "first request"),
+        Message::text(Role::Assistant, "first answer"),
+        Message::text(Role::User, "second request"),
+    ]);
+    // The trigger a manual compaction plans with, or why it cannot plan.
+    let plan = |policy, fixed| {
+        plan_compaction(
+            &history,
+            41,
+            policy,
+            fixed,
+            LocalEstimator::for_policy(policy),
+            CompactionReason::Manual,
+        )
+        .map(|plan| plan.map(|plan| plan.policy.trigger_tokens()))
+    };
+    for system_prompt in [968_000, 1_000_000] {
+        let costs = fixed(system_prompt);
+        let fitted = configured.with_fixed_costs(costs);
+        assert_eq!(fitted.reserve_tokens, 65_536);
+        assert_eq!(fitted.reserve_clamp, Some(ContextClamp::SystemPrompt));
+        assert_eq!(
+            plan(fitted, costs),
+            plan(CompactionPolicy::mac_qwen(), costs),
+            "{system_prompt}"
+        );
+    }
+    assert_eq!(
+        plan(configured, fixed(968_000)),
+        Err(CompactionError::FixedContextTooLarge)
+    );
+    let fitted = configured.with_fixed_costs(fixed(968_000));
+    assert_eq!(plan(fitted, fixed(968_000)), Ok(Some(983_040)));
+    let fitted = configured.with_fixed_costs(fixed(1_000_000));
+    assert_eq!(
+        plan(fitted, fixed(1_000_000)),
+        Err(CompactionError::FixedContextTooLarge)
+    );
+    // A reserve smaller than the automatic one cannot be helped by it.
+    let small =
+        CompactionPolicy::for_capacity_with(1_048_576, 32_768, overrides(Some(32_768), None))
+            .unwrap();
+    assert_eq!(small.with_fixed_costs(fixed(1_000_000)), small);
+    // Without an override there is nothing to fall back from.
+    let automatic = CompactionPolicy::mac_qwen();
+    assert_eq!(automatic.with_fixed_costs(fixed(980_000)), automatic);
+    // A rebuilt policy starts from the configured reserve again, not from
+    // the automatic one this request fell back to.
+    let rebuilt = fitted.with_ceiling(Some(524_288)).unwrap();
+    assert_eq!(
+        budgets(rebuilt),
+        (131_072, Some(ContextClamp::Backend), 16_384, None)
+    );
+}
+
+#[test]
+fn manual_compaction_plans_with_automatic_compaction_off() {
+    let off = ContextOverrides {
+        automatic: false,
+        ..ContextOverrides::default()
+    };
+    let policy = CompactionPolicy::for_capacity_with(1_048_576, 32_768, off).unwrap();
+    let history = projection(vec![
+        Message::text(Role::User, "first request"),
+        Message::text(Role::Assistant, "first answer"),
+        Message::text(Role::User, "second request"),
+    ]);
+    let plan = manual(&history, policy);
+    assert_eq!(plan.policy, policy);
+    assert!(!plan.messages_to_summarize().is_empty());
+}
+
+#[test]
+fn a_turn_policy_takes_the_saved_context_settings_and_shows_them() {
+    let saved = ContextPreferences {
+        auto_compaction: false,
+        reserve_tokens: Some(1 << 24),
+        keep_recent_tokens: Some(8_000),
+    };
+    let configured = ContextOverrides::from(saved);
+    assert_eq!(
+        configured,
+        ContextOverrides {
+            automatic: false,
+            reserve: Some(1 << 24),
+            keep_recent: Some(8_000),
+        }
+    );
+    assert_eq!(
+        ContextOverrides::from(ContextPreferences::default()),
+        ContextOverrides::default()
+    );
+
+    // A daemon policy lowered by a capacity receipt keeps its window and
+    // thinking replay when a turn applies the settings.
+    let mut daemon = CompactionPolicy::mac_qwen()
+        .with_ceiling(Some(262_144))
+        .unwrap();
+    daemon.replay_thinking = false;
+    let turn = daemon.with_overrides(configured);
+    assert_eq!(
+        turn,
+        CompactionPolicy {
+            replay_thinking: false,
+            ..CompactionPolicy::for_capacity_with(262_144, 32_768, configured).unwrap()
+        }
+    );
+    assert!(!turn.automatic());
+    assert_eq!(turn.with_overrides(configured), turn);
+    assert_eq!(turn.with_overrides(ContextOverrides::default()), daemon);
+
+    assert_eq!(
+        turn.view(),
+        ContextPolicyView {
+            automatic: false,
+            trigger_tokens: 196_608,
+            reserve: ContextBudget {
+                tokens: 65_536,
+                configured: Some(1 << 24),
+                clamp: Some(ContextClamp::Backend),
+            },
+            keep_recent: ContextBudget {
+                tokens: 8_000,
+                configured: Some(8_000),
+                clamp: None,
+            },
+            fixed_tokens: None,
+            fixed_counted: false,
+        }
+    );
+    let automatic = ContextBudget {
+        tokens: 65_536,
+        configured: None,
+        clamp: None,
+    };
+    assert_eq!(
+        CompactionPolicy::mac_qwen().view(),
+        ContextPolicyView {
+            automatic: true,
+            trigger_tokens: 983_040,
+            reserve: automatic,
+            keep_recent: ContextBudget {
+                tokens: 16_384,
+                ..automatic
+            },
+            fixed_tokens: None,
+            fixed_counted: false,
+        }
+    );
+    // A request that falls back to the automatic reserve shows why.
+    let crowded = CompactionPolicy::mac_qwen()
+        .with_overrides(overrides(Some(262_144), None))
+        .with_fixed_costs(FixedContextCosts {
+            system_prompt: 800_000,
+            tool_schemas: 10_000,
+            images: 0,
+            other: 0,
+        });
+    assert_eq!(
+        crowded.view().reserve,
+        ContextBudget {
+            configured: Some(262_144),
+            clamp: Some(ContextClamp::SystemPrompt),
+            ..automatic
+        }
+    );
+}
+
+/// A counted system prompt replaces the estimate of the prompt and the tool
+/// schemas, keeps the image and other costs, and marks the costs counted.
+#[test]
+fn a_counted_system_prompt_replaces_the_estimate_of_the_prompt_and_tools() {
+    let estimated = FixedContextCosts {
+        system_prompt: 1_036_832,
+        tool_schemas: 12_000,
+        images: 300,
+        other: 7,
+    };
+    assert_eq!(estimated.prompt_and_tools(), 1_048_832);
+    let mut costs = ContextCosts::from(estimated);
+    assert!(!costs.system_counted);
+    costs.count_system(262_208);
+    assert!(costs.system_counted);
+    assert_eq!(
+        costs.fixed,
+        FixedContextCosts {
+            system_prompt: 259_208,
+            tool_schemas: 3_000,
+            images: 300,
+            other: 7,
+        }
+    );
+    assert_eq!(costs.fixed.prompt_and_tools(), 262_208);
+    assert_eq!(costs.fixed.total(), 262_515);
+}
+
+/// A context view shows the system prompt and tool schemas it was fitted
+/// to, and whether a tokenizer counted them.
+#[test]
+fn a_context_view_shows_the_fixed_cost_it_was_fitted_to() {
+    let counted = FixedContextCosts {
+        system_prompt: 262_144,
+        images: 300,
+        ..FixedContextCosts::default()
+    };
+    let view = CompactionPolicy::mac_qwen().view_with_fixed(counted, true);
+    assert_eq!(
+        (view.fixed_tokens, view.fixed_counted, view.trigger_tokens),
+        (Some(262_144), true, 983_040)
+    );
+    // The view is of the policy fitted to the costs, as a request fits it.
+    let configured =
+        CompactionPolicy::for_capacity_with(1_048_576, 32_768, overrides(Some(262_144), None))
+            .unwrap();
+    let crowded = FixedContextCosts {
+        system_prompt: 800_000,
+        ..FixedContextCosts::default()
+    };
+    let view = configured.view_with_fixed(crowded, false);
+    assert_eq!(
+        (view.fixed_tokens, view.fixed_counted, view.reserve.clamp),
+        (Some(800_000), false, Some(ContextClamp::SystemPrompt))
+    );
+    assert_eq!(
+        view,
+        ContextPolicyView {
+            fixed_tokens: Some(800_000),
+            ..configured.with_fixed_costs(crowded).view()
+        }
+    );
+}
+
+/// Compaction needs room below the trigger for the fixed costs, an empty
+/// checkpoint and an initial summary. Without it the error says how large
+/// they are, whether they were counted, and what to change.
+#[test]
+fn fixed_costs_must_leave_summary_room_below_the_trigger() {
+    let costs = |system_prompt, system_counted| ContextCosts {
+        fixed: FixedContextCosts {
+            system_prompt,
+            tool_schemas: 10_000,
+            ..FixedContextCosts::default()
+        },
+        message_images: Vec::new(),
+        system_counted,
+    };
+    let policy = CompactionPolicy::mac_qwen();
+    assert_eq!(
+        (policy.trigger_tokens(), policy.summary_room()),
+        (983_040, 4_252)
+    );
+    assert_eq!(policy.check_fixed_fit(&costs(968_788, false)), Ok(()));
+    assert_eq!(
+        policy.check_fixed_fit(&costs(968_789, false)),
+        Err(CompactionError::SystemPromptTooLarge {
+            tokens: 978_789,
+            counted: false,
+            trigger: 983_040,
+        })
+    );
+    assert_eq!(
+        policy
+            .check_fixed_fit(&costs(1_036_832, false))
+            .unwrap_err()
+            .to_string(),
+        "The system prompt and tools take about 1,046,832 tokens (estimated), leaving no room \
+         for a summary below this chat's compaction trigger of 983,040 tokens. Shorten the \
+         custom prompt in /settings, raise the context ceiling in /model, or use a backend \
+         that counts tokens."
+    );
+    // A 32K window compacts above 24,576 tokens and needs the same summary
+    // room.
+    let small = CompactionPolicy::for_capacity(32_768, 32_768).unwrap();
+    assert_eq!(small.summary_room(), 4_252);
+    assert_eq!(small.check_fixed_fit(&costs(10_324, true)), Ok(()));
+    assert_eq!(
+        small
+            .check_fixed_fit(&costs(252_144, true))
+            .unwrap_err()
+            .to_string(),
+        "The system prompt and tools take about 262,144 tokens (counted), leaving no room for \
+         a summary below this chat's compaction trigger of 24,576 tokens. Shorten the custom \
+         prompt in /settings or raise the context ceiling in /model."
+    );
+    // The 32,768-token llama.cpp default has a 1,024-token output limit, so
+    // its initial summary is 1,024 tokens and its fixed costs may take
+    // 24,576 - 1,180 tokens.
+    let llama = CompactionPolicy::for_capacity(32_768, 1_024).unwrap();
+    assert_eq!(
+        (llama.trigger_tokens(), llama.summary_room()),
+        (24_576, 1_180)
+    );
+    assert!(llama.holds_fixed(23_396));
+    assert!(!llama.holds_fixed(23_397));
+    // Image and other fixed costs count too.
+    let mut with_images = costs(10_324, true);
+    with_images.fixed.images = 1;
+    assert!(small.check_fixed_fit(&with_images).is_err());
+}
+
 #[test]
 fn ceiling_shortfalls_name_the_smallest_ceiling_that_holds_fixed_costs() {
     use quip_agent::compaction::{FixedContextCosts, MINIMUM_CONTEXT_CEILING, smallest_ceiling};
@@ -355,15 +802,25 @@ fn ceiling_shortfalls_name_the_smallest_ceiling_that_holds_fixed_costs() {
         images,
         other: 0,
     };
-    assert_eq!(chat.trigger_tokens(), 12_288);
+    // The fixed costs must leave the summary room below the 12,288-token
+    // trigger, so a chat at the ceiling can compact.
     assert_eq!(
         chat.ceiling_shortfall(maximum, fixed(4_000, 4_036, 0)),
         None
     );
-    // Images leave with the messages that carry them, so they do not count.
+    assert!(
+        chat.ceiling_shortfall(maximum, fixed(4_000, 4_037, 0))
+            .is_some()
+    );
+    // A message's images are charged to it and leave with it; images in the
+    // fixed costs belong to no message, so they stay and count.
     assert_eq!(
-        chat.ceiling_shortfall(maximum, fixed(4_000, 4_000, 50_000)),
+        chat.ceiling_shortfall(maximum, fixed(4_000, 4_000, 36)),
         None
+    );
+    assert!(
+        chat.ceiling_shortfall(maximum, fixed(4_000, 4_000, 37))
+            .is_some()
     );
     // Fixed costs at the trigger leave no room for the summary.
     assert_eq!(
@@ -375,6 +832,29 @@ fn ceiling_shortfalls_name_the_smallest_ceiling_that_holds_fixed_costs() {
              32768 tokens or more in /model"
         )
     );
+    // 21,000 tokens fit below a 32,768-token ceiling's 24,576-token trigger
+    // but leave no room for its summary, so the suggestion is a ceiling
+    // whose compaction can run.
+    let suggested = chat
+        .ceiling_shortfall(maximum, fixed(14_000, 7_000, 0))
+        .unwrap();
+    assert!(
+        suggested.ends_with("choose 65536 tokens or more in /model"),
+        "{suggested}"
+    );
+    for ceiling in [32_768, 65_536] {
+        let policy = maximum
+            .with_ceiling(Some(ceiling))
+            .unwrap()
+            .with_fixed_costs(fixed(14_000, 7_000, 0));
+        assert_eq!(
+            policy
+                .check_fixed_fit(&fixed(14_000, 7_000, 0).into())
+                .is_ok(),
+            ceiling == 65_536,
+            "{ceiling}"
+        );
+    }
     // The daemon's own window refuses them too, naming a window that holds
     // them, instead of failing to compact in the middle of a turn.
     assert_eq!(
@@ -456,6 +936,92 @@ fn fixed_prompt_estimates_use_the_qwen_calibration() {
 }
 
 #[test]
+fn ceiling_shortfalls_judge_each_ceiling_with_the_configured_reserve() {
+    let fixed = |system_prompt| FixedContextCosts {
+        system_prompt,
+        tool_schemas: 0,
+        images: 0,
+        other: 0,
+    };
+    let automatic = CompactionPolicy::mac_qwen();
+    // A configured reserve above the automatic one, clamped to 131,072
+    // tokens at a 524,288-token ceiling. 450,000 tokens of fixed costs and
+    // a summary do not fit below that trigger, so the request uses
+    // the automatic reserve, which holds them: no shortfall, as without the
+    // override.
+    let large =
+        CompactionPolicy::for_capacity_with(1_048_576, 32_768, overrides(Some(262_144), None))
+            .unwrap();
+    let chat = large.with_ceiling(Some(524_288)).unwrap();
+    assert_eq!(chat.trigger_tokens(), 393_216);
+    for (chat, maximum) in [
+        (chat, large),
+        (chat.with_fixed_costs(fixed(450_000)), large),
+        (automatic.with_ceiling(Some(524_288)).unwrap(), automatic),
+    ] {
+        assert_eq!(chat.ceiling_shortfall(maximum, fixed(450_000)), None);
+        // Costs the automatic reserve cannot hold either name a larger
+        // ceiling, never the chat's own.
+        assert_eq!(
+            chat.ceiling_shortfall(maximum, fixed(470_000)).as_deref(),
+            Some(
+                "the chat's 524288-token context ceiling cannot hold its system prompt and tool \
+                 schemas (about 470000 tokens) and a summary below the compaction trigger; \
+                 choose 1048576 tokens or more in /model"
+            )
+        );
+    }
+    // A configured reserve below the automatic one holds more at each
+    // ceiling, so the smallest ceiling that holds the costs can be smaller.
+    let small =
+        CompactionPolicy::for_capacity_with(1_048_576, 32_768, overrides(Some(32_768), None))
+            .unwrap();
+    let suggestion = |maximum: CompactionPolicy| {
+        let reason = maximum
+            .with_ceiling(Some(262_144))
+            .unwrap()
+            .ceiling_shortfall(maximum, fixed(470_000))
+            .unwrap();
+        reason
+            .rsplit_once("choose ")
+            .unwrap()
+            .1
+            .trim_end_matches(" tokens or more in /model")
+            .to_owned()
+    };
+    assert_eq!(suggestion(small), "524288");
+    assert_eq!(suggestion(automatic), "1048576");
+}
+
+#[test]
+fn fixed_costs_charge_a_system_override_in_place_of_the_base_text() {
+    let mut system = quip_agent::context::SystemState {
+        content: "product policy ".repeat(400),
+        sections: vec![("custom_prompt".into(), "custom rule".into())],
+        tools: Vec::new(),
+    };
+    // Two tokens per five bytes of this digit-free prompt, as the model
+    // reads it, and 32 for the system message.
+    let estimate = |prompt: &str| (prompt.len() as u64 * 2).div_ceil(5) + 32;
+    let base = FixedContextCosts::from_system(&system, 0, 0);
+    assert_eq!(base.system_prompt, estimate(&system.render_prompt()));
+    let user_system = "user system ".repeat(100);
+    system.sections.insert(
+        0,
+        (
+            quip_agent::context::SYSTEM_OVERRIDE_SECTION.into(),
+            user_system.clone(),
+        ),
+    );
+    let overridden = FixedContextCosts::from_system(&system, 0, 0);
+    // The prompt holds the override once and the replaced base text not at all.
+    let rendered = system.render_prompt();
+    assert_eq!(rendered, format!("{user_system}\n\ncustom rule"));
+    assert_eq!(overridden.system_prompt, estimate(&rendered));
+    assert!(overridden.system_prompt < base.system_prompt);
+}
+
+#[test]
 fn an_external_shortfall_names_the_smallest_choice_that_holds_fixed_costs() {
     use quip_agent::compaction::FixedContextCosts;
     let fixed = |tokens: u64| FixedContextCosts {
@@ -465,7 +1031,10 @@ fn an_external_shortfall_names_the_smallest_choice_that_holds_fixed_costs() {
         other: 0,
     };
     // Claude's choices for a 1M model, each compacting 33,000 below it.
-    let at = |window| CompactionPolicy::for_external(window, 64_000, window - 33_000).unwrap();
+    let at = |window| {
+        CompactionPolicy::for_external(window, 64_000, window - 33_000, ContextOverrides::default())
+            .unwrap()
+    };
     let (small, medium, large) = (at(200_000), at(400_000), at(1_000_000));
     let larger = [small, medium, large];
     // A choice holds them when a summary still fits below its trigger, as
@@ -1284,6 +1853,7 @@ fn image_costs(history: &NativeProjection, system_prompt: u64) -> ContextCosts {
                         .count() as u64
             })
             .collect(),
+        system_counted: false,
     }
 }
 
@@ -1887,16 +2457,59 @@ fn external_policies_trigger_at_the_cli_threshold_less_the_output_reserve() {
         (200_000, 25_000, 167_000),
         (1_000_000, 32_768, 967_000),
     ] {
-        let policy = CompactionPolicy::for_external(window, 128_000, window - 33_000).unwrap();
+        let policy = CompactionPolicy::for_external(
+            window,
+            128_000,
+            window - 33_000,
+            ContextOverrides::default(),
+        )
+        .unwrap();
         assert_eq!(policy.context_window, window);
         assert_eq!(policy.output_tokens, output, "{window}");
         assert_eq!(policy.trigger_tokens(), trigger, "{window}");
         assert_eq!(policy.reserve_tokens, window - trigger);
     }
     // A CLI threshold above the window less the output reserve is lowered to it.
-    let policy = CompactionPolicy::for_external(100_000, 64_000, 99_000).unwrap();
+    let policy =
+        CompactionPolicy::for_external(100_000, 64_000, 99_000, ContextOverrides::default())
+            .unwrap();
     assert_eq!(policy.output_tokens, 12_500);
     assert_eq!(policy.trigger_tokens(), 87_500);
+}
+
+/// The `[context]` settings reach an external policy (EP §5.7): a reserve
+/// lowers the trigger below the CLI's threshold but never raises it, the
+/// tail and automatic compaction apply as they do locally, and rebuilding
+/// the policy under other settings keeps the CLI's threshold.
+#[test]
+fn context_settings_apply_to_external_policies_only_lowering_the_trigger() {
+    let overrides = |reserve, keep_recent| ContextOverrides {
+        automatic: false,
+        reserve,
+        keep_recent,
+    };
+    let external = |settings| CompactionPolicy::for_external(400_000, 128_000, 367_000, settings);
+    let earlier = external(overrides(Some(50_000), Some(20_000))).unwrap();
+    assert_eq!(earlier.trigger_tokens(), 350_000);
+    assert_eq!(earlier.reserve_tokens, 50_000);
+    assert_eq!(earlier.reserve_clamp, None);
+    assert_eq!(earlier.keep_recent_tokens, 20_000);
+    assert!(!earlier.automatic());
+    assert_eq!(earlier.external_trigger, Some(367_000));
+    // A reserve smaller than the CLI's leaves its threshold, and says the
+    // backend set the reserve.
+    let later = external(overrides(Some(20_000), None)).unwrap();
+    assert_eq!(later.trigger_tokens(), 367_000);
+    assert_eq!(later.reserve_clamp, Some(ContextClamp::Backend));
+    // Applying settings to the CLI's policy is building it with them, and
+    // dropping them again restores the CLI's threshold.
+    let plain = external(ContextOverrides::default()).unwrap();
+    assert_eq!(
+        plain.with_overrides(overrides(Some(50_000), Some(20_000))),
+        earlier
+    );
+    assert_eq!(earlier.with_overrides(ContextOverrides::default()), plain);
+    assert_eq!(plain.trigger_tokens(), 367_000);
 }
 
 /// A format 2 mail batch from a child, one message per body.

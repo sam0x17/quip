@@ -233,10 +233,11 @@ impl App {
         };
         // The reference agent rebuilds the chat from its session, which drops
         // earlier status, warning and error lines, and reads
-        // `hideThinkingBlock` again; the Ctrl+O state stays. The reference
-        // agent's Ctrl+T saves its choice, so the reference agent reads that
-        // choice back; this terminal's Ctrl+T does not save, so its choice
-        // stays unless the saved one changed since it was last applied.
+        // `hideThinkingBlock` again; the Ctrl+O state stays. Ctrl+T and Show
+        // thinking save the choice as the reference agent's Ctrl+T does, but
+        // such a save can be refused, for example without a settings file,
+        // so this terminal's choice stays unless the saved one changed since
+        // it was last applied or saved here.
         self.transcript.clear_notices();
         if let Some(appearance) = client.appearance
             && self.saved_hide_thinking != Some(appearance.hide_thinking)

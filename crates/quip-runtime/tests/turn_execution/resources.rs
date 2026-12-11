@@ -4,10 +4,16 @@ use quip_runtime::{
     settings::ExtensionSettings,
 };
 
-/// The legacy harness's agent and project skill directories, paths another
-/// tool writes.
-const COMPAT_AGENT_SKILLS: &str = ".pi/agent/skills";
-const COMPAT_PROJECT_SKILLS: &str = ".pi/skills";
+/// The compatible agent directory's skills below the home directory, and
+/// the legacy project directory's skills below a chat's folder, as paths
+/// relative to those folders.
+fn compat_agent_skills(name: &str) -> String {
+    format!("{}/skills/{name}", compat::HOME_AGENT_DIR)
+}
+
+fn compat_project_skills(name: &str) -> String {
+    format!("{}/skills/{name}", compat::PROJECT_DIR)
+}
 
 fn write(path: &std::path::Path, body: &str) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -65,7 +71,12 @@ async fn resource_queries_follow_the_bound_journal_and_its_captured_home() {
         (&persistent_home, "persistent"),
         (&temporary_home, "temporary"),
     ] {
-        write(&home.join(format!(".pi/agent/prompts/{name}.md")), name);
+        write(
+            &home
+                .join(compat::HOME_AGENT_DIR)
+                .join(format!("prompts/{name}.md")),
+            name,
+        );
     }
     let (daemon, mut client) = fixture.start_config(None).await;
     let persistent = fixture
@@ -115,15 +126,15 @@ async fn discovery_and_inference_use_the_session_worktree_and_refresh_instructio
     let mut f = Fixture::new();
     let project = f.cwd.clone();
     let fake_home = f.paths.config.parent().unwrap().join("fake home");
-    let pi = fake_home.join("π agent");
-    write(&pi.join("AGENTS.md"), "captured-pi-setting");
+    let agent = fake_home.join("π agent");
+    write(&agent.join("AGENTS.md"), "captured-agent-setting");
     write(&f.paths.config.join("CLAUDE.md"), "global-quip-rule");
     write(&project.join("AGENTS.md"), "repo-rule-original");
     write(&project.join("CLAUDE.md"), "shadowed-rule");
     f.cwd = project.join("子 project");
     write(&f.cwd.join("CLAUDE.md"), "nested-rule");
     write(
-        &f.cwd.join(".pi/prompts/review-π.md"),
+        &f.cwd.join(compat::PROJECT_DIR).join("prompts/review-π.md"),
         "---\ndescription: Inspect this change\nargument-hint: '<target>'\n---\nExamine $1 once, $2",
     );
     write(
@@ -159,7 +170,7 @@ async fn discovery_and_inference_use_the_session_worktree_and_refresh_instructio
             &mut client,
             vec![
                 ("HOME".into(), fake_home.into_os_string()),
-                ("PI_CODING_AGENT_DIR".into(), "~/π agent".into()),
+                (compat::AGENT_DIR_VAR.into(), "~/π agent".into()),
             ],
         )
         .await;
@@ -211,7 +222,7 @@ async fn discovery_and_inference_use_the_session_worktree_and_refresh_instructio
         for marker in [
             "product-policy",
             "custom-global-prompt",
-            "captured-pi-setting",
+            "captured-agent-setting",
             "global-quip-rule",
             expected_rule,
             "nested-rule",
@@ -626,7 +637,7 @@ async fn the_inventory_lists_exactly_the_skills_the_next_turn_offers_the_model()
     );
     skill(
         &f.cwd,
-        &format!("{COMPAT_PROJECT_SKILLS}/review"),
+        &compat_project_skills("review"),
         "name: review\ndescription: Project",
     );
     fs::create_dir(f.cwd.join(".git")).unwrap();
@@ -735,13 +746,13 @@ async fn project_and_legacy_user_skills_are_listed_with_their_scope_and_expand()
     );
     let legacy = skill(
         &home,
-        &format!("{COMPAT_AGENT_SKILLS}/legacy"),
-        "name: legacy\ndescription: From the legacy agent directory",
+        &compat_agent_skills("legacy"),
+        "name: legacy\ndescription: From the compatible agent directory",
     );
     let edit = skill(&home, ".codex/skills/edit", "name: edit\ndescription: Edit");
     let shadowed = skill(
         &f.cwd,
-        &format!("{COMPAT_PROJECT_SKILLS}/edit"),
+        &compat_project_skills("edit"),
         "name: edit\ndescription: Project edit",
     );
     let local = skill(

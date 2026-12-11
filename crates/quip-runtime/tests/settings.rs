@@ -672,13 +672,13 @@ fn transcript_switches_round_trip_and_are_written_only_when_changed() {
     assert!(settings.appearance.hide_thinking);
     let compact = settings.to_toml().unwrap();
     assert!(!compact.contains("appearance"), "{compact}");
-    settings.appearance = quip_types::Appearance::pi();
-    let pi = settings.to_toml().unwrap();
-    assert!(pi.contains("[appearance.collapse]"), "{pi}");
-    assert!(pi.contains("hide_thinking = false"), "{pi}");
-    assert!(pi.contains("changes = false"), "{pi}");
-    let read = Settings::from_toml(&pi).unwrap();
-    assert_eq!(read.appearance, quip_types::Appearance::pi());
+    settings.appearance = quip_types::Appearance::full();
+    let full = settings.to_toml().unwrap();
+    assert!(full.contains("[appearance.collapse]"), "{full}");
+    assert!(full.contains("hide_thinking = false"), "{full}");
+    assert!(full.contains("changes = false"), "{full}");
+    let read = Settings::from_toml(&full).unwrap();
+    assert_eq!(read.appearance, quip_types::Appearance::full());
     // One switch left out keeps its default; a key no build knows is refused.
     let base = Settings::default().to_toml().unwrap();
     let read =
@@ -863,6 +863,24 @@ fn persisted_execution_and_skill_preferences_reach_the_executor() {
         execution.skill_settings.disabled_skills,
         settings.skills.disabled_skills
     );
+}
+
+/// Live settings replace it before each model request; a daemon or embedder
+/// started without them blocks images as the settings it started from say.
+#[test]
+fn execution_blocks_images_as_its_startup_settings_say() {
+    let blocks = |settings: &Settings| {
+        settings
+            .execution_config(std::env::current_exe().unwrap(), CredentialMode::Service)
+            .unwrap()
+            .unwrap()
+            .request_options
+            .block_images
+    };
+    let mut settings = external(None);
+    assert!(!blocks(&settings));
+    settings.images.block_images = true;
+    assert!(blocks(&settings));
 }
 
 #[test]

@@ -1,0 +1,688 @@
+//! The upstream automatic-retry screens: the dock's countdown while a failed model
+//! request waits to be retried, and the error shown when retrying ends
+//! without an accepted response. The daemon owns the retry; this only reads
+//! the run's `model_retry` record.
+
+use super::App;
+use quip_types::{
+    ConversationNode, ModelRetry, ModelRetryStatus, NodeId, NodePayload, Run, RunId, RunState,
+    TimestampMs,
+};
+
+/// What upstream prints for its default `app.interrupt` binding. themes-keybindings
+/// replaces this with the keymap's text for that action.
+pub(super) const INTERRUPT_KEY_LABEL: &str = "escape";
+
+/// The upstream reason for a retry ended by the user (`_finishCancelledRetry`).
+const RETRY_CANCELLED: &str = "Retry cancelled";
+
+/// The upstream retry-end error until the next live History. The client reads the
+/// branch before the run, so the run's end can arrive before the History
+/// holding the attempt the run saved last.
+pub(super) struct RetryEnd {
+    run: RunId,
+    /// The newest entry when the error was added.
+    after: Option<NodeId>,
+    message: String,
+}
+
+/// The backoff a waiting run sleeps through, with its delay and start.
+fn scheduled(run: &Run) -> Option<(&ModelRetry, u64, TimestampMs)> {
+    if run.state != RunState::Waiting {
+        return None;
+    }
+    let retry = run.model_retry.as_ref()?;
+    match retry.status {
+        ModelRetryStatus::Scheduled {
+            delay_ms,
+            scheduled_at,
+            ..
+        } => Some((retry, delay_ms, scheduled_at)),
+        _ => None,
+    }
+}
+
+/// Whether the run is waiting out a model-retry backoff.
+pub(super) fn backing_off(run: &Run) -> bool {
+    scheduled(run).is_some()
+}
+
+/// The upstream `CountdownTimer`: `ceil(delay / 1000)` seconds, one fewer for each
+/// whole second elapsed. A clock that jumps cannot leave the delay's range.
+fn seconds_left(delay_ms: u64, scheduled_at: TimestampMs, now: TimestampMs) -> u64 {
+    let elapsed = now.saturating_sub(scheduled_at).min(delay_ms);
+    delay_ms.div_ceil(1000).saturating_sub(elapsed / 1000)
+}
+
+/// The upstream `auto_retry_end` with `success: false`: the attempt count and the
+/// final error of a retry that ended when `next` left the running states.
+fn retry_end(previous: Option<&Run>, next: &Run) -> Option<String> {
+    let previous = previous?;
+    if previous.id != next.id
+        || !matches!(previous.state, RunState::Running | RunState::Waiting)
+        || matches!(next.state, RunState::Running | RunState::Waiting)
+    {
+        return None;
+    }
+    let retry = next
+        .model_retry
+        .as_ref()
+        .filter(|retry| retry.attempt > 0)?;
+    let error = match retry.status {
+        ModelRetryStatus::Failed { .. } if retry.error.is_empty() => "Unknown error",
+        ModelRetryStatus::Failed { .. } => &retry.error,
+        ModelRetryStatus::Cancelled => RETRY_CANCELLED,
+        _ => return None,
+    };
+    Some(format!(
+        "Error: Retry failed after {} attempts: {error}",
+        retry.attempt
+    ))
+}
+
+impl App {
+    /// The upstream `RetryStatusIndicator` text while the attached run backs off.
+    pub(super) fn retry_progress(&self) -> Option<String> {
+        let (retry, delay_ms, scheduled_at) = scheduled(self.run.as_ref()?)?;
+        // The countdown reads the wall clock. The daemon and the client share
+        // a host, so the daemon's `scheduled_at` is comparable with it.
+        let seconds = seconds_left(delay_ms, scheduled_at, self.clock.now_ms());
+        Some(format!(
+            "Retrying ({}/{}) in {seconds}s... ({INTERRUPT_KEY_LABEL} to cancel)",
+            retry.attempt, retry.max_attempts
+        ))
+    }
+
+    /// Show the upstream error when the attached run's retries end without an
+    /// accepted response. Only a change this client watches counts: attaching
+    /// to a run that already failed shows nothing, as upstream does, whose notice is
+    /// never saved.
+    pub(super) fn observe_retry_end(&mut self, next: Option<&Run>) {
+        // Every History the client reads before a run update reaches the
+        // transcript first, so a later run update ends the wait.
+        self.retry_end = None;
+        let Some(next) = next else {
+            return;
+        };
+        if let Some(message) = retry_end(self.run.as_ref(), next) {
+            self.transcript.add_error(message.clone());
+            self.retry_end = Some(RetryEnd {
+                run: next.id,
+                after: self.transcript.latest_id(),
+                message,
+            });
+        }
+    }
+
+    /// Upstream prints the retry-end error after the failed reply. The first live
+    /// History after the error holds every node the run saved, so the error
+    /// moves below the run's newest attempt when that arrived after it.
+    pub(super) fn place_retry_end(&mut self, nodes: &[ConversationNode], older: bool) {
+        if older {
+            return;
+        }
+        let Some(end) = self.retry_end.take() else {
+            return;
+        };
+        let start = match end.after {
+            Some(after) => match nodes.iter().position(|node| node.id == after) {
+                Some(index) => index + 1,
+                None => return,
+            },
+            None => 0,
+        };
+        let last = nodes[start..].iter().rev().find(|node| {
+            matches!(
+                node.payload,
+                NodePayload::InterruptedAssistant { run_id, .. } if run_id == end.run
+            )
+        });
+        if let Some(last) = last {
+            self.transcript.move_error(&end.message, last.id);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::{attached, running};
+    use super::*;
+    use crate::app::render::Clock;
+
+    /// A stopped clock at `now_ms`, in Unix milliseconds.
+    fn at(now_ms: TimestampMs) -> Clock {
+        Clock::Fixed {
+            since_start: std::time::Duration::ZERO,
+            now_ms,
+        }
+    }
+    use crate::network::{PickerRow, Update};
+    use quip_types::{RunId, TransientCause, TurnPhase, TurnPreview};
+    use ratatui::text::Line;
+
+    const SCHEDULED_AT: TimestampMs = 1_800_000_000_000;
+
+    fn retry(attempt: u32, status: ModelRetryStatus) -> Option<ModelRetry> {
+        Some(ModelRetry {
+            attempt,
+            max_attempts: 2,
+            cause: Some(TransientCause::ServerError),
+            error: "Service Unavailable".into(),
+            status,
+        })
+    }
+
+    fn backoff(run: &Run, attempt: u32, delay_ms: u64) -> Run {
+        Run {
+            state: RunState::Waiting,
+            reason: Some("model_retry".into()),
+            model_retry: retry(
+                attempt,
+                ModelRetryStatus::Scheduled {
+                    delay_ms,
+                    scheduled_at: SCHEDULED_AT,
+                    eligible_at: SCHEDULED_AT + delay_ms,
+                },
+            ),
+            ..run.clone()
+        }
+    }
+
+    /// The dock's status indicator row: a spinner frame between spaces.
+    fn progress(app: &mut App) -> Option<Line<'static>> {
+        const FRAMES: &str = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏";
+        app.inline_document(100, 30).into_iter().rev().find(|line| {
+            let text = line.to_string();
+            let mut chars = text.chars();
+            chars.next() == Some(' ')
+                && chars.next().is_some_and(|frame| FRAMES.contains(frame))
+                && chars.next() == Some(' ')
+        })
+    }
+
+    fn progress_text(app: &mut App) -> Option<String> {
+        progress(app).map(|line| line.to_string())
+    }
+
+    fn errors(app: &mut App) -> Vec<String> {
+        app.inline_document(100, 30)
+            .iter()
+            .map(|line| line.to_string().trim().to_owned())
+            .filter(|line| line.starts_with("Error:"))
+            .collect()
+    }
+
+    #[test]
+    fn countdown_follows_upstream_timer_arithmetic() {
+        let mut app = attached();
+        let run = running(&app);
+        app.update(Update::Run(Some(backoff(&run, 1, 2000))));
+        for (elapsed, seconds) in [(0, 2), (999, 2), (1000, 1), (1999, 1), (2000, 0), (9000, 0)] {
+            app.clock = at(SCHEDULED_AT + elapsed);
+            let text = progress_text(&mut app).unwrap();
+            assert!(
+                text.ends_with(&format!(
+                    "Retrying (1/2) in {seconds}s... (escape to cancel)"
+                )),
+                "at +{elapsed} ms: {text}"
+            );
+        }
+        app.update(Update::Run(Some(backoff(&run, 2, 2500))));
+        for (elapsed, seconds) in [(0, 3), (1000, 2), (2000, 1)] {
+            app.clock = at(SCHEDULED_AT + elapsed);
+            let text = progress_text(&mut app).unwrap();
+            assert!(
+                text.ends_with(&format!(
+                    "Retrying (2/2) in {seconds}s... (escape to cancel)"
+                )),
+                "at +{elapsed} ms: {text}"
+            );
+        }
+        // A clock behind the daemon's shows the whole delay.
+        app.clock = at(SCHEDULED_AT - 5_000);
+        assert!(progress_text(&mut app).unwrap().contains("in 3s..."));
+    }
+
+    #[test]
+    fn retry_row_uses_upstream_warning_spinner_and_muted_text() {
+        let mut app = attached();
+        let run = running(&app);
+        app.update(Update::Run(Some(backoff(&run, 1, 2000))));
+        app.clock = at(SCHEDULED_AT);
+        let row = progress(&mut app).unwrap();
+        let spans: Vec<_> = row
+            .spans
+            .iter()
+            .filter(|span| !span.content.trim().is_empty())
+            .collect();
+        assert_eq!(spans.len(), 2, "{row:?}");
+        assert_eq!(spans[0].style, crate::palette::role("warning"));
+        assert_eq!(
+            spans[1].content,
+            "Retrying (1/2) in 2s... (escape to cancel)"
+        );
+        assert_eq!(spans[1].style, crate::palette::role("muted"));
+        // The working row keeps its accent spinner.
+        app.update(Update::Run(Some(run)));
+        let row = progress(&mut app).unwrap();
+        assert_eq!(row.spans[1].style, crate::palette::role("accent"));
+    }
+
+    #[test]
+    fn requesting_or_unrecorded_runs_show_working_and_compaction_keeps_its_row() {
+        let mut app = attached();
+        let run = running(&app);
+        app.clock = at(SCHEDULED_AT);
+        app.update(Update::Run(Some(run.clone())));
+        assert!(progress_text(&mut app).unwrap().ends_with("Working"));
+        let requesting = Run {
+            model_retry: retry(
+                1,
+                ModelRetryStatus::Requesting {
+                    started_at: SCHEDULED_AT,
+                },
+            ),
+            ..run.clone()
+        };
+        app.update(Update::Run(Some(requesting)));
+        assert!(progress_text(&mut app).unwrap().ends_with("Working"));
+        // A waiting run without a scheduled retry is still working.
+        app.update(Update::Run(Some(Run {
+            state: RunState::Waiting,
+            ..run.clone()
+        })));
+        assert!(progress_text(&mut app).unwrap().ends_with("Working"));
+
+        app.update(Update::Run(Some(run.clone())));
+        app.update(Update::Preview(TurnPreview {
+            lease: run.lease(),
+            stream_id: "stream".into(),
+            revision: 1,
+            phase: TurnPhase::Compacting,
+            text: String::new(),
+            thinking: String::new(),
+            tools: Vec::new(),
+            usage: Default::default(),
+            truncated: false,
+            text_offset: 0,
+            thinking_offset: 0,
+            settings_keys: None,
+        }));
+        assert!(
+            progress_text(&mut app)
+                .unwrap()
+                .ends_with("Auto-compacting... (esc to cancel)")
+        );
+        // A backoff replaces the automatic compaction row.
+        app.update(Update::Run(Some(backoff(&run, 1, 2000))));
+        assert!(progress_text(&mut app).unwrap().contains("Retrying (1/2)"));
+        // Manual compaction progress comes first.
+        app.update(Update::Run(None));
+        let (actions, _requests) = tokio::sync::mpsc::channel(2);
+        assert!(app.start_compaction("", &actions));
+        app.update(Update::Run(Some(backoff(&run, 1, 2000))));
+        assert!(
+            progress_text(&mut app)
+                .unwrap()
+                .ends_with("Compacting context... (esc to cancel)")
+        );
+    }
+
+    #[test]
+    fn final_retry_failure_is_noticed_once_when_watched() {
+        let mut app = attached();
+        let run = running(&app);
+        app.clock = at(SCHEDULED_AT);
+
+        // A watched backoff that ends blocked after two retries.
+        app.update(Update::Run(Some(backoff(&run, 2, 4000))));
+        let blocked = Run {
+            state: RunState::Blocked,
+            reason: Some("Backend: Service Unavailable".into()),
+            model_retry: retry(
+                2,
+                ModelRetryStatus::Failed {
+                    final_transient: true,
+                },
+            ),
+            ..run.clone()
+        };
+        app.update(Update::Run(Some(blocked.clone())));
+        assert_eq!(
+            errors(&mut app),
+            ["Error: Retry failed after 2 attempts: Service Unavailable"]
+        );
+        // The same settled run again adds nothing.
+        app.update(Update::Run(Some(blocked.clone())));
+        assert_eq!(errors(&mut app).len(), 1);
+        assert!(progress_text(&mut app).is_none());
+
+        // Esc during a retried request: the upstream cancellation reason.
+        let mut app = attached();
+        let run = running(&app);
+        app.update(Update::Run(Some(Run {
+            model_retry: retry(
+                1,
+                ModelRetryStatus::Requesting {
+                    started_at: SCHEDULED_AT,
+                },
+            ),
+            ..run.clone()
+        })));
+        app.update(Update::Run(Some(Run {
+            state: RunState::Paused,
+            reason: Some(RETRY_CANCELLED.into()),
+            model_retry: retry(1, ModelRetryStatus::Cancelled),
+            ..run.clone()
+        })));
+        assert_eq!(
+            errors(&mut app),
+            ["Error: Retry failed after 1 attempts: Retry cancelled"]
+        );
+
+        // Esc during the countdown, and a final error without a diagnostic.
+        let mut app = attached();
+        let run = running(&app);
+        app.update(Update::Run(Some(backoff(&run, 1, 2000))));
+        app.update(Update::Run(Some(Run {
+            state: RunState::Paused,
+            model_retry: retry(1, ModelRetryStatus::Cancelled),
+            ..run.clone()
+        })));
+        app.update(Update::Run(Some(backoff(&run, 1, 2000))));
+        let mut failed = Run {
+            state: RunState::Blocked,
+            model_retry: retry(
+                1,
+                ModelRetryStatus::Failed {
+                    final_transient: false,
+                },
+            ),
+            ..run
+        };
+        failed.model_retry.as_mut().unwrap().error.clear();
+        app.update(Update::Run(Some(failed)));
+        assert_eq!(
+            errors(&mut app),
+            [
+                "Error: Retry failed after 1 attempts: Retry cancelled",
+                "Error: Retry failed after 1 attempts: Unknown error",
+            ]
+        );
+    }
+
+    fn saved(app: &App, payload: NodePayload) -> ConversationNode {
+        let branch = app.branch.as_ref().unwrap();
+        ConversationNode {
+            id: NodeId::new(),
+            parent: None,
+            session_id: branch.session_id,
+            branch_id: branch.id,
+            created_at: 1,
+            payload,
+        }
+    }
+
+    /// A failed attempt as the executor saves it; `scheduled` is the retry it
+    /// scheduled, and the last attempt schedules none.
+    fn attempt(app: &App, run: &Run, message: &str, scheduled: Option<u32>) -> ConversationNode {
+        saved(
+            app,
+            NodePayload::InterruptedAssistant {
+                run_id: run.id,
+                content: Vec::new(),
+                model: None,
+                usage: None,
+                reason: format!("Backend: {message}"),
+                partial_response: serde_json::Value::Null,
+                failure: Some(quip_types::AttemptFailure {
+                    message: message.into(),
+                    cause: Some(TransientCause::ServerError),
+                    retry_attempt: scheduled,
+                    ..Default::default()
+                }),
+            },
+        )
+    }
+
+    fn history(app: &mut App, nodes: &[ConversationNode]) {
+        let branch = app.branch.clone().unwrap();
+        app.update(Update::History {
+            branch,
+            nodes: nodes.to_vec(),
+            older: false,
+            summaries: Vec::new(),
+            names: Default::default(),
+        });
+    }
+
+    fn retried(run: &Run) -> Run {
+        Run {
+            model_retry: retry(
+                1,
+                ModelRetryStatus::Requesting {
+                    started_at: SCHEDULED_AT,
+                },
+            ),
+            ..run.clone()
+        }
+    }
+
+    fn rows(app: &mut App) -> Vec<String> {
+        app.inline_document(100, 60)
+            .iter()
+            .map(|line| line.to_string().trim().to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn retry_end_follows_the_last_attempt_even_when_the_run_arrives_first() {
+        let mut app = attached();
+        let run = running(&app);
+        let prompt = saved(
+            &app,
+            NodePayload::Message(quip_types::Message::text(
+                quip_types::Role::User,
+                "Write it",
+            )),
+        );
+        let first = attempt(&app, &run, "first failure", Some(1));
+        history(&mut app, &[prompt.clone(), first.clone()]);
+        app.update(Update::Run(Some(backoff(&run, 1, 2000))));
+        app.update(Update::Run(Some(retried(&run))));
+        // The client read the branch just before the last attempt was saved,
+        // and the run just after it failed.
+        let mut failed = Run {
+            state: RunState::Blocked,
+            model_retry: retry(
+                1,
+                ModelRetryStatus::Failed {
+                    final_transient: true,
+                },
+            ),
+            ..run.clone()
+        };
+        failed.model_retry.as_mut().unwrap().error = "last failure".into();
+        app.update(Update::Run(Some(failed)));
+        let notice = "Error: Retry failed after 1 attempts: last failure";
+        assert_eq!(errors(&mut app), ["Error: first failure", notice]);
+        let last = attempt(&app, &run, "last failure", None);
+        history(&mut app, &[prompt.clone(), first.clone(), last]);
+        assert_eq!(
+            errors(&mut app),
+            ["Error: first failure", "Error: last failure", notice]
+        );
+
+        // Esc during a retried request saves the interrupted reply after the
+        // client read the pause.
+        let mut app = attached();
+        let run = running(&app);
+        let first = attempt(&app, &run, "first failure", Some(1));
+        history(&mut app, &[prompt.clone(), first.clone()]);
+        app.update(Update::Run(Some(retried(&run))));
+        app.update(Update::Run(Some(Run {
+            state: RunState::Paused,
+            model_retry: retry(1, ModelRetryStatus::Cancelled),
+            ..run.clone()
+        })));
+        let cancelled = saved(
+            &app,
+            NodePayload::InterruptedAssistant {
+                run_id: run.id,
+                content: vec![quip_types::ContentBlock::text("Partial")],
+                model: None,
+                usage: None,
+                reason: "request cancelled".into(),
+                partial_response: serde_json::Value::Null,
+                failure: None,
+            },
+        );
+        history(&mut app, &[prompt, first, cancelled]);
+        let rows = rows(&mut app);
+        let reply = rows.iter().position(|row| row == "request cancelled");
+        let notice = rows
+            .iter()
+            .position(|row| row == "Error: Retry failed after 1 attempts: Retry cancelled");
+        assert!(reply.is_some() && notice > reply, "{rows:#?}");
+    }
+
+    #[test]
+    fn retry_end_stays_put_once_the_run_moves_on() {
+        let mut app = attached();
+        let run = running(&app);
+        let first = attempt(&app, &run, "first failure", Some(1));
+        let last = attempt(&app, &run, "last failure", None);
+        history(&mut app, &[first.clone(), last.clone()]);
+        app.update(Update::Run(Some(retried(&run))));
+        let mut failed = Run {
+            state: RunState::Blocked,
+            model_retry: retry(
+                1,
+                ModelRetryStatus::Failed {
+                    final_transient: true,
+                },
+            ),
+            ..run.clone()
+        };
+        failed.model_retry.as_mut().unwrap().error = "last failure".into();
+        app.update(Update::Run(Some(failed)));
+        let notice = "Error: Retry failed after 1 attempts: last failure";
+        assert_eq!(
+            errors(&mut app),
+            ["Error: first failure", "Error: last failure", notice]
+        );
+        // The run is resumed and fails again: that attempt follows the error.
+        app.update(Update::Run(Some(run.clone())));
+        let again = attempt(&app, &run, "another failure", Some(1));
+        history(&mut app, &[first, last, again]);
+        assert_eq!(
+            errors(&mut app),
+            [
+                "Error: first failure",
+                "Error: last failure",
+                notice,
+                "Error: another failure",
+            ]
+        );
+    }
+
+    #[test]
+    fn unwatched_or_unretried_failures_add_no_notice() {
+        let failed = |run: &Run, attempt| Run {
+            state: RunState::Blocked,
+            model_retry: retry(
+                attempt,
+                ModelRetryStatus::Failed {
+                    final_transient: true,
+                },
+            ),
+            ..run.clone()
+        };
+
+        // Attaching to a run that already failed.
+        let existing = attached();
+        let run = failed(&running(&existing), 2);
+        let mut app = App::default();
+        app.update(Update::Attached {
+            ephemeral: false,
+            session: Box::new(existing.session.clone().unwrap()),
+            branch: existing.branch.clone().unwrap(),
+            nodes: Vec::new(),
+            run: Some(run.clone()),
+            summaries: Vec::new(),
+            names: Default::default(),
+        });
+        app.update(Update::Run(Some(run)));
+        assert!(errors(&mut app).is_empty());
+
+        // A failure with retries disabled or none scheduled.
+        let mut app = attached();
+        let run = running(&app);
+        app.update(Update::Run(Some(run.clone())));
+        app.update(Update::Run(Some(failed(&run, 0))));
+        assert!(errors(&mut app).is_empty());
+
+        // A different run.
+        let mut app = attached();
+        let run = running(&app);
+        app.update(Update::Run(Some(backoff(&run, 1, 2000))));
+        let other = Run {
+            id: RunId::new(),
+            ..failed(&run, 1)
+        };
+        app.update(Update::Run(Some(other)));
+        assert!(errors(&mut app).is_empty());
+
+        // A daemon restart interrupts the retry.
+        let mut app = attached();
+        let run = running(&app);
+        app.update(Update::Run(Some(backoff(&run, 1, 2000))));
+        app.update(Update::Run(Some(Run {
+            state: RunState::Interrupted,
+            model_retry: retry(1, ModelRetryStatus::Interrupted),
+            ..run
+        })));
+        assert!(errors(&mut app).is_empty());
+    }
+
+    #[test]
+    fn picker_marks_a_backoff_as_retrying() {
+        let existing = attached();
+        let session = existing.session.clone().unwrap();
+        let run = running(&existing);
+        let mut app = App {
+            screen: super::super::Screen::Picker,
+            ..App::default()
+        };
+        let row = |run: Run| PickerRow {
+            ephemeral: false,
+            shell: None,
+            session: session.clone(),
+            run: Some(run),
+            goal: None,
+            first_prompt: Some("first prompt".into()),
+            message_count: 1,
+            coordination: Default::default(),
+        };
+        let listing = |app: &mut App| {
+            app.inline_document(100, 30)
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        app.update(Update::Picker(vec![row(backoff(&run, 1, 2000))]));
+        let text = listing(&mut app);
+        assert!(text.contains(" retrying"), "{text}");
+        assert!(!text.contains(" waiting"), "{text}");
+        app.update(Update::Picker(vec![row(Run {
+            state: RunState::Waiting,
+            ..run
+        })]));
+        let text = listing(&mut app);
+        assert!(
+            text.contains(" waiting") && !text.contains(" retrying"),
+            "{text}"
+        );
+    }
+}

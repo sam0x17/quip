@@ -1,6 +1,6 @@
 //! Agent tool rows and mail rows (design 3.10).
 //!
-//! Pi has no agent tools and no mail, so these follow Claude Code's rows for
+//! Upstream has no agent tools and no mail, so these follow Claude Code's rows for
 //! background agents: a spawn is a launch block that never changes, several
 //! spawns share a launch tree, each other agent tool and each message gets
 //! one row, and an opened row is a readable box or card, never raw JSON.
@@ -42,7 +42,7 @@ const TREE_NAME_COLUMNS: usize = 16;
 /// The columns a branch's objective is cut to before its route badge is
 /// dropped.
 const MIN_OBJECTIVE: usize = 8;
-/// The lines a question's body shows under its row: Pi's failure cap.
+/// The lines a question's body shows under its row: the failure cap.
 const QUESTION_LINES: usize = 10;
 /// The largest result a receipt is read from.
 const RECEIPT_LIMIT: usize = 64 * 1024;
@@ -1500,7 +1500,7 @@ pub(super) fn details(call: &CallView<'_>) -> (Vec<String>, Vec<String>) {
         None => {}
     }
     // A result that is not a receipt, such as one over 16 KiB that the
-    // executor saved as a blob, is shown as stored, as Pi shows the output
+    // executor saved as a blob, is shown as stored, as is the output
     // of a tool without a renderer of its own.
     if let Some(result) = call.result
         && receipt.is_none()
@@ -1534,7 +1534,7 @@ fn more(lines: &mut Vec<String>, count: usize, one: &str, many: &str) {
 
 /// One message's row: `⏺ Tester: <first line>` and the like. A question,
 /// a parent's instruction and the user's own message follow theirs with
-/// the body, a question's up to Pi's ten lines.
+/// the body, a question's up to ten lines.
 pub(super) fn mail_row(rows: &mut Rows, width: u16, mail: &MailView, names: &AgentNames) {
     let styles = Styles::of(rows);
     let who = styles.bold(mail.sender(names));
@@ -1605,10 +1605,10 @@ pub(super) fn mail_row(rows: &mut Rows, width: u16, mail: &MailView, names: &Age
     }
 }
 
-/// One message as agent-comms' transcript item shows it, inside Pi's custom
+/// One message as agent-comms' transcript item shows it, inside a custom
 /// message card: its origin and kind, who sent it unless it is the chat's
 /// note to itself, the short ID that `/agents reply` takes, whether a
-/// one-turn answer run sent it, and the whole body. Labels are Pi's bold
+/// one-turn answer run sent it, and the whole body. Labels are the bold
 /// `customMessageLabel` and the body is card Markdown in
 /// `customMessageText`. Returns the rows a click toggles: the card's inside.
 pub(super) fn mail_card(
@@ -1643,7 +1643,7 @@ pub(super) fn mail_card(
     }
     rows.padded(&title, width, label, card, true);
     rows.blank(card);
-    // Pi colors a card's Markdown text, not its headings, quotes or code.
+    // A card colors its Markdown text, not its headings, quotes or code.
     let options = crate::markdown::MarkdownOptions::default().text(text);
     rows.markdown_with(mail.body.trim(), width, card, options);
     let end = rows.pushed;

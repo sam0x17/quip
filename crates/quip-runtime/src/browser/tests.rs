@@ -46,7 +46,10 @@ impl Fixture {
             .map(|name| json!({"name":name,"description":"fixture","inputSchema":{"type":"object"}}))
             .collect::<Vec<_>>()}});
         assert!(!root.path().to_str().unwrap().contains('\''));
-        fs::write(&executable, format!(r#"#!/bin/sh
+        crate::test_support::write_executable(
+            &executable,
+            &format!(
+                r#"#!/bin/sh
 set -eu
 root='{}'
 [ ! -e "$root/broken" ] || exit 1
@@ -65,9 +68,10 @@ while IFS= read -r request; do
     printf '{{"jsonrpc":"2.0","id":%s,"result":{{"content":[{{"type":"text","text":"fixture result"}}]}}}}\n' "$id"
 done
 "#,
-            root.path().display(), list
-        )).unwrap();
-        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+                root.path().display(),
+                list
+            ),
+        );
         let context = ToolContext {
             cwd: root.path().to_owned(),
             shell: "/bin/sh".into(),

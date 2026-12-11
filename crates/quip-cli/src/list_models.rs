@@ -1,6 +1,6 @@
-//! `quip --list-models [SEARCH]`, Pi's model table. The models come from the
+//! `quip --list-models [SEARCH]`, the upstream model table. The models come from the
 //! daemon, or from the saved settings when no daemon answers. The model
-//! flags' diagnostics print first and the command exits 0, as in Pi.
+//! flags' diagnostics print first and the command exits 0.
 
 use crate::{diagnostics, provider_cli};
 use quip_runtime::{
@@ -21,8 +21,8 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Prints the table for `search` and the diagnostics of the model flags in
 /// `setup`, resolved against the same models. In print and JSON modes the
-/// table goes to stderr, as Pi's does there: Pi hands stdout to the answer
-/// before it lists the models.
+/// table goes to stderr: stdout belongs to the answer, which is set up
+/// before the models are listed.
 pub async fn run(paths: &RuntimePaths, setup: &ChatSetup, search: Option<&str>, print_mode: bool) {
     let mut warnings = Vec::new();
     let daemon = daemon_models(paths).await.unwrap_or_else(|error| {
@@ -107,7 +107,7 @@ fn settings_models(paths: &RuntimePaths) -> (Vec<ChatModel>, Option<Diagnostic>)
     }
 }
 
-/// Pi's `listModels` output: an empty search lists every model.
+/// The upstream `listModels` output: an empty search lists every model.
 pub fn render(models: Vec<ChatModel>, search: Option<&str>) -> String {
     if models.is_empty() {
         return format!("{NO_MODELS}\n");
@@ -176,7 +176,7 @@ fn js_length(text: &str) -> usize {
     text.encode_utf16().count()
 }
 
-/// Pi's `formatTokenCount`: 200000 is `200K`, 1048576 is `1.0M`.
+/// The upstream `formatTokenCount`: 200000 is `200K`, 1048576 is `1.0M`.
 pub fn format_token_count(count: u64) -> String {
     // JavaScript divides in doubles, so the same rounding applies here.
     let scaled = |divisor: f64| {
@@ -241,12 +241,13 @@ mod tests {
         images: bool,
     }
 
-    /// Pi 1.8's own `listModels` printed each expected table, from
-    /// `tests/fixtures/pi-list-models.mjs`.
+    /// The upstream 1.8 `listModels` printed each expected table, from
+    /// `tests/fixtures/reference-list-models.mjs`.
     #[test]
-    fn tables_match_pi() {
+    fn tables_match_the_oracle() {
         let oracle: Oracle =
-            serde_json::from_str(include_str!("../tests/fixtures/pi-list-models.json")).unwrap();
+            serde_json::from_str(include_str!("../tests/fixtures/reference-list-models.json"))
+                .unwrap();
         assert_eq!(oracle.source["version"], "1.8.0");
         for case in oracle.cases {
             let models = case
@@ -256,7 +257,7 @@ mod tests {
                     name: model.id.clone(),
                     id: model.id,
                     provider: model.provider,
-                    // Qwen's levels, or none, as Pi's `reasoning` flag.
+                    // Qwen's levels, or none, as the oracle's `reasoning` flag.
                     thinking_levels: if model.reasoning {
                         vec![
                             ReasoningLevel::Off,
@@ -272,7 +273,7 @@ mod tests {
                     ..ChatModel::default()
                 })
                 .collect();
-            // Quip replaces Pi's login guidance.
+            // Quip replaces the upstream login guidance.
             let expected = if case.output.starts_with("No models available.") {
                 format!("{NO_MODELS}\n")
             } else {

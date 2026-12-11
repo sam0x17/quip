@@ -96,7 +96,7 @@ pub(crate) enum InlinePlan {
     /// Move up `rewind` rows, clear to the end of the screen and print the
     /// document from row `from`.
     From { rewind: usize, from: usize },
-    /// Pi's full render: clear the screen and scrollback, then print the
+    /// The upstream full render: clear the screen and scrollback, then print the
     /// whole document from the top of the screen, in one synchronized
     /// update.
     Full,
@@ -149,7 +149,7 @@ impl Inline {
     }
 
     /// Plan the update to `lines` on a `width` x `height` terminal. Rows
-    /// inside the window are rewritten where they stand. As in Pi's
+    /// inside the window are rewritten where they stand. As upstream does's
     /// `doRender`, a change above the window, or a new terminal size, takes
     /// a full render, since rows in scrollback cannot be rewritten. Clearing
     /// to an empty document, as before suspending, only rewinds.
@@ -234,7 +234,7 @@ fn write_plan(
             write_rows(output, width, &lines[from..])
         }
         InlinePlan::Full => {
-            // Pi's order: clear the screen, home, then clear the scrollback.
+            // The upstream order: clear the screen, home, then clear the scrollback.
             queue!(
                 output,
                 BeginSynchronizedUpdate,
@@ -264,7 +264,7 @@ impl TerminalGuard {
         let mut keyboard = false;
         let setup = (|| -> io::Result<_> {
             let mut output = io::stdout();
-            // Like Pi's alternate screen, fullscreen also reports focus
+            // Like the upstream alternate screen, fullscreen also reports focus
             // changes, so a drag the terminal loses ends there.
             if mode == TerminalMode::Fullscreen {
                 execute!(
@@ -318,6 +318,63 @@ impl TerminalGuard {
         Ok(())
     }
 
+    /// Leaves fullscreen for the regular layout, keeping raw mode. The main
+    /// screen still holds the regular document drawn before fullscreen, if
+    /// any, with the cursor below it, so the next inline draw repaints only
+    /// what changed since, as the upstream main-screen renderer restores its render
+    /// state.
+    pub fn activate_regular(&mut self) -> Result<(), TuiError> {
+        let mut output = io::stdout();
+        if self.keyboard {
+            execute!(output, PopKeyboardEnhancementFlags)?;
+            self.keyboard = false;
+        }
+        self.mode = TerminalMode::Regular;
+        execute!(
+            output,
+            DisableFocusChange,
+            DisableMouseCapture,
+            LeaveAlternateScreen,
+            Hide
+        )?;
+        enable_keyboard(&mut output)?;
+        self.keyboard = true;
+        self.terminal = Terminal::new(CrosstermBackend::new(output))?;
+        Ok(())
+    }
+
+    /// Switches a running chat's layout, as the upstream `switchTuiMode` does. Unlike
+    /// [`TerminalGuard::activate_fullscreen`], entering fullscreen leaves the
+    /// regular document on the main screen, where returning to the regular
+    /// layout, or [`TerminalGuard::finish`], finds it.
+    pub fn switch_layout(&mut self, mode: TerminalMode) -> Result<(), TuiError> {
+        if mode == self.mode {
+            return Ok(());
+        }
+        if mode == TerminalMode::Regular {
+            return self.activate_regular();
+        }
+        let mut output = io::stdout();
+        if self.keyboard {
+            execute!(output, PopKeyboardEnhancementFlags)?;
+            self.keyboard = false;
+        }
+        self.mode = TerminalMode::Fullscreen;
+        execute!(
+            output,
+            EnterAlternateScreen,
+            Clear(ClearType::All),
+            MoveTo(0, 0),
+            EnableMouseCapture,
+            EnableFocusChange,
+            Hide
+        )?;
+        enable_keyboard(&mut output)?;
+        self.keyboard = true;
+        self.terminal = Terminal::new(CrosstermBackend::new(output))?;
+        Ok(())
+    }
+
     /// Draw `lines` in regular mode and return how many of their last rows
     /// are on the screen.
     pub fn draw_inline(
@@ -337,8 +394,15 @@ impl TerminalGuard {
         height: u16,
         lines: Vec<Line<'static>>,
     ) -> Result<(), TuiError> {
+        // `switch_layout` kept a regular document on the main screen. The
+        // exit lines replace it there, as the upstream `stopInteractiveTui` returns
+        // to the regular layout and renders over its saved state.
+        let kept = self.mode == TerminalMode::Fullscreen && !self.inline.previous.is_empty();
+        if kept {
+            self.activate_regular()?;
+        }
         let lines = if self.mode == TerminalMode::Regular {
-            if !lines.is_empty() {
+            if kept || !lines.is_empty() {
                 self.draw_inline(width, height, lines)?;
             }
             Vec::new()

@@ -45,8 +45,8 @@ as `ImageDimensions`. Vision token estimates in `quip-models` and the terminal
 client's image lines share this one parser.
 
 The public `rpc` module defines version 1 of `quip-rpc`, a session-level JSONL
-protocol modeled on Pi 1.8's `--mode rpc`: the command envelope, `response`
-records with Pi's keys plus Quip's error codes and event ranges, `hello`
+protocol: the command envelope, `response` records with their keys plus
+Quip's error codes and event ranges, `hello`
 negotiation, the `rpc_ready` record with its limits, and the records only Quip
 writes, such as `resync` and `session_bound`. Its version is separate from the
 daemon's local protocol version.
@@ -62,30 +62,59 @@ journal record limits.
 
 The global settings file's preference tables are shared with clients:
 `ContextPreferences` (`[context]`), `ThinkingPreferences` (`[thinking]`),
-`GoalPreferences` (`[goals]`), `UiPreferences` (`[ui]`, with Pi's
+`GoalPreferences` (`[goals]`), `UiPreferences` (`[ui]`, with
 `kebab-case` values and `quiet_startup` as `false`, `"header"` or `true`) and
 `ImagePreferences` (`[images]`). Each table rejects unknown keys, fills missing
 keys with defaults and omits defaults when written. Validation returns static
-messages that never quote a value. `[thinking.models]` values are strings, so
-external providers' effort names fit. `SettingsRevision` carries a saved
-revision and its document digest across the protocol.
+messages that never quote a value. `[thinking].default` is a `ThinkingLevel`,
+any of the seven levels, stored as requested; Quip's four levels have the
+same spelling as `ReasoningLevel`, so older files load unchanged.
+`[thinking.models]` values are strings, so external providers' effort names
+fit. `SettingsRevision` carries a saved revision and its document digest
+across the protocol.
 
 A lifecycle inspection reply carries `LiveSettingsStatus` in the optional
 `settings` field of `LifecycleStatus`: the revision the daemon started from
 (`structural`), the newest saved revision whose turn and per-use settings are
 in effect (`hot`), the saved paths that wait for a restart and any error
 reading the file. The field is omitted when absent, so older clients ignore it
-and replies from older daemons decode with `None`.
+and replies from older daemons decode with `None`. `goals_paused_at_startup`
+counts the goals the daemon paused when it started because
+`goals.resume_after_restart` is false. It is omitted at zero, so older clients
+ignore it and replies from older daemons decode with 0.
 
 A `ChatModel` also carries its context ceiling, output limit and image support.
 These fields are optional on the wire: older clients ignore them, and models
 from older daemons decode with zero limits and no images. `ListChatModels`
 returns a `ChatModelCatalog`, the daemon's models and its default model, with
-no chat. `ChatModelPreferences.scoped_thinking` holds Pi's requested
-thinking level per scoped model, in Pi's spelling, and is omitted when empty,
+no chat. `ChatModelPreferences.scoped_thinking` holds the requested
+thinking level per scoped model, spelled as in `ThinkingLevel`, and is omitted
+when empty,
 so older binaries ignore it; one that rewrites the record drops it.
 `ChatModelChange::ScopedThinking` replaces it inside a `Batch` or alone.
-Protocol 4 added the request and the change.
+Protocol 4 added the request and the change. `ChatModelState.default_thinking`
+is the level a chat gets on its current model without a level of its own: the
+saved level for that model, else the saved default, else the daemon's
+default, clamped with `clamp`. The optional `thinking_default` is the
+global default that the thinking selector marks, as saved and spelled as in
+`ThinkingLevel`. The optional `switch_thinking` maps each other model with levels to
+the level a model switch without one would leave the chat. Both are omitted
+when absent or empty, so older clients ignore them, and states from older
+daemons decode with `None` and an empty map.
+
+A chat's model state and the `GetDisplayProfile` reply carry a
+`DisplayProfile`. Its optional `context_policy` is the `ContextPolicyView` a
+turn starting now gets under the `[context]` settings: whether compaction is
+automatic, the trigger, and a `ContextBudget` each for the reserve and the
+recent tail with the tokens in effect, the configured value (`None` when sized
+automatically) and a `ContextClamp` naming why the two differ. Its
+`fixed_tokens` are the system prompt and tool-schema tokens every request
+carries, and `fixed_counted` says whether the backend's tokenizer counted them
+rather than estimating them from their bytes. The field is omitted when
+absent, so older clients ignore it and profiles from older daemons decode with
+`None`; within it, `fixed_tokens` is omitted when absent and `fixed_counted`
+when false, and views from older daemons decode with `None` and `false`. A
+clamp reason from a newer Quip decodes as `Unknown`.
 
 `ProviderStatus::auth` names how a provider authenticates for `/login`'s
 tags (`API key`, `account` or `subscription`), from a ready provider's slot
@@ -98,15 +127,16 @@ lines, all labels. Protocol 9 added the action, along with
 daemon from before them answers both with a version mismatch, as it answers
 every request from a protocol 9 client.
 
-`fuzzy` is a port of Pi 1.8's fuzzy matcher (`fuzzy_match` and
-`fuzzy_filter`). It scores lowercase UTF-16 code units in `f64` with Pi's
-operation order, so scores, ties and orderings equal Pi's. `PiThinkingLevel`
-names Pi's seven thinking levels and parses only Pi's spellings. `clamp` picks
+`fuzzy` is the fuzzy matcher (`fuzzy_match` and `fuzzy_filter`). It scores
+lowercase UTF-16 code units in `f64` in a fixed operation order, so scores,
+ties and orderings match the captured reference outputs exactly. `ThinkingLevel` names the seven thinking
+levels, `off`, `minimal`, `low`, `medium`, `high`, `xhigh` and `max`, and
+parses only those spellings. `clamp` picks
 the nearest level a model offers: the requested level, else the first offered
-level above it, else the nearest below, as pi-ai's `clampThinkingLevel`. A
+level above it, else the nearest below. A
 model that offers no levels gets `None`. `clamp_by` does the same over any
-settings that name Pi levels, such as an external model's efforts. The tests
-compare the matcher and both clamps with outputs captured from Pi 1.8; the
+settings that name these levels, such as an external model's efforts. The tests
+compare the matcher and both clamps with captured reference outputs; the
 generators under `tests/fixtures` record the source files and hashes they ran.
 
 `skill_block` recognizes the text that a `/skill:name` command sends, so
@@ -128,17 +158,17 @@ say whether they come from global settings or a project folder.
 session queries use update time and ID as their cursor; paginated run queries
 order opaque IDs and do not establish creation chronology.
 
-`ToolFlags` holds Pi's `--tools`, `--exclude-tools`, `--no-tools`,
+`ToolFlags` holds the `--tools`, `--exclude-tools`, `--no-tools`,
 `--no-builtin-tools` and `--no-mcp` choices for one chat, and `ToolSettings`
 the global `[tools]` settings table. `ToolFilter` resolves them for a chat and
 its ancestors. Each ancestor's selection is a ceiling for its descendants, and
 settings exclusions apply to every chat. A child always keeps the agent tools
 that reach its parent, and `load_skill` follows `read` and `bash`. Names match
-as in Pi: an entry is an exact name, or a pattern in which `*` matches any run
+as follows: an entry is an exact name, or a pattern in which `*` matches any run
 of characters.
 
 `Session::binding` records the revision, time and source of a chat's
-environment snapshot. After Pi's "Continue in", it also holds a `cwd_override`
+environment snapshot. After "Continue in", it also holds a `cwd_override`
 for execution to use while the stored `cwd` stays the chat's identity. A chat
 without a binding is at revision 1, with a source derived from its parent.
 `RefreshSessionEnvironment` and `SetSessionCwdOverride` change the binding, and

@@ -5,7 +5,7 @@ use quip_runtime::{
 };
 use std::collections::BTreeMap;
 
-async fn state(client: &mut Client, session_id: SessionId) -> ChatModelState {
+pub(super) async fn state(client: &mut Client, session_id: SessionId) -> ChatModelState {
     let ServerResult::ChatModels(state) =
         ask(client, ClientAction::GetChatModels { session_id }).await
     else {
@@ -22,7 +22,7 @@ fn update(state: &ChatModelState, change: ChatModelChange) -> ClientAction {
     })
 }
 
-async fn change(
+pub(super) async fn change(
     client: &mut Client,
     before: &ChatModelState,
     change: ChatModelChange,
@@ -381,7 +381,7 @@ async fn scoped_thinking_levels_must_lie_in_the_resulting_scope() {
     let (daemon, mut client) = fixture.start_config(Some(two_models(endpoint))).await;
     let session = fixture.session(&mut client).await;
     let initial = state(&mut client, session.id).await;
-    let levels = |pairs: &[(&str, PiThinkingLevel)]| {
+    let levels = |pairs: &[(&str, ThinkingLevel)]| {
         ChatModelChange::ScopedThinking(
             pairs
                 .iter()
@@ -392,34 +392,34 @@ async fn scoped_thinking_levels_must_lie_in_the_resulting_scope() {
     let scope = |ids: &[&str]| ChatModelChange::Scope(ids.iter().map(|id| (*id).into()).collect());
     for refused in [
         // The default scope is empty, so no model can have a level.
-        levels(&[("alternate", PiThinkingLevel::Low)]),
+        levels(&[("alternate", ThinkingLevel::Low)]),
         // The scope that results from the batch decides, whatever the order.
         ChatModelChange::Batch(vec![
             scope(&["primary"]),
-            levels(&[("alternate", PiThinkingLevel::Low)]),
+            levels(&[("alternate", ThinkingLevel::Low)]),
         ]),
         ChatModelChange::Batch(vec![
-            levels(&[("alternate", PiThinkingLevel::Low)]),
+            levels(&[("alternate", ThinkingLevel::Low)]),
             scope(&["primary"]),
         ]),
         // Only models the daemon routes.
         ChatModelChange::Batch(vec![
             scope(&["primary"]),
-            levels(&[("unserved", PiThinkingLevel::Low)]),
+            levels(&[("unserved", ThinkingLevel::Low)]),
         ]),
     ] {
         assert!(rejected(client.request(update(&initial, refused)).await));
     }
     assert_eq!(state(&mut client, session.id).await, initial);
 
-    // Pi's levels are stored as requested, including ones these models lack.
+    // Thinking levels are stored as requested, including ones these models lack.
     let scoped = change(
         &mut client,
         &initial,
         ChatModelChange::Batch(vec![
             levels(&[
-                ("alternate", PiThinkingLevel::Max),
-                ("primary", PiThinkingLevel::Medium),
+                ("alternate", ThinkingLevel::Max),
+                ("primary", ThinkingLevel::Medium),
             ]),
             scope(&["alternate", "primary"]),
             ChatModelChange::Model("alternate".into()),
@@ -433,15 +433,15 @@ async fn scoped_thinking_levels_must_lie_in_the_resulting_scope() {
     assert_eq!(
         scoped.preferences.scoped_thinking,
         BTreeMap::from([
-            ("alternate".into(), PiThinkingLevel::Max),
-            ("primary".into(), PiThinkingLevel::Medium),
+            ("alternate".into(), ThinkingLevel::Max),
+            ("primary".into(), ThinkingLevel::Medium),
         ])
     );
     // Narrowing the scope drops the levels of the models it removes.
     let narrowed = change(&mut client, &scoped, scope(&["alternate"])).await;
     assert_eq!(
         narrowed.preferences.scoped_thinking,
-        BTreeMap::from([("alternate".into(), PiThinkingLevel::Max)])
+        BTreeMap::from([("alternate".into(), ThinkingLevel::Max)])
     );
     daemon.stop().await;
 
@@ -475,7 +475,7 @@ fn context_settings(endpoint: &str, context_tokens: u64) -> Settings {
     }
 }
 
-fn context_config(endpoint: &str, context_tokens: u64) -> quip_runtime::ExecutionConfig {
+pub(super) fn context_config(endpoint: &str, context_tokens: u64) -> quip_runtime::ExecutionConfig {
     context_settings(endpoint, context_tokens)
         .execution_config(std::env::current_exe().unwrap(), CredentialMode::Foreground)
         .unwrap()
@@ -486,7 +486,7 @@ async fn finish_turn(client: &mut Client, listener: &TcpListener, session: &Sess
     finish_turn_with(client, listener, session, "Ceiling fixture.").await
 }
 
-async fn finish_turn_with(
+pub(super) async fn finish_turn_with(
     client: &mut Client,
     listener: &TcpListener,
     session: &Session,
@@ -524,12 +524,36 @@ async fn finish_turn_with(
 
 /// Run `/compact` and return the summary request the endpoint received, or
 /// `None` when the daemon found nothing to compact.
-async fn compact(
+pub(super) async fn compact(
     client: &mut Client,
     listener: &TcpListener,
     session: &Session,
     summarizes: bool,
 ) -> Option<Value> {
+    let summary = async {
+        let (mut stream, payload) = request(listener).await;
+        reply(
+            &mut stream,
+            &(delta(
+                json!({"content":"Summary of the earlier turns."}),
+                json!("stop"),
+            ) + "data: [DONE]\n\n"),
+        )
+        .await;
+        payload
+    };
+    compact_with(client, session, summarizes.then_some(summary)).await
+}
+
+/// Run `/compact` with `backend` answering the endpoint until the summary,
+/// and return what it returns; without one, the daemon must find nothing to
+/// compact.
+pub(super) async fn compact_with<T>(
+    client: &mut Client,
+    session: &Session,
+    backend: Option<impl std::future::Future<Output = T>>,
+) -> Option<T> {
+    let summarizes = backend.is_some();
     let ServerResult::Session(current) = ask(
         client,
         ClientAction::GetSession {
@@ -566,19 +590,9 @@ async fn compact(
         matches!(started, ServerResult::Compaction(CompactionStatus::Running)),
         "{started:?}"
     );
-    let payload = if summarizes {
-        let (mut stream, payload) = request(listener).await;
-        reply(
-            &mut stream,
-            &(delta(
-                json!({"content":"Summary of the earlier turns."}),
-                json!("stop"),
-            ) + "data: [DONE]\n\n"),
-        )
-        .await;
-        Some(payload)
-    } else {
-        None
+    let payload = match backend {
+        Some(backend) => Some(backend.await),
+        None => None,
     };
     bounded(async {
         loop {

@@ -8,7 +8,7 @@ use crate::engine::EngineRoutes;
 use crate::settings::ProvidersSettings;
 use crate::settings::{ExternalQwenSettings, ManagedLlamaSettings, ManagedOmlxSettings};
 use quip_agent::{
-    compaction::{self, FixedContextCosts},
+    compaction::{self, ConfiguredPrompt, ContextOverrides, FixedContextCosts, SystemTokenCache},
     context::SystemState,
     executor::{
         InferenceFuture, InferenceRoute, InferenceRouter, Routing, coordinated_tool_definitions,
@@ -166,47 +166,98 @@ impl ExecutionConfig {
         }
     }
 
-    /// A lower bound on the tokens every persistent chat's requests spend
-    /// before conversation history: the base and custom prompts, the native
-    /// tool schemas and the coordinated-agent tool schemas. Project
-    /// instructions, skill indexes, browser and MCP tools add to this per
-    /// chat; a turn whose ceiling cannot hold them stops with a message
-    /// naming a size that can.
-    fn fixed_context_estimate(&self, tools: &NativeTools, custom_system_prompt: &str) -> u64 {
-        self.fixed_context_costs(tools, custom_system_prompt)
-            .total()
-    }
-
+    /// The costs every persistent chat's requests carry before conversation
+    /// history, and whether the backend's tokenizer counted them; see
+    /// [`fixed_context_costs`].
     fn fixed_context_costs(
         &self,
         tools: &NativeTools,
         custom_system_prompt: &str,
-    ) -> FixedContextCosts {
-        fixed_context_costs(&self.base_system_prompt, tools, custom_system_prompt)
+    ) -> (FixedContextCosts, bool) {
+        fixed_context_costs(
+            &self.base_system_prompt,
+            tools,
+            custom_system_prompt,
+            self.default_counts(),
+        )
+    }
+
+    /// Where the counts of the default model's system prompts are.
+    fn default_counts(&self) -> Option<(&SystemTokenCache, &str)> {
+        let model = self.chat_models.first()?;
+        Some((&self.system_tokens, &model.id))
     }
 
     /// What Claude Code and Codex imports are fitted to. `live` is the
     /// daemon's saved settings, as the supervisor gets them, so an import
-    /// is fitted to the custom prompt its chat's next turn would use.
+    /// is fitted to the custom prompt, `[context]` settings and image
+    /// blocking its chat's next turn would use.
     pub(crate) fn import_destination(
         &self,
         live: Option<Arc<crate::settings::LiveSettings>>,
     ) -> ImportDestination {
         ImportDestination {
+            next_turn: self.next_turn_context(live),
+            image_tokens: self.provider.profile().image_tokens.unknown_image_tokens(),
+        }
+    }
+
+    /// What `GetDisplayProfile` answers with. `live` is the daemon's saved
+    /// settings, as the supervisor gets them.
+    pub(crate) fn daemon_display(
+        &self,
+        live: Option<Arc<crate::settings::LiveSettings>>,
+    ) -> DaemonDisplay {
+        DaemonDisplay {
+            default_model: self.chat_models.first().cloned(),
+            backend_thinking: self.request_options.reasoning,
+            profile: DisplayProfile {
+                model: self.provider.profile().model.clone(),
+                thinking: self
+                    .request_options
+                    .reasoning
+                    .map_or("off", ReasoningLevel::as_str)
+                    .to_owned(),
+                context_tokens: self.policy.context_window,
+                automatic_compaction: self.policy.automatic(),
+                context_policy: None,
+            },
+            next_turn: self.next_turn_context(live),
+        }
+    }
+
+    fn next_turn_context(
+        &self,
+        live: Option<Arc<crate::settings::LiveSettings>>,
+    ) -> NextTurnContext {
+        NextTurnContext {
             policy: self.policy,
             base_system_prompt: self.base_system_prompt.clone(),
             custom_system_prompt: self.custom_system_prompt.clone(),
-            image_tokens: self.provider.profile().image_tokens.unknown_image_tokens(),
+            thinking: self.thinking.clone(),
+            block_images: self.request_options.block_images,
             live,
+            system_tokens: self.system_tokens.clone(),
+            default_model: self.chat_models.first().map(|model| model.id.clone()),
         }
     }
 }
 
+/// The costs every persistent chat's requests carry before conversation
+/// history, and whether the backend's tokenizer counted them. An estimate
+/// is a lower bound: the base and custom prompts, the native tool schemas
+/// and the coordinated-agent tool schemas. Project instructions, skill
+/// indexes, browser and MCP tools add to it per chat; a turn whose ceiling
+/// cannot hold them stops with a message naming a size that can. When a
+/// turn on `counts`' model has counted a system prompt built from these
+/// base and custom prompts, the newest such count replaces the estimate:
+/// it is what a real chat's prompt costs, its other sections included.
 fn fixed_context_costs(
     base_system_prompt: &str,
     tools: &NativeTools,
     custom_system_prompt: &str,
-) -> FixedContextCosts {
+    counts: Option<(&SystemTokenCache, &str)>,
+) -> (FixedContextCosts, bool) {
     let mut definitions = tools.definitions();
     definitions.extend(coordinated_tool_definitions());
     let system = SystemState {
@@ -214,36 +265,175 @@ fn fixed_context_costs(
         sections: vec![("custom".into(), custom_system_prompt.to_owned())],
         tools: definitions,
     };
-    FixedContextCosts::from_system(&system, 0, 0)
+    let estimate = FixedContextCosts::from_system(&system, 0, 0);
+    let counted = counts.and_then(|(cache, model)| {
+        cache.configured(
+            model,
+            ConfiguredPrompt::new(base_system_prompt, custom_system_prompt),
+        )
+    });
+    match counted {
+        Some(tokens) => (estimate.with_counted_prompt(tokens), true),
+        None => (estimate, false),
+    }
+}
+
+/// What a new chat's turn starting now gets at the daemon's ceiling: the
+/// compaction policy with the saved `[context]` settings, the fixed costs of
+/// the base and custom prompts and the tool schemas, and the saved
+/// `[thinking]` levels.
+struct NextTurnContext {
+    /// The daemon's policy with the settings it started with.
+    policy: CompactionPolicy,
+    base_system_prompt: String,
+    /// The prompt the daemon started with, used without saved settings.
+    custom_system_prompt: String,
+    /// The levels the daemon started with, used without saved settings.
+    thinking: ThinkingPreferences,
+    /// Whether the daemon started blocking images, used without saved
+    /// settings.
+    block_images: bool,
+    live: Option<Arc<crate::settings::LiveSettings>>,
+    /// The daemon's counted system prompts.
+    system_tokens: SystemTokenCache,
+    /// The model whose counts apply: the one a new chat uses.
+    default_model: Option<String>,
+}
+
+/// The settings a turn starting now reads, from one read of the saved file.
+struct TurnStart {
+    /// Fitted to the fixed costs as a request fits it.
+    policy: CompactionPolicy,
+    fixed: FixedContextCosts,
+    /// Whether the backend's tokenizer counted `fixed`'s system prompt.
+    counted: bool,
+    thinking: ThinkingPreferences,
+    /// Requests send each image as its placeholder text.
+    block_images: bool,
+}
+
+impl NextTurnContext {
+    /// Saved settings are read again, as a turn reads them, so this can
+    /// touch the settings file.
+    fn current(&self) -> TurnStart {
+        let hot = self.live.as_ref().map(|live| live.current());
+        let (policy, custom, thinking, block_images) = match &hot {
+            Some(hot) => (
+                self.policy.with_overrides(hot.context.into()),
+                hot.custom_system_prompt.as_str(),
+                &hot.thinking,
+                hot.images.block_images,
+            ),
+            None => (
+                self.policy,
+                self.custom_system_prompt.as_str(),
+                &self.thinking,
+                self.block_images,
+            ),
+        };
+        let counts = self
+            .default_model
+            .as_deref()
+            .map(|model| (&self.system_tokens, model));
+        let (fixed, counted) = fixed_context_costs(
+            &self.base_system_prompt,
+            &NativeTools::new(),
+            custom,
+            counts,
+        );
+        TurnStart {
+            policy: policy.with_fixed_costs(fixed),
+            fixed,
+            counted,
+            thinking: thinking.clone(),
+            block_images,
+        }
+    }
 }
 
 /// The parts of a daemon's execution settings a Claude Code or Codex import
 /// is fitted to.
 pub(crate) struct ImportDestination {
-    policy: CompactionPolicy,
-    base_system_prompt: String,
-    /// The prompt the daemon started with, used without saved settings.
-    custom_system_prompt: String,
+    next_turn: NextTurnContext,
+    /// Each sent image's vision tokens, at most.
     image_tokens: u64,
-    live: Option<Arc<crate::settings::LiveSettings>>,
 }
 
 impl ImportDestination {
-    /// A new chat at the daemon's ceiling, with the fixed prompt and tool
-    /// costs of a turn starting now. Saved settings are read again, as a
-    /// turn reads them, so this can touch the settings file.
+    /// A new chat at the daemon's ceiling, with the compaction trigger, the
+    /// fixed prompt and tool costs and the image costs of a turn starting
+    /// now. Saved settings are read again, as a turn reads them, so this
+    /// can touch the settings file.
     pub(crate) fn target(&self) -> crate::interchange::ImportTarget {
-        let hot = self.live.as_ref().map(|live| live.current());
-        let custom = hot
-            .as_ref()
-            .map_or(self.custom_system_prompt.as_str(), |hot| {
-                hot.custom_system_prompt.as_str()
-            });
-        crate::interchange::ImportTarget::new(
-            self.policy,
-            fixed_context_costs(&self.base_system_prompt, &NativeTools::new(), custom),
-            self.image_tokens,
+        let TurnStart {
+            policy,
+            fixed,
+            block_images,
+            ..
+        } = self.next_turn.current();
+        // A blocked image costs its placeholder text. Charging it to every
+        // image, not once per run of images, can only overestimate.
+        let image_tokens = if block_images {
+            compaction::estimate_text(quip_agent::bridge::BLOCKED_IMAGE_TEXT).tokens
+        } else {
+            self.image_tokens
+        };
+        crate::interchange::ImportTarget::new(policy, fixed, image_tokens)
+    }
+}
+
+/// The daemon's display profile: its default model and its ceiling, fixed
+/// at startup, with the level and the compaction a new chat's turn starting
+/// now gets.
+pub(crate) struct DaemonDisplay {
+    /// The startup values, with automatic compaction as the daemon started.
+    profile: DisplayProfile,
+    /// The model a chat without a saved model uses, if the daemon has one.
+    default_model: Option<ChatModel>,
+    /// The level the backend uses without saved levels.
+    backend_thinking: Option<ReasoningLevel>,
+    next_turn: NextTurnContext,
+}
+
+impl DaemonDisplay {
+    /// What `GetDisplayProfile` answers: nothing for a daemon without
+    /// inference, else the profile with the saved `[context]` and
+    /// `[thinking]` settings, read again for each answer as a turn starting
+    /// now reads them. A read can take a parse, so it runs on a blocking
+    /// thread.
+    pub(crate) async fn answer(display: Option<&Arc<Self>>) -> Option<DisplayProfile> {
+        let display = display?;
+        if display.next_turn.live.is_none() {
+            return Some(display.now());
+        }
+        let worker = Arc::clone(display);
+        Some(
+            tokio::task::spawn_blocking(move || worker.now())
+                .await
+                .unwrap_or_else(|_| display.profile.clone()),
         )
+    }
+
+    fn now(&self) -> DisplayProfile {
+        let TurnStart {
+            policy,
+            fixed,
+            counted,
+            thinking,
+            ..
+        } = self.next_turn.current();
+        let level = self
+            .default_model
+            .as_ref()
+            .map_or(self.backend_thinking, |model| {
+                default_level(model, &thinking, self.backend_thinking)
+            });
+        DisplayProfile {
+            thinking: level.map_or("off", ReasoningLevel::as_str).into(),
+            automatic_compaction: policy.automatic(),
+            context_policy: Some(policy.view_with_fixed(fixed, counted)),
+            ..self.profile.clone()
+        }
     }
 }
 
@@ -255,26 +445,40 @@ pub(super) struct ContextChoices {
     choices: Arc<[u64]>,
     reason: Arc<str>,
     hint: &'static str,
+    /// The turn policy at the daemon ceiling, with the `[context]` settings.
+    policy: CompactionPolicy,
+    /// What every persistent chat's requests carry before history.
+    fixed: FixedContextCosts,
+    /// Whether the backend's tokenizer counted `fixed`'s system prompt.
+    counted: bool,
 }
 
 impl ContextChoices {
+    /// The choices for turns that use `policy`, the daemon's policy with
+    /// the turn's `[context]` settings, and `custom_system_prompt`.
     pub(super) fn new(
         config: &ExecutionConfig,
         tools: &NativeTools,
         custom_system_prompt: &str,
+        policy: CompactionPolicy,
     ) -> Self {
-        let limit = config.policy.context_window;
+        let (fixed, counted) = config.fixed_context_costs(tools, custom_system_prompt);
         Self {
-            limit,
-            choices: context_choices(
-                limit,
-                config.fixed_context_estimate(tools, custom_system_prompt),
-                config.policy.provider_max_output_tokens,
-            )
-            .into(),
+            limit: policy.context_window,
+            choices: context_choices(policy, fixed).into(),
             reason: config.capacity.reason().into(),
             hint: config.capacity.raise_hint(),
+            policy,
+            fixed,
+            counted,
         }
+    }
+
+    /// The compaction budgets a turn gets at `ceiling`, fitted to the costs
+    /// every persistent chat carries as a request fits them.
+    fn view(&self, ceiling: u64) -> Option<ContextPolicyView> {
+        let policy = self.policy.with_ceiling(Some(ceiling)).ok()?;
+        Some(policy.view_with_fixed(self.fixed, self.counted))
     }
 
     /// A stored request above a later, smaller ceiling is clamped rather than
@@ -284,27 +488,66 @@ impl ContextChoices {
     }
 }
 
-/// Powers of two from the smallest usable ceiling below `limit`, then `limit`.
-/// A ceiling is usable when it [holds](CompactionPolicy::holds_fixed) the
-/// fixed request cost, as a turn requires before its request.
-pub(crate) fn context_choices(limit: u64, fixed_tokens: u64, max_output_tokens: u64) -> Vec<u64> {
+/// Powers of two from the smallest usable ceiling below `policy`'s window,
+/// then the window. A ceiling is usable when `policy`, lowered to it with its
+/// `[context]` settings, [holds](CompactionPolicy::holds_fixed_costs) the
+/// fixed system prompt and tool schemas with room for a summary below its
+/// compaction trigger: a turn accepts exactly these ceilings, and a chat at
+/// one can compact.
+pub(crate) fn context_choices(policy: CompactionPolicy, fixed: FixedContextCosts) -> Vec<u64> {
+    let limit = policy.context_window;
     let mut choices: Vec<u64> =
         std::iter::successors(Some(MINIMUM_CONTEXT_CHOICE), |tokens| tokens.checked_mul(2))
             .take_while(|tokens| *tokens < limit)
             .filter(|tokens| {
-                CompactionPolicy::for_capacity(*tokens, max_output_tokens)
-                    .is_ok_and(|policy| policy.holds_fixed(fixed_tokens))
+                policy
+                    .with_ceiling(Some(*tokens))
+                    .is_ok_and(|policy| policy.holds_fixed_costs(fixed))
             })
             .collect();
     choices.push(limit);
     choices
 }
 
+/// The saved level that applies to `model`, as one is picked on a model
+/// switch: its `[thinking.models]` entry when that names one of the seven thinking levels,
+/// else `[thinking].default`, clamped to the levels the model offers. A
+/// value that is not one of those levels, such as an external provider's
+/// effort, is ignored here. `None` when neither is saved or the model offers
+/// no levels.
+fn saved_level(model: &ChatModel, thinking: &ThinkingPreferences) -> Option<ReasoningLevel> {
+    thinking
+        .models
+        .get(&model.id)
+        .and_then(|value| ThinkingLevel::parse(value))
+        .or(thinking.default)
+        .and_then(|level| level.clamp(&model.thinking_levels))
+}
+
+/// The level a chat without its own level gets on `model`: the saved level
+/// for that model or the saved default, else `backend`, the backend's
+/// default, clamped to the model's levels; else the
+/// model's first level. `None` for a model without levels.
+fn default_level(
+    model: &ChatModel,
+    thinking: &ThinkingPreferences,
+    backend: Option<ReasoningLevel>,
+) -> Option<ReasoningLevel> {
+    let levels = &model.thinking_levels;
+    saved_level(model, thinking)
+        .or_else(|| backend.and_then(|level| ThinkingLevel::from(level).clamp(levels)))
+        .or_else(|| levels.first().copied())
+}
+
 #[derive(Clone)]
 pub(super) struct ChatInference {
     journal: JournalHandle,
     models: Arc<[ChatModel]>,
+    /// The level the backend uses without saved levels.
     default_reasoning: Option<ReasoningLevel>,
+    /// The saved levels of the turn this serves, or read now for a chat
+    /// model request.
+    thinking: Arc<ThinkingPreferences>,
     context: ContextChoices,
     provider: OpenAiProvider,
     admission: Arc<Semaphore>,
@@ -405,6 +648,16 @@ impl ExternalModel<'_> {
             Self::Claude(model) => model.ceiling(preferences),
             Self::Codex(model) => model.ceiling(preferences),
         }
+    }
+
+    /// The policy at `ceiling` under the `[context]` settings in
+    /// `overrides`, as the model's route builds it.
+    fn policy(&self, ceiling: u64, overrides: ContextOverrides) -> Option<CompactionPolicy> {
+        match self {
+            Self::Claude(model) => model.policy(ceiling),
+            Self::Codex(model) => model.policy(ceiling),
+        }
+        .map(|policy| policy.with_overrides(overrides))
     }
 
     /// The effort the chat shows for this model.
@@ -521,6 +774,9 @@ impl ChatInference {
         }
     }
 
+    /// The chat's model and level. The chat's own level comes first, then
+    /// the saved levels and the backend's default, each clamped to the
+    /// levels the model offers, as an applied level is clamped.
     fn selection<'a>(
         &self,
         view: &'a ChatView,
@@ -531,25 +787,106 @@ impl ChatInference {
             .as_ref()
             .and_then(|id| view.models.iter().find(|model| model.id == *id))
             .unwrap_or(&view.models[0]);
-        let reasoning = preferences
-            .thinking
-            .filter(|level| model.thinking_levels.contains(level))
-            .or_else(|| {
-                self.default_reasoning
-                    .filter(|level| model.thinking_levels.contains(level))
-            })
-            .or_else(|| model.thinking_levels.first().copied());
-        (model, reasoning)
+        (model, self.level_on(model, preferences.thinking))
+    }
+
+    /// The level a chat whose own level is `own` gets on `model`.
+    fn level_on(&self, model: &ChatModel, own: Option<ReasoningLevel>) -> Option<ReasoningLevel> {
+        own.and_then(|level| ThinkingLevel::from(level).clamp(&model.thinking_levels))
+            .or_else(|| self.default_level(model))
+    }
+
+    /// The level `model` gets without the chat's own level.
+    fn default_level(&self, model: &ChatModel) -> Option<ReasoningLevel> {
+        default_level(model, &self.thinking, self.default_reasoning)
+    }
+
+    /// The chat's own level after a switch to `model` that sets none, as
+    /// the upstream `_getThinkingLevelForModelSwitch` and `setThinkingLevel` give
+    /// it. A level saved for `model`, or a saved default, replaces `own`:
+    /// the chat then has none and follows the saved levels, so a later save
+    /// reaches it, where upstream writes the level. Otherwise `own` is kept,
+    /// clamped to the model's levels and stored clamped, so
+    /// the next switch starts from the clamped level; a model without levels
+    /// leaves `off`. A chat without its own level keeps following the saved
+    /// levels and the backend's default. A Claude or Codex model takes an
+    /// effort instead of a level, so a switch to one keeps `own` as it is
+    /// for a later switch back.
+    fn level_after_switch(
+        &self,
+        view: &ChatView,
+        own: Option<ReasoningLevel>,
+        model: &ChatModel,
+    ) -> Option<ReasoningLevel> {
+        if view.external(&model.id).is_some() {
+            return own;
+        }
+        if saved_level(model, &self.thinking).is_some() {
+            return None;
+        }
+        own.map(|level| {
+            ThinkingLevel::from(level)
+                .clamp(&model.thinking_levels)
+                .unwrap_or(ReasoningLevel::Off)
+        })
+    }
+
+    /// `preferences` as a chat on the Claude or Codex `model` uses them:
+    /// without an effort of the chat's own that the model offers, the
+    /// effort `[thinking.models]` saves for the model, when it offers that
+    /// (EP §6.3). Otherwise the model's default applies.
+    fn with_saved_effort(
+        &self,
+        model: &ChatModel,
+        mut preferences: ChatModelPreferences,
+    ) -> ChatModelPreferences {
+        if let Some(external) = &model.external
+            && !preferences
+                .effort
+                .as_deref()
+                .is_some_and(|effort| external.offers_effort(effort))
+            && let Some(saved) = self
+                .thinking
+                .models
+                .get(&model.id)
+                .filter(|saved| external.offers_effort(saved))
+        {
+            preferences.effort = Some(saved.clone());
+        }
+        preferences
+    }
+
+    /// The global default as the thinking selector marks it: the saved default as saved, else
+    /// the backend's.
+    fn thinking_default(&self) -> Option<String> {
+        self.thinking
+            .default
+            .map(ThinkingLevel::as_str)
+            .or_else(|| self.default_reasoning.map(ReasoningLevel::as_str))
+            .map(str::to_owned)
     }
 
     fn state(&self, session_id: SessionId, preferences: ChatModelPreferences) -> ChatModelState {
         let view = self.view();
         let (model, reasoning) = self.selection(&view, &preferences);
+        let default_thinking = self.default_level(model);
+        // What a switch without a level gives, so a client can preview it.
+        let switch_thinking = view
+            .models
+            .iter()
+            .filter(|other| other.id != model.id)
+            .filter_map(|other| {
+                let own = self.level_after_switch(&view, preferences.thinking, other);
+                Some((other.id.clone(), self.level_on(other, own)?))
+            })
+            .collect();
+        let context_tokens = self.context.effective(preferences.context_tokens);
         let mut display = DisplayProfile {
             model: model.id.clone(),
             thinking: reasoning.map_or("off", ReasoningLevel::as_str).into(),
-            context_tokens: self.context.effective(preferences.context_tokens),
-            automatic_compaction: true,
+            context_tokens,
+            automatic_compaction: self.context.policy.automatic(),
+            context_policy: self.context.view(context_tokens),
         };
         let mut context_limit = self.context.limit;
         let mut context_choices = self.context.choices.to_vec();
@@ -559,9 +896,12 @@ impl ChatInference {
         if let Some(external) = view.external(&model.id) {
             let context = model.context.clone().unwrap_or_default();
             display.thinking = external
-                .effort(&preferences)
+                .effort(&self.with_saved_effort(model, preferences.clone()))
                 .unwrap_or_else(|| "off".into());
             display.context_tokens = external.ceiling(&preferences);
+            display.context_policy = external
+                .policy(display.context_tokens, self.context.policy.overrides)
+                .map(CompactionPolicy::view);
             context_limit = model.context_tokens;
             context_choices = context.choices;
             context_reason = context.reason;
@@ -583,7 +923,9 @@ impl ChatInference {
             context_choices,
             context_reason,
             context_hint,
-            default_thinking: self.default_reasoning,
+            default_thinking,
+            thinking_default: self.thinking_default(),
+            switch_thinking,
             providers: view
                 .claude
                 .as_deref()
@@ -613,8 +955,10 @@ impl ChatInference {
     /// Applies one change, or one batch, as a single revision. Scoped
     /// thinking levels are checked against the scope that results from the
     /// whole change; without a new map, the levels of models no longer in
-    /// scope are dropped. A scoped level is any of Pi's, kept as requested:
-    /// whoever applies it clamps it to its model, as Pi does when cycling.
+    /// scope are dropped. A scoped level is any of the seven, kept as requested:
+    /// whoever applies it clamps it to its model, as cycling does.
+    /// A model change without a level in the same batch takes the level
+    /// saved for the new model, as a model switch does.
     fn apply(
         &self,
         preferences: &mut ChatModelPreferences,
@@ -627,11 +971,14 @@ impl ChatInference {
                 if changes.is_empty() || changes.len() > MAX_CHAT_MODEL_BATCH {
                     return Err(batch_error());
                 }
+                let level = changes
+                    .iter()
+                    .any(|change| matches!(change, ChatModelChange::Thinking(_)));
                 for change in changes {
-                    self.apply_one(&view, preferences, change, &mut scoped_thinking)?;
+                    self.apply_one(&view, preferences, change, level, &mut scoped_thinking)?;
                 }
             }
-            change => self.apply_one(&view, preferences, change, &mut scoped_thinking)?,
+            change => self.apply_one(&view, preferences, change, false, &mut scoped_thinking)?,
         }
         let ChatModelPreferences {
             scoped_models,
@@ -649,11 +996,13 @@ impl ChatInference {
         Ok(())
     }
 
+    /// `level` says whether the change this belongs to sets a level.
     fn apply_one(
         &self,
         view: &ChatView,
         preferences: &mut ChatModelPreferences,
         change: ChatModelChange,
+        level: bool,
         scoped_thinking: &mut bool,
     ) -> std::result::Result<(), ProtocolError> {
         match change {
@@ -663,6 +1012,10 @@ impl ChatInference {
                         ErrorCode::InvalidRequest,
                         "model is unavailable on this inference backend",
                     ));
+                };
+                if !level && let Some(model) = view.models.iter().find(|model| model.id == id) {
+                    preferences.thinking =
+                        self.level_after_switch(view, preferences.thinking, model);
                 }
                 // An effort the new model does not offer is cleared.
                 if preferences.effort.as_ref().is_some_and(|effort| {
@@ -801,6 +1154,7 @@ impl InferenceRouter for ChatInference {
                 return Ok(Routing::Blocked(reason));
             }
             let (model, reasoning) = self.selection(&view, &preferences);
+            let effort = || self.with_saved_effort(model, preferences.clone());
             if let (Some(external), Some(claude), Some(resolution)) = (
                 &self.external,
                 view.claude_model(&model.id),
@@ -811,7 +1165,8 @@ impl InferenceRouter for ChatInference {
                     session,
                     resolution,
                     claude,
-                    &preferences,
+                    &effort(),
+                    self.context.policy.overrides,
                 ));
             }
             if let (Some(external), Some(codex), Some(resolution)) = (
@@ -824,7 +1179,8 @@ impl InferenceRouter for ChatInference {
                     session,
                     resolution,
                     codex,
-                    &preferences,
+                    &effort(),
+                    self.context.policy.overrides,
                 ));
             }
             let mut route = match &self.managed {
@@ -849,6 +1205,7 @@ impl InferenceRouter for ChatInference {
                         gate: None,
                         reasoning,
                         context_tokens: None,
+                        model: None,
                         policy: None,
                         larger_policies: Vec::new(),
                         revoked: Cancellation::new(),
@@ -860,6 +1217,8 @@ impl InferenceRouter for ChatInference {
             route.context_tokens = preferences
                 .context_tokens
                 .map(|_| self.context.effective(preferences.context_tokens));
+            // Every instance of a managed model counts alike.
+            route.model = Some(model.id.clone());
             Ok(Some(route).into())
         })
     }
@@ -879,6 +1238,7 @@ impl Supervisor {
             journal: journal.clone(),
             models: self.config.chat_models.clone(),
             default_reasoning: self.config.request_options.reasoning,
+            thinking: Arc::new(turn.thinking.clone()),
             context: self.context_choices(turn),
             provider: self.config.provider.clone(),
             admission: self.admission.clone(),
@@ -981,16 +1341,21 @@ impl Supervisor {
     }
 
     fn context_choices(&self, turn: &TurnSettings) -> ContextChoices {
+        let key = (turn.generation, self.config.system_tokens.revision());
         let mut cached = self
             .context_choices
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         match &*cached {
-            Some((generation, choices)) if *generation == turn.generation => choices.clone(),
+            Some((built, choices)) if *built == key => choices.clone(),
             _ => {
-                let choices =
-                    ContextChoices::new(&self.config, &self.tools, &turn.custom_system_prompt);
-                *cached = Some((turn.generation, choices.clone()));
+                let choices = ContextChoices::new(
+                    &self.config,
+                    &self.tools,
+                    &turn.custom_system_prompt,
+                    turn.policy,
+                );
+                *cached = Some((key, choices.clone()));
                 choices
             }
         }
@@ -1039,33 +1404,199 @@ mod tests {
     use super::*;
     use std::collections::BTreeMap;
 
+    fn automatic(limit: u64, output: u64) -> CompactionPolicy {
+        CompactionPolicy::for_capacity(limit, output).unwrap()
+    }
+
+    /// Fixed costs that are all system prompt.
+    fn prompt(tokens: u64) -> FixedContextCosts {
+        FixedContextCosts {
+            system_prompt: tokens,
+            ..FixedContextCosts::default()
+        }
+    }
+
     #[test]
     fn context_choices_start_at_the_usable_floor_and_end_at_the_limit() {
         assert_eq!(
-            context_choices(1_048_576, 8_000, 32_768),
+            context_choices(automatic(1_048_576, 32_768), prompt(8_000)),
             [16_384, 32_768, 65_536, 131_072, 262_144, 524_288, 1_048_576]
-        );
-        // A ceiling must hold the fixed cost beside a summary: 10,000 tokens
-        // fit 16K's 12,288-token trigger alone, but not with its 4,252
-        // tokens of summary room.
-        assert_eq!(
-            context_choices(1_048_576, 10_000, 32_768),
-            [32_768, 65_536, 131_072, 262_144, 524_288, 1_048_576]
         );
         // A limit that is not a power of two is still offered, as automatic sizing.
         assert_eq!(
-            context_choices(200_000, 8_000, 32_768),
+            context_choices(automatic(200_000, 32_768), prompt(8_000)),
             [16_384, 32_768, 65_536, 131_072, 200_000]
         );
+        // A ceiling must hold the fixed cost beside a summary: 10,000 tokens
+        // fit 16K's 12,288-token trigger alone, but not with its 4,252
+        // tokens of summary room, so a chat there could never compact.
+        assert_eq!(
+            context_choices(automatic(1_048_576, 32_768), prompt(10_000)),
+            [32_768, 65_536, 131_072, 262_144, 524_288, 1_048_576]
+        );
+        // Likewise 45,000 counted tokens at 65,536 (trigger 49,152, 4,252
+        // tokens of summary room).
+        assert_eq!(
+            context_choices(automatic(1_048_576, 32_768), prompt(45_000)),
+            [131_072, 262_144, 524_288, 1_048_576]
+        );
         // 8K is never offered, even when the fixed cost would fit.
-        assert_eq!(context_choices(32_768, 1_000, 4_096), [16_384, 32_768]);
+        assert_eq!(
+            context_choices(automatic(32_768, 4_096), prompt(1_000)),
+            [16_384, 32_768]
+        );
         // Large prompts raise the floor past ceilings that cannot hold them.
         assert_eq!(
-            context_choices(262_144, 40_000, 32_768),
+            context_choices(automatic(262_144, 32_768), prompt(40_000)),
             [65_536, 131_072, 262_144]
         );
         // A limit below the floor remains the only choice.
-        assert_eq!(context_choices(8_192, 10_000, 1_024), [8_192]);
+        assert_eq!(
+            context_choices(automatic(8_192, 1_024), prompt(10_000)),
+            [8_192]
+        );
+    }
+
+    /// Ceilings are offered under the turn's `[context]` settings, exactly
+    /// when a turn at that ceiling passes its shortfall check.
+    #[test]
+    fn context_choices_follow_the_configured_reserve_as_turns_judge_ceilings() {
+        use quip_agent::compaction::ContextOverrides;
+        let reserve = |policy: CompactionPolicy, tokens| {
+            policy.with_overrides(ContextOverrides {
+                reserve: Some(tokens),
+                ..ContextOverrides::default()
+            })
+        };
+        // At 16,384 the automatic reserve is 4,096, so the trigger is
+        // 12,288: 9,000 tokens of prompt and 4,252 tokens of summary room
+        // do not fit, but they do under a 2,048-token reserve.
+        assert_eq!(
+            context_choices(automatic(65_536, 4_096), prompt(9_000)),
+            [32_768, 65_536]
+        );
+        let smaller = reserve(automatic(65_536, 4_096), 2_048);
+        assert_eq!(
+            context_choices(smaller, prompt(9_000)),
+            [16_384, 32_768, 65_536]
+        );
+        // A larger reserve removes no choice: a request whose fixed costs it
+        // crowds out uses the automatic reserve.
+        let larger = reserve(automatic(1_048_576, 32_768), 1 << 24);
+        for tokens in [10_000, 400_000, 900_000] {
+            assert_eq!(
+                context_choices(larger, prompt(tokens)),
+                context_choices(automatic(1_048_576, 32_768), prompt(tokens)),
+                "{tokens}"
+            );
+        }
+        assert_eq!(
+            context_choices(larger, prompt(400_000)),
+            [524_288, 1_048_576]
+        );
+        for (policy, tokens) in [(smaller, 9_000), (larger, 400_000), (larger, 900_000)] {
+            let fixed = prompt(tokens);
+            let offered = context_choices(policy, fixed);
+            for ceiling in [16_384, 32_768, 65_536, 131_072, 262_144, 524_288] {
+                if ceiling >= policy.context_window {
+                    continue;
+                }
+                let chat = policy.with_ceiling(Some(ceiling)).unwrap();
+                assert_eq!(
+                    offered.contains(&ceiling),
+                    chat.ceiling_shortfall(policy, fixed).is_none(),
+                    "{tokens} at {ceiling}"
+                );
+            }
+        }
+    }
+
+    /// Every ceiling `/model` offers lets a chat there compact: its turn
+    /// policy passes the fit check compaction makes first, and every ceiling
+    /// it leaves out fails it. This holds under a 32,768-token output limit,
+    /// as under 4,096.
+    #[test]
+    fn every_offered_ceiling_leaves_room_to_compact() {
+        use quip_agent::compaction::{ContextCosts, ContextOverrides};
+        let reserves = [None, Some(2_048), Some(1 << 24)];
+        for (limit, output) in [(1_048_576, 32_768), (1_048_576, 4_096), (65_536, 32_768)] {
+            for reserve in reserves {
+                let policy = automatic(limit, output).with_overrides(ContextOverrides {
+                    reserve,
+                    ..ContextOverrides::default()
+                });
+                for tokens in (1_000..1_000_000).step_by(1_999) {
+                    let fixed = prompt(tokens);
+                    let offered = context_choices(policy, fixed);
+                    let mut ceiling = MINIMUM_CONTEXT_CHOICE;
+                    while ceiling < limit {
+                        let chat = policy
+                            .with_ceiling(Some(ceiling))
+                            .unwrap()
+                            .with_fixed_costs(fixed);
+                        let fits = chat.check_fixed_fit(&ContextCosts::from(fixed)).is_ok();
+                        assert_eq!(
+                            offered.contains(&ceiling),
+                            fits,
+                            "{limit}/{output} {reserve:?}: {tokens} at {ceiling}"
+                        );
+                        assert_eq!(
+                            chat.ceiling_shortfall(policy, fixed).is_none(),
+                            fits,
+                            "{limit}/{output} {reserve:?}: {tokens} at {ceiling}"
+                        );
+                        ceiling *= 2;
+                    }
+                }
+            }
+        }
+    }
+
+    /// An import is charged for images as its chat's next request would send
+    /// them: vision tokens, or while images are blocked their placeholder
+    /// text. Saved settings decide when the daemon has them.
+    #[test]
+    fn imports_charge_blocked_images_as_their_placeholder() {
+        use crate::settings::{LiveSettings, Settings, SettingsBaseline, SettingsStore};
+        let mut config = ExecutionConfig::qwen(
+            "http://127.0.0.1:1/v1/chat/completions",
+            "fixture",
+            std::env::current_exe().unwrap(),
+            65_536,
+            4_096,
+        )
+        .unwrap();
+        let vision = config
+            .provider
+            .profile()
+            .image_tokens
+            .unknown_image_tokens();
+        let placeholder = compaction::estimate_text(quip_agent::bridge::BLOCKED_IMAGE_TEXT).tokens;
+        assert!(placeholder < vision);
+        let charged = |config: &ExecutionConfig, live: Option<&Arc<LiveSettings>>| {
+            config
+                .import_destination(live.cloned())
+                .target()
+                .image_tokens
+        };
+        assert_eq!(charged(&config, None), vision);
+        config.request_options.block_images = true;
+        assert_eq!(charged(&config, None), placeholder);
+
+        let root = tempfile::tempdir().unwrap();
+        let store = SettingsStore::open(root.path().join("config")).unwrap();
+        let first = store.initialize(Settings::default()).unwrap();
+        let live = Arc::new(LiveSettings::new(SettingsBaseline::new(
+            store.clone(),
+            Some(first.clone()),
+            first.settings.clone(),
+        )));
+        // The saved value replaces the one the daemon started with.
+        assert_eq!(charged(&config, Some(&live)), vision);
+        let mut settings = first.settings.clone();
+        settings.images.block_images = true;
+        store.update(&first.stamp, settings).unwrap();
+        assert_eq!(charged(&config, Some(&live)), placeholder);
     }
 
     /// Models with different levels, which one external endpoint cannot have.
@@ -1084,7 +1615,8 @@ mod tests {
             journal: JournalHandle::new(sender),
             models: models.into(),
             default_reasoning: Some(ReasoningLevel::High),
-            context: ContextChoices::new(&config, &NativeTools::new(), ""),
+            thinking: Arc::default(),
+            context: ContextChoices::new(&config, &NativeTools::new(), "", config.policy),
             provider: config.provider.clone(),
             admission: Arc::new(Semaphore::new(1)),
             managed: None,
@@ -1180,12 +1712,12 @@ mod tests {
             (chosen.model.as_deref(), chosen.thinking),
             (Some("plain"), Some(ReasoningLevel::Xhigh))
         );
-        // A scoped level is kept as Pi's requested level, even one its model
-        // lacks, because it is clamped where it applies, as in Pi.
+        // A scoped level is kept as the requested level, even one its model
+        // lacks, because it is clamped where it applies.
         let requested = BTreeMap::from([
-            ("off-only".into(), PiThinkingLevel::Max),
-            ("plain".into(), PiThinkingLevel::Medium),
-            ("qwen".into(), PiThinkingLevel::Minimal),
+            ("off-only".into(), ThinkingLevel::Max),
+            ("plain".into(), ThinkingLevel::Medium),
+            ("qwen".into(), ThinkingLevel::Minimal),
         ]);
         let every = apply(
             &initial,
@@ -1202,8 +1734,8 @@ mod tests {
             ChatModelChange::Batch(vec![
                 scope.clone(),
                 ChatModelChange::ScopedThinking(BTreeMap::from([
-                    ("off-only".into(), PiThinkingLevel::Off),
-                    ("qwen".into(), PiThinkingLevel::Low),
+                    ("off-only".into(), ThinkingLevel::Off),
+                    ("qwen".into(), ThinkingLevel::Low),
                 ])),
             ]),
         )
@@ -1220,7 +1752,7 @@ mod tests {
                 &stale,
                 ChatModelChange::ScopedThinking(BTreeMap::from([(
                     "retired".into(),
-                    PiThinkingLevel::High
+                    ThinkingLevel::High
                 )]))
             ),
             Err("scoped thinking levels must name models in the chat's model scope".into())
@@ -1237,6 +1769,389 @@ mod tests {
                 ChatModelChange::Batch(vec![ChatModelChange::Batch(vec![scope])])
             ),
             Err("a chat model batch needs one to eight non-batch changes".into())
+        );
+    }
+
+    /// The resolution: the chat's own level, then the level saved for the
+    /// model, then the saved default, then the backend's, each clamped to
+    /// the model's levels.
+    #[test]
+    fn levels_come_from_the_chat_then_the_saved_levels_then_the_backend_clamped() {
+        let two = ChatModel {
+            thinking_levels: vec![ReasoningLevel::Off, ReasoningLevel::Low],
+            ..chat_model("two", "OpenAI-compatible", false)
+        };
+        let models = vec![
+            chat_model("qwen", "oMLX", true),
+            two,
+            chat_model("plain", "OpenAI-compatible", false),
+        ];
+        // The level shown for the chat, and the level it gets without its
+        // own.
+        let resolve = |inference: &ChatInference, model: &str, own: Option<ReasoningLevel>| {
+            let preferences = ChatModelPreferences {
+                model: Some(model.into()),
+                thinking: own,
+                ..ChatModelPreferences::default()
+            };
+            let state = inference.state(SessionId::new(), preferences);
+            (state.display.thinking, state.default_thinking)
+        };
+        let shown = |own: &str, default: Option<ReasoningLevel>| (own.to_owned(), default);
+        let saved = |thinking: ThinkingPreferences| ChatInference {
+            thinking: Arc::new(thinking),
+            ..inference(models.clone())
+        };
+        use ReasoningLevel::{High, Low, Off, Xhigh};
+
+        // Without saved levels the backend's high is clamped: a model
+        // without it gets the nearest level below, not its first level.
+        let backend = saved(ThinkingPreferences::default());
+        assert_eq!(resolve(&backend, "qwen", None), shown("high", Some(High)));
+        assert_eq!(resolve(&backend, "two", None), shown("low", Some(Low)));
+        assert_eq!(resolve(&backend, "plain", None), shown("off", None));
+        // The chat's own level is clamped too.
+        assert_eq!(
+            resolve(&backend, "two", Some(Xhigh)),
+            shown("low", Some(Low))
+        );
+        assert_eq!(resolve(&backend, "plain", Some(Xhigh)), shown("off", None));
+
+        // A saved default replaces the backend's, clamped upward first.
+        let medium = saved(ThinkingPreferences {
+            default: Some(ThinkingLevel::Medium),
+            ..ThinkingPreferences::default()
+        });
+        assert_eq!(resolve(&medium, "qwen", None), shown("high", Some(High)));
+        assert_eq!(resolve(&medium, "two", None), shown("low", Some(Low)));
+        let minimal = saved(ThinkingPreferences {
+            default: Some(ThinkingLevel::Minimal),
+            ..ThinkingPreferences::default()
+        });
+        assert_eq!(resolve(&minimal, "qwen", None), shown("low", Some(Low)));
+        // The chat's own level still comes first.
+        assert_eq!(
+            resolve(&minimal, "qwen", Some(Off)),
+            shown("off", Some(Low))
+        );
+
+        // A level saved for a model comes before the default, and a value
+        // that is not one of the seven levels is ignored.
+        let per_model = saved(ThinkingPreferences {
+            default: Some(ThinkingLevel::Max),
+            models: BTreeMap::from([
+                ("two".into(), "off".into()),
+                ("qwen".into(), "turbo".into()),
+            ]),
+        });
+        assert_eq!(resolve(&per_model, "two", None), shown("off", Some(Off)));
+        assert_eq!(
+            resolve(&per_model, "qwen", None),
+            shown("xhigh", Some(Xhigh))
+        );
+        assert_eq!(
+            resolve(&per_model, "two", Some(Low)),
+            shown("low", Some(Off))
+        );
+
+        // Without a backend default a model starts at its first level.
+        let first = ChatInference {
+            default_reasoning: None,
+            ..backend.clone()
+        };
+        assert_eq!(resolve(&first, "qwen", None), shown("off", Some(Off)));
+        assert_eq!(resolve(&first, "two", Some(Xhigh)), shown("low", Some(Off)));
+
+        // The marked global default is the saved default as saved, else
+        // the backend's, whatever the chat's model offers.
+        let marked = |inference: &ChatInference| {
+            inference
+                .state(SessionId::new(), ChatModelPreferences::default())
+                .thinking_default
+        };
+        assert_eq!(marked(&backend).as_deref(), Some("high"));
+        assert_eq!(marked(&medium).as_deref(), Some("medium"));
+        assert_eq!(marked(&per_model).as_deref(), Some("max"));
+        assert_eq!(marked(&first), None);
+    }
+
+    /// The upstream `_getThinkingLevelForModelSwitch`: a level saved for the new
+    /// model, or a saved default, replaces the chat's own level, unless the
+    /// same change sets one. Otherwise the chat keeps its level, stored
+    /// clamped as the upstream `setThinkingLevel` stores it.
+    #[test]
+    fn a_model_switch_takes_the_saved_level_for_the_new_model() {
+        let models = vec![
+            chat_model("qwen", "oMLX", true),
+            chat_model("other", "oMLX", true),
+            chat_model("plain", "OpenAI-compatible", false),
+            ChatModel {
+                thinking_levels: vec![ReasoningLevel::Off, ReasoningLevel::Low],
+                ..chat_model("two", "OpenAI-compatible", false)
+            },
+        ];
+        let saved = |thinking: ThinkingPreferences| ChatInference {
+            thinking: Arc::new(thinking),
+            ..inference(models.clone())
+        };
+        let own = ChatModelPreferences {
+            model: Some("qwen".into()),
+            thinking: Some(ReasoningLevel::Xhigh),
+            ..ChatModelPreferences::default()
+        };
+        let apply = |inference: &ChatInference, change| {
+            let mut preferences = own.clone();
+            inference.apply(&mut preferences, change).unwrap();
+            preferences
+        };
+        let switch = |id: &str| ChatModelChange::Model(id.into());
+        // The chat's level after switching through `ids` in turn.
+        let through = |inference: &ChatInference, ids: &[&str]| {
+            let mut preferences = own.clone();
+            for id in ids {
+                inference.apply(&mut preferences, switch(id)).unwrap();
+            }
+            preferences.thinking
+        };
+
+        // Without saved levels the chat keeps its own, stored clamped, so
+        // the next switch starts from the clamped level; a model
+        // without levels leaves `off`.
+        let backend = saved(ThinkingPreferences::default());
+        assert_eq!(
+            apply(&backend, switch("other")).thinking,
+            Some(ReasoningLevel::Xhigh)
+        );
+        assert_eq!(through(&backend, &["two"]), Some(ReasoningLevel::Low));
+        assert_eq!(
+            through(&backend, &["two", "qwen"]),
+            Some(ReasoningLevel::Low)
+        );
+        assert_eq!(through(&backend, &["plain"]), Some(ReasoningLevel::Off));
+        assert_eq!(
+            through(&backend, &["plain", "qwen"]),
+            Some(ReasoningLevel::Off)
+        );
+        // A chat without its own level keeps following the defaults.
+        let mut follows = ChatModelPreferences::default();
+        backend.apply(&mut follows, switch("two")).unwrap();
+        assert_eq!(follows.thinking, None);
+
+        // A level saved for the new model replaces it; a model without one
+        // keeps it, and so does a value that is not one of the seven levels.
+        let per_model = saved(ThinkingPreferences {
+            default: None,
+            models: BTreeMap::from([
+                ("other".into(), "low".into()),
+                ("qwen".into(), "turbo".into()),
+            ]),
+        });
+        let switched = apply(&per_model, switch("other"));
+        assert_eq!(
+            (switched.model.as_deref(), switched.thinking),
+            (Some("other"), None)
+        );
+        assert_eq!(
+            per_model.state(SessionId::new(), switched).display.thinking,
+            "low"
+        );
+        assert_eq!(
+            apply(&per_model, switch("qwen")).thinking,
+            Some(ReasoningLevel::Xhigh)
+        );
+
+        // A saved default replaces it on every model with levels, as
+        // upstream applies the default on every model change. A model without levels
+        // leaves `off`, as the default is clamped there, and the next switch
+        // takes the default again.
+        let default = saved(ThinkingPreferences {
+            default: Some(ThinkingLevel::Low),
+            ..ThinkingPreferences::default()
+        });
+        assert_eq!(apply(&default, switch("qwen")).thinking, None);
+        assert_eq!(
+            apply(&default, switch("plain")).thinking,
+            Some(ReasoningLevel::Off)
+        );
+        assert_eq!(through(&default, &["plain", "other"]), None);
+
+        // A level in the same batch is kept, before or after the model.
+        assert_eq!(
+            apply(
+                &default,
+                ChatModelChange::Batch(vec![
+                    switch("other"),
+                    ChatModelChange::Thinking(ReasoningLevel::Off),
+                ])
+            )
+            .thinking,
+            Some(ReasoningLevel::Off)
+        );
+        assert_eq!(
+            apply(
+                &default,
+                ChatModelChange::Batch(vec![
+                    ChatModelChange::Thinking(ReasoningLevel::High),
+                    switch("other"),
+                ])
+            )
+            .thinking,
+            Some(ReasoningLevel::High)
+        );
+        // Other changes in the batch do not count as a level.
+        assert_eq!(
+            apply(
+                &default,
+                ChatModelChange::Batch(vec![switch("other"), ChatModelChange::Context(None)])
+            )
+            .thinking,
+            None
+        );
+        // Changes without a model leave the level alone.
+        assert_eq!(
+            apply(&default, ChatModelChange::Context(None)).thinking,
+            Some(ReasoningLevel::Xhigh)
+        );
+    }
+
+    /// A chat's model state reports, for each other model with levels, the
+    /// level a switch to it without a level gives, so the `/model` panel can
+    /// preview it.
+    #[test]
+    fn the_state_reports_the_level_each_switch_gives() {
+        use ReasoningLevel::{High, Low, Off, Xhigh};
+        let models = vec![
+            chat_model("qwen", "oMLX", true),
+            chat_model("other", "oMLX", true),
+            chat_model("plain", "OpenAI-compatible", false),
+            ChatModel {
+                thinking_levels: vec![Off, Low],
+                ..chat_model("two", "OpenAI-compatible", false)
+            },
+        ];
+        let saved = |thinking: ThinkingPreferences| ChatInference {
+            thinking: Arc::new(thinking),
+            ..inference(models.clone())
+        };
+        let preferences = |model: &str, thinking| ChatModelPreferences {
+            model: Some(model.into()),
+            thinking,
+            ..ChatModelPreferences::default()
+        };
+        let reported = |inference: &ChatInference, model: &str, own| {
+            inference
+                .state(SessionId::new(), preferences(model, own))
+                .switch_thinking
+        };
+
+        let backend = saved(ThinkingPreferences::default());
+        assert_eq!(
+            reported(&backend, "qwen", Some(Xhigh)),
+            BTreeMap::from([("other".into(), Xhigh), ("two".into(), Low)])
+        );
+        assert_eq!(
+            reported(&backend, "plain", None),
+            BTreeMap::from([
+                ("qwen".into(), High),
+                ("other".into(), High),
+                ("two".into(), Low),
+            ])
+        );
+        let default = saved(ThinkingPreferences {
+            default: Some(ThinkingLevel::Low),
+            models: BTreeMap::from([("two".into(), "off".into())]),
+        });
+        assert_eq!(
+            reported(&default, "qwen", Some(High)),
+            BTreeMap::from([("other".into(), Low), ("two".into(), Off)])
+        );
+
+        // Each value is what the switch gives.
+        for inference in [&backend, &default] {
+            for current in ["qwen", "plain", "two"] {
+                for own in [None, Some(Off), Some(Low), Some(High), Some(Xhigh)] {
+                    let expected = models
+                        .iter()
+                        .filter(|target| target.id != current)
+                        .filter_map(|target| {
+                            let mut switched = preferences(current, own);
+                            inference
+                                .apply(&mut switched, ChatModelChange::Model(target.id.clone()))
+                                .unwrap();
+                            Some((
+                                target.id.clone(),
+                                inference.selection(&inference.view(), &switched).1?,
+                            ))
+                        })
+                        .collect::<BTreeMap<_, _>>();
+                    assert_eq!(
+                        reported(inference, current, own),
+                        expected,
+                        "{current} {own:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A count a turn kept for the default model under the daemon's base
+    /// and the same custom prompt replaces the estimate of what every chat
+    /// carries; a count of another model or custom prompt does not.
+    #[test]
+    fn choices_and_budgets_use_the_count_of_the_configured_prompt() {
+        let config = ExecutionConfig::qwen(
+            "http://127.0.0.1:1/v1/chat/completions",
+            "fixture",
+            std::env::current_exe().unwrap(),
+            65_536,
+            4_096,
+        )
+        .unwrap();
+        // About 72,000 estimated tokens: more than the window holds.
+        let custom = "Keep this project rule. ".repeat(7_000);
+        let tools = NativeTools::new();
+        let (estimate, counted) = config.fixed_context_costs(&tools, &custom);
+        assert!(
+            !counted && estimate.prompt_and_tools() > 65_536,
+            "{estimate:?}"
+        );
+        let estimated = ContextChoices::new(&config, &tools, &custom, config.policy);
+        assert_eq!(*estimated.choices, [65_536]);
+        let view = estimated.view(65_536).unwrap();
+        assert_eq!(
+            (view.fixed_tokens, view.fixed_counted),
+            (Some(estimate.prompt_and_tools()), false)
+        );
+
+        let state = |custom: &str| SystemState {
+            content: config.base_system_prompt.clone(),
+            sections: vec![(
+                quip_agent::context::CUSTOM_PROMPT_SECTION.into(),
+                custom.to_owned(),
+            )],
+            tools: tools.definitions(),
+        };
+        let keep = |model: &str, custom: &str, tokens| {
+            config.system_tokens.insert(
+                compaction::SystemKey::new(model, &state(custom)),
+                ConfiguredPrompt::of(&state(custom)),
+                tokens,
+            );
+        };
+        keep("other-model", &custom, 1_000);
+        keep("fixture", "A shorter prompt.", 2_000);
+        assert!(!config.fixed_context_costs(&tools, &custom).1);
+        keep("fixture", &custom, 20_000);
+        let (fixed, counted) = config.fixed_context_costs(&tools, &custom);
+        assert!(counted);
+        assert_eq!(fixed, estimate.with_counted_prompt(20_000));
+        // 20,000 tokens fit below a 32K ceiling's 24,576-token trigger.
+        let measured = ContextChoices::new(&config, &tools, &custom, config.policy);
+        assert_eq!(*measured.choices, [32_768, 65_536]);
+        let view = measured.view(32_768).unwrap();
+        assert_eq!(
+            (view.fixed_tokens, view.fixed_counted, view.trigger_tokens),
+            (Some(20_000), true, 24_576)
         );
     }
 
@@ -1258,7 +2173,7 @@ mod tests {
         assert_eq!(capacity.limit_tokens, 24_576);
         assert_eq!(
             capacity.overhead_tokens,
-            llama.fixed_context_estimate(&NativeTools::new(), "")
+            llama.fixed_context_costs(&NativeTools::new(), "").0.total()
         );
         let usable = capacity.usable_tokens();
         assert!(usable >= quip_types::MIN_USABLE_TOKENS, "{usable}");
@@ -1275,7 +2190,9 @@ mod tests {
             32_768,
         )
         .unwrap();
-        let fixed = config.fixed_context_estimate(&NativeTools::new(), "");
+        let (fixed, counted) = config.fixed_context_costs(&NativeTools::new(), "");
+        assert!(!counted);
+        let fixed = fixed.total();
         let schemas = |tools| {
             FixedContextCosts::from_system(
                 &SystemState {
@@ -1301,7 +2218,7 @@ mod tests {
         // Measured with the Qwen4 tokenizer, Quip's prompt and these tools
         // take about 3,200 tokens; the estimate charges about half again.
         assert!((4_000..6_000).contains(&fixed), "{fixed}");
-        let choices = ContextChoices::new(&config, &NativeTools::new(), "");
+        let choices = ContextChoices::new(&config, &NativeTools::new(), "", config.policy);
         assert_eq!(choices.choices.first(), Some(&MINIMUM_CONTEXT_CHOICE));
         assert_eq!(choices.choices.last(), Some(&1_048_576));
         assert_eq!(choices.effective(None), 1_048_576);

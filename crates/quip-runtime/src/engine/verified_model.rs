@@ -131,7 +131,7 @@ impl Inode {
 
 impl FileStamp {
     fn checked(metadata: &Metadata, expected_size: u64) -> io::Result<Self> {
-        // Older qwen-pi weights may be readable by other users. Quip can reuse
+        // Weights from the earlier install may be readable by other users. Quip can reuse
         // them when only their owner can change them.
         if !metadata.is_file()
             || metadata.nlink() != 1

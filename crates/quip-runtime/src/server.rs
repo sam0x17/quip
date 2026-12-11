@@ -260,14 +260,7 @@ async fn serve_inner(
         }
         let mut engine = Some(engine);
         let mut engine_change: Option<EngineChange> = None;
-        let display_profile = execution.as_ref().map(|config| {
-            Arc::new(DisplayProfile {
-                model: config.provider.profile().model.clone(),
-                thinking: config.request_options.reasoning.map_or("off", |level| level.as_str()).to_owned(),
-                context_tokens: config.policy.context_window,
-                automatic_compaction: true,
-            })
-        });
+        let display_profile = execution.as_ref().map(|config| Arc::new(config.daemon_display(live_settings.clone())));
         let foreign_imports = crate::interchange::ForeignServices::new(
             execution.as_ref().map(|config| config.import_destination(live_settings.clone())),
             crate::EnvironmentStore::open(&paths.state).ok(),
@@ -501,7 +494,7 @@ struct ConnectionServices {
     resources: crate::resources::SessionResources,
     ephemeral_chats: EphemeralChats,
     journal: JournalHandle,
-    display_profile: Option<Arc<DisplayProfile>>,
+    display_profile: Option<Arc<crate::execution::DaemonDisplay>>,
     control: Option<mpsc::Sender<Control>>,
     previews: Option<LivePreviews>,
     settings_hold: Option<goals::SettingsHold>,
@@ -742,7 +735,7 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
             Err(crate::trust::not_available())
         } else if matches!(request.action, ClientAction::GetDisplayProfile) {
             Ok(ServerResult::DisplayProfile(
-                display_profile.as_deref().cloned(),
+                crate::execution::DaemonDisplay::answer(display_profile.as_ref()).await,
             ))
         } else if let ClientAction::Engine(command) = request.action {
             let (reply, response) = oneshot::channel();

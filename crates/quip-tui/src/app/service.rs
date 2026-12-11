@@ -1,4 +1,4 @@
-//! Pi commands for hosted services that Quip replaces with local workflows.
+//! Upstream commands for hosted services that Quip replaces with local workflows.
 
 use super::App;
 

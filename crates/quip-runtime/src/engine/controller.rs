@@ -161,6 +161,7 @@ impl EngineRoutes {
             gate: Some(route.gate),
             reasoning: None,
             context_tokens: None,
+            model: None,
             policy: None,
             larger_policies: Vec::new(),
             revoked: generation.revoked.clone(),

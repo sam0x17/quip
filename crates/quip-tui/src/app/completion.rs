@@ -1,5 +1,5 @@
-//! Pi 1.8.0 command menu behavior and built-in command strings.
-//! See ../PI-LICENSE for the upstream MIT notice.
+//! Upstream 1.8.0 command menu behavior and built-in command strings.
+//! See ../UPSTREAM-LICENSE for the upstream MIT notice.
 
 mod paths;
 
@@ -10,8 +10,6 @@ use super::{
 use crate::editor::{EditError, Editor};
 use ratatui::{style::Style, text::Line};
 use std::sync::LazyLock;
-
-const VISIBLE_ITEMS: usize = 5;
 
 /// The reference agent's `getArgumentCompletions`: the suggestions for the text
 /// after `/<command> `, or `None` for no menu. An item's value replaces the
@@ -37,7 +35,10 @@ pub(super) const COMMANDS: &[(&str, &str)] = &[
         "export",
         "Export session (HTML default, or specify path: .html/.jsonl)",
     ),
-    ("import", "Import a Quip or Pi JSONL session as a new chat"),
+    (
+        "import",
+        "Import a Quip or version 3 JSONL session as a new chat",
+    ),
     (
         "share",
         "Explain how to share a chat without hosted sharing",
@@ -72,11 +73,6 @@ pub(super) const COMMANDS: &[(&str, &str)] = &[
         "delete",
         "Delete (archive) the current chat after a y/N confirmation",
     ),
-    (
-        "qwen-settings",
-        "Shared Qwen model, memory, browser, prompt, and skill settings",
-    ),
-    ("pi-settings", "Alias for /appearance"),
     ("appearance", "Change transcript display preferences"),
     ("goal", "Start, inspect, or control a persistent goal"),
     ("agents", "List, message and control coordinated agents"),
@@ -120,6 +116,8 @@ pub(super) struct Menu {
     start: usize,
     matches: Vec<usize>,
     selected: usize,
+    /// Rows shown at once, which page keys move by.
+    pub(super) max_visible: super::preferences::MaxVisible,
     templates: Vec<(String, String)>,
     extensions: Vec<(String, String)>,
     /// `skill:<name>` commands, which the reference agent lists last.
@@ -136,6 +134,7 @@ impl Default for Menu {
             start: 0,
             matches: Vec::new(),
             selected: 0,
+            max_visible: Default::default(),
             templates: Vec::new(),
             extensions: Vec::new(),
             skills: Vec::new(),
@@ -233,7 +232,7 @@ fn tagged(tag: &str, description: &str) -> String {
     }
 }
 
-/// Pi joins an argument hint and a description with an em dash.
+/// Upstream joins an argument hint and a description with an em dash.
 fn describe(description: &str, hint: Option<&str>) -> String {
     let description = crate::transcript::safe_text(description);
     let hint = hint.map(crate::transcript::safe_text);
@@ -270,8 +269,8 @@ impl Menu {
         self.set_skills(&inventory.skills);
     }
 
-    /// Extension commands follow built-ins and templates, as in Pi. The caller
-    /// has already removed names that collide with built-ins. Pi tags commands
+    /// Extension commands follow built-ins and templates, as upstream does. The caller
+    /// has already removed names that collide with built-ins. Upstream tags commands
     /// from user-scope extensions `[u]` and shows no argument hint for them;
     /// every Quip extension comes from the user's global settings.
     pub(super) fn set_extension_commands(&mut self, commands: &[quip_types::ExtensionCommandInfo]) {
@@ -472,8 +471,8 @@ impl Menu {
         self.selected = match (down, page) {
             (true, false) => (self.selected + 1) % count,
             (false, false) => (self.selected + count - 1) % count,
-            (true, true) => (self.selected + VISIBLE_ITEMS).min(count - 1),
-            (false, true) => self.selected.saturating_sub(VISIBLE_ITEMS),
+            (true, true) => (self.selected + self.max_visible.rows()).min(count - 1),
+            (false, true) => self.selected.saturating_sub(self.max_visible.rows()),
         };
     }
 
@@ -528,7 +527,7 @@ impl Menu {
         let view = ListView {
             count: self.count(),
             selected: self.selected,
-            max_visible: VISIBLE_ITEMS,
+            max_visible: self.max_visible.rows(),
             columns: columns(match (&self.paths, &self.arguments) {
                 (Some(search), _) => &search.prefix,
                 (None, Some(arguments)) => &arguments.prefix,
@@ -539,7 +538,7 @@ impl Menu {
     }
 }
 
-// Pi ranks both the first subsequence and each contiguous match.
+// Upstream ranks both the first subsequence and each contiguous match.
 // Integer tenths avoid floating-point ties.
 pub(super) fn match_score(needle: &str, name: &str) -> Option<i64> {
     needle
@@ -708,7 +707,7 @@ mod tests {
     }
 
     #[test]
-    fn extension_commands_follow_templates_with_pi_user_scope_tags() {
+    fn extension_commands_follow_templates_with_upstream_user_scope_tags() {
         let mut menu = Menu::default();
         menu.set_templates(&[quip_types::PromptTemplateInfo {
             name: "hello-template".into(),
@@ -723,7 +722,7 @@ mod tests {
             description: "Greet someone\nand show\u{1b}[31m a panel".into(),
             argument_hint: Some("[name]".into()),
         }]);
-        // An exact name ranks first, as in Pi.
+        // An exact name ranks first, as upstream does.
         menu.refresh("/hello");
         let rows: Vec<_> = menu
             .render(100, Style::default(), Style::default())
@@ -858,7 +857,7 @@ mod tests {
     }
 
     #[test]
-    fn command_order_padding_and_selection_follow_the_pi_capture() {
+    fn command_order_padding_and_selection_follow_the_upstream_capture() {
         let mut menu = Menu::default();
         menu.refresh("/");
         let rows: Vec<_> = menu
@@ -874,7 +873,7 @@ mod tests {
                 "  tree           Navigate session tree (switch branches)",
                 "  thinking       <level> — Set thinking level",
                 "  scoped-models  Enable/disable models for Ctrl+P cycling",
-                "  (1/36)",
+                "  (1/34)",
             ]
         );
         // Up wraps to the last entry, the built-in MCP extension's command.
@@ -901,6 +900,44 @@ mod tests {
         assert!(!menu.open());
         menu.refresh("old\n/res");
         assert!(!menu.open());
+    }
+
+    #[test]
+    fn the_menu_shows_and_pages_by_the_saved_number_of_rows() {
+        use crate::app::preferences::MaxVisible;
+        let rows = |menu: &Menu| -> Vec<String> {
+            menu.render(100, Style::default(), Style::default())
+                .iter()
+                .map(ToString::to_string)
+                .collect()
+        };
+        let mut menu = Menu {
+            max_visible: MaxVisible::new(3),
+            ..Menu::default()
+        };
+        menu.refresh("/");
+        let count = menu.matches.len();
+        let shown = rows(&menu);
+        assert_eq!(shown.len(), 4, "{shown:?}");
+        assert!(shown[0].starts_with("→ settings"));
+        assert_eq!(shown[3], format!("  (1/{count})"));
+        menu.move_selection(true, true);
+        assert_eq!(menu.selected, 3);
+        assert_eq!(rows(&menu)[3], format!("  (4/{count})"));
+        menu.move_selection(false, true);
+        assert_eq!(menu.selected, 0);
+
+        // Twenty rows show every match of a short list without a counter.
+        menu.max_visible = MaxVisible::new(20);
+        menu.refresh("/s");
+        let matches = menu.matches.len();
+        assert!(matches <= 20);
+        assert_eq!(rows(&menu).len(), matches);
+        menu.refresh("/");
+        assert_eq!(rows(&menu).len(), 21);
+        menu.move_selection(true, true);
+        assert_eq!(menu.selected, 20);
+        assert_eq!(Menu::default().max_visible.rows(), 5);
     }
 
     #[test]

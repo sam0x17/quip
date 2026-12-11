@@ -7,11 +7,11 @@ const MAIL_BATCH_ITEMS: u32 = 64;
 /// conservative estimate that decides when the context is compacted.
 const MAIL_BATCH_BYTES: usize = 512 * 1024;
 const _: () = assert!(MAIL_BATCH_BYTES <= quip_store::MAX_RECORD_BYTES / 2);
-/// What the text of a format 2 node adds to each message beyond its record:
-/// the header and the line that says how to reply.
+/// What the text of a format 2 or 3 node adds to each message beyond its
+/// record: the header and the line that says how to reply.
 const MAIL_ITEM_TEXT_BYTES: usize = 256;
-/// What the text of a format 2 node adds once: the count, the obligations
-/// and the authority line.
+/// What the text of a format 2 or 3 node adds once: the count, the
+/// obligations and the authority line.
 const MAIL_ENVELOPE_TEXT_BYTES: usize = 1024;
 impl Executor {
     /// Stage a contiguous prefix of the session's unread mail in one node,

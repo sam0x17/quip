@@ -14,7 +14,7 @@ readme = "README.md"
 include = [
     "src/**",
     "tests/**",
-    # Tests whose shared support loads another crate's test files need the
+    # Tests that share quip-external-config's test support need the
     # workspace; they run in CI, not from the package.
     "!tests/anthropic_provider.rs",
     "!tests/credential_commands.rs",

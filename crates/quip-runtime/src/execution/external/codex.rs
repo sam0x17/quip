@@ -91,12 +91,14 @@ impl CodexModel {
 
     /// The policy at a ceiling (EP §5.7): Codex's own compaction threshold
     /// at that ceiling, the 128,000-token output figure, and Quip's output
-    /// reserve.
+    /// reserve. A route applies the turn's `[context]` settings with
+    /// [`CompactionPolicy::with_overrides`].
     pub(crate) fn policy(&self, ceiling: u64) -> Option<CompactionPolicy> {
         CompactionPolicy::for_external(
             ceiling,
             PROVIDER_MAX_OUTPUT,
             codex_models::cli_trigger(&self.window, ceiling),
+            ContextOverrides::default(),
         )
         .ok()
     }
@@ -693,6 +695,7 @@ impl ExternalProviders {
         resolution: &CodexResolution,
         model: &CodexModel,
         preferences: &ChatModelPreferences,
+        overrides: ContextOverrides,
     ) -> Routing {
         let CodexState::Ready(ready) = &resolution.state else {
             return Routing::Blocked(
@@ -702,7 +705,12 @@ impl ExternalProviders {
             );
         };
         let ceiling = model.ceiling(preferences);
-        let Some(policy) = model.policy(ceiling) else {
+        // The `[context]` settings of the turn apply here too: they can make
+        // compaction earlier than the CLI's own threshold, never later.
+        let Some(policy) = model
+            .policy(ceiling)
+            .map(|policy| policy.with_overrides(overrides))
+        else {
             return Routing::Blocked(format!(
                 "the {ceiling}-token context ceiling cannot hold a Codex request"
             ));
@@ -736,8 +744,13 @@ impl ExternalProviders {
             gate: None,
             reasoning: None,
             context_tokens: None,
+            model: Some(model.row.id.clone()),
             policy: Some(policy),
-            larger_policies: model.larger_policies(ceiling),
+            larger_policies: model
+                .larger_policies(ceiling)
+                .into_iter()
+                .map(|policy| policy.with_overrides(overrides))
+                .collect(),
             revoked: Cancellation::new(),
             assignment: Box::new(()),
         }))

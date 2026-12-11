@@ -2,8 +2,9 @@ use clap::{Args, Subcommand};
 use quip_runtime::{
     RuntimePaths,
     migration::{
-        ImportSessionRequest, InventoryLimits, QwenPiSource, bind_imported_session,
-        list_imported_branches, reconvert_imported_session, write_imported_jsonl,
+        ImportSessionRequest, InventoryLimits, LegacySource, bind_imported_session,
+        list_imported_branches, reconvert_imported_session, shown_source_identity,
+        stored_source_identity, write_imported_jsonl,
     },
 };
 use quip_types::{CommandId, Revision, SessionId};
@@ -14,13 +15,13 @@ use std::{io::Write, path::PathBuf};
 pub enum MigrationAction {
     /// List the chats, settings files, and model directories available for import.
     Inventory(SourceArgs),
-    /// Stop Quip and restore the qwen-pi service recorded during cutover.
+    /// Stop Quip and restore the service of your previous setup recorded during cutover.
     Rollback,
-    /// Import one reviewed Pi v3 session while the destination daemon is stopped.
+    /// Import one reviewed version 3 session while the destination daemon is stopped.
     ImportSession {
         #[command(flatten)]
         source: SourceArgs,
-        /// A path from the inventory, relative to pi/sessions in the source runtime.
+        /// A path from the inventory, relative to the sessions folder in the source runtime.
         path: PathBuf,
         /// The session SHA-256 from the inventory.
         #[arg(long)]
@@ -52,6 +53,7 @@ pub enum MigrationAction {
     },
     /// List branch IDs for an import revision while the daemon is stopped.
     Branches {
+        /// The source identity from the inventory or an import receipt.
         source_identity: String,
         revision: Revision,
         #[arg(long)]
@@ -59,8 +61,9 @@ pub enum MigrationAction {
         #[arg(long, default_value_t = 100)]
         limit: u32,
     },
-    /// Write an import revision's original Pi JSONL to standard output.
-    ExportPi {
+    /// Write an import revision's original session JSONL to standard output.
+    ExportOriginal {
+        /// The source identity from the inventory or an import receipt.
         source_identity: String,
         revision: Revision,
     },
@@ -68,17 +71,17 @@ pub enum MigrationAction {
 
 #[derive(Args)]
 pub struct SourceArgs {
-    /// Override the source qwen-pi runtime directory.
+    /// Override the runtime directory of your previous setup.
     #[arg(long)]
     source_runtime: Option<PathBuf>,
-    /// Override the source qwen-pi configuration directory.
+    /// Override the configuration directory of your previous setup.
     #[arg(long)]
     source_config: Option<PathBuf>,
 }
 
 impl SourceArgs {
-    pub(crate) fn resolve(&self) -> std::io::Result<QwenPiSource> {
-        QwenPiSource::from_environment(
+    pub(crate) fn resolve(&self) -> std::io::Result<LegacySource> {
+        LegacySource::from_environment(
             self.source_runtime.as_deref(),
             self.source_config.as_deref(),
         )
@@ -99,7 +102,7 @@ pub async fn run(
         MigrationAction::Inventory(_) => unreachable!("inventory does not resolve a destination"),
         MigrationAction::Rollback => {
             let service = crate::setup_cli::user_service(paths, std::env::current_exe()?)?;
-            serde_json::to_value(service.rollback_qwen_pi_cutover().await?)?
+            serde_json::to_value(service.rollback_legacy_cutover().await?)?
         }
         MigrationAction::ImportSession {
             source,
@@ -108,7 +111,7 @@ pub async fn run(
             expected_revision,
             cwd,
             command_id,
-        } => serde_json::to_value(source.resolve()?.import_session(
+        } => shown_receipt(serde_json::to_value(source.resolve()?.import_session(
             &paths,
             &ImportSessionRequest {
                 path: &path,
@@ -117,10 +120,10 @@ pub async fn run(
                 expected_revision,
                 cwd_override: cwd.as_deref(),
             },
-        )?)?,
-        MigrationAction::ReconvertSession { id } => {
-            serde_json::to_value(reconvert_imported_session(&paths, id)?)?
-        }
+        )?)?),
+        MigrationAction::ReconvertSession { id } => shown_receipt(serde_json::to_value(
+            reconvert_imported_session(&paths, id)?,
+        )?),
         MigrationAction::BindSession {
             id,
             expected_revision,
@@ -133,24 +136,35 @@ pub async fn run(
             limit,
         } => serde_json::to_value(list_imported_branches(
             &paths,
-            &source_identity,
+            &stored_source_identity(&source_identity),
             revision,
             after,
             limit,
         )?)?,
-        MigrationAction::ExportPi {
+        MigrationAction::ExportOriginal {
             source_identity,
             revision,
         } => {
             write_imported_jsonl(
                 &paths,
-                &source_identity,
+                &stored_source_identity(&source_identity),
                 revision,
                 &mut std::io::stdout().lock(),
             )?;
             return Ok(());
         }
     })
+}
+
+/// An import receipt with its source identity as Quip shows it, which
+/// `branches` and `export-original` take.
+fn shown_receipt(mut receipt: Value) -> Value {
+    if let Some(identity) = receipt.pointer_mut("/revision/source_identity")
+        && let Some(stored) = identity.as_str()
+    {
+        *identity = shown_source_identity(stored).into();
+    }
+    receipt
 }
 
 fn output(value: Value) -> Result<(), Box<dyn std::error::Error>> {

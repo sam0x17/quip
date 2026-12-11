@@ -17,6 +17,7 @@ mod frame_trace;
 #[cfg(test)]
 mod golden;
 mod input;
+mod keys;
 mod listing;
 mod login;
 mod mcp;
@@ -24,8 +25,10 @@ mod models;
 mod patches;
 mod permissions;
 mod picker;
+mod preferences;
 mod reload;
 pub(crate) mod render;
+mod retry;
 mod scroll;
 mod search;
 mod selection;
@@ -33,7 +36,6 @@ mod service;
 mod settings;
 mod shell;
 mod steps;
-mod thinking;
 mod transfer;
 mod tree;
 
@@ -72,7 +74,7 @@ const IMAGE_READS_PER_BATCH: usize = 8;
 pub(crate) async fn run(
     paths: RuntimePaths,
     launch: Launch,
-    terminal_mode: TerminalMode,
+    requested_mode: Option<TerminalMode>,
     settings_source: Option<Arc<dyn crate::settings::Source>>,
 ) -> Result<(), TuiError> {
     // Ends the trace, if QUIP_PERF_TRACE started one, however the client exits.
@@ -108,6 +110,10 @@ pub(crate) async fn run(
         }
     );
     let standalone_picker = matches!(launch.mode, LaunchMode::Resume { session: None });
+    // Read the settings before the terminal changes: `[ui].tui_mode` picks
+    // the layout when the command line names none.
+    let startup_settings = settings_source.as_deref().map(|source| source.open(&paths));
+    let mut terminal_mode = preferences::startup_layout(requested_mode, startup_settings.as_ref());
     let mut layout = if standalone_picker || directory_question {
         TerminalMode::Regular
     } else {
@@ -136,7 +142,7 @@ pub(crate) async fn run(
         } else {
             Screen::Chat
         },
-        // Nothing is drawn before the question, as in Pi.
+        // Nothing is drawn before the question.
         directory_startup: directory_question,
         ..App::default()
     };
@@ -147,10 +153,8 @@ pub(crate) async fn run(
     if let Some(paths) = &app.paths {
         app.apply_keybindings(presentation::load(paths, platform).keybindings);
     }
-    if let (Some(source), Some(paths)) = (&app.settings_source, &app.paths)
-        && let Ok(snapshot) = source.open(paths)
-    {
-        app.apply_appearance(snapshot.draft.appearance);
+    if let Some(snapshot) = startup_settings {
+        app.apply_startup_settings(snapshot);
     }
     let mut probe = Probe::query();
     app.truecolor = probe.truecolor();
@@ -254,7 +258,7 @@ pub(crate) async fn run(
                 },
                 None => return Err(TuiError::Message("terminal client worker stopped".into())),
             },
-            _ = draw.tick(), if dirty || app.is_working() || app.running_shell().is_some() || app.branch_summary_working() || app.compaction.is_some() || probe.needs_tick() || app.settings_pending() || app.reloading() || app.picker_flash.is_some() || app.prefetch.is_some() => {
+            _ = draw.tick(), if dirty || app.is_working() || app.running_shell().is_some() || app.branch_summary_working() || app.compaction.is_some() || probe.needs_tick() || app.settings_pending() || app.preference_writes.saving() || app.reloading() || app.picker_flash.is_some() || app.prefetch.is_some() => {
                 let mut exit = false;
                 probe.tick(|event| {
                     frames.receive(Cause::of(&event), dirty);
@@ -341,15 +345,15 @@ pub(crate) async fn run(
             dirty = true;
             frames.resumed();
         }
+        dirty |= app.switch_layout(&mut terminal, &mut layout, &mut terminal_mode)?;
     }
+    app.finish_preference_writes(&actions).await;
     let size = terminal.terminal.size()?;
-    let finished = terminal.finish(
+    terminal.finish(
         size.width,
         size.height,
         app.exit_document(size.width, size.height),
-    );
-    app.thinking_save.finish().await;
-    finished
+    )
 }
 
 /// Sleep until `deadline`, or forever without one.
@@ -436,22 +440,23 @@ struct App {
     input: input::Input,
     paths: Option<RuntimePaths>,
     settings_source: Option<Arc<dyn crate::settings::Source>>,
-    thinking_save: thinking::ThinkingSave,
     settings: Option<settings::Modal>,
     /// The `/mcp` manager and the server messages it keeps for the chat.
     mcp: mcp::Manager,
     /// The `/reload` waiting for the daemon and the terminal's own files.
     reload: Option<reload::Reload>,
-    /// The saved Show thinking choice last applied, at startup or by a
-    /// `/settings` save. Ctrl+T, which the reference agent saves, changes only
-    /// `thinking`, so `/reload` applies the saved choice only when the file
-    /// changed it.
+    /// The saved Show thinking choice last applied or saved here: at
+    /// startup, by a `/settings` save, or by a save of Ctrl+T or Show
+    /// thinking that landed. Such a save can be refused, which leaves only
+    /// `thinking` changed, so `/reload` applies the saved choice only when
+    /// the file changed it since.
     saved_hide_thinking: Option<bool>,
     models: models::Controls,
     /// `/login`'s selector or provider panel, and the chat's Rechecks.
     login: login::Login,
     permissions: permissions::Permissions,
     tree: Option<tree::Picker>,
+    preference_writes: settings::immediate::PreferenceWrites,
     compaction: Option<compaction::State>,
     shells: Vec<UserShellRecord>,
     rename_dialog: Option<Editor>,
@@ -526,7 +531,10 @@ struct App {
     /// A picker delete's outcome, shown for a moment in the picker header.
     picker_flash: Option<delete::Flash>,
     started: Instant,
+    /// The clock drawing and the retry countdown read.
     clock: render::Clock,
+    /// The retry-end error, until the History that may hold the run's last attempt.
+    retry_end: Option<retry::RetryEnd>,
     /// When the call the run is executing was first seen executing, as
     /// `clock.since(started)`.
     live_seen: HashMap<String, Duration>,
@@ -544,6 +552,7 @@ struct App {
     screen_size: Option<(u16, u16)>,
     search: Option<search::Search>,
     view: render::TranscriptView,
+    preferences: preferences::Preferences,
     /// Display facts for the window's tool calls, by call ID. They arrive
     /// with the history they describe.
     tool_summaries: HashMap<String, ToolSummary>,
@@ -560,13 +569,13 @@ struct App {
     /// Fullscreen flashes at the top right, oldest first.
     flashes: Vec<selection::Flash>,
     /// The pending copy of the last reply came from Ctrl+X in fullscreen,
-    /// which Pi confirms with a flash.
+    /// which is confirmed with a flash.
     copy_flash: bool,
     /// The colors the terminal reported, which the system theme is solved from.
     reports: palette::Reports,
     /// Whether the terminal renders 24-bit color.
     truecolor: bool,
-    /// Pi's keybinding actions and their keys. Key handling and the header's
+    /// The keybinding actions and their keys. Key handling and the header's
     /// `[Keybinding issues]` read these next; until then the app only holds them.
     #[allow(dead_code)]
     keymap: Keymap,
@@ -587,7 +596,6 @@ impl Default for App {
             input: input::Input::default(),
             paths: None,
             settings_source: None,
-            thinking_save: Default::default(),
             settings: None,
             mcp: mcp::Manager::default(),
             reload: None,
@@ -596,6 +604,7 @@ impl Default for App {
             login: login::Login::default(),
             permissions: permissions::Permissions::default(),
             tree: None,
+            preference_writes: settings::immediate::PreferenceWrites::default(),
             compaction: None,
             shells: Vec::new(),
             rename_dialog: None,
@@ -660,6 +669,7 @@ impl Default for App {
             picker_flash: None,
             started: Instant::now(),
             clock: render::Clock::System,
+            retry_end: None,
             live_seen: HashMap::new(),
             live_drawn: HashMap::new(),
             logo_frame: 0,
@@ -668,6 +678,7 @@ impl Default for App {
             screen_size: None,
             search: None,
             view: render::TranscriptView::default(),
+            preferences: preferences::Preferences::default(),
             tool_summaries: HashMap::new(),
             patches: Default::default(),
             prefetch: None,
@@ -709,7 +720,7 @@ impl App {
         true
     }
 
-    /// Install Pi's system theme for the terminal's reports, and redraw the transcript with it.
+    /// Install the system theme for the terminal's reports, and redraw the transcript with it.
     fn apply_palette(&mut self) {
         palette::install(palette::ActiveStyles::system(&self.reports, self.truecolor));
         self.update_theme();
@@ -728,16 +739,20 @@ impl App {
     }
 
     fn settings_pending(&self) -> bool {
-        self.settings.as_ref().is_some_and(settings::Modal::pending) || self.permissions_pending()
+        let attached = self.session.is_some();
+        self.settings
+            .as_ref()
+            .is_some_and(|modal| modal.polling(attached))
+            || self.permissions_pending()
     }
 
     fn poll_settings(&mut self, actions: &mpsc::Sender<Action>) -> bool {
-        let permissions = self.poll_permissions(actions);
+        let polled = self.poll_preference_writes(actions) | self.poll_permissions(actions);
         let Some(modal) = self.settings.as_mut() else {
-            return permissions;
+            return polled;
         };
         let Some(outcome) = modal.take_outcome() else {
-            return modal.progress_changed() || permissions;
+            return modal.progress_changed() || polled;
         };
         // A partial save keeps the modal open and shows what it saved now.
         let appearance = if outcome.close {
@@ -773,8 +788,11 @@ impl App {
             return;
         };
         match settings::Modal::open(source, paths, self.profile.as_ref()) {
-            Ok(modal) => {
+            Ok(mut modal) => {
+                modal.follow_daemon(self.models.state(), source.display_profile(paths));
+                modal.wait_for_writes(self.preference_writes.watch());
                 self.settings = Some(modal);
+                self.prepare_preferences();
                 self.status.clear();
             }
             Err(error) => self.status = safe_text(&error),
@@ -885,7 +903,7 @@ impl App {
                     return (false, had_hint);
                 }
                 if self.directory_prompt.is_some() {
-                    // Pi's selector ignores pasted text.
+                    // The selector ignores pasted text.
                     return (false, had_hint);
                 }
                 if let Some(search) = &mut self.search {
@@ -901,7 +919,7 @@ impl App {
                         }
                     }
                 } else if self.import_prompt.is_some() {
-                    // Pi's selector ignores pasted text. It must not reach the
+                    // The selector ignores pasted text. It must not reach the
                     // editor hidden behind the question either.
                 } else if self.delete_dialog.is_some() || self.picker_delete.is_some() {
                     // Pasted or dropped text is never a confirmation, and it must
@@ -957,7 +975,7 @@ impl App {
         }
     }
 
-    /// Pi closes transcript search and drops the mouse selection and flashes
+    /// Close transcript search and drop the mouse selection and flashes
     /// before the terminal leaves fullscreen for a suspend or an external
     /// editor.
     fn before_terminal_stop(&mut self) {
@@ -991,9 +1009,7 @@ impl App {
                 }
                 _ => return false,
             };
-            if effect == settings::Effect::Close {
-                self.settings = None;
-            }
+            self.settings_effect(effect, actions);
             return true;
         }
         if mouse.kind == MouseEventKind::Down(MouseButton::Left)
@@ -1017,7 +1033,7 @@ impl App {
 
     /// Show one more level of the transcript item at a fullscreen cell: a
     /// row opens into its boxes, and a settled tool box, thinking run, or
-    /// skill, compaction or branch-summary card toggles as Pi's click does.
+    /// skill, compaction or branch-summary card toggles as the upstream click does.
     /// Returns whether one was there.
     fn click(&mut self, column: u16, row: u16) -> bool {
         let clickable = self.view.width - u16::from(self.view.scrollbar);
@@ -1126,6 +1142,7 @@ impl App {
                 self.pending = false;
                 self.permissions_attached();
                 self.status = "Attached. /quit detaches; Esc pauses active work.".into();
+                self.show_startup_error();
                 self.switching = false;
                 self.directory_attached();
             }
@@ -1137,7 +1154,7 @@ impl App {
                 names,
             } => {
                 // New nodes on the live branch leave a scrolled or held view
-                // where it is, as in Pi. Another branch or history page
+                // where it is. Another branch or history page
                 // starts at its end.
                 let live = !older
                     && !self.older
@@ -1165,6 +1182,7 @@ impl App {
                 self.branch = Some(branch);
                 self.transcript.set_agent_names(&names);
                 self.transcript.replace(&nodes);
+                self.place_retry_end(&nodes, older);
                 self.replace_tool_summaries(summaries);
                 self.nodes = nodes;
                 self.older = older;
@@ -1225,7 +1243,7 @@ impl App {
                 }
             }
             Update::Renamed(session) => {
-                // Pi's picker renames another chat without a word in the open one, which keeps
+                // The picker renames another chat without a word in the open one, which keeps
                 // an ephemeral chat's new name out of a persistent chat's debug log.
                 if self
                     .session
@@ -1266,15 +1284,13 @@ impl App {
                 self.patches.resend();
             }
             Update::Run(run) => {
+                self.observe_retry_end(run.as_ref());
                 self.permissions_after_run(run.as_ref());
                 if run
                     .as_ref()
                     .is_none_or(|run| !matches!(run.state, RunState::Running | RunState::Waiting))
                 {
                     self.preview = None;
-                }
-                if let Some(message) = retry_failure(self.run.as_ref(), run.as_ref()) {
-                    self.transcript.add_error(message);
                 }
                 self.run = run;
             }
@@ -1417,7 +1433,7 @@ impl App {
             Update::ShellProblem { request, message } => self.shell_problem(request, message),
             Update::Clipboard { message, copied } => {
                 self.pending = false;
-                // Pi confirms Ctrl+X in fullscreen with a flash; `/copy`, the
+                // Ctrl+X in fullscreen confirms with a flash; `/copy`, the
                 // tree and every failure keep the transcript notice.
                 if std::mem::take(&mut self.copy_flash) && copied {
                     self.screen_flash("Copied!", selection::FLASH_DURATION);
@@ -1528,7 +1544,7 @@ impl App {
                 self.delete_dialog = None;
                 self.copy_flash = false;
                 if self.picker_delete.take().is_some() && self.screen == Screen::Picker {
-                    // Pi shows a failed picker delete in red in the header.
+                    // A failed picker delete shows in red in the header.
                     self.pending = false;
                     self.switching = false;
                     self.flash(safe_text(&message), delete::FlashKind::Error);
@@ -1598,7 +1614,7 @@ impl App {
     }
 
     /// Copy the last assistant reply. With `flash`, a successful copy flashes
-    /// `Copied!` instead of adding a notice, as Pi's Ctrl+X does in fullscreen.
+    /// `Copied!` instead of adding a notice, as Ctrl+X does in fullscreen.
     fn copy_last_assistant(&mut self, actions: &mpsc::Sender<Action>, flash: bool) -> bool {
         if self.pending {
             return false;
@@ -1699,6 +1715,8 @@ impl App {
             self.mcp = Default::default();
             self.login = login::Login::default();
             self.directory_prompt = None;
+            // The saves of settings that save at once still finish, and a
+            // refused one still restores the value it replaced.
             if !self.settings_pending() {
                 self.settings = None;
             }
@@ -1716,7 +1734,7 @@ impl App {
         self.switching = false;
         // Leaving the attached chat reloads the picker, which would replace
         // the notice. A picker row delete keeps the picker, its query, scope,
-        // and nearest selection, as Pi does, so no reload follows it, and
+        // and nearest selection, so no reload follows it, and
         // its result shows for a moment in the header.
         if left {
             self.status = notice.to_owned();
@@ -1884,14 +1902,14 @@ impl App {
     }
 
     fn submit(&mut self, actions: &mpsc::Sender<Action>, kind: QueuedInputKind) -> bool {
-        // Alt+Enter during a turn or compaction is Pi's `handleFollowUp`, which passes the text
+        // Alt+Enter during a turn or compaction is the upstream `handleFollowUp`, which passes the text
         // on as a follow-up message, so neither `/debug` nor `!` runs there.
         let follow_up =
             kind == QueuedInputKind::FollowUp && (self.is_working() || self.compaction.is_some());
-        // Otherwise Pi handles `/debug` before every other command, template and prompt,
+        // Otherwise `/debug` is handled before every other command, template and prompt,
         // whatever the chat is doing, and leaves it out of the input history.
         if !follow_up && debug::is_command(self.editor.text()) {
-            // Pi always has a session here. Without a chat, the screen may still name one just
+            // Upstream always has a session here. Without a chat, the screen may still name one just
             // deleted, which must not reach the file if it was ephemeral.
             if self.session.is_none() {
                 self.status = debug::NO_CHAT.into();
@@ -1933,7 +1951,7 @@ impl App {
             .unwrap_or_default();
         let input = text.trim_start();
         if input.starts_with('/') && !UserPrompt::starts_with_attachment(input, &files) {
-            // Pi resolves built-ins first, then extension commands, then templates.
+            // Built-ins resolve first, then extension commands, then templates.
             if let Some((extension, command, arguments)) = self.extension_command(input) {
                 return self.run_extension_command(extension, command, arguments, actions);
             }
@@ -1947,7 +1965,7 @@ impl App {
                         .iter()
                         .any(|template| template.name == name)
             });
-            // `/debug` is not one of Quip's commands, and Pi queues it as text.
+            // `/debug` is not one of Quip's commands, and it queues as text.
             if !template && !(follow_up && debug::is_command(input)) {
                 return self.command(input, actions);
             }
@@ -2109,7 +2127,7 @@ impl App {
                     return false;
                 }
             }
-            "/settings" | "/qwen-settings" => self.open_settings(),
+            "/settings" => self.open_settings(),
             "/model" => self.request_chat_model(actions, models::Request::Model(argument.into())),
             "/effort" => self.request_chat_model(actions, models::Request::Effort(argument.into())),
             "/thinking" => {
@@ -2120,7 +2138,7 @@ impl App {
                 self.request_chat_model(actions, models::Request::Scope);
             }
             "/scoped-models" => self.status = "Usage: /scoped-models".into(),
-            "/appearance" | "/pi-settings" => {
+            "/appearance" => {
                 self.open_settings();
                 if let Some(modal) = &mut self.settings {
                     modal.open_appearance();
@@ -2187,7 +2205,7 @@ impl App {
             }
             "/new" => {
                 let cwd = match self.session.as_ref() {
-                    // Where the chat runs, as Pi's runtime directory after
+                    // Where the chat runs, as the upstream runtime directory after
                     // "Continue in".
                     Some(session) => PathBuf::from(session.effective_cwd()),
                     None => match std::env::current_dir() {
@@ -2236,7 +2254,7 @@ impl App {
                         "Failed to export session: ephemeral chats are not saved",
                     );
                 }
-                // Pi expands `~` and `file://` and writes relative paths here.
+                // `~` and `file://` expand, and relative paths are written here.
                 let path = path_argument(argument).map(|path| quip_runtime::normalize_path(&path));
                 let format = path
                     .as_deref()
@@ -2315,7 +2333,7 @@ impl App {
         false
     }
 
-    /// Pi's `showError` for a command it refuses: a red line in the
+    /// The upstream `showError` for a command it refuses: a red line in the
     /// transcript, and the editor clears.
     fn command_error(&mut self, text: &str, message: &str) -> bool {
         self.status.clear();
@@ -2324,29 +2342,6 @@ impl App {
         self.editor.take();
         false
     }
-}
-
-/// The final retry error (EP §9.3), once, when a retry this client saw in
-/// progress fails: `Error: Retry failed after 3 attempts: Claude is
-/// overloaded`.
-fn retry_failure(before: Option<&Run>, after: Option<&Run>) -> Option<String> {
-    let (before, after) = (before?, after?);
-    let live = before.id == after.id
-        && before
-            .model_retry
-            .as_ref()
-            .is_some_and(quip_types::ModelRetry::is_live);
-    let retry = after.model_retry.as_ref()?;
-    (live
-        && matches!(retry.status, quip_types::ModelRetryStatus::Failed { .. })
-        && retry.attempt > 0)
-        .then(|| {
-            format!(
-                "Error: Retry failed after {} attempts: {}",
-                retry.attempt,
-                crate::transcript::safe_text(&retry.error)
-            )
-        })
 }
 
 fn git_branch(cwd: &Path) -> Option<String> {
@@ -2361,7 +2356,7 @@ fn git_branch(cwd: &Path) -> Option<String> {
         .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
-/// Pi's path argument: a quoted path up to its closing quote, or the first
+/// The path argument: a quoted path up to its closing quote, or the first
 /// whitespace-separated word. An unclosed quote yields no path.
 fn path_argument(argument: &str) -> Option<String> {
     let argument = argument.trim_start();
@@ -2512,6 +2507,7 @@ mod tests {
                 thinking: "high".into(),
                 context_tokens: 1_048_576,
                 automatic_compaction: true,
+                context_policy: None,
             },
             context_limit: 1_048_576,
             context_choices: vec![16_384, 32_768, 65_536, 131_072, 262_144, 524_288, 1_048_576],
@@ -2519,11 +2515,17 @@ mod tests {
             context_hint: "Raising it requires a larger context_tokens in the backend settings and a daemon restart."
                 .into(),
             default_thinking: Some(ReasoningLevel::High),
+            thinking_default: Some("high".into()),
+            switch_thinking: Default::default(),
             providers: Vec::new(),
         }
     }
 
-    fn chat_model_update(app: &mut App, state: &ChatModelState, change: Option<ChatModelChange>) {
+    pub(super) fn chat_model_update(
+        app: &mut App,
+        state: &ChatModelState,
+        change: Option<ChatModelChange>,
+    ) {
         app.update(Update::ChatModels {
             session_id: state.session_id,
             state: Some(Box::new(state.clone())),
@@ -2610,7 +2612,7 @@ mod tests {
         );
     }
 
-    fn panel_text(app: &App, width: u16) -> String {
+    pub(super) fn panel_text(app: &App, width: u16) -> String {
         app.model_rows(width, 40)
             .unwrap()
             .0
@@ -2620,7 +2622,7 @@ mod tests {
             .join("\n")
     }
 
-    fn sent_change(messages: &mut mpsc::Receiver<Action>) -> ChatModelChange {
+    pub(super) fn sent_change(messages: &mut mpsc::Receiver<Action>) -> ChatModelChange {
         let Action::SetChatModels(update) = messages.try_recv().unwrap() else {
             panic!("expected a chat model update");
         };
@@ -2756,7 +2758,7 @@ mod tests {
         state.display.thinking = "low".into();
         chat_model_update(&mut app, &state, Some(change));
         assert_eq!(app.status, "Effort: low");
-        // /thinking keeps Pi's wording and its own selector.
+        // /thinking keeps the upstream wording and its own selector.
         app.command("/thinking", &actions);
         assert!(panel_text(&app, 110).contains("Thinking Level"));
     }
@@ -2789,7 +2791,7 @@ mod tests {
     }
 
     /// `model_state` with Claude Opus 5.5 listed through a gateway (EP §6.2).
-    fn claude_state(app: &App) -> ChatModelState {
+    pub(super) fn claude_state(app: &App) -> ChatModelState {
         let mut state = model_state(app);
         state.models.push(ChatModel {
             id: "claude/claude-opus-5-5".into(),
@@ -2840,7 +2842,7 @@ mod tests {
     }
 
     /// The chat on Claude Opus 5.5 at its default effort and ceiling.
-    fn on_claude(state: &mut ChatModelState) {
+    pub(super) fn on_claude(state: &mut ChatModelState) {
         state.preferences.model = Some("claude/claude-opus-5-5".into());
         state.display.model = "claude/claude-opus-5-5".into();
         state.display.thinking = "medium".into();
@@ -3114,10 +3116,6 @@ mod tests {
                 eligible_at: now + 4_500,
             },
         });
-        assert_eq!(
-            render::retry_message(&run, now).as_deref(),
-            Some("Retrying (1/3) in 5s... (escape to cancel)")
-        );
         app.update(Update::Run(Some(run.clone())));
         let dock = app
             .inline_document(120, 32)
@@ -3149,7 +3147,18 @@ mod tests {
             "{text}"
         );
         // A refresh of the same failed run adds nothing.
-        assert_eq!(retry_failure(Some(&failed), Some(&failed)), None);
+        app.update(Update::Run(Some(failed.clone())));
+        let text = app
+            .inline_document(160, 40)
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(
+            text.matches("Error: Retry failed after 3 attempts").count(),
+            1,
+            "{text}"
+        );
     }
 
     #[test]
@@ -3161,7 +3170,7 @@ mod tests {
         chat_model_update(&mut app, &state, None);
         let (actions, mut messages) = mpsc::channel(4);
         app.command("/model", &actions);
-        // Up from the first model wraps to the context row, like Pi's lists.
+        // Up from the first model wraps to the context row, like the other lists.
         app.key(key(KeyCode::Up, KeyModifiers::NONE), &actions);
         let text = panel_text(&app, 110);
         assert!(
@@ -3695,9 +3704,9 @@ mod tests {
     #[test]
     fn tool_result_images_are_sized_through_the_worker_one_batch_at_a_time() {
         let mut app = attached();
-        // Pi's boxes, which Ctrl+O expands to the image line; with `reads`
-        // on, a read keeps Pi's collapsed header.
-        app.apply_appearance(quip_types::Appearance::pi());
+        // Full boxes, which Ctrl+O expands to the image line; with `reads`
+        // on, a read keeps its collapsed header.
+        app.apply_appearance(quip_types::Appearance::full());
         let (tx, mut rx) = mpsc::channel(16);
         let branch = app.branch.clone().unwrap();
         let source = BlobRef {
@@ -4007,7 +4016,7 @@ mod tests {
                 name: "review".into(),
                 description: "Review changes".into(),
                 argument_hint: Some("<branch>".into()),
-                path: "/project/.pi/prompts/review.md".into(),
+                path: "/project/.quip/prompts/review.md".into(),
                 scope: None,
             }],
             diagnostics: vec!["fixture warning".into()],
@@ -4263,7 +4272,7 @@ mod tests {
 
     #[test]
     fn hotkeys_are_local_and_copy_shortcut_preserves_the_composer() {
-        // Regular mode lists only Pi's tables, plus Alt+O (D21), its one
+        // Regular mode lists only the upstream tables, plus Alt+O (D21), its one
         // per-item key; its keys are the ones that work.
         let mut app = attached();
         let (tx, _rx) = mpsc::channel(4);
@@ -4396,7 +4405,7 @@ mod tests {
     }
 
     #[test]
-    fn path_arguments_follow_pi_quoting() {
+    fn path_arguments_follow_upstream_quoting() {
         assert_eq!(path_argument(""), None);
         assert_eq!(path_argument("out.html extra"), Some("out.html".into()));
         assert_eq!(
@@ -4409,7 +4418,7 @@ mod tests {
     }
 
     #[test]
-    fn export_command_chooses_pi_paths_and_formats() {
+    fn export_command_chooses_upstream_paths_and_formats() {
         let mut app = attached();
         let id = app.session.as_ref().unwrap().id;
         let (tx, mut rx) = mpsc::channel(4);
@@ -4459,7 +4468,7 @@ mod tests {
         ));
         app.update(Update::Transferred("done".into()));
 
-        // Refusals are Pi's error lines, and the command leaves the editor.
+        // Refusals are error lines, and the command leaves the editor.
         app.ephemeral = true;
         app.editor.set_text("/export").unwrap();
         app.command("/export", &tx);
@@ -4546,10 +4555,10 @@ mod tests {
     }
 
     #[test]
-    fn diagnostic_rows_draw_with_the_tokens_pi_uses() {
+    fn diagnostic_rows_draw_with_the_upstream_tokens() {
         use crate::palette::{ActiveStyles, fixtures, with_styles};
         use ratatui::style::Color;
-        // Rows Quip once drew in fixed colors use the token of each row's Pi counterpart, with
+        // Rows Quip once drew in fixed colors use the token of each row's upstream counterpart, with
         // the ANSI fallback and with colors solved from the terminal's reports.
         let mut app = attached();
         let branch = app.branch.clone().unwrap();
@@ -4588,7 +4597,7 @@ mod tests {
                 display: true,
             }),
             node(NodePayload::ImportedOpaque {
-                source_format: "pi-x".into(),
+                source_format: "other-x".into(),
                 original: serde_json::json!({}),
             }),
         ];
@@ -4612,7 +4621,7 @@ mod tests {
                 ("Custom heading", bold("mdHeading")),
                 ("custom body", role("customMessageText")),
                 ("Imported entry", bold("dim")),
-                ("Unsupported pi-x payload", role("dim")),
+                ("Unsupported other-x payload", role("dim")),
             ] {
                 let cell = cell_style(app, 100, 60, text);
                 assert_eq!(cell.fg, Some(token.fg.unwrap_or(Color::Reset)), "{text}");
@@ -4627,7 +4636,7 @@ mod tests {
             assert_eq!(role("dim").fg, Some(Color::Rgb(127, 127, 127)));
             check(&mut app);
         });
-        // Pi's themes share colors between some tokens; a theme with one color per token tells
+        // The upstream themes share colors between some tokens; a theme with one color per token tells
         // custom labels from the accent and dim text from muted text.
         with_styles(fixtures::distinct(), || {
             app.update_theme();
@@ -4637,7 +4646,7 @@ mod tests {
     }
 
     #[test]
-    fn export_paths_expand_like_pi() {
+    fn export_paths_expand_like_upstream() {
         let mut app = attached();
         let (tx, mut rx) = mpsc::channel(4);
         let home = std::env::home_dir().unwrap();
@@ -4671,7 +4680,7 @@ mod tests {
     }
 
     #[test]
-    fn import_command_requires_a_path_and_confirms_like_pi() {
+    fn import_command_requires_a_path_and_confirms_like_upstream() {
         let mut app = attached();
         let (tx, mut rx) = mpsc::channel(4);
         app.editor.set_text("/import").unwrap();
@@ -4685,7 +4694,7 @@ mod tests {
             "{shown}"
         );
 
-        // Pi asks before replacing the open chat; No, Escape, and Ctrl+C cancel.
+        // The command asks before replacing the open chat; No, Escape, and Ctrl+C cancel.
         for cancel in [
             vec![
                 key(KeyCode::Down, KeyModifiers::NONE),
@@ -4777,7 +4786,7 @@ mod tests {
     }
 
     #[test]
-    fn import_questions_wrap_long_paths_like_pi_text() {
+    fn import_questions_wrap_long_paths_like_text_components() {
         let mut app = attached();
         let (tx, _rx) = mpsc::channel(4);
         let path = "/archive/projects/session-transfer-importer/staging/export-2026-12-09.jsonl";
@@ -4817,7 +4826,7 @@ mod tests {
     }
 
     #[test]
-    fn missing_import_directory_offers_pi_fork_or_cancel() {
+    fn missing_import_directory_offers_upstream_fork_or_cancel() {
         let mut app = attached();
         let (tx, mut rx) = mpsc::channel(4);
         let missing = || Update::ImportDirectoryMissing {
@@ -5150,7 +5159,7 @@ mod tests {
                 .modifier
                 .contains(Modifier::UNDERLINED)
         );
-        // Like Pi, navigation applies once per frame.
+        // Navigation applies once per frame.
         app.event(wheel(left, next, 3), &tx);
         app.event(wheel(left, next, 3), &tx);
         redraw(&mut app, &mut terminal);
@@ -5252,7 +5261,7 @@ mod tests {
         };
         let first = selected(&app);
         let top = app.scroll.top();
-        // Like Pi's `Editor.capturesViewportInput`, the menu pages instead
+        // Like the upstream `Editor.capturesViewportInput`, the menu pages instead
         // of the transcript.
         app.key(key(KeyCode::PageDown, KeyModifiers::NONE), &tx);
         assert_ne!(selected(&app), first);
@@ -5401,7 +5410,7 @@ mod tests {
         redraw(&mut app, &mut terminal);
         assert_eq!(app.scroll.top(), streaming);
         assert!(screen(&terminal)[1].starts_with(" Streaming line 01 "));
-        // A streaming tool call removes the mark, as in Pi.
+        // A streaming tool call removes the mark.
         preview.tools.push(PreviewToolCall {
             index: 0,
             call_id: "call-1".into(),
@@ -5499,12 +5508,12 @@ mod tests {
     }
 
     #[test]
-    fn searching_while_following_holds_the_view_like_pi() {
+    fn searching_while_following_holds_the_view_like_upstream() {
         let (mut app, mut terminal) = fullscreen_chat(12, 60, 20);
         let (tx, _rx) = mpsc::channel(4);
         let previous = KeyModifiers::CONTROL | KeyModifiers::SHIFT;
         // Wrapping to a match that reveals onto the last page stops
-        // following, as Pi's `scrollTo(row, { disableFollow: true })` does.
+        // following, as the upstream `scrollTo(row, { disableFollow: true })` does.
         app.key(key(KeyCode::Char('f'), SEARCH), &tx);
         type_text(&mut app, "opal", &tx);
         app.key(key(KeyCode::Home, KeyModifiers::CONTROL), &tx);
@@ -5578,8 +5587,8 @@ mod tests {
     #[test]
     fn a_click_on_a_settled_box_toggles_it_in_fullscreen() {
         let (mut app, mut terminal) = fullscreen_chat(1, 60, 30);
-        // Pi's boxes, which a successful read is only with `reads` off.
-        app.apply_appearance(quip_types::Appearance::pi());
+        // Full boxes, which a successful read is only with `reads` off.
+        app.apply_appearance(quip_types::Appearance::full());
         let (tx, _rx) = mpsc::channel(4);
         let mut request = message(&app, Role::Assistant, "");
         let NodePayload::Message(call) = &mut request.payload else {
@@ -5624,7 +5633,7 @@ mod tests {
         assert!(!expanded(&mut app, &mut terminal));
         // A release elsewhere, a padding column and a drag are not clicks. The
         // drag comes last because it forgets the press count, so the click
-        // after it is a single click, not Pi's double-click word selection.
+        // after it is a single click, not the upstream double-click word selection.
         app.event(wheel(MouseEventKind::Down(left), 5, title), &tx);
         app.event(wheel(MouseEventKind::Up(left), 6, title), &tx);
         assert!(!expanded(&mut app, &mut terminal));
@@ -5654,8 +5663,8 @@ mod tests {
     #[test]
     fn a_preview_draws_nothing_its_committed_message_already_shows() {
         let (mut app, mut terminal) = fullscreen_chat(1, 60, 20);
-        // Pi's visible thinking and boxes, which count each copy.
-        app.apply_appearance(quip_types::Appearance::pi());
+        // Visible thinking and full boxes, which count each copy.
+        app.apply_appearance(quip_types::Appearance::full());
         let run = running(&app);
         app.run = Some(run.clone());
         let mut node = message(&app, Role::Assistant, "");

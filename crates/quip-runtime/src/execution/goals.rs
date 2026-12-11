@@ -27,6 +27,14 @@ type StoreResult<T> = quip_store::Result<T>;
 type ControlResult = std::result::Result<ServerResult, ProtocolError>;
 
 impl Supervisor {
+    /// Settles the attempts the previous daemon left outstanding and readies
+    /// the goals whose chat's directory or snapshot is usable again. Unless
+    /// `[goals]` lets goals resume after a restart, it then pauses every goal
+    /// that would run, those it just readied included, before the scheduler
+    /// can claim one, and keeps the count for lifecycle inspections. Last it
+    /// releases the work that waited for the engine, which leaves a paused
+    /// goal paused, so a goal the user resumes later does not wait for an
+    /// engine that is already up.
     pub async fn recover_goals(&mut self) -> Result<()> {
         let mut cursor = None;
         loop {
@@ -47,9 +55,52 @@ impl Supervisor {
             }
         }
         self.recheck_binding_blocks().await;
+        if !self.resume_goals_after_restart() {
+            self.goals_paused_at_startup = self.pause_goals_after_restart().await?;
+            if self.goals_paused_at_startup > 0 {
+                eprintln!(
+                    "quip: {}",
+                    crate::lifecycle::goals_paused_notice(self.goals_paused_at_startup)
+                );
+            }
+        }
         self.wake_engine_goals().await?;
         // The settings may have changed while the daemon was stopped.
         self.wake_permission_goals().await
+    }
+
+    /// How many goals startup recovery paused because the saved settings do
+    /// not resume goals after a restart.
+    pub fn goals_paused_at_startup(&self) -> u64 {
+        self.goals_paused_at_startup
+    }
+
+    /// A daemon without saved settings resumes goals, as before `[goals]`.
+    fn resume_goals_after_restart(&self) -> bool {
+        self.live_settings
+            .as_ref()
+            .is_none_or(|live| live.goals_at_startup().resume_after_restart)
+    }
+
+    /// Pauses each active goal that is running or waiting, timed retries
+    /// included, in a goal operation of its own. A crash partway leaves the
+    /// rest for the next start, which skips the goals already paused.
+    async fn pause_goals_after_restart(&mut self) -> Result<u64> {
+        let mut paused = 0;
+        let mut cursor = None;
+        loop {
+            let blobs = self.blobs.clone();
+            let (count, next) = self
+                .journal
+                .call(move |store| pause_page_after_restart(store, &blobs, cursor))
+                .await
+                .map_err(runtime_error)?;
+            paused += count;
+            cursor = next;
+            if cursor.is_none() {
+                break Ok(paused);
+            }
+        }
     }
 
     pub fn goal_deadline(&self) -> Option<TimestampMs> {
@@ -940,6 +991,58 @@ pub(super) fn work_availability(
         .values()
         .map(|item| item.availability.clone())
         .collect())
+}
+
+/// Pauses the running and waiting goals on one page of active goals and
+/// returns how many it paused, with the cursor for the next page.
+fn pause_page_after_restart(
+    store: &mut Store,
+    blobs: &BlobStore,
+    after: Option<GoalId>,
+) -> StoreResult<(u64, Option<GoalId>)> {
+    let page = store.active_goals(after, 64)?;
+    let mut paused = 0;
+    for record in &page {
+        paused += u64::from(pause_after_restart(store, blobs, record)?);
+    }
+    Ok((paused, page.last().map(|record| record.id)))
+}
+
+/// A goal that is paused, blocked or finished keeps its state. The reason is
+/// `RuntimeStopped`, which a forced stop also records: the runtime stopped,
+/// and the user resumes the goal explicitly.
+fn pause_after_restart(
+    store: &mut Store,
+    blobs: &BlobStore,
+    record: &GoalRecord,
+) -> StoreResult<bool> {
+    if !matches!(
+        record.checkpoint.status,
+        GoalStatusKind::Running | GoalStatusKind::Waiting
+    ) {
+        return Ok(false);
+    }
+    let mut goal = read_goal(blobs, record)?;
+    let now = crate::now_ms();
+    let execution = store.execute_goal_operation(
+        blobs,
+        CommandId::new(),
+        &(record.id, record.revision, "restart_pause"),
+        now,
+        |tx| {
+            mutate(
+                tx,
+                blobs,
+                record,
+                &mut goal,
+                Authority::Controller,
+                GoalCommand::Pause(PauseReason::RuntimeStopped),
+                now,
+            )?;
+            Ok(())
+        },
+    )?;
+    Ok(execution.disposition == CommandDisposition::Applied)
 }
 
 fn wake_engine_goal(store: &mut Store, blobs: &BlobStore, record: &GoalRecord) -> StoreResult<()> {

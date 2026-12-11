@@ -35,6 +35,9 @@ pub enum BridgeError {
     Io(#[from] std::io::Error),
 }
 
+/// The text a blocked image is sent as, the upstream `blockImages` placeholder.
+pub const BLOCKED_IMAGE_TEXT: &str = "Image reading is disabled.";
+
 /// Request construction has a separate memory bound from the model's token
 /// window. The provider applies its own encoded-wire limits afterward.
 #[derive(Clone, Debug)]
@@ -44,6 +47,11 @@ pub struct RequestOptions {
     /// Generic endpoints can explicitly exclude reasoning history while the
     /// complete historical message remains in storage.
     pub replay_thinking: bool,
+    /// Send each image in user input and tool results as
+    /// [`BLOCKED_IMAGE_TEXT`], merging consecutive copies, as upstream does with
+    /// `images.blockImages`. Images are not read, and the stored messages
+    /// keep them.
+    pub block_images: bool,
     pub max_messages: usize,
     pub max_text_bytes: usize,
     pub max_image_bytes: usize,
@@ -57,6 +65,7 @@ impl Default for RequestOptions {
             reasoning: Some(ReasoningLevel::High),
             max_output_tokens: Some(32_768),
             replay_thinking: true,
+            block_images: false,
             max_messages: 100_000,
             max_text_bytes: 32 * 1024 * 1024,
             max_image_bytes: 16 * 1024 * 1024,
@@ -71,10 +80,23 @@ pub fn prepare_request(
     blobs: &BlobStore,
     options: &RequestOptions,
 ) -> Result<CompletionRequest, BridgeError> {
+    prepare_request_from(projection, 0, blobs, options)
+}
+
+/// [`prepare_request`] with only the projection's messages from index
+/// `first` on, as a compaction that keeps them would leave the request
+/// before its summary is added.
+pub fn prepare_request_from(
+    projection: &NativeProjection,
+    first: usize,
+    blobs: &BlobStore,
+    options: &RequestOptions,
+) -> Result<CompletionRequest, BridgeError> {
     if !projection.issues.is_empty() {
         return Err(BridgeError::UnresolvedContext(projection.issues.len()));
     }
-    if projection.messages.len() >= options.max_messages {
+    let conversation = projection.messages.get(first..).unwrap_or_default();
+    if conversation.len() >= options.max_messages {
         return Err(BridgeError::Limit("message count"));
     }
     let mut budget = Budget {
@@ -83,23 +105,17 @@ pub fn prepare_request(
         image_bytes: options.max_total_image_bytes,
     };
     // Charge each existing string before allocating the combined prompt.
-    budget.text(projection.system.content.len())?;
-    for (_, text) in &projection.system.sections {
+    budget.text(projection.system.base_text().len())?;
+    for text in projection.system.prompt_sections() {
         budget.text(text.len().saturating_add(2))?;
     }
     let prompt = projection.system.render_prompt();
-    budget.text(
-        projection
-            .messages
-            .len()
-            .saturating_add(1)
-            .saturating_mul(128),
-    )?;
-    let mut messages = Vec::with_capacity(projection.messages.len() + 1);
+    budget.text(conversation.len().saturating_add(1).saturating_mul(128))?;
+    let mut messages = Vec::with_capacity(conversation.len() + 1);
     if !prompt.is_empty() {
         messages.push(RequestMessage::system(prompt));
     }
-    for message in &projection.messages {
+    for message in conversation {
         let mut text = String::new();
         let mut tool_text_seen = false;
         let mut thinking_seen = false;
@@ -107,8 +123,27 @@ pub fn prepare_request(
         let mut parts = Vec::new();
         let mut images = Vec::new();
         let mut user_content = Vec::new();
+        let mut blocked = if options.block_images {
+            BlockedImages::of(message)
+        } else {
+            None
+        };
         for block in &message.content {
             budget.text(64)?;
+            match blocked.as_mut().map(|blocked| blocked.next(block)) {
+                Some(Blocked::Merged) => continue,
+                Some(Blocked::Placeholder) => {
+                    budget.text(BLOCKED_IMAGE_TEXT.len())?;
+                    if message.role == Role::User {
+                        user_content.push(UserContent::Text(BLOCKED_IMAGE_TEXT.to_owned()));
+                    } else {
+                        join_boundary(&mut text, &mut tool_text_seen, &mut budget)?;
+                        text.push_str(BLOCKED_IMAGE_TEXT);
+                    }
+                    continue;
+                }
+                Some(Blocked::Kept) | None => {}
+            }
             match block {
                 ContentBlock::Text { text: value, item } => {
                     budget.text(value.len())?;
@@ -620,6 +655,70 @@ struct Budget {
     text: usize,
     images: usize,
     image_bytes: usize,
+}
+
+/// How many times `message` carries [`BLOCKED_IMAGE_TEXT`] in a request that
+/// blocks images: once for each image that follows neither another image nor
+/// that text.
+pub fn blocked_image_placeholders(message: &Message) -> usize {
+    BlockedImages::of(message).map_or(0, |mut blocked| {
+        message
+            .content
+            .iter()
+            .filter(|block| blocked.next(block) == Blocked::Placeholder)
+            .count()
+    })
+}
+
+/// The upstream `blockImages` rewrite of one user or tool message, block by block
+/// (`sdk.js:161-190`): each image becomes [`BLOCKED_IMAGE_TEXT`], and that
+/// text right after the same text is dropped, so consecutive copies merge.
+/// Only messages that have images are rewritten.
+struct BlockedImages {
+    /// The previous block was, or became, the placeholder text.
+    after_placeholder: bool,
+}
+
+/// What [`BlockedImages`] makes of one block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Blocked {
+    /// Sent as it is.
+    Kept,
+    /// An image, sent as the placeholder text.
+    Placeholder,
+    /// The placeholder text, from an image or the message itself, right after
+    /// the same text. It is not sent.
+    Merged,
+}
+
+impl BlockedImages {
+    /// `None` when the rewrite leaves `message` as it is.
+    fn of(message: &Message) -> Option<Self> {
+        (matches!(message.role, Role::User | Role::Tool)
+            && message
+                .content
+                .iter()
+                .any(|block| matches!(block, ContentBlock::Image { .. })))
+        .then_some(Self {
+            after_placeholder: false,
+        })
+    }
+
+    fn next(&mut self, block: &ContentBlock) -> Blocked {
+        let (placeholder, image) = match block {
+            ContentBlock::Image { .. } => (true, true),
+            ContentBlock::Text { text, .. } => (text == BLOCKED_IMAGE_TEXT, false),
+            _ => (false, false),
+        };
+        let after_placeholder = std::mem::replace(&mut self.after_placeholder, placeholder);
+        if placeholder && after_placeholder {
+            Blocked::Merged
+        } else if image {
+            Blocked::Placeholder
+        } else {
+            Blocked::Kept
+        }
+    }
 }
 
 fn join_boundary(

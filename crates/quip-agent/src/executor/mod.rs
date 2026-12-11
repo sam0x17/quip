@@ -26,12 +26,12 @@ pub use coordinated::{
     CoordinatedCall, CoordinatedFuture, CoordinatedResult, CoordinatedTools, MAIL_READ_LIMIT,
     NOT_RUN, coordinated_tool_definitions,
 };
-pub use fixed::FixedPromptCounts;
 use fixed::{FixedCount, FixedPrompt};
+pub use fixed::{SystemCount, measure_system_costs};
 pub use hold::{Ceiling, settings_unreadable};
 pub use journal::load_context;
 use model::{Compacted, has_partial, is_capacity};
-pub use model::{ImageSizes, context_costs};
+pub use model::{ImageSizes, blocked_image_costs, context_costs};
 use notice::Notice;
 pub use notice::PERMISSIONS_NOTE;
 use preview::Progress;
@@ -50,9 +50,12 @@ use crate::{
     bridge::{self, InTurnSummarizer, RequestOptions, StoredArtifacts},
     compaction::{
         self, CompactionError, CompactionPolicy, CompactionReason, ContextCosts, EstimateMethod,
-        FixedContextCosts,
+        FixedContextCosts, SystemTokenCache,
     },
-    context::{ContextEstimator, LocalEstimator, NativeProjection, ProjectionBuilder},
+    context::{
+        CUSTOM_PROMPT_SECTION, ContextEstimator, LocalEstimator, NativeProjection,
+        ProjectionBuilder, SYSTEM_OVERRIDE_SECTION,
+    },
     perf,
 };
 use quip_models::{
@@ -75,6 +78,10 @@ use std::{
     sync::Arc,
 };
 use tokio::sync::Semaphore;
+
+/// The reason a run blocks when its context needs compaction and automatic
+/// compaction is off, as upstream stops with `compaction.enabled = false`.
+pub const AUTO_COMPACTION_OFF_REASON: &str = "Context exceeds the model's capacity and auto-compaction is off. Run /compact, or turn on Automatic compaction under Context policy in /settings.";
 
 /// Why a run stopped at its boundary: its generation ended or never began,
 /// and the tools it started finished.
@@ -116,7 +123,7 @@ pub trait Journal: Send + Sync {
     ) -> JournalFuture<'_, (MailboxCursor, Vec<AgentInboxItem>)> {
         Box::pin(async { Ok((MailboxCursor::default(), Vec::new())) })
     }
-    /// The format 2 envelope of a mail batch the session is about to read.
+    /// The envelope of a mail batch the session is about to read.
     /// `None` stages the batch in format 1.
     fn mail_envelope(
         &self,
@@ -159,6 +166,9 @@ pub struct InferenceRoute {
     /// Per-chat context ceiling, bounded by the backend generation profile.
     /// `None` uses the executor's configured maximum.
     pub context_tokens: Option<u64>,
+    /// The chat model this route serves, which keys counted system prompt
+    /// costs. `None` uses the provider's model name.
+    pub model: Option<String>,
     /// The whole compaction policy of a route whose model is not the
     /// executor's, such as an external model's
     /// [`CompactionPolicy::for_external`] at the chat's ceiling. It replaces
@@ -267,6 +277,10 @@ pub struct Executor {
     /// Reconciled as a named section at the start of each accepted execution.
     /// An empty value removes the prior section without changing the base text.
     pub custom_system_prompt: String,
+    /// The user's global `SYSTEM.md`, which replaces the chat's base text
+    /// through the [`SYSTEM_OVERRIDE_SECTION`] section. Reconciled with the
+    /// custom prompt; `None` removes the section and restores the base text.
+    pub system_override: Option<String>,
     pub observer: Option<Arc<dyn TurnObserver>>,
     pub skill_catalog: Option<Arc<quip_tools::skills::SkillCatalog>>,
     pub browser: Option<Arc<dyn BrowserTools>>,
@@ -288,16 +302,22 @@ pub struct Executor {
     /// sub-agents' worktrees in the state. `None` refuses nothing.
     pub quip_paths: Option<QuipPaths>,
     pub coordinated: Option<Arc<dyn CoordinatedTools>>,
+    /// Whether to block images, sampled before each model request, so a
+    /// changed setting applies to the next one, even within a turn. `true`
+    /// sends each image as [`bridge::BLOCKED_IMAGE_TEXT`]. `None` uses
+    /// `request_options.block_images`.
+    pub image_policy: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     /// Sampled at each model failure, so a changed setting applies to the next
     /// one. `None` uses [`RetryPolicy::DISABLED`].
     pub retry_policy: Option<Arc<dyn Fn() -> RetryPolicy + Send + Sync>>,
     /// Waits out retry backoffs. `None` sleeps on Tokio's monotonic clock.
     pub retry_clock: Option<Arc<dyn RetryClock>>,
+    /// a daemon shares between its runs so each prompt is counted once per
+    /// model and request settings. See [`measure_system_costs`].
+    pub system_tokens: SystemTokenCache,
     /// Removes the chat's credential values from tool results before they
     /// are journaled (EP §10.3). `None` removes nothing.
     pub secrets: Option<Arc<crate::redact::SecretRedactor>>,
-    /// The engine's counts of fixed prompts, shared by the daemon's runs.
-    pub fixed_counts: FixedPromptCounts,
 }
 
 pub struct LoadedContext {
@@ -505,7 +525,16 @@ impl Executor {
                         ..SystemPatch::default()
                     }
                 };
+                self.system_override_patch(&loaded.projection, &mut patch);
                 self.custom_prompt_patch(&loaded.projection, &mut patch);
+                if serialized_size(&patch, quip_store::MAX_RECORD_BYTES / 2).is_none() {
+                    return self
+                        .block(
+                            lease,
+                            "the system prompt exceeds the journal record limit; shorten SYSTEM.md, APPEND_SYSTEM.md, the project instructions or the custom prompt",
+                        )
+                        .await;
+                }
                 let previous_goal = loaded
                     .projection
                     .system
@@ -872,22 +901,37 @@ impl Executor {
                 // request are computed from the context.
                 self.tell(lease, &mut loaded, &mut notice, prepared_permissions)
                     .await?;
+                // The request and its costs read the setting once per pass.
+                let block_images = self.images_blocked();
+                let mut costs = perf::time(perf::Kind::ContextCosts, || {
+                    if block_images {
+                        blocked_image_costs(&loaded.projection, estimator)
+                    } else {
+                        context_costs(
+                            &loaded.projection,
+                            &self.blobs,
+                            provider.image_tokens(),
+                            estimator,
+                            &mut image_sizes,
+                        )
+                    }
+                });
                 let mut options = self.request_options.clone();
+                options.block_images = block_images;
                 if let Some(route) = &route {
                     options.reasoning = route.reasoning;
                 }
                 options.max_output_tokens =
                     Some(u32::try_from(policy.output_tokens).unwrap_or(u32::MAX));
-                let mut costs = perf::time(perf::Kind::ContextCosts, || {
-                    context_costs(
-                        &loaded.projection,
-                        &self.blobs,
-                        provider.image_tokens(),
-                        estimator,
-                        &mut image_sizes,
-                    )
-                });
-                let fixed = FixedPrompt::new(provider, &loaded.projection.system, &options);
+                let fixed = FixedPrompt::new(
+                    provider,
+                    route
+                        .as_ref()
+                        .and_then(|route| route.model.as_deref())
+                        .unwrap_or(provider.model()),
+                    &loaded.projection.system,
+                    &options,
+                );
                 // A route with its own policy suggests among its model's
                 // choices; a local ceiling among powers of two up to the
                 // executor's window.
@@ -895,22 +939,24 @@ impl Executor {
                     .as_ref()
                     .filter(|route| route.policy.is_some())
                     .map(|route| route.larger_policies.as_slice());
-                let shortfall = |fixed: FixedContextCosts| match choices {
+                let shortfall = |policy: CompactionPolicy, fixed: FixedContextCosts| match choices {
                     Some(larger) => policy.choice_shortfall(larger, fixed),
                     None => policy.ceiling_shortfall(self.policy, fixed),
                 };
-                let mut counted = false;
-                if let Some(tokens) = self.fixed_counts.get(&fixed) {
-                    costs.fixed = costs.fixed.with_counted_prompt(tokens);
-                    counted = true;
-                } else if shortfall(costs.fixed).is_some() {
-                    // The estimate leaves no room for a summary. Where the
-                    // engine counts tokens, count before refusing the chat.
+                if let Some(tokens) = fixed.cached(&self.system_tokens) {
+                    costs.count_system(tokens);
+                } else if costs.fixed.prompt_and_tools() > compaction::MEASURED_SYSTEM_TOKENS
+                    || shortfall(policy, costs.fixed).is_some()
+                {
+                    // A large prompt is counted once, under this permit, so
+                    // compaction plans with what it really costs, and one
+                    // whose estimate leaves no room for a summary is counted
+                    // before the chat is refused. Only a local engine counts.
+                    if provider.supports_token_counting() {
+                        progress.phase(TurnPhase::CountingTokens);
+                    }
                     match self.count_fixed(provider, &fixed, signals).await {
-                        FixedCount::Counted(tokens) => {
-                            costs.fixed = costs.fixed.with_counted_prompt(tokens);
-                            counted = true;
-                        }
+                        FixedCount::Counted(tokens) => costs.count_system(tokens),
                         FixedCount::Unavailable => {}
                         FixedCount::Cancelled => {
                             drop(permit);
@@ -923,9 +969,10 @@ impl Executor {
                         }
                     }
                 }
+                policy = policy.with_fixed_costs(costs.fixed);
                 // Before any request or compaction: compaction never removes
                 // these costs, so a chat they leave no room in cannot run.
-                if let Some(reason) = shortfall(costs.fixed) {
+                if let Some(reason) = shortfall(policy, costs.fixed) {
                     drop(permit);
                     let reason = self.fixed_shortfall_reason(
                         reason,
@@ -934,11 +981,16 @@ impl Executor {
                         // A route with its own policy serves a model other
                         // than the executor's, which `[execution]` does not
                         // configure.
-                        (counted, choices.is_none()),
+                        (costs.system_counted, choices.is_none()),
                     );
                     return self.block(lease, reason).await;
                 }
-                if retry.compact_first && !retry.recovered_capacity {
+                // Only a compaction started this; without automatic
+                // compaction an overflow blocks before one begins. The
+                // policy is fixed for the whole run, so the last check is
+                // defensive: it keeps a policy that turned automatic
+                // compaction off between passes from compacting here.
+                if retry.compact_first && !retry.recovered_capacity && policy.automatic() {
                     retry.compact_first = false;
                     progress.phase(TurnPhase::Compacting);
                     match self
@@ -979,6 +1031,24 @@ impl Executor {
                             if matches!(error, bridge::BridgeError::Limit(_))
                                 && !retry.recovered_capacity
                             {
+                                if !policy.automatic() {
+                                    drop(permit);
+                                    // Compaction is the advice only where it
+                                    // would remove the excess; a newest
+                                    // message over the limit blocks with the
+                                    // limit, as it does after compaction.
+                                    let reason = if self.compaction_clears_limit(
+                                        &loaded,
+                                        policy,
+                                        &costs,
+                                        (estimator, &options),
+                                    ) {
+                                        AUTO_COMPACTION_OFF_REASON.to_owned()
+                                    } else {
+                                        error.to_string()
+                                    };
+                                    return self.block(lease, reason).await;
+                                }
                                 progress.phase(TurnPhase::Compacting);
                                 match self
                                     .compact(
@@ -1034,27 +1104,25 @@ impl Executor {
                     match count {
                         Ok(count) => {
                             input_tokens = count.input_tokens;
-                            if let Some(capacity) = count
-                                .backend_max_model_len
-                                .filter(|limit| *limit < policy.context_window)
-                            {
-                                policy = match CompactionPolicy::for_capacity(
-                                    capacity,
-                                    policy.provider_max_output_tokens,
-                                ) {
-                                    Ok(policy) => policy,
-                                    Err(error) => {
-                                        drop(permit);
-                                        return self.block(lease, error.to_string()).await;
-                                    }
-                                };
-                                policy.replay_thinking = self.request_options.replay_thinking;
-                            }
+                            // A smaller real window keeps the overrides.
+                            policy = match policy.with_ceiling(count.backend_max_model_len) {
+                                Ok(policy) => policy.with_fixed_costs(costs.fixed),
+                                Err(error) => {
+                                    drop(permit);
+                                    return self.block(lease, error.to_string()).await;
+                                }
+                            };
                         }
                         // A count that finds the request over the window
                         // compacts at once, also for an external model,
                         // rather than sending a request that must fail.
                         Err(error) if is_capacity(&error) && !retry.recovered_capacity => {
+                            if !policy.automatic() {
+                                drop(permit);
+                                return self
+                                    .block(lease, compaction_off_reason(policy, &costs))
+                                    .await;
+                            }
                             progress.phase(TurnPhase::Compacting);
                             match self
                                 .compact(
@@ -1116,6 +1184,7 @@ impl Executor {
                 let over_items = provider.reaches_item_trigger(&request);
                 if (input_tokens > policy.trigger_tokens() || over_items)
                     && !retry.recovered_capacity
+                    && policy.automatic()
                 {
                     let reason = if over_items {
                         CompactionReason::RequestLimit
@@ -1151,12 +1220,12 @@ impl Executor {
                 }
                 if input_tokens.saturating_add(policy.output_tokens) > policy.context_window {
                     drop(permit);
-                    return self
-                        .block(
-                            lease,
-                            "context still exceeds model capacity after compaction",
-                        )
-                        .await;
+                    let reason = if policy.automatic() {
+                        "context still exceeds model capacity after compaction".to_owned()
+                    } else {
+                        compaction_off_reason(policy, &costs)
+                    };
+                    return self.block(lease, reason).await;
                 }
                 if !self.still_prepared(&loaded.projection, prepared_permissions) {
                     // They changed while the request was prepared or counted.
@@ -1184,6 +1253,12 @@ impl Executor {
                             Some(attempt_failure(error, None)),
                         )
                         .await?;
+                    }
+                    if !policy.automatic() {
+                        drop(permit);
+                        return self
+                            .block(lease, compaction_off_reason(policy, &costs))
+                            .await;
                     }
                     progress.phase(TurnPhase::Compacting);
                     match self
@@ -1474,19 +1549,47 @@ impl Executor {
         }
     }
 
+    fn system_override_patch(&self, projection: &NativeProjection, patch: &mut SystemPatch) {
+        let previous = projection
+            .system
+            .sections
+            .iter()
+            .find(|(name, _)| name == SYSTEM_OVERRIDE_SECTION)
+            .map(|(_, value)| value);
+        let desired = self
+            .system_override
+            .as_ref()
+            .filter(|text| !text.is_empty());
+        if previous != desired {
+            patch
+                .sections
+                .push((SYSTEM_OVERRIDE_SECTION.into(), desired.cloned()));
+        }
+    }
+
     fn custom_prompt_patch(&self, projection: &NativeProjection, patch: &mut SystemPatch) {
         let previous = projection
             .system
             .sections
             .iter()
-            .find(|(name, _)| name == "custom_prompt")
+            .find(|(name, _)| name == CUSTOM_PROMPT_SECTION)
             .map(|(_, value)| value);
         let desired = (!self.custom_system_prompt.is_empty()).then_some(&self.custom_system_prompt);
         if previous != desired {
             patch
                 .sections
-                .push(("custom_prompt".into(), desired.cloned()));
+                .push((CUSTOM_PROMPT_SECTION.into(), desired.cloned()));
         }
+    }
+}
+
+/// Why a request that needs compaction blocks while automatic compaction is
+/// off: the system prompt and tools, when no compaction could make room for
+/// them, else the setting.
+fn compaction_off_reason(policy: CompactionPolicy, costs: &ContextCosts) -> String {
+    match policy.check_fixed_fit(costs) {
+        Ok(()) => AUTO_COMPACTION_OFF_REASON.to_owned(),
+        Err(error) => error.to_string(),
     }
 }
 

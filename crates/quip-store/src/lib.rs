@@ -17,9 +17,9 @@ mod error;
 mod foreign_import;
 mod goals;
 mod input_queue;
+mod legacy_import;
 mod migration;
 mod model_retry;
-mod pi_import;
 mod schema;
 mod session_stats;
 mod session_tree;
@@ -53,9 +53,9 @@ pub use goals::{
     GOAL_EVENT_MEDIA_TYPE, GOAL_STATE_MEDIA_TYPE, GoalOperationExecution, GoalTransaction,
 };
 pub use input_queue::{InputAdvance, InputBoundary};
-pub use pi_import::{
-    PiImportBranch, PiImportEntryMapping, PiImportOutcome, PiImportRequest, PiImportRevision,
-    PreparedImport, PreparedImportEntry,
+pub use legacy_import::{
+    LegacyImportBranch, LegacyImportEntryMapping, LegacyImportOutcome, LegacyImportRequest,
+    LegacyImportRevision, PreparedImport, PreparedImportEntry,
 };
 pub use quip_types::AgentTurnTrigger;
 pub use schema::SCHEMA_VERSION;

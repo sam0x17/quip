@@ -806,7 +806,7 @@ fn unusable_rows_say_what_is_wrong() {
 }
 
 #[test]
-fn sentences_and_variable_names_follow_pis_rules() {
+fn first_sentences_problems_and_variable_names_are_recognized() {
     assert_eq!(
         first_sentence("Codex is signed in with ChatGPT. ChatGPT logins belong to Codex."),
         "Codex is signed in with ChatGPT"

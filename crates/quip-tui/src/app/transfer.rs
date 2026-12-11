@@ -1,4 +1,4 @@
-//! Pi 1.8.0's `/import` confirmations: "Replace current session" before the
+//! The upstream 1.8.0 `/import` confirmations: "Replace current session" before the
 //! upload, and the missing working directory choice before the chat is made.
 
 use super::{
@@ -13,9 +13,9 @@ use tokio::sync::mpsc;
 const CANCELLED: &str = "Import cancelled";
 
 pub(super) enum Prompt {
-    /// Pi asks before every import because it replaces the open chat.
+    /// Upstream asks before every import because it replaces the open chat.
     Confirm {
-        /// The path as typed, which Pi shows in its messages.
+        /// The path as typed, which upstream shows in its messages.
         display: String,
         path: PathBuf,
         selector: Selector,
@@ -26,7 +26,7 @@ pub(super) enum Prompt {
 }
 
 impl Prompt {
-    /// Pi's `showExtensionConfirm`: the title and the question on two lines.
+    /// The upstream `showExtensionConfirm`: the title and the question on two lines.
     fn confirm(display: String, path: PathBuf) -> Self {
         Self::Confirm {
             selector: Selector::new(
@@ -39,7 +39,7 @@ impl Prompt {
     }
 
     /// A Quip import always creates a new chat with new IDs bound to a local
-    /// directory, which is Pi's "Fork" choice. Pi's "Continue" keeps the
+    /// directory, which is the upstream "Fork" choice. The upstream "Continue" keeps the
     /// original session ID, so it has no equivalent here.
     fn missing_directory(recorded: &str, fallback: &str) -> Self {
         Self::MissingDirectory {
@@ -71,7 +71,7 @@ impl Prompt {
 }
 
 impl App {
-    /// Open Pi's confirmation for `/import PATH`.
+    /// Open the upstream confirmation for `/import PATH`.
     pub(super) fn confirm_import(&mut self, display: String) {
         let path = quip_runtime::normalize_path(&display);
         self.import_prompt = Some(Prompt::confirm(display, path));
@@ -137,7 +137,7 @@ mod tests {
     use tokio::sync::mpsc;
 
     #[test]
-    fn ctrl_o_in_an_import_question_expands_tool_output_as_in_pi() {
+    fn ctrl_o_in_an_import_question_expands_tool_output_as_upstream_does() {
         let mut app = attached();
         let (tx, mut rx) = mpsc::channel(4);
         app.command("/import saved.jsonl", &tx);

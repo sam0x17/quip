@@ -78,12 +78,15 @@ fn state(session_id: SessionId, revision: Revision) -> ChatModelState {
             thinking: "high".into(),
             context_tokens: 65_536,
             automatic_compaction: true,
+            context_policy: None,
         },
         context_limit: 65_536,
         context_choices: vec![65_536],
         context_reason: String::new(),
         context_hint: String::new(),
         default_thinking: Some(ReasoningLevel::High),
+        thinking_default: Some("high".into()),
+        switch_thinking: Default::default(),
         providers: Vec::new(),
     }
 }
@@ -99,7 +102,7 @@ fn off() -> PreparedSetup {
     PreparedSetup {
         models: ModelChoice {
             model: None,
-            thinking: Some(PiThinkingLevel::Off),
+            thinking: Some(ThinkingLevel::Off),
         },
         name: None,
     }
@@ -110,14 +113,14 @@ async fn a_thinking_flag_alone_needs_no_catalog() {
     let seen = scripted(Vec::new(), async |client| {
         let setup = ChatSetup {
             models: ModelRequest {
-                thinking: Some(PiThinkingLevel::High),
+                thinking: Some(ThinkingLevel::High),
                 ..ModelRequest::default()
             },
             name: None,
         };
         let (prepared, diagnostics) = chat_setup::prepare(client, &setup).await.unwrap();
         assert!(diagnostics.is_empty());
-        assert_eq!(prepared.models.thinking, Some(PiThinkingLevel::High));
+        assert_eq!(prepared.models.thinking, Some(ThinkingLevel::High));
     })
     .await;
     assert!(seen.is_empty());

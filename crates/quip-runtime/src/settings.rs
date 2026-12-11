@@ -43,11 +43,11 @@ use std::{
 pub const SETTINGS_SCHEMA_VERSION: u32 = 1;
 /// The format of `applied-settings.json`, independent of the settings schema.
 pub const APPLIED_RECORD_VERSION: u32 = 1;
-/// qwen-pi's configuration limit: eight times its 1 MiB prompt limit, which
+/// The earlier install's configuration limit: eight times its 1 MiB prompt limit, which
 /// leaves room for TOML escaping of a long prompt.
 pub const MAX_SETTINGS_BYTES: usize = 8 * 1024 * 1024;
 /// Interim preview ceiling; larger custom prompts are rejected before saving.
-// Interim preview limit. TODO: restore qwen-pi's 1 MiB prompt capacity with
+// Interim preview limit. TODO: restore the earlier install's 1 MiB prompt capacity with
 // blob-backed system sections that preserve compaction and replay before
 // settings migration is complete. Oversized imports must fail, never truncate.
 pub const MAX_SYSTEM_PROMPT_BYTES: usize = 64 * 1024;
@@ -521,7 +521,7 @@ pub struct SkillPreferences {
     pub codex: bool,
     pub claude: bool,
     pub claude_plugins: bool,
-    /// The user roots: `~/.quip/skills`, the legacy agent directory's
+    /// The user roots: `~/.quip/skills`, the compatible agent directory's
     /// `skills` and `~/.agents/skills`. Written only when off.
     #[serde(default = "enabled_by_default", skip_serializing_if = "is_enabled")]
     pub user: bool,
@@ -885,6 +885,11 @@ impl Settings {
         config.agents_from_settings = true;
         config.request_options.replay_thinking = replay_thinking;
         config.policy.replay_thinking = replay_thinking;
+        // Live settings replace these at each turn; a daemon without them
+        // keeps the values it started with.
+        config.policy = config.policy.with_overrides(self.context.into());
+        config.thinking = self.thinking.clone();
+        config.request_options.block_images = self.images.block_images;
         config.skill_settings = self.skills.skill_settings();
         config.providers = self.providers.clone();
         config.lightpanda =

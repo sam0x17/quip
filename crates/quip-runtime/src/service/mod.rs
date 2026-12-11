@@ -4,11 +4,11 @@
 mod chat_import;
 mod cutover;
 mod format;
+mod legacy;
 mod lifecycle;
 mod linger;
 mod manager;
 mod ownership;
-mod qwen_pi;
 mod registration;
 mod runner;
 mod setup;
@@ -340,14 +340,14 @@ impl ServiceManager {
         if status.pending.is_none() && ownership::read_update(&layout)?.is_some() {
             status.pending = Some("updating".into());
         }
-        if status.pending.is_none() && ownership::read_setup(&layout)?.is_some() {
+        if status.pending.is_none() && ownership::setup_pending(&layout)? {
             status.pending = Some("setting_up".into());
         }
         if status.pending.is_none() && ownership::read_chat_import(&layout)?.is_some() {
             status.pending = Some("importing_chats".into());
         }
         if status.pending.is_none() && cutover::is_rolling_back(&layout)? {
-            status.pending = Some("rolling_back_qwen_pi".into());
+            status.pending = Some("rolling_back_previous_setup".into());
         }
         Ok(status)
     }

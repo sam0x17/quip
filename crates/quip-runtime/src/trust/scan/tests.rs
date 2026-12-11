@@ -73,7 +73,7 @@ impl Fixture {
         self.scan_at(&self.root)
     }
 
-    fn mcp(&self, file: &str, servers: Value) {
+    fn mcp(&self, file: impl AsRef<Path>, servers: Value) {
         write(
             &self.root.join(file),
             &serde_json::to_string(&json!({ "mcpServers": servers })).unwrap(),
@@ -343,6 +343,10 @@ fn working_directories_and_home_paths_resolve_as_the_reference_resolves_them() {
             "notexec": { "command": "./tools" },
         }),
     );
+    fixture.mcp(
+        compat_path(COMPAT_MCP),
+        json!({ "gone": { "command": "./run.sh", "cwd": Path::new(compat::PROJECT_DIR).join("gone") } }),
+    );
     let scan = fixture.scan();
     let (executable, _, cwd, environment, _) = stdio(resolved(&scan, "mcp/relative"));
     assert_eq!(
@@ -384,6 +388,11 @@ fn working_directories_and_home_paths_resolve_as_the_reference_resolves_them() {
     assert_eq!(
         reason(&scan, "mcp/notexec"),
         "command ./tools is not an executable file"
+    );
+    // A directory in the legacy project directory shows by its label.
+    assert_eq!(
+        reason(&scan, "mcp/gone"),
+        "working directory legacy project directory/gone is not a directory"
     );
 
     fixture.set("HOME", None);
@@ -589,7 +598,7 @@ fn a_quip_server_hides_a_legacy_server_of_the_same_name() {
         json!({ "notes": { "command": "./server.sh", "args": ["quip"] }, "off": { "command": "x", "enabled": false } }),
     );
     fixture.mcp(
-        COMPAT_MCP,
+        compat_path(COMPAT_MCP),
         json!({
             "notes": { "command": "./server.sh", "args": ["legacy"] },
             "off": { "command": "./server.sh" },
@@ -602,7 +611,10 @@ fn a_quip_server_hides_a_legacy_server_of_the_same_name() {
             .iter()
             .map(|entry| (entry.id.as_str(), entry.source.as_str()))
             .collect::<Vec<_>>(),
-        [("mcp/notes", ".quip/mcp.json"), ("mcp/other", COMPAT_MCP)]
+        [
+            ("mcp/notes", ".quip/mcp.json"),
+            ("mcp/other", "legacy project directory/mcp.json")
+        ]
     );
     assert_eq!(
         stdio(resolved(&scan, "mcp/notes")).1,
@@ -611,8 +623,8 @@ fn a_quip_server_hides_a_legacy_server_of_the_same_name() {
     assert_eq!(
         scan.diagnostics,
         [
-            format!("{COMPAT_MCP}: server \"notes\" is hidden by .quip/mcp.json"),
-            format!("{COMPAT_MCP}: server \"off\" is hidden by .quip/mcp.json"),
+            "legacy project directory/mcp.json: server \"notes\" is hidden by .quip/mcp.json",
+            "legacy project directory/mcp.json: server \"off\" is hidden by .quip/mcp.json",
         ]
     );
 }
@@ -625,7 +637,7 @@ fn quips_own_configuration_directory_is_not_a_project_folder() {
     let home = fixture.home.clone();
     fixture.config = home.join(".quip");
     executable(&home.join("server.sh"), SCRIPT);
-    for file in [".quip/mcp.json", COMPAT_MCP] {
+    for file in [PathBuf::from(".quip/mcp.json"), compat_path(COMPAT_MCP)] {
         write(
             &home.join(file),
             r#"{"mcpServers": {"s": {"command": "./server.sh"}}}"#,
@@ -637,8 +649,8 @@ fn quips_own_configuration_directory_is_not_a_project_folder() {
             .iter()
             .map(|entry| entry.source.as_str())
             .collect::<Vec<_>>(),
-        [COMPAT_MCP],
-        "the legacy agent directory is a folder below the legacy project directory in the \
+        [compat_shown(COMPAT_MCP)],
+        "the compatible agent directory is a folder below the legacy project directory in the \
          home directory, so the home directory's legacy mcp.json is a project file"
     );
     // A configuration directory elsewhere leaves the folder's own `.quip`.
@@ -649,9 +661,12 @@ fn quips_own_configuration_directory_is_not_a_project_folder() {
 #[test]
 fn legacy_project_files_quip_does_not_use_are_reported() {
     let fixture = Fixture::new();
-    write(&fixture.root.join(COMPAT_SETTINGS), "{}");
+    write(&fixture.root.join(compat_path(COMPAT_SETTINGS)), "{}");
     write(
-        &fixture.root.join(COMPAT_EXTENSIONS).join("tool.ts"),
+        &fixture
+            .root
+            .join(compat_path(COMPAT_EXTENSIONS))
+            .join("tool.ts"),
         "export {}",
     );
     let scan = fixture.scan();
@@ -659,8 +674,8 @@ fn legacy_project_files_quip_does_not_use_are_reported() {
     assert_eq!(
         scan.diagnostics,
         [
-            format!("{COMPAT_SETTINGS}: legacy project settings are not used"),
-            format!("{COMPAT_EXTENSIONS}: TypeScript extensions are not supported"),
+            "legacy project directory/settings.json: legacy project settings are not used",
+            "legacy project directory/extensions: TypeScript extensions are not supported",
         ]
     );
 }
@@ -765,14 +780,14 @@ fn an_http_summary_hides_what_the_url_carries_as_the_mcp_manager_does() {
 fn unreadable_and_malformed_files_give_diagnostics() {
     let fixture = Fixture::new();
     write(&fixture.root.join(".quip/mcp.json"), "{\"mcpServers\": ");
-    fs::create_dir_all(fixture.root.join(COMPAT_MCP)).unwrap();
+    fs::create_dir_all(fixture.root.join(compat_path(COMPAT_MCP))).unwrap();
     let scan = fixture.scan();
     assert!(scan.entries.is_empty());
     assert_eq!(
         scan.diagnostics,
         [
             ".quip/mcp.json: invalid JSON at line 1 column 15".to_owned(),
-            format!("{COMPAT_MCP}: is not a regular file"),
+            "legacy project directory/mcp.json: is not a regular file".to_owned(),
         ]
     );
     assert_eq!(
@@ -784,9 +799,9 @@ fn unreadable_and_malformed_files_give_diagnostics() {
         &fixture.root.join(".quip/mcp.json"),
         &" ".repeat(256 * 1024 + 1),
     );
-    fs::remove_dir(fixture.root.join(COMPAT_MCP)).unwrap();
+    fs::remove_dir(fixture.root.join(compat_path(COMPAT_MCP))).unwrap();
     write(
-        &fixture.root.join(COMPAT_MCP),
+        &fixture.root.join(compat_path(COMPAT_MCP)),
         r#"{"mcpServers": {"o": {}, "e": {"command": "\u001b[31m"}}}"#,
     );
     let scan = fixture.scan();
@@ -794,9 +809,7 @@ fn unreadable_and_malformed_files_give_diagnostics() {
         scan.diagnostics,
         [
             ".quip/mcp.json: exceeds 256 KiB".to_owned(),
-            format!(
-                "{COMPAT_MCP}: server \"o\": project overrides of global servers are not supported; the global server is unchanged"
-            ),
+            "legacy project directory/mcp.json: server \"o\": project overrides of global servers are not supported; the global server is unchanged".to_owned(),
         ]
     );
     // A summary is display-safe.
@@ -807,10 +820,7 @@ fn unreadable_and_malformed_files_give_diagnostics() {
 fn a_quip_or_legacy_directory_that_is_a_file_holds_nothing_and_is_not_reported() {
     let fixture = Fixture::new();
     write(&fixture.root.join(".quip"), "a file");
-    write(
-        &fixture.root.join(Path::new(COMPAT_MCP).parent().unwrap()),
-        "a file",
-    );
+    write(&fixture.root.join(compat::PROJECT_DIR), "a file");
     let scan = fixture.scan();
     assert!(scan.entries.is_empty(), "{:?}", scan.entries);
     assert!(scan.diagnostics.is_empty(), "{:?}", scan.diagnostics);

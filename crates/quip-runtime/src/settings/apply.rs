@@ -74,11 +74,17 @@ pub const APPLY_CLASSES: &[(&str, ApplyClass)] = &[
     ("model_storage", ApplyClass::DaemonStart),
     ("lightpanda_executable", ApplyClass::DaemonStart),
     ("lightpanda_idle_timeout_seconds", ApplyClass::DaemonStart),
-    ("context", ApplyClass::Unused),
-    ("thinking", ApplyClass::Unused),
-    ("goals", ApplyClass::Unused),
-    ("ui", ApplyClass::Unused),
-    ("images", ApplyClass::Unused),
+    ("context", ApplyClass::NextTurn),
+    ("thinking", ApplyClass::NextTurn),
+    // Goal recovery reads it when the daemon starts. That is a use, not a
+    // restart the save waits for, so no restart is reported for it.
+    ("goals", ApplyClass::NextUse),
+    // The terminal reads it when it starts.
+    ("ui", ApplyClass::Client),
+    // Runs read it before each model request.
+    ("images", ApplyClass::NextUse),
+    // Quip has no image resizer, so nothing reads it.
+    ("images.auto_resize", ApplyClass::Unused),
 ];
 
 /// The table entry for `path`, if one covers it.
@@ -224,6 +230,20 @@ fn record(path: &[String], changes: &mut Vec<SettingsChange>) {
         path: render(path),
         class: class_of(path),
     });
+}
+
+/// Whether two dotted keys name the same setting, however each quotes its
+/// keys, such as `thinking.models."qwen4"` and `thinking.models.qwen4`. A
+/// key that does not parse names none.
+pub fn same_path(first: &str, second: &str) -> bool {
+    let keys = |path: &str| {
+        toml_edit::Key::parse(path).ok().map(|keys| {
+            keys.iter()
+                .map(|key| key.get().to_owned())
+                .collect::<Vec<_>>()
+        })
+    };
+    keys(first).is_some_and(|first| Some(first) == keys(second))
 }
 
 /// A dotted key, quoting each key that is not bare.
@@ -377,6 +397,21 @@ fn saved_state(
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_path_names_one_setting_however_it_quotes_its_keys() {
+        assert!(same_path(
+            "thinking.models.\"qwen4\"",
+            "thinking.models.qwen4"
+        ));
+        assert!(same_path(
+            "thinking.models.\"qwen3.5\"",
+            &render(&["thinking".into(), "models".into(), "qwen3.5".into()])
+        ));
+        assert!(!same_path("thinking.models.qwen4", "thinking.models"));
+        assert!(!same_path("ui.tui_mode", "ui.tui_mode."));
+        assert!(!same_path("ui.", "ui."));
+    }
+
     fn paths(changes: &[SettingsChange]) -> Vec<(&str, ApplyClass)> {
         changes
             .iter()
@@ -487,11 +522,11 @@ enabled = "auto"
         ("model_storage", ApplyClass::DaemonStart),
         ("lightpanda_executable", ApplyClass::DaemonStart),
         ("lightpanda_idle_timeout_seconds", ApplyClass::DaemonStart),
-        ("context", ApplyClass::Unused),
-        ("thinking", ApplyClass::Unused),
-        ("goals", ApplyClass::Unused),
-        ("ui", ApplyClass::Unused),
-        ("images", ApplyClass::Unused),
+        ("context", ApplyClass::NextTurn),
+        ("thinking", ApplyClass::NextTurn),
+        ("goals", ApplyClass::NextUse),
+        ("ui", ApplyClass::Client),
+        ("images", ApplyClass::NextUse),
     ];
 
     /// Keys inside a field that have a row of their own, with the class
@@ -499,6 +534,7 @@ enabled = "auto"
     const DOCUMENTED_NESTED: &[(&str, ApplyClass)] = &[
         ("agents.mail", ApplyClass::NextUse),
         ("agents.permissions", ApplyClass::Immediate),
+        ("images.auto_resize", ApplyClass::Unused),
     ];
 
     #[test]
@@ -516,7 +552,7 @@ enabled = "auto"
         let mut rows = top;
         rows.sort_unstable();
         assert_eq!(rows, fields, "every field needs exactly one row");
-        let mut documented: Vec<&str> = DOCUMENTED.iter().map(|(field, _)| *field).collect();
+        let mut documented: Vec<&str> = DOCUMENTED.iter().map(|(path, _)| *path).collect();
         documented.sort_unstable();
         assert_eq!(documented, fields, "every field needs a documented class");
         for (field, class) in DOCUMENTED.iter().chain(DOCUMENTED_NESTED) {
@@ -576,7 +612,22 @@ enabled = "auto"
             class_of(&path("mcp.servers.x.enabled")),
             ApplyClass::NextUse
         );
-        assert_eq!(class_of(&path("ui.tui_mode")), ApplyClass::Unused);
+        assert_eq!(class_of(&path("ui.tui_mode")), ApplyClass::Client);
+        assert_eq!(class_of(&path("images.block_images")), ApplyClass::NextUse);
+        assert_eq!(class_of(&path("images.auto_resize")), ApplyClass::Unused);
+        assert_eq!(
+            class_of(&path("context.reserve_tokens")),
+            ApplyClass::NextTurn
+        );
+        assert_eq!(class_of(&path("thinking.default")), ApplyClass::NextTurn);
+        assert_eq!(
+            class_of(&path("goals.resume_after_restart")),
+            ApplyClass::NextUse
+        );
+        assert_eq!(
+            class_of(&path("thinking.models.local-qwen4")),
+            ApplyClass::NextTurn
+        );
         assert_eq!(class_of(&path("appearance.theme")), ApplyClass::Client);
         assert_eq!(
             class_of(&path("lightpanda_executable")),
@@ -597,6 +648,31 @@ enabled = "auto"
     }
 
     #[test]
+    fn blocking_images_applies_at_the_next_request_and_auto_resize_is_only_saved() {
+        let before = Settings::default();
+        let mut after = before.clone();
+        after.images.block_images = true;
+        let found = changes(&before, &after).unwrap();
+        assert_eq!(
+            paths(&found),
+            [("images.block_images", ApplyClass::NextUse)]
+        );
+        assert_eq!(activation(&found), "next_use");
+        assert!(restart_pending(&before, &after).unwrap().is_empty());
+
+        after.images.auto_resize = false;
+        let found = changes(&before, &after).unwrap();
+        assert_eq!(
+            paths(&found),
+            [
+                ("images.auto_resize", ApplyClass::Unused),
+                ("images.block_images", ApplyClass::NextUse),
+            ]
+        );
+        assert!(restart_pending(&before, &after).unwrap().is_empty());
+    }
+
+    #[test]
     fn a_prompt_change_applies_at_the_next_turn_and_execution_at_the_next_start() {
         let before = Settings::default();
         let mut after = before.clone();
@@ -607,7 +683,7 @@ enabled = "auto"
             paths(&found),
             [
                 ("system_prompt", ApplyClass::NextTurn),
-                ("thinking.models.\"qwen3.5\"", ApplyClass::Unused),
+                ("thinking.models.\"qwen3.5\"", ApplyClass::NextTurn),
             ]
         );
         assert_eq!(activation(&found), "next_turn");
@@ -861,7 +937,7 @@ enabled = "auto"
             .unwrap();
         assert_eq!(
             paths(&changes(&after.settings, &moved.settings).unwrap()),
-            [("ui.autocomplete_max_visible", ApplyClass::Unused)]
+            [("ui.autocomplete_max_visible", ApplyClass::Client)]
         );
     }
 
@@ -879,6 +955,7 @@ enabled = "auto"
             admission_open: true,
             operation: None,
             settings,
+            goals_paused_at_startup: 0,
         }
     }
 

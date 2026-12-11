@@ -1,4 +1,4 @@
-//! Patches of the window's edits, so each edit's box shows its diff as Pi's
+//! Patches of the window's edits, so each edit's box shows its diff as the upstream
 //! does. The worker's patch task fetches them, edits on screen first, and
 //! they are kept by tool ID in a cache bounded at 8 MiB: a settled call's
 //! patch never changes. The cache drops the least recently used patch
@@ -173,7 +173,7 @@ impl Patches {
 impl App {
     /// Make `change`. In regular mode it first waits, for at most
     /// [`PREFETCH_DEADLINE`], for the patches of the edits it shows in
-    /// Pi's box that the cache lacks, so the transcript changes once.
+    /// the full box that the cache lacks, so the transcript changes once.
     pub(super) fn change_display(&mut self, change: Change) {
         // A change still waiting is made first, so this one starts from it.
         if let Some(waiting) = self.prefetch.take() {

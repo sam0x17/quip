@@ -1,10 +1,11 @@
 //! Text instructions and prompt templates scoped to a session's working directory.
+mod system_files;
 mod template;
 
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use quip_types::{
     DiagnosticSeverity, MAX_STORED_TEXT_BYTES, PromptTemplateInfo, ResourceCollision,
-    ResourceDiagnostic, ResourceInventory, ResourceScope,
+    ResourceDiagnostic, ResourceInventory, ResourceScope, compat,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -13,6 +14,7 @@ use std::{
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
 };
+pub use system_files::{LoadedText, MAX_SYSTEM_FILE_BYTES, SystemPromptFiles};
 use template::MAX_TEMPLATE_BYTES;
 
 const INSTRUCTION_NAMES: &[&str] = &[
@@ -28,9 +30,6 @@ const MAX_ENTRIES: usize = 4096;
 const MAX_TEMPLATES: usize = 256;
 const MAX_EXTRA_PATHS: usize = 128;
 const MAX_DIAGNOSTICS: usize = 64;
-/// The legacy harness's project template directory, a path another tool
-/// writes.
-const COMPAT_PROJECT_PROMPTS: &str = ".pi/prompts";
 
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
@@ -39,6 +38,7 @@ pub struct ResourceError(&'static str);
 #[derive(Clone, Default)]
 pub struct ProjectResources {
     instructions: String,
+    system_files: SystemPromptFiles,
     inventory: ResourceInventory,
     bodies: BTreeMap<String, String>,
     omitted: OmittedDiagnostics,
@@ -63,13 +63,13 @@ enum Origin {
 impl ProjectResources {
     /// Templates in the working directory's `.quip/prompts` and the legacy
     /// project directory's `prompts` are `project` templates. Those in the
-    /// Quip config and legacy agent directories, and the `extra_prompts` from
+    /// Quip config and compatible agent directories, and the `extra_prompts` from
     /// the global `prompt_paths`, are `user` templates, since they hold
     /// global settings.
     pub fn load(
         cwd: &Path,
         config: &Path,
-        pi_agent_dir: Option<&Path>,
+        compat_agent_dir: Option<&Path>,
         extra_prompts: &[PathBuf],
     ) -> Result<Self, ResourceError> {
         if extra_prompts.len() > MAX_EXTRA_PATHS
@@ -81,20 +81,23 @@ impl ProjectResources {
                 "explicit prompt paths exceed the resource limits",
             ));
         }
-        let mut resources = Self::load_instructions(cwd, config, pi_agent_dir)?;
-        let compat = pi_agent_dir.map(|dir| cwd.join(dir));
+        let mut resources = Self::load_instructions(cwd, config, compat_agent_dir)?;
+        let agent_dir = compat_agent_dir.map(|dir| cwd.join(dir));
         let mut budget = Budget {
             entries: MAX_ENTRIES,
             bytes: MAX_TEMPLATE_CATALOG_BYTES,
             metadata: 1024 * 1024,
         };
-        // Pi's package-manager rank places project auto-discovery before user auto-discovery.
+        // The upstream package-manager rank places project auto-discovery before user auto-discovery.
         // The resource loader appends additional CLI template paths after those ranked entries.
         let roots = [
             Some((cwd.join(".quip/prompts"), ResourceScope::Project)),
-            Some((cwd.join(COMPAT_PROJECT_PROMPTS), ResourceScope::Project)),
+            Some((
+                cwd.join(compat::PROJECT_DIR).join("prompts"),
+                ResourceScope::Project,
+            )),
             Some((config.join("prompts"), ResourceScope::User)),
-            compat.map(|p| (p.join("prompts"), ResourceScope::User)),
+            agent_dir.map(|p| (p.join("prompts"), ResourceScope::User)),
         ];
         let mut seen = BTreeSet::new();
         for (path, scope, explicit) in roots
@@ -122,7 +125,7 @@ impl ProjectResources {
     pub fn load_instructions(
         cwd: &Path,
         config: &Path,
-        pi_agent_dir: Option<&Path>,
+        compat_agent_dir: Option<&Path>,
     ) -> Result<Self, ResourceError> {
         if !cwd.is_absolute() || !config.is_absolute() || !cwd.is_dir() {
             return Err(ResourceError(
@@ -131,7 +134,7 @@ impl ProjectResources {
         }
         if [cwd, config]
             .into_iter()
-            .chain(pi_agent_dir)
+            .chain(compat_agent_dir)
             .any(|path| path.as_os_str().len() > 4096)
         {
             return Err(ResourceError("resource path exceeds 4096 bytes"));
@@ -141,10 +144,35 @@ impl ProjectResources {
         if ancestors.len() > 128 {
             return Err(ResourceError("session path has too many ancestors"));
         }
-        // Pi's agent dir may be relative to the captured cwd. Never consult the daemon's HOME.
-        let pi = pi_agent_dir.map(|dir| cwd.join(dir));
+        // The compatible agent directory may be relative to the captured cwd. Never consult the daemon's HOME.
+        let agent_dir = compat_agent_dir.map(|dir| cwd.join(dir));
+        let system_files = SystemPromptFiles::discover(cwd, config, agent_dir.as_deref());
+        for (path, message) in &system_files.diagnostics {
+            resources.warn(Origin::Context, path, message);
+        }
+        // The system prompt files are listed first, in the order the prompt uses them.
+        for loaded in [&system_files.system, &system_files.append]
+            .into_iter()
+            .flatten()
+        {
+            resources
+                .inventory
+                .instructions
+                .push(loaded.path.to_string_lossy().into_owned());
+        }
         let mut instructions = Vec::new();
-        for directory in pi
+        // The project addendum is ordinary project text: it comes first among
+        // the instruction files and shares their combined budget.
+        if let Some(loaded) = &system_files.project_append {
+            match loaded.contribution() {
+                Some(text) => instructions.push((loaded.path.clone(), text.to_owned())),
+                None => resources
+                    .inventory
+                    .instructions
+                    .push(loaded.path.to_string_lossy().into_owned()),
+            }
+        }
+        for directory in agent_dir
             .as_deref()
             .into_iter()
             .chain([config])
@@ -198,12 +226,22 @@ impl ProjectResources {
             resources.instructions.push_str(&section);
             resources.inventory.instructions.push(origin.into_owned());
         }
-
+        resources.system_files = system_files;
         Ok(resources)
     }
 
     pub fn instruction_prompt(&self) -> String {
         self.instructions.clone()
+    }
+
+    /// The global `SYSTEM.md` text that replaces Quip's base prompt.
+    pub fn system_prompt(&self) -> Option<&str> {
+        self.system_files.system_prompt()
+    }
+
+    /// The global `APPEND_SYSTEM.md` text, which follows the custom prompt.
+    pub fn append_prompt(&self) -> Option<&str> {
+        self.system_files.append_prompt()
     }
 
     /// The inventory: each warning is in the legacy `diagnostics` strings

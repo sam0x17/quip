@@ -1,0 +1,728 @@
+{
+ "generator": "reference-fuzzy.mjs",
+ "source": {
+  "package": "@earendil-works/<name>-tui",
+  "version": "1.8.0",
+  "file": "dist/fuzzy.js",
+  "sha256": "52cb2831cee3b36cdeb3daadcb9f65a9045cfdcd1711e27657eab1fb4aeb8e13"
+ },
+ "node": "v26.14.0",
+ "matches": [
+  {
+   "query": "",
+   "text": "anything",
+   "matches": true,
+   "score": 0,
+   "bits": "0000000000000000"
+  },
+  {
+   "query": "abc",
+   "text": "abc",
+   "matches": true,
+   "score": -139.7,
+   "bits": "c061766666666666"
+  },
+  {
+   "query": "ABC",
+   "text": "abc",
+   "matches": true,
+   "score": -139.7,
+   "bits": "c061766666666666"
+  },
+  {
+   "query": "abc",
+   "text": "ABC",
+   "matches": true,
+   "score": -139.7,
+   "bits": "c061766666666666"
+  },
+  {
+   "query": "abc",
+   "text": "ab",
+   "matches": false,
+   "score": 0,
+   "bits": "0000000000000000"
+  },
+  {
+   "query": "abc",
+   "text": "axbxc",
+   "matches": true,
+   "score": -10.4,
+   "bits": "c024cccccccccccd"
+  },
+  {
+   "query": "abc",
+   "text": "xxabc",
+   "matches": true,
+   "score": -14.1,
+   "bits": "c02c333333333333"
+  },
+  {
+   "query": "abc",
+   "text": "a-b-c",
+   "matches": true,
+   "score": -30.400000000000002,
+   "bits": "c03e666666666667"
+  },
+  {
+   "query": "ac",
+   "text": "abc",
+   "matches": true,
+   "score": -12.8,
+   "bits": "c02999999999999a"
+  },
+  {
+   "query": "opus",
+   "text": "openrouter openrouter/anthropic/claude-opus",
+   "matches": true,
+   "score": -23.8,
+   "bits": "c037cccccccccccd"
+  },
+  {
+   "query": "opus",
+   "text": "claude-opus-5-5",
+   "matches": true,
+   "score": -36.6,
+   "bits": "c0424ccccccccccd"
+  },
+  {
+   "query": "sonnet",
+   "text": "claude-sonnet-5-5-20261001",
+   "matches": true,
+   "score": -79.3,
+   "bits": "c053d33333333333"
+  },
+  {
+   "query": "qwen",
+   "text": "oMLX qwen4-abliterated",
+   "matches": true,
+   "score": -37.400000000000006,
+   "bits": "c042b33333333334"
+  },
+  {
+   "query": "q4",
+   "text": "qwen4-abliterated",
+   "matches": true,
+   "score": -8.6,
+   "bits": "c021333333333333"
+  },
+  {
+   "query": "gpt4",
+   "text": "openai 4gpt",
+   "matches": true,
+   "score": -31.6,
+   "bits": "c03f99999999999a"
+  },
+  {
+   "query": "4gpt",
+   "text": "openai gpt4",
+   "matches": true,
+   "score": -31.6,
+   "bits": "c03f99999999999a"
+  },
+  {
+   "query": "gpt4",
+   "text": "gpt-4",
+   "matches": true,
+   "score": -47.3,
+   "bits": "c047a66666666666"
+  },
+  {
+   "query": "o4",
+   "text": "4o-mini",
+   "matches": true,
+   "score": -19.9,
+   "bits": "c033e66666666666"
+  },
+  {
+   "query": "4o",
+   "text": "o4-mini",
+   "matches": true,
+   "score": -19.9,
+   "bits": "c033e66666666666"
+  },
+  {
+   "query": "mini4o",
+   "text": "4o-mini",
+   "matches": false,
+   "score": 0,
+   "bits": "0000000000000000"
+  },
+  {
+   "query": "abc1",
+   "text": "1abcz",
+   "matches": true,
+   "score": -54.4,
+   "bits": "c04b333333333333"
+  },
+  {
+   "query": "llama",
+   "text": "llama.cpp qwen4-standard",
+   "matches": true,
+   "score": -84,
+   "bits": "c055000000000000"
+  },
+  {
+   "query": "cpp",
+   "text": "llama.cpp qwen4-standard",
+   "matches": true,
+   "score": -22.900000000000002,
+   "bits": "c036e66666666667"
+  },
+  {
+   "query": "std",
+   "text": "llama.cpp qwen4-standard",
+   "matches": true,
+   "score": -5.699999999999999,
+   "bits": "c016cccccccccccc"
+  },
+  {
+   "query": "xyz",
+   "text": "llama.cpp qwen4-standard",
+   "matches": false,
+   "score": 0,
+   "bits": "0000000000000000"
+  },
+  {
+   "query": "aa",
+   "text": "aaaa",
+   "matches": true,
+   "score": -24.9,
+   "bits": "c038e66666666666"
+  },
+  {
+   "query": "aba",
+   "text": "abababa",
+   "matches": true,
+   "score": -39.699999999999996,
+   "bits": "c043d99999999999"
+  },
+  {
+   "query": "model",
+   "text": "my_model:v2",
+   "matches": true,
+   "score": -57.49999999999999,
+   "bits": "c04cbfffffffffff"
+  },
+  {
+   "query": "v2",
+   "text": "my_model:v2",
+   "matches": true,
+   "score": -13.1,
+   "bits": "c02a333333333333"
+  },
+  {
+   "query": "2",
+   "text": "a/b/2",
+   "matches": true,
+   "score": -9.6,
+   "bits": "c023333333333333"
+  },
+  {
+   "query": "b",
+   "text": "a b",
+   "matches": true,
+   "score": -9.8,
+   "bits": "c02399999999999a"
+  },
+  {
+   "query": "b",
+   "text": "ab",
+   "matches": true,
+   "score": 0.2,
+   "bits": "3fc999999999999a"
+  },
+  {
+   "query": "b",
+   "text": "a﻿b",
+   "matches": true,
+   "score": -9.8,
+   "bits": "c02399999999999a"
+  },
+  {
+   "query": "b",
+   "text": "a b",
+   "matches": true,
+   "score": -9.8,
+   "bits": "c02399999999999a"
+  },
+  {
+   "query": "é",
+   "text": "café-model",
+   "matches": true,
+   "score": 0.30000000000000004,
+   "bits": "3fd3333333333334"
+  },
+  {
+   "query": "É",
+   "text": "CAFÉ",
+   "matches": true,
+   "score": 0.30000000000000004,
+   "bits": "3fd3333333333334"
+  },
+  {
+   "query": "x",
+   "text": "😀x",
+   "matches": true,
+   "score": 0.2,
+   "bits": "3fc999999999999a"
+  },
+  {
+   "query": "😀",
+   "text": "a😀",
+   "matches": true,
+   "score": -4.7,
+   "bits": "c012cccccccccccd"
+  },
+  {
+   "query": "i",
+   "text": "İstanbul",
+   "matches": true,
+   "score": -15,
+   "bits": "c02e000000000000"
+  },
+  {
+   "query": "σ",
+   "text": "ΟΔΟΣ",
+   "matches": false,
+   "score": 0,
+   "bits": "0000000000000000"
+  },
+  {
+   "query": "ς",
+   "text": "ΟΔΟΣ",
+   "matches": true,
+   "score": 0.30000000000000004,
+   "bits": "3fd3333333333334"
+  },
+  {
+   "query": "claude",
+   "text": "Claude claude-opus-5-5",
+   "matches": true,
+   "score": -113.5,
+   "bits": "c05c600000000000"
+  },
+  {
+   "query": "codex",
+   "text": "Codex gpt-6.2-sol",
+   "matches": true,
+   "score": -84,
+   "bits": "c055000000000000"
+  },
+  {
+   "query": "sol",
+   "text": "Codex gpt-6.2-sol",
+   "matches": true,
+   "score": -20.5,
+   "bits": "c034800000000000"
+  },
+  {
+   "query": "62",
+   "text": "Codex gpt-6.2-sol",
+   "matches": true,
+   "score": -15.8,
+   "bits": "c02f99999999999a"
+  }
+ ],
+ "filters": [
+  {
+   "query": "",
+   "items": [
+    "oMLX qwen4-abliterated",
+    "oMLX qwen4-standard",
+    "llama.cpp qwen4-abliterated",
+    "llama.cpp qwen4-standard",
+    "OpenAI-compatible primary",
+    "OpenAI-compatible alternate",
+    "claude claude-opus-5-5",
+    "claude claude-sonnet-5-5",
+    "claude claude-sonnet-5-5-20261001",
+    "claude claude-haiku-5-5",
+    "codex gpt-6.2-sol",
+    "codex gpt-6.2-sol-mini",
+    "openrouter openrouter/anthropic/claude-opus"
+   ],
+   "expected": [
+    "oMLX qwen4-abliterated",
+    "oMLX qwen4-standard",
+    "llama.cpp qwen4-abliterated",
+    "llama.cpp qwen4-standard",
+    "OpenAI-compatible primary",
+    "OpenAI-compatible alternate",
+    "claude claude-opus-5-5",
+    "claude claude-sonnet-5-5",
+    "claude claude-sonnet-5-5-20261001",
+    "claude claude-haiku-5-5",
+    "codex gpt-6.2-sol",
+    "codex gpt-6.2-sol-mini",
+    "openrouter openrouter/anthropic/claude-opus"
+   ]
+  },
+  {
+   "query": "   ",
+   "items": [
+    "oMLX qwen4-abliterated",
+    "oMLX qwen4-standard",
+    "llama.cpp qwen4-abliterated",
+    "llama.cpp qwen4-standard",
+    "OpenAI-compatible primary",
+    "OpenAI-compatible alternate",
+    "claude claude-opus-5-5",
+    "claude claude-sonnet-5-5",
+    "claude claude-sonnet-5-5-20261001",
+    "claude claude-haiku-5-5",
+    "codex gpt-6.2-sol",
+    "codex gpt-6.2-sol-mini",
+    "openrouter openrouter/anthropic/claude-opus"
+   ],
+   "expected": [
+    "oMLX qwen4-abliterated",
+    "oMLX qwen4-standard",
+    "llama.cpp qwen4-abliterated",
+    "llama.cpp qwen4-standard",
+    "OpenAI-compatible primary",
+    "OpenAI-compatible alternate",
+    "claude claude-opus-5-5",
+    "claude claude-sonnet-5-5",
+    "claude claude-sonnet-5-5-20261001",
+    "claude claude-haiku-5-5",
+    "codex gpt-6.2-sol",
+    "codex gpt-6.2-sol-mini",
+    "openrouter openrouter/anthropic/claude-opus"
+   ]
+  },
+  {
+   "query": "qwen",
+   "items": [
+    "oMLX qwen4-abliterated",
+    "oMLX qwen4-standard",
+    "llama.cpp qwen4-abliterated",
+    "llama.cpp qwen4-standard",
+    "OpenAI-compatible primary",
+    "OpenAI-compatible alternate",
+    "claude claude-opus-5-5",
+    "claude claude-sonnet-5-5",
+    "claude claude-sonnet-5-5-20261001",
+    "claude claude-haiku-5-5",
+    "codex gpt-6.2-sol",
+    "codex gpt-6.2-sol-mini",
+    "openrouter openrouter/anthropic/claude-opus"
+   ],
+   "expected": [
+    "oMLX qwen4-abliterated",
+    "oMLX qwen4-standard",
+    "llama.cpp qwen4-abliterated",
+    "llama.cpp qwen4-standard"
+   ]
+  },
+  {
+   "query": "qwen std",
+   "items": [
+    "oMLX qwen4-abliterated",
+    "oMLX qwen4-standard",
+    "llama.cpp qwen4-abliterated",
+    "llama.cpp qwen4-standard",
+    "OpenAI-compatible primary",
+    "OpenAI-compatible alternate",
+    "claude claude-opus-5-5",
+    "claude claude-sonnet-5-5",
+    "claude claude-sonnet-5-5-20261001",
+    "claude claude-haiku-5-5",
+    "codex gpt-6.2-sol",
+    "codex gpt-6.2-sol-mini",
+    "openrouter openrouter/anthropic/claude-opus"
+   ],
+   "expected": [
+    "oMLX qwen4-standard",
+    "llama.cpp qwen4-standard"
+   ]
+  },
+  {
+   "query": "omlx/qwen",
+   "items": [
+    "oMLX qwen4-abliterated",
+    "oMLX qwen4-standard",
+    "llama.cpp qwen4-abliterated",
+    "llama.cpp qwen4-standard",
+    "OpenAI-compatible primary",
+    "OpenAI-compatible alternate",
+    "claude claude-opus-5-5",
+    "claude claude-sonnet-5-5",
+    "claude claude-sonnet-5-5-20261001",
+    "claude claude-haiku-5-5",
+    "codex gpt-6.2-sol",
+    "codex gpt-6.2-sol-mini",
+    "openrouter openrouter/anthropic/claude-opus"
+   ],
+   "expected": [
+    "oMLX qwen4-abliterated",
+    "oMLX qwen4-standard"
+   ]
+  },
+  {
+   "query": "llama.cpp/abliterated",
+   "items": [
+    "oMLX qwen4-abliterated",
+    "oMLX qwen4-standard",
+    "llama.cpp qwen4-abliterated",
+    "llama.cpp qwen4-standard",
+    "OpenAI-compatible primary",
+    "OpenAI-compatible alternate",
+    "claude claude-opus-5-5",
+    "claude claude-sonnet-5-5",
+    "claude claude-sonnet-5-5-20261001",
+    "claude claude-haiku-5-5",
+    "codex gpt-6.2-sol",
+    "codex gpt-6.2-sol-mini",
+    "openrouter openrouter/anthropic/claude-opus"
+   ],
+   "expected": [
+    "llama.cpp qwen4-abliterated"
+   ]
+  },
+  {
+   "query": "claude/sonnet",
+   "items": [
+    "oMLX qwen4-abliterated",
+    "oMLX qwen4-standard",
+    "llama.cpp qwen4-abliterated",
+    "llama.cpp qwen4-standard",
+    "OpenAI-compatible primary",
+    "OpenAI-compatible alternate",
+    "claude claude-opus-5-5",
+    "claude claude-sonnet-5-5",
+    "claude claude-sonnet-5-5-20261001",
+    "claude claude-haiku-5-5",
+    "codex gpt-6.2-sol",
+    "codex gpt-6.2-sol-mini",
+    "openrouter openrouter/anthropic/claude-opus"
+   ],
+   "expected": [
+    "claude claude-sonnet-5-5",
+    "claude claude-sonnet-5-5-20261001"
+   ]
+  },
+  {
+   "query": "opus",
+   "items": [
+    "oMLX qwen4-abliterated",
+    "oMLX qwen4-standard",
+    "llama.cpp qwen4-abliterated",
+    "llama.cpp qwen4-standard",
+    "OpenAI-compatible primary",
+    "OpenAI-compatible alternate",
+    "claude claude-opus-5-5",
+    "claude claude-sonnet-5-5",
+    "claude claude-sonnet-5-5-20261001",
+    "claude claude-haiku-5-5",
+    "codex gpt-6.2-sol",
+    "codex gpt-6.2-sol-mini",
+    "openrouter openrouter/anthropic/claude-opus"
+   ],
+   "expected": [
+    "claude claude-opus-5-5",
+    "openrouter openrouter/anthropic/claude-opus"
+   ]
+  },
+  {
+   "query": "sol mini",
+   "items": [
+    "oMLX qwen4-abliterated",
+    "oMLX qwen4-standard",
+    "llama.cpp qwen4-abliterated",
+    "llama.cpp qwen4-standard",
+    "OpenAI-compatible primary",
+    "OpenAI-compatible alternate",
+    "claude claude-opus-5-5",
+    "claude claude-sonnet-5-5",
+    "claude claude-sonnet-5-5-20261001",
+    "claude claude-haiku-5-5",
+    "codex gpt-6.2-sol",
+    "codex gpt-6.2-sol-mini",
+    "openrouter openrouter/anthropic/claude-opus"
+   ],
+   "expected": [
+    "codex gpt-6.2-sol-mini"
+   ]
+  },
+  {
+   "query": "codex 62",
+   "items": [
+    "oMLX qwen4-abliterated",
+    "oMLX qwen4-standard",
+    "llama.cpp qwen4-abliterated",
+    "llama.cpp qwen4-standard",
+    "OpenAI-compatible primary",
+    "OpenAI-compatible alternate",
+    "claude claude-opus-5-5",
+    "claude claude-sonnet-5-5",
+    "claude claude-sonnet-5-5-20261001",
+    "claude claude-haiku-5-5",
+    "codex gpt-6.2-sol",
+    "codex gpt-6.2-sol-mini",
+    "openrouter openrouter/anthropic/claude-opus"
+   ],
+   "expected": [
+    "codex gpt-6.2-sol",
+    "codex gpt-6.2-sol-mini"
+   ]
+  },
+  {
+   "query": "gpt6",
+   "items": [
+    "oMLX qwen4-abliterated",
+    "oMLX qwen4-standard",
+    "llama.cpp qwen4-abliterated",
+    "llama.cpp qwen4-standard",
+    "OpenAI-compatible primary",
+    "OpenAI-compatible alternate",
+    "claude claude-opus-5-5",
+    "claude claude-sonnet-5-5",
+    "claude claude-sonnet-5-5-20261001",
+    "claude claude-haiku-5-5",
+    "codex gpt-6.2-sol",
+    "codex gpt-6.2-sol-mini",
+    "openrouter openrouter/anthropic/claude-opus"
+   ],
+   "expected": [
+    "codex gpt-6.2-sol",
+    "codex gpt-6.2-sol-mini"
+   ]
+  },
+  {
+   "query": "nothing-matches",
+   "items": [
+    "oMLX qwen4-abliterated",
+    "oMLX qwen4-standard",
+    "llama.cpp qwen4-abliterated",
+    "llama.cpp qwen4-standard",
+    "OpenAI-compatible primary",
+    "OpenAI-compatible alternate",
+    "claude claude-opus-5-5",
+    "claude claude-sonnet-5-5",
+    "claude claude-sonnet-5-5-20261001",
+    "claude claude-haiku-5-5",
+    "codex gpt-6.2-sol",
+    "codex gpt-6.2-sol-mini",
+    "openrouter openrouter/anthropic/claude-opus"
+   ],
+   "expected": []
+  },
+  {
+   "query": "  claude   haiku  ",
+   "items": [
+    "oMLX qwen4-abliterated",
+    "oMLX qwen4-standard",
+    "llama.cpp qwen4-abliterated",
+    "llama.cpp qwen4-standard",
+    "OpenAI-compatible primary",
+    "OpenAI-compatible alternate",
+    "claude claude-opus-5-5",
+    "claude claude-sonnet-5-5",
+    "claude claude-sonnet-5-5-20261001",
+    "claude claude-haiku-5-5",
+    "codex gpt-6.2-sol",
+    "codex gpt-6.2-sol-mini",
+    "openrouter openrouter/anthropic/claude-opus"
+   ],
+   "expected": [
+    "claude claude-haiku-5-5"
+   ]
+  },
+  {
+   "query": "a",
+   "items": [
+    "oMLX qwen4-abliterated",
+    "oMLX qwen4-standard",
+    "llama.cpp qwen4-abliterated",
+    "llama.cpp qwen4-standard",
+    "OpenAI-compatible primary",
+    "OpenAI-compatible alternate",
+    "claude claude-opus-5-5",
+    "claude claude-sonnet-5-5",
+    "claude claude-sonnet-5-5-20261001",
+    "claude claude-haiku-5-5",
+    "codex gpt-6.2-sol",
+    "codex gpt-6.2-sol-mini",
+    "openrouter openrouter/anthropic/claude-opus"
+   ],
+   "expected": [
+    "oMLX qwen4-abliterated",
+    "llama.cpp qwen4-abliterated",
+    "OpenAI-compatible alternate",
+    "openrouter openrouter/anthropic/claude-opus",
+    "llama.cpp qwen4-standard",
+    "claude claude-opus-5-5",
+    "claude claude-sonnet-5-5",
+    "claude claude-sonnet-5-5-20261001",
+    "claude claude-haiku-5-5",
+    "OpenAI-compatible primary",
+    "oMLX qwen4-standard"
+   ]
+  },
+  {
+   "query": "//",
+   "items": [
+    "oMLX qwen4-abliterated",
+    "oMLX qwen4-standard",
+    "llama.cpp qwen4-abliterated",
+    "llama.cpp qwen4-standard",
+    "OpenAI-compatible primary",
+    "OpenAI-compatible alternate",
+    "claude claude-opus-5-5",
+    "claude claude-sonnet-5-5",
+    "claude claude-sonnet-5-5-20261001",
+    "claude claude-haiku-5-5",
+    "codex gpt-6.2-sol",
+    "codex gpt-6.2-sol-mini",
+    "openrouter openrouter/anthropic/claude-opus"
+   ],
+   "expected": [
+    "oMLX qwen4-abliterated",
+    "oMLX qwen4-standard",
+    "llama.cpp qwen4-abliterated",
+    "llama.cpp qwen4-standard",
+    "OpenAI-compatible primary",
+    "OpenAI-compatible alternate",
+    "claude claude-opus-5-5",
+    "claude claude-sonnet-5-5",
+    "claude claude-sonnet-5-5-20261001",
+    "claude claude-haiku-5-5",
+    "codex gpt-6.2-sol",
+    "codex gpt-6.2-sol-mini",
+    "openrouter openrouter/anthropic/claude-opus"
+   ]
+  },
+  {
+   "query": "c/c",
+   "items": [
+    "oMLX qwen4-abliterated",
+    "oMLX qwen4-standard",
+    "llama.cpp qwen4-abliterated",
+    "llama.cpp qwen4-standard",
+    "OpenAI-compatible primary",
+    "OpenAI-compatible alternate",
+    "claude claude-opus-5-5",
+    "claude claude-sonnet-5-5",
+    "claude claude-sonnet-5-5-20261001",
+    "claude claude-haiku-5-5",
+    "codex gpt-6.2-sol",
+    "codex gpt-6.2-sol-mini",
+    "openrouter openrouter/anthropic/claude-opus"
+   ],
+   "expected": [
+    "claude claude-opus-5-5",
+    "claude claude-sonnet-5-5",
+    "claude claude-sonnet-5-5-20261001",
+    "claude claude-haiku-5-5",
+    "codex gpt-6.2-sol",
+    "codex gpt-6.2-sol-mini",
+    "llama.cpp qwen4-abliterated",
+    "llama.cpp qwen4-standard",
+    "OpenAI-compatible primary",
+    "OpenAI-compatible alternate",
+    "openrouter openrouter/anthropic/claude-opus"
+   ]
+  }
+ ]
+}

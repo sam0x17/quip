@@ -8,6 +8,7 @@ use ratatui::{
     style::Modifier,
     text::{Line, Span},
 };
+use std::borrow::Cow;
 use tokio::sync::mpsc;
 
 const CHOICES: [&str; 3] = ["No summary", "Summarize", "Summarize with custom prompt"];
@@ -342,15 +343,17 @@ impl App {
     }
 }
 
+/// The upstream status indicator: a spinner in its role, then muted text.
 pub(in crate::app) fn progress_row(
     spinner: char,
-    message: impl Into<std::borrow::Cow<'static, str>>,
+    spinner_role: &str,
+    message: impl Into<Cow<'static, str>>,
 ) -> Line<'static> {
     Line::from(vec![
         Span::raw(" "),
-        Span::styled(spinner.to_string(), role("accent")),
+        Span::styled(spinner.to_string(), role(spinner_role)),
         Span::raw(" "),
-        Span::styled(message, role("muted")),
+        Span::styled(message.into(), role("muted")),
     ])
 }
 
@@ -358,7 +361,7 @@ pub(in crate::app) fn progress_row(
 impl Picker {
     /// A tree whose branch summary is still being written.
     pub(in crate::app) fn summarizing(id: quip_types::SessionId) -> Self {
-        let mut picker = Self::new(super::Mode::Tree, id);
+        let mut picker = Self::new(super::Mode::Tree, id, super::Filter::Default);
         picker.summary = Some(Summary::Running {
             id: CommandId::new(),
             target: NodeId::new(),

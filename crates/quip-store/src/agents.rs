@@ -454,7 +454,7 @@ impl Store {
         mail::reply_recipient(&self.connection, sender, reply_to)
     }
 
-    /// The format 2 envelope of the mail batch `id` is about to read at
+    /// The envelope of the mail batch `id` is about to read at
     /// `now`, or `None` where agent mail does not exist.
     pub fn mail_envelope(
         &self,
@@ -1476,10 +1476,15 @@ fn peer_label(c: &Connection, viewer: SessionId, peer: SessionId) -> Result<Stri
     session_label(c, peer)
 }
 
-/// The leading characters of an ID, for prose that also names it in full or
-/// that echoes an ID the reader supplied.
+/// The last eight characters of an ID, for prose that also names it in full
+/// or that echoes an ID the reader supplied. IDs are UUIDv7s, whose first
+/// eight characters are the time they were made and are shared by every ID
+/// made within about a minute; the last eight are random. The terminal shows
+/// the same eight.
 fn short_id(id: impl std::fmt::Display) -> String {
-    id.to_string().chars().take(8).collect()
+    let id = id.to_string();
+    let skip = id.chars().count().saturating_sub(8);
+    id.chars().skip(skip).collect()
 }
 
 /// The first `chars` characters of `text` on one line, marked when cut.

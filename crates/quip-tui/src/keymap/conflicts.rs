@@ -1,6 +1,6 @@
 //! Key conflicts that can lose a key press.
 //!
-//! Pi's `getConflicts` counts any key claimed by two configured actions, wherever they apply,
+//! The upstream `getConflicts` counts any key claimed by two configured actions, wherever they apply,
 //! and never shows the result. Quip reports a key only when two actions on the same surface
 //! claim it, at least one of them from the user's file, and the pair is not one the defaults
 //! on this platform already share on purpose ([`ALLOWED`]). The report names the action that
@@ -14,7 +14,7 @@ use super::{
 use Action::*;
 use std::collections::HashSet;
 
-/// A place that receives key events, with the actions that apply there in the order Pi tries
+/// A place that receives key events, with the actions that apply there in the order upstream tries
 /// them. An earlier action takes a key from a later one.
 pub(crate) struct Surface {
     pub name: &'static str,
@@ -47,7 +47,7 @@ pub(crate) const SURFACES: &[Surface] = &[
             TuiAltScreenNextPrompt,
             TuiAltScreenTop,
             TuiAltScreenBottom,
-            // Pi's custom editor, with the completion menu's paging first.
+            // The upstream custom editor, with the completion menu's paging first.
             TuiSelectPageUp,
             TuiSelectPageDown,
             AppClipboardPasteImage,
@@ -56,7 +56,7 @@ pub(crate) const SURFACES: &[Surface] = &[
             TuiEditorHistoryPrevious,
             TuiEditorHistoryNext,
             AppMessageFollowUp,
-            // Pi's `onAction` handlers, then Quip's.
+            // The upstream `onAction` handlers, then Quip's.
             AppClear,
             AppThinkingCycle,
             AppModelCycleForward,
@@ -74,7 +74,7 @@ pub(crate) const SURFACES: &[Surface] = &[
             AppAgentsFocus,
             AppItemsInspect,
             AppAgentsApproval,
-            // pi-tui's editor, with the completion menu's keys first.
+            // The upstream TUI editor, with the completion menu's keys first.
             TuiInputCopy,
             TuiEditorUndo,
             TuiSelectCancel,
@@ -131,7 +131,7 @@ pub(crate) const SURFACES: &[Surface] = &[
             TuiAltScreenNextPrompt,
             TuiAltScreenTop,
             TuiAltScreenBottom,
-            // Pi's `Input`.
+            // The upstream `Input`.
             TuiSelectCancel,
             TuiEditorUndo,
             TuiInputSubmit,
@@ -384,7 +384,7 @@ pub(crate) const ALLOWED: &[(Action, Action)] = &[
     (TuiEditorCursorUp, TuiSelectUp),
     (TuiEditorCursorDown, TuiSelectDown),
     (TuiEditorCursorDown, AppAgentsFocus),
-    // On WSL, where Pi's Windows keys make search ctrl+f.
+    // On WSL, where the upstream Windows keys make search ctrl+f.
     (TuiEditorCursorRight, TuiAltScreenSearch),
     (TuiEditorCursorLineStart, AppModelsEnableAll),
     (TuiEditorPageUp, TuiSelectPageUp),

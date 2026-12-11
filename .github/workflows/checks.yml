@@ -328,6 +328,8 @@ jobs:
               raise SystemExit(f"{len(orphans)} Rust source files are never compiled")
           print("every Rust source file belongs to a target")
           PY
+      - name: Check the reference name
+        run: python3 scripts/check-reference-name.py
       - name: Check package manifests and contents
         if: matrix.platform.runner == 'ubuntu-24.04' && matrix.toolchain == '1.100.0'
         run: |

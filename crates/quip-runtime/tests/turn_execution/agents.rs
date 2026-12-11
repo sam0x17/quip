@@ -7,7 +7,7 @@ const QUESTION: &str = "Which fixture value should I report?";
 const ANSWER: &str = "Report the fixture value 42.";
 const RESULT: &str = "The confirmed fixture value is 42.";
 
-async fn list(client: &mut Client, parent_id: SessionId) -> Vec<AgentRecord> {
+pub(super) async fn list(client: &mut Client, parent_id: SessionId) -> Vec<AgentRecord> {
     let ServerResult::Agents(children) = ask(
         client,
         ClientAction::ListAgents {
@@ -50,7 +50,11 @@ async fn mailbox(client: &mut Client, session_id: SessionId) -> MailboxCursor {
     cursor
 }
 
-async fn child_at(client: &mut Client, child: AgentId, expected: AgentState) -> AgentRecord {
+pub(super) async fn child_at(
+    client: &mut Client,
+    child: AgentId,
+    expected: AgentState,
+) -> AgentRecord {
     let mut last = None;
     let result = timeout(Duration::from_secs(4), async {
         loop {
@@ -85,7 +89,7 @@ async fn client_idle(client: &mut Client, session_id: SessionId) -> bool {
     }
 }
 
-async fn active_run(client: &mut Client, session_id: SessionId) -> Run {
+pub(super) async fn active_run(client: &mut Client, session_id: SessionId) -> Run {
     let ServerResult::ActiveRun(Some(run)) =
         ask(client, ClientAction::GetActiveRun { session_id }).await
     else {
@@ -106,7 +110,7 @@ async fn control(client: &mut Client, request: &AgentControlRequest) -> AgentOut
     *outcome
 }
 
-async fn say(stream: &mut TcpStream, message: &str) {
+pub(super) async fn say(stream: &mut TcpStream, message: &str) {
     reply(
         stream,
         &(delta(json!({"content":message}), json!("stop")) + "data: [DONE]\n\n"),
@@ -159,13 +163,13 @@ fn assert_model_mail(request: &Value, body: &str, origin: AgentMailOrigin) {
     );
 }
 
-/// The messages of a format 2 mail node's text: each one's record, which
+/// The messages of a format 3 mail node's text: each one's record, which
 /// has no body, beside its body. An answer run's framing opens the mail and
 /// the record of the batch is its last line.
 fn mail_entries(content: &str) -> Vec<(Value, String)> {
     let (text, json) = content.rsplit_once('\n').expect("mail has a JSON record");
     let record: Value = serde_json::from_str(json).unwrap();
-    assert_eq!(record["format"], 2, "{content}");
+    assert_eq!(record["format"], 3, "{content}");
     // Each message is its numbered header, how to reply, then its body
     // indented by three spaces.
     let mut entries: Vec<Vec<&str>> = Vec::new();
@@ -242,7 +246,7 @@ async fn wait_for_answer(stream: &mut TcpStream, correlation: MailId) {
     .await;
 }
 
-async fn wait_for_child(stream: &mut TcpStream, child: AgentId, id: &str) {
+pub(super) async fn wait_for_child(stream: &mut TcpStream, child: AgentId, id: &str) {
     reply(
         stream,
         &tool(
@@ -1575,7 +1579,7 @@ async fn parent_wait_after_reading(configuration: (usize, usize)) {
         }
     }
     let question = question.unwrap();
-    let short: String = question.to_string().chars().take(8).collect();
+    let short = &question.to_string()[28..];
     match parent_turns.as_slice() {
         ["wait", "refused", "close"] => {
             assert_eq!(
@@ -1813,7 +1817,7 @@ async fn parent_woken_to_answer(configuration: (usize, usize)) {
     }
     let child_id = child.unwrap();
     let (question, body) = notice.expect("the parent is woken to answer");
-    let short: String = question.to_string().chars().take(8).collect();
+    let short = &question.to_string()[28..];
     assert!(
         body["messages"].to_string().contains(&format!(
             "Question {short} from Agent is still unanswered. Agent is waiting for your answer, and you are waiting for Agent, so neither of you would run again. Reply with agent_send {{\\\"recipient\\\": \\\"{child_id}\\\", \\\"kind\\\": \\\"answer\\\", \\\"reply_to\\\": \\\"{question}\\\", \\\"body\\\": \\\"...\\\"}}."
@@ -2974,7 +2978,10 @@ async fn status_mail_replaces_children_settled_prose() {
 /// other event to prompt the scheduler, and its sender is told when.
 #[tokio::test]
 async fn deferred_mail_starts_its_turn_when_the_spacing_ends() {
-    const SPACING: Duration = Duration::from_millis(600);
+    // Long enough that the child's second note, sent as soon as the root's
+    // turn settles, arrives within it on a loaded machine. Its length is not
+    // what the test checks.
+    const SPACING: Duration = Duration::from_secs(5);
     let fixture = Fixture::new();
     let (listener, endpoint) = listener().await;
     let mut config = concurrent_config(&endpoint);
@@ -2994,7 +3001,20 @@ async fn deferred_mail_starts_its_turn_when_the_spacing_ends() {
     child_call = next;
     let run = active_run(&mut client, root.id).await;
     acknowledge(&mut client, call, &run).await;
-    let settled = std::time::Instant::now();
+    // Spacing counts from when the daemon settles the turn, which it records
+    // after the run completes. A note sent before that is not deferred.
+    let settled = bounded(async {
+        loop {
+            if let Some(at) = run_origin(&mut client, run.id)
+                .await
+                .and_then(|origin| origin.settled_at)
+            {
+                break at;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
 
     reply(&mut child_call, &note(2)).await;
     let (_held, body) = request(&listener).await;
@@ -3005,12 +3025,13 @@ async fn deferred_mail_starts_its_turn_when_the_spacing_ends() {
             .contains("Sent and deferred until "),
         "the receipt names the deferral"
     );
+    // The turn cannot start before the spacing ends, so the fixture's bound
+    // on its request starts there.
+    let ends = std::time::UNIX_EPOCH + Duration::from_millis(settled) + SPACING;
+    if let Ok(left) = ends.duration_since(std::time::SystemTime::now()) {
+        sleep(left).await;
+    }
     let (call, woken) = request(&listener).await;
-    assert!(
-        settled.elapsed() >= SPACING - Duration::from_millis(50),
-        "woken after {:?}",
-        settled.elapsed()
-    );
     let run = assert_woken_by(
         &mut client,
         (root.id, child.id),
@@ -3018,6 +3039,17 @@ async fn deferred_mail_starts_its_turn_when_the_spacing_ends() {
         (MailKind::Update, AgentMailOrigin::Agent),
     )
     .await;
+    // By the daemon's own clock, which settled the first turn and started
+    // this one.
+    let started = run_origin(&mut client, run.id)
+        .await
+        .and_then(|origin| origin.started_at)
+        .expect("the woken turn started");
+    assert!(
+        started >= settled + SPACING.as_millis() as u64,
+        "woken {} ms after the first turn settled",
+        started.saturating_sub(settled)
+    );
     acknowledge(&mut client, call, &run).await;
     daemon.stop().await;
 }

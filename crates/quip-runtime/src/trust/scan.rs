@@ -20,6 +20,7 @@ use quip_tools::{
         mcp::{McpEndpoint, McpSession},
     },
 };
+use quip_types::compat;
 use std::{
     collections::BTreeSet,
     ffi::{OsStr, OsString},
@@ -50,15 +51,52 @@ const MAX_DIAGNOSTIC_BYTES: usize = 512;
 const MAX_REASON_BYTES: usize = 512;
 const MAX_SUMMARY_BYTES: usize = 128;
 
-/// The legacy project directory's files, paths another tool writes: its
-/// MCP servers, which a scan reads, and its settings and extensions, which
-/// it only notes.
-const COMPAT_MCP: &str = ".pi/mcp.json";
-pub(super) const COMPAT_SETTINGS: &str = ".pi/settings.json";
-const COMPAT_EXTENSIONS: &str = ".pi/extensions";
-const MCP_SOURCES: [&str; 2] = [".quip/mcp.json", COMPAT_MCP];
+/// Names in the legacy project directory, whose files another tool writes:
+/// its MCP servers, which a scan reads, and its settings and extensions,
+/// which it only notes.
+pub(super) const COMPAT_MCP: &str = "mcp.json";
+pub(super) const COMPAT_SETTINGS: &str = "settings.json";
+pub(super) const COMPAT_EXTENSIONS: &str = "extensions";
+const QUIP_MCP: &str = ".quip/mcp.json";
 const EXTENSIONS: &str = ".quip/extensions";
 const EXTENSION_NAME_REASON: &str = "extension file names use 1 to 32 lowercase letters, digits, or hyphens and start with a letter or digit";
+
+/// A file a scan reads or notes: where it is below the discovery root, and
+/// how its entries' `source` and its diagnostics name it. A file in the
+/// legacy project directory is named by that directory's label, such as
+/// `legacy project directory/mcp.json`.
+struct ProjectFile {
+    path: PathBuf,
+    shown: String,
+}
+
+impl ProjectFile {
+    fn quip(path: &str) -> Self {
+        Self {
+            path: PathBuf::from(path),
+            shown: path.to_owned(),
+        }
+    }
+
+    fn compat(name: &str) -> Self {
+        Self {
+            path: Path::new(compat::PROJECT_DIR).join(name),
+            shown: compat::project_file(name),
+        }
+    }
+}
+
+/// A file in the legacy project directory, below the discovery root.
+#[cfg(test)]
+pub(super) fn compat_path(name: &str) -> PathBuf {
+    ProjectFile::compat(name).path
+}
+
+/// How a scan names a file in the legacy project directory.
+#[cfg(test)]
+pub(super) fn compat_shown(name: &str) -> String {
+    ProjectFile::compat(name).shown
+}
 
 /// What a scan reads besides the files.
 pub struct ScanInput<'a> {
@@ -354,11 +392,15 @@ impl Scanner<'_> {
     /// `mcp.json`. A `.quip` server hides a legacy server of the same name.
     fn mcp(&mut self, quip: bool) {
         let mut names = BTreeSet::new();
-        for source in MCP_SOURCES {
-            if source.starts_with(".quip/") && !quip {
+        for (file, quip_file) in [
+            (ProjectFile::quip(QUIP_MCP), true),
+            (ProjectFile::compat(COMPAT_MCP), false),
+        ] {
+            if quip_file && !quip {
                 continue;
             }
-            let parsed = match read_bounded(&self.root.join(source), mcp_config::MAX_FILE_BYTES)
+            let source = file.shown.as_str();
+            let parsed = match read_bounded(&self.root.join(&file.path), mcp_config::MAX_FILE_BYTES)
                 .and_then(|bytes| bytes.map(|bytes| mcp_config::parse(&bytes)).transpose())
             {
                 Ok(Some(parsed)) => parsed,
@@ -439,10 +481,10 @@ impl Scanner<'_> {
             Some(cwd) => lexical(&self.root.join(tilde(cwd)?)),
         };
         if !fs::metadata(&cwd).is_ok_and(|metadata| metadata.is_dir()) {
-            return Err(format!(
-                "working directory {} is not a directory",
-                cwd.display()
-            ));
+            let project = self.root.join(compat::PROJECT_DIR);
+            let shown = compat::labeled(&cwd, &[(&project, compat::PROJECT_DIR_LABEL)])
+                .unwrap_or_else(|| cwd.display().to_string());
+            return Err(format!("working directory {shown} is not a directory"));
         }
         let command = PathBuf::from(tilde(&stdio.command)?);
         let executable = if command.as_os_str().as_encoded_bytes().contains(&b'/') {
@@ -695,12 +737,13 @@ impl Scanner<'_> {
 
     /// Notes for legacy project files that Quip does not use.
     fn compat_notes(&mut self) {
-        for (source, message) in [
+        for (name, message) in [
             (COMPAT_SETTINGS, "legacy project settings are not used"),
             (COMPAT_EXTENSIONS, "TypeScript extensions are not supported"),
         ] {
-            if fs::symlink_metadata(self.root.join(source)).is_ok() {
-                self.diagnose(source, message);
+            let file = ProjectFile::compat(name);
+            if fs::symlink_metadata(self.root.join(&file.path)).is_ok() {
+                self.diagnose(&file.shown, message);
             }
         }
     }

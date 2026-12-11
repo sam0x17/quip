@@ -15,8 +15,8 @@ include = [
     "src/**",
     "tests/**",
     # Tests that read the repository's shared fixtures/, build the example
-    # extension or use the workspace's test harness need the workspace; they
-    # run in CI, not from the package.
+    # extension, use the workspace's test harness or share quip-models' fake
+    # providers need the workspace; they run in CI, not from the package.
     "!tests/external_export.rs",
     "!tests/foreign_import.rs",
     "!tests/read_pages.rs",

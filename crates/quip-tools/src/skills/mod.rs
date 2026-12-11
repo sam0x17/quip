@@ -78,7 +78,7 @@ pub struct SkillPaths {
     pub cwd: Option<PathBuf>,
     /// Quip's config directory, whose `skills` is a user root.
     pub quip_config: Option<PathBuf>,
-    /// The legacy agent directory, whose `skills` is a user root.
+    /// The compatible agent directory, whose `skills` is a user root.
     pub compat_agent: Option<PathBuf>,
     /// The root of the skills shipped with Quip, as [`materialize_builtin`]
     /// wrote it. Searched last, so any other skill with the same name wins.
@@ -100,7 +100,7 @@ impl SkillPaths {
     }
 
     /// The same paths for a chat in `cwd`, also searching the user roots in
-    /// Quip's `config` directory and the legacy agent directory, and the
+    /// Quip's `config` directory and the compatible agent directory, and the
     /// chat's project roots. Each path must be absolute.
     pub fn with_session(
         mut self,

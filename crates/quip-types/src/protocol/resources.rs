@@ -49,7 +49,7 @@ pub struct PromptTemplateInfo {
     pub path: String,
     /// The template's listing group: `project` for the working directory's
     /// `.quip/prompts` and the legacy project directory's `prompts`, `user`
-    /// for the Quip config and legacy agent directories and the global
+    /// for the Quip config and compatible agent directories and the global
     /// `prompt_paths`, which hold global settings, and `path` for a path
     /// given on the command line. A daemon
     /// that predates it leaves it out.

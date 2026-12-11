@@ -2,7 +2,8 @@ use fake_providers::{FakeAnthropic, FakeResponses, Scripted, anthropic, response
 use quip_agent::{
     bridge::{RequestOptions, StoredArtifacts},
     compaction::{
-        CompactionPolicy, ContextCosts, EstimateMethod, FixedContextCosts, TokenEstimate,
+        CompactionPolicy, ContextCosts, ContextOverrides, EstimateMethod, FixedContextCosts,
+        SystemTokenCache, TokenEstimate,
     },
     context::{
         ContextEstimator, ExternalEstimator, LocalEstimator, NativeProjection, SystemState,
@@ -88,6 +89,12 @@ mod perf_execution;
 
 #[path = "executor_budget/mod.rs"]
 mod budget_execution;
+
+#[path = "executor_context/mod.rs"]
+mod context_execution;
+
+#[path = "executor_measured/mod.rs"]
+mod measured_execution;
 
 struct MemoryJournal {
     store: Mutex<Store>,
@@ -519,6 +526,7 @@ impl Fixture {
             request_options: RequestOptions::default(),
             base_system_prompt: "Use the supplied tools to complete the request.".into(),
             custom_system_prompt: String::new(),
+            system_override: None,
             observer: None,
             skill_catalog: None,
             browser: None,
@@ -529,10 +537,11 @@ impl Fixture {
             permission_ceiling: None,
             quip_paths: None,
             coordinated: None,
+            image_policy: None,
             retry_policy: None,
             retry_clock: None,
             secrets: None,
-            fixed_counts: Default::default(),
+            system_tokens: SystemTokenCache::default(),
         };
         Self {
             root,
@@ -973,7 +982,7 @@ async fn tool_round_trip_persists_file_effects_results_and_final_answer() {
 }
 
 impl Fixture {
-    /// Give the chat a directory override, as Pi's "Continue in" does, and
+    /// Give the chat a directory override, as the "Continue in" choice does, and
     /// return the override directory.
     fn override_directory(&self) -> std::path::PathBuf {
         let moved = self.root.path().join("moved");
@@ -1455,12 +1464,10 @@ async fn a_failed_shell_call_settles_with_its_exit_code_wall_time_and_line_count
     let mut fixture = Fixture::new(server.endpoint.clone());
     let helper = fixture.root.path().join("test-exec-helper");
     // EOF on stdin grants the command; this helper stands in for the shell.
-    std::fs::write(
+    write_executable(
         &helper,
         "#!/bin/sh\n/bin/cat >/dev/null\nprintf 'one\\ntwo\\n56 checks, 4 failed'\nexit 1\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+    );
     fixture.executor.tool_context.exec_helper = helper;
     let outcome = tokio::time::timeout(
         Duration::from_secs(10),
@@ -1481,6 +1488,28 @@ async fn a_failed_shell_call_settles_with_its_exit_code_wall_time_and_line_count
     assert!(details["wall_time_seconds"].as_f64().unwrap() >= 0.0);
     assert_eq!(details["display"], json!({"lines": 3}));
     server.finish().await;
+}
+
+/// Writes an executable script through a child `sh`, so this process never
+/// holds it open for writing. A descriptor opened here would be copied into
+/// any process another test thread is starting at that moment, and Linux
+/// refuses to execute a file that is open for writing anywhere ("Text file
+/// busy").
+fn write_executable(path: &std::path::Path, script: &str) {
+    use std::io::Write;
+    let mut writer = std::process::Command::new("/bin/sh")
+        .args(["-c", "cat > \"$1\" && chmod 700 \"$1\"", "sh"])
+        .arg(path)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    writer
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(script.as_bytes())
+        .unwrap();
+    assert!(writer.wait().unwrap().success());
 }
 
 async fn wait_for_file(path: &std::path::Path) {
@@ -1509,8 +1538,10 @@ async fn cancelling_or_dropping_executor_stops_native_work_and_retains_uncertain
         let helper = fixture.root.path().join("test-exec-helper");
         // The native tool suite tests frame decoding. This helper isolates the
         // executor lifecycle: stdin EOF grants its deterministic sentinel work.
-        std::fs::write(&helper, "#!/bin/sh\n/bin/cat >/dev/null\nprintf 'captured before cancellation\\n'\nprintf started > started\nwhile [ ! -f release ]; do /bin/sleep 0.01; done\nprintf forbidden > forbidden.txt\n").unwrap();
-        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+        write_executable(
+            &helper,
+            "#!/bin/sh\n/bin/cat >/dev/null\nprintf 'captured before cancellation\\n'\nprintf started > started\nwhile [ ! -f release ]; do /bin/sleep 0.01; done\nprintf forbidden > forbidden.txt\n",
+        );
         fixture.executor.tool_context.exec_helper = helper;
         let cancellation = Cancellation::new();
         let mut execution = Box::pin(
@@ -1717,6 +1748,7 @@ impl InferenceRouter for CeilingRouter {
                 gate: None,
                 reasoning: None,
                 context_tokens: self.ceiling,
+                model: None,
                 policy: None,
                 larger_policies: Vec::new(),
                 revoked: Cancellation::new(),
@@ -2035,6 +2067,7 @@ impl InferenceRouter for PolicyRouter {
                 gate: None,
                 reasoning: None,
                 context_tokens: None,
+                model: None,
                 policy: Some(self.policy),
                 larger_policies: self.larger.clone(),
                 revoked: Cancellation::new(),
@@ -2052,7 +2085,10 @@ async fn an_external_ceiling_too_small_for_the_fixed_prompt_blocks_with_a_larger
     // About 18K estimated tokens of instructions: more than the 16,384 a
     // 49,384-token Claude ceiling leaves below its trigger.
     fixture.executor.custom_system_prompt = "Keep this project rule. ".repeat(1_900);
-    let claude = |window| CompactionPolicy::for_external(window, 32_768, window - 33_000).unwrap();
+    let claude = |window| {
+        CompactionPolicy::for_external(window, 32_768, window - 33_000, ContextOverrides::default())
+            .unwrap()
+    };
     fixture.executor.inference_router = Some(Arc::new(PolicyRouter {
         provider: fixture.executor.provider.clone(),
         estimator: None,
@@ -2131,7 +2167,13 @@ fn claude_router(fake: &FakeAnthropic, counts: CountTokensSupport) -> PolicyRout
             TokenCounter::ClaudeEstimate,
             Arc::default(),
         ))),
-        policy: CompactionPolicy::for_external(200_000, 64_000, 167_000).unwrap(),
+        policy: CompactionPolicy::for_external(
+            200_000,
+            64_000,
+            167_000,
+            ContextOverrides::default(),
+        )
+        .unwrap(),
         larger: Vec::new(),
     }
 }
@@ -2300,7 +2342,13 @@ fn codex_router(fake: &FakeResponses) -> PolicyRouter {
             TokenCounter::OpenAiEstimate,
             Arc::default(),
         ))),
-        policy: CompactionPolicy::for_external(258_400, 128_000, 244_800).unwrap(),
+        policy: CompactionPolicy::for_external(
+            258_400,
+            128_000,
+            244_800,
+            ContextOverrides::default(),
+        )
+        .unwrap(),
         larger: Vec::new(),
     }
 }

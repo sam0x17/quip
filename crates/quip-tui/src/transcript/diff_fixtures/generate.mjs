@@ -1,10 +1,10 @@
-// Regenerates the diff fixtures from Pi 1.8's own modules, offline:
+// Regenerates the diff fixtures from the upstream 1.8 modules, offline:
 //
-//   FORCE_COLOR=3 node generate.mjs PI_PACKAGE_DIR
+//   FORCE_COLOR=3 node generate.mjs PACKAGE_DIR
 //
-// PI_PACKAGE_DIR is an installed @earendil-works/pi-coding-agent 1.8, which
+// PACKAGE_DIR is an installed upstream 1.8 coding agent package, which
 // bundles jsdiff 8.0.4. It writes word_diff.json (jsdiff's diffWords) and
-// render.json (Pi's edit diff lines with their roles and inverse ranges,
+// render.json (the upstream edit diff lines with their roles and inverse ranges,
 // beside the unified patch Quip's edit tool would record for the same edit
 // and the file facts it would record in its display). Every generated case
 // is kept: there is no case Quip is excused from.
@@ -12,9 +12,9 @@ import { writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-const pi = process.argv[2];
-if (!pi) throw new Error("usage: node generate.mjs PI_PACKAGE_DIR");
-const load = (path) => import(pathToFileURL(join(pi, path)).href);
+const packageDir = process.argv[2];
+if (!packageDir) throw new Error("usage: node generate.mjs PACKAGE_DIR");
+const load = (path) => import(pathToFileURL(join(packageDir, path)).href);
 const Diff = await load("node_modules/diff/libesm/index.js");
 const { renderDiff } = await load("dist/modes/interactive/components/diff.js");
 const { initTheme, theme } = await load("dist/modes/interactive/theme/theme.js");
@@ -95,7 +95,7 @@ writeFileSync(
   ) + "\n",
 );
 
-// Pi's colored lines as text, role and inverse byte ranges.
+// The upstream colored lines as text, role and inverse byte ranges.
 const roles = ["toolDiffAdded", "toolDiffRemoved", "toolDiffContext"];
 const opening = Object.fromEntries(roles.map((role) => [theme.fg(role, "\u0001").split("\u0001")[0], role]));
 const [inverseOn, inverseOff] = theme.inverse("\u0001").split("\u0001");
@@ -165,7 +165,7 @@ const edits = [
   // four lines of context before the end of the file.
   (lines) => { const at = Math.max(0, lines.length - 1 - draw(8)); lines[at] = mutate(lines[at]); },
 ];
-// Lengths on both sides of 9, 99 and 999 lines, where Pi's line numbers,
+// Lengths on both sides of 9, 99 and 999 lines, where the upstream line numbers,
 // padded to the longer file's line breaks plus one, grow a digit.
 const sizes = [8, 9, 10, 98, 99, 100, 998, 999];
 while (files.length < 160) {
@@ -180,8 +180,8 @@ while (files.length < 160) {
   const newText = `${now.join("\n")}${newBreak ? "\n" : ""}`;
   if (oldText === newText) continue;
   const { text, hunks } = unified(oldText, newText);
-  const pi = renderDiff(generateDiffString(oldText, newText).diff).split("\n").map(parse);
-  files.push({ patch: text, file: facts(newText, hunks), pi });
+  const rendered = renderDiff(generateDiffString(oldText, newText).diff).split("\n").map(parse);
+  files.push({ patch: text, file: facts(newText, hunks), rendered });
 }
 writeFileSync(join(here, "render.json"), JSON.stringify(files, null, 1) + "\n");
 console.log(`${words.length} word cases, ${files.length} render cases`);

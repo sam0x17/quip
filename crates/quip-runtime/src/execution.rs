@@ -13,7 +13,7 @@ pub(crate) mod reload;
 mod user_shell;
 pub(crate) use agents::MailViews;
 pub(crate) use branch_summary::SummaryHistory;
-pub(crate) use chat_models::{BackendModels, ImportDestination};
+pub(crate) use chat_models::{BackendModels, DaemonDisplay, ImportDestination};
 pub use jobs::JobConfig;
 
 use crate::{
@@ -28,7 +28,7 @@ use crate::{
 };
 use quip_agent::{
     bridge::{RequestOptions, StoredArtifacts},
-    compaction::CompactionPolicy,
+    compaction::{CompactionPolicy, SystemTokenCache},
     executor::{AnswerMode, Executor, Journal, RunOptions},
 };
 use quip_models::{
@@ -62,6 +62,9 @@ pub struct ExecutionConfig {
     pub inference_slots: usize,
     pub max_active_runs: usize,
     pub skill_settings: SkillSettings,
+    /// The saved `[thinking]` levels the daemon started with. Saved settings
+    /// replace them at each turn start; a daemon without them keeps these.
+    pub thinking: ThinkingPreferences,
     /// `[providers]`, when the daemon has no live settings.
     pub providers: crate::settings::ProvidersSettings,
     /// Explicit paths override captured HOME/CODEX_HOME/CLAUDE_CONFIG_DIR.
@@ -83,6 +86,10 @@ pub struct ExecutionConfig {
     pub(crate) capacity: crate::capacity::ContextCapacity,
     /// The profile whose capacity receipt can lower the configured limit.
     pub(crate) capacity_target: Option<crate::capacity::CapacityTarget>,
+    /// Large system prompts counted by the backend's tokenizer. One daemon
+    /// shares them between its runs, its display profiles and its imports,
+    /// since clones share the counts.
+    pub(crate) system_tokens: SystemTokenCache,
 }
 
 /// The policy a capacity receipt in `state_dir` gives `policy`, with the
@@ -237,6 +244,7 @@ impl ExecutionConfig {
             inference_slots: 1,
             max_active_runs: 64,
             skill_settings: SkillSettings::default(),
+            thinking: ThinkingPreferences::default(),
             providers: Default::default(),
             skill_paths: None,
             skill_limits: DiscoveryLimits { max_index_bytes: 64 * 1024, ..DiscoveryLimits::default() },
@@ -250,6 +258,7 @@ impl ExecutionConfig {
             agents_from_settings: false,
             capacity: crate::capacity::ContextCapacity::configured(context_tokens),
             capacity_target: None,
+            system_tokens: SystemTokenCache::default(),
         };
         config.refresh_chat_model_limits();
         Ok(config)
@@ -335,6 +344,10 @@ struct TurnSettings {
     generation: u64,
     custom_system_prompt: String,
     skill_settings: SkillSettings,
+    /// The daemon's compaction policy with the `[context]` settings.
+    policy: CompactionPolicy,
+    /// The saved default and per-model thinking levels.
+    thinking: ThinkingPreferences,
 }
 
 pub(crate) struct Supervisor {
@@ -357,14 +370,15 @@ pub(crate) struct Supervisor {
     /// Saved settings read at each turn start. Without them the turn
     /// settings stay those in `config`.
     live_settings: Option<Arc<crate::settings::LiveSettings>>,
+    /// How many goals startup recovery paused because the saved settings do
+    /// not resume goals after a restart. Lifecycle inspections report it.
+    goals_paused_at_startup: u64,
     /// Rebuilt when the turn settings' generation changes, because the custom
-    /// prompt counts toward the smallest usable ceiling.
-    context_choices: std::sync::Mutex<Option<(u64, chat_models::ContextChoices)>>,
+    /// prompt and the configured reserve decide the smallest usable ceiling,
+    /// and when a turn counts a system prompt, keyed by both.
+    context_choices: std::sync::Mutex<Option<((u64, u64), chat_models::ContextChoices)>>,
     /// Claude resolutions, endpoint memories and per-chat estimate state.
     external: Arc<external::ExternalProviders>,
-    /// The engine's counts of fixed prompts, kept across turns so each is
-    /// counted once.
-    fixed_counts: quip_agent::executor::FixedPromptCounts,
     browsers: Option<Browsers>,
     mcp: McpServers,
     extensions: Extensions,
@@ -466,9 +480,9 @@ impl Supervisor {
             admission: Arc::new(Semaphore::new(config.inference_slots)),
             preparation_admission: Arc::new(Semaphore::new(4)),
             live_settings,
+            goals_paused_at_startup: 0,
             context_choices: std::sync::Mutex::new(None),
             external: Arc::default(),
-            fixed_counts: Default::default(),
             browsers: config
                 .lightpanda
                 .clone()
@@ -1016,14 +1030,36 @@ impl Supervisor {
                     generation: hot.generation,
                     custom_system_prompt: hot.custom_system_prompt.clone(),
                     skill_settings: hot.skills.skill_settings(),
+                    policy: self.config.policy.with_overrides(hot.context.into()),
+                    thinking: hot.thinking.clone(),
                 }
             }
             None => TurnSettings {
                 generation: 0,
                 custom_system_prompt: self.config.custom_system_prompt.clone(),
                 skill_settings: self.config.skill_settings.clone(),
+                policy: self.config.policy,
+                thinking: self.config.thinking.clone(),
             },
         }
+    }
+
+    /// Whether a run's next model request blocks images, read from the saved
+    /// settings before each request. Without live settings the executor
+    /// keeps the value the daemon started with, in its request options.
+    fn image_policy(&self) -> Option<Arc<dyn Fn() -> bool + Send + Sync>> {
+        let live = self.live_settings.clone()?;
+        Some(Arc::new(move || live.current().images.block_images))
+    }
+
+    /// Whether a model request sent now blocks images: the saved setting, or
+    /// without live settings the value the daemon started with.
+    fn images_blocked(&self) -> bool {
+        self.live_settings
+            .as_ref()
+            .map_or(self.config.request_options.block_images, |live| {
+                live.current().images.block_images
+            })
     }
 
     /// What chat inventories need to list the skills and settings this
@@ -1247,10 +1283,11 @@ impl Supervisor {
             }
             None => (&self.journal, &self.blobs, &self.previews, provider),
         };
+        let child_instruction = child.as_ref().map(agents::child_instruction);
         let provider = provider.into();
         let mut base_system_prompt = self.config.base_system_prompt.clone();
-        if let Some(child) = &child {
-            base_system_prompt.push_str(&agents::child_instruction(child));
+        if let Some(instruction) = &child_instruction {
+            base_system_prompt.push_str(instruction);
         }
         let resource_roots = crate::resources::ResourceRoots::new(&tool_context.environment);
         let resource_cwd = tool_context.cwd.clone();
@@ -1268,10 +1305,11 @@ impl Supervisor {
             )),
             private: ephemeral.is_some(),
             tool_context,
-            policy: self.config.policy,
+            policy: turn.policy,
             request_options: self.config.request_options.clone(),
             base_system_prompt,
             custom_system_prompt: turn.custom_system_prompt,
+            system_override: None,
             observer: Some(previews.begin(lease)),
             skill_catalog: None,
             permissions: Some(permissions),
@@ -1294,11 +1332,12 @@ impl Supervisor {
                 .map(|browsers| browsers.session(run.session_id)),
             mcp,
             extensions,
+            image_policy: self.image_policy(),
             // Daemon retries stay off until retry settings are wired in.
             retry_policy: None,
             retry_clock: None,
+            system_tokens: self.config.system_tokens.clone(),
             secrets: Some(secrets),
-            fixed_counts: self.fixed_counts.clone(),
         };
         let settings = turn.skill_settings;
         let limits = self.config.skill_limits.clone();
@@ -1311,8 +1350,8 @@ impl Supervisor {
             let result = async {
                 let discovery =
                     crate::preparation::readonly(preparation_admission, &token, move |cancelled| {
-                        let instructions =
-                            resource_roots.instructions(&resource_cwd, &resource_config)?;
+                        let resources =
+                            resource_roots.prompt_resources(&resource_cwd, &resource_config)?;
                         let catalog = skill_paths
                             .map(|paths| {
                                 skills::discover_with_cancellation(
@@ -1321,19 +1360,30 @@ impl Supervisor {
                             })
                             .transpose()
                             .map_err(|error| error.to_string())?;
-                        Ok((instructions, catalog))
+                        Ok((resources, catalog))
                     })
                     .await;
                 match discovery {
-                    Ok(Some((instructions, catalog))) => {
-                        // Keep both pieces in a single replaceable system section. This
+                    Ok(Some((resources, catalog))) => {
+                        // A global SYSTEM.md replaces the base text. A child keeps
+                        // its delegation instruction after it, as after the base.
+                        executor.system_override = resources.system_prompt().map(|text| {
+                            let mut text = text.to_owned();
+                            text.push_str(child_instruction.as_deref().unwrap_or_default());
+                            text
+                        });
+                        // Keep the custom prompt, the global addendum and the project
+                        // instructions in a single replaceable system section. This
                         // preserves precedence even if the global prompt was initially empty
                         // or the active branch was restored from a compaction checkpoint.
-                        if !instructions.is_empty() {
-                            if !executor.custom_system_prompt.is_empty() {
-                                executor.custom_system_prompt.push_str("\n\n");
+                        let instructions = resources.instruction_prompt();
+                        for part in [resources.append_prompt().unwrap_or_default(), &instructions] {
+                            if !part.is_empty() {
+                                if !executor.custom_system_prompt.is_empty() {
+                                    executor.custom_system_prompt.push_str("\n\n");
+                                }
+                                executor.custom_system_prompt.push_str(part);
                             }
-                            executor.custom_system_prompt.push_str(&instructions);
                         }
                         executor.skill_catalog = catalog.map(Arc::new);
                     }

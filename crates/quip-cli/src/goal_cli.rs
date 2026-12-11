@@ -260,6 +260,7 @@ mod notice_tests {
                 thinking: "medium".into(),
                 context_tokens: 400_000,
                 automatic_compaction: true,
+                context_policy: None,
             },
             models: vec![model],
             context_limit: 0,
@@ -267,6 +268,8 @@ mod notice_tests {
             context_reason: String::new(),
             context_hint: String::new(),
             default_thinking: None,
+            thinking_default: None,
+            switch_thinking: Default::default(),
             providers: Vec::new(),
         };
         let claude = |billing| ChatModel {

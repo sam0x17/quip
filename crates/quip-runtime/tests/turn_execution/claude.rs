@@ -687,6 +687,114 @@ async fn a_child_spawned_on_claude_runs_on_claude() {
     daemon.stop().await;
 }
 
+/// The `[context]` reserve, tail and automatic settings reach a Claude
+/// model's policy: a reserve can only make it compact earlier than Claude
+/// Code's own threshold, never later.
+#[tokio::test]
+async fn context_settings_apply_to_a_claude_models_policy() {
+    use quip_agent::compaction::ContextOverrides;
+    let (_listener, endpoint) = listener().await;
+    let claude = FakeAnthropic::start().await;
+    let fixture = Fixture::new();
+    let mut config = local_config(&endpoint);
+    config.providers.claude.enabled = quip_runtime::settings::ProviderEnabled::On;
+    config.policy = config.policy.with_overrides(ContextOverrides {
+        automatic: false,
+        reserve: Some(50_000),
+        keep_recent: Some(20_000),
+    });
+    let (daemon, mut client) = fixture.start_config(Some(config)).await;
+    let session = fixture
+        .session_with_environment(
+            &mut client,
+            environment(
+                &home(&fixture, "context home"),
+                &[
+                    ("ANTHROPIC_BASE_URL", &claude.base_url()),
+                    ("ANTHROPIC_AUTH_TOKEN", SNAPSHOT_TOKEN),
+                ],
+            ),
+        )
+        .await;
+    let initial = state(&mut client, session.id).await;
+    let chosen = change(&mut client, &initial, ChatModelChange::Model(OPUS.into()))
+        .await
+        .unwrap();
+    assert_eq!(chosen.display.context_tokens, 400_000);
+    let policy = chosen.display.context_policy.expect("a Claude policy");
+    // Claude Code compacts at 367,000 of 400,000; the reserve lowers that.
+    assert_eq!(policy.trigger_tokens, 350_000);
+    assert_eq!(policy.reserve.tokens, 50_000);
+    assert_eq!(policy.reserve.configured, Some(50_000));
+    assert_eq!(policy.keep_recent.tokens, 20_000);
+    assert!(!policy.automatic);
+    // At 1M the 50,000-token reserve is still larger than Claude Code's
+    // 33,000, so it lowers the trigger to 950,000.
+    let larger = change(
+        &mut client,
+        &chosen,
+        ChatModelChange::Context(Some(1_000_000)),
+    )
+    .await
+    .unwrap();
+    let policy = larger.display.context_policy.expect("a Claude policy");
+    assert_eq!(policy.trigger_tokens, 950_000);
+    daemon.stop().await;
+}
+
+/// The effort `[thinking.models]` saves for a Claude model is the chat's
+/// effort there until the chat picks one of its own (EP §6.3).
+#[tokio::test]
+async fn a_saved_model_effort_applies_until_the_chat_picks_its_own() {
+    let (_listener, endpoint) = listener().await;
+    let claude = FakeAnthropic::start().await;
+    let fixture = Fixture::new();
+    let mut config = local_config(&endpoint);
+    config.providers.claude.enabled = quip_runtime::settings::ProviderEnabled::On;
+    config.thinking.models.insert(OPUS.into(), "low".into());
+    let (daemon, mut client) = fixture.start_config(Some(config)).await;
+    let session = fixture
+        .session_with_environment(
+            &mut client,
+            environment(
+                &home(&fixture, "saved effort home"),
+                &[
+                    ("ANTHROPIC_BASE_URL", &claude.base_url()),
+                    ("ANTHROPIC_AUTH_TOKEN", SNAPSHOT_TOKEN),
+                ],
+            ),
+        )
+        .await;
+    let initial = state(&mut client, session.id).await;
+    let chosen = change(&mut client, &initial, ChatModelChange::Model(OPUS.into()))
+        .await
+        .unwrap();
+    assert_eq!(chosen.preferences.effort, None);
+    assert_eq!(chosen.display.thinking, "low");
+    claude.push(anthropic::text("claude-opus-5-5", "Saved."));
+    let run = turn(&mut client, &session, "first").await;
+    finished_run(&mut client, run.id).await;
+    let own = change(
+        &mut client,
+        &chosen,
+        ChatModelChange::Effort(Some("high".into())),
+    )
+    .await
+    .unwrap();
+    assert_eq!(own.display.thinking, "high");
+    claude.push(anthropic::text("claude-opus-5-5", "Own."));
+    let run = turn(&mut client, &session, "second").await;
+    finished_run(&mut client, run.id).await;
+    let efforts: Vec<_> = claude
+        .requests()
+        .iter()
+        .filter(|request| request.path() == "/v1/messages")
+        .map(|request| request.json()["output_config"]["effort"].clone())
+        .collect();
+    assert_eq!(efforts, [json!("low"), json!("high")]);
+    daemon.stop().await;
+}
+
 /// A tool that prints its environment on a Claude chat journals and sends
 /// the snapshot's credential only as its name (EP §11.4).
 #[tokio::test]

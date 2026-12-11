@@ -22,9 +22,9 @@ use unicode_width::UnicodeWidthStr;
 #[cfg(test)]
 mod tests;
 
-/// pi-tui's default `tui.select.confirm` keys, shown until keymaps load from settings.
+/// The upstream TUI's default `tui.select.confirm` keys, shown until keymaps load from settings.
 pub(crate) const CONFIRM_KEY: &str = "enter";
-/// pi-tui's default `tui.select.cancel` keys.
+/// The upstream TUI's default `tui.select.cancel` keys.
 pub(crate) const CANCEL_KEY: &str = "escape/ctrl+c";
 /// A framed menu shows at most this many rows before it scrolls (`ui.js` `MAX_VISIBLE_ITEMS`).
 pub(crate) const MENU_ROWS: usize = 12;
@@ -681,7 +681,7 @@ impl Selector {
                 SelectorKey::Moved
             }
             KeyCode::Enter if plain && !self.options.is_empty() => SelectorKey::Confirm,
-            // A line feed, which Pi also accepts.
+            // A line feed, which upstream also accepts.
             KeyCode::Char('j') if control && !alt && !self.options.is_empty() => {
                 SelectorKey::Confirm
             }

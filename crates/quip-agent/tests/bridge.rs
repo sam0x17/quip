@@ -228,6 +228,206 @@ fn unsupported_context_and_resource_limits_fail_before_image_reads() {
     ));
 }
 
+/// A request message's content as comparable strings.
+fn sent(message: &RequestMessage) -> Vec<String> {
+    match message {
+        RequestMessage::System { content } => vec![format!("system: {content}")],
+        RequestMessage::User { content } => content
+            .iter()
+            .map(|part| match part {
+                UserContent::Text(text) => text.clone(),
+                UserContent::Image(_) => "<image>".into(),
+            })
+            .collect(),
+        RequestMessage::Assistant { .. } => {
+            let assistant = message.chat_assistant().expect("an assistant message");
+            vec![format!("assistant: {}", assistant.text)]
+        }
+        RequestMessage::Tool {
+            content, images, ..
+        } => std::iter::once(format!("tool: {content}"))
+            .chain(images.iter().map(|_| "<image>".into()))
+            .collect(),
+    }
+}
+
+#[test]
+fn blocked_images_are_sent_as_placeholder_text_and_never_read() {
+    let fixture = Fixture::new();
+    let stored = fixture
+        .blobs
+        .put(
+            &b"\x89PNG\r\n\x1a\nsynthetic-image-payload"[..],
+            "image/png",
+            1024,
+        )
+        .unwrap();
+    // Neither is ever read: the first was never stored, and the second's type
+    // would be refused.
+    let missing = BlobRef {
+        sha256: "ab".repeat(32),
+        byte_length: 64,
+        media_type: "image/webp".into(),
+    };
+    let unsupported = BlobRef {
+        media_type: "image/tiff".into(),
+        ..missing.clone()
+    };
+    let image = |source: &BlobRef| ContentBlock::Image {
+        source: source.clone(),
+    };
+    let message = |role, content, tool_call_id: Option<&str>| {
+        NodePayload::Message(Message {
+            role,
+            content,
+            tool_call_id: tool_call_id.map(Into::into),
+            model: None,
+            usage: None,
+        })
+    };
+    let answer = |text: &str| NodePayload::Message(Message::text(Role::Assistant, text));
+    let projection = project_native(&path(vec![
+        NodePayload::SystemPatch(SystemPatch {
+            text: Some("Base instructions".into()),
+            tools_added: vec![ToolDefinition {
+                name: "read".into(),
+                description: "Read a file".into(),
+                parameters: serde_json::json!({"type":"object"}),
+            }],
+            ..SystemPatch::default()
+        }),
+        message(
+            Role::User,
+            vec![
+                ContentBlock::text("Compare these"),
+                image(&stored),
+                image(&missing),
+                ContentBlock::text("with this"),
+                image(&unsupported),
+            ],
+            None,
+        ),
+        NodePayload::Message(assistant_message(response(), "local-qwen4".into()).unwrap()),
+        message(
+            Role::Tool,
+            vec![
+                ContentBlock::text("Captured two screenshots."),
+                image(&stored),
+                image(&missing),
+            ],
+            Some("read-1"),
+        ),
+        answer("They match."),
+        // The placeholder text itself is dropped after another copy, in a
+        // message that has images.
+        message(
+            Role::User,
+            vec![
+                ContentBlock::text(BLOCKED_IMAGE_TEXT),
+                image(&stored),
+                ContentBlock::text(BLOCKED_IMAGE_TEXT),
+                ContentBlock::text("Literal copies merge"),
+            ],
+            None,
+        ),
+        answer("Noted."),
+        // A message without images is sent as it is.
+        message(
+            Role::User,
+            vec![
+                ContentBlock::text(BLOCKED_IMAGE_TEXT),
+                ContentBlock::text(BLOCKED_IMAGE_TEXT),
+            ],
+            None,
+        ),
+    ]))
+    .unwrap();
+    assert!(projection.issues.is_empty(), "{:?}", projection.issues);
+    // Sent, the images would fail: a missing blob and an unsupported type.
+    assert!(prepare_request(&projection, &fixture.blobs, &RequestOptions::default()).is_err());
+
+    // Nor do the image limits apply to images that are not sent.
+    let options = RequestOptions {
+        block_images: true,
+        max_images: 1,
+        max_image_bytes: 8,
+        ..RequestOptions::default()
+    };
+    let request = prepare_request(&projection, &fixture.blobs, &options).unwrap();
+    let placeholder = BLOCKED_IMAGE_TEXT.to_owned();
+    let messages: Vec<Vec<String>> = request.messages.iter().map(sent).collect();
+    assert_eq!(
+        messages,
+        [
+            vec!["system: Base instructions".to_owned()],
+            vec![
+                "Compare these".into(),
+                placeholder.clone(),
+                "with this".into(),
+                placeholder.clone(),
+            ],
+            vec!["assistant: I will read the saved output.".into()],
+            vec![format!(
+                "tool: Captured two screenshots.\n{BLOCKED_IMAGE_TEXT}"
+            )],
+            vec!["assistant: They match.".into()],
+            vec![placeholder.clone(), "Literal copies merge".into()],
+            vec!["assistant: Noted.".into()],
+            vec![placeholder.clone(), placeholder.clone()],
+        ]
+    );
+    // The placeholders the costs charge are the ones the request sends.
+    assert_eq!(
+        projection
+            .messages
+            .iter()
+            .map(blocked_image_placeholders)
+            .collect::<Vec<_>>(),
+        [2, 0, 1, 0, 0, 0, 0]
+    );
+
+    // An image-only tool result is sent as the placeholder alone.
+    let mut alone = projection.clone();
+    alone.messages[2].content = vec![image(&stored), image(&stored)];
+    let request = prepare_request(&alone, &fixture.blobs, &options).unwrap();
+    assert_eq!(
+        sent(&request.messages[3]),
+        [format!("tool: {BLOCKED_IMAGE_TEXT}")]
+    );
+}
+
+#[test]
+fn a_system_override_is_sent_and_charged_in_place_of_the_base_text() {
+    let fixture = Fixture::new();
+    let replaced = "replaced product policy ".repeat(100);
+    let projection = project_native(&path(vec![
+        NodePayload::SystemPatch(SystemPatch {
+            text: Some(replaced.clone()),
+            sections: vec![
+                (
+                    quip_agent::context::SYSTEM_OVERRIDE_SECTION.into(),
+                    Some("user system".into()),
+                ),
+                ("custom_prompt".into(), Some("custom".into())),
+            ],
+            ..SystemPatch::default()
+        }),
+        NodePayload::Message(Message::text(Role::User, "hi")),
+    ]))
+    .unwrap();
+    // The budget holds the sent prompt and fails if the replaced text is charged too.
+    let options = RequestOptions {
+        max_text_bytes: 512,
+        ..RequestOptions::default()
+    };
+    assert!(replaced.len() > options.max_text_bytes);
+    let request = prepare_request(&projection, &fixture.blobs, &options).unwrap();
+    let RequestMessage::System { content } = &request.messages[0] else {
+        panic!("expected the system prompt first");
+    };
+    assert_eq!(content, "user system\n\ncustom");
+}
+
 #[test]
 fn only_complete_valid_assistant_responses_become_tool_messages() {
     let mut truncated = response();
@@ -276,7 +476,7 @@ fn empty_blocks_and_message_vectors_are_charged_before_cloning() {
 }
 
 #[test]
-fn tool_text_and_reasoning_blocks_keep_pi_separators() {
+fn tool_text_and_reasoning_blocks_keep_their_separators() {
     let fixture = Fixture::new();
     let mut assistant = assistant_message(response(), "local-qwen4".into()).unwrap();
     assistant
