@@ -372,6 +372,51 @@ fn one_gpu_predicts_exactly_the_single_gpu_model() {
 }
 
 #[test]
+fn every_share_grows_with_the_context_from_the_first_measured_point() {
+    let overhead = QWEN4_B13085_OVERHEAD;
+    let layout = layout("Q3_K_M");
+    let model = VramModel::for_tier(tier("Q3_K_M"), ProjectorPlacement::Pinned, overhead).unwrap();
+    // From 32,768 to 65,536 tokens the measured overhead grows more slowly
+    // than the KV cache, so the plain difference falls by 3,421,389 bytes;
+    // a split plans the larger value until the difference passes it again.
+    let plain = |context: u64| overhead.bytes(context) - 25_600 * context;
+    assert_eq!(plain(32_768) - plain(65_536), 3_421_389);
+    assert_eq!(overhead.replicated_bytes(layout, 65_536), plain(32_768));
+    assert_eq!(overhead.replicated_bytes(layout, 69_632), plain(69_632));
+    assert!(plain(69_632) > plain(32_768) && plain(65_536 + 4_096) > plain(65_536));
+    for context in [8_192, 16_384, 32_768, 131_072, LIMIT] {
+        assert_eq!(overhead.replicated_bytes(layout, context), plain(context));
+    }
+    // Below the first measured point it is the plain difference.
+    assert_eq!(overhead.replicated_bytes(layout, 4_096), plain(4_096));
+
+    // Every run of slots on each of three GPUs, in both modes, grows step
+    // by step from the first measured point to the model limit, so the
+    // binary searches over a split are exact.
+    let first = overhead.points[0].0;
+    let devices = gpus(&[RTX_4090; 3]);
+    for pipeline in [PipelineMode::On, PipelineMode::Off] {
+        let planner = Planner::new(&devices, layout, PROJECTOR, &overhead, pipeline);
+        for start in 0..42 {
+            for end in start + 1..=42 {
+                for device in 0..3 {
+                    let load = planner.load(device, start..end);
+                    let mut previous = 0;
+                    for context in (first..=LIMIT).step_by(4_096) {
+                        let share = model.predict_device(layout, &load, context);
+                        assert!(
+                            share >= previous,
+                            "{pipeline:?} GPU {device} slots {start}..{end} at {context}"
+                        );
+                        previous = share;
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn the_pipeline_copies_grow_with_the_context() {
     // Three more copies of the 1,024-byte mask per token and four of the
     // 16 MiB residual on each GPU: about 2.2 GiB at 765,952 tokens.

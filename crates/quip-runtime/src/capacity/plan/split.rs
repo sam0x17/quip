@@ -144,12 +144,14 @@ pub struct SplitPlan {
 /// A split is feasible at context `C` when every GPU holds at least one
 /// allocated block and its predicted share
 /// ([`VramModel::predict_device`]) fits its usable memory. The static
-/// ceiling is the largest such `C`, found by a binary search that assumes
-/// shares grow with the context. Among the splits feasible there, the plan
-/// takes the one whose smallest headroom over the GPUs is largest, and on a
-/// tie the lexicographically smallest counts. A dynamic program over (GPU,
-/// first slot) finds it in `O(n · S²)` per context, for `n` GPUs and `S`
-/// slots, which also decides feasibility exactly.
+/// ceiling is the largest such `C`, found by a binary search, which is
+/// exact because each share grows with the context from the overhead's
+/// first measured point up, below the 32,768-token minimum. Among the
+/// splits feasible there, the plan takes the one whose smallest headroom
+/// over the GPUs is largest, and on a tie the lexicographically smallest
+/// counts. A dynamic program over (GPU, first slot) finds it in
+/// `O(n · S²)` per context, for `n` GPUs and `S` slots, which also decides
+/// feasibility exactly.
 ///
 /// When no context of at least 32,768 tokens fits, the counts are
 /// proportional to the usable memory, rounded by largest remainder, with
