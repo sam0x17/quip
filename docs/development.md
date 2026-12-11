@@ -708,6 +708,9 @@ automatic:
   Earlier builds launched an unmeasured Mac at the model's 1,048,576 tokens,
   which a 128 GiB Mac cannot hold; after this change a chat above the
   fallback compacts at its next turn until `quip probe` measures the Mac.
+  To get a larger context back, run `quip probe` (or `/probe` in a chat):
+  the engine then uses the largest context that held. Under the default
+  `auto_probe = "prompt"` Quip offers the probe and never starts it itself.
   `quip update` says so after it activates a build whose daemon runs such a
   context, and offers the probe at a terminal unless `quip engine stop`
   stopped the engine. The automatic update that a terminal chat starts runs
@@ -845,7 +848,7 @@ run until it ends and prints the context and instances before and after:
 - `--allow-partial-offload`, on managed llama.cpp only, measures one more
   context after the ceiling: a third more than the ceiling, rounded up to a
   multiple of 65,536 tokens and at most the model limit, so 262,144 above
-  184,320. That load runs with llama.cpp's fit, which may put part of the
+  180,224. That load runs with llama.cpp's fit, which may put part of the
   model on the CPU, and is validated as the ceiling was. The receipt keeps
   the ceiling measured entirely on the GPU; the larger context is reported
   as an alternative that writes no candidate, such as `Partial offload:
