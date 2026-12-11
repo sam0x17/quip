@@ -412,8 +412,12 @@ impl Connection {
         self.send(frame)
     }
 
-    /// Closes the connection.
+    /// Closes the connection at once, as when the daemon stops answering
+    /// (CP §8.2): [`Self::closed`] reports it from now on, every pending call
+    /// fails, every route gets [`ThreadEvent::Closed`], and nothing more is
+    /// sent but the close frame.
     pub fn close(&self) {
+        self.shared.close(CloseReason::Dropped);
         let _ = self.shared.outgoing.send(Outgoing::Close);
     }
 

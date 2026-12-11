@@ -921,6 +921,35 @@ async fn a_closed_connection_fails_its_requests_and_closes_its_routes() {
     );
 }
 
+/// Closing gives up on the daemon at once, as a watchdog does when it stops
+/// answering: no wait for the close handshake.
+#[tokio::test]
+async fn closing_fails_pending_calls_and_routes_at_once() {
+    let fake = FakeDaemon::start(Script {
+        thread_start_delay: Duration::from_millis(200),
+        ..Script::default()
+    })
+    .await;
+    let connection = connect(&fake).await;
+    let (_, mut route) = connection.thread_start(start_params()).await.unwrap();
+    let mut pending = Box::pin(connection.thread_start(start_params()));
+    poll_once(&mut pending).await;
+    connection.close();
+    assert_eq!(connection.closed(), Some(CloseReason::Dropped));
+    assert!(matches!(
+        pending.await,
+        Err(Error::Closed(CloseReason::Dropped))
+    ));
+    assert_eq!(
+        next(&mut route).await,
+        ThreadEvent::Closed(CloseReason::Dropped)
+    );
+    assert!(matches!(
+        connection.model_providers().await,
+        Err(Error::Closed(CloseReason::Dropped))
+    ));
+}
+
 const HEAD: &str = r#"{"method":"item/agentMessage/delta","params":{"threadId":"thr-1","turnId":"turn-1","itemId":"m","delta":""#;
 const TAIL: &str = r#""}}"#;
 
