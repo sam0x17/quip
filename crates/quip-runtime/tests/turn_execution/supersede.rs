@@ -95,9 +95,24 @@ async fn a_new_turn_replaces_a_paused_one_once_its_executor_finishes() {
     let busy = bounded(client.request(ClientAction::StartTurn(Box::new(replace.clone())))).await;
     assert!(
         matches!(&busy, Err(RuntimeError::Remote(error)) if error.code == ErrorCode::Busy
-            && error.message == "previous executor is still finishing; retry the same command ID"),
+            && error.message == EXECUTOR_FINISHING),
         "{busy:?}"
     );
+    // A lease no later than the executor's can never match, as after another
+    // client resumed the turn, so it is refused at once instead of waiting
+    // for as long as that executor runs.
+    let mut stale = replace.clone();
+    stale.id = CommandId::new();
+    if let Command::BeginTurn { supersede, .. } = &mut stale.command {
+        *supersede = Some(run.lease());
+    }
+    let refused = bounded(client.request(ClientAction::StartTurn(Box::new(stale)))).await;
+    assert!(
+        matches!(&refused, Err(RuntimeError::Remote(error)) if error.code == ErrorCode::Conflict
+            && error.message == "the turn to replace has changed since it was read"),
+        "{refused:?}"
+    );
+    assert_eq!(get_run(&mut client, run.id).await.state, RunState::Running);
 
     command(
         ask(

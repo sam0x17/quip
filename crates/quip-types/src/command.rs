@@ -2,6 +2,13 @@ use crate::*;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+/// The daemon's `Busy` answer to `ResumeRun`, or to a `BeginTurn` whose
+/// `supersede` names a later epoch than the run's executor, while that
+/// executor is still finishing. Nothing was accepted, and the same command
+/// is accepted once the executor has finished.
+pub const EXECUTOR_FINISHING: &str =
+    "previous executor is still finishing; retry the same command ID";
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CommandRequest {
     pub id: CommandId,
@@ -164,7 +171,9 @@ pub enum Command {
         message: Message,
         /// Cancel this paused or interrupted one-off run and start the turn
         /// in its place, as a turn starts after an abort. The daemon answers
-        /// Busy while the run's executor is still finishing.
+        /// Busy with [`EXECUTOR_FINISHING`] while the run's executor is still
+        /// finishing, and Conflict at once when the lease is no later than
+        /// that executor's, as after the run was resumed.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         supersede: Option<RunLease>,
     },

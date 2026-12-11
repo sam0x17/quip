@@ -914,10 +914,7 @@ impl Supervisor {
         if let Command::ResumeRun { run_id, .. } = &request.command
             && self.active.contains_key(run_id)
         {
-            return Err(protocol(
-                ErrorCode::Busy,
-                "previous executor is still finishing; retry the same command ID",
-            ));
+            return Err(protocol(ErrorCode::Busy, EXECUTOR_FINISHING));
         }
         if let Some(refusal) = supersede::refusal(&request.command, &self.active) {
             return Err(refusal);
