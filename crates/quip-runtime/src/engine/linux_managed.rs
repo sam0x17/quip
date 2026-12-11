@@ -94,6 +94,15 @@ impl LaunchGpus {
             |reading| GpuFacts::Known(reading.facts()),
         )
     }
+
+    /// Why the saved choice leaves managed llama.cpp no GPU while the
+    /// driver lists some, as
+    /// [`GpuSelection::unusable_choice`](crate::capacity::host::GpuSelection::unusable_choice)
+    /// says.
+    pub(crate) fn unusable_choice(&self) -> Option<String> {
+        let reading = self.reading.as_ref()?;
+        reading.selection.unusable_choice(&reading.choice)
+    }
 }
 
 /// Read `host`'s facts and the GPU inventory through `inventory`, sorted
@@ -163,7 +172,11 @@ impl ManagedLlamaPlan {
         let ExecutionSettings::ManagedLlamaCpp(managed) = &settings.execution else {
             return Ok(None);
         };
-        let host = check_candidate_host(managed.gpu_options(), &settings.capacity.gpus)
+        // The host is judged on every GPU it lists. A saved choice none of
+        // whose GPUs can run, after a GPU was removed or changed mode, is
+        // the engine launch's to report: the daemon still starts and says
+        // why the engine did not.
+        let host = check_candidate_host(managed.gpu_options())
             .map_err(|error| SettingsError::ManagedLlama(error.to_string()))?;
         settings.validate()?;
         if !exec_helper.is_absolute() || !exec_helper.is_file() {
@@ -591,14 +604,13 @@ pub fn candidate_host(options: EligibilityOptions, choice: &GpuChoice) -> Eligib
     Eligibility::llama(&HostFacts::detect(), &NvidiaSmi::system(), options, choice)
 }
 
-/// Check the RTX 4090 qualification profile before downloads. The eligible
-/// outcome carries the notices for the caller to show; the error lists every
-/// unmet requirement with the required and found values.
-pub fn check_candidate_host(
-    options: EligibilityOptions,
-    choice: &GpuChoice,
-) -> std::io::Result<Eligibility> {
-    candidate_host(options, choice)
+/// Check the RTX 4090 qualification profile before downloads, on every GPU
+/// the host lists. The eligible outcome carries the notices for the caller
+/// to show; the error lists every unmet requirement with the required and
+/// found values. Whether the saved `capacity.gpus` leaves a GPU the model
+/// can use is the engine launch's to report.
+pub fn check_candidate_host(options: EligibilityOptions) -> std::io::Result<Eligibility> {
+    candidate_host(options, &GpuChoice::All)
         .into_result()
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::Unsupported, error))
 }
@@ -1227,6 +1239,36 @@ mod tests {
             ),
             (184_320, 184_320, 184_320)
         );
+    }
+
+    /// A saved GPU choice none of whose GPUs the host lists, as after a GPU
+    /// was removed, keeps the engine from starting but not the daemon: it
+    /// serves with production stopped, as after a failed relaunch. A launch
+    /// that fails while the choice is usable still fails the start.
+    #[tokio::test]
+    async fn an_unusable_gpu_choice_starts_the_daemon_with_the_engine_stopped() {
+        use super::super::controller::{EngineController, EnginePlan};
+        const GONE: &str = "GPU-0b3c56a1-0000-4000-8000-000000000000";
+        let root = tempfile::tempdir().unwrap();
+        let (plan, _) = two_gpu_plan(root.path(), two_rtx_4090s());
+        let paths = RuntimePaths::new(plan.state_dir.clone(), plan.config_dir.clone()).unwrap();
+        // Without a provisioned environment every launch fails.
+        let error = EngineController::initialize(&paths, Some(EnginePlan::Llama(plan)), None)
+            .await
+            .err()
+            .expect("a launch without an environment fails");
+        assert!(error.to_string().contains("CUDA environment"), "{error}");
+
+        let (plan, store) = two_gpu_plan(&private(root.path().join("gone")), two_rtx_4090s());
+        choose(&store, Some(&format!("[\"{GONE}\"]")));
+        let paths = RuntimePaths::new(plan.state_dir.clone(), plan.config_dir.clone()).unwrap();
+        let (controller, config) =
+            EngineController::initialize(&paths, Some(EnginePlan::Llama(plan)), None)
+                .await
+                .unwrap();
+        assert!(!controller.has_process());
+        let routes = config.unwrap().engine_routes.unwrap();
+        assert!(!routes.is_available());
     }
 
     /// A probe router starts in the probe's directory under the engine

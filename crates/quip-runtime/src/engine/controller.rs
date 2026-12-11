@@ -180,6 +180,16 @@ impl EnginePlan {
         Ok(config)
     }
 
+    /// Why the saved GPU choice, rather than the host, keeps managed
+    /// llama.cpp from launching now: none of the GPUs `capacity.gpus` lists
+    /// can run the model, while the driver lists others.
+    async fn unusable_gpu_choice(&self) -> Option<String> {
+        match self {
+            Self::Omlx(_) => None,
+            Self::Llama(plan) => plan.read_gpus().await.unusable_choice(),
+        }
+    }
+
     /// Start a generation with the capacity resolved from the receipts saved
     /// now: its context ceiling, output limit and, when the count is
     /// automatic, the measured instance count. The returned configuration's
@@ -552,8 +562,25 @@ impl EngineController {
         let (mut config, process) = if inhibited {
             (plan.disabled_execution(paths).await?, None)
         } else {
-            let (config, process) = plan.launch(paths).await?;
-            (config, Some(process))
+            match plan.launch(paths).await {
+                Ok((config, process)) => (config, Some(process)),
+                // A GPU choice the host cannot use, after a GPU was removed
+                // or changed mode, leaves production stopped, as a failed
+                // relaunch does, instead of keeping the daemon from
+                // starting; the next `quip engine start` uses the choice
+                // saved then.
+                Err(error) => match plan.unusable_gpu_choice().await {
+                    Some(reason) => {
+                        eprintln!(
+                            "quip: the engine did not start: {reason}. Run `quip settings set \
+                             capacity.gpus all`, or choose GPUs this host can use, then `quip \
+                             engine start`."
+                        );
+                        (plan.disabled_execution(paths).await?, None)
+                    }
+                    None => return Err(error),
+                },
+            }
         };
         let capacity = Arc::new(GenerationCapacity::new(&config));
         let routes = Arc::new(EngineRoutes::new(capacity.clone(), health));

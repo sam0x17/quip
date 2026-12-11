@@ -974,7 +974,14 @@ removes the table. `quip settings set` changes every key:
   choice.` This release still runs the model on one GPU: the first chosen
   GPU that can run it, in CUDA order (qualified models first, then each by
   ascending UUID), which is the GPU earlier releases chose whenever that GPU
-  is chosen.
+  is chosen. The daemon's host check judges every GPU the host lists, so a
+  choice none of whose GPUs can run, after a GPU was removed or changed
+  mode, does not keep the daemon from starting: the engine stays stopped
+  and the daemon logs `the engine did not start: none of the GPUs in
+  capacity.gpus can run managed llama.cpp: …`, with the command that
+  chooses every GPU; `quip engine start` reports the same error until the
+  choice names a GPU the host can use, and the doctor's `gpus` check names
+  each chosen GPU and why the model cannot use it.
 
   `quip settings set capacity.gpus` takes `all`, which removes the key as
   `--unset` does, `nvidia-smi` indexes such as `0,1`, UUID prefixes of at
