@@ -30,21 +30,26 @@
 //! in Quip's state directory, and the sweep releases the threads a crashed
 //! Quip or a lost connection left behind (CP §14.2).
 //!
-//! Before injecting, a step fits images to Codex's limits and refuses an
-//! unpaired call or output ([`fit_images`], [`check_pairs`]). Codex's echoes
-//! of a fresh thread's scaffold and of every injected item are audited
-//! before `turn/start` ([`audit()`], CP §12.1), and its records of answered
-//! calls after the fact. Turn errors map onto EP's classes ([`turn_error`]);
-//! Codex's first visible retry fails the step and interrupts the turn, and a
-//! bad request about replayed reasoning is retried once without seals. What
-//! Quip's replay of a response would change is kept as a replay record for
-//! this endpoint and model (CP §6.3). The version policy refuses a Codex
-//! older than [`MIN_CODEX_PIPE`], runs a tested one, and calibrates any other
-//! once against a private app-server with a [`Loopback`] upstream before it
-//! runs ([`calibrate()`], [`CalibrationStore`], CP §12.2-§12.3); a Codex that
-//! refuses raw events runs on the degrade path only on a version whose
-//! calibration allowed it (CP §12.4). Each notice is handed out once
-//! ([`CodexPipe::take_notices`]). Selection and the surfaces are milestone
+//! Before injecting, a step fits images to the detail Codex gives the model,
+//! original detail for a model with its unified image budget, and refuses an
+//! unpaired call or output ([`fit_images`], [`ImageDetail`], [`check_pairs`]).
+//! Codex's echoes of a fresh thread's scaffold, which only a model on the
+//! Responses Lite shape has ([`tools_in_history`]), and of every injected item
+//! are audited before `turn/start`, without the history metadata Codex stamps
+//! on each ([`audit()`], CP §12.1), and its records of answered calls after the
+//! fact. Turn errors map onto EP's classes ([`turn_error`]); Codex's first
+//! visible retry fails the step and interrupts the turn, and a bad request
+//! about replayed reasoning is retried once without seals. What Quip's replay
+//! of a response would change is kept as a replay record for this endpoint and
+//! model (CP §6.3). The version policy refuses a Codex older than
+//! [`MIN_CODEX_PIPE`], runs a tested one, and calibrates any other once against
+//! a private app-server with a [`Loopback`] upstream before it runs
+//! ([`calibrate()`], [`CalibrationStore`], CP §12.2-§12.3). A calibration that
+//! fails for its surroundings ([`environmental`]) keeps no record and runs
+//! again after a backoff, and [`CodexPipe::recalibrate`] forgets a version's
+//! records. A Codex that refuses raw events runs on the degrade path only on a
+//! version whose calibration allowed it (CP §12.4). Each notice is handed out
+//! once ([`CodexPipe::take_notices`]). Selection and the surfaces are milestone
 //! C3's.
 
 mod audit;

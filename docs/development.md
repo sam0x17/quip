@@ -1832,29 +1832,47 @@ left or that this pipe kept from an earlier connection, and deletes it, with
 the release's rules for refusals and retries. `CodexPipe::sweep` runs it on
 demand and `has_leftovers` checks for leftovers without creating anything.
 
-Before injecting, the step fits images to Codex's limits (`encode::fit_images`:
-a PNG or JPEG over 2048 px or 2,500 patches is resized with the filter and
-size Codex uses, a JPEG at quality 85, and every image is labelled by its
-bytes, so Codex passes it on unchanged; GIF and oversized WebP are left to
-Codex) and refuses a call without its output or an output without its call
-(`check_pairs`), which Codex would otherwise patch silently. The pre-flight
-audit (`audit::audit`, CP §12.1) compares the echoes with what was sent. On a
-fresh thread the scaffold comes first: on a Lite model (the catalog's
-`use_responses_lite`) with tools, an `additional_tools` item holding exactly
+Before injecting, the step fits images to the detail Codex 0.175 gives the
+model (`encode::fit_images`, `ImageDetail`): a model whose catalog entry is on
+the Responses Lite shape or sets `supports_image_detail_original`, every model
+of the bundled catalog, has Codex's unified image budget, so its images are
+sent and recorded at `detail: "original"` and fitted to 6000 px and 10,000
+patches; any other model gets high detail, 2048 px and 2,500 patches. A PNG or
+JPEG over the limits is resized with the filter and size Codex uses, a JPEG at
+quality 85, and every image is labelled by its bytes, so Codex passes it on
+unchanged; GIF and oversized WebP are left to Codex. The step then refuses a
+call without its output or an output without its call (`check_pairs`), which
+Codex would otherwise patch silently. The pre-flight audit (`audit::audit`, CP
+§12.1) compares the echoes with what was sent, without the history metadata
+Codex 0.175 stamps on every recorded item
+(`internal_chat_message_metadata_passthrough`: the turn, a creation time,
+content kinds and provenance) and without ids. On a fresh thread the scaffold
+comes first, and only when Codex records the thread's tools and system prompt
+in its history (`audit::tools_in_history`: a model on the Responses Lite
+shape, the catalog's `use_responses_lite`, or the Bedrock and GCP built-in
+providers): an `additional_tools` item, when there are tools, holding exactly
 the `quip` namespace with Quip's tools sorted by name, then Quip's system
-prompt as the only developer message, then the global `AGENTS.md` when the
-`thread/start` answer named it. Each injected item must follow in order, equal
-apart from ids and the normalizations Codex is known to make: `content` and
-`encrypted_content` of `null` on reasoning, an image's `detail` dropped, a GIF
-or oversized image re-encoded to the format and size Codex's rules give
-(`ImageFacts::as_codex_sends`). Any other difference, an extra item or a
-missing one fails the step with `codex.pipe_purity` before `turn/start`, so no
-request is made, and counts as drift. An MCP server Codex started that the
-route didn't list is turned off for the pipe's threads
-(`mcp_servers.<name>.enabled = false`) and the step retried once on a fresh
-thread, with `PipeNotice::McpServerDisabled`. Codex's records of a held
-call's answers are audited after the fact: an output Codex changed fails the
-step as impure, though its request has gone out.
+prompt as the only developer message. Any other model gets the system prompt
+as the first item of each request and the tools in the request's `tools`, so
+its threads echo neither, and calibration checks that request instead. The
+global `AGENTS.md` follows when the `thread/start` answer named it. Each
+injected item must follow in order, equal apart from ids, Codex's metadata and
+the normalizations Codex is known to make: `content` and `encrypted_content`
+of `null` on reasoning, an image's `detail` left out, a GIF or oversized image
+re-encoded to the format and size Codex's rules give at the model's detail
+(`ImageFacts::as_codex_sends`); a status must be kept as sent. Any other
+difference, an extra item or a missing one fails the step with
+`codex.pipe_purity` before `turn/start`, so no request is made, and counts as
+drift. An MCP server Codex started that the route didn't list is turned off
+for the pipe's threads (`mcp_servers.<name>.enabled = false`) and the step
+retried once on a fresh thread, with `PipeNotice::McpServerDisabled`. Codex
+splits a config key on every dot, so only a name a key can address
+(`quip_codex_pipe::addressable`: the characters Codex allows in a server name
+but the dot) is turned off; a server whose name has a dot fails the step as
+impure and is never added to the pipe's list, and the route's own list leaves
+such names out. Codex's records of a held call's answers are audited after the
+fact: an output Codex changed fails the step as impure, though its request has
+gone out.
 
 A response's message content and call arguments that Quip's own replay would
 change, such as annotations or the model's spacing, are kept as an
@@ -1872,6 +1890,9 @@ fails as transient and interrupts its turn, so Quip's model-retry decides
 whose message is about encrypted content or a reasoning item, on a step that
 replayed seals, is retried once on a fresh thread with every seal stripped,
 and the chat's `SealMemory` retires them (`CodexPipeStream::seals_stripped`).
+Replay records count toward the journal's bound on an assistant message, so
+when a message is too large for its record the executor drops them, largest
+first, before any seal (`executor::output::shed_replays_and_seals`).
 
 The version policy (CP §12.3, `PipeInner::check_version`) runs on each
 connection's first step and keeps its verdict per version. A daemon older than
@@ -1882,32 +1903,49 @@ on `PipeOptions::codex_path`, each asked `--version` under a scratch
 `CODEX_HOME`): a pass runs with `PipeNotice::UntestedVersion`, a failure is
 refused with `codex.pipe_calibration_failed`, naming the failed check; with no
 binary of its version the version runs on the per-step audit alone, with the
-notice. Calibration (`calibrate`, CP §12.2) starts `<codex> app-server` over
-stdio with a cleared environment: a scratch `CODEX_HOME`, `HOME` and `TMPDIR`
-under `$QUIP_STATE/codex-pipe/calibration/scratch` holding no credentials,
-`PATH=/usr/bin:/bin`, and a `config.toml` whose providers point at
-`Loopback`, Quip's fake Responses server on 127.0.0.1, and at a closed port,
-with retries off, a canary `notify` program and canary
+notice. A search for the binary whose `--version` runs past its 20 s, as the
+first run of a freshly updated binary can on a loaded machine, finds nothing
+for certain, so it is treated as a calibration that couldn't finish rather
+than as no binary. Calibration (`calibrate`, CP §12.2) starts `<codex>
+app-server` over stdio with a cleared environment: a scratch `CODEX_HOME`,
+`HOME` and `TMPDIR` under `$QUIP_STATE/codex-pipe/calibration/scratch` holding
+no credentials, `PATH=/usr/bin:/bin`, and a `config.toml` whose providers
+point at `Loopback`, Quip's fake Responses server on 127.0.0.1, and at a
+closed port, with retries off, a canary `notify` program and canary
 `developer_instructions`, and plugins and apps off. It runs the scenarios on
 threads started as the pipe starts them, with the route's pure catalog and
 model: the `thread/start` answer, the audited echoes of a fixed history, the
-first request equal to the echoes, two held calls answered making exactly one
-next request, an inject on an idle thread extending the request exactly, an
-interrupt of a stalled response making no further request, a 429 making one
-request and no retry, an unreachable provider failing within 2 s, and the
-canaries never firing. No model call is made and nothing connects anywhere but
-loopback. `CalibrationStore` keeps each `CalibrationRecord` (version, binary
-digest, pass, raw events, failures by kind) owner-only in
-`calibration/<version>-<sha16>.json`, so a version and binary calibrate once.
+first request equal to the echoes as Codex sends them to a provider other than
+OpenAI (the system prompt first unless the thread keeps it in its history,
+without the history metadata, without image `detail` on a Lite model) and
+carrying the tools in `tools` exactly when the thread doesn't keep them in its
+history, two held calls answered by call id, in whatever order Codex asks,
+making exactly one next request with the outputs in the calls' order, an
+inject on an idle thread extending the request exactly, an interrupt of a
+stalled response making no further request, a 429 making one request and no
+retry, an unreachable provider failing within 2 s, and the canaries never
+firing. No model call is made and nothing connects anywhere but loopback.
+`CalibrationStore` keeps each `CalibrationRecord` (version, binary digest,
+pass, raw events, failures by kind, the Quip version that ran it) owner-only
+in `calibration/<version>-<sha16>.json`, so a version and binary calibrate
+once per Quip version. A run that failed for its surroundings
+(`calibrate::environmental`: no scratch directory, loopback server or config,
+a private server that didn't start, initialize or stay up, or a wait that ran
+out of time) is never kept: the step is refused with
+`codex.pipe_calibration_unfinished`, and the first step after
+`PipeOptions::calibration_retry` (60 s), doubled for each such failure in a
+row up to an hour, calibrates again. `CodexPipe::recalibrate` forgets the
+daemon version's records and verdict, so the next step calibrates it again.
 Drift (echoes that differ, a refused `thread/start` field, an unknown method)
 makes the next step recalibrate the version, once, even a tested one. When
 `thread/start` refuses `experimentalRawEvents`, the pipe runs without it only
 on a version whose calibration passed without raw events: threads start
 without the field and without the echo audit, the stream builds the items from
 the deltas and the `item/tool/call` requests and ends each response at its
-token usage, and `PipeNotice::Degraded` is queued (`CodexPipeStream::degraded`);
-otherwise the version is refused with `codex.pipe_version`.
-`CodexPipe::take_notices` hands each notice out once per pipe.
+token usage, and `PipeNotice::Degraded` is queued
+(`CodexPipeStream::degraded`); otherwise the version is refused with
+`codex.pipe_version`. `CodexPipe::take_notices` hands each notice out once per
+pipe.
 
 Its tests (`crates/quip-models/tests/codex_pipe.rs` for steps,
 `codex_pipe_sessions.rs` for sessions, cancel, watchdogs, the cap, the TTL,
@@ -1921,45 +1959,71 @@ fake binds its socket as a 0.175 daemon does, under a temporary stand-in for
 `/tmp`, and records as violations whatever Codex would refuse or the pipe must
 never send: a method outside the allowlist, a `jsonrpc` field, a refreshing
 `account/read`, a missing or changed override (`model_catalog_json` among
-them), a custom provider with its retries on, an impure catalog or one
-without the thread's model, input on `turn/start`. It counts the answers to
-held calls and the calls Codex would execute itself, which it answers itself
-and then samples again, as Codex does; it queues items injected during a
-turn, reports every item it records on a turn, refuses `turn/interrupt` with
-0.175's -32600 messages for a thread that isn't loaded, no active turn or
-another active turn, and unloads a thread once nobody subscribes and no turn
-runs, on unsubscribe, at turn end or when its subscriber disconnects, while a
-busy thread stays loaded. It plays scripted
-responses (`text`, `reasoning`, `tool_calls`, `codex_tool`,
-`undeclared_tool`, `mixed_undeclared_tool`, `follow_up`, `follow_up_retry`,
-`upstream_unauthorized`, `config_error`, `thread_start_drift`,
-`mcp_startup_status`, `mcp_startup_late`, `mcp_startup_after_turn`,
-`no_echoes`, `slow_inject`, `unresponsive_turn_start`, `stall`, `silent`,
-`slow_interrupt`, `overloaded_interrupt`, `overloaded_unsubscribe`,
-`turn_start_answer_lost`, `unknown_item`, `raw_items`, `bad_request_seals`,
-`usage_limit`, `rate_limited`, `stream_retry`, `mcp_startup_stubborn`,
+them), a custom provider with its retries on, an impure catalog or one without
+the thread's model, input on `turn/start`. It counts the answers to held calls
+and the calls Codex would execute itself, which it answers itself and then
+samples again, as Codex does; it queues items injected during a turn, reports
+every item it records on a turn, refuses `turn/interrupt` with 0.175's -32600
+messages for a thread that isn't loaded, no active turn or another active
+turn, and unloads a thread once nobody subscribes and no turn runs, on
+unsubscribe, at turn end or when its subscriber disconnects, while a busy
+thread stays loaded. It mirrors what real Codex 0.175 was seen to do: every
+item it records carries the history metadata Codex stamps on its kind, which
+it leaves out of a request to any provider but `openai`; it keeps the tools
+and system prompt in a thread's history only for a Lite model, or a Bedrock or
+GCP provider, and otherwise sends the system prompt as the request's first
+item and the tools in its `tools`; images keep the detail they were sent with
+in its records. It plays scripted responses (`text`, `reasoning`,
+`tool_calls`, `codex_tool`, `undeclared_tool`, `mixed_undeclared_tool`,
+`follow_up`, `follow_up_retry`, `upstream_unauthorized`, `config_error`,
+`thread_start_drift`, `mcp_startup_status`, `mcp_startup_late`,
+`mcp_startup_after_turn`, `no_echoes`, `slow_inject`,
+`unresponsive_turn_start`, `stall`, `silent`, `slow_interrupt`,
+`overloaded_interrupt`, `overloaded_unsubscribe`, `turn_start_answer_lost`,
+`unknown_item`, `raw_items`, `bad_request_seals`, `usage_limit`,
+`rate_limited`, `stream_retry`, `mcp_startup_stubborn`,
 `echo_extra_developer`, `echo_functions_namespace`, `echo_changed`,
 `changed_output`, `raw_events_refused`, `notify_canary`,
-`leak_developer_instructions`) instead of calling an upstream, sends a call's
-`item/tool/call` request as soon as its item completes, as Codex does, and
-closes every connection on `drop`. `--fake-version` sets the version it
-reports. Run as `app-server`, it serves one client over standard input and
-output, as `codex app-server` does for calibration, and samples by posting to
-the `base_url` its home's `config.toml` gives the thread's provider, playing
-the server-sent events back with Codex's retries off; `Fake::codex` writes a
-`codex` script that reports a version and runs it that way, logging each run,
-so the calibration tests count runs and read the private server's
-violations. The crash test runs this test binary's ignored `crash_child` as a
-child process, kills it with `SIGKILL` while it holds a held session thread
-and an unleased idle thread, and checks that the idle thread unloaded with
-the connection and that a new pipe's sweep releases the busy one. The error
-scenarios put fake credentials in Codex's error text, which no Quip error may
-carry. `QUIP_UPDATE_GOLDENS=1` rewrites the goldens in
+`leak_developer_instructions`, `held_calls_reversed`, `dies_first`,
+`mcp_startup_scoped`, `mcp_startup_dotted`) instead of calling an upstream,
+sends a call's `item/tool/call` request as soon as its item completes, as
+Codex does, and closes every connection on `drop`. `--fake-version` sets the
+version it reports. Run as `app-server`, it serves one client over standard
+input and output, as `codex app-server` does for calibration, and samples by
+posting to the `base_url` its home's `config.toml` gives the thread's
+provider, playing the server-sent events back with Codex's retries off;
+`Fake::codex` writes a `codex` script that reports a version and runs it that
+way, logging each run, so the calibration tests count runs and read the
+private server's violations. The crash test runs this test binary's ignored
+`crash_child` as a child process, kills it with `SIGKILL` while it holds a
+held session thread and an unleased idle thread, and checks that the idle
+thread unloaded with the connection and that a new pipe's sweep releases the
+busy one. The error scenarios put fake credentials in Codex's error text,
+which no Quip error may carry. `QUIP_UPDATE_GOLDENS=1` rewrites the goldens in
 `tests/fixtures/external/codex_pipe/`: `thread_start`, `projection` (a history
 with every element of CP §6.1, including replay records and seals for this
 endpoint and model, another model and another endpoint) and `codex_records`
-(Codex's records of it with every normalization, which the audit must
-accept).
+(Codex's records of it in the shapes the spike's captures of the real binary
+show, history metadata and original image detail included, with every
+normalization, which the audit must accept).
+
+`tests/codex_pipe_real.rs` is the real-binary offline gate (CP §19.3), opt-in
+and zero tokens: with `QUIP_CODEX_PIPE_REAL_CODEX` naming an installed
+`codex`, it takes the bundled catalog from `codex debug models --bundled`
+under a temporary `CODEX_HOME`, calibrates the first Lite model and the
+first other one, and on a private `codex app-server` with a temporary home
+holding a global `AGENTS.md` checks that a fresh thread echoes an injected
+message after exactly the scaffold the audit expects, each echo with the
+metadata fields the fake and the goldens give its kind. On macOS `codex` runs
+under `sandbox-exec` with every outbound connection denied but loopback and
+Unix sockets (`QUIP_CODEX_PIPE_REAL_UNSANDBOXED=1` turns that off), which
+checks that calibration needs nothing else. It never touches the real
+`CODEX_HOME`, daemon or account. Without the variable it passes at once.
+
+```sh
+QUIP_CODEX_PIPE_REAL_CODEX="$(command -v codex)" \
+    cargo test -p quip-models --all-features --test codex_pipe_real -- --nocapture
+```
 
 ### Provider commands
 
