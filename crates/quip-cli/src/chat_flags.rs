@@ -1,12 +1,16 @@
-//! Pi's chat flags, accepted for a new chat and after `resume` and
-//! `continue`. A repeated flag's last value wins, as in Pi.
+//! The chat flags, accepted for a new chat and after `resume` and
+//! `continue`. A repeated flag's last value wins. Each `--thinking` level
+//! and each tool list is checked as it is read, so a problem is reported for
+//! every one, in command-line order, and the last valid one wins.
 
-use clap::{ArgAction, Args};
+use clap::{ArgAction, ArgMatches, Args, FromArgMatches};
 use quip_runtime::chat_setup::{ChatSetup, Diagnostic, ModelRequest};
 use quip_types::{NoTools, PiThinkingLevel, ToolFlags, parse_tool_list};
 
-#[derive(Args, Clone, Debug, Default, PartialEq, Eq)]
-pub struct ChatFlags {
+/// The chat flags as clap reads them. [`ChatFlags`] puts the flags whose
+/// every occurrence counts back in command-line order.
+#[derive(Args, Clone, Debug, Default)]
+struct ChatArgs {
     /// Provider to search for --model (requires --model)
     #[arg(
         long,
@@ -14,7 +18,7 @@ pub struct ChatFlags {
         allow_hyphen_values = true,
         overrides_with = "provider"
     )]
-    pub provider: Option<String>,
+    provider: Option<String>,
     /// The model pattern or ID, which may name its provider and end with a
     /// thinking level.
     // Pi's help text, which rustdoc would read as an HTML tag.
@@ -25,17 +29,15 @@ pub struct ChatFlags {
         allow_hyphen_values = true,
         overrides_with = "model"
     )]
-    pub model: Option<String>,
+    model: Option<String>,
     /// Set thinking level: off, minimal, low, medium, high, xhigh, max
-    // Every occurrence is kept: Pi warns about each invalid level and keeps
-    // the last valid one.
     #[arg(
         long,
         value_name = "LEVEL",
         allow_hyphen_values = true,
         action = ArgAction::Append
     )]
-    pub thinking: Vec<String>,
+    thinking: Vec<String>,
     /// List available models (with optional fuzzy search)
     // Pi takes the next argument as the search unless it starts with `-` or
     // `@`; the argument normalizer attaches it with `=` before clap parses.
@@ -46,46 +48,150 @@ pub struct ChatFlags {
         require_equals = true,
         overrides_with = "list_models"
     )]
-    pub list_models: Option<Option<String>>,
+    list_models: Option<Option<String>>,
     /// Comma-separated allowlist of tool names or patterns (*) to enable
     /// (-t). Only +name/-name entries add to or remove from the defaults
     #[arg(
         long,
         value_name = "TOOLS",
         allow_hyphen_values = true,
-        overrides_with_all = ["tools", "short_tools"]
+        action = ArgAction::Append
     )]
-    pub tools: Option<String>,
+    tools: Vec<String>,
     /// `--tools` as `-t`, a separate argument so that a refused list is
-    /// named by the flag as typed. Each overrides the other, so only the
-    /// last one given is set.
+    /// named by the flag as typed.
     #[arg(
         short = 't',
         value_name = "TOOLS",
         allow_hyphen_values = true,
         hide = true,
-        overrides_with_all = ["tools", "short_tools"]
+        action = ArgAction::Append
     )]
-    pub short_tools: Option<String>,
+    short_tools: Vec<String>,
     /// Comma-separated denylist of tool names or patterns (*) to disable
     /// (-xt)
     #[arg(
         long = "exclude-tools",
         value_name = "TOOLS",
         allow_hyphen_values = true,
-        overrides_with = "exclude_tools"
+        action = ArgAction::Append
     )]
-    pub exclude_tools: Option<String>,
+    exclude_tools: Vec<String>,
     /// Disable all tools by default (built-in and extension) (-nt)
     #[arg(long = "no-tools", overrides_with = "no_tools")]
-    pub no_tools: bool,
+    no_tools: bool,
     /// Disable built-in tools by default but keep extension/custom tools
     /// enabled (-nbt)
     #[arg(long = "no-builtin-tools", overrides_with = "no_builtin_tools")]
-    pub no_builtin_tools: bool,
+    no_builtin_tools: bool,
     /// Disable MCP servers and their tools
     #[arg(long = "no-mcp", overrides_with = "no_mcp")]
+    no_mcp: bool,
+}
+
+/// The chat flags. Clap parses them as [`ChatArgs`] declares them, and the
+/// flags whose every occurrence counts are kept in command-line order.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ChatFlags {
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    pub list_models: Option<Option<String>>,
+    pub no_tools: bool,
+    pub no_builtin_tools: bool,
     pub no_mcp: bool,
+    /// Every `--thinking`, `--tools` (or `-t`) and `--exclude-tools`, with
+    /// its value, in command-line order.
+    pub ordered: Vec<OrderedFlag>,
+}
+
+/// A flag that is checked each time it is given.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OrderedFlag {
+    Thinking(String),
+    /// `--tools` or `-t`, as typed, with its list.
+    Tools(&'static str, String),
+    ExcludeTools(String),
+}
+
+impl Args for ChatFlags {
+    fn group_id() -> Option<clap::Id> {
+        ChatArgs::group_id()
+    }
+
+    fn augment_args(command: clap::Command) -> clap::Command {
+        ChatArgs::augment_args(command)
+    }
+
+    fn augment_args_for_update(command: clap::Command) -> clap::Command {
+        ChatArgs::augment_args_for_update(command)
+    }
+}
+
+impl FromArgMatches for ChatFlags {
+    fn from_arg_matches(matches: &ArgMatches) -> Result<Self, clap::Error> {
+        Self::from_arg_matches_mut(&mut matches.clone())
+    }
+
+    fn from_arg_matches_mut(matches: &mut ArgMatches) -> Result<Self, clap::Error> {
+        // Where each value stood, read before `ChatArgs` takes the values.
+        // Indices count from the start of the command whose matches these
+        // are, so a subcommand's start again at its name.
+        let positions = |id: &str| -> Vec<usize> {
+            matches
+                .indices_of(id)
+                .map(Iterator::collect)
+                .unwrap_or_default()
+        };
+        let (thinking_at, tools_at, short_at, exclude_at) = (
+            positions("thinking"),
+            positions("tools"),
+            positions("short_tools"),
+            positions("exclude_tools"),
+        );
+        let args = ChatArgs::from_arg_matches_mut(matches)?;
+        let mut ordered: Vec<(usize, OrderedFlag)> = Vec::new();
+        ordered.extend(
+            thinking_at
+                .into_iter()
+                .zip(args.thinking.into_iter().map(OrderedFlag::Thinking)),
+        );
+        ordered.extend(
+            tools_at.into_iter().zip(
+                args.tools
+                    .into_iter()
+                    .map(|list| OrderedFlag::Tools("--tools", list)),
+            ),
+        );
+        ordered.extend(
+            short_at.into_iter().zip(
+                args.short_tools
+                    .into_iter()
+                    .map(|list| OrderedFlag::Tools("-t", list)),
+            ),
+        );
+        ordered.extend(
+            exclude_at.into_iter().zip(
+                args.exclude_tools
+                    .into_iter()
+                    .map(OrderedFlag::ExcludeTools),
+            ),
+        );
+        ordered.sort_by_key(|(index, _)| *index);
+        Ok(Self {
+            provider: args.provider,
+            model: args.model,
+            list_models: args.list_models,
+            no_tools: args.no_tools,
+            no_builtin_tools: args.no_builtin_tools,
+            no_mcp: args.no_mcp,
+            ordered: ordered.into_iter().map(|(_, flag)| flag).collect(),
+        })
+    }
+
+    fn update_from_arg_matches(&mut self, matches: &ArgMatches) -> Result<(), clap::Error> {
+        *self = std::mem::take(self).then(Self::from_arg_matches(matches)?);
+        Ok(())
+    }
 }
 
 /// Tool options as a command line gave them, before they become a chat's
@@ -152,57 +258,77 @@ impl ChatFlags {
     }
 
     /// These flags followed by `later`'s, such as a subcommand's after the
-    /// top-level ones: each value `later` gives wins, and a switch either
-    /// gives is set.
+    /// top-level ones: each value `later` gives wins, a switch either gives
+    /// is set, and `later`'s ordered flags follow these.
     pub fn then(self, later: Self) -> Self {
-        let later_tools = later.tools.is_some() || later.short_tools.is_some();
-        let (tools, short_tools) = if later_tools {
-            (later.tools, later.short_tools)
-        } else {
-            (self.tools, self.short_tools)
-        };
         Self {
             provider: later.provider.or(self.provider),
             model: later.model.or(self.model),
-            thinking: self.thinking.into_iter().chain(later.thinking).collect(),
             list_models: later.list_models.or(self.list_models),
-            tools,
-            short_tools,
-            exclude_tools: later.exclude_tools.or(self.exclude_tools),
             no_tools: self.no_tools || later.no_tools,
             no_builtin_tools: self.no_builtin_tools || later.no_builtin_tools,
             no_mcp: self.no_mcp || later.no_mcp,
+            ordered: self.ordered.into_iter().chain(later.ordered).collect(),
         }
     }
 
-    fn tool_options(&self) -> ToolOptions<'_> {
-        ToolOptions {
-            tools: ToolOptions::tools(self.tools.as_deref(), self.short_tools.as_deref()),
-            exclude_tools: self.exclude_tools.as_deref(),
-            no_tools: self.no_tools,
-            no_builtin_tools: self.no_builtin_tools,
-            no_mcp: self.no_mcp,
-        }
-    }
-
-    /// The chat setup the flags ask for, with Pi's argument diagnostics: an
-    /// unknown thinking level is a warning, and that occurrence is ignored.
-    /// A tool list the selection refuses is an error that names its flag as
-    /// typed. Any tool flag asks for a whole selection, which replaces the
-    /// one a chat saved; none leaves it.
+    /// The chat setup the flags ask for, with the argument diagnostics in
+    /// command-line order: an unknown thinking level is a warning, and that
+    /// occurrence is ignored; a tool list the selection refuses is an error
+    /// that names its flag as typed. The last valid level and list win. Any
+    /// tool flag asks for a whole selection, which replaces the one a chat
+    /// saved; none leaves it.
     pub fn setup(&self) -> (ChatSetup, Vec<Diagnostic>) {
         let mut diagnostics = Vec::new();
         let mut thinking = None;
-        for level in &self.thinking {
-            match level.parse::<PiThinkingLevel>() {
-                Ok(level) => thinking = Some(level),
-                Err(error) => diagnostics.push(Diagnostic::warning(error.to_string())),
+        let mut tools = None;
+        let mut exclude_tools = None;
+        let mut refused = false;
+        for flag in &self.ordered {
+            // Each list is checked on its own, as the flag that gave it.
+            let alone = match flag {
+                OrderedFlag::Thinking(level) => {
+                    match level.parse::<PiThinkingLevel>() {
+                        Ok(level) => thinking = Some(level),
+                        Err(error) => diagnostics.push(Diagnostic::warning(error.to_string())),
+                    }
+                    continue;
+                }
+                OrderedFlag::Tools(flag, list) => ToolOptions {
+                    tools: Some((flag, list)),
+                    ..ToolOptions::default()
+                },
+                OrderedFlag::ExcludeTools(list) => ToolOptions {
+                    exclude_tools: Some(list),
+                    ..ToolOptions::default()
+                },
+            };
+            match alone.flags() {
+                Ok(_) => {
+                    tools = alone.tools.or(tools);
+                    exclude_tools = alone.exclude_tools.or(exclude_tools);
+                }
+                Err(problem) => {
+                    refused = true;
+                    diagnostics.push(Diagnostic::error(problem));
+                }
             }
         }
-        let tools = self.tool_options().flags().unwrap_or_else(|problem| {
-            diagnostics.push(Diagnostic::error(problem));
+        let options = ToolOptions {
+            tools,
+            exclude_tools,
+            no_tools: self.no_tools,
+            no_builtin_tools: self.no_builtin_tools,
+            no_mcp: self.no_mcp,
+        };
+        let tools = if refused {
             None
-        });
+        } else {
+            options.flags().unwrap_or_else(|problem| {
+                diagnostics.push(Diagnostic::error(problem));
+                None
+            })
+        };
         let setup = ChatSetup {
             models: ModelRequest {
                 provider: self.provider.clone(),
@@ -436,18 +562,103 @@ mod tests {
     #[test]
     fn a_later_tool_list_replaces_an_earlier_one_with_its_spelling() {
         let top = parse(&["-t", "read", "--exclude-tools", "a", "--no-mcp"]);
-        let later = parse(&["--tools", "read,+grep", "--no-tools"]);
+        let later = parse(&["--tools", "+grep", "--no-tools"]);
         let merged = top.clone().then(later);
-        assert_eq!(merged.short_tools, None);
-        assert_eq!(merged.tools.as_deref(), Some("read,+grep"));
-        assert_eq!(merged.exclude_tools.as_deref(), Some("a"));
+        assert_eq!(
+            merged.ordered,
+            [
+                OrderedFlag::Tools("-t", "read".into()),
+                OrderedFlag::ExcludeTools("a".into()),
+                OrderedFlag::Tools("--tools", "+grep".into()),
+            ]
+        );
         assert!(merged.no_mcp && merged.no_tools);
         assert_eq!(
-            merged.setup().1[0].message,
-            "--tools: tool names cannot be mixed with +name or -name entries"
+            merged.setup().0.tools,
+            Some(ToolFlags {
+                tools: Some(strings(&["+grep"])),
+                no_tools: Some(NoTools::All),
+                exclude: strings(&["a"]),
+                no_mcp: true,
+            })
+        );
+        let refused = top.clone().then(parse(&["--tools", "read,+grep"]));
+        assert_eq!(
+            refused.setup().1,
+            [Diagnostic::error(
+                "--tools: tool names cannot be mixed with +name or -name entries"
+            )]
         );
         let kept = top.clone().then(parse(&["--no-builtin-tools"]));
-        assert_eq!(kept.short_tools.as_deref(), Some("read"));
+        assert_eq!(
+            kept.setup().0.tools.unwrap().tools,
+            Some(strings(&["read"]))
+        );
         assert!(kept.no_builtin_tools);
+    }
+
+    fn messages(argv: &[&str]) -> Vec<String> {
+        parse(argv)
+            .setup()
+            .1
+            .iter()
+            .map(ToString::to_string)
+            .collect()
+    }
+
+    /// Each list is checked as it is read, so a list a later one replaces is
+    /// still refused, and the last valid list is the one kept.
+    #[test]
+    fn every_tool_list_is_checked_and_the_last_valid_one_wins() {
+        assert_eq!(
+            messages(&["--tools", "read,+grep", "--tools", "read"]),
+            ["Error: --tools: tool names cannot be mixed with +name or -name entries"]
+        );
+        assert_eq!(
+            messages(&["-t", "+gr*p", "--tools", "read,-bash", "-t", "read"]),
+            [
+                "Error: -t: +name and -name entries take exact tool names, not patterns: +gr*p",
+                "Error: --tools: tool names cannot be mixed with +name or -name entries",
+            ]
+        );
+        assert_eq!(
+            messages(&["--exclude-tools", "a\u{7}", "--exclude-tools", "b"]),
+            ["Error: --exclude-tools entries must be nonempty single lines of at most 256 bytes"]
+        );
+        assert_eq!(
+            tools(&["--exclude-tools", "a", "--tools", "read", "-t", "grep"]),
+            Some(ToolFlags {
+                tools: Some(strings(&["grep"])),
+                exclude: strings(&["a"]),
+                ..ToolFlags::default()
+            })
+        );
+    }
+
+    /// Diagnostics follow the command line, each flag's problem where the
+    /// flag stands, and a subcommand's flags follow the top-level ones.
+    #[test]
+    fn diagnostics_follow_the_command_line() {
+        let warning = "Warning: Invalid thinking level \"bogus\". Valid values: off, minimal, low, medium, high, xhigh, max";
+        let error = "Error: -t: tool names cannot be mixed with +name or -name entries";
+        assert_eq!(
+            messages(&["-t", "read,+grep", "--thinking", "bogus", "hi"]),
+            [error, warning]
+        );
+        assert_eq!(
+            messages(&["--thinking", "bogus", "-t", "read,+grep"]),
+            [warning, error]
+        );
+        let top = parse(&["--thinking", "bogus"]);
+        let later = parse(&["-t", "read,+grep", "--thinking", "bogus"]);
+        assert_eq!(
+            top.then(later)
+                .setup()
+                .1
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            [warning, error, warning]
+        );
     }
 }

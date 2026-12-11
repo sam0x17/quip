@@ -331,6 +331,17 @@ fn a_refused_tool_list_exits_1_before_the_daemon_is_asked() {
             "Warning: Invalid thinking level \"bogus\". Valid values: off, minimal, low, medium, high, xhigh, max\n\
              Error: -t: tool names cannot be mixed with +name or -name entries\n",
         ),
+        // Each list is checked, though a later valid one would replace it,
+        // and the diagnostics follow the command line.
+        (
+            &["-p", "--tools", "read,+grep", "--tools", "read", "hi"],
+            "Error: --tools: tool names cannot be mixed with +name or -name entries\n",
+        ),
+        (
+            &["-t", "read,+grep", "--thinking", "bogus", "-p", "hi"],
+            "Error: -t: tool names cannot be mixed with +name or -name entries\n\
+             Warning: Invalid thinking level \"bogus\". Valid values: off, minimal, low, medium, high, xhigh, max\n",
+        ),
     ] {
         let fixture = Fixture::new();
         let output = fixture.base_command().args(arguments).output().unwrap();

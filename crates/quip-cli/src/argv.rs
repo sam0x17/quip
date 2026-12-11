@@ -169,6 +169,7 @@ fn skip_values(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::chat_flags::OrderedFlag;
     use clap::{ArgAction, CommandFactory};
 
     fn run(command: Command, argv: &[&str]) -> Vec<String> {
@@ -328,11 +329,23 @@ mod tests {
         assert_eq!(resumed.chat_flags().list_models, Some(None));
         let tools = parse(&["-nt", "-xt", "-nt", "-t", "-bash", "--", "-nt"]);
         assert!(tools.chat.no_tools && !tools.chat.no_builtin_tools);
-        assert_eq!(tools.chat.exclude_tools.as_deref(), Some("-nt"));
-        assert_eq!(tools.chat.short_tools.as_deref(), Some("-bash"));
+        assert_eq!(
+            tools.chat.ordered,
+            [
+                OrderedFlag::ExcludeTools("-nt".into()),
+                OrderedFlag::Tools("-t", "-bash".into()),
+            ]
+        );
         assert_eq!(tools.prompt, ["-nt"]);
         let resumed = parse(&["-xt", "a", "resume", "-nbt", "-xt", "b"]).chat_flags();
         assert!(resumed.no_builtin_tools);
-        assert_eq!(resumed.exclude_tools.as_deref(), Some("b"));
+        assert_eq!(
+            resumed.ordered,
+            [
+                OrderedFlag::ExcludeTools("a".into()),
+                OrderedFlag::ExcludeTools("b".into()),
+            ]
+        );
+        assert_eq!(resumed.setup().0.tools.unwrap().exclude, ["b"]);
     }
 }
