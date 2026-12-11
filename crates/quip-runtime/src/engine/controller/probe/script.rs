@@ -163,8 +163,8 @@ impl Measurement for ScriptedMeasurement {
     async fn measure(&mut self, cx: &mut MeasureContext<'_>) -> Measured {
         *self.script.trigger.lock().unwrap() = Some(cx.trigger);
         let probe = match &*self.plan {
-            EnginePlan::Omlx(plan) => plan.begin_probe(&self.paths, cx.run_id),
-            EnginePlan::Llama(plan) => plan.begin_probe(&self.paths, cx.run_id),
+            EnginePlan::Omlx(plan) => plan.begin_probe(&self.paths, cx.run_id).await,
+            EnginePlan::Llama(plan) => plan.begin_probe(&self.paths, cx.run_id).await,
         };
         let probe = match probe {
             Ok(probe) => probe,

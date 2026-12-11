@@ -180,7 +180,7 @@ impl ManagedOmlxPlan {
         let root = paths.state.join("managed-omlx");
         owned_directory(&root).map_err(engine_error)?;
         // Production may have stopped for a probe that just ended.
-        let process_lease = settled_engine_lease(&root).map_err(engine_error)?;
+        let process_lease = settled_engine_lease(&root).await.map_err(engine_error)?;
         let cache = root.join(format!(
             "cache-{OMLX_VERSION}-{}-{}",
             self.catalog.id, self.catalog.mac_artifact.revision,
@@ -256,7 +256,11 @@ impl ManagedOmlxPlan {
     /// Take the oMLX engine lease for capacity probe `run` and create the
     /// probe's directory under it. The production engine must have stopped,
     /// since it holds the lease while it runs.
-    pub fn begin_probe(&self, paths: &RuntimePaths, run: &str) -> RuntimeResult<ProbeGenerations> {
+    pub async fn begin_probe(
+        &self,
+        paths: &RuntimePaths,
+        run: &str,
+    ) -> RuntimeResult<ProbeGenerations> {
         if paths.config != self.config_dir {
             return Err(RuntimeError::State(
                 "managed oMLX preflight belongs to another config directory".into(),
@@ -265,7 +269,7 @@ impl ManagedOmlxPlan {
         let root = paths.state.join("managed-omlx");
         owned_directory(&root).map_err(engine_error)?;
         // Production has just stopped for the probe.
-        let lease = settled_engine_lease(&root).map_err(engine_error)?;
+        let lease = settled_engine_lease(&root).await.map_err(engine_error)?;
         ProbeGenerations::create(&root, lease, run).map_err(engine_error)
     }
 
@@ -449,11 +453,12 @@ fn owned_directory(path: &Path) -> Result<(), OmlxError> {
 }
 
 /// [`engine_lease`], waiting for a holder that has stopped to let it go.
-fn settled_engine_lease(parent: &Path) -> Result<File, OmlxError> {
+async fn settled_engine_lease(parent: &Path) -> Result<File, OmlxError> {
     generations::settled_lease(
         || engine_lease(parent),
         |error| matches!(error, OmlxError::PreviousEngineAlive),
     )
+    .await
 }
 
 fn engine_lease(parent: &Path) -> Result<File, OmlxError> {
@@ -715,7 +720,7 @@ mod tests {
         let paths = RuntimePaths::new(&state, &config).unwrap();
         let lease_directory = state.join("managed-omlx");
 
-        let probe = plan.begin_probe(&paths, "run-7").unwrap();
+        let probe = plan.begin_probe(&paths, "run-7").await.unwrap();
         assert_eq!(probe.directory(), lease_directory.join("probe-run-7"));
         let mut engine = plan
             .start_probe(&probe, NonZeroU32::MIN, 262_144)
@@ -823,7 +828,7 @@ mod tests {
         // 128 GiB holds one instance.
         let paths = RuntimePaths::new(private("small state"), private("small config")).unwrap();
         let small = ManagedOmlxPlan::fixture(managed.clone(), &paths.config, 128 << 30);
-        let probe = small.begin_probe(&paths, "small").unwrap();
+        let probe = small.begin_probe(&paths, "small").await.unwrap();
         assert!(small.start_probe(&probe, two, 262_144).await.is_err());
         assert_eq!(fs::read_dir(probe.directory()).unwrap().count(), 0);
         probe.finish().unwrap();
@@ -831,7 +836,7 @@ mod tests {
         // 256 GiB holds two.
         let paths = RuntimePaths::new(private("large state"), private("large config")).unwrap();
         let large = ManagedOmlxPlan::fixture(managed, &paths.config, 256 << 30);
-        let probe = large.begin_probe(&paths, "large").unwrap();
+        let probe = large.begin_probe(&paths, "large").await.unwrap();
         let mut engine = large.start_probe(&probe, two, 262_144).await.unwrap();
         let generation = fs::read_dir(probe.directory())
             .unwrap()

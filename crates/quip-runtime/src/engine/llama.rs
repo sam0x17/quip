@@ -140,9 +140,12 @@ struct GpuDevice {
 
 /// Which router a staged generation runs.
 enum Launch {
-    /// The production router, which takes the engine lease of the
-    /// generation's parent directory.
-    Production,
+    /// The production router, under the engine lease of the generation's
+    /// parent directory, `lease_directory`, which the caller took.
+    Production {
+        lease: File,
+        lease_directory: PathBuf,
+    },
     /// A capacity probe's router, under the engine lease the probe holds.
     Probe(ProbePreset),
 }
@@ -331,7 +334,7 @@ impl LlamaEngine {
             lease_directory,
             preset_digest,
             ..
-        } = config.prepare(device.as_ref())?;
+        } = config.prepare(device.as_ref()).await?;
         let Spawned {
             child,
             pid,
@@ -633,8 +636,52 @@ async fn wait_for_router(
 }
 
 impl LlamaConfig {
-    fn prepare(&self, device: Option<&GpuDevice>) -> Result<Prepared, LlamaError> {
-        self.prepare_as(device, Launch::Production)
+    /// Stage the production router's generation under the engine lease of
+    /// its parent directory. Production may have stopped for a probe that
+    /// just ended, so taking the lease waits for that holder to let it go.
+    async fn prepare(&self, device: Option<&GpuDevice>) -> Result<Prepared, LlamaError> {
+        let lease_directory = self.production_lease_directory()?;
+        let lease = settled_engine_lease(&lease_directory).await?;
+        self.prepare_as(
+            device,
+            Launch::Production {
+                lease,
+                lease_directory,
+            },
+        )
+    }
+
+    /// [`Self::prepare`] for a synchronous test, blocking while it waits
+    /// for the lease.
+    #[cfg(test)]
+    fn prepare_blocking(&self, device: Option<&GpuDevice>) -> Result<Prepared, LlamaError> {
+        let lease_directory = self.production_lease_directory()?;
+        let lease = super::generations::settled_lease_blocking(
+            || engine_lease(&lease_directory),
+            |error| matches!(error, LlamaError::PreviousEngineAlive),
+        )?;
+        self.prepare_as(
+            device,
+            Launch::Production {
+                lease,
+                lease_directory,
+            },
+        )
+    }
+
+    /// The directory whose engine lease a production router takes: the
+    /// parent of its generation directory.
+    fn production_lease_directory(&self) -> Result<PathBuf, LlamaError> {
+        if !self.working_directory.is_absolute() {
+            return Err(LlamaError::Invalid("llama.cpp paths must be absolute"));
+        }
+        self.working_directory
+            .canonicalize()?
+            .parent()
+            .map(Path::to_path_buf)
+            .ok_or(LlamaError::Invalid(
+                "llama.cpp needs a stable generation parent",
+            ))
     }
 
     fn prepare_as(
@@ -705,16 +752,16 @@ impl LlamaConfig {
             "llama.cpp needs a stable generation parent",
         ))?;
         let (lease, lease_directory, router_arguments, probe_claim) = match launch {
-            Launch::Production => {
-                let lease_directory = generation_parent.to_owned();
-                (
-                    // Production may have stopped for a probe that just
-                    // ended.
-                    settled_engine_lease(&lease_directory)?,
-                    lease_directory,
-                    ROUTER_ARGUMENTS.to_vec(),
-                    None,
-                )
+            Launch::Production {
+                lease,
+                lease_directory,
+            } => {
+                if generation_parent != lease_directory {
+                    return Err(LlamaError::Invalid(
+                        "a llama.cpp generation belongs in its engine lease directory",
+                    ));
+                }
+                (lease, lease_directory, ROUTER_ARGUMENTS.to_vec(), None)
             }
             Launch::Probe(preset) => {
                 if generation_parent != preset.directory {
@@ -807,7 +854,7 @@ impl LlamaConfig {
     /// Stage this generation for a CPU router without starting it, and
     /// return its preset.
     pub(crate) fn staged_preset(&self) -> String {
-        drop(self.prepare(None).unwrap());
+        drop(self.prepare_blocking(None).unwrap());
         fs::read_to_string(self.working_directory.join("models.ini")).unwrap()
     }
 }
@@ -968,11 +1015,12 @@ fn private_file(path: &Path) -> io::Result<File> {
 }
 
 /// [`engine_lease`], waiting for a holder that has stopped to let it go.
-pub(super) fn settled_engine_lease(parent: &Path) -> Result<File, LlamaError> {
+pub(super) async fn settled_engine_lease(parent: &Path) -> Result<File, LlamaError> {
     super::generations::settled_lease(
         || engine_lease(parent),
         |error| matches!(error, LlamaError::PreviousEngineAlive),
     )
+    .await
 }
 
 pub(super) fn engine_lease(parent: &Path) -> Result<File, LlamaError> {

@@ -22,7 +22,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, SystemTime},
 };
 
 const PREFIX: &str = "generation-";
@@ -35,22 +35,45 @@ const MAX_RUN_ID_BYTES: usize = 64;
 /// program, and a router's model worker can exit a moment after the router.
 pub(crate) const LEASE_SETTLE: Duration = Duration::from_secs(1);
 
+/// How long taking a held engine lease waits before the next attempt.
+const LEASE_RETRY: Duration = Duration::from_millis(10);
+
 /// Take an engine lease with `take`, trying again for up to
 /// [`LEASE_SETTLE`] while `held` says another process still holds it, as it
 /// can just after production stops for a probe or a probe ends for
 /// production. Only the attempt repeats: a lease is never unlocked before
 /// it closes, since the engine it starts inherits it, and an engine that
-/// still runs keeps it past the wait. The wait blocks the calling thread,
-/// for at most a second, and only while the lease is held.
-pub(crate) fn settled_lease<T, E>(
+/// still runs keeps it past the wait. Each attempt only tries the lock, and
+/// the wait between attempts yields to the runtime, so the daemon's server
+/// loop, which polls engine starts and probes directly, keeps answering
+/// clients meanwhile.
+pub(crate) async fn settled_lease<T, E>(
     mut take: impl FnMut() -> Result<T, E>,
     held: impl Fn(&E) -> bool,
 ) -> Result<T, E> {
-    let deadline = Instant::now() + LEASE_SETTLE;
+    let deadline = tokio::time::Instant::now() + LEASE_SETTLE;
     loop {
         match take() {
-            Err(error) if held(&error) && Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(10));
+            Err(error) if held(&error) && tokio::time::Instant::now() < deadline => {
+                tokio::time::sleep(LEASE_RETRY).await;
+            }
+            result => return result,
+        }
+    }
+}
+
+/// [`settled_lease`] for a synchronous test, blocking its thread between
+/// attempts.
+#[cfg(test)]
+pub(crate) fn settled_lease_blocking<T, E>(
+    mut take: impl FnMut() -> Result<T, E>,
+    held: impl Fn(&E) -> bool,
+) -> Result<T, E> {
+    let deadline = std::time::Instant::now() + LEASE_SETTLE;
+    loop {
+        match take() {
+            Err(error) if held(&error) && std::time::Instant::now() < deadline => {
+                std::thread::sleep(LEASE_RETRY);
             }
             result => return result,
         }
@@ -313,12 +336,15 @@ mod tests {
     use std::{
         fs::FileTimes,
         os::unix::fs::{PermissionsExt, symlink},
+        time::Instant,
     };
 
     /// A lease a stopped holder lets go within the wait is taken; one held
-    /// past it is refused once the wait ends.
-    #[test]
-    fn a_lease_is_taken_once_its_last_holder_lets_it_go() {
+    /// past it is refused once the wait ends. The holder here is a task on
+    /// the same single-threaded runtime, so it lets go only because the
+    /// wait yields: a wait that blocked the thread would be refused.
+    #[tokio::test]
+    async fn a_lease_is_taken_once_its_last_holder_lets_it_go() {
         use fs2::FileExt;
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("engine.lock");
@@ -334,20 +360,24 @@ mod tests {
         let busy = |error: &io::Error| error.kind() == io::ErrorKind::WouldBlock;
 
         let holder = lease().unwrap();
-        let release = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(100));
+        let release = async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
             drop(holder);
-        });
+        };
         let started = Instant::now();
-        let taken = settled_lease(lease, busy).unwrap();
+        let (taken, ()) = tokio::join!(settled_lease(lease, busy), release);
+        let taken = taken.unwrap();
         assert!(started.elapsed() >= Duration::from_millis(90));
-        release.join().unwrap();
 
         let started = Instant::now();
-        let refused = settled_lease(lease, busy).unwrap_err();
+        let refused = settled_lease(lease, busy).await.unwrap_err();
         assert!(busy(&refused));
         assert!(started.elapsed() >= LEASE_SETTLE);
+        // The blocking variant for synchronous tests follows the same rule.
+        let refused = settled_lease_blocking(lease, busy).unwrap_err();
+        assert!(busy(&refused));
         drop(taken);
+        settled_lease_blocking(lease, busy).unwrap();
     }
 
     fn generation(parent: &Path, name: &str, age_seconds: u64) -> PathBuf {

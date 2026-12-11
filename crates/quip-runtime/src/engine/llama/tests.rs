@@ -76,7 +76,9 @@ fn staged_preset_is_private_and_does_not_map_download_paths_into_ini() {
         lease_directory,
         preset_digest,
         probe_claim,
-    } = config.prepare(Some(&device(unreadable_gpu()))).unwrap();
+    } = config
+        .prepare_blocking(Some(&device(unreadable_gpu())))
+        .unwrap();
     assert!(probe_claim.is_none());
     assert_eq!(key.len(), 64);
     let root = &config.working_directory;
@@ -143,7 +145,7 @@ fn preset_digest(change: impl FnOnce(&mut LlamaConfig, &mut GpuDevice)) -> Strin
     fs::write(&config.executable, []).unwrap();
     let mut gpu = device(unreadable_gpu());
     change(&mut config, &mut gpu);
-    config.prepare(Some(&gpu)).unwrap().preset_digest
+    config.prepare_blocking(Some(&gpu)).unwrap().preset_digest
 }
 
 #[test]
@@ -318,7 +320,7 @@ fn the_cpu_fixture_profile_keeps_every_layer_off_the_gpu() {
     let root = private_temp();
     let config = fixture(root.path());
     fs::write(&config.executable, []).unwrap();
-    let Prepared { command, .. } = config.prepare(None).unwrap();
+    let Prepared { command, .. } = config.prepare_blocking(None).unwrap();
     let preset = fs::read_to_string(config.working_directory.join("models.ini")).unwrap();
     assert!(preset.contains("device = none\nngl = 0\n"));
     assert!(preset.contains("sleep-idle-seconds = -1\n"));

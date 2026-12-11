@@ -343,7 +343,11 @@ impl ManagedLlamaPlan {
     /// Take the llama.cpp engine lease for capacity probe `run` and create
     /// the probe's directory under it. The production router must have
     /// stopped, since it holds the lease while it runs.
-    pub fn begin_probe(&self, paths: &RuntimePaths, run: &str) -> RuntimeResult<ProbeGenerations> {
+    pub async fn begin_probe(
+        &self,
+        paths: &RuntimePaths,
+        run: &str,
+    ) -> RuntimeResult<ProbeGenerations> {
         if paths.state != self.state_dir || paths.config != self.config_dir {
             return Err(super::state_error(
                 "managed llama.cpp preflight belongs to a different state or config directory",
@@ -352,7 +356,9 @@ impl ManagedLlamaPlan {
         let lease_dir = paths.state.join("managed-llama");
         Directory::create(&lease_dir).map_err(super::state_error)?;
         // Production has just stopped for the probe.
-        let lease = llama::settled_engine_lease(&lease_dir).map_err(super::state_error)?;
+        let lease = llama::settled_engine_lease(&lease_dir)
+            .await
+            .map_err(super::state_error)?;
         ProbeGenerations::create(&lease_dir, lease, run).map_err(super::state_error)
     }
 
@@ -854,7 +860,7 @@ mod tests {
         );
         linux_provision::sparse_installed_fixture(&plan.state_dir.join(ENVIRONMENTS));
         let paths = RuntimePaths::new(plan.state_dir.clone(), plan.config_dir.clone()).unwrap();
-        let probe = plan.begin_probe(&paths, "run-9").unwrap();
+        let probe = plan.begin_probe(&paths, "run-9").await.unwrap();
         let runtime = private(root.path().join("probe router"));
         let mut router = plan
             .start_probe_with(&probe, 65_536, false, |config, preset| {
@@ -948,7 +954,10 @@ mod tests {
         let paths = RuntimePaths::new(plan.state_dir.clone(), plan.config_dir.clone()).unwrap();
         for setting in [true, false] {
             plan.settings.capacity.allow_partial_offload = setting;
-            let probe = plan.begin_probe(&paths, &format!("run-{setting}")).unwrap();
+            let probe = plan
+                .begin_probe(&paths, &format!("run-{setting}"))
+                .await
+                .unwrap();
             let generations = || -> std::collections::BTreeSet<PathBuf> {
                 std::fs::read_dir(probe.directory())
                     .unwrap()

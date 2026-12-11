@@ -281,6 +281,7 @@ impl ProbeEngines for OmlxProbeEngines {
         if self.probe.is_none() {
             self.probe = Some(
                 plan.begin_probe(&self.paths, &self.run_id)
+                    .await
                     .map_err(backend)?,
             );
         }
@@ -345,6 +346,7 @@ impl ProbeEngines for LlamaProbeEngines {
         if self.probe.is_none() {
             self.probe = Some(
                 plan.begin_probe(&self.paths, &self.run_id)
+                    .await
                     .map_err(backend)?,
             );
         }

@@ -61,7 +61,7 @@ fn the_probe_router_runs_the_production_preset_with_the_memory_margin_under_the_
     fs::write(&config.executable, []).unwrap();
     let state = config.working_directory.parent().unwrap().to_owned();
     let gpu = device(unreadable_gpu());
-    let production = config.prepare(Some(&gpu)).unwrap();
+    let production = config.prepare_blocking(Some(&gpu)).unwrap();
     let production_preset =
         fs::read_to_string(config.working_directory.join("models.ini")).unwrap();
     let production_arguments: Vec<_> = production
@@ -154,7 +154,7 @@ fn the_probe_router_s_vram_key_is_production_s() {
         fs::write(&config.executable, []).unwrap();
         let gpu = device(unreadable_gpu());
         if !probe {
-            return config.prepare(Some(&gpu)).unwrap().preset_digest;
+            return config.prepare_blocking(Some(&gpu)).unwrap().preset_digest;
         }
         let state = config.working_directory.parent().unwrap().to_owned();
         let generations = probe_generations(&state, "digest");
