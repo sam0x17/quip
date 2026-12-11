@@ -8,8 +8,8 @@
 //! provider it keeps for the reachability check and in the loaded
 //! configuration the explicit `claude auth status` check scrubs with.
 
-use super::{ClaudeModel, claude_model, credential_slots};
-use crate::settings::{ProviderEnabled, ProvidersSettings};
+use super::{ClaudeModel, claude_model, claude_session, credential_slots};
+use crate::settings::{ClaudeProviderSettings, ProviderEnabled, ProvidersSettings};
 use quip_external_config::{
     EnvView, Notice, Platform, RealFs, Spawner,
     claude::{
@@ -18,9 +18,10 @@ use quip_external_config::{
         credentials::{self, ClaudeConfig, CredentialKind, Verdict},
         models::{self, ModelSource},
         settings,
+        transport::{self as claude_transport, LoginKind, SessionPlan, TransportChoice},
     },
     command::CredentialCache,
-    guidance::{CLAUDE_NO_USABLE_CREDENTIAL, CLAUDE_SUBSCRIPTION_GATEWAY},
+    guidance::{CLAUDE_CLI_MISSING, CLAUDE_NO_USABLE_CREDENTIAL, CLAUDE_SUBSCRIPTION_GATEWAY},
     spawn::{claude_version, find_program},
 };
 use quip_models::external::http::HttpPlan;
@@ -80,6 +81,9 @@ pub enum LoginCheck {
     /// one Claude Code uses (EP §4.2.4 step 3): the answer's label and the
     /// profile's.
     UsesProfile { reported: String, profile: String },
+    /// It named a login the Claude-session transport serves (CT §3.1): the
+    /// answer's label.
+    Session(String),
     /// `claude` is not on `PATH`.
     NoCli,
     /// The command failed; the text is scrubbed and cut.
@@ -124,6 +128,34 @@ pub(super) fn compare_versions(a: &str, b: &str) -> std::cmp::Ordering {
     parts(a).cmp(&parts(b))
 }
 
+/// The Claude-session transport as the transport rule chose it for a
+/// report (CT §3): labels only.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionReport {
+    pub choice: TransportChoice,
+    pub kind: LoginKind,
+    /// The `claude` binary the transport runs, when the rule chose it.
+    pub program: Option<PathBuf>,
+    /// The one-time notice's text, for the kinds that get it (CT §3.3),
+    /// which `quip provider show` and doctor repeat.
+    pub notice: Option<String>,
+}
+
+impl SessionReport {
+    /// How the session runs, when the rule chose the transport.
+    pub fn plan(&self) -> Option<SessionPlan> {
+        match self.choice {
+            TransportChoice::Session(plan) => Some(plan),
+            _ => None,
+        }
+    }
+
+    /// Whether the transport serves the login: chosen, with `claude` found.
+    pub fn serves(&self) -> bool {
+        self.plan().is_some() && self.program.is_some()
+    }
+}
+
 /// Claude for this process's environment and a working directory.
 pub struct ClaudeReport {
     pub enabled: ProviderEnabled,
@@ -155,6 +187,17 @@ pub struct ClaudeReport {
     settled: Option<LoginCheck>,
     /// The last answer of `claude auth status --json`, as labels.
     login: Option<AuthStatus>,
+    /// The Claude-session transport, as the rule chose it; `None` when the
+    /// rule didn't run, as with Claude off or no config dir.
+    pub session: Option<SessionReport>,
+    /// The `[providers.claude]` settings it resolved under.
+    settings: ClaudeProviderSettings,
+    /// The first credential, endpoint or transport variable from the env
+    /// block of user settings, which the rule reads.
+    user_settings: Option<&'static str>,
+    /// `$QUIP_STATE/claude-session`, for the doctor's calibration and
+    /// leftover lines.
+    session_state: Option<PathBuf>,
 }
 
 impl ClaudeReport {
@@ -215,6 +258,10 @@ impl ClaudeReport {
             env,
             settled: None,
             login: None,
+            session: None,
+            settings: settings.clone(),
+            user_settings: None,
+            session_state: None,
         };
         let Ok(dir) = claude_config::config_dir(&report.env) else {
             report.code = Some("claude.no_home");
@@ -284,87 +331,99 @@ impl ClaudeReport {
                 Err(error) => LoginCheck::Failed(error.to_string()),
             });
         }
+        // The transport rule (CT §3.1), as the daemon applies it:
+        // `no_usable_credential` is refined with Claude Code's answer unless
+        // the transport couldn't serve it. The daemon never resolves a
+        // provider that is off, so the rule doesn't run and nothing is asked.
+        report.user_settings = resolved.session_user_settings();
+        let policy = claude_session::policy(settings);
+        let mut kind = resolved.login_kind();
+        let off = settings.enabled == ProviderEnabled::Off;
+        let mut choice = if off {
+            TransportChoice::Guidance { hint: None }
+        } else {
+            claude_transport::choose(kind, &policy, report.user_settings)
+        };
+        if choice == TransportChoice::Refine {
+            choice = TransportChoice::Guidance { hint: None };
+            let dir = report.config_dir.clone().unwrap_or_default();
+            let outcome = if find_program("claude", &report.env).is_some() {
+                auth_status::check(spawner, &report.env, &config.scrubber(&report.env))
+            } else {
+                Err(auth_status::AuthStatusError::Spawn(
+                    quip_external_config::SpawnError::NotFound,
+                ))
+            };
+            report.settled = Some(match outcome {
+                Ok(status) => {
+                    kind = LoginKind::refined(status.login());
+                    resolved = resolved.refine(&status, &dir);
+                    choice = claude_transport::choose(kind, &policy, report.user_settings);
+                    let settled = match (choice, resolved.verdict.code()) {
+                        (TransportChoice::Session(_), _) => LoginCheck::Session(status.label()),
+                        (_, Some(code)) if code != CLAUDE_NO_USABLE_CREDENTIAL.code => {
+                            LoginCheck::Refined(code)
+                        }
+                        _ => LoginCheck::Reported(status.label()),
+                    };
+                    report.login = Some(status);
+                    settled
+                }
+                Err(auth_status::AuthStatusError::Spawn(
+                    quip_external_config::SpawnError::NotFound,
+                )) => LoginCheck::NoCli,
+                Err(error) => LoginCheck::Failed(error.to_string()),
+            });
+        }
+        // A profile's check that found a login the transport serves says so.
+        if let (TransportChoice::Session(_), Some(LoginCheck::Refined(_)), Some(status)) =
+            (choice, &report.settled, &report.login)
+        {
+            report.settled = Some(LoginCheck::Session(status.label()));
+        }
+        if !off {
+            report.session = Some(SessionReport {
+                choice,
+                kind,
+                program: None,
+                notice: None,
+            });
+        }
         report.notices.extend(resolved.notices);
+        if let TransportChoice::Session(_) = choice {
+            report.session_route(config, settings, kind, resolved.verdict);
+            return report;
+        }
+        let hint = match choice {
+            TransportChoice::Guidance { hint } => hint,
+            _ => None,
+        };
         let endpoint = match resolved.verdict {
             Verdict::Ready(endpoint) => endpoint,
             Verdict::NotConfigured(reason) => {
                 report.reason(ClaudeVerdict::NotConfigured, reason);
+                report.hint(hint);
                 report.config = Some(config);
                 return report;
             }
             Verdict::Unsupported(reason) => {
                 report.reason(ClaudeVerdict::Unsupported, reason);
+                report.hint(hint);
                 report.config = Some(config);
                 return report;
             }
             Verdict::Refused(reason) => {
                 report.reason(ClaudeVerdict::Refused, reason);
+                report.hint(hint);
                 report.config = Some(config);
                 return report;
             }
         };
         report.verdict = ClaudeVerdict::Ready;
-        report.kind = endpoint.auth.kind();
-        report.helper = [&endpoint.auth.bearer, &endpoint.auth.api_key]
-            .into_iter()
-            .flatten()
-            .any(|slot| slot.origin.variable == credentials::HELPER_ORIGIN);
-        report.credentials = credential_slots(&endpoint);
-        report.headers = endpoint
-            .headers
-            .iter()
-            .map(|header| header.name.clone())
-            .collect();
-        report.endpoint = Some(EndpointLabel {
-            url: endpoint.base_url.as_string(),
-            host: endpoint.base_url.host.clone(),
-            source: endpoint
-                .base_url_origin
-                .map(|origin| (origin.variable.to_owned(), origin.layer_label().to_owned())),
-        });
-        let billing = match endpoint.billing {
-            credentials::Billing::Metered => Billing::Metered,
-            credentials::Billing::Unknown => Billing::Unknown,
-        };
+        let billing = report.endpoint_labels(&endpoint);
         report.billing = Some(billing);
         let host = endpoint.base_url.host.clone();
-        let listing = models::fallback_listing(&config.env, &config.settings, &settings.models);
-        let default_source = listing.first().map(|model| source_label(&model.source));
-        let listed: Vec<ClaudeModel> = listing
-            .into_iter()
-            .map(|model| claude_model(&config, model, settings, billing, &host))
-            .collect();
-        report.default_model = listed
-            .first()
-            .zip(default_source)
-            .map(|(model, source)| (model.row.id.clone(), source));
-        report.aliases = ["default", "opus", "opusplan", "sonnet", "haiku", "fable"]
-            .into_iter()
-            .filter_map(|alias| {
-                let (wire, _, one_m) = models::resolve_alias(alias, &config.env);
-                let mut same = listed
-                    .iter()
-                    .filter(|model| model.external().wire_model == wire);
-                let found = same
-                    .clone()
-                    .find(|model| model.row.id.ends_with(models::ONE_M_SUFFIX) == one_m)
-                    .or_else(|| same.next())?;
-                Some((alias.to_owned(), found.row.id.clone()))
-            })
-            .collect();
-        report.models = listed
-            .iter()
-            .map(|model| ReportedModel {
-                row: model.row.clone(),
-                max_output_tokens: model.traits.max_output,
-                compaction_trigger: model
-                    .row
-                    .context
-                    .as_ref()
-                    .and_then(|context| model.policy(context.default))
-                    .map(|policy| policy.trigger_tokens()),
-            })
-            .collect();
+        let listed = report.list_models(&config, settings, billing, &host);
         if let Some(first) = listed.first() {
             let base =
                 AnthropicSettings::new(first.external().wire_model.clone(), first.traits.clone());
@@ -409,6 +468,158 @@ impl ClaudeReport {
         self.verdict = verdict;
         self.code = Some(reason.code);
         self.guidance = Some(reason.text);
+    }
+
+    /// The hint's sentence after the guidance (CT §3.2).
+    fn hint(&mut self, hint: Option<claude_transport::SessionHint>) {
+        if let (Some(hint), Some(guidance)) = (hint, self.guidance.as_mut()) {
+            guidance.push(' ');
+            guidance.push_str(hint.guidance().text);
+        }
+    }
+
+    /// Fills the endpoint, credential and header labels of a ready
+    /// endpoint; returns its billing.
+    fn endpoint_labels(&mut self, endpoint: &credentials::ClaudeEndpoint) -> Billing {
+        self.kind = endpoint.auth.kind();
+        self.helper = [&endpoint.auth.bearer, &endpoint.auth.api_key]
+            .into_iter()
+            .flatten()
+            .any(|slot| slot.origin.variable == credentials::HELPER_ORIGIN);
+        self.credentials = credential_slots(endpoint);
+        self.headers = endpoint
+            .headers
+            .iter()
+            .map(|header| header.name.clone())
+            .collect();
+        self.endpoint = Some(EndpointLabel {
+            url: endpoint.base_url.as_string(),
+            host: endpoint.base_url.host.clone(),
+            source: endpoint
+                .base_url_origin
+                .map(|origin| (origin.variable.to_owned(), origin.layer_label().to_owned())),
+        });
+        match endpoint.billing {
+            credentials::Billing::Metered => Billing::Metered,
+            credentials::Billing::Unknown => Billing::Unknown,
+        }
+    }
+
+    /// Lists the models, the default and the aliases with `endpoint` as
+    /// their endpoint label.
+    fn list_models(
+        &mut self,
+        config: &ClaudeConfig,
+        settings: &ClaudeProviderSettings,
+        billing: Billing,
+        endpoint: &str,
+    ) -> Vec<ClaudeModel> {
+        let listing = models::fallback_listing(&config.env, &config.settings, &settings.models);
+        let default_source = listing.first().map(|model| source_label(&model.source));
+        let listed: Vec<ClaudeModel> = listing
+            .into_iter()
+            .map(|model| claude_model(config, model, settings, billing, endpoint))
+            .collect();
+        self.default_model = listed
+            .first()
+            .zip(default_source)
+            .map(|(model, source)| (model.row.id.clone(), source));
+        self.aliases = ["default", "opus", "opusplan", "sonnet", "haiku", "fable"]
+            .into_iter()
+            .filter_map(|alias| {
+                let (wire, _, one_m) = models::resolve_alias(alias, &config.env);
+                let mut same = listed
+                    .iter()
+                    .filter(|model| model.external().wire_model == wire);
+                let found = same
+                    .clone()
+                    .find(|model| model.row.id.ends_with(models::ONE_M_SUFFIX) == one_m)
+                    .or_else(|| same.next())?;
+                Some((alias.to_owned(), found.row.id.clone()))
+            })
+            .collect();
+        self.models = listed
+            .iter()
+            .map(|model| ReportedModel {
+                row: model.row.clone(),
+                max_output_tokens: model.traits.max_output,
+                compaction_trigger: model
+                    .row
+                    .context
+                    .as_ref()
+                    .and_then(|context| model.policy(context.default))
+                    .map(|policy| policy.trigger_tokens()),
+            })
+            .collect();
+        listed
+    }
+
+    /// The report once the rule chose the transport for `kind` (CT §3.1):
+    /// ready with the session's models when `claude` is on `PATH`, sending
+    /// nothing itself; a forced usable credential keeps its labels.
+    fn session_route(
+        &mut self,
+        config: ClaudeConfig,
+        settings: &ClaudeProviderSettings,
+        kind: LoginKind,
+        verdict: Verdict,
+    ) {
+        let program = quip_models::wire::claude_session::find_claude(&self.env);
+        let label = self.config_dir.clone().unwrap_or_default();
+        if let Some(session) = self.session.as_mut() {
+            session.program = program.clone();
+            session.notice = claude_session::first_use_notice(kind, &label);
+        }
+        if program.is_none() {
+            self.verdict = ClaudeVerdict::Unsupported;
+            self.code = Some(CLAUDE_CLI_MISSING.code);
+            self.guidance = Some(CLAUDE_CLI_MISSING.text.into());
+            self.config = Some(config);
+            return;
+        }
+        let direct = match &verdict {
+            Verdict::Ready(endpoint) => self.endpoint_labels(endpoint),
+            _ => Billing::Unknown,
+        };
+        let billing = claude_session::billing(kind, direct);
+        self.verdict = ClaudeVerdict::Ready;
+        self.code = None;
+        self.guidance = None;
+        self.billing = Some(billing);
+        self.list_models(&config, settings, billing, claude_session::SESSION_LABEL);
+        if self.models.is_empty() {
+            self.verdict = ClaudeVerdict::Unsupported;
+            self.code = Some("claude.no_models");
+            self.guidance =
+                Some("Claude Code's availableModels allows no model Quip can list.".into());
+        }
+        self.config = Some(config);
+    }
+
+    /// Whether the Claude-session transport serves the login.
+    pub fn session_serves(&self) -> bool {
+        self.session.as_ref().is_some_and(SessionReport::serves)
+    }
+
+    /// `$QUIP_STATE/claude-session`, which the doctor's calibration and
+    /// leftover lines read.
+    pub fn set_session_state(&mut self, state: PathBuf) {
+        self.session_state = Some(state);
+    }
+
+    /// `$QUIP_STATE/claude-session`, when the caller named it.
+    pub fn session_state(&self) -> Option<&Path> {
+        self.session_state.as_deref()
+    }
+
+    /// The configuration it loaded, when there is one.
+    pub(crate) fn config(&self) -> Option<&ClaudeConfig> {
+        self.config.as_ref()
+    }
+
+    /// The environment it resolved with.
+    pub(crate) fn env(&self) -> &EnvView {
+        &self.env
     }
 
     /// What a chat started here sees, as the daemon decides it: `off`, and
@@ -480,6 +691,22 @@ impl ClaudeReport {
                 Some((verdict, reason)) => {
                     let code = reason.code;
                     self.reason(verdict, reason);
+                    // The rule again for the refined kind: with the
+                    // transport off or direct it gives guidance, perhaps
+                    // with a hint (CT §3.2).
+                    let kind = LoginKind::refined(status.login());
+                    let choice = claude_transport::choose(
+                        kind,
+                        &claude_session::policy(&self.settings),
+                        self.user_settings,
+                    );
+                    if let TransportChoice::Guidance { hint } = choice {
+                        self.hint(hint);
+                    }
+                    if let Some(session) = self.session.as_mut() {
+                        session.kind = kind;
+                        session.choice = choice;
+                    }
                     LoginCheck::Refined(code)
                 }
                 None => LoginCheck::Reported(status.label()),

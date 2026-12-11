@@ -92,6 +92,10 @@ pub struct ClaudeSettingsView {
     /// `formatter@market`): a Claude-session step that loads user settings
     /// turns them off (CT §3.4). A wrong type reads as none.
     pub enabled_plugins: Vec<String>,
+    /// Whether the file sets a non-empty `hooks` object. Managed hooks run
+    /// in a Claude-session step whatever its overlay says (CT §5.6), so
+    /// doctor names them; no hook is read.
+    pub hooks: bool,
 }
 
 /// `forceLoginMethod`: Claude Code accepts `claudeai` and `console`.
@@ -341,6 +345,11 @@ impl ClaudeSettings {
             .last()
     }
 
+    /// Whether managed settings define hooks (CT §5.6).
+    pub fn managed_hooks(&self) -> bool {
+        self.managed.as_ref().is_some_and(|layer| layer.view.hooks)
+    }
+
     /// The plugins user settings enable (CT §3.4).
     pub fn enabled_plugins(&self) -> &[String] {
         self.user
@@ -560,6 +569,7 @@ enum RootKey {
     AllowedProviders,
     CleanupPeriodDays,
     EnabledPlugins,
+    Hooks,
     Other,
 }
 
@@ -575,6 +585,7 @@ impl RootKey {
             Self::AllowedProviders => "allowedProviders",
             Self::CleanupPeriodDays => "cleanupPeriodDays",
             Self::EnabledPlugins => "enabledPlugins",
+            Self::Hooks => "hooks",
             Self::Other => "",
         }
     }
@@ -595,6 +606,7 @@ impl<'de> DeserializeSeed<'de> for RootKeySeed {
             "allowedProviders" => RootKey::AllowedProviders,
             "cleanupPeriodDays" => RootKey::CleanupPeriodDays,
             "enabledPlugins" => RootKey::EnabledPlugins,
+            "hooks" => RootKey::Hooks,
             _ => RootKey::Other,
         }))
     }
@@ -744,6 +756,13 @@ impl<'de> Visitor<'de> for RootSeed<'_> {
                             .collect(),
                         _ => Vec::new(),
                     };
+                    true
+                }
+                RootKey::Hooks => {
+                    view.hooks = matches!(
+                        map.next_value::<serde_json::Value>()?,
+                        serde_json::Value::Object(hooks) if !hooks.is_empty()
+                    );
                     true
                 }
                 RootKey::Other => true,

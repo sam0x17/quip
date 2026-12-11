@@ -32,7 +32,8 @@ pub(super) struct Found {
     /// `Claude: ready, Bearer token (ANTHROPIC_AUTH_TOKEN, user settings
     /// env) via llm-gateway.example.com`.
     line: String,
-    /// Why Quip can't use a configuration it found.
+    /// Why Quip can't use a configuration it found, or the Claude-session
+    /// transport's one-time notice.
     guidance: Option<String>,
 }
 
@@ -42,7 +43,8 @@ pub(super) struct Found {
 /// Quip found no credential Claude or Codex would let it use, `claude auth
 /// status --json` or `codex login status`, whose answer narrows the reason
 /// as `quip provider check` narrows it: a claude.ai or ChatGPT login is
-/// named as such rather than as no credential.
+/// named as such rather than as no credential, and a claude.ai login the
+/// Claude-session transport serves is ready through it.
 pub(super) fn survey(env: &EnvView, cwd: &Path, saved: &ProvidersSettings) -> [Found; 2] {
     let mut auto = saved.clone();
     auto.claude.enabled = ProviderEnabled::Auto;
@@ -57,6 +59,20 @@ pub(super) fn survey(env: &EnvView, cwd: &Path, saved: &ProvidersSettings) -> [F
         codex.check_login(&spawner);
     }
     let claude = match (claude.verdict, &claude.endpoint) {
+        // A login only Claude Code can use, through the Claude-session
+        // transport (CT §3.1), with the one-time notice's text, so the
+        // terms consideration comes before the question.
+        (ClaudeVerdict::Ready, _) if claude.session_serves() => {
+            let session = claude.session.as_ref();
+            Found {
+                provider: ExternalProviderId::Claude,
+                line: format!(
+                    "Claude: ready, {} via Claude session",
+                    session.map_or("", |session| session.kind.label())
+                ),
+                guidance: session.and_then(|session| session.notice.clone()),
+            }
+        }
         (ClaudeVerdict::Ready, Some(endpoint)) => Found {
             provider: ExternalProviderId::Claude,
             line: format!(
@@ -414,7 +430,7 @@ mod tests {
     }
 
     #[test]
-    fn subscription_logins_are_named_rather_than_reported_as_no_credential() {
+    fn a_subscription_login_is_ready_through_the_claude_session_or_named_when_it_is_off() {
         let home = Home::new();
         let codex_home = home.home.join(".codex");
         fs::create_dir_all(&codex_home).unwrap();
@@ -425,11 +441,17 @@ mod tests {
             .map(|(name, value)| (*name, value.as_str()))
             .collect();
         let found = survey(&home.env(&env), &home.state, &ProvidersSettings::default());
-        assert_eq!(found[0].line, "Claude: can't be used (claude.subscription)");
+        // The Claude-session transport serves a claude.ai login by default,
+        // and setup shows its one-time notice before the question.
+        assert_eq!(
+            found[0].line,
+            "Claude: ready, Claude subscription via Claude session"
+        );
         assert!(
-            found[0].guidance.as_deref().is_some_and(
-                |text| text.starts_with("Claude Code is signed in with a Claude subscription")
-            ),
+            found[0].guidance.as_deref().is_some_and(|text| {
+                text.starts_with("Quip is using your Claude Code login (Claude subscription, ")
+                    && text.contains("[providers.claude.session] enabled = \"off\"")
+            }),
             "{found:?}"
         );
         // A ChatGPT login goes through the Codex pipe, which waits on
@@ -451,6 +473,19 @@ mod tests {
             .filter(|line| line.ends_with("auth status --json") || line.ends_with("login status"))
             .collect();
         assert_eq!(explicit.len(), 2, "{log}");
+
+        // With the transport off, the login is named with the kill switch.
+        let mut off = ProvidersSettings::default();
+        off.claude.session.enabled = quip_runtime::providers::ClaudeSessionEnabled::Off;
+        let found = survey(&home.env(&env), &home.state, &off);
+        assert_eq!(found[0].line, "Claude: can't be used (claude.subscription)");
+        assert!(
+            found[0].guidance.as_deref().is_some_and(|text| {
+                text.starts_with("Claude Code is signed in with a Claude subscription")
+                    && text.contains("The Claude-session transport, which can use your Claude Code login, is off")
+            }),
+            "{found:?}"
+        );
     }
 
     #[test]

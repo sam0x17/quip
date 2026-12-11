@@ -78,7 +78,7 @@ pub(crate) fn first_use_notice(kind: LoginKind, config_label: &str) -> Option<St
 
 /// The billing a session model shows: a plan's usage for the subscription
 /// kinds, the key owner's metered usage for the API-key kinds.
-fn billing(kind: LoginKind, direct: Billing) -> Billing {
+pub(crate) fn billing(kind: LoginKind, direct: Billing) -> Billing {
     match kind {
         LoginKind::Subscription | LoginKind::SetupToken => Billing::Unknown,
         LoginKind::KeychainKey | LoginKind::HelperNotYet | LoginKind::ProfileNotYet => {

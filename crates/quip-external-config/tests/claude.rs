@@ -225,8 +225,8 @@ fn layers_are_applied_or_dropped_as_claude_code_does() {
 
 /// What a Claude-session step's overlay keeps from the user's settings (CT
 /// §3.4, §14.3): the effective `cleanupPeriodDays`, managed first, and the
-/// plugins user settings enable; wrong types read as unset, never as an
-/// error.
+/// plugins user settings enable; and whether managed settings define hooks
+/// (CT §5.6). Wrong types read as unset, never as an error.
 #[test]
 fn the_cleanup_period_and_enabled_plugins_are_read_for_the_session_overlay() {
     let tree = Tree::new();
@@ -234,8 +234,12 @@ fn the_cleanup_period_and_enabled_plugins_are_read_for_the_session_overlay() {
         USER,
         r#"{"cleanupPeriodDays":365,"enabledPlugins":{"formatter@market":true,"linter@market":false,"odd":"yes"}}"#,
     )
-    .file(MANAGED, r#"{"cleanupPeriodDays":90,"enabledPlugins":{"managed@market":true}}"#);
+    .file(
+        MANAGED,
+        r#"{"cleanupPeriodDays":90,"enabledPlugins":{"managed@market":true},"hooks":{"Stop":[]}}"#,
+    );
     let (_, settings) = load(&tree, &[]);
+    assert!(settings.managed_hooks());
     assert_eq!(settings.cleanup_period_days(), Some(90));
     assert_eq!(settings.enabled_plugins(), ["formatter@market".to_owned()]);
     assert!(settings.errors.is_empty(), "{:?}", settings.errors);
@@ -246,6 +250,7 @@ fn the_cleanup_period_and_enabled_plugins_are_read_for_the_session_overlay() {
         r#"{"cleanupPeriodDays":"soon","enabledPlugins":["formatter@market"]}"#,
     );
     let (_, settings) = load(&tree, &[]);
+    assert!(!settings.managed_hooks());
     assert_eq!(settings.cleanup_period_days(), None);
     assert!(settings.enabled_plugins().is_empty());
     assert!(settings.errors.is_empty(), "{:?}", settings.errors);

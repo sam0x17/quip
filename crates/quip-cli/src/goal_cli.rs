@@ -203,7 +203,23 @@ fn goal_notice(state: &ChatModelState) -> Option<String> {
         .models
         .iter()
         .find(|model| model.id == state.display.model)?;
-    match model.external.as_ref()?.billing {
+    let external = model.external.as_ref()?;
+    // A Claude subscription on the Claude-session transport draws on the
+    // plan's usage limits, not metered usage (CT §13, §16).
+    let subscription = state.providers.iter().any(|status| {
+        status.provider_id == external.provider_id
+            && status.transport.as_ref().is_some_and(|transport| {
+                transport.transport == "claude-session"
+                    && matches!(transport.kind.as_str(), "subscription" | "setup_token")
+            })
+    });
+    match external.billing {
+        _ if subscription => Some(format!(
+            "Goal runs on {} {} through the Claude-session transport (your Claude plan's usage \
+             limits)",
+            model.provider,
+            model.label()
+        )),
         Billing::Metered | Billing::Unknown => Some(format!(
             "Goal runs on {} {} (metered API usage)",
             model.provider,
@@ -284,6 +300,30 @@ mod notice_tests {
             );
         }
         assert_eq!(goal_notice(&state(claude(Billing::Free))), None);
+        // On the Claude-session transport a subscription's plan limits are
+        // named instead.
+        let mut session = state(claude(Billing::Unknown));
+        session.providers = vec![quip_types::ProviderStatus {
+            provider_id: quip_types::ExternalProviderId::Claude,
+            state: quip_types::ProviderState::Ready,
+            code: String::new(),
+            guidance: String::new(),
+            credentials: Vec::new(),
+            endpoint: "Claude session".into(),
+            transport: Some(quip_types::ProviderTransport {
+                transport: "claude-session".into(),
+                kind: "subscription".into(),
+                login: "Claude subscription".into(),
+                plan_usage: None,
+            }),
+        }];
+        assert_eq!(
+            goal_notice(&session).as_deref(),
+            Some(
+                "Goal runs on Claude claude-opus-5-5 through the Claude-session transport (your \
+                 Claude plan's usage limits)"
+            )
+        );
         let local = ChatModel {
             id: "qwen4".into(),
             ..ChatModel::default()

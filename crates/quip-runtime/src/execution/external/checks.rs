@@ -9,9 +9,12 @@
 //! explicit queries, and only from these explicit actions (EP §4.1.4).
 
 use super::codex_report::{CodexLoginCheck, CodexReport, CodexVerdict};
-use super::report::{ClaudeReport, ClaudeVerdict, LoginCheck};
+use super::report::{ClaudeReport, ClaudeVerdict, LoginCheck, SessionReport};
 use super::{ChatEnvironment, LoginAnswer};
 use crate::settings::ProvidersSettings;
+use quip_external_config::claude::transport::{
+    SessionHint, SessionProfile, SettingSources, TransportChoice as ClaudeChoice,
+};
 use quip_external_config::codex::transport::{PipeHint, TransportChoice};
 use quip_external_config::{ProcessSpawner, Spawner};
 use quip_models::wire::anthropic::Reachability;
@@ -139,7 +142,39 @@ pub async fn claude_checks(
         "providers.claude.credential"
     };
     let ready = report.verdict == ClaudeVerdict::Ready;
+    let session = report.session.clone().filter(SessionReport::serves);
     match (&report.endpoint, ready) {
+        (_, true)
+            if session
+                .as_ref()
+                .is_some_and(|session| session.kind.on_by_default()) =>
+        {
+            push(
+                credential_name,
+                Level::Ok,
+                format!(
+                    "Claude Code's own login ({}) -> Claude session",
+                    session.as_ref().map_or("", |session| session.kind.label())
+                ),
+            )
+        }
+        (Some(endpoint), true) if session.is_some() => push(
+            credential_name,
+            Level::Ok,
+            format!(
+                "{} -> Claude session (forced), as Claude Code sends it to {}",
+                credential_label(&report.credentials),
+                endpoint.host
+            ),
+        ),
+        (_, true) if session.is_some() => push(
+            credential_name,
+            Level::Ok,
+            format!(
+                "Claude Code's own login ({}) -> Claude session",
+                session.as_ref().map_or("", |session| session.kind.label())
+            ),
+        ),
         (Some(endpoint), true) => push(
             credential_name,
             Level::Ok,
@@ -175,11 +210,21 @@ pub async fn claude_checks(
                  {profile}"
             ),
         )),
+        LoginCheck::Session(label) => Some((
+            Level::Ok,
+            format!(
+                "claude auth status reports {label}; Quip uses this login through the \
+                 Claude-session transport"
+            ),
+        )),
         LoginCheck::NoCli => None,
         LoginCheck::Failed(text) => Some((Level::Notice, text)),
     };
     if let Some((level, detail)) = login_line {
         push("providers.claude.login", level, detail);
+    }
+    for (name, level, detail) in session_lines(report, cli.as_ref(), mode) {
+        push(name, level, detail);
     }
     let mut outcome = if ready {
         Outcome::Ok
@@ -243,6 +288,164 @@ pub async fn claude_checks(
         push(name, Level::Notice, notice.text.clone());
     }
     (checks, outcome)
+}
+
+/// The Claude-session transport's lines (CT §3, §12, §14): the transport,
+/// then while it serves the login the calibration record of the binary,
+/// an untested or blocked version, managed hooks, leftovers of an ended
+/// daemon, and in doctor the one-time notice again.
+fn session_lines(
+    report: &ClaudeReport,
+    cli: Option<&super::report::ClaudeCli>,
+    mode: Mode,
+) -> Vec<(&'static str, Level, String)> {
+    use quip_models::wire::claude_session as wire;
+    let mut lines = Vec::new();
+    let Some(session) = &report.session else {
+        return lines;
+    };
+    match session.choice {
+        ClaudeChoice::Session(plan) if session.program.is_some() => lines.push((
+            "providers.claude.transport",
+            Level::Ok,
+            format!(
+                "Claude session: one `claude -p` per model request with Quip's prompt and \
+                 tools; {}",
+                session_profile(plan.profile, plan.setting_sources)
+            ),
+        )),
+        ClaudeChoice::Guidance { hint: Some(hint) } if mode == Mode::Check => lines.push((
+            "providers.claude.transport",
+            Level::Notice,
+            match hint {
+                SessionHint::Available => "the Claude-session transport could use this login; \
+                     [providers.claude.session] enabled = \"on\" turns it on for it"
+                    .into(),
+                SessionHint::Off => "the Claude-session transport is off \
+                     ([providers.claude.session] enabled = \"off\")"
+                    .into(),
+            },
+        )),
+        _ => {}
+    }
+    let Some(program) = session.program.as_ref().filter(|_| session.serves()) else {
+        return lines;
+    };
+    let version = cli.and_then(|cli| cli.version.clone());
+    if let Some(version) = &version {
+        if wire::too_old(version) {
+            lines.push((
+                "providers.claude.session_version",
+                Level::Failed,
+                format!(
+                    "Claude Code {version} is older than {}, the oldest the Claude-session \
+                     transport runs on ({})",
+                    wire::MIN_CLAUDE_SESSION,
+                    wire::VERSION_BLOCKED
+                ),
+            ));
+        } else if !wire::tested(version) {
+            lines.push((
+                "providers.claude.session_version",
+                Level::Notice,
+                format!(
+                    "Claude Code {version} isn't tested with the Claude-session transport \
+                     (tested: {}); it is calibrated once and every request is audited",
+                    wire::TESTED_CLAUDE_SESSION.join(", ")
+                ),
+            ));
+        }
+    }
+    if let Some(state) = report.session_state() {
+        let record = wire::BinaryIdentity::of(program).ok().and_then(|identity| {
+            wire::CalibrationStore::new(state).load(&identity.hash, env!("CARGO_PKG_VERSION"))
+        });
+        match record {
+            Some(record) if record.passed => lines.push((
+                "providers.claude.calibration",
+                Level::Ok,
+                format!(
+                    "calibrated for Claude Code {} ({} model setting(s))",
+                    record.version,
+                    record.models.len()
+                ),
+            )),
+            Some(record) => lines.push((
+                "providers.claude.calibration",
+                Level::Failed,
+                format!(
+                    "calibration of Claude Code {} failed, so its requests are blocked ({}); \
+                     a new Claude Code calibrates again",
+                    record.version,
+                    wire::CALIBRATION_FAILED
+                ),
+            )),
+            None => lines.push((
+                "providers.claude.calibration",
+                Level::Notice,
+                "not calibrated yet: the first request calibrates this binary against a \
+                 loopback server, with no tokens"
+                    .into(),
+            )),
+        }
+        if wire::has_leftovers(state) {
+            lines.push((
+                "providers.claude.leftovers",
+                Level::Notice,
+                "an ended Quip daemon left `claude -p` steps; the next daemon start removes them"
+                    .into(),
+            ));
+        }
+    }
+    if report
+        .config()
+        .is_some_and(|config| config.settings.managed_hooks())
+    {
+        lines.push((
+            "providers.claude.hooks",
+            Level::Notice,
+            "managed settings define hooks, which Claude Code runs in every claude-session \
+             step: Quip turns off only the hooks it can"
+                .into(),
+        ));
+    }
+    if mode == Mode::Doctor
+        && let Some(notice) = &session.notice
+    {
+        lines.push((
+            "providers.claude.session_notice",
+            Level::Notice,
+            notice.clone(),
+        ));
+    }
+    lines
+}
+
+/// The Claude-session transport's lines for `quip provider session claude`
+/// (CT §3, §12, §14), as doctor gives them, with the one-time notice.
+pub fn claude_session_lines(report: &ClaudeReport, spawner: &dyn Spawner) -> Vec<ProviderCheck> {
+    let cli = report.cli(spawner);
+    session_lines(report, cli.as_ref(), Mode::Doctor)
+        .into_iter()
+        .map(|(name, level, detail)| ProviderCheck {
+            name,
+            level,
+            detail,
+        })
+        .collect()
+}
+
+/// The session's profile and setting sources, as the lines name them.
+pub fn session_profile(profile: SessionProfile, sources: SettingSources) -> &'static str {
+    match (profile, sources) {
+        (SessionProfile::UserConfig, SettingSources::None) => {
+            "your Claude Code config dir, no setting sources"
+        }
+        (SessionProfile::UserConfig, SettingSources::User) => {
+            "your Claude Code config dir, user settings with hooks and plugins off"
+        }
+        (SessionProfile::Isolated, _) => "a config dir of Quip's own, no setting sources",
+    }
 }
 
 /// The Codex checks of EP §8.2, in order: `cli`, `version`, `credential`
@@ -600,6 +803,17 @@ impl ClaudeReport {
                 format!("{}  ({source})", endpoint.url),
             );
         }
+        let session = self.session.as_ref().filter(|session| session.serves());
+        if let Some(session) = session.filter(|_| self.credentials.is_empty()) {
+            field(
+                &mut fields,
+                "credential",
+                format!(
+                    "Claude Code's own login  ({}, through the Claude-session transport)",
+                    session.kind.label()
+                ),
+            );
+        }
         for (index, slot) in self.credentials.iter().enumerate() {
             let name = if index == 0 { "credential" } else { "" };
             field(
@@ -607,6 +821,41 @@ impl ClaudeReport {
                 name,
                 format!("{}  ({}, {})", slot.kind(), slot.source, slot.layer),
             );
+        }
+        if let Some(session) = &self.session {
+            let transport = match session.choice {
+                ClaudeChoice::Session(plan) if session.program.is_some() => Some(format!(
+                    "Claude session  ({})",
+                    session_profile(plan.profile, plan.setting_sources)
+                )),
+                ClaudeChoice::Guidance {
+                    hint: Some(SessionHint::Off),
+                } => Some(
+                    "none  (the Claude-session transport is off: [providers.claude.session] \
+                     enabled = \"off\")"
+                        .into(),
+                ),
+                ClaudeChoice::Guidance {
+                    hint: Some(SessionHint::Available),
+                } => Some(
+                    "none  (the Claude-session transport could use this login: \
+                     [providers.claude.session] enabled = \"on\")"
+                        .into(),
+                ),
+                _ => None,
+            };
+            if let Some(transport) = transport {
+                field(&mut fields, "transport", transport);
+            }
+            if let Some(program) = session.program.as_ref().filter(|_| session.serves()) {
+                field(
+                    &mut fields,
+                    "claude",
+                    quip_external_config::label(program, self.env())
+                        .as_str()
+                        .to_owned(),
+                );
+            }
         }
         if !self.headers.is_empty() {
             field(
@@ -628,7 +877,13 @@ impl ClaudeReport {
             );
         }
         if let Some(billing) = self.billing {
-            field(&mut fields, "billing", claude_billing_label(billing));
+            let label = match session {
+                Some(session) if session.kind.on_by_default() => {
+                    "your Claude plan's usage limits (Claude session)"
+                }
+                _ => claude_billing_label(billing),
+            };
+            field(&mut fields, "billing", label);
         }
         fields
     }
@@ -774,6 +1029,9 @@ pub(crate) async fn recheck(
                 ExternalProviderId::Claude => {
                     let mut report =
                         ClaudeReport::resolve_sharing(env, &cwd, &settings, &spawner, commands);
+                    if let Some(state) = shared.sessions.root() {
+                        report.set_session_state(state.to_owned());
+                    }
                     let (checks, _) = claude_checks(&mut report, &spawner, Mode::Check).await;
                     let login = LoginAnswer::Claude(report.login().cloned());
                     (report.provenance(), checks, Some(login))
