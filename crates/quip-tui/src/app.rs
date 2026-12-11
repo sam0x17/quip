@@ -381,6 +381,10 @@ struct App {
     mcp: mcp::Manager,
     /// The `/reload` waiting for the daemon and the terminal's own files.
     reload: Option<reload::Reload>,
+    /// The saved Show thinking choice last applied, at startup or by a
+    /// `/settings` save. Ctrl+T, which Pi saves, changes only `thinking`, so
+    /// `/reload` applies the saved choice only when the file changed it.
+    saved_hide_thinking: Option<bool>,
     models: models::Controls,
     tree: Option<tree::Picker>,
     compaction: Option<compaction::State>,
@@ -463,6 +467,7 @@ impl Default for App {
             settings: None,
             mcp: mcp::Manager::default(),
             reload: None,
+            saved_hide_thinking: None,
             models: models::Controls::default(),
             tree: None,
             compaction: None,
@@ -543,6 +548,7 @@ impl App {
     }
 
     fn apply_appearance(&mut self, appearance: quip_types::Appearance) {
+        self.saved_hide_thinking = Some(appearance.hide_thinking);
         self.thinking = !appearance.hide_thinking;
         self.tools = appearance.expand_tool_output;
         self.transcript.set_visibility(self.thinking, self.tools);

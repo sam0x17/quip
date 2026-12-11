@@ -9,7 +9,10 @@ use crate::{
 };
 use crossterm::event::{Event, KeyCode, KeyModifiers};
 use quip_types::{PromptTemplateInfo, ResourceInventory, RunState, TokenUsage, TurnPreview};
-use std::time::Duration;
+use std::{
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
+};
 
 const REASON: &str = "MCP servers were not restarted because a turn is running. Run /reload again after it finishes.";
 
@@ -25,15 +28,16 @@ fn screen(app: &mut App) -> Vec<String> {
     text(&app.inline_document(100, 40))
 }
 
-/// A settings host whose saved appearance hides thinking.
-struct Host;
+/// A settings host whose saved appearance hides thinking while its flag is
+/// set.
+struct Host(Arc<AtomicBool>);
 
 impl Source for Host {
     fn open(&self, _paths: &RuntimePaths) -> Result<Snapshot, String> {
         Ok(Snapshot {
             draft: Draft {
                 appearance: Appearance {
-                    hide_thinking: true,
+                    hide_thinking: self.0.load(Ordering::SeqCst),
                     expand_tool_output: false,
                 },
                 ..Draft::default()
@@ -62,12 +66,19 @@ impl Session for Saves {
     }
 }
 
+/// An attached chat whose saved appearance hides thinking.
 fn hosted() -> (App, tempfile::TempDir) {
+    hosted_by(Arc::new(AtomicBool::new(true)))
+}
+
+/// An attached chat whose saved appearance hides thinking while `hide` is
+/// set.
+fn hosted_by(hide: Arc<AtomicBool>) -> (App, tempfile::TempDir) {
     let root = tempfile::tempdir().unwrap();
     let mut app = attached();
     app.paths =
         Some(RuntimePaths::new(root.path().join("state"), root.path().join("config")).unwrap());
-    app.settings_source = Some(Arc::new(Host) as Arc<dyn Source>);
+    app.settings_source = Some(Arc::new(Host(hide)) as Arc<dyn Source>);
     (app, root)
 }
 
@@ -329,6 +340,55 @@ async fn a_reload_applies_in_pis_order_once_both_halves_arrive_and_keeps_ctrl_o(
     // connect again for the attention report.
     assert!(matches!(rx.try_recv(), Ok(Action::ReadChatModels(session_id)) if session_id == id));
     assert!(matches!(rx.try_recv(), Ok(Action::McpReloaded(session_id)) if session_id == id));
+    assert!(rx.try_recv().is_err());
+}
+
+/// Runs a reload that the daemon answers with an empty inventory, and
+/// takes the requests sent after it.
+async fn reload_succeeds(
+    app: &mut App,
+    tx: &mpsc::Sender<Action>,
+    rx: &mut mpsc::Receiver<Action>,
+) {
+    let id = app.session.as_ref().unwrap().id;
+    assert!(!enter(app, "/reload", tx));
+    assert!(matches!(rx.try_recv(), Ok(Action::Reload(session_id)) if session_id == id));
+    app.update(Update::Reloaded {
+        session_id: id,
+        result: reloaded(ResourceInventory::default(), McpReload::Restarted),
+    });
+    finished(app, tx).await;
+    assert!(matches!(rx.try_recv(), Ok(Action::ReadChatModels(_))));
+    assert!(matches!(rx.try_recv(), Ok(Action::McpReloaded(_))));
+}
+
+#[tokio::test]
+async fn a_reload_keeps_a_ctrl_t_choice_unless_the_saved_choice_changed() {
+    let hide = Arc::new(AtomicBool::new(false));
+    let (mut app, _root) = hosted_by(Arc::clone(&hide));
+    let (tx, mut rx) = mpsc::channel(4);
+    // Startup applied the saved appearance, which shows thinking.
+    app.apply_appearance(Appearance {
+        hide_thinking: false,
+        expand_tool_output: false,
+    });
+    let ctrl_t = key(KeyCode::Char('t'), KeyModifiers::CONTROL);
+    app.key(ctrl_t, &tx);
+    assert!(!app.thinking);
+    // Pi's Ctrl+T saves the choice, so its reload reads it back.
+    reload_succeeds(&mut app, &tx, &mut rx).await;
+    assert!(!app.thinking);
+    app.key(ctrl_t, &tx);
+    assert!(app.thinking);
+    reload_succeeds(&mut app, &tx, &mut rx).await;
+    assert!(app.thinking);
+    // A change to the saved choice since applies.
+    hide.store(true, Ordering::SeqCst);
+    reload_succeeds(&mut app, &tx, &mut rx).await;
+    assert!(!app.thinking);
+    app.key(ctrl_t, &tx);
+    reload_succeeds(&mut app, &tx, &mut rx).await;
+    assert!(app.thinking);
     assert!(rx.try_recv().is_err());
 }
 

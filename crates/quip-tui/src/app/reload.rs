@@ -222,9 +222,14 @@ impl App {
         };
         // Pi rebuilds the chat from its session, which drops earlier status,
         // warning and error lines, and reads `hideThinkingBlock` again; the
-        // Ctrl+O state stays.
+        // Ctrl+O state stays. Pi's Ctrl+T saves its choice, so Pi reads that
+        // choice back; this terminal's Ctrl+T does not save, so its choice
+        // stays unless the saved one changed since it was last applied.
         self.transcript.clear_notices();
-        if let Some(appearance) = client.appearance {
+        if let Some(appearance) = client.appearance
+            && self.saved_hide_thinking != Some(appearance.hide_thinking)
+        {
+            self.saved_hide_thinking = Some(appearance.hide_thinking);
             self.thinking = !appearance.hide_thinking;
             self.transcript.set_visibility(self.thinking, self.tools);
         }
