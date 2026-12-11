@@ -199,24 +199,30 @@ fn names(review: &serde_json::Value, list: &str) -> Vec<String> {
 #[test]
 fn default_tools_map_to_tools_default_only_when_they_leave_out_a_built_in_tool() {
     let strings = |names: &[&str]| -> Vec<String> { names.iter().map(|n| (*n).into()).collect() };
-    let (default, review) = default_tools_review(
-        r#"{"defaultTools":["ls","find","grep","write","edit","bash","read","ext_tool"]}"#,
-    );
-    assert_eq!(default, None);
-    assert!(names(&review, "mapped_fields").contains(&"pi.defaultTools".to_owned()));
-    assert_eq!(
-        names(&review, "unmapped_fields"),
-        ["pi.defaultTools.ext_tool"]
-    );
+    for list in [
+        r#"["ls","find","grep","write","edit","bash","read","ext_tool"]"#,
+        r#"["+ext_tool","-bash","+bash"]"#,
+    ] {
+        let (default, review) = default_tools_review(&format!(r#"{{"defaultTools":{list}}}"#));
+        assert_eq!(default, None, "{list}");
+        assert!(names(&review, "mapped_fields").contains(&"pi.defaultTools".to_owned()));
+        assert_eq!(
+            names(&review, "unmapped_fields"),
+            ["pi.defaultTools.ext_tool"]
+        );
+    }
 
     for (list, expected) in [
         (
             r#"["read","bash","edit","write"]"#,
             &["read", "bash", "edit", "write"][..],
         ),
+        // Only modifiers: kept as they are, so built-in tools a later Quip
+        // adds stay on, without those of other tools.
+        (r#"["-bash"]"#, &["-bash"]),
         (
-            r#"["-bash"]"#,
-            &["read", "edit", "write", "grep", "find", "ls"],
+            r#"["+ext_tool","-bash","-","+read","-grep"]"#,
+            &["-bash", "+read", "-grep"],
         ),
         (r#"["ext_tool","+read"]"#, &["read"]),
         (r#"["grep","grep","+read"]"#, &["grep", "read"]),

@@ -364,9 +364,11 @@ fn pi_default_tools(value: &serde_json::Value, unmapped: &mut Vec<String>) -> Op
 }
 
 /// The `tools.default` that keeps the built-in tools a `defaultTools`
-/// list enables, resolved as that list resolves, or `None` when it enables
-/// all of them. Other names in it are agent, MCP or extension tools, which
-/// Quip enables whatever `tools.default` says.
+/// list enables, or `None` when it enables all of them. A list of only
+/// `+name` and `-name` entries keeps those that name a built-in tool, as
+/// they are, so built-in tools a later Quip adds stay on; any other list
+/// becomes the built-in tools it resolves to. Other names in it are agent,
+/// MCP or extension tools, which Quip enables whatever `tools.default` says.
 fn built_in_default(entries: Vec<String>) -> Option<Vec<String>> {
     let settings = ToolSettings {
         default: Some(entries),
@@ -378,7 +380,31 @@ fn built_in_default(entries: Vec<String>) -> Option<Vec<String>> {
             built_in.push(name);
         }
     }
-    (built_in.len() < BUILTIN_TOOL_NAMES.len()).then_some(built_in)
+    if built_in.len() == BUILTIN_TOOL_NAMES.len() {
+        return None;
+    }
+    let entries = settings.default.unwrap_or_default();
+    if !entries.is_empty()
+        && entries
+            .iter()
+            .all(|entry| entry.starts_with('+') || entry.starts_with('-'))
+    {
+        // Modifiers of other names add or remove no built-in tool, so the
+        // rest resolve to the same built-in tools.
+        let modifiers = ToolSettings {
+            default: Some(
+                entries
+                    .into_iter()
+                    .filter(|entry| BUILTIN_TOOL_NAMES.contains(&&entry[1..]))
+                    .collect(),
+            ),
+            exclude: Vec::new(),
+        };
+        if modifiers.validate().is_ok() {
+            return modifiers.default;
+        }
+    }
+    Some(built_in)
 }
 
 fn report_name(section: &str, name: &str) -> String {
