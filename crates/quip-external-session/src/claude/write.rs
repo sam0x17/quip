@@ -310,6 +310,10 @@ pub enum WriteError {
     EmptyText { entry: usize, block: usize },
     /// An image with no data.
     EmptyImage { entry: usize, block: usize },
+    /// A thinking block with an empty signature, or redacted thinking with
+    /// no data. The API can't verify it, and on that error Claude Code
+    /// strips every thinking block and sends the request again unseen.
+    UnsignedThinking { entry: usize, block: usize },
     /// An id that does not match `^[A-Za-z0-9_-]{1,128}$`.
     BadId { entry: usize, block: usize },
     /// A tool call id used twice in the session.
@@ -376,6 +380,10 @@ impl fmt::Display for WriteError {
             Self::EmptyImage { entry, block } => {
                 write!(f, "entry {entry}, block {block}: empty image data")
             }
+            Self::UnsignedThinking { entry, block } => write!(
+                f,
+                "entry {entry}, block {block}: thinking needs its signature, redacted thinking its data"
+            ),
             Self::BadId { entry, block } => write!(
                 f,
                 "entry {entry}, block {block}: an id must be 1 to 128 letters, digits, '_' or '-'"
@@ -727,8 +735,16 @@ fn validate(header: &SessionHeader, entries: &[Entry]) -> Result<(), WriteError>
                                 return Err(WriteError::EmptyText { entry, block });
                             }
                         }
-                        AssistantBlock::Thinking { .. }
-                        | AssistantBlock::RedactedThinking { .. } => {}
+                        AssistantBlock::Thinking { signature, .. } => {
+                            if signature.is_empty() {
+                                return Err(WriteError::UnsignedThinking { entry, block });
+                            }
+                        }
+                        AssistantBlock::RedactedThinking { data } => {
+                            if data.is_empty() {
+                                return Err(WriteError::UnsignedThinking { entry, block });
+                            }
+                        }
                         AssistantBlock::ToolUse { id, name, input } => {
                             if !is_valid_id(id) {
                                 return Err(WriteError::BadId { entry, block });

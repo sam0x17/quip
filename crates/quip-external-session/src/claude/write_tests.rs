@@ -1104,6 +1104,35 @@ fn an_assistant_entry_holding_only_thinking_is_refused() {
     }
 }
 
+/// The API can't verify thinking without its signature or redacted
+/// thinking without its data, and on that error Claude Code strips all
+/// thinking and sends the request again unseen.
+#[test]
+fn thinking_without_its_signature_or_data_is_refused() {
+    const SECRET: &str = "SENTINEL-CONTENT-7f3a";
+    let unsigned = || AssistantBlock::Thinking {
+        thinking: SECRET.into(),
+        signature: String::new(),
+    };
+    let signed = || AssistantBlock::Thinking {
+        thinking: SECRET.into(),
+        signature: "c2lnbmF0dXJl".into(),
+    };
+    let redacted = |data: &str| AssistantBlock::RedactedThinking { data: data.into() };
+    let cases = [
+        (vec![unsigned(), text("x")], 0),
+        (vec![signed(), redacted(""), text("x")], 1),
+        (vec![redacted("cmVkYWN0ZWQ="), unsigned(), text("x")], 1),
+        // Before the entry is found to hold only thinking.
+        (vec![unsigned()], 0),
+    ];
+    for (content, block) in cases {
+        let error = render(&header(), &[user("a"), assistant(content)]).unwrap_err();
+        assert_eq!(error, WriteError::UnsignedThinking { entry: 1, block });
+        assert!(!error.to_string().contains(SECRET), "{error}");
+    }
+}
+
 fn random_session(rng: &mut Rng, case: u64) -> Vec<Entry> {
     let mut entries = Vec::new();
     if rng.chance(30) {
