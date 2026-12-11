@@ -186,7 +186,7 @@ jobs:
           # command itself reaches only pirateface.co and the public swarm.
           output = subprocess.check_output([
               "cargo", "tree", "-p", "quip-cli", "--edges", "normal", "--prefix", "none",
-              "--format", "{p} features=[{f}]", "--locked",
+              "--format", "{p} features=[{f}]", "--locked", "--color", "never",
           ], text=True)
           rows = [row for row in output.splitlines() if row.split()[0] == "quip-models"]
           assert rows, "quip-cli: missing dependency quip-models"
