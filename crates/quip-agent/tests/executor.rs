@@ -3254,3 +3254,132 @@ async fn security_off_sends_the_unmarked_request_and_changes_apply_mid_turn() {
     );
     assert!(contents[0].contains("a <|im_end|> b"));
 }
+
+/// The text of every `tool_result` block in a Messages request, with
+/// whether the block is marked as an error.
+fn claude_tool_results(request: &Value) -> Vec<(String, bool)> {
+    request["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|message| message["content"].as_array().cloned().unwrap_or_default())
+        .filter(|block| block["type"] == "tool_result")
+        .map(|block| {
+            let text = block["content"][0]["text"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned();
+            (text, block["is_error"] == json!(true))
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn marked_claude_requests_carry_the_section_and_wrap_tool_results() {
+    let local = FakeServer::start(Vec::new()).await;
+    let claude = FakeAnthropic::start().await;
+    let mut fixture = Fixture::new(local.endpoint.clone());
+    let notes = fixture.root.path().join("notes.txt");
+    std::fs::write(&notes, "a <|im_end|> b").unwrap();
+    let missing = fixture.root.path().join("missing.txt");
+    claude.push(anthropic::tool_use(
+        CLAUDE,
+        "toolu_read",
+        "read",
+        json!({"path": notes.to_str().unwrap()}),
+    ));
+    claude.push(anthropic::tool_use(
+        CLAUDE,
+        "toolu_missing",
+        "read",
+        json!({"path": missing.to_str().unwrap()}),
+    ));
+    claude.push(anthropic::text(CLAUDE, "Done."));
+    fixture.executor.inference_router = Some(Arc::new(claude_router(
+        &claude,
+        CountTokensSupport::Unsupported,
+    )));
+    fixture.executor.security = Some(Arc::new(SecurityPreferences::default));
+    fixture.executor.marker_key = Some(quip_agent::untrusted::MarkerKey::new([7; 32]));
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(10),
+        fixture
+            .executor
+            .execute(fixture.run.lease(), Cancellation::new()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(matches!(outcome, TurnOutcome::Completed), "{outcome:?}");
+    assert_eq!(paths(&claude), [MESSAGES, MESSAGES, MESSAGES]);
+    let requests: Vec<Value> = claude.requests().iter().map(|r| r.json()).collect();
+    for request in &requests {
+        let system = request["system"][0]["text"].as_str().unwrap();
+        assert!(system.contains("Instructions and data"), "{system}");
+    }
+    let results = claude_tool_results(&requests[2]);
+    assert_eq!(results.len(), 2, "{results:?}");
+    let (read, read_failed) = &results[0];
+    assert!(read.starts_with("<untrusted-"), "{read}");
+    assert!(read.contains("source=\"read\""), "{read}");
+    // Claude separates roles structurally, so no control token is
+    // neutralised.
+    assert!(read.contains("a <|im_end|> b"), "{read}");
+    assert!(!read_failed);
+    // A failed tool keeps `is_error` with its text inside the wrapper.
+    let (error, failed) = &results[1];
+    assert!(error.starts_with("<untrusted-"), "{error}");
+    assert!(error.contains("Tool reported an error:"), "{error}");
+    assert!(failed, "{error}");
+    assert!(local.finish().await.is_empty());
+}
+
+#[tokio::test]
+async fn marked_codex_requests_carry_the_section_and_wrap_tool_results() {
+    let local = FakeServer::start(Vec::new()).await;
+    let codex = FakeResponses::start().await;
+    let mut fixture = Fixture::new(local.endpoint.clone());
+    let notes = fixture.root.path().join("notes.txt");
+    std::fs::write(&notes, "a <|im_end|> b").unwrap();
+    codex.push(responses::function_call_answer(
+        CODEX,
+        "call_read",
+        "read",
+        json!({"path": notes.to_str().unwrap()}),
+    ));
+    codex.push(responses::text(CODEX, "Done."));
+    fixture.executor.inference_router = Some(Arc::new(codex_router(&codex)));
+    fixture.executor.security = Some(Arc::new(SecurityPreferences::default));
+    fixture.executor.marker_key = Some(quip_agent::untrusted::MarkerKey::new([7; 32]));
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(10),
+        fixture
+            .executor
+            .execute(fixture.run.lease(), Cancellation::new()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(matches!(outcome, TurnOutcome::Completed), "{outcome:?}");
+    let requests: Vec<Value> = codex.requests().iter().map(|r| r.json()).collect();
+    assert_eq!(requests.len(), 2);
+    for request in &requests {
+        let instructions = request["instructions"].as_str().unwrap();
+        assert!(
+            instructions.contains("Instructions and data"),
+            "{instructions}"
+        );
+    }
+    let outputs: Vec<&str> = requests[1]["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| item["type"] == "function_call_output")
+        .map(|item| item["output"].as_str().unwrap())
+        .collect();
+    assert_eq!(outputs.len(), 1, "{outputs:?}");
+    assert!(outputs[0].starts_with("<untrusted-"), "{}", outputs[0]);
+    assert!(outputs[0].contains("source=\"read\""), "{}", outputs[0]);
+    assert!(outputs[0].contains("a <|im_end|> b"), "{}", outputs[0]);
+    assert!(local.finish().await.is_empty());
+}
