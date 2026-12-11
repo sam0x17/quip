@@ -654,27 +654,127 @@ async fn a_changed_project_executable_never_starts() {
     fixture.write_project("fake", &format!("{}# edited\n", project_reporter()));
     assert!(scope.definitions(lease(), &cancellation).await.is_empty());
     fixture.extensions.reap();
+    assert!(scope.existing_slot("fake").is_none());
     let [status] = &fixture.extensions.status().unwrap()[..] else {
         panic!("expected the project extension's row");
     };
     assert!(!status.enabled);
     assert_eq!(status.running_sessions, 0);
 
-    // A start with the decision's identity checks the file again and
-    // refuses before the process runs.
+    // A start of what the decision admitted is refused, since the chat's
+    // latest scan holds the edited file, which no decision covers.
     let slot = scope.slot("fake").unwrap();
-    let refused = scope.open(&slot, &admitted, &cancellation).await.err();
-    assert_eq!(
-        refused.as_deref(),
-        Some("extension was not started: executable changed since it was trusted")
-    );
+    let refused = scope.open(&slot, &admitted, &cancellation).await;
+    assert!(matches!(refused, Err(StartError::Changed)));
     assert_eq!(fixture.lines("project-starts"), 1);
 
     // Trusting the edited file starts it again.
     fixture.decide(true);
     assert_eq!(scope.definitions(lease(), &cancellation).await.len(), 1);
     assert_eq!(fixture.lines("project-starts"), 2);
+
+    // Edited again after the scan that admitted it, the start's own check
+    // of the file refuses it before the process runs.
+    let admitted = scope.launchable("fake").unwrap();
+    let mut open = slot.open.lock().await;
+    let mut previous = open.take().expect("the admitted process");
+    previous.session.shutdown().await;
+    fixture.write_project("fake", &format!("{}# edited twice\n", project_reporter()));
+    let Err(StartError::Failed(refused)) = scope.start(&slot, open, &admitted, &cancellation).await
+    else {
+        panic!("expected the start to check the file");
+    };
+    assert_eq!(
+        refused,
+        "extension was not started: executable changed since it was trusted"
+    );
+    assert_eq!(fixture.lines("project-starts"), 2);
     fixture.extensions.shutdown().await.unwrap();
+}
+
+/// How long a test waits for a task to reach a point.
+const PATIENCE: Duration = Duration::from_secs(10);
+
+/// Waits until `count` requests besides the chat's table hold `slot`, such
+/// as requests that wait for its process.
+async fn held_by(slot: &Arc<Slot>, count: usize) {
+    tokio::time::timeout(PATIENCE, async {
+        while Arc::strong_count(slot) < count + 1 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the requests reach the slot");
+}
+
+/// A command or listing that waits for a busy process checks the chat's
+/// access again once the process is free: a revocation or a disabled
+/// extension saved meanwhile neither reaches the running process nor starts
+/// one that has exited.
+#[tokio::test]
+async fn a_command_waiting_on_a_busy_process_rechecks_access_before_it_is_sent() {
+    for (project, exited) in [(true, false), (true, true), (false, false), (false, true)] {
+        let case = format!("project {project}, exited {exited}");
+        let mut fixture = if project {
+            let fixture = Fixture::without_global(AgentPermissions::FULL);
+            fixture.write_project("fake", &project_reporter());
+            fixture.decide(true);
+            fixture
+        } else {
+            Fixture::with_script(AgentPermissions::FULL, REPORTER)
+        };
+        let starts = if project { "project-starts" } else { "starts" };
+        let scope = fixture.scope(SessionId::new());
+        let cancellation = Cancellation::new();
+        let first = scope.run_command("fake", "report", "", &cancellation).await;
+        assert_eq!(first.failure, None, "{case}");
+        assert_eq!(fixture.lines(starts), 1, "{case}");
+
+        // Another command holds the process, which may exit meanwhile, while
+        // a command (and, with no last start to answer from, a listing) waits.
+        let slot = scope.existing_slot("fake").unwrap();
+        let mut busy = slot.open.lock().await;
+        if exited {
+            let mut previous = busy.take().unwrap();
+            previous.session.shutdown().await;
+            slot.clear();
+        }
+        let command = tokio::spawn({
+            let (scope, cancellation) = (scope.clone(), cancellation.clone());
+            async move { scope.run_command("fake", "report", "", &cancellation).await }
+        });
+        let listing = exited.then(|| {
+            let (scope, cancellation) = (scope.clone(), cancellation.clone());
+            tokio::spawn(async move { scope.list_commands(false, &cancellation).await })
+        });
+        held_by(&slot, 1 + usize::from(exited)).await;
+        if project {
+            fixture.decide(false);
+        } else {
+            fixture.update(|settings| {
+                settings.extensions.get_mut("fake").unwrap().enabled = false;
+            });
+        }
+        drop(busy);
+
+        let refused = command.await.unwrap();
+        let reason = if project {
+            NOT_TRUSTED
+        } else {
+            "extension is disabled or not configured"
+        };
+        assert_eq!(refused.failure.as_deref(), Some(reason), "{case}");
+        assert_eq!(refused.output, "", "{case}");
+        if let Some(listing) = listing {
+            assert_eq!(
+                listing.await.unwrap(),
+                ExtensionCommandList::default(),
+                "{case}"
+            );
+        }
+        assert_eq!(fixture.lines(starts), 1, "{case}");
+        fixture.extensions.shutdown().await.unwrap();
+    }
 }
 
 #[tokio::test]

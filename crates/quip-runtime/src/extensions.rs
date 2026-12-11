@@ -551,6 +551,19 @@ enum Access {
 const RESTRICTED: &str = "extensions require full agent permissions in settings";
 const NOT_ADVERTISED: &str = "Extension tool was not advertised for this run.";
 const ACCESS_CHANGED: &str = "Extension configuration changed or access was disabled.";
+/// Why a command fails whose extension changed while it waited for the
+/// process, such as one a global extension of its name replaced.
+const COMMAND_CHANGED: &str = "extension configuration changed while the command waited";
+
+/// Why a request got no started process.
+enum StartError {
+    /// The chat may no longer use the extension the request was admitted
+    /// for: a decision was revoked, its settings or executable changed, or
+    /// the agent permissions narrowed while the request waited.
+    Changed,
+    /// The process could not start, for this reason.
+    Failed(String),
+}
 
 struct TurnExtensions {
     scope: ChatScope,
@@ -1110,6 +1123,31 @@ impl ChatScope {
         Access::Allowed(extension)
     }
 
+    /// The extension a command of `name` reaches now, or why the command
+    /// fails.
+    fn command_access(&self, name: &str) -> std::result::Result<DiscoveredExtension, String> {
+        match self.access(name) {
+            Access::Allowed(extension) => Ok(extension),
+            Access::Restricted => Err(RESTRICTED.into()),
+            Access::Held(keys) => Err(settings_unreadable(&keys)),
+            Access::Unavailable => Err(if self.project_defines(name) {
+                NOT_TRUSTED.into()
+            } else {
+                "extension is disabled or not configured".into()
+            }),
+        }
+    }
+
+    /// Whether a command admitted for `extension` may still be sent to it,
+    /// or why a command sent now would fail.
+    fn still_admits(&self, extension: &DiscoveredExtension) -> std::result::Result<(), String> {
+        match self.command_access(&extension.name) {
+            Ok(current) if current == *extension => Ok(()),
+            Ok(_) => Err(COMMAND_CHANGED.into()),
+            Err(failure) => Err(failure),
+        }
+    }
+
     /// The extension `name` as its tools are offered and checked during a
     /// call: settings that cannot be read leave the permissions last in
     /// force, so they neither offer nor withdraw it.
@@ -1216,23 +1254,31 @@ impl ChatScope {
         slot: &'a Slot,
         extension: &DiscoveredExtension,
         cancellation: &Cancellation,
-    ) -> std::result::Result<Guard<'a>, String> {
+    ) -> std::result::Result<Guard<'a>, StartError> {
         let open = tokio::select! {
             biased;
-            _ = cancellation.cancelled() => return Err("extension startup was cancelled".into()),
+            _ = cancellation.cancelled() => {
+                return Err(StartError::Failed("extension startup was cancelled".into()));
+            }
             open = slot.open.lock() => open,
         };
         self.start(slot, open, extension, cancellation).await
     }
 
     /// Opens or replaces the session in a locked slot and starts its process.
+    /// The chat's access to `extension` is checked first, and again once a
+    /// replaced process has stopped, so a request that waited for the slot
+    /// neither starts nor reaches a process the chat may no longer use.
     async fn start<'a>(
         &self,
         slot: &'a Slot,
         mut open: Guard<'a>,
         extension: &DiscoveredExtension,
         cancellation: &Cancellation,
-    ) -> std::result::Result<Guard<'a>, String> {
+    ) -> std::result::Result<Guard<'a>, StartError> {
+        if !self.permitted(extension) {
+            return Err(StartError::Changed);
+        }
         let placement = self.placement();
         let replace = open.as_ref().is_some_and(|entry| {
             entry.extension != *extension || !entry.placement.launches_like(&placement)
@@ -1240,16 +1286,19 @@ impl ChatScope {
         if replace && let Some(mut previous) = open.take() {
             slot.clear();
             previous.session.shutdown().await;
+            if !self.permitted(extension) {
+                return Err(StartError::Changed);
+            }
         }
         if open.is_none() {
             let admission = self
                 .admission
                 .clone()
                 .try_acquire_owned()
-                .map_err(|_| "extension process limit reached".to_owned())?;
+                .map_err(|_| StartError::Failed("extension process limit reached".into()))?;
             let launch = placement.launch(extension);
             let session = ExtensionSession::new(extension.name.clone(), launch)
-                .map_err(|error| error.to_string())?;
+                .map_err(|error| StartError::Failed(error.to_string()))?;
             slot.clear();
             *open = Some(Open {
                 extension: extension.clone(),
@@ -1272,7 +1321,7 @@ impl ChatScope {
                 let message = error.to_string();
                 slot.clear();
                 self.record(extension, false, Some(message.clone()), None);
-                Err(message)
+                Err(StartError::Failed(message))
             }
         }
     }
@@ -1372,16 +1421,14 @@ impl ChatScope {
         };
         // A process started with another placement, such as one a command
         // held while this turn listed its tools, starts again with this
-        // turn's before the call reaches it. The settings may have changed
-        // while the call waited for the slot, so access is checked again
-        // before anything starts.
+        // turn's before the call reaches it. The start checks access again,
+        // since the settings or decisions may have changed while the call
+        // waited for the slot.
         if !entry.placement.launches_like(&self.placement()) {
-            if !self.permitted(&extension) {
-                return refusal(ACCESS_CHANGED);
-            }
             open = match self.start(&slot, open, &extension, cancellation).await {
                 Ok(open) => open,
-                Err(error) => return refusal(error),
+                Err(StartError::Changed) => return refusal(ACCESS_CHANGED),
+                Err(StartError::Failed(error)) => return refusal(error),
             };
             if !slot
                 .advertise(&extension, lease)
@@ -1497,10 +1544,16 @@ impl ChatScope {
                     }
                 }
             };
-            if let Err(error) = started {
-                list.diagnostics
-                    .push(format!("Extension {}: {error}", extension.name));
-                continue;
+            match started {
+                Ok(()) => {}
+                // Access changed while the listing waited for the process,
+                // so it lists what a listing started now would.
+                Err(StartError::Changed) => continue,
+                Err(StartError::Failed(error)) => {
+                    list.diagnostics
+                        .push(format!("Extension {}: {error}", extension.name));
+                    continue;
+                }
             }
             let Some(description) = slot.cached(&extension) else {
                 continue;
@@ -1543,22 +1596,10 @@ impl ChatScope {
             outcome.failure = Some("extension command was cancelled".into());
             return outcome;
         }
-        let extension = match self.access(extension_name) {
-            Access::Allowed(extension) => extension,
-            Access::Restricted => {
-                outcome.failure = Some(RESTRICTED.into());
-                return outcome;
-            }
-            Access::Held(keys) => {
-                outcome.failure = Some(settings_unreadable(&keys));
-                return outcome;
-            }
-            Access::Unavailable => {
-                outcome.failure = Some(if self.project_defines(extension_name) {
-                    NOT_TRUSTED.into()
-                } else {
-                    "extension is disabled or not configured".into()
-                });
+        let extension = match self.command_access(extension_name) {
+            Ok(extension) => extension,
+            Err(failure) => {
+                outcome.failure = Some(failure);
                 return outcome;
             }
         };
@@ -1566,10 +1607,19 @@ impl ChatScope {
             outcome.failure = Some(TOO_MANY_CHATS.into());
             return outcome;
         };
-        let mut open = match self.open(&slot, &extension, cancellation).await {
-            Ok(open) => open,
-            Err(error) => {
+        // The command may have waited for a busy process or for a start, so
+        // access is checked again right before it is sent: a revocation, a
+        // disabled or redefined extension or narrower permissions saved
+        // meanwhile refuse it as they would a command sent now.
+        let started = self.open(&slot, &extension, cancellation).await;
+        let mut open = match (started, self.still_admits(&extension)) {
+            (Ok(open), Ok(())) => open,
+            (Err(StartError::Failed(error)), _) | (_, Err(error)) => {
                 outcome.failure = Some(error);
+                return outcome;
+            }
+            (Err(StartError::Changed), Ok(())) => {
+                outcome.failure = Some(COMMAND_CHANGED.into());
                 return outcome;
             }
         };
