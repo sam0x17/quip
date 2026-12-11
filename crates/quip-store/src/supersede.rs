@@ -89,7 +89,9 @@ fn goal_run(c: &Connection, run: RunId) -> Result<bool> {
 }
 
 /// Gives each call without a result at the end of `run`'s branch the result
-/// `run` recorded for it, or [`SUPERSEDED_CALL`] for one it never started.
+/// `run` recorded for it, or [`SUPERSEDED_CALL`] for one it never started. A
+/// record that names another call, or whose result is already in the
+/// conversation, belongs to an earlier call with the same ID and refuses.
 fn answer_open_calls(c: &Connection, run: &Run, now: TimestampMs) -> Result<()> {
     let head = commands::own_branch(c, run.session_id, run.branch_id)?.head;
     for (call_id, name, arguments) in user_shell::open_tool_calls(c, head)? {
@@ -102,7 +104,16 @@ fn answer_open_calls(c: &Connection, run: &Run, now: TimestampMs) -> Result<()> 
             .optional()?;
         let mut tool = match recorded {
             Some(raw) => {
+                check_record(&raw)?;
                 let tool: ToolInvocation = serde_json::from_str(&raw)?;
+                // The record of an earlier call whose ID this response
+                // reuses, which the executor would block on too.
+                if tool.name != name || tool.arguments != arguments || tool.result_node_id.is_some()
+                {
+                    return Err(StoreError::Conflict(
+                        "the unfinished turn reuses the call ID of an earlier tool call".into(),
+                    ));
+                }
                 if tool.state != ToolState::Settled || tool.outcome.is_none() {
                     return Err(StoreError::Conflict(
                         "the unfinished turn has a tool call that has not settled".into(),

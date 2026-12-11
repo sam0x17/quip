@@ -460,3 +460,59 @@ fn the_replaced_turns_open_calls_get_results_before_the_new_turn() {
     assert_eq!(never.outcome, Some(not_run));
     assert_eq!(replacing.branch_id, session.active_branch);
 }
+
+/// A call ID that a later response of the same turn reuses is not answered
+/// with the earlier call's result: a record that names another call, or
+/// already has its result in the conversation, keeps the turn for
+/// `/run-resume`, where the executor blocks on it, and nothing changes.
+#[test]
+fn a_reused_call_id_is_not_answered_with_an_earlier_calls_result() {
+    for same_call in [false, true] {
+        let mut store = Store::in_memory().unwrap();
+        let session = chat(&mut store);
+        let run = begin(&mut store, &session);
+        append(&mut store, &session, &run, calls(&["c1"]));
+        let first = prepare(&mut store, &run, "c1", EffectKind::ReadOnly);
+        start(&mut store, &run, &first);
+        let revision = revision(&store, session.active_branch);
+        execute(
+            &mut store,
+            Command::SettleToolAndAppend {
+                lease: run.lease(),
+                id: first.id,
+                outcome: ToolOutcome {
+                    content: vec![ContentBlock::text("contents of c1.txt")],
+                    is_error: false,
+                    structured_content: serde_json::Value::Null,
+                },
+                expected_revision: revision,
+                node_id: NodeId::new(),
+            },
+        );
+        let path = if same_call { "c1.txt" } else { "b.txt" };
+        let mut reused = Message::text(Role::Assistant, "Next.");
+        reused.content.push(ContentBlock::ToolCall {
+            call_id: "c1".into(),
+            name: "read".into(),
+            arguments: json!({ "path": path }),
+        });
+        append(&mut store, &session, &run, reused);
+        let paused = set_state(&mut store, &run, RunState::Paused);
+        let settled = store.get_tool(first.id).unwrap();
+        let nodes = store.read_branch(session.active_branch, None, 20).unwrap();
+        let before = store.last_event_sequence().unwrap();
+        let request = turn(&store, &session, "start over", Some(paused.lease()));
+        let result = store.execute(&request, 20);
+        assert!(
+            matches!(&result, Err(StoreError::Conflict(message)) if message.contains("call ID")),
+            "{same_call}: {result:?}"
+        );
+        assert_eq!(store.last_event_sequence().unwrap(), before);
+        assert_eq!(store.get_run(run.id).unwrap(), paused);
+        assert_eq!(store.get_tool(first.id).unwrap(), settled);
+        assert_eq!(
+            store.read_branch(session.active_branch, None, 20).unwrap(),
+            nodes
+        );
+    }
+}
