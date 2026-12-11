@@ -48,7 +48,9 @@ pub mod tools;
 pub use account::{
     AccountKind, AccountSummary, GatewayAuth, ProviderKind, ProviderList, ProviderSummary,
 };
-pub use connection::{ConnectOptions, Connection, ConnectionEvents, ThreadEvents};
+pub use connection::{
+    CONNECTION_EVENTS, ConnectOptions, Connection, ConnectionEvents, ThreadEvents,
+};
 pub use error::{CloseReason, Error, Untrusted};
 pub use messages::{
     CodexVersion, ConnectionEvent, ErrorInfo, ServerInfo, ThreadEvent, ThreadNotification,

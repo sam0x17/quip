@@ -35,6 +35,11 @@ const DECLINED: i64 = -32601;
 /// exists. Bounded: anything past it is dropped.
 const EARLY_EVENTS: usize = 1024;
 
+/// Connection-wide events held until they are read, whether or not
+/// [`Connection::events`] has taken them. Bounded: while it is full, new
+/// events are dropped.
+pub const CONNECTION_EVENTS: usize = 256;
+
 /// How to connect.
 #[derive(Clone, Debug)]
 pub struct ConnectOptions {
@@ -123,10 +128,11 @@ impl Drop for ThreadEvents {
 }
 
 /// Connection-wide events: account changes, rate limits, the daemon's
-/// requests the client didn't hand to a thread, and the close.
+/// requests the client didn't hand to a thread, and the close. At most
+/// [`CONNECTION_EVENTS`] wait to be read.
 #[derive(Debug)]
 pub struct ConnectionEvents {
-    receiver: mpsc::UnboundedReceiver<ConnectionEvent>,
+    receiver: mpsc::Receiver<ConnectionEvent>,
 }
 
 impl ConnectionEvents {
@@ -180,13 +186,13 @@ struct State {
     threads: HashMap<ThreadId, Thread>,
     starts_pending: usize,
     early: Vec<(ThreadId, ThreadEvent)>,
-    events: mpsc::UnboundedSender<ConnectionEvent>,
+    events: mpsc::Sender<ConnectionEvent>,
     closed: Option<CloseReason>,
 }
 
 impl State {
     fn event(&self, event: ConnectionEvent) {
-        let _ = self.events.send(event);
+        let _ = self.events.try_send(event);
     }
 }
 
@@ -231,7 +237,7 @@ impl Connection {
                 advertised.min(MAX_FRAME_BYTES)
             });
 
-        let (events_sender, events) = mpsc::unbounded_channel();
+        let (events_sender, events) = mpsc::channel(CONNECTION_EVENTS);
         let (outgoing, outgoing_receiver) = mpsc::unbounded_channel();
         let shared = Arc::new(Shared {
             state: Mutex::new(State {
@@ -296,7 +302,9 @@ impl Connection {
         self.shared.lock().closed
     }
 
-    /// The connection-wide events. The first call takes them.
+    /// The connection-wide events. The first call takes them. At most
+    /// [`CONNECTION_EVENTS`] wait unread, from the start of the connection;
+    /// new ones are dropped while that many wait.
     pub fn events(&self) -> Option<ConnectionEvents> {
         self.events
             .lock()
@@ -874,7 +882,7 @@ mod tests {
         let websocket =
             tokio_tungstenite::WebSocketStream::from_raw_socket(client, Role::Client, None).await;
         let (sink, _stream) = websocket.split();
-        let (events, mut connection_events) = mpsc::unbounded_channel();
+        let (events, mut connection_events) = mpsc::channel(CONNECTION_EVENTS);
         let (outgoing, receiver) = mpsc::unbounded_channel();
         let shared = Arc::new(Shared {
             state: Mutex::new(State {

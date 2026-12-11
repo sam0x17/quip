@@ -12,10 +12,10 @@ use std::time::Duration;
 
 use quip_codex_pipe::tools::{DynamicTool, ToolNamespace, decode_name};
 use quip_codex_pipe::{
-    AccountKind, AccountSummary, CloseReason, ConnectOptions, Connection, ConnectionEvent,
-    ConnectionEvents, Error, MAX_FRAME_BYTES, OPTED_OUT_NOTIFICATIONS, ProviderKind, RequestId,
-    ServiceTier, ThreadConfig, ThreadEvent, ThreadEvents, ThreadNotification, ThreadStart,
-    ToolCallAnswer, ToolOutput, TurnId, UnsubscribeStatus,
+    AccountKind, AccountSummary, CONNECTION_EVENTS, CloseReason, ConnectOptions, Connection,
+    ConnectionEvent, ConnectionEvents, Error, MAX_FRAME_BYTES, OPTED_OUT_NOTIFICATIONS,
+    ProviderKind, RequestId, ServiceTier, ThreadConfig, ThreadEvent, ThreadEvents,
+    ThreadNotification, ThreadStart, ToolCallAnswer, ToolOutput, TurnId, UnsubscribeStatus,
 };
 use serde_json::{Value, json};
 use support::{FakeDaemon, SIXTEEN_MIB, Script};
@@ -803,6 +803,32 @@ async fn an_abandoned_turn_start_is_interrupted_when_its_answer_arrives() {
             json!({"threadId": "thr-1", "turnId": "turn-1"}),
             json!({"threadId": "thr-2", "turnId": "turn-2"}),
         ]
+    );
+}
+
+#[tokio::test]
+async fn connection_events_nobody_reads_are_bounded() {
+    let fake = FakeDaemon::start(Script::default()).await;
+    let connection = connect(&fake).await;
+    for _ in 0..CONNECTION_EVENTS + 50 {
+        fake.notify(
+            "account/updated",
+            json!({"authMode": "chatgpt", "planType": "plus"}),
+        );
+    }
+    round_trip(&connection).await;
+    let mut events = connection.events().unwrap();
+    assert_eq!(drain(&mut events).len(), CONNECTION_EVENTS);
+
+    // Once read, they flow again.
+    fake.notify("account/updated", json!({"authMode": "apikey"}));
+    round_trip(&connection).await;
+    assert_eq!(
+        drain(&mut events),
+        [ConnectionEvent::AccountUpdated {
+            auth_mode: Some("apikey".into()),
+            plan_type: None
+        }]
     );
 }
 

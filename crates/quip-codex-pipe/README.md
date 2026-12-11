@@ -44,9 +44,10 @@ attaches to the one already running for a `CODEX_HOME`.
   for or whose start answer doesn't parse, and a turn whose start nobody
   waits for is interrupted.
   Connection-wide notifications (`account/updated`,
-  `account/rateLimits/updated`) go to the connection's events. `initialize`
-  opts out of the lifecycle broadcasts about every thread in the daemon,
-  which carry the user's own threads' previews and names.
+  `account/rateLimits/updated`) go to the connection's events, at most 256
+  waiting. `initialize` opts out of the lifecycle broadcasts about every
+  thread in the daemon, which carry the user's own threads' previews and
+  names.
 - **Tools.** Quip's tools go out as one `quip` namespace, under Codex's
   dynamic-tool naming rules. Codex reserves the `mcp__` prefix that Quip's MCP
   and browser tools carry, so those names travel as `mcp-…` and the model's
