@@ -542,31 +542,37 @@ async fn unsupported_protocol_is_correlated_and_does_not_execute_the_command() {
     daemon.stop().await;
 }
 
-/// Protocol 4 added the chat model catalog. A protocol 3 client is refused
-/// with a mismatch, even for a request both versions know, and a current
-/// client reads the catalog, which is empty without an inference backend.
+/// Protocol 4 added the chat model catalog, protocol 5 agent comms and
+/// protocol 6 the turn phase of a turn held for its settings. A protocol 3,
+/// 4 or 5 client is refused with a mismatch, even for a request every
+/// version knows, and a current client reads the catalog, which is empty
+/// without an inference backend.
 #[tokio::test]
-async fn protocol_4_serves_the_catalog_and_refuses_protocol_3_clients() {
-    assert_eq!(PROTOCOL_VERSION, 4);
+async fn protocol_6_serves_the_catalog_and_refuses_protocol_3_to_5_clients() {
+    assert_eq!(PROTOCOL_VERSION, 6);
     let fixture = Fixture::new();
     let (daemon, mut client) = fixture.start().await;
-    for action in [ClientAction::Status, ClientAction::ListChatModels] {
-        let request_id = CommandId::new();
-        let response = bounded(client.exchange(ClientRequest {
-            version: 3,
-            request_id,
-            action,
-        }))
-        .await
-        .unwrap();
-        assert_eq!(response.request_id, request_id);
-        assert_eq!(response.version, PROTOCOL_VERSION);
-        let error = response.result.unwrap_err();
-        assert_eq!(error.code, ErrorCode::VersionMismatch);
-        assert_eq!(
-            error.message,
-            "protocol 3 is unsupported; daemon uses 4; upgrade client/daemon together"
-        );
+    for version in [3, 4, 5] {
+        for action in [ClientAction::Status, ClientAction::ListChatModels] {
+            let request_id = CommandId::new();
+            let response = bounded(client.exchange(ClientRequest {
+                version,
+                request_id,
+                action,
+            }))
+            .await
+            .unwrap();
+            assert_eq!(response.request_id, request_id);
+            assert_eq!(response.version, PROTOCOL_VERSION);
+            let error = response.result.unwrap_err();
+            assert_eq!(error.code, ErrorCode::VersionMismatch);
+            assert_eq!(
+                error.message,
+                format!(
+                    "protocol {version} is unsupported; daemon uses 6; upgrade client/daemon together"
+                )
+            );
+        }
     }
     let catalog = ask(&mut client, ClientAction::ListChatModels).await;
     assert!(

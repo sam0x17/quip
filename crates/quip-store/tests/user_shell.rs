@@ -45,6 +45,7 @@ fn result(request: &UserShellRequest, output: &str) -> UserShellRecord {
         output: output.into(),
         truncated: false,
         artifact: None,
+        output_offset: 0,
     }
 }
 

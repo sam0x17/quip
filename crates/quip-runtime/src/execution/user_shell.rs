@@ -1,7 +1,10 @@
 //! Commands entered by the user run independently of model inference. Only the
 //! owner of a fresh journal intent can release the native process gate.
 use super::*;
-use std::{collections::VecDeque, path::Path, sync::Mutex};
+use std::{path::Path, sync::Mutex};
+use tail::OutputTail;
+
+mod tail;
 
 pub(super) type Completion = std::result::Result<(Id, ShellOutcome), JoinError>;
 type Reply = std::result::Result<ServerResult, ProtocolError>;
@@ -39,13 +42,11 @@ impl UserShells {
     }
 }
 
-const PREVIEW_BYTES: usize = 16 * 1024;
-
 struct ShellObserver {
     journal: JournalHandle,
     scope: UserShellScope,
     id: CommandId,
-    preview: Mutex<(VecDeque<u8>, bool)>,
+    preview: Mutex<OutputTail>,
 }
 
 impl ProcessObserver for ShellObserver {
@@ -60,25 +61,28 @@ impl ProcessObserver for ShellObserver {
     }
 
     fn output(&self, bytes: &[u8]) {
-        let mut preview = self.preview.lock().expect("shell output preview");
-        let (buffer, truncated) = &mut *preview;
-        let remove = (buffer.len() + bytes.len()).saturating_sub(PREVIEW_BYTES);
-        *truncated |= remove > 0;
-        buffer.drain(..remove.min(buffer.len()));
-        buffer.extend(bytes.iter().skip(bytes.len().saturating_sub(PREVIEW_BYTES)));
+        self.preview
+            .lock()
+            .expect("shell output preview")
+            .push(bytes);
     }
 }
 
 impl ActiveShell {
     fn snapshot(&self) -> UserShellRecord {
-        let mut preview = self.observer.preview.lock().expect("shell output preview");
-        let (bytes, truncated) = &mut *preview;
+        let (output, output_offset) = self
+            .observer
+            .preview
+            .lock()
+            .expect("shell output preview")
+            .snapshot();
         UserShellRecord {
             request: self.request.clone(),
             status: UserShellStatus::Running,
-            output: String::from_utf8_lossy(bytes.make_contiguous()).into_owned(),
-            truncated: *truncated,
+            output,
+            truncated: output_offset > 0,
             artifact: None,
+            output_offset,
         }
     }
 }
@@ -116,7 +120,9 @@ impl ShellOutcome {
         let uncertain = flag("outcome_unknown");
         let status = if flag("cancelled") {
             UserShellStatus::Cancelled
-        } else if uncertain {
+        } else if uncertain || flag("timed_out") || flag("output_limit") {
+            // A verified timeout or output-limit stop is known but not a
+            // normal exit, whatever the stopped shell's status was.
             UserShellStatus::Failed("Shell execution did not finish normally.".into())
         } else if let Some(exit_code) = metadata["exit_code"]
             .as_i64()
@@ -220,15 +226,8 @@ impl Supervisor {
                 "daemon is busy; retry the shell command",
             ));
         }
-        let coordination = self.coordination.clone();
-        let shell_allowed = move || {
-            let permissions = coordination.settings().permissions;
-            permissions.shell && permissions.files == AgentFileAccess::ReadWrite
-        };
-        const DENIED: &str = "shell commands require write and process access in settings";
-        if !shell_allowed() {
-            return Err(protocol(ErrorCode::InvalidRequest, DENIED));
-        }
+        // The user's own commands run whatever the agent permissions allow,
+        // as in Pi: the user is the one acting.
         let session = journal
             .get_session(scope.session_id)
             .await
@@ -275,6 +274,7 @@ impl Supervisor {
                     output: String::new(),
                     truncated: false,
                     artifact: None,
+                    output_offset: 0,
                 };
                 let terminal = record.clone();
                 journal
@@ -301,9 +301,6 @@ impl Supervisor {
             .user_shells
             .tasks
             .spawn(async move {
-                if !shell_allowed() {
-                    return ShellOutcome::empty(UserShellStatus::Failed(DENIED.into()), false);
-                }
                 ShellOutcome::from_native(tools.user_shell(command, &context, worker_cancel).await)
             })
             .id();
@@ -364,6 +361,7 @@ impl Supervisor {
             output: outcome.output,
             truncated: outcome.truncated,
             artifact: outcome.artifact,
+            output_offset: 0,
         };
         let journal = shell
             .ephemeral

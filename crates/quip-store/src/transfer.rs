@@ -15,6 +15,7 @@ mod html;
 mod import;
 
 pub use html::HtmlHeader;
+pub(crate) use html::utc;
 pub use import::{IMPORTED_SYSTEM_PROMPT, SessionImportRequest, without_system_prompt};
 pub(crate) use import::{
     is_read_only_copy, is_transferred_session, validate_payload as validate_imported_payload,
@@ -215,7 +216,7 @@ fn payload_blobs(
             replacement: Some(content),
             ..
         } => content,
-        NodePayload::AgentMail { items } => {
+        NodePayload::AgentMail { items, .. } => {
             for item in items {
                 for source in &item.item.mail.attachments {
                     visit(source)?;

@@ -1,18 +1,22 @@
 //! System prompt costs counted by a backend's tokenizer.
 //!
-//! The estimate charges every byte of a system prompt as more than one token,
-//! so a large custom prompt can look several times larger than it is and
-//! leave no room to compact. A daemon counts such a prompt once per model and
-//! keeps the count here, keyed by its content, for every later request.
+//! The estimate charges a system prompt and its tool schemas about half
+//! again what Qwen's tokenizer counts, and text dense in symbols more, so a
+//! large prompt can look larger than it is and leave no room to compact. A
+//! daemon counts a prompt once per model and request settings when its
+//! estimate is large, when a compaction needs it or when the estimate would
+//! refuse the chat, and keeps the count here, keyed by its content, for
+//! every later request.
 
 use crate::context::{CUSTOM_PROMPT_SECTION, SystemState};
 use sha2::{Digest, Sha256};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-/// A system prompt with its tool schemas is counted only when its estimate
-/// is above this many tokens. Smaller prompts keep the estimate, so their
-/// requests are unchanged.
+/// A system prompt with its tool schemas is counted before a chat's first
+/// request when its estimate is above this many tokens. Smaller prompts
+/// keep the estimate until a compaction needs their count or the estimate
+/// would refuse the chat, so their requests are unchanged.
 pub const MEASURED_SYSTEM_TOKENS: u64 = 32_768;
 
 /// The counts a [`SystemTokenCache`] keeps. The least recently used goes
@@ -23,13 +27,15 @@ pub const SYSTEM_TOKEN_CACHE_ENTRIES: usize = 32;
 /// sent again. Requests meanwhile charge the estimate.
 pub const SYSTEM_COUNT_RETRY_AFTER: Duration = Duration::from_secs(60);
 
-/// The user message a system prompt is counted with when the backend
-/// refuses to count it alone, as chat templates that require a user query
-/// do. Its few tokens are charged with the prompt.
-pub const SYSTEM_COUNT_USER_MESSAGE: &str = ".";
+/// The user message a system prompt and its tools are counted beside. A
+/// request needs a user message with text, and chat templates that require
+/// a user query refuse one without it. One space is about a token, which
+/// is charged with the prompt and only adds to the count.
+pub const SYSTEM_COUNT_USER_MESSAGE: &str = " ";
 
 /// One system prompt with its tool schemas on one model: the model id and a
-/// SHA-256 digest of the rendered prompt and the tools' JSON.
+/// SHA-256 digest of the request settings the count depends on, the
+/// rendered prompt and the tools' JSON.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct SystemKey {
     model: String,
@@ -38,11 +44,19 @@ pub struct SystemKey {
 
 impl SystemKey {
     pub fn new(model: &str, system: &SystemState) -> Self {
+        Self::with_settings(model, system, "")
+    }
+
+    /// The key of a count that also depends on `settings`: the request
+    /// settings a chat template renders differently, such as the protocol,
+    /// the reasoning level and the output limit, as the caller writes them.
+    pub fn with_settings(model: &str, system: &SystemState, settings: &str) -> Self {
         let mut digest = Sha256::new();
         let mut field = |bytes: &[u8]| {
             digest.update((bytes.len() as u64).to_le_bytes());
             digest.update(bytes);
         };
+        field(settings.as_bytes());
         field(system.render_prompt().as_bytes());
         // Tool definitions always serialize.
         field(&serde_json::to_vec(&system.tools).unwrap_or_default());
@@ -228,6 +242,16 @@ mod tests {
         );
         assert_eq!(
             cache.get(&SystemKey::new("qwen-a", &system("Keep the docs current."))),
+            None
+        );
+        // So are the request settings a chat template renders, such as the
+        // reasoning level.
+        assert_eq!(
+            cache.get(&SystemKey::with_settings(
+                "qwen-a",
+                &system("Keep the tests green."),
+                "reasoning high"
+            )),
             None
         );
         let mut fewer_tools = system("Keep the tests green.");

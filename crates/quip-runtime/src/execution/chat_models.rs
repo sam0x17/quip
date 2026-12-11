@@ -265,7 +265,7 @@ fn fixed_context_costs(
         )
     });
     match counted {
-        Some(tokens) => (estimate.with_measured_system(tokens), true),
+        Some(tokens) => (estimate.with_counted_prompt(tokens), true),
         None => (estimate, false),
     }
 }
@@ -482,9 +482,10 @@ impl ContextChoices {
 
 /// Powers of two from the smallest usable ceiling below `policy`'s window,
 /// then the window. A ceiling is usable when `policy`, lowered to it with its
-/// `[context]` settings, holds the fixed system prompt and tool schemas with
-/// room for a retried summary below its compaction trigger: a turn accepts
-/// exactly these ceilings, and a chat at one can compact.
+/// `[context]` settings, [holds](CompactionPolicy::holds_fixed_costs) the
+/// fixed system prompt and tool schemas with room for a summary below its
+/// compaction trigger: a turn accepts exactly these ceilings, and a chat at
+/// one can compact.
 pub(crate) fn context_choices(policy: CompactionPolicy, fixed: FixedContextCosts) -> Vec<u64> {
     let limit = policy.context_window;
     let mut choices: Vec<u64> =
@@ -944,15 +945,15 @@ mod tests {
             context_choices(automatic(200_000, 32_768), prompt(8_000)),
             [16_384, 32_768, 65_536, 131_072, 200_000]
         );
-        // 10,000 tokens fit below 16,384's 12,288-token trigger but leave no
-        // room for its 4,096-token retried summary, so a chat there could
-        // never compact.
+        // A ceiling must hold the fixed cost beside a summary: 10,000 tokens
+        // fit 16K's 12,288-token trigger alone, but not with its 4,252
+        // tokens of summary room, so a chat there could never compact.
         assert_eq!(
             context_choices(automatic(1_048_576, 32_768), prompt(10_000)),
             [32_768, 65_536, 131_072, 262_144, 524_288, 1_048_576]
         );
-        // Likewise 45,000 counted tokens at 65,536 (trigger 49,152, retried
-        // summaries of up to 8,192 tokens).
+        // Likewise 45,000 counted tokens at 65,536 (trigger 49,152, 4,252
+        // tokens of summary room).
         assert_eq!(
             context_choices(automatic(1_048_576, 32_768), prompt(45_000)),
             [131_072, 262_144, 524_288, 1_048_576]
@@ -986,7 +987,7 @@ mod tests {
             })
         };
         // At 16,384 the automatic reserve is 4,096, so the trigger is
-        // 12,288: 9,000 tokens of prompt and a 4,096-token retried summary
+        // 12,288: 9,000 tokens of prompt and 4,252 tokens of summary room
         // do not fit, but they do under a 2,048-token reserve.
         assert_eq!(
             context_choices(automatic(65_536, 4_096), prompt(9_000)),
@@ -1030,8 +1031,8 @@ mod tests {
 
     /// Every ceiling `/model` offers lets a chat there compact: its turn
     /// policy passes the fit check compaction makes first, and every ceiling
-    /// it leaves out fails it. This holds with retried summaries of 8,192
-    /// tokens, under a 32,768-token output limit, as with 4,096.
+    /// it leaves out fails it. This holds under a 32,768-token output limit,
+    /// as under 4,096.
     #[test]
     fn every_offered_ceiling_leaves_room_to_compact() {
         use quip_agent::compaction::{ContextCosts, ContextOverrides};
@@ -1129,7 +1130,7 @@ mod tests {
         // `apply` never reaches the journal.
         let (sender, _) = tokio::sync::mpsc::channel(1);
         ChatInference {
-            journal: JournalHandle(sender, None),
+            journal: JournalHandle::new(sender),
             models: models.into(),
             default_reasoning: Some(ReasoningLevel::High),
             thinking: Arc::default(),
@@ -1620,17 +1621,20 @@ mod tests {
             4_096,
         )
         .unwrap();
-        // About 74,000 estimated tokens: more than the window holds.
-        let custom = "Keep this project rule. ".repeat(2_730);
+        // About 72,000 estimated tokens: more than the window holds.
+        let custom = "Keep this project rule. ".repeat(7_000);
         let tools = NativeTools::new();
         let (estimate, counted) = config.fixed_context_costs(&tools, &custom);
-        assert!(!counted && estimate.system() > 65_536, "{estimate:?}");
+        assert!(
+            !counted && estimate.prompt_and_tools() > 65_536,
+            "{estimate:?}"
+        );
         let estimated = ContextChoices::new(&config, &tools, &custom, config.policy);
         assert_eq!(*estimated.choices, [65_536]);
         let view = estimated.view(65_536).unwrap();
         assert_eq!(
             (view.fixed_tokens, view.fixed_counted),
-            (Some(estimate.system()), false)
+            (Some(estimate.prompt_and_tools()), false)
         );
 
         let state = |custom: &str| SystemState {
@@ -1654,7 +1658,7 @@ mod tests {
         keep("fixture", &custom, 20_000);
         let (fixed, counted) = config.fixed_context_costs(&tools, &custom);
         assert!(counted);
-        assert_eq!(fixed, estimate.with_measured_system(20_000));
+        assert_eq!(fixed, estimate.with_counted_prompt(20_000));
         // 20,000 tokens fit below a 32K ceiling's 24,576-token trigger.
         let measured = ContextChoices::new(&config, &tools, &custom, config.policy);
         assert_eq!(*measured.choices, [32_768, 65_536]);
@@ -1665,8 +1669,33 @@ mod tests {
         );
     }
 
+    /// At the shipped 32,768-token Linux context the byte estimate of the
+    /// prompt and tools left 5,305 usable tokens, so `quip session import`
+    /// refused every transcript. Imports are fitted with the estimate a turn
+    /// uses.
     #[test]
-    fn the_native_prompt_and_tools_compact_from_a_32k_ceiling() {
+    fn imports_fit_a_32k_chat() {
+        let llama = ExecutionConfig::llama_with_endpoint(
+            quip_models::EndpointConfig::new("http://127.0.0.1:1/v1").unwrap(),
+            "qwen4-standard",
+            std::env::current_exe().unwrap(),
+            32_768,
+            1_024,
+        )
+        .unwrap();
+        let capacity = llama.import_destination(None).target().capacity;
+        assert_eq!(capacity.limit_tokens, 24_576);
+        assert_eq!(
+            capacity.overhead_tokens,
+            llama.fixed_context_costs(&NativeTools::new(), "").0.total()
+        );
+        let usable = capacity.usable_tokens();
+        assert!(usable >= quip_types::MIN_USABLE_TOKENS, "{usable}");
+        assert!(usable > 11_000, "{usable}");
+    }
+
+    #[test]
+    fn the_native_prompt_and_tools_fit_the_smallest_choice() {
         let config = ExecutionConfig::qwen(
             "http://127.0.0.1:1/v1/chat/completions",
             "fixture",
@@ -1700,13 +1729,11 @@ mod tests {
             fixed > native + coordinated,
             "every persistent chat carries both tool sets: {fixed}"
         );
-        // Quip's prompt and tools are about 10K tokens: 8K is never usable,
-        // and below a 16K ceiling's 12,288-token trigger they leave no room
-        // for its 4,096-token retried summary, so the smallest choice that
-        // can compact is 32K.
-        assert!((8_192..12_288).contains(&fixed), "{fixed}");
+        // Measured with the Qwen4 tokenizer, Quip's prompt and these tools
+        // take about 3,200 tokens; the estimate charges about half again.
+        assert!((4_000..6_000).contains(&fixed), "{fixed}");
         let choices = ContextChoices::new(&config, &NativeTools::new(), "", config.policy);
-        assert_eq!(choices.choices.first(), Some(&32_768));
+        assert_eq!(choices.choices.first(), Some(&MINIMUM_CONTEXT_CHOICE));
         assert_eq!(choices.choices.last(), Some(&1_048_576));
         assert_eq!(choices.effective(None), 1_048_576);
         assert_eq!(choices.effective(Some(65_536)), 65_536);

@@ -347,7 +347,7 @@ fn safe_url(value: &str) -> Option<String> {
 }
 
 /// Format milliseconds since the Unix epoch as a UTC date and time.
-fn utc(timestamp: TimestampMs) -> String {
+pub(crate) fn utc(timestamp: TimestampMs) -> String {
     let seconds = timestamp / 1000;
     let days = (seconds / 86_400) as i64;
     let time = seconds % 86_400;
@@ -1069,7 +1069,7 @@ impl<W: Write> Renderer<'_, W> {
                 self.content(content, &result)?;
                 self.page.raw("</div>\n")
             }
-            NodePayload::AgentMail { items } => {
+            NodePayload::AgentMail { items, .. } => {
                 self.page.raw(&format!(
                     "<details class=\"custom-message\" id=\"{anchor}\"><summary class=\"custom-label\">Agent activity</summary>"
                 ))?;

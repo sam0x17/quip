@@ -469,7 +469,8 @@ fn check_identity(
 
 enum SummarySource {
     Branch(AbandonedEntries),
-    Compaction(Box<LoadedContext>),
+    /// The context to compact and the notes its checkpoint restates.
+    Compaction(Box<LoadedContext>, String),
     Unchanged(PreparedSummary),
 }
 
@@ -516,7 +517,13 @@ async fn load_source(
             {
                 SummarySource::Unchanged(PreparedSummary::Compaction(None))
             } else {
-                SummarySource::Compaction(Box::new(loaded))
+                let session = loaded.branch.session_id;
+                let notes = journal
+                    .call(move |store| store.checkpoint_notes(session))
+                    .await
+                    .map_err(store_error)?
+                    .unwrap_or_default();
+                SummarySource::Compaction(Box::new(loaded), notes)
             }
         }
     })
@@ -560,7 +567,7 @@ async fn summarize_source(
             }
             Ok(PreparedSummary::Branch(result))
         }
-        SummarySource::Compaction(loaded) => {
+        SummarySource::Compaction(loaded, notes) => {
             // Blocked images cost the placeholder text that replaces them.
             let mut costs = if charges.block_images {
                 blocked_image_costs(&loaded.projection)
@@ -572,9 +579,21 @@ async fn summarize_source(
                     &mut ImageSizes::default(),
                 )
             };
-            measure_system_costs(&mut costs, &loaded.projection, blobs, charges.count).await;
-            // The shortfall compares only the system prompt and tool
-            // schemas; images belong to messages that compaction frees.
+            // The notes follow the summary in every later request, so the
+            // plan makes room for them as it does for the system prompt.
+            costs.fixed.other = costs
+                .fixed
+                .other
+                .saturating_add(compaction::notes_tokens(&notes));
+            // As a turn does, a large system prompt, or one whose estimate
+            // the ceiling would refuse, is counted first.
+            let refused = policy
+                .ceiling_shortfall(charges.maximum, costs.fixed)
+                .is_some();
+            measure_system_costs(&mut costs, &loaded.projection.system, charges.count, refused)
+                .await;
+            // The shortfall compares the system prompt, tool schemas and
+            // notes; images belong to messages that compaction frees.
             if let Some(reason) = policy.ceiling_shortfall(charges.maximum, costs.fixed) {
                 return Err(compaction::CompactionError::CeilingTooSmall(reason));
             }
@@ -599,7 +618,7 @@ async fn summarize_source(
             )
             .await?;
             Ok(PreparedSummary::Compaction(Some(Box::new(
-                checkpoint.into_payload(),
+                checkpoint.with_controller_notes(notes).into_payload(),
             ))))
         }
         SummarySource::Unchanged(result) => Ok(result),

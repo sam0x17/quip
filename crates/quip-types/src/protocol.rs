@@ -248,6 +248,10 @@ pub struct SessionCard {
     pub goal: Option<GoalCard>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<AgentCard>,
+    /// Agent mail that waits for the user or a rate limit, open questions
+    /// and turns that mail started; absent when there is none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mail: Option<MailBadges>,
 }
 
 /// Counts each recorded message in the session once, across every branch.
@@ -424,9 +428,23 @@ pub enum UserShellStatus {
 pub struct UserShellRecord {
     pub request: UserShellRequest,
     pub status: UserShellStatus,
+    /// While the command runs, the newest output decoded as UTF-8, with
+    /// invalid bytes replaced by U+FFFD as `String::from_utf8_lossy` does for
+    /// the whole output and a character still arriving left out. Once it
+    /// ends, its final display output.
     pub output: String,
     pub truncated: bool,
     pub artifact: Option<BlobRef>,
+    /// While the command runs, the decoded bytes dropped from the front of
+    /// `output`, so `output` covers bytes `output_offset..output_offset +
+    /// output.len()` of its decoded output. A finished command's `output`
+    /// continues no running tail and has 0. Older daemons omit it.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub output_offset: u64,
+}
+
+fn is_zero(value: &u64) -> bool {
+    *value == 0
 }
 
 /// Base64 of NUL-terminated Unix environment entries. Values can be non-UTF-8.
@@ -534,10 +552,35 @@ pub enum ClientAction {
         after: Option<AgentId>,
         limit: u32,
     },
+    /// Mail after `after` and, when given, before `before`, with each
+    /// item's acceptance time and state.
     ReadAgentInbox {
         session_id: SessionId,
         after: MailSequence,
         limit: u32,
+        /// Only mail its recipient's model has not answered after reading,
+        /// and the questions it still owes answers to.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        unread_only: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        newest_first: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        before: Option<MailSequence>,
+    },
+    /// The bounded summary of a chat's agent mail that its pending area
+    /// shows.
+    GetMailboxSummary {
+        session_id: SessionId,
+    },
+    /// Background jobs still running: one chat's, or every chat's.
+    ListJobs {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<SessionId>,
+    },
+    /// Kill a running background job's process group. Its chat hears that
+    /// the user killed it. Answers with the ended job.
+    KillJob {
+        job_id: JobId,
     },
     ListSessions {
         limit: u32,
@@ -575,6 +618,11 @@ pub enum ClientAction {
     GetActiveRun {
         session_id: SessionId,
     },
+    /// What started a run Quip started on its own, such as a turn woken by
+    /// agent mail. `None` for a run a user prompt started.
+    GetRunOrigin {
+        run_id: RunId,
+    },
     GetQueuedInputs {
         session_id: SessionId,
         branch_id: BranchId,
@@ -595,6 +643,21 @@ pub enum ClientAction {
         run_id: RunId,
         after: Option<ToolInvocationId>,
         limit: u32,
+    },
+    /// Display facts for up to [`MAX_TOOL_SUMMARY_IDS`] of a chat's tool
+    /// calls, without their arguments or output. Unknown IDs are left out.
+    /// A daemon too old for this request answers `InvalidRequest`.
+    GetToolSummaries {
+        session_id: SessionId,
+        call_ids: Vec<String>,
+    },
+    /// The patch an `edit` call displayed, cut to at most `max_bytes` (1 to
+    /// [`MAX_TOOL_PATCH_BYTES`]) at a line boundary. Its arguments and other
+    /// output are never sent. A daemon too old for this request answers
+    /// `InvalidRequest`.
+    GetToolPatch {
+        tool_id: ToolInvocationId,
+        max_bytes: u32,
     },
     ReadBranch {
         branch_id: BranchId,
@@ -624,6 +687,47 @@ pub enum ClientAction {
     },
     GetMailbox {
         session_id: SessionId,
+    },
+    // jsonl-rpc: the session RPC's long-poll. Additive, so no protocol bump:
+    // a daemon without it answers `InvalidRequest` with a restart hint.
+    /// This chat's journal events after `after`, with the newest preview of
+    /// the watched run past the watch's cursor. Answers at once when either
+    /// has something new, else waits up to `wait_ms` (at most
+    /// [`MAX_EVENT_WAIT_MS`]) for a commit to the chat or a newer snapshot.
+    /// `limit` bounds the events as [`ClientAction::ReadEvents`] does; 0
+    /// reads only the heads and answers at once. Holds no admission and no
+    /// journal job while it waits.
+    WaitEvents {
+        session_id: SessionId,
+        after: EventSequence,
+        limit: u32,
+        preview: Option<PreviewWatch>,
+        wait_ms: u32,
+    },
+    // jsonl-rpc: the session RPC's page reads, additive as `WaitEvents` is.
+    /// The model context of this chat's active branch, as the next turn's
+    /// executor projects it but without the system prompt: messages
+    /// `offset..offset + limit`, oldest first, in a page bounded as
+    /// [`ClientAction::ReadEvents`] pages are. `limit` 0 reads only the total.
+    /// Each read projects the whole context, so cache the total by branch and
+    /// context revision rather than polling it. A context the executor would
+    /// refuse, as one past its message or text bounds, answers
+    /// [`ErrorCode::Conflict`] with the executor's reason, as does a branch
+    /// that keeps changing while it is projected.
+    ReadContext {
+        session_id: SessionId,
+        offset: u32,
+        limit: u32,
+    },
+    /// This chat's nodes after `after`, on every branch, in the order they
+    /// were appended, so each comes after its parent. An `after` that is not
+    /// one of the chat's nodes answers [`ErrorCode::NotFound`]. Bounded as
+    /// [`ClientAction::ReadEvents`] pages are; continue from the last
+    /// returned node.
+    ReadSessionNodes {
+        session_id: SessionId,
+        after: Option<NodeId>,
+        limit: u32,
     },
 }
 
@@ -682,6 +786,8 @@ pub enum ServerResult {
     Agent(Box<AgentRecord>),
     Agents(Vec<AgentRecord>),
     AgentInbox(Vec<AgentInboxItem>),
+    MailboxSummary(Box<MailboxSummary>),
+    Jobs(Vec<JobRecord>),
     Sessions(Vec<Session>),
     BlobChunk {
         reference: BlobRef,
@@ -693,15 +799,40 @@ pub enum ServerResult {
     Branch(Branch),
     Run(Run),
     ActiveRun(Option<Run>),
+    RunOrigin(Option<RunOrigin>),
     /// None means unchanged or unavailable; durable run state takes precedence.
     TurnPreview(Option<TurnPreview>),
     Runs(Vec<Run>),
     Tool(ToolInvocation),
     Tools(Vec<ToolInvocation>),
+    /// `more` lists requested IDs left out to keep the summaries within
+    /// [`MAX_TOOL_SUMMARY_BYTES`]; ask for them again.
+    ToolSummaries {
+        summaries: Vec<ToolSummary>,
+        more: Vec<String>,
+    },
+    /// `patch` is `None` for a call that recorded none: another tool, a failed
+    /// edit, or one still running. `truncated` is set when the edit displayed
+    /// only the head of its patch or the reply was cut at `max_bytes`; `blob`
+    /// is the artifact holding the edit's whole patch, when it saved one.
+    /// `display` holds the edit's display facts, sent with a patch so a
+    /// client can number its lines as Pi numbers an edit's diff; an older
+    /// daemon or edit has none.
+    ToolPatch {
+        patch: Option<String>,
+        truncated: bool,
+        blob: Option<BlobRef>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        display: Option<ToolDisplay>,
+    },
     Nodes(Vec<ConversationNode>),
     Events(Vec<JournalEvent>),
     Mail(Vec<MailItem>),
     Mailbox(MailboxCursor),
+    // jsonl-rpc.
+    EventWait(Box<EventWait>),
+    Context(Box<ContextPage>),
+    SessionNodes(Vec<ConversationNode>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
@@ -720,4 +851,73 @@ pub enum ErrorCode {
     Conflict,
     Busy,
     Internal,
+}
+
+// jsonl-rpc: `ClientAction::WaitEvents`.
+
+/// The longest a [`ClientAction::WaitEvents`] waits, whatever it asks for. It
+/// keeps the answer inside the daemon's 30 s response write limit and 60 s
+/// idle limit.
+pub const MAX_EVENT_WAIT_MS: u32 = 25_000;
+
+/// The run whose preview a [`ClientAction::WaitEvents`] also watches.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreviewWatch {
+    pub run_id: RunId,
+    /// The newest snapshot the client holds, as for
+    /// [`ClientAction::GetTurnPreview`].
+    pub after: Option<PreviewCursor>,
+}
+
+/// An answer to [`ClientAction::WaitEvents`]. The events and both heads come
+/// from one journal read.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct EventWait {
+    /// The chat's events after the request's cursor, oldest first, bounded
+    /// as a [`ClientAction::ReadEvents`] page is.
+    pub events: Vec<JournalEvent>,
+    /// The journal's newest event at the read. Once `events` reaches
+    /// `session_head`, the chat has no other event up to `head`, so the next
+    /// wait may start from `head`.
+    pub head: EventSequence,
+    /// The chat's newest event at the read, or 0 if it has none.
+    pub session_head: EventSequence,
+    /// The watched run's newest snapshot past the watch's cursor. Unless it
+    /// only grew the generating stream the cursor names, it was taken before
+    /// the read, so everything the executor committed before storing it is
+    /// in `events` or at or before the request's cursor. Withheld until the
+    /// request's cursor or the last of `events` reaches `session_head`, so
+    /// with `limit` 0 until the cursor has.
+    pub preview: Option<TurnPreview>,
+    /// The wait ran out with nothing new.
+    pub timed_out: bool,
+}
+
+// jsonl-rpc: `ClientAction::ReadContext`.
+
+/// An answer to [`ClientAction::ReadContext`], from one projection.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ContextPage {
+    /// The branch projected: the chat's active branch at the read.
+    pub branch_id: BranchId,
+    /// That branch's context revision, which the whole context is of.
+    pub context_revision: Revision,
+    /// The number of messages in the whole context.
+    pub total: u32,
+    /// The requested messages, oldest first. A byte limit can end the page
+    /// before `limit`; continue from the offset after its last message.
+    pub messages: Vec<ContextMessage>,
+}
+
+/// One message of a chat's model context.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ContextMessage {
+    /// The node the message comes from. A compaction's summary comes from its
+    /// compaction node, and one node can give several messages, as received
+    /// agent mail gives a call and its result.
+    pub node_id: NodeId,
+    /// When that node was appended.
+    pub created_at: TimestampMs,
+    /// The message as the model reads it, after context edits.
+    pub message: Message,
 }

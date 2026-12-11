@@ -1,0 +1,24 @@
+                                                                               │
+ $ python3 tests/run_tests.py                                                  │
+                                                                               │
+ ... (56 earlier lines, ctrl+o to expand)                                      │
+                                                                               │
+ 56 checks, 4 failed                                                           │
+                                                                               █
+                                                                               █
+ Command exited with code 1                                                    █
+                                                                               █
+                                                                               █
+ Two bugs: mean uses floor division and round_money truncates. Fixing both.    █
+                                                                               │
+ Edited src/calc.py (+6 -4)                                                    │
+                                                                               │
+ Adding edge-case tests.                                                       │
+                                                                               │
+ Created tests/test_e ↓ Jump to latest message · Ctrl+End                      │
+
+────────────────────────────────────────────────────────────────────────────────
+
+────────────────────────────────────────────────────────────────────────────────
+/work/fixture/project (main)
+↑12k ↓384 0.2%/1.0M (auto)                                    local-qwen4 • high

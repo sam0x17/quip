@@ -1,84 +1,126 @@
 //! Daemon admission and control for coordinated local agents.
 
 mod schedule;
-mod workspace;
+pub(super) mod workspace;
 
 use super::*;
 use quip_agent::executor::{
-    CoordinatedCall, CoordinatedFuture, CoordinatedResult, CoordinatedTools,
+    Cause, CoordinatedCall, CoordinatedFuture, CoordinatedResult, CoordinatedTools, NOT_RUN,
+    permission_refusal_with,
 };
 use quip_store::{AgentActor, AgentPolicy, Store, StoreError};
 use quip_tools::ToolResult;
 use serde::Serialize;
-use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::{Mutex, Notify};
 
 const PAGE: u32 = 32;
+
+/// Gives reads of agent mail the current policy: whether the engine admits
+/// turns and what child mail does to a paused root.
+#[derive(Clone)]
+pub(crate) struct MailViews(Arc<Coordination>);
+
+impl MailViews {
+    pub(crate) fn view(&self) -> quip_store::MailView {
+        let policy = self.0.policy(self.0.settings());
+        quip_store::MailView {
+            engine_available: policy.engine_available,
+            paused_root: policy.paused_root,
+        }
+    }
+}
 
 pub(super) struct Coordination {
     journal: JournalHandle,
     model: String,
     initial_settings: AgentSettings,
+    /// The daemon's settings readers, when the agent settings come from the
+    /// saved file.
     saved_settings: Option<crate::SettingsStore>,
-    settings_seen: AtomicBool,
     blobs: Arc<BlobStore>,
     workspaces: workspace::Workspaces,
     signal: Arc<Notify>,
     spawn_lock: Mutex<()>,
+    engine_routes: Option<Arc<crate::engine::EngineRoutes>>,
 }
 
 impl Coordination {
+    /// `settings` are the daemon's settings readers, which it gave the
+    /// startup settings.
     pub(super) fn new(
         journal: JournalHandle,
         blobs: Arc<BlobStore>,
         paths: &RuntimePaths,
         tools: Arc<NativeTools>,
         config: &ExecutionConfig,
-    ) -> Result<Self> {
-        let saved_settings = config
-            .agents_from_settings
-            .then(|| crate::SettingsStore::open(&paths.config))
-            .transpose()
-            .map_err(|error| RuntimeError::State(error.to_string()))?;
-        let settings_seen = saved_settings
-            .as_ref()
-            .is_some_and(|store| !matches!(store.load(), Err(crate::SettingsError::Missing)));
-        Ok(Self {
+        settings: &crate::SettingsStore,
+    ) -> Self {
+        Self {
             workspaces: workspace::Workspaces::new(&paths.state, journal.clone(), tools),
             journal,
             model: config.provider.profile().model.clone(),
             initial_settings: config.agents,
-            saved_settings,
-            settings_seen: AtomicBool::new(settings_seen),
+            saved_settings: config.agents_from_settings.then(|| settings.clone()),
             blobs,
             signal: Arc::new(Notify::new()),
             spawn_lock: Mutex::new(()),
-        })
+            engine_routes: config.engine_routes.clone(),
+        }
     }
 
+    /// Hold the lock that serializes spawns, so a test can stop a spawn
+    /// while it waits.
+    #[cfg(test)]
+    pub(super) async fn hold_spawn_lock(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.spawn_lock.lock().await
+    }
+
+    /// The ceiling for a turn: while the agent tables cannot be read, it
+    /// waits instead of losing its tools, and while part of the file cannot
+    /// be read, it says what.
+    pub(super) fn ceiling(&self) -> quip_agent::executor::Ceiling {
+        use crate::settings::AgentsRead;
+        use quip_agent::executor::Ceiling;
+        let Some(store) = &self.saved_settings else {
+            return Ceiling::Ready(self.initial_settings.permissions);
+        };
+        match store.load_agents() {
+            AgentsRead::Ready {
+                tables,
+                unread: Some(unread),
+                ..
+            } => Ceiling::Limited {
+                permissions: tables.agents.permissions,
+                unread,
+            },
+            AgentsRead::Ready { tables, .. } => Ceiling::Ready(tables.agents.permissions),
+            // No file means the defaults, as `quip settings init` writes them.
+            AgentsRead::Missing => Ceiling::Ready(AgentSettings::default().permissions),
+            AgentsRead::Held(keys) => Ceiling::Held { keys },
+        }
+    }
+
+    /// The saved settings file's key for the daemon's watch, which changes
+    /// with every save or hand edit: `None` when the agent settings do not
+    /// come from the file, so nothing the user does changes them, and
+    /// `Some(None)` while the file is absent or cannot be opened.
+    pub(super) fn settings_key(&self) -> Option<Option<crate::settings::filesystem::FileKey>> {
+        self.saved_settings
+            .as_ref()
+            .map(crate::SettingsStore::file_key)
+    }
+
+    /// The agent settings for a tool's own check and the policies. While
+    /// they cannot be read, those last in force stay: nothing is granted or
+    /// taken away, and the schedulers start no turn until they read again.
     pub(super) fn settings(&self) -> AgentSettings {
         let Some(store) = &self.saved_settings else {
             return self.initial_settings;
         };
-        match store.load_cached() {
-            Ok(snapshot) => {
-                self.settings_seen.store(true, Ordering::Relaxed);
-                snapshot.settings.agents
-            }
-            Err(crate::SettingsError::Missing) if !self.settings_seen.load(Ordering::Relaxed) => {
-                self.initial_settings
-            }
-            // Once configured, a deleted or unreadable policy cannot grant tools.
-            Err(_) => AgentSettings {
-                permissions: AgentPermissions {
-                    files: AgentFileAccess::None,
-                    shell: false,
-                    browser: false,
-                    spawn: false,
-                },
-                ..self.initial_settings
-            },
-        }
+        // The readers have the startup settings, so some are always in force.
+        store
+            .agents_in_force()
+            .map_or(self.initial_settings, |tables| tables.agents)
     }
 
     fn policy(&self, settings: AgentSettings) -> AgentPolicy {
@@ -86,11 +128,21 @@ impl Coordination {
         policy.max_fan_out = settings.max_fan_out;
         policy.max_depth = settings.max_depth;
         policy.root_permissions = settings.permissions;
+        policy.paused_root = settings.mail.paused_root;
+        policy.engine_available = self
+            .engine_routes
+            .as_ref()
+            .is_none_or(|routes| routes.is_available());
         policy
     }
 
     fn signal(&self) {
         self.signal.notify_one();
+    }
+
+    /// What wakes the agent scheduler.
+    pub(super) fn signal_handle(&self) -> Arc<Notify> {
+        self.signal.clone()
     }
 
     async fn apply(
@@ -119,6 +171,40 @@ impl Coordination {
         Ok(result.outcome)
     }
 
+    /// Apply a model's coordination command and report a known outcome. A
+    /// refused command changed nothing. After any other error the receipt,
+    /// written in the same transaction as the effect, says whether it applied.
+    async fn apply_known(
+        &self,
+        actor: AgentActor,
+        request: AgentRequest,
+        policy: AgentPolicy,
+        act: Act,
+    ) -> std::result::Result<AgentOutcome, ToolError> {
+        let (id, command) = (request.id, request.command.clone());
+        let error = match self.apply_with_policy(actor, request, policy).await {
+            Ok(outcome) => return Ok(outcome),
+            Err(error) if refusable(&error) => {
+                return Err(ToolError::Refused(refusal(act, &error)));
+            }
+            Err(error) => error,
+        };
+        match self
+            .journal
+            .call(move |store| store.replay_agent(id, &command, actor))
+            .await
+        {
+            Ok(Some(outcome)) => {
+                self.signal();
+                Ok(outcome)
+            }
+            Ok(None) => Err(ToolError::Refused(not_applied(act, &error))),
+            Err(lookup) => Err(ToolError::Uncertain(format!(
+                "{error}; checking whether it was applied also failed: {lookup}"
+            ))),
+        }
+    }
+
     async fn registered(&self, id: SessionId) -> quip_store::Result<Option<AgentRecord>> {
         self.journal
             .call(move |store| match store.get_agent(id) {
@@ -137,16 +223,22 @@ impl Coordination {
         cancellation: Cancellation,
     ) -> std::result::Result<ToolResult, ToolError> {
         let ceiling = self.settings().permissions;
-        let permissions = self
+        let cap = self
             .registered(operation.session_id)
             .await
-            .map_err(tool_error)?
-            .map_or(ceiling, |agent| agent.permissions.intersect(ceiling));
-        if !permissions.shell || permissions.files != AgentFileAccess::ReadWrite {
-            return Err(ToolError::Refused(
-                "Git workspace changes require write and process access in the parent checkout"
-                    .into(),
-            ));
+            .map_err(|error| refused(Act::Change, &error))?
+            .map_or(AgentPermissions::FULL, |agent| agent.permissions);
+        let user = operation.tool.is_none();
+        let action = (
+            "Integrating or cleaning up a child's Git worktree",
+            "Nothing was changed.",
+        );
+        if let Some(denied) = writes_refusal(action, user, cap, ceiling) {
+            return if user {
+                Err(ToolError::Refused(denied.text))
+            } else {
+                Ok(denied.result())
+            };
         }
         self.workspaces
             .integrate(operation, child, change, cancellation)
@@ -160,13 +252,20 @@ impl Coordination {
         parent: SessionId,
         args: AgentSpawnArgs,
         checkout: SpawnCheckout<'_>,
-    ) -> std::result::Result<AgentOutcome, ToolError> {
+    ) -> std::result::Result<Spawned, SpawnError> {
         let id = SessionId(operation.0);
         let _serial = tokio::select! {
-            _ = checkout.cancellation.cancelled() => return Err(ToolError::Cancelled),
+            _ = checkout.cancellation.cancelled() => {
+                return Err(ToolError::Refused(NOT_RUN.into()).into());
+            }
             lock = self.spawn_lock.lock() => lock,
         };
-        let current = self.registered(id).await.map_err(tool_error)?;
+        // Everything before the registration command only reads, so its
+        // failures are refusals: nothing has changed yet.
+        let current = self
+            .registered(id)
+            .await
+            .map_err(|error| refused(Act::Start, &error))?;
         let settings = self.settings();
         let workspace_choice = args.workspace.unwrap_or_else(|| {
             current
@@ -177,21 +276,24 @@ impl Coordination {
                     AgentWorkspace::Worktree { .. } => AgentWorkspaceChoice::Worktree,
                 })
         });
-        let ceiling = self
+        // The parent's stored cap, which is full access under a root chat.
+        // The settings stay out of the child's record: they apply to every
+        // agent live, so a later widening reaches the child too.
+        let cap = self
             .registered(parent)
             .await
-            .map_err(tool_error)?
-            .map_or(settings.permissions, |record| {
-                record.permissions.intersect(settings.permissions)
-            });
-        let limit = if workspace_choice == AgentWorkspaceChoice::Research {
-            ceiling.intersect(AgentPermissions::RESEARCH)
-        } else {
-            ceiling
+            .map_err(|error| refused(Act::Start, &error))?
+            .map_or(AgentPermissions::FULL, |record| record.permissions);
+        let limit = workspace_limit(cap, workspace_choice == AgentWorkspaceChoice::Research);
+        // A request is a deliberate cap, even above the settings, which
+        // limit the child live. A field it leaves out keeps the parent's,
+        // and one that only repeats the settings follows them. A retry
+        // finds the cap its first attempt stored, whatever the settings now.
+        let permissions = match (args.permissions, &current) {
+            (Some(request), Some(agent)) if request.admits(agent.permissions) => agent.permissions,
+            (Some(request), _) => request.cap(limit, settings.permissions),
+            (None, current) => current.as_ref().map_or(limit, |agent| agent.permissions),
         };
-        let permissions = args
-            .permissions
-            .unwrap_or_else(|| current.as_ref().map_or(limit, |agent| agent.permissions));
         let parent_goal = if actor == AgentActor::User {
             match &current {
                 Some(agent) => agent.parent_goal,
@@ -199,7 +301,7 @@ impl Coordination {
                     .journal
                     .call(move |store| store.active_goal(parent))
                     .await
-                    .map_err(tool_error)?
+                    .map_err(|error| refused(Act::Start, &error))?
                     .map(|goal| goal.id),
             }
         } else {
@@ -228,14 +330,17 @@ impl Coordination {
             .journal
             .call(move |store| store.replay_agent(operation, &replay, actor))
             .await
-            .map_err(tool_error)?
+            .map_err(|error| refused(Act::Start, &error))?
         {
-            return Ok(outcome);
+            return Ok(Spawned {
+                outcome,
+                limit,
+                settings: settings.permissions,
+            });
         }
-        if !limit.spawn || !limit.allows(permissions) {
-            return Err(ToolError::Refused(
-                "child permissions exceed the parent or workspace policy".into(),
-            ));
+        let user = actor == AgentActor::User;
+        if let Some(denied) = spawn_refusal(user, cap, settings.permissions, limit, permissions) {
+            return Err(SpawnError::Denied(denied));
         }
         let check = spec.clone();
         let policy = self.policy(settings);
@@ -243,10 +348,11 @@ impl Coordination {
         self.journal
             .call(move |store| store.preflight_agent_spawn(actor, &preflight_policy, &check))
             .await
-            .map_err(|error| ToolError::Refused(error.to_string()))?;
+            .map_err(|error| refused(Act::Start, &error))?;
         if workspace_choice == AgentWorkspaceChoice::Worktree {
-            if !ceiling.shell || ceiling.files != AgentFileAccess::ReadWrite {
-                return Err(ToolError::Refused("Git worktree creation requires write and process access in the parent checkout".into()));
+            let action = ("Creating a Git worktree", "Nothing was started.");
+            if let Some(denied) = writes_refusal(action, user, cap, settings.permissions) {
+                return Err(SpawnError::Denied(denied));
             }
             spec.workspace = self
                 .workspaces
@@ -263,24 +369,31 @@ impl Coordination {
                 )
                 .await?;
         }
-        self.apply_with_policy(
-            actor,
-            AgentRequest {
-                id: operation,
-                command: AgentCommand::Spawn(Box::new(spec)),
-            },
-            policy,
-        )
-        .await
-        .map_err(|error| {
-            if workspace_choice == AgentWorkspaceChoice::Worktree {
-                ToolError::Uncertain(format!(
+        let request = AgentRequest {
+            id: operation,
+            command: AgentCommand::Spawn(Box::new(spec)),
+        };
+        let spawned = |outcome| Spawned {
+            outcome,
+            limit,
+            settings: settings.permissions,
+        };
+        if workspace_choice != AgentWorkspaceChoice::Worktree {
+            return self
+                .apply_known(actor, request, policy, Act::Start)
+                .await
+                .map(spawned)
+                .map_err(SpawnError::Tool);
+        }
+        // The checkout exists on disk whether or not registration commits.
+        self.apply_with_policy(actor, request, policy)
+            .await
+            .map(spawned)
+            .map_err(|error| {
+                SpawnError::Tool(ToolError::Uncertain(format!(
                     "checkout prepared but agent registration did not commit: {error}"
-                ))
-            } else {
-                tool_error(error)
-            }
-        })
+                )))
+            })
     }
 
     async fn send(
@@ -290,22 +403,70 @@ impl Coordination {
         from: SessionId,
         args: AgentSendArgs,
     ) -> quip_store::Result<AgentOutcome> {
-        self.apply(
-            actor,
-            AgentRequest {
-                id: operation,
-                command: AgentCommand::SendMail(Box::new(AgentMail {
-                    id: MailId(operation.0),
-                    from,
-                    to: args.recipient,
-                    reply_to: args.reply_to,
-                    kind: args.kind,
-                    body: args.body,
-                    attachments: args.attachments,
-                })),
-            },
-        )
-        .await
+        let request = self.mail_request(operation, from, args).await?;
+        self.apply(actor, request).await
+    }
+
+    /// The message a send asks for. A reply that names no recipient goes to
+    /// the other participant of the message it replies to. An answer that
+    /// names neither answers the only open question anyone asked the sender.
+    async fn mail_request(
+        &self,
+        operation: CommandId,
+        from: SessionId,
+        args: AgentSendArgs,
+    ) -> quip_store::Result<AgentRequest> {
+        let mut reply_to = args.reply_to;
+        let to = match (args.recipient, args.reply_to) {
+            (Some(recipient), _) => recipient,
+            (None, Some(reply_to)) => {
+                self.journal
+                    .call(move |store| store.reply_recipient(from, reply_to))
+                    .await?
+            }
+            (None, None) if args.kind == MailKind::Answer => {
+                let (asker, question) = self
+                    .journal
+                    .call(move |store| store.implicit_answer(from, MailId(operation.0)))
+                    .await?;
+                reply_to = Some(question);
+                asker
+            }
+            (None, None) => {
+                return Err(StoreError::Invalid(
+                    "Not sent: set recipient, or set reply_to to the message you are replying to."
+                        .into(),
+                ));
+            }
+        };
+        Ok(AgentRequest {
+            id: operation,
+            command: AgentCommand::SendMail(Box::new(AgentMail {
+                id: MailId(operation.0),
+                from,
+                to,
+                reply_to,
+                kind: args.kind,
+                body: args.body,
+                attachments: args.attachments,
+            })),
+        })
+    }
+
+    /// A model's message, with its outcome known: sent, or refused unchanged.
+    async fn send_known(
+        &self,
+        actor: AgentActor,
+        operation: CommandId,
+        from: SessionId,
+        args: AgentSendArgs,
+    ) -> std::result::Result<AgentOutcome, ToolError> {
+        let policy = self.policy(self.settings());
+        let request = self
+            .mail_request(operation, from, args)
+            .await
+            .map_err(|error| refused(Act::Send, &error))?;
+        self.apply_known(actor, request, policy, Act::Send).await
     }
 
     async fn change_child(
@@ -323,22 +484,134 @@ impl Coordination {
             .await?;
         self.apply(
             actor,
-            AgentRequest {
-                id: operation,
-                command: AgentCommand::Update {
-                    id,
-                    expected_revision,
-                    state,
-                    reason: match state {
-                        AgentState::Paused => Some("requested pause".into()),
-                        AgentState::Cancelled => Some("requested cancellation".into()),
-                        _ => None,
-                    },
-                    result: None,
-                },
-            },
+            change_request(operation, id, expected_revision, state),
         )
         .await
+    }
+}
+
+/// A spawn or a change to a child's worktree that the agent permissions
+/// refused before it did anything: the first capability excluded, the
+/// restriction that excluded it, and the words for whoever asked.
+#[derive(Debug, PartialEq)]
+struct Denied {
+    capability: AgentCapability,
+    cause: Cause,
+    text: String,
+}
+
+impl Denied {
+    /// The result the model reads, recorded like a call refused before it
+    /// started, so the journal and the goal checks can tell why.
+    fn result(self) -> ToolResult {
+        permission_refusal_with(self.text, self.capability, &self.cause)
+    }
+}
+
+/// Why a spawn registered no child.
+enum SpawnError {
+    Denied(Denied),
+    Tool(ToolError),
+}
+
+impl From<ToolError> for SpawnError {
+    fn from(error: ToolError) -> Self {
+        Self::Tool(error)
+    }
+}
+
+impl std::fmt::Display for SpawnError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Denied(denied) => formatter.write_str(&denied.text),
+            Self::Tool(error) => error.fmt(formatter),
+        }
+    }
+}
+
+/// A spawn's receipt, with what it was decided within.
+struct Spawned {
+    outcome: AgentOutcome,
+    /// The most the child could have: the spawner's cap, within its
+    /// workspace.
+    limit: AgentPermissions,
+    /// The settings' permissions when it spawned.
+    settings: AgentPermissions,
+}
+
+impl Spawned {
+    /// What the model reads for a child it started: the receipt, plus the
+    /// child's `effective_permissions` while the settings narrow its cap,
+    /// and a note when its cap keeps something from it that the settings
+    /// also do, which a widening of the settings will then not give it.
+    /// Nothing is read: the result of a committed spawn cannot fail on
+    /// what it adds.
+    fn result(&self) -> std::result::Result<ToolResult, ToolError> {
+        let AgentCommandResult::Agent(child) = &self.outcome.result else {
+            return output(&self.outcome);
+        };
+        let mut receipt = serde_json::to_value(&self.outcome)
+            .map_err(|error| ToolError::Artifact(error.to_string()))?;
+        let cap = child.permissions;
+        let effective = cap.intersect(self.settings);
+        if effective != cap {
+            receipt["effective_permissions"] = serde_json::json!(effective);
+        }
+        let mut result = output(&receipt)?;
+        let live = self.limit.intersect(self.settings);
+        let kept = [
+            AgentCapability::FileRead,
+            AgentCapability::FileWrite,
+            AgentCapability::Shell,
+            AgentCapability::Browser,
+            AgentCapability::Spawn,
+        ]
+        .into_iter()
+        .any(|capability| {
+            capability.allowed_by(self.limit)
+                && !capability.allowed_by(cap)
+                && !capability.allowed_by(live)
+        });
+        if kept {
+            result.content.push(ContentBlock::text(format!(
+                "Stored permissions: {}. These stay in force when the user widens the settings.",
+                cap.summary()
+            )));
+        }
+        Ok(result)
+    }
+}
+
+fn change_request(
+    operation: CommandId,
+    id: AgentId,
+    expected_revision: Revision,
+    state: AgentState,
+) -> AgentRequest {
+    let reason = match state {
+        AgentState::Paused => Some(REQUESTED_PAUSE_REASON.into()),
+        AgentState::Cancelled => Some("requested cancellation".into()),
+        _ => None,
+    };
+    update_request(operation, id, expected_revision, state, reason)
+}
+
+fn update_request(
+    operation: CommandId,
+    id: AgentId,
+    expected_revision: Revision,
+    state: AgentState,
+    reason: Option<String>,
+) -> AgentRequest {
+    AgentRequest {
+        id: operation,
+        command: AgentCommand::Update {
+            id,
+            expected_revision,
+            state,
+            reason,
+            result: None,
+        },
     }
 }
 
@@ -366,7 +639,7 @@ impl CoordinatedTools for ModelCoordination {
         let cancellation = cancellation.clone();
         Box::pin(async move {
             if cancellation.is_cancelled() {
-                return Err(ToolError::Cancelled);
+                return Err(ToolError::Refused(NOT_RUN.into()));
             }
             let coordination = &self.coordination;
             let session = self.session;
@@ -374,7 +647,7 @@ impl CoordinatedTools for ModelCoordination {
             let operation = CommandId(invocation.0);
             let output = match call {
                 CoordinatedCall::Spawn(args) => {
-                    let outcome = coordination
+                    let spawned = coordination
                         .spawn(
                             actor,
                             operation,
@@ -386,43 +659,58 @@ impl CoordinatedTools for ModelCoordination {
                                 cancellation,
                             },
                         )
-                        .await?;
-                    output(&outcome)?
+                        .await;
+                    match spawned {
+                        Ok(spawned) => spawned.result()?,
+                        Err(SpawnError::Denied(denied)) => denied.result(),
+                        Err(SpawnError::Tool(error)) => return Err(error),
+                    }
                 }
                 CoordinatedCall::Send(args) => {
                     let outcome = coordination
-                        .send(actor, operation, session, args)
-                        .await
-                        .map_err(tool_error)?;
+                        .send_known(actor, operation, session, args)
+                        .await?;
                     let AgentCommandResult::Mail(mail) = outcome.result else {
                         return Err(ToolError::Uncertain(
                             "unexpected coordinated mail receipt".into(),
                         ));
                     };
-                    output(&(&mail.context, mail.item.sequence))?
+                    mail_output(&mail)
                 }
                 CoordinatedCall::FollowUp(args) => {
+                    let mail = args.objective.map(|objective| {
+                        Box::new(AgentMail {
+                            id: MailId(operation.0),
+                            from: session,
+                            to: args.agent_id,
+                            reply_to: None,
+                            kind: MailKind::Redirect,
+                            body: objective,
+                            attachments: Vec::new(),
+                        })
+                    });
+                    let policy = coordination.policy(coordination.settings());
                     let outcome = coordination
-                        .send(
+                        .apply_known(
                             actor,
-                            operation,
-                            session,
-                            AgentSendArgs {
-                                recipient: args.agent_id,
-                                kind: MailKind::Redirect,
-                                body: args.objective,
-                                reply_to: None,
-                                attachments: Vec::new(),
+                            AgentRequest {
+                                id: operation,
+                                command: AgentCommand::FollowUp {
+                                    id: args.agent_id,
+                                    mail,
+                                },
                             },
+                            policy,
+                            Act::Change,
                         )
-                        .await
-                        .map_err(tool_error)?;
-                    let AgentCommandResult::Mail(mail) = outcome.result else {
-                        return Err(ToolError::Uncertain(
-                            "unexpected coordinated follow-up receipt".into(),
-                        ));
-                    };
-                    output(&(&mail.context, mail.item.sequence))?
+                        .await?;
+                    match outcome.result {
+                        AgentCommandResult::Mail(mail) => mail_output(&mail),
+                        AgentCommandResult::Agent(child) => ToolResult::text(format!(
+                            "Resumed {}; it continues its assignment.",
+                            child.id
+                        )),
+                    }
                 }
                 CoordinatedCall::List(args) => {
                     let records = coordination
@@ -435,38 +723,62 @@ impl CoordinatedTools for ModelCoordination {
                             )
                         })
                         .await
-                        .map_err(tool_error)?;
+                        .map_err(|error| refused(Act::Read, &error))?;
                     let summaries = records.iter().map(|child| serde_json::json!({
                         "id": child.id, "state": child.state, "objective": child.objective.chars().take(512).collect::<String>(),
                         "workspace": child.workspace,
                     })).collect::<Vec<_>>();
-                    output(&summaries)?
+                    let ceiling = coordination.settings().permissions;
+                    output(&with_effective(summaries, &records, ceiling))?
                 }
                 CoordinatedCall::Result(args) => {
                     let result = coordination
                         .journal
                         .call(move |store| direct_child(store, session, args.agent_id))
                         .await
-                        .map_err(tool_error)?;
+                        .map_err(|error| refused(Act::Read, &error))?;
                     output(&(result.id, result.state, result.reason, result.result))?
+                }
+                CoordinatedCall::MailRead(args) => {
+                    let items = coordination
+                        .journal
+                        .call(move |store| store.read_agent_mail(session, &args.mail))
+                        .await
+                        .map_err(|error| refused(Act::Read, &error))?;
+                    let mut result =
+                        ToolResult::text(quip_agent::context::whole_mail(session, &items));
+                    // The text carries the bodies; the record names what was read.
+                    let read = items
+                        .iter()
+                        .map(|item| item.item.mail.id)
+                        .collect::<Vec<_>>();
+                    result.structured_content = serde_json::json!({ "mail": read });
+                    result
                 }
                 CoordinatedCall::Interrupt(args) => {
                     let child = coordination
                         .journal
                         .call(move |store| direct_child(store, session, args.agent_id))
                         .await
-                        .map_err(tool_error)?;
+                        .map_err(|error| refused(Act::Pause, &error))?;
+                    let policy = coordination.policy(coordination.settings());
+                    // The parent's reason, bounded as any agent reason is,
+                    // stays on the pause record for the child to read.
+                    let reason = args.reason.unwrap_or_else(|| REQUESTED_PAUSE_REASON.into());
                     let outcome = coordination
-                        .change_child(
+                        .apply_known(
                             actor,
-                            session,
-                            operation,
-                            child.id,
-                            child.revision,
-                            AgentState::Paused,
+                            update_request(
+                                operation,
+                                child.id,
+                                child.revision,
+                                AgentState::Paused,
+                                Some(reason),
+                            ),
+                            policy,
+                            Act::Pause,
                         )
-                        .await
-                        .map_err(tool_error)?;
+                        .await?;
                     output(&outcome)?
                 }
                 CoordinatedCall::Workspace(child, change) => {
@@ -485,13 +797,33 @@ impl CoordinatedTools for ModelCoordination {
                         .await?
                 }
                 CoordinatedCall::Wait(wait) => {
-                    let waiting = coordination
+                    let registered = coordination
                         .journal
                         .call(move |store| {
                             store.register_agent_wait(lease, invocation, &wait, crate::now_ms())
                         })
-                        .await
-                        .map_err(tool_error)?;
+                        .await;
+                    let waiting = match registered {
+                        Ok(waiting) => waiting,
+                        Err(error) if refusable(&error) => {
+                            return Err(ToolError::Refused(refusal(Act::Wait, &error)));
+                        }
+                        Err(error) => match coordination
+                            .journal
+                            .call(move |store| store.registered_agent_wait(lease, invocation))
+                            .await
+                        {
+                            Ok(Some(waiting)) => waiting,
+                            Ok(None) => {
+                                return Err(ToolError::Refused(not_applied(Act::Wait, &error)));
+                            }
+                            Err(lookup) => {
+                                return Err(ToolError::Uncertain(format!(
+                                    "{error}; checking whether the wait was registered also failed: {lookup}"
+                                )));
+                            }
+                        },
+                    };
                     coordination.signal();
                     return Ok(CoordinatedResult {
                         result: output(
@@ -516,11 +848,47 @@ pub(super) fn direct_child(
 ) -> quip_store::Result<AgentRecord> {
     let record = store.get_agent(id)?;
     if record.parent_id != parent {
-        return Err(StoreError::Invalid(
-            "coordination control requires a direct child".into(),
-        ));
+        return Err(StoreError::Invalid(format!(
+            "agent {id} is not your direct child; you can only act on agents you started"
+        )));
     }
     Ok(record)
+}
+
+/// The most a child of a spawner with `cap` may have: the cap, within
+/// `RESEARCH` in a `research` workspace. A spawn that leaves its
+/// permissions out stores exactly this.
+fn workspace_limit(cap: AgentPermissions, research: bool) -> AgentPermissions {
+    if research {
+        cap.intersect(AgentPermissions::RESEARCH)
+    } else {
+        cap
+    }
+}
+
+/// Adds `effective_permissions` to each `agent_list` entry whose child the
+/// settings narrow below its cap: what that child can use now. With the
+/// settings at full access, as almost always, nothing is added.
+fn with_effective(
+    mut entries: Vec<serde_json::Value>,
+    records: &[AgentRecord],
+    ceiling: AgentPermissions,
+) -> Vec<serde_json::Value> {
+    for (entry, record) in entries.iter_mut().zip(records) {
+        let effective = record.permissions.intersect(ceiling);
+        if effective != record.permissions {
+            entry["effective_permissions"] = serde_json::json!(effective);
+        }
+    }
+    entries
+}
+
+/// A sent message's result: what its delivery decided, then its identity
+/// and mailbox position.
+fn mail_output(mail: &AgentMailEnvelope) -> ToolResult {
+    let mut result = ToolResult::text(mail.receipt_text());
+    result.structured_content = mail.receipt_details();
+    result
 }
 
 fn output(value: &impl Serialize) -> std::result::Result<ToolResult, ToolError> {
@@ -531,14 +899,76 @@ fn output(value: &impl Serialize) -> std::result::Result<ToolResult, ToolError> 
     Ok(result)
 }
 
-fn tool_error(error: StoreError) -> ToolError {
-    match error {
-        StoreError::Invalid(_)
-        | StoreError::NotFound { .. }
-        | StoreError::Conflict(_)
-        | StoreError::Busy(_) => ToolError::Invalid(error.to_string()),
-        _ => ToolError::Uncertain(error.to_string()),
+/// What a refused coordination call did not do, for its result text.
+#[derive(Clone, Copy)]
+enum Act {
+    Send,
+    Start,
+    Wait,
+    Pause,
+    Read,
+    Change,
+}
+
+impl Act {
+    const fn verb(self) -> &'static str {
+        match self {
+            Self::Send => "Not sent",
+            Self::Start => "Not started",
+            Self::Wait => "Not waiting",
+            Self::Pause => "Not paused",
+            Self::Read => "Not read",
+            Self::Change => "Not changed",
+        }
     }
+}
+
+/// The store rejected a command before changing anything.
+fn refusable(error: &StoreError) -> bool {
+    matches!(
+        error,
+        StoreError::Invalid(_)
+            | StoreError::NotFound { .. }
+            | StoreError::Conflict(_)
+            | StoreError::Busy(_)
+    )
+}
+
+/// The model reads the store's own refusal when it already says what did not
+/// happen; any other refusal is framed by what the call would have done.
+fn refusal(act: Act, error: &StoreError) -> String {
+    let detail = match error {
+        StoreError::Invalid(detail) | StoreError::Conflict(detail) | StoreError::Busy(detail) => {
+            detail.clone()
+        }
+        _ => error.to_string(),
+    };
+    if detail.starts_with("Not ") {
+        return detail;
+    }
+    format!(
+        "{}: {}. Nothing was changed.",
+        act.verb(),
+        detail.trim_end_matches('.')
+    )
+}
+
+fn not_applied(act: Act, error: &StoreError) -> String {
+    format!(
+        "{}: {}. Nothing was changed.",
+        act.verb(),
+        error.to_string().trim_end_matches('.')
+    )
+}
+
+/// Reads before a coordination command change nothing, so any failure is a
+/// refusal the model can act on.
+fn refused(act: Act, error: &StoreError) -> ToolError {
+    ToolError::Refused(if refusable(error) {
+        refusal(act, error)
+    } else {
+        not_applied(act, error)
+    })
 }
 
 impl Supervisor {
@@ -556,6 +986,42 @@ impl Supervisor {
 
     pub(crate) fn agent_signal(&self) -> Arc<Notify> {
         self.coordination.signal.clone()
+    }
+
+    /// What reads of agent mail on client connections take from this
+    /// daemon's settings and engine.
+    pub(crate) fn mail_views(&self) -> MailViews {
+        MailViews(self.coordination.clone())
+    }
+
+    /// Abort the session's executing turn, as Esc does.
+    async fn stop_session_run(
+        &mut self,
+        session: SessionId,
+    ) -> std::result::Result<(), ProtocolError> {
+        let Some(active) = self
+            .active
+            .values()
+            .find(|active| active.session_id == session && active.ephemeral.is_none())
+        else {
+            return Ok(());
+        };
+        let (lease, cancellation) = (active.lease, active.cancellation.clone());
+        let stopped = self
+            .journal
+            .call(move |store| {
+                store.execute(
+                    &CommandRequest::new(Command::RequestRunPause { lease }),
+                    crate::now_ms(),
+                )
+            })
+            .await;
+        match stopped {
+            Ok(_) | Err(StoreError::Conflict(_)) => {}
+            Err(error) => return Err(store_error(error)),
+        }
+        cancellation.cancel();
+        Ok(())
     }
 
     pub(super) async fn control_agent(
@@ -588,15 +1054,33 @@ impl Supervisor {
                         },
                     )
                     .await
-                    .map(|outcome| ServerResult::AgentCommand(Box::new(outcome)))
+                    .map(|spawned| ServerResult::AgentCommand(Box::new(spawned.outcome)))
                     .map_err(|error| protocol(ErrorCode::InvalidRequest, error.to_string()));
             }
             User::Send(args) => self.coordination.send(actor, id, parent, *args).await,
+            User::Wake { agent_id } => {
+                let _ = self
+                    .journal
+                    .call(move |store| direct_child(store, parent, agent_id))
+                    .await
+                    .map_err(store_error)?;
+                self.coordination
+                    .apply(
+                        actor,
+                        AgentRequest {
+                            id,
+                            command: AgentCommand::Wake { id: agent_id },
+                        },
+                    )
+                    .await
+            }
             User::Pause {
                 agent_id,
                 expected_revision,
+                stop,
             } => {
-                self.coordination
+                let result = self
+                    .coordination
                     .change_child(
                         actor,
                         parent,
@@ -605,7 +1089,13 @@ impl Supervisor {
                         expected_revision,
                         AgentState::Paused,
                     )
-                    .await
+                    .await;
+                // A stop aborts the child's turn now, as Esc does; a plain
+                // pause lets it reach its boundary.
+                if stop && result.is_ok() {
+                    self.stop_session_run(agent_id).await?;
+                }
+                result
             }
             User::Resume {
                 agent_id,
@@ -680,7 +1170,7 @@ impl Supervisor {
 
 pub(super) fn child_instruction(child: &AgentRecord) -> String {
     format!(
-        "\n\nYou are delegated agent {} reporting to {}. Your parent assigned the task below. Work within your assigned workspace ({}) and tool permissions. Use agent_send to exchange information with your parent. When you need a reply to your question, use agent_wait with its correlation ID. Report completed work, checks, and unresolved issues.\n\nDelegated task (JSON string): {}",
+        "\n\nYou are delegated agent {} reporting to {}. Your parent assigned the task below. Work within your assigned workspace ({}) and tool permissions. Messages from your parent arrive automatically; do not poll. When you need an answer, send a question; you do not need agent_wait. If you end your turn with an unanswered question, Quip keeps you waiting and wakes you with the answer. Do not send acknowledgement-only messages. Report your result with agent_send kind result, or in your final message.\n\nDelegated task (JSON string): {}",
         child.id,
         child.parent_id,
         match child.workspace {
@@ -690,4 +1180,355 @@ pub(super) fn child_instruction(child: &AgentRecord) -> String {
         },
         serde_json::Value::String(child.objective.clone()),
     )
+}
+
+/// How whoever asked lifts a refusal by the settings: the user, when
+/// `user`, or the model, through the user.
+fn turn_on(user: bool, pronoun: &str) -> String {
+    if user {
+        format!(
+            "Turn {pronoun} on with /permissions or in /settings, under Agent permissions and \
+             coordination."
+        )
+    } else {
+        format!(
+            "The user can turn {pronoun} on at any time with /permissions or in /settings, under \
+             Agent permissions and coordination."
+        )
+    }
+}
+
+/// The limits a parent gave, in words for the user when `user`, or for the
+/// model that has them.
+const fn parent_gave(user: bool) -> &'static str {
+    if user {
+        "the permissions this agent's parent gave it"
+    } else {
+        "the permissions your parent gave you"
+    }
+}
+
+/// Why a spawn of a child with `requested` permissions may not start, most
+/// deliberate cause first: the spawner's `cap`, then the child's workspace
+/// `limit` (the cap, within `RESEARCH` for a research workspace), then the
+/// live `settings`. In words for the user when `user`.
+fn spawn_refusal(
+    user: bool,
+    cap: AgentPermissions,
+    settings: AgentPermissions,
+    limit: AgentPermissions,
+    requested: AgentPermissions,
+) -> Option<Denied> {
+    use AgentCapability::*;
+    let denied = |capability, cause, text| {
+        Some(Denied {
+            capability,
+            cause,
+            text,
+        })
+    };
+    if !cap.spawn {
+        let text = format!(
+            "Starting sub-agents is outside {}. Nothing was started.",
+            parent_gave(user)
+        );
+        return denied(Spawn, Cause::Assignment, text);
+    }
+    let excluded = |limit: AgentPermissions| {
+        [FileRead, FileWrite, Shell, Browser, Spawn]
+            .into_iter()
+            .find(|capability| capability.allowed_by(requested) && !capability.allowed_by(limit))
+    };
+    if let Some(capability) = excluded(cap) {
+        let exceeded = match capability {
+            FileRead => "file access: none",
+            FileWrite => "file access: read only",
+            Shell => "shell commands: off",
+            Browser => "browser tools: off",
+            Spawn | FullAccess => "sub-agents: off",
+        };
+        let (whose, by) = if user {
+            ("this agent's", "its parent")
+        } else {
+            ("yours", "your parent")
+        };
+        let text = format!(
+            "The requested permissions exceed {whose} ({exceeded}, assigned by {by}). Nothing \
+             was started."
+        );
+        return denied(capability, Cause::Assignment, text);
+    }
+    if let Some(capability) = excluded(limit) {
+        let text = "A research workspace is read-only. Use a worktree or shared workspace for a \
+                    child that writes. Nothing was started.";
+        return denied(capability, Cause::Workspace, text.into());
+    }
+    if !settings.spawn {
+        let text = format!(
+            "Starting sub-agents is turned off in Quip's agent permissions. {} Nothing was \
+             started.",
+            turn_on(user, "it")
+        );
+        return denied(Spawn, Cause::Settings, text);
+    }
+    None
+}
+
+/// Why `action`, which needs file writes and shell commands, may not run
+/// under the spawner's `cap` and the live `settings`, in words for the user
+/// when `user`. The text ends with `unchanged`.
+fn writes_refusal(
+    (action, unchanged): (&str, &str),
+    user: bool,
+    cap: AgentPermissions,
+    settings: AgentPermissions,
+) -> Option<Denied> {
+    let excluded = |permissions: AgentPermissions| {
+        [AgentCapability::Shell, AgentCapability::FileWrite]
+            .into_iter()
+            .find(|need| !need.allowed_by(permissions))
+    };
+    let (capability, cause, source) = match excluded(cap) {
+        Some(capability) => (
+            capability,
+            Cause::Assignment,
+            format!("outside {}.", parent_gave(user)),
+        ),
+        None => (
+            excluded(settings)?,
+            Cause::Settings,
+            format!(
+                "turned off in Quip's agent permissions. {}",
+                turn_on(user, "them")
+            ),
+        ),
+    };
+    Some(Denied {
+        capability,
+        cause,
+        text: format!(
+            "{action} needs file writes and shell commands, which are {source} {unchanged}"
+        ),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NO_SHELL: AgentPermissions = AgentPermissions {
+        shell: false,
+        ..AgentPermissions::FULL
+    };
+
+    #[test]
+    fn spawn_refusals_name_the_most_deliberate_cause() {
+        use AgentCapability::*;
+        let full = AgentPermissions::FULL;
+        let research = full.intersect(AgentPermissions::RESEARCH);
+        let no_spawn = AgentPermissions {
+            spawn: false,
+            ..full
+        };
+        let read_only = AgentPermissions {
+            files: AgentFileAccess::Read,
+            ..research
+        };
+        for (cap, settings, limit, requested, expected) in [
+            (full, full, full, full, None),
+            (
+                no_spawn,
+                no_spawn,
+                no_spawn,
+                AgentPermissions::RESEARCH,
+                Some((
+                    Spawn,
+                    Cause::Assignment,
+                    "Starting sub-agents is outside the permissions your parent gave you. \
+                     Nothing was started.",
+                )),
+            ),
+            (
+                read_only,
+                no_spawn,
+                research,
+                full,
+                Some((
+                    FileWrite,
+                    Cause::Assignment,
+                    "The requested permissions exceed yours (file access: read only, assigned \
+                     by your parent). Nothing was started.",
+                )),
+            ),
+            (
+                NO_SHELL,
+                full,
+                NO_SHELL,
+                full,
+                Some((
+                    Shell,
+                    Cause::Assignment,
+                    "The requested permissions exceed yours (shell commands: off, assigned by \
+                     your parent). Nothing was started.",
+                )),
+            ),
+            (
+                full,
+                no_spawn,
+                research,
+                full,
+                Some((
+                    FileWrite,
+                    Cause::Workspace,
+                    "A research workspace is read-only. Use a worktree or shared workspace for a \
+                     child that writes. Nothing was started.",
+                )),
+            ),
+            (
+                full,
+                no_spawn,
+                full,
+                full,
+                Some((
+                    Spawn,
+                    Cause::Settings,
+                    "Starting sub-agents is turned off in Quip's agent permissions. The user can \
+                     turn it on at any time with /permissions or in /settings, under Agent \
+                     permissions and coordination. Nothing was started.",
+                )),
+            ),
+        ] {
+            let expected = expected.map(|(capability, cause, text)| Denied {
+                capability,
+                cause,
+                text: text.into(),
+            });
+            assert_eq!(
+                spawn_refusal(false, cap, settings, limit, requested),
+                expected
+            );
+        }
+    }
+
+    /// The user's own spawn, from a child's chat, reads about that agent's
+    /// parent and where to turn sub-agents on, not words for the model.
+    #[test]
+    fn spawn_refusals_for_the_user_speak_to_the_user() {
+        let full = AgentPermissions::FULL;
+        let no_spawn = AgentPermissions {
+            spawn: false,
+            ..full
+        };
+        let text = |cap, settings, requested| {
+            spawn_refusal(true, cap, settings, cap, requested).map(|denied| denied.text)
+        };
+        assert_eq!(
+            text(no_spawn, full, NO_SHELL).as_deref(),
+            Some(
+                "Starting sub-agents is outside the permissions this agent's parent gave it. \
+                 Nothing was started."
+            )
+        );
+        assert_eq!(
+            text(NO_SHELL, full, full).as_deref(),
+            Some(
+                "The requested permissions exceed this agent's (shell commands: off, assigned \
+                 by its parent). Nothing was started."
+            )
+        );
+        assert_eq!(
+            text(full, no_spawn, full).as_deref(),
+            Some(
+                "Starting sub-agents is turned off in Quip's agent permissions. Turn it on with \
+                 /permissions or in /settings, under Agent permissions and coordination. Nothing \
+                 was started."
+            )
+        );
+    }
+
+    #[test]
+    fn worktree_refusals_say_which_permissions_exclude_writes() {
+        let worktree = ("Creating a Git worktree", "Nothing was started.");
+        let refusal = |user, cap, settings| writes_refusal(worktree, user, cap, settings);
+        assert_eq!(
+            refusal(false, AgentPermissions::FULL, AgentPermissions::FULL),
+            None
+        );
+        assert_eq!(
+            refusal(false, AgentPermissions::FULL, NO_SHELL),
+            Some(Denied {
+                capability: AgentCapability::Shell,
+                cause: Cause::Settings,
+                text: "Creating a Git worktree needs file writes and shell commands, which are \
+                       turned off in Quip's agent permissions. The user can turn them on at any \
+                       time with /permissions or in /settings, under Agent permissions and \
+                       coordination. Nothing was started."
+                    .into(),
+            })
+        );
+        let read_only = AgentPermissions {
+            files: AgentFileAccess::Read,
+            ..AgentPermissions::FULL
+        };
+        assert_eq!(
+            refusal(false, read_only, NO_SHELL),
+            Some(Denied {
+                capability: AgentCapability::FileWrite,
+                cause: Cause::Assignment,
+                text: "Creating a Git worktree needs file writes and shell commands, which are \
+                       outside the permissions your parent gave you. Nothing was started."
+                    .into(),
+            })
+        );
+        assert_eq!(
+            refusal(true, NO_SHELL, NO_SHELL).map(|denied| denied.text),
+            Some(
+                "Creating a Git worktree needs file writes and shell commands, which are \
+                 outside the permissions this agent's parent gave it. Nothing was started."
+                    .into()
+            )
+        );
+        assert_eq!(
+            refusal(true, AgentPermissions::FULL, NO_SHELL).map(|denied| denied.text),
+            Some(
+                "Creating a Git worktree needs file writes and shell commands, which are turned \
+                 off in Quip's agent permissions. Turn them on with /permissions or in /settings, \
+                 under Agent permissions and coordination. Nothing was started."
+                    .into()
+            )
+        );
+    }
+
+    /// The model reads a runtime refusal recorded like one decided before
+    /// the call started, with its capability and source.
+    #[test]
+    fn a_runtime_refusal_records_its_capability_and_source() {
+        let denied = writes_refusal(
+            (
+                "Integrating or cleaning up a child's Git worktree",
+                "Nothing was changed.",
+            ),
+            false,
+            NO_SHELL,
+            AgentPermissions::FULL,
+        )
+        .unwrap();
+        let result = denied.result();
+        assert!(result.is_error);
+        assert_eq!(
+            result.content,
+            [ContentBlock::text(
+                "Integrating or cleaning up a child's Git worktree needs file writes and shell \
+                 commands, which are outside the permissions your parent gave you. Nothing was \
+                 changed."
+            )]
+        );
+        assert_eq!(
+            result.structured_content,
+            serde_json::json!({
+                "permission_denied": {"capability": "shell", "source": "assignment"},
+                "not_started": true
+            })
+        );
+    }
 }

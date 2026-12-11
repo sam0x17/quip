@@ -82,6 +82,12 @@ pub struct Run {
     /// A deliberate runtime stop keeps its reason through cleanup and recovery.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pause_reason: Option<String>,
+    /// The latest final response this run appended: an assistant message
+    /// without tool calls. An executor that resumes with this node at the end
+    /// of its context checks the run's final boundary instead of replying to
+    /// itself again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub final_response: Option<NodeId>,
     /// Automatic retry state of the pending model request. Older journals and
     /// clients omit it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -153,7 +159,18 @@ impl ToolOutcome {
             usage: None,
         }
     }
+
+    /// Whether this is the refusal of a call decided before it started,
+    /// marked `"not_started": true`. Only such an outcome settles a prepared
+    /// invocation, which never reached the dispatch boundary.
+    pub fn not_started(&self) -> bool {
+        self.is_error && self.structured_content.get(NOT_STARTED) == Some(&Value::Bool(true))
+    }
 }
+
+/// The structured-content key that marks a refusal decided before the call
+/// started.
+pub const NOT_STARTED: &str = "not_started";
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ToolInvocation {
@@ -180,6 +197,26 @@ pub enum MailKind {
     Answer,
     Redirect,
     Result,
+    /// A notice Quip sends on behalf of its sender about the sender's state,
+    /// such as a child completing. Models cannot send it.
+    Status,
+    /// A kind this build does not know, from a newer journal or peer.
+    #[serde(other)]
+    Unknown,
+}
+
+impl MailKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Update => "update",
+            Self::Question => "question",
+            Self::Answer => "answer",
+            Self::Redirect => "redirect",
+            Self::Result => "result",
+            Self::Status => "status",
+            Self::Unknown => "unknown",
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -205,6 +242,10 @@ pub struct MailboxCursor {
     pub accepted: MailSequence,
     pub delivered: MailSequence,
     pub consumed: MailSequence,
+    /// Consumed mail that a model response has followed. Only coordinated
+    /// agent journals record it; elsewhere it stays 0.
+    #[serde(default)]
+    pub read: MailSequence,
 }
 
 /// A captured contiguous batch. New arrivals after `through` remain unread.

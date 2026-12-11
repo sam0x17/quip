@@ -11,9 +11,9 @@ use crate::context::{
 };
 use quip_store::BlobStore;
 use quip_types::{
-    BlobRef, ContentBlock, ContextBudget, ContextPolicyView, ContextPreferences, ConversationNode,
-    MAX_SKILL_BODY_BYTES, Message, NodeId, NodePayload, Revision, Role, SystemPatch, TextBlobKind,
-    ToolDefinition,
+    BlobRef, CheckpointNotes, ContentBlock, ContextBudget, ContextPolicyView, ContextPreferences,
+    ConversationNode, MAX_SKILL_BODY_BYTES, Message, NodeId, NodePayload, Revision, Role,
+    SystemPatch, TextBlobKind, ToolDefinition,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -63,6 +63,93 @@ fn byte_tokens(bytes: u64) -> u64 {
     bytes.saturating_add(bytes.div_ceil(8))
 }
 
+/// Bytes of system prompt or tool schema text, with the ASCII digits among
+/// them, for [`FixedText::tokens`].
+#[derive(Clone, Copy, Default)]
+struct FixedText {
+    bytes: u64,
+    digits: u64,
+}
+
+impl FixedText {
+    fn add(&mut self, text: &str) {
+        self.bytes = self.bytes.saturating_add(text.len() as u64);
+        self.digits = self
+            .digits
+            .saturating_add(text.bytes().filter(u8::is_ascii_digit).count() as u64);
+    }
+
+    fn pad(&mut self, bytes: u64) {
+        self.bytes = self.bytes.saturating_add(bytes);
+    }
+
+    /// The estimate of the system prompt and tool schemas when the engine
+    /// does not count them. They hold Quip's instructions, skill and project
+    /// metadata and JSON schemas, not arbitrary tool output, so they are
+    /// charged with a ratio measured for Qwen's tokenizer rather than the one
+    /// token per byte (plus an eighth) that bounds any message. Qwen gives
+    /// every digit its own token, so each ASCII digit costs one token; every
+    /// other byte costs 2/5 of a token, 2.5 bytes per token.
+    ///
+    /// Measured with the Qwen4 tokenizer, whose vocabulary Qwen3.5 shares, on
+    /// the prompt as the model's chat template renders it, Quip's system
+    /// prompt takes 4.9 bytes per token, its native tool schemas 3.5 and
+    /// Lightpanda 1.0.7's 4.0. The densest single schema takes 3.2, so this
+    /// charges at least 25% more than each of them, and about half again
+    /// their total. Text dense in symbols, such as base64, can take more.
+    /// Where the engine counts tokens, a compaction, or a chat about to be
+    /// refused for these costs, counts them exactly instead.
+    fn tokens(self) -> u64 {
+        let other = self.bytes.saturating_sub(self.digits);
+        self.digits
+            .saturating_add(other.saturating_mul(2).div_ceil(5))
+    }
+}
+
+/// The estimate of `tools`' schemas in a request, as
+/// [`FixedContextCosts::tool_schemas`] charges them.
+pub fn tool_schema_tokens<'a>(tools: impl IntoIterator<Item = &'a ToolDefinition>) -> u64 {
+    tools
+        .into_iter()
+        .map(|tool| {
+            let mut text = FixedText::default();
+            text.add(&tool.name);
+            text.add(&tool.description);
+            // The JSON object that wraps the name, description and parameters.
+            text.pad(64);
+            for piece in Fragments::json(&tool.parameters) {
+                match piece {
+                    Fragment::Text(value) => text.add(&value),
+                    Fragment::Body(_) => text.pad(piece.byte_length()),
+                }
+            }
+            text.tokens()
+        })
+        .fold(0_u64, u64::saturating_add)
+}
+
+/// `part` of `whole`, rescaled so that `whole` becomes `total`.
+pub(crate) fn share(part: u64, whole: u64, total: u64) -> u64 {
+    if whole == 0 {
+        return 0;
+    }
+    u64::try_from(u128::from(part) * u128::from(total) / u128::from(whole)).unwrap_or(total)
+}
+
+/// The most UTF-8 bytes whose conservative estimate fits in `tokens`.
+pub(crate) fn bytes_within(tokens: u64) -> u64 {
+    tokens.saturating_mul(8) / 9
+}
+
+/// What controller notes add to the checkpoint message that restates them.
+pub fn notes_tokens(notes: &str) -> u64 {
+    if notes.trim().is_empty() {
+        0
+    } else {
+        estimate_text(notes.trim()).tokens.saturating_add(1)
+    }
+}
+
 pub fn estimate_text(text: &str) -> TokenEstimate {
     TokenEstimate::new(byte_tokens(text.len() as u64))
 }
@@ -88,49 +175,44 @@ impl FixedContextCosts {
             .saturating_add(self.other)
     }
 
-    /// These costs with the system prompt and tool schemas replaced by
-    /// `tokens`, their count by the backend's tokenizer.
-    pub fn with_measured_system(self, tokens: u64) -> Self {
+    /// The estimate of `system`'s prompt and tool schemas, charging the
+    /// prompt as it is sent: the base text, which is the `SYSTEM.md`
+    /// override when there is one, then the other sections. Where the
+    /// engine counts tokens, [`Self::with_counted_prompt`] replaces it.
+    pub fn from_system(system: &SystemState, image_tokens: u64, other_tokens: u64) -> Self {
+        let mut prompt = FixedText::default();
+        prompt.add(system.base_text());
+        for value in system.prompt_sections() {
+            // The blank line that joins each section to the prompt.
+            prompt.add(value);
+            prompt.pad(2);
+        }
         Self {
-            system_prompt: tokens,
-            tool_schemas: 0,
+            // The system message's role and delimiters.
+            system_prompt: prompt.tokens().saturating_add(32),
+            tool_schemas: tool_schema_tokens(&system.tools),
+            images: image_tokens,
+            other: other_tokens,
+        }
+    }
+
+    /// These costs with the system prompt and tool schemas replaced by
+    /// `counted`, the engine's count of both together, as a request with
+    /// them and a one-space user message renders them. The count is split
+    /// between the two in proportion to their estimates.
+    pub fn with_counted_prompt(self, counted: u64) -> Self {
+        let estimated = self.system_prompt.saturating_add(self.tool_schemas);
+        let tool_schemas = share(self.tool_schemas, estimated, counted);
+        Self {
+            system_prompt: counted.saturating_sub(tool_schemas),
+            tool_schemas,
             ..self
         }
     }
 
-    /// The system prompt and tool schemas: what every request carries
-    /// before its messages.
-    pub fn system(self) -> u64 {
+    /// The system prompt and tool schemas, which no compaction removes.
+    pub fn prompt_and_tools(self) -> u64 {
         self.system_prompt.saturating_add(self.tool_schemas)
-    }
-
-    /// Charges the prompt as it is sent: the base text, which is the
-    /// `SYSTEM.md` override when there is one, then the other sections.
-    pub fn from_system(system: &SystemState, image_tokens: u64, other_tokens: u64) -> Self {
-        let prompt_bytes = system.base_text().len() as u64
-            + system
-                .prompt_sections()
-                .map(|value| value.len() as u64 + 2)
-                .sum::<u64>();
-        let tools = system
-            .tools
-            .iter()
-            .map(|tool| {
-                let bytes = tool.name.len() as u64
-                    + tool.description.len() as u64
-                    + 64
-                    + Fragments::json(&tool.parameters)
-                        .map(|piece| piece.byte_length())
-                        .sum::<u64>();
-                byte_tokens(bytes)
-            })
-            .fold(0_u64, u64::saturating_add);
-        Self {
-            system_prompt: byte_tokens(prompt_bytes).saturating_add(32),
-            tool_schemas: tools,
-            images: image_tokens,
-            other: other_tokens,
-        }
     }
 }
 
@@ -151,6 +233,14 @@ pub struct ContextCosts {
 }
 
 impl ContextCosts {
+    /// Charge the system prompt and tool schemas as the engine counted
+    /// them: `tokens` for both together, as
+    /// [`FixedContextCosts::with_counted_prompt`] splits them.
+    pub fn count_system(&mut self, tokens: u64) {
+        self.fixed = self.fixed.with_counted_prompt(tokens);
+        self.system_counted = true;
+    }
+
     pub fn total(&self) -> u64 {
         self.fixed
             .total()
@@ -239,12 +329,16 @@ pub struct CompactionPolicy {
 /// for a conversation.
 pub const MINIMUM_CONTEXT_CEILING: u64 = 16_384;
 
+/// The largest window [`CompactionPolicy::ceiling_shortfall`] suggests.
+const LARGEST_WINDOW: u64 = 1 << 40;
+
 /// The smallest power of two from [`MINIMUM_CONTEXT_CEILING`] below `maximum`
-/// whose compaction trigger holds `fixed_tokens`, or `maximum` itself.
+/// that [holds](CompactionPolicy::holds_fixed) `fixed_tokens`, or `maximum`
+/// itself.
 pub fn smallest_ceiling(fixed_tokens: u64, maximum: u64, provider_max_output_tokens: u64) -> u64 {
     smallest_ceiling_where(maximum, |tokens| {
         CompactionPolicy::for_capacity(tokens, provider_max_output_tokens)
-            .is_ok_and(|policy| policy.trigger_tokens() >= fixed_tokens)
+            .is_ok_and(|policy| policy.holds_fixed(fixed_tokens))
     })
 }
 
@@ -388,21 +482,21 @@ impl CompactionPolicy {
     /// charges and whether a tokenizer counted them.
     pub fn view_with_fixed(self, fixed: FixedContextCosts, counted: bool) -> ContextPolicyView {
         ContextPolicyView {
-            fixed_tokens: Some(fixed.system()),
+            fixed_tokens: Some(fixed.prompt_and_tools()),
             fixed_counted: counted,
             ..self.with_fixed_costs(fixed).view()
         }
     }
 
     /// Whether compaction under this policy can make room for the system
-    /// prompt and tool schemas: they must leave room below the trigger for
-    /// a summary as large as a retried summary request may write. Compaction
-    /// never removes them, so a chat that fails this cannot compact until
-    /// its prompt shrinks or its window grows. The error says by how much,
-    /// and whether the backend's tokenizer counted them.
+    /// prompt and tool schemas: they must [leave](Self::holds_fixed)
+    /// [`Self::summary_room`] below the trigger. Compaction never removes
+    /// them, so a chat that fails this cannot compact until its prompt
+    /// shrinks or its window grows. The error says by how much, and whether
+    /// the backend's tokenizer counted them.
     pub fn check_fixed_fit(self, costs: &ContextCosts) -> Result<(), CompactionError> {
         let fixed = costs.fixed.total();
-        if self.leaves_summary_room(fixed) {
+        if self.holds_fixed(fixed) {
             return Ok(());
         }
         Err(CompactionError::SystemPromptTooLarge {
@@ -431,16 +525,16 @@ impl CompactionPolicy {
     }
 
     /// The policy for one request with these fixed costs. When a configured
-    /// reserve, larger than the automatic one, leaves no room below the
-    /// trigger for the fixed costs and a retried summary, the request uses
-    /// the automatic reserve and reports [`ContextClamp::SystemPrompt`]. The
+    /// reserve, larger than the automatic one, does not
+    /// [hold](Self::holds_fixed) the fixed costs, the request uses the
+    /// automatic reserve and reports [`ContextClamp::SystemPrompt`]. The
     /// request then runs, compacts or fails exactly as it would without the
     /// override, so the fixed costs never stop a request under a configured
     /// reserve that they would not stop under the automatic one.
     pub fn with_fixed_costs(self, fixed: FixedContextCosts) -> Self {
         let automatic = automatic_reserve(self.context_window, self.output_tokens);
         if self.overrides.reserve.is_none()
-            || self.leaves_summary_room(fixed.total())
+            || self.holds_fixed(fixed.total())
             || automatic >= self.reserve_tokens
         {
             return self;
@@ -452,28 +546,41 @@ impl CompactionPolicy {
         }
     }
 
-    /// Explain why this per-chat policy, lowered from `maximum`, cannot hold
-    /// the fixed system prompt and tool schemas with room for a summary
-    /// below its compaction trigger, naming the smallest ceiling that can.
-    /// Compaction never removes those costs, so such a chat cannot run until
-    /// its ceiling is raised. Every ceiling is judged as a request would use
-    /// it: with this policy's overrides, fitted to the fixed costs by
-    /// [`with_fixed_costs`](Self::with_fixed_costs), so the suggestion is
-    /// always larger than this ceiling.
+    /// Explain why this policy, possibly a chat's ceiling lowered from
+    /// `maximum`, cannot [hold](Self::holds_fixed_costs) the fixed system
+    /// prompt and tool schemas, and name the smallest context that can: a
+    /// ceiling to choose in /model when the configured window holds them,
+    /// otherwise a larger window. Compaction never removes those costs, so
+    /// such a chat cannot run, and is refused before its request instead of
+    /// failing to compact later. Every window is judged as a request would
+    /// use it: with this policy's overrides, fitted to the fixed costs by
+    /// [`with_fixed_costs`](Self::with_fixed_costs), so a suggestion is
+    /// always larger than this window.
     pub fn ceiling_shortfall(self, maximum: Self, fixed: FixedContextCosts) -> Option<String> {
-        if self.context_window >= maximum.context_window || self.holds_fixed_costs(fixed) {
+        if self.holds_fixed_costs(fixed) {
             return None;
         }
         let needed = fixed.total();
-        let suggested = smallest_ceiling_where(maximum.context_window, |tokens| {
+        let holds = |tokens| {
             Self::for_capacity_with(tokens, maximum.provider_max_output_tokens, self.overrides)
                 .is_ok_and(|policy| policy.holds_fixed_costs(fixed))
-        });
+        };
+        if self.context_window < maximum.context_window && holds(maximum.context_window) {
+            let suggested = smallest_ceiling_where(maximum.context_window, holds);
+            return Some(format!(
+                "the chat's {}-token context ceiling cannot hold its system prompt and tool \
+                 schemas (about {needed} tokens) and a summary below the compaction trigger; \
+                 choose {suggested} tokens or more in /model",
+                self.context_window
+            ));
+        }
         Some(format!(
-            "the chat's {}-token context ceiling cannot hold its system prompt and tool schemas \
-             (about {needed} tokens) and a summary below the compaction trigger; choose \
-             {suggested} tokens or more in /model",
-            self.context_window
+            "the {}-token context cannot hold the system prompt and tool schemas (about \
+             {needed} tokens) and a summary below its {}-token compaction trigger; raise the \
+             context to {} tokens or more",
+            self.context_window,
+            self.with_fixed_costs(fixed).trigger_tokens(),
+            smallest_ceiling_where(LARGEST_WINDOW, holds)
         ))
     }
 
@@ -484,18 +591,29 @@ impl CompactionPolicy {
     /// these costs, so a ceiling that fails this is neither offered in
     /// `/model` nor accepted by a turn: its first compaction would stop.
     pub fn holds_fixed_costs(self, fixed: FixedContextCosts) -> bool {
-        self.with_fixed_costs(fixed)
-            .leaves_summary_room(fixed.total())
-    }
-
-    /// Whether `fixed_tokens` leave room below the trigger for a summary as
-    /// large as a retried summary request may write.
-    fn leaves_summary_room(self, fixed_tokens: u64) -> bool {
-        fixed_tokens.saturating_add(self.summary_retry_output_tokens) <= self.trigger_tokens()
+        self.with_fixed_costs(fixed).holds_fixed(fixed.total())
     }
 
     pub fn trigger_tokens(self) -> u64 {
         self.context_window.saturating_sub(self.reserve_tokens)
+    }
+
+    /// What a compaction needs below the trigger besides the system prompt
+    /// and tool schemas: an empty checkpoint message and room for one
+    /// initial summary response, the least a summary is allowed to shrink
+    /// to beside a newest image prompt.
+    pub fn summary_room(self) -> u64 {
+        estimate_messages(&[compaction_message("")])
+            .tokens
+            .saturating_add(self.summary_initial_output_tokens)
+    }
+
+    /// Whether `fixed_tokens` of system prompt and tool schemas leave
+    /// [`Self::summary_room`] below the trigger, so a compaction can always
+    /// bring the context back below it. The check before each request, the
+    /// ceilings /model offers and the ceilings it suggests all use this rule.
+    pub fn holds_fixed(self, fixed_tokens: u64) -> bool {
+        fixed_tokens.saturating_add(self.summary_room()) <= self.trigger_tokens()
     }
 
     fn validate(self) -> Result<(), CompactionError> {
@@ -760,6 +878,9 @@ impl Cancellation {
 pub struct CompactionPlan<'a> {
     pub source_revision: Revision,
     pub first_kept: Option<NodeId>,
+    /// The kept agent mail node shown as excerpts, because the whole of it
+    /// does not fit.
+    pub excerpted_mail: Option<NodeId>,
     pub estimated_tokens_before: TokenEstimate,
     pub estimated_retained_tokens: TokenEstimate,
     pub fixed_costs: FixedContextCosts,
@@ -809,6 +930,10 @@ pub struct PreparedCheckpoint {
     pub source_revision: Revision,
     pub first_kept: Option<NodeId>,
     pub summary: String,
+    /// What the controller restates after the summary; empty for nothing.
+    /// The plan that produced the checkpoint must have budgeted for it.
+    pub controller_notes: String,
+    pub excerpted_mail: Option<NodeId>,
     pub system_checkpoint: SystemPatch,
     pub estimated_tokens_before: TokenEstimate,
     pub summarized_bytes: u64,
@@ -820,12 +945,25 @@ impl PreparedCheckpoint {
     pub fn matches_revision(&self, current: Revision) -> bool {
         self.source_revision == current
     }
+    /// Restate `notes` after the summary. The plan must have counted
+    /// `notes_tokens(notes)` among its fixed costs.
+    #[must_use]
+    pub fn with_controller_notes(mut self, notes: String) -> Self {
+        self.controller_notes = notes;
+        self
+    }
+
     pub fn into_payload(self) -> NodePayload {
+        let notes = CheckpointNotes {
+            text: self.controller_notes,
+            excerpted_mail: self.excerpted_mail,
+        };
         NodePayload::Compaction {
             summary: self.summary,
             first_kept: self.first_kept,
             source_revision: self.source_revision,
             system_checkpoint: self.system_checkpoint,
+            controller_notes: (notes != CheckpointNotes::default()).then_some(notes),
         }
     }
 }
@@ -1023,6 +1161,57 @@ pub fn plan_compaction<'a>(
             retained = candidate;
         }
     }
+    // Compaction that must make room still keeps the newest mail the model
+    // has not read: whole when it fits, otherwise as excerpts. Mail right
+    // after a carried summary keeps its place too, as when an earlier
+    // recovery kept it: the summary is summarized again instead. Mail that
+    // starts the projection is summarized as before, since a checkpoint needs
+    // something to summarize.
+    let mut excerpted_mail = None;
+    if matches!(
+        reason,
+        CompactionReason::CapacityRecovery | CompactionReason::RequestLimit
+    ) && let Some(unread) = &projection.unread_mail
+        && (unread.start > start || (carry_prior && unread.start == start))
+        && unread.start < keep
+        && unread.start + 2 <= count
+        && boundaries.contains(&unread.start)
+    {
+        let room = available.saturating_sub(summary_limit);
+        let whole = estimate(unread.start..count);
+        let shortened = unread.excerpt.as_ref().map(|excerpt| {
+            whole
+                .saturating_sub(estimate(unread.start + 1..unread.start + 2))
+                .saturating_add(
+                    estimate_messages_for_context(
+                        std::slice::from_ref(excerpt),
+                        policy.replay_thinking,
+                    )
+                    .tokens,
+                )
+        });
+        if whole <= room {
+            keep = unread.start;
+            retained = whole;
+        } else if let Some(tokens) = shortened.filter(|tokens| *tokens <= room) {
+            keep = unread.start;
+            retained = tokens;
+            excerpted_mail = Some(unread.node_id);
+        }
+        if keep == start {
+            start = 0;
+            previous_summary = "";
+        }
+    }
+    // Mail an earlier checkpoint showed as excerpts stays so while kept: the
+    // estimates above counted its excerpts.
+    let excerpted_mail = excerpted_mail.or_else(|| {
+        projection.excerpted_mail.filter(|node| {
+            ids.iter()
+                .position(|id| id == node)
+                .is_some_and(|index| index >= keep)
+        })
+    });
     if keep == start {
         if carry_prior && reason == CompactionReason::Threshold {
             // The newer tail can all remain while an older summary itself
@@ -1050,6 +1239,7 @@ pub fn plan_compaction<'a>(
     Ok(Some(CompactionPlan {
         source_revision,
         first_kept: ids.get(keep).copied(),
+        excerpted_mail,
         estimated_tokens_before: estimated,
         estimated_retained_tokens: TokenEstimate::new(retained),
         fixed_costs: fixed,
@@ -1214,6 +1404,8 @@ pub async fn prepare_checkpoint_with_progress<P: SummaryProvider>(
         source_revision: plan.source_revision,
         first_kept: plan.first_kept,
         summary,
+        controller_notes: String::new(),
+        excerpted_mail: plan.excerpted_mail,
         system_checkpoint: plan.system_checkpoint,
         estimated_tokens_before: plan.estimated_tokens_before,
         summarized_bytes: result.progress.summarized_bytes,

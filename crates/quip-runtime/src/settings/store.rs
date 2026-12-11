@@ -1,6 +1,8 @@
 use super::{
     APPLIED_RECORD_VERSION, AppliedSettings, MAX_SETTINGS_BYTES, Settings, SettingsError,
-    SettingsResult, SettingsSnapshot, SettingsStamp, digest,
+    SettingsResult, SettingsSnapshot, SettingsStamp,
+    apply::{SettingsChange, changes},
+    digest,
     filesystem::{Directory, FileKey},
     valid_digest,
 };
@@ -14,8 +16,8 @@ use std::{
 };
 use toml_edit::{DocumentMut, Item, TableLike};
 
-const SETTINGS_FILE: &str = "settings.toml";
-const SETTINGS_LOCK: &str = "settings.lock";
+pub(super) const SETTINGS_FILE: &str = "settings.toml";
+pub(super) const SETTINGS_LOCK: &str = "settings.lock";
 const APPLIED_FILE: &str = "applied-settings.json";
 const APPLIED_LOCK: &str = "applied-settings.lock";
 
@@ -35,6 +37,8 @@ pub struct SettingsStore {
 }
 
 struct StoreInner {
+    /// What the readers that run before each use last found.
+    recent: Mutex<super::tables::Recent>,
     requested: PathBuf,
     directory: Mutex<Option<Arc<Directory>>>,
     cache: Mutex<SnapshotCache>,
@@ -93,7 +97,9 @@ impl SnapshotCache {
     }
 }
 
-fn racy(key: &FileKey, verified_at: SystemTime) -> bool {
+/// Whether bytes read at `verified_at` could differ from the file at `key`
+/// although its metadata has not changed, so they must be read again.
+pub(super) fn racy(key: &FileKey, verified_at: SystemTime) -> bool {
     let (seconds, nanos) = key.mtime;
     let modified = u64::try_from(seconds)
         .ok()
@@ -109,6 +115,7 @@ impl SettingsStore {
         let directory = Directory::open(&requested)?.map(Arc::new);
         Ok(Self {
             inner: Arc::new(StoreInner {
+                recent: Mutex::default(),
                 requested,
                 directory: Mutex::new(directory),
                 cache: Mutex::default(),
@@ -148,6 +155,20 @@ impl SettingsStore {
             cache.0 = None;
         }
         result
+    }
+
+    /// The settings file's device, inode, size and timestamps, which every
+    /// save and hand edit changes, or `None` while it is absent or cannot
+    /// be opened. It costs the directory checks, one `openat` and `fstat`,
+    /// and reads nothing.
+    pub(crate) fn file_key(&self) -> Option<FileKey> {
+        self.directory(false)
+            .and_then(|directory| {
+                directory.read_unless(SETTINGS_FILE, MAX_SETTINGS_BYTES, |_| true)
+            })
+            .ok()
+            .flatten()
+            .map(|(key, _)| key)
     }
 
     /// Explicit initialization never replaces an existing settings file.
@@ -195,6 +216,7 @@ impl SettingsStore {
 
     /// Updates only changed leaves in the original document, retaining comments
     /// and formatting on unchanged values and decorations on changed values.
+    /// Empty tables that the settings would not write are removed.
     pub fn update(
         &self,
         expected: &SettingsStamp,
@@ -206,6 +228,28 @@ impl SettingsStore {
         let current = snapshot(&directory)?;
         require_stamp(&current.stamp, expected)?;
         self.persist_update(&directory, expected, merge_settings(&current, settings)?)
+    }
+
+    /// Saves the changes `edited` makes to `baseline`, the settings an edit
+    /// started from, onto the file as it is now. Changes saved since
+    /// `baseline` to other settings are kept; one to a setting this save
+    /// changes is a `Conflict`. So a save that waits while an activation
+    /// holds the settings lock lands on the settings the activation leaves,
+    /// applied or restored.
+    pub fn update_live(
+        &self,
+        baseline: &Settings,
+        edited: &Settings,
+    ) -> SettingsResult<SettingsSnapshot> {
+        let directory = self.directory(false)?;
+        let _lock = directory.lock(SETTINGS_LOCK)?;
+        let current = snapshot(&directory)?;
+        let settings = current.settings.with_changes(baseline, edited, |_| true)?;
+        self.persist_update(
+            &directory,
+            &current.stamp,
+            merge_settings(&current, settings)?,
+        )
     }
 
     /// Editor updates retain the supplied TOML document and advance its revision.
@@ -231,7 +275,9 @@ impl SettingsStore {
     /// the settings accept it that way, and otherwise as text. A default the
     /// serializer leaves out removes the key instead, as `None` does. A
     /// removal also removes the tables on the path it leaves empty, unless a
-    /// table carries a comment. An unchanged document keeps its revision.
+    /// table carries a comment, and the tables above the key that it leaves
+    /// empty and that a whole-document save would not write. An unchanged
+    /// document keeps its revision.
     pub fn set(
         &self,
         expected: &SettingsStamp,
@@ -334,7 +380,7 @@ impl SettingsStore {
         read_applied(&state, self.directory(false)?.path())
     }
 
-    fn directory(&self, create: bool) -> SettingsResult<Arc<Directory>> {
+    pub(super) fn directory(&self, create: bool) -> SettingsResult<Arc<Directory>> {
         let mut pinned = self
             .inner
             .directory
@@ -351,6 +397,26 @@ impl SettingsStore {
         let directory = Arc::new(directory);
         *pinned = Some(Arc::clone(&directory));
         Ok(directory)
+    }
+
+    pub(super) fn recent_state(&self) -> &Mutex<super::tables::Recent> {
+        &self.inner.recent
+    }
+
+    /// `settings.toml`'s key and bytes, or `None` when it is absent. The
+    /// bytes are `None` when `reuse` accepts the key, and are then not read.
+    pub(super) fn read_settings_unless(
+        &self,
+        reuse: impl Fn(&FileKey) -> bool,
+    ) -> SettingsResult<Option<(FileKey, Option<Vec<u8>>)>> {
+        self.directory(false)?
+            .read_unless(SETTINGS_FILE, MAX_SETTINGS_BYTES, reuse)
+    }
+
+    /// When a file in the settings directory was last created, removed or
+    /// renamed.
+    pub(super) fn directory_modified(&self) -> SettingsResult<std::time::SystemTime> {
+        self.directory(false)?.modified()
     }
 }
 
@@ -488,11 +554,104 @@ fn merge_settings(current: &SettingsSnapshot, mut settings: Settings) -> Setting
         after.as_item(),
         &mut removed_comments,
     );
-    if !removed_comments.is_empty() {
-        removed_comments.push_str(document.trailing().as_str().unwrap_or_default());
-        document.set_trailing(removed_comments);
+    keep_removed_comments(&mut document, removed_comments);
+    // Neither side of the merge has an empty table that the settings leave
+    // out, such as an `[agents.mail]` whose last key went, so it is removed
+    // here rather than compared.
+    without_empty_tables(document.to_string(), None)
+}
+
+/// Removes the empty tables that a whole-document save of `document`'s
+/// settings would not write, such as `[agents.mail]` once its last key is
+/// gone, and keeps their comments at the end. A build without such a table
+/// refuses it even when it is empty. `along` limits this to the tables on
+/// that key path. A table the merge keeps, such as `[agents]` or `[skills]`,
+/// stays even when empty.
+fn without_empty_tables(
+    document: String,
+    along: Option<&[toml_edit::Key]>,
+) -> SettingsResult<String> {
+    let settings = Settings::from_toml(&document)?;
+    let written = settings_for_merge(&settings)?;
+    let mut pruned = parse_document(&document)?;
+    let mut comments = String::new();
+    drop_empty_tables(
+        pruned.as_table_mut(),
+        Some(written.as_table()),
+        along,
+        &mut comments,
+    );
+    keep_removed_comments(&mut pruned, comments);
+    let pruned = pruned.to_string();
+    // An empty table that is not written holds a default, so removing it
+    // changes no setting; if it ever did, the document stays as it was.
+    Ok(
+        if pruned != document && Settings::from_toml(&pruned).is_ok_and(|now| now == settings) {
+            pruned
+        } else {
+            document
+        },
+    )
+}
+
+/// Removes, deepest first, each table under `existing` that is empty and that
+/// `written` does not have, along `along` when it is given.
+fn drop_empty_tables(
+    existing: &mut dyn TableLike,
+    written: Option<&dyn TableLike>,
+    along: Option<&[toml_edit::Key]>,
+    comments: &mut String,
+) {
+    let names: Vec<String> = match along {
+        Some([]) => return,
+        Some([next, ..]) => vec![next.get().to_owned()],
+        None => existing.iter().map(|(name, _)| name.to_owned()).collect(),
+    };
+    for name in names {
+        let written = written.and_then(|written| written.get(&name));
+        let Some(table) = existing.get_mut(&name).and_then(Item::as_table_like_mut) else {
+            continue;
+        };
+        drop_empty_tables(
+            table,
+            written.and_then(Item::as_table_like),
+            along.map(|path| &path[1..]),
+            comments,
+        );
+        if table.is_empty() && written.is_none() {
+            if let Some((key, item)) = existing.get_key_value(&name) {
+                keep_comments(key, item, comments);
+            }
+            existing.remove(&name);
+        }
     }
-    Ok(document.to_string())
+}
+
+/// Collects the comments on an entry about to be removed.
+fn keep_comments(key: &toml_edit::Key, item: &Item, comments: &mut String) {
+    let decor = match item {
+        Item::Value(value) => value.decor(),
+        Item::Table(table) => table.decor(),
+        _ => return,
+    };
+    for comment in [key.leaf_decor().prefix(), decor.prefix(), decor.suffix()]
+        .into_iter()
+        .flatten()
+        .filter_map(|raw| raw.as_str())
+        .map(str::trim)
+        .filter(|text| text.starts_with('#'))
+    {
+        comments.push_str(comment);
+        comments.push('\n');
+    }
+}
+
+/// Puts the comments of removed entries at the end of the document.
+fn keep_removed_comments(document: &mut DocumentMut, mut comments: String) {
+    if !comments.is_empty() {
+        comments.push_str(document.trailing().as_str().unwrap_or_default());
+        document.set_trailing(comments);
+    }
 }
 
 /// The serializer omits tables equal to their defaults and empty nested maps.
@@ -615,7 +774,7 @@ fn set_leaf(document: &str, path: &str, value: Option<&str>) -> SettingsResult<S
                 "the settings path names no setting this build knows",
             ));
         }
-        return Ok(removed);
+        return without_empty_tables(removed, Some(parents));
     };
     let text = || edit(Some(toml_edit::value(value)));
     let set = match value.parse::<toml_edit::Value>() {
@@ -628,12 +787,13 @@ fn set_leaf(document: &str, path: &str, value: Option<&str>) -> SettingsResult<S
     }?;
     // A value the serializer leaves out is a default that an older build may
     // not know as a key, such as `skills.builtin = true`, so it is removed
-    // rather than written, as a whole-document save would.
+    // rather than written, as a whole-document save would. So is a table that
+    // this leaves empty, such as `[agents.mail]`.
     let settings = Settings::from_toml(&set)?;
     if omitted(&settings.to_toml()?, &keys)? {
         let removed = edit(None)?;
         if Settings::from_toml(&removed)? == settings {
-            return Ok(removed);
+            return without_empty_tables(removed, Some(parents));
         }
     }
     Ok(set)
@@ -758,6 +918,95 @@ fn next_revision(revision: u64) -> SettingsResult<u64> {
         .ok_or(SettingsError::Invalid("settings revision is exhausted"))
 }
 
+impl Settings {
+    /// These settings with each change `edited` makes to `baseline` that
+    /// `keep` selects, leaf by leaf as [`changes`] lists them. When these
+    /// settings also changed the same setting since `baseline`, such as
+    /// `[agents]` or `[execution]`, whose values depend on each other, the
+    /// two edits conflict and the result is a `Conflict`. A change to another
+    /// setting is kept.
+    pub fn with_changes(
+        &self,
+        baseline: &Settings,
+        edited: &Settings,
+        keep: impl Fn(&SettingsChange) -> bool,
+    ) -> SettingsResult<Settings> {
+        let ours: Vec<SettingsChange> = changes(baseline, edited)?
+            .into_iter()
+            .filter(|change| keep(change))
+            .collect();
+        if ours.is_empty() {
+            return Ok(self.clone());
+        }
+        let theirs = changes(baseline, self)?;
+        if ours.iter().any(|ours| {
+            theirs
+                .iter()
+                .any(|theirs| overlap(&ours.path, &theirs.path))
+        }) {
+            return Err(SettingsError::Conflict);
+        }
+        let before = settings_for_merge(baseline)?;
+        let edited = settings_for_merge(edited)?;
+        let mut after = before.clone();
+        for change in &ours {
+            let keys = toml_edit::Key::parse(&change.path)
+                .map_err(|_| SettingsError::Invalid("unreadable settings path"))?;
+            copy_leaf(after.as_item_mut(), edited.as_item(), &keys);
+        }
+        let mut document = settings_for_merge(self)?;
+        merge_changes(
+            document.as_item_mut(),
+            before.as_item(),
+            after.as_item(),
+            &mut String::new(),
+        );
+        Settings::from_toml(&document.to_string())
+    }
+}
+
+/// Whether two changed leaves belong to the same top-level setting.
+fn overlap(first: &str, second: &str) -> bool {
+    let setting = |path: &str| {
+        toml_edit::Key::parse(path)
+            .ok()
+            .and_then(|keys| keys.first().map(|key| key.get().to_owned()))
+    };
+    setting(first).is_some_and(|first| Some(first) == setting(second))
+}
+
+/// Sets the leaf at `keys` in `target` to its value in `source`, or removes
+/// it when `source` has none, adding the tables on its way.
+fn copy_leaf(target: &mut Item, source: &Item, keys: &[toml_edit::Key]) {
+    let Some((leaf, parents)) = keys.split_last() else {
+        return;
+    };
+    let mut from = source.as_table_like();
+    let Some(mut table) = target.as_table_like_mut() else {
+        return;
+    };
+    for key in parents {
+        from = from
+            .and_then(|from| from.get(key.get()))
+            .and_then(Item::as_table_like);
+        if table.get(key.get()).is_none() {
+            table.insert(key.get(), Item::Table(toml_edit::Table::new()));
+        }
+        let Some(child) = table.get_mut(key.get()).and_then(Item::as_table_like_mut) else {
+            return;
+        };
+        table = child;
+    }
+    match from.and_then(|from| from.get(leaf.get())) {
+        Some(item) => {
+            table.insert(leaf.get(), item.clone());
+        }
+        None => {
+            table.remove(leaf.get());
+        }
+    }
+}
+
 fn merge_changes(existing: &mut Item, before: &Item, after: &Item, removed_comments: &mut String) {
     if same_values(before, after) {
         return;
@@ -772,18 +1021,9 @@ fn merge_changes(existing: &mut Item, before: &Item, after: &Item, removed_comme
                 // Returning a scalar to its default can omit its key. Keep any
                 // user comments attached to that entry in the document.
                 if let Some((key, value)) = existing.get_key_value(name)
-                    && let Some(value) = value.as_value()
+                    && value.is_value()
                 {
-                    for comment in [key.leaf_decor().prefix(), value.decor().suffix()]
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|raw| raw.as_str())
-                        .map(str::trim)
-                        .filter(|text| text.starts_with('#'))
-                    {
-                        removed_comments.push_str(comment);
-                        removed_comments.push('\n');
-                    }
+                    keep_comments(key, value, removed_comments);
                 }
                 existing.remove(name);
             }
@@ -865,6 +1105,139 @@ fn validate_applied(record: &AppliedSettings, state: &Path, config: &Path) -> Se
 #[cfg(test)]
 mod setup_tests {
     use super::*;
+    use quip_types::{AgentFileAccess, AgentPermissions};
+
+    /// A permission save waits while an activation holds the settings lock,
+    /// then lands on the settings the activation leaves: the applied ones,
+    /// the ones it restored after applying, and the untouched ones it
+    /// restored after the daemon refused to stop.
+    #[test]
+    fn a_live_save_during_an_activation_lands_on_the_settings_it_leaves() {
+        for (apply, restore, prompt) in [
+            (true, false, "settings the activation applied"),
+            (true, true, ""),
+            (false, true, ""),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let store = SettingsStore::open(root.path().join("config")).unwrap();
+            let mut initial = Settings::default();
+            initial.agents.permissions = AgentPermissions::RESEARCH;
+            let baseline = store.initialize(initial).unwrap();
+            let activation = store.lock_activation().unwrap();
+            let mut desired = baseline.settings.clone();
+            desired.system_prompt = "settings the activation applied".into();
+            let prepared = activation.prepare(Some(&baseline.stamp), desired).unwrap();
+
+            let mut edited = baseline.settings.clone();
+            edited.agents.permissions = AgentPermissions::FULL;
+            let (writer, opened) = (store.clone(), baseline.settings.clone());
+            let save = std::thread::spawn(move || writer.update_live(&opened, &edited));
+            std::thread::sleep(Duration::from_millis(200));
+            assert!(!save.is_finished(), "the save waits for the activation");
+            if apply {
+                activation.apply(&prepared).unwrap();
+            }
+            if restore {
+                activation.restore(&prepared).unwrap();
+            }
+            let left = store.load().unwrap();
+            assert!(!save.is_finished());
+            drop(activation);
+
+            let saved = save.join().unwrap().unwrap();
+            assert_eq!(saved.settings.agents.permissions, AgentPermissions::FULL);
+            assert_eq!(saved.settings.system_prompt, prompt);
+            assert_eq!(saved.settings.revision, left.settings.revision + 1);
+            assert_eq!(store.load().unwrap().stamp, saved.stamp);
+        }
+    }
+
+    /// Another writer's change to a different setting is kept, and one to a
+    /// setting this save changes, such as `[agents]` or the backend,
+    /// conflicts.
+    #[test]
+    fn a_live_save_keeps_changes_to_other_settings_and_conflicts_on_its_own() {
+        let root = tempfile::tempdir().unwrap();
+        let store = SettingsStore::open(root.path().join("config")).unwrap();
+        let mut initial = Settings {
+            execution: crate::settings::ExecutionSettings::ManagedOmlx(
+                crate::settings::ManagedOmlxSettings::new("/fixture/python".into()),
+            ),
+            ..Settings::default()
+        };
+        initial.agents.permissions = AgentPermissions::RESEARCH;
+        let opened = store.initialize(initial).unwrap().settings;
+        let elsewhere = |edit: fn(&mut Settings)| {
+            let current = store.load().unwrap();
+            let mut settings = current.settings.clone();
+            edit(&mut settings);
+            store.update(&current.stamp, settings).unwrap();
+        };
+        elsewhere(|settings| {
+            settings.appearance.hide_thinking = false;
+            settings.system_prompt = "Saved elsewhere.".into();
+        });
+
+        let mut edited = opened.clone();
+        edited.agents.permissions.files = AgentFileAccess::ReadWrite;
+        let saved = store.update_live(&opened, &edited).unwrap().settings;
+        assert_eq!(saved.agents.permissions.files, AgentFileAccess::ReadWrite);
+        assert!(!saved.appearance.hide_thinking);
+        assert_eq!(saved.system_prompt, "Saved elsewhere.");
+
+        // `[agents]`, changed elsewhere since the edit began.
+        let mut spawn = opened.clone();
+        spawn.agents.permissions.spawn = false;
+        elsewhere(|settings| settings.agents.max_depth = 5u16.try_into().unwrap());
+        let before = store.load().unwrap();
+        assert!(matches!(
+            store.update_live(&opened, &spawn),
+            Err(SettingsError::Conflict)
+        ));
+        assert_eq!(store.load().unwrap().stamp, before.stamp);
+
+        // A model change against an instance count changed elsewhere.
+        elsewhere(|settings| {
+            let crate::settings::ExecutionSettings::ManagedOmlx(managed) = &mut settings.execution
+            else {
+                unreachable!()
+            };
+            managed.instances = 2.try_into().unwrap();
+        });
+        let mut model = opened.clone();
+        let crate::settings::ExecutionSettings::ManagedOmlx(managed) = &mut model.execution else {
+            unreachable!()
+        };
+        managed.model = "qwen4-standard".into();
+        assert!(matches!(
+            store.update_live(&opened, &model),
+            Err(SettingsError::Conflict)
+        ));
+    }
+
+    /// `with_changes` takes only the leaves `keep` selects, and a table that
+    /// only the edit has is added.
+    #[test]
+    fn selected_changes_are_taken_alone() {
+        let baseline = Settings::default();
+        let mut edited = baseline.clone();
+        edited.agents.permissions = AgentPermissions::RESEARCH;
+        edited.system_prompt = "Edited.".into();
+        edited
+            .model_storage
+            .locations
+            .insert("qwen4-standard".into(), "/models/qwen".into());
+        let live = baseline
+            .with_changes(&baseline, &edited, |change| {
+                change.class < crate::settings::ApplyClass::NextTurn
+            })
+            .unwrap();
+        assert_eq!(live.agents.permissions, AgentPermissions::RESEARCH);
+        assert_eq!(live.system_prompt, "");
+        assert!(live.model_storage.locations.is_empty());
+        let all = live.with_changes(&live, &edited, |_| true).unwrap();
+        assert_eq!(all, edited);
+    }
 
     #[test]
     fn rollback_restores_the_original_document_at_a_new_revision() {
@@ -1108,6 +1481,115 @@ mod cache_tests {
         assert!(cleared.contains("system_prompt = \"\"\n"), "{cleared}");
         let skills = set_leaf(base, "skills.codex", Some("true")).unwrap();
         assert!(skills.contains("codex = true"), "{skills}");
+    }
+
+    /// A table that `settings set` empties and that the settings leave out,
+    /// such as `[agents.mail]`, goes with its last key, because a build
+    /// without agent mail settings refuses it even when it is empty.
+    #[test]
+    fn set_removes_a_table_it_empties_that_the_settings_leave_out() {
+        let base = "schema_version = 1\nrevision = 2\n\n[execution]\nmode = \"journal_only\"\n";
+        let on = set_leaf(base, "agents.mail.paused_root", Some("one_turn")).unwrap();
+        assert!(
+            on.ends_with("[agents.mail]\npaused_root = \"one_turn\"\n"),
+            "{on}"
+        );
+        assert_eq!(
+            set_leaf(&on, "agents.mail.paused_root", Some("hold")).unwrap(),
+            base
+        );
+        assert_eq!(
+            set_leaf(&on, "agents.mail.paused_root", None).unwrap(),
+            base
+        );
+
+        // An empty table already in the file goes when a key of it is unset
+        // or set to its default, and the comment on its header stays.
+        let left = format!("{base}\n# Mail policy\n[agents.mail]\n");
+        let unset = set_leaf(&left, "agents.mail.paused_root", None).unwrap();
+        assert_eq!(unset, format!("{base}# Mail policy\n"));
+        assert_eq!(
+            set_leaf(&left, "agents.mail.paused_root", Some("hold")).unwrap(),
+            unset
+        );
+        // A misspelled key is still refused, and the table is still not a
+        // path to unset.
+        assert!(matches!(
+            set_leaf(&left, "agents.mail.paused_rot", None),
+            Err(SettingsError::Invalid(message)) if message.contains("no setting")
+        ));
+        assert!(matches!(
+            set_leaf(&left, "agents.mail", None),
+            Err(SettingsError::Invalid(message)) if message.contains("names a table")
+        ));
+
+        // A table with other keys, or one a whole-document save keeps, stays.
+        let limits = format!(
+            "{base}\n# agent limits\n[agents]\nmax_depth = 3\n\n[agents.mail]\npaused_root = \"one_turn\"\n"
+        );
+        let held = set_leaf(&limits, "agents.mail.paused_root", Some("hold")).unwrap();
+        assert_eq!(
+            held,
+            format!("{base}\n# agent limits\n[agents]\nmax_depth = 3\n")
+        );
+        let emptied = set_leaf(&held, "agents.max_depth", None).unwrap();
+        assert!(emptied.ends_with("# agent limits\n[agents]\n"), "{emptied}");
+    }
+
+    /// A whole-document save removes an empty table that the settings leave
+    /// out, which neither side of its merge has, and keeps its comments.
+    #[test]
+    fn update_removes_an_empty_table_the_settings_leave_out() {
+        use quip_types::PausedRootMail;
+        let has_mail = |document: &str| {
+            parse_document(document)
+                .unwrap()
+                .get("agents")
+                .and_then(|agents| agents.get("mail"))
+                .is_some()
+        };
+        let root = tempfile::tempdir().unwrap();
+        let store = SettingsStore::open(root.path().join("config")).unwrap();
+        let created = store.initialize(Settings::default()).unwrap();
+        let document = format!(
+            "{}\n# agent limits\n[agents]\nmax_depth = 3\n\n# Mail policy\n[agents.mail]\n",
+            created.toml
+        );
+        // An editor save keeps the document it is given.
+        let edited = store.update_document(&created.stamp, &document).unwrap();
+        assert!(has_mail(&edited.toml));
+
+        let mut settings = edited.settings.clone();
+        settings.system_prompt = "local prompt".into();
+        let saved = store.update(&edited.stamp, settings).unwrap();
+        assert!(!has_mail(&saved.toml), "{}", saved.toml);
+        assert!(
+            saved
+                .toml
+                .contains("# agent limits\n[agents]\nmax_depth = 3\n"),
+            "{}",
+            saved.toml
+        );
+        assert!(saved.toml.ends_with("# Mail policy\n"), "{}", saved.toml);
+        assert_eq!(saved.settings.agents, edited.settings.agents);
+        assert_eq!(saved.settings.system_prompt, "local prompt");
+
+        // One turn and back, by whole-document saves and by `set`.
+        let mut settings = saved.settings.clone();
+        settings.agents.mail.paused_root = PausedRootMail::OneTurn;
+        let on = store.update(&saved.stamp, settings).unwrap();
+        assert!(has_mail(&on.toml), "{}", on.toml);
+        let off = store.update(&on.stamp, saved.settings.clone()).unwrap();
+        assert!(!has_mail(&off.toml), "{}", off.toml);
+        let on = store
+            .set(&off.stamp, "agents.mail.paused_root", Some("one_turn"))
+            .unwrap();
+        assert_eq!(on.settings.agents.mail.paused_root, PausedRootMail::OneTurn);
+        let off = store
+            .set(&on.stamp, "agents.mail.paused_root", Some("hold"))
+            .unwrap();
+        assert!(!has_mail(&off.toml), "{}", off.toml);
+        assert_eq!(off.settings.agents, saved.settings.agents);
     }
 
     #[test]

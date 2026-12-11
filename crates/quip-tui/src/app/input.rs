@@ -1,6 +1,6 @@
 //! Pi 1.8.0 keyboard actions and editor dispatch.
 
-use super::{Action, App, QueuedInputKind, Screen, completion::Menu, search, tree};
+use super::{Action, App, QueuedInputKind, Screen, completion::Menu, patches::Change, search, tree};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use quip_types::DoubleEscapeAction;
 use ratatui::{style::Style, text::Line};
@@ -65,6 +65,19 @@ impl App {
         if other {
             return false;
         }
+        // pi-tui's global debug key comes before search, modals and the focused component. Pi's
+        // `--resume` selector sets no debug handler, and Pi has no screen without a session, so
+        // without an attached chat the key does nothing.
+        if super::debug::is_key(&key, &self.keymap.platform()) {
+            if self.session.is_some() {
+                self.write_debug_log();
+            }
+            return false;
+        }
+        // Alt+O's item focus takes its keys first, and gives up any other.
+        if self.focus.is_some() && self.focus_key(key) {
+            return false;
+        }
         if search::toggle_key(key) {
             if self.fullscreen {
                 self.toggle_search();
@@ -91,6 +104,10 @@ impl App {
         let picker = self.screen == Screen::Picker;
         if self.models.modal.is_some() && !picker {
             self.model_key(key, actions);
+            return false;
+        }
+        if self.permissions.selector.is_some() && !picker {
+            self.permissions_key(key);
             return false;
         }
         if let Some(modal) = self.settings.as_mut().filter(|_| !picker) {
@@ -260,7 +277,7 @@ impl App {
                 );
             }
             KeyCode::Char('x') if control && !alt => {
-                self.copy_last_assistant(actions);
+                self.copy_last_assistant(actions, self.fullscreen);
             }
             KeyCode::Char('g') if control && !alt => {
                 self.input.menu.close();
@@ -270,6 +287,10 @@ impl App {
             KeyCode::Char('t') if control && !alt => {
                 self.thinking = !self.thinking;
                 self.transcript.set_visibility(self.thinking, self.tools);
+                if let (Some(source), Some(paths)) = (&self.settings_source, &self.paths) {
+                    self.thinking_save
+                        .save(source.clone(), paths.clone(), !self.thinking);
+                }
                 self.transcript.add_notice(
                     if self.thinking {
                         "Thinking blocks: visible".into()
@@ -279,12 +300,17 @@ impl App {
                     true,
                 );
             }
+            KeyCode::Char('o') if alt && !control => {
+                self.start_focus();
+                return false;
+            }
             KeyCode::Char('o') if control && !alt => {
-                self.tools = !self.tools;
-                self.transcript.set_visibility(self.thinking, self.tools);
-                let state = if self.tools { "expanded" } else { "collapsed" };
-                self.transcript
-                    .add_notice(format!("Tool output: {state}"), true);
+                // A second Ctrl+O while the first waits for patches leaves
+                // the transcript as it is.
+                match self.prefetch.as_ref().map(|prefetch| &prefetch.change) {
+                    Some(Change::Tools(_)) => self.prefetch = None,
+                    _ => self.change_display(Change::Tools(!self.tools)),
+                }
             }
             KeyCode::PageUp if !control => self.scroll.scroll_by(-REGULAR_PAGE),
             KeyCode::PageDown if !control => self.scroll.scroll_by(REGULAR_PAGE),
@@ -449,8 +475,12 @@ impl App {
     fn refresh_completion_mode(&mut self, explicit_tab: bool) {
         let before = &self.editor.text()[..self.editor.cursor()];
         let forced = explicit_tab || self.input.menu.forced_paths();
+        let opening = !self.input.menu.open();
         self.input.menu.refresh(before);
-        if !self.input.menu.open() {
+        if opening && self.input.menu.open() {
+            // The menu lists extension commands, which the permissions decide.
+            self.watch_permissions();
+        } else if !self.input.menu.open() {
             let cwd = self
                 .session
                 .as_ref()

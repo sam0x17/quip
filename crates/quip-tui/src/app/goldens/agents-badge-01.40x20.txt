@@ -1,0 +1,20 @@
+
+
+
+ Review it on the larger model, then
+ test it on yours.
+
+
+ ⏺ Reviewer(Review the migration in c…)
+   ⎿  Started in the background
+
+ And a tester on my own model.
+
+ ⏺ Tester(Run the store tests and rep…)
+   ⎿  Started in the background
+
+────────────────────────────────────────
+
+────────────────────────────────────────
+/work/fixture/project (main)
+0.0%/1.0M (auto)      local-qwen4 • high

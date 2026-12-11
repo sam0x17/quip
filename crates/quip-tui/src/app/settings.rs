@@ -13,7 +13,7 @@ use crate::{
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use quip_runtime::RuntimePaths;
-use quip_types::{ChatModelState, DisplayProfile, PiThinkingLevel};
+use quip_types::{ChatModelState, DisplayProfile, PiThinkingLevel, TranscriptPreset};
 use ratatui::{
     style::{Modifier, Style},
     text::{Line, Span},
@@ -134,6 +134,11 @@ pub(super) struct Outcome {
     pub message: String,
     pub close: bool,
     pub profile: Option<DisplayProfile>,
+    /// What a partial save wrote, which the modal counts as saved.
+    saved: Option<Draft>,
+    /// The appearance a partial save wrote, to show now: the modal stays
+    /// open and no longer counts it as a change.
+    pub appearance: Option<quip_types::Appearance>,
 }
 
 pub(super) struct Modal {
@@ -357,7 +362,7 @@ impl Modal {
 
     pub(super) fn take_outcome(&mut self) -> Option<Outcome> {
         use oneshot::error::TryRecvError;
-        let outcome = match self.result.as_mut()?.result.try_recv() {
+        let mut outcome = match self.result.as_mut()?.result.try_recv() {
             Ok(outcome) => outcome,
             Err(TryRecvError::Empty) => return None,
             Err(TryRecvError::Closed) => Outcome {
@@ -365,9 +370,18 @@ impl Modal {
                     .into(),
                 close: false,
                 profile: None,
+                saved: None,
+                appearance: None,
             },
         };
         self.result = None;
+        // The saved part is no longer an unsaved change; the rest stays in
+        // the draft for a retry.
+        if let Some(saved) = outcome.saved.take() {
+            outcome.appearance =
+                (saved.appearance != self.original.appearance).then_some(saved.appearance);
+            self.original = saved;
+        }
         if !outcome.close {
             self.error = Some(outcome.message.clone());
         }
@@ -421,7 +435,7 @@ impl Modal {
             Mode::Agents(page) => page.len(),
             Mode::Model => self.model_choice_count(),
             Mode::Instances => self.max_instances.unwrap_or_default() as usize,
-            Mode::Appearance => 3,
+            Mode::Appearance => 9,
             Mode::Context => context::ROWS,
             Mode::Thinking => self.thinking_choices().len() + 1,
             Mode::Info(page) => self.info_entries(page).len() + 1,
@@ -450,6 +464,11 @@ impl Modal {
                 (Mode::Context, 0) => Some(&mut self.draft.context.auto_compaction),
                 (Mode::Appearance, 0) => Some(&mut self.draft.appearance.hide_thinking),
                 (Mode::Appearance, 1) => Some(&mut self.draft.appearance.expand_tool_output),
+                (Mode::Appearance, 3) => Some(&mut self.draft.appearance.collapse.reads),
+                (Mode::Appearance, 4) => Some(&mut self.draft.appearance.collapse.shell),
+                (Mode::Appearance, 5) => Some(&mut self.draft.appearance.collapse.changes),
+                (Mode::Appearance, 6) => Some(&mut self.draft.appearance.collapse.other),
+                (Mode::Appearance, 7) => Some(&mut self.draft.appearance.collapse.mail),
                 _ => None,
             };
             if let Some(value) = toggle {
@@ -524,6 +543,15 @@ impl Modal {
                 candidate.managed_omlx.as_mut().unwrap().instances =
                     NonZeroU32::new(self.selected as u32 + 1).unwrap();
                 self.accept_edit(candidate);
+            }
+            // The preset row goes from compact to Pi 1.8 and back; custom
+            // switches go to compact.
+            Mode::Appearance if self.selected == 2 => {
+                let appearance = &mut self.draft.appearance;
+                appearance.apply(match appearance.preset() {
+                    Some(TranscriptPreset::Compact) => TranscriptPreset::Pi,
+                    Some(TranscriptPreset::Pi) | None => TranscriptPreset::Compact,
+                });
             }
             Mode::Appearance => self.show(Mode::Main),
             Mode::Agents(page) => self.select_agent_option(page),
@@ -897,17 +925,29 @@ impl Modal {
             Mode::Agents(agent_page) => {
                 page(agent_page.title(), agent_page.options(self.draft.agents))
             }
-            Mode::Appearance => page(
-                "Appearance",
-                vec![
-                    checkbox("Show thinking", !self.draft.appearance.hide_thinking),
-                    checkbox(
-                        "Expand tool output",
-                        self.draft.appearance.expand_tool_output,
-                    ),
-                    "Back to settings".into(),
-                ],
-            ),
+            Mode::Appearance => {
+                let appearance = self.draft.appearance;
+                let collapse = appearance.collapse;
+                let preset = match appearance.preset() {
+                    Some(TranscriptPreset::Compact) => "compact",
+                    Some(TranscriptPreset::Pi) => "Pi 1.8",
+                    None => "custom",
+                };
+                page(
+                    "Appearance",
+                    vec![
+                        checkbox("Show thinking", !appearance.hide_thinking),
+                        checkbox("Expand tool output", appearance.expand_tool_output),
+                        format!("Transcript: {preset}"),
+                        checkbox("Collapse reads and searches", collapse.reads),
+                        checkbox("Collapse shell commands", collapse.shell),
+                        checkbox("Collapse edits and writes", collapse.changes),
+                        checkbox("Collapse other tools", collapse.other),
+                        checkbox("Collapse agent mail", collapse.mail),
+                        "Back to settings".into(),
+                    ],
+                )
+            }
             Mode::Context => self.context_page(),
             Mode::Thinking => self.thinking_page(),
             Mode::Info(info_page) => self.info_page(*info_page),
@@ -925,6 +965,9 @@ impl Modal {
         self.hit_rows.clear();
         let mut rows = vec![Line::raw("")];
         let mut cursor = None;
+        // Blank rows around the body that a transfer's notice takes when
+        // the panel is short: first the one below, then the one above.
+        let mut padding_taken = 0;
         if let Some(save) = &self.result {
             let state = save.progress.borrow();
             match &*state {
@@ -943,9 +986,11 @@ impl Modal {
                     phase,
                     percent,
                     detail,
+                    notices,
                 } => {
                     let model = self.draft.model_alias.as_deref().unwrap_or_default();
-                    push_text(&mut rows, &format!("{phase} {model}"), " ", width, accent);
+                    let mut title = Vec::new();
+                    push_text(&mut title, &format!("{phase} {model}"), " ", width, accent);
                     let cells = usize::from(width.saturating_sub(10).min(40));
                     let filled = cells * usize::from(*percent) / 100;
                     let bar = format!(
@@ -953,8 +998,33 @@ impl Modal {
                         "━".repeat(filled),
                         "─".repeat(cells - filled)
                     );
-                    push_text(&mut rows, &bar, " ", width, accent);
-                    push_text(&mut rows, detail, " ", width, muted);
+                    let mut progress = Vec::new();
+                    push_text(&mut progress, &bar, " ", width, accent);
+                    push_text(&mut progress, detail, " ", width, muted);
+                    // The title, bar, detail and cancel hint always show,
+                    // with any error; the notice gets the rest of `height`.
+                    // The renderer drops the dock's top rows when it is
+                    // taller than the screen, which would cut the title and
+                    // then the start of the privacy notice.
+                    let fixed = 2
+                        + title.len()
+                        + progress.len()
+                        + 1
+                        + error_height(self.error.as_deref(), width, muted);
+                    let (notice, taken) = notice_rows(
+                        notices,
+                        width,
+                        usize::from(height).saturating_sub(fixed),
+                        2,
+                        muted,
+                    );
+                    padding_taken = taken;
+                    if padding_taken == 2 {
+                        rows.clear();
+                    }
+                    rows.extend(title);
+                    rows.extend(notice);
+                    rows.extend(progress);
                 }
             }
             if matches!(*state, SaveStatus::Preparing | SaveStatus::Transfer { .. }) {
@@ -1010,13 +1080,13 @@ impl Modal {
                     }
                     // Reserve space for the position, controls, bottom padding,
                     // any note and any error.
-                    let error_height = self.error.as_ref().map_or(0, |error| {
-                        let mut lines = Vec::new();
-                        push_text(&mut lines, error, " ", width, muted);
-                        1 + lines.len()
-                    });
                     let available = usize::from(height)
-                        .saturating_sub(rows.len() + 4 + note_rows.len() + error_height)
+                        .saturating_sub(
+                            rows.len()
+                                + 4
+                                + note_rows.len()
+                                + error_height(self.error.as_deref(), width, muted),
+                        )
                         .max(1);
                     self.hit_rows = push_choices(
                         &mut rows,
@@ -1069,7 +1139,9 @@ impl Modal {
             rows.push(Line::raw(""));
             push_text(&mut rows, error, " ", width, muted);
         }
-        rows.push(Line::raw(""));
+        if padding_taken == 0 {
+            rows.push(Line::raw(""));
+        }
         (rows, cursor)
     }
 
@@ -1087,13 +1159,17 @@ impl Modal {
             let outcome = match session.save_with_progress(draft, control).await {
                 Ok(applied) => Outcome {
                     message: applied.message,
-                    close: true,
+                    close: applied.retry.is_none(),
                     profile: applied.profile,
+                    saved: applied.retry,
+                    appearance: None,
                 },
                 Err(message) => Outcome {
                     message,
                     close: false,
                     profile: None,
+                    saved: None,
+                    appearance: None,
                 },
             };
             let _ = sender.send(outcome);
@@ -1134,6 +1210,93 @@ fn push_text(rows: &mut Vec<Line<'static>>, text: &str, prefix: &str, width: u16
             used += columns;
         }
         rows.push(padded_text(rendered, style));
+    }
+}
+
+/// The rows `error` takes below the body, with the blank row before it.
+fn error_height(error: Option<&str>, width: u16, muted: Style) -> usize {
+    error.map_or(0, |error| {
+        let mut lines = Vec::new();
+        push_text(&mut lines, error, " ", width, muted);
+        1 + lines.len()
+    })
+}
+
+/// A transfer's `notices` in at most `budget` rows, and how many of the
+/// body's `padding` blank rows they also take. The newest message comes
+/// first: it may take the blank rows, and if even they are not enough it
+/// keeps its first rows and ends in "…", so the privacy notice never loses
+/// its first line to the messages before it. Earlier messages follow, newest
+/// first, while each fits whole in what is left of `budget`, and keep their
+/// order on screen.
+fn notice_rows(
+    notices: &[String],
+    width: u16,
+    budget: usize,
+    padding: usize,
+    style: Style,
+) -> (Vec<Line<'static>>, usize) {
+    let Some((newest, earlier)) = notices.split_last() else {
+        return (Vec::new(), 0);
+    };
+    let mut last = Vec::new();
+    push_words(&mut last, newest, " ", width, style);
+    let room = (budget + padding).max(1);
+    if last.len() > room {
+        last.truncate(room);
+        if let Some(row) = last.last_mut() {
+            *row = ellipsized(&row.to_string(), width, style);
+        }
+    }
+    let taken = last.len().saturating_sub(budget).min(padding);
+    let mut left = budget.saturating_sub(last.len());
+    let mut before = Vec::new();
+    for notice in earlier.iter().rev() {
+        let mut message = Vec::new();
+        push_words(&mut message, notice, " ", width, style);
+        if message.len() > left {
+            break;
+        }
+        left -= message.len();
+        before.push(message);
+    }
+    let mut rows: Vec<Line<'static>> = before.into_iter().rev().flatten().collect();
+    rows.extend(last);
+    (rows, taken)
+}
+
+/// The row `row`, which [`push_text`] laid out, cut to end in "…" within
+/// `width`.
+fn ellipsized(row: &str, width: u16, style: Style) -> Line<'static> {
+    let body_width = usize::from(width).saturating_sub(2).max(1);
+    let content = row.strip_prefix(' ').unwrap_or(row).trim_end();
+    let mut kept = String::new();
+    for grapheme in content.graphemes(true) {
+        if kept.width() + grapheme.width() + 1 > body_width {
+            break;
+        }
+        kept.push_str(grapheme);
+    }
+    padded_text(format!(" {}…", kept.trim_end()), style)
+}
+
+/// [`push_text`], breaking lines at spaces, so a command in the text stays
+/// whole where it fits.
+fn push_words(rows: &mut Vec<Line<'static>>, text: &str, prefix: &str, width: u16, style: Style) {
+    let body_width = usize::from(width).saturating_sub(prefix.width() + 1).max(1);
+    for line in safe_text(text).lines() {
+        let mut current = String::new();
+        for word in line.split_whitespace() {
+            if !current.is_empty() && current.width() + 1 + word.width() > body_width {
+                push_text(rows, &current, prefix, width, style);
+                current.clear();
+            }
+            if !current.is_empty() {
+                current.push(' ');
+            }
+            current.push_str(word);
+        }
+        push_text(rows, &current, prefix, width, style);
     }
 }
 
@@ -1331,6 +1494,7 @@ mod tests {
                 Ok(Applied {
                     message: "Settings saved. Application pending.".into(),
                     profile: None,
+                    retry: None,
                 })
             })
         }
@@ -1553,6 +1717,14 @@ mod tests {
         assert_eq!(modal.selected, 2);
         modal.key(key(KeyCode::Esc));
         assert_eq!(modal.selected, 6);
+        // One-turn answers for paused chats toggle in place.
+        use quip_types::PausedRootMail;
+        assert_eq!(modal.draft.agents.mail.paused_root, PausedRootMail::Hold);
+        select(&mut modal, 7);
+        assert_eq!(modal.draft.agents.mail.paused_root, PausedRootMail::OneTurn);
+        assert_eq!(modal.selected, 7);
+        modal.key(key(KeyCode::Char(' ')));
+        assert_eq!(modal.draft.agents.mail.paused_root, PausedRootMail::Hold);
         modal.key(key(KeyCode::Esc));
         assert_eq!(modal.selected, MainRow::Agents.index());
         assert_eq!(modal.key(key(KeyCode::Esc)), Effect::Close);
@@ -1612,6 +1784,99 @@ mod tests {
     }
 
     #[test]
+    fn the_transcript_preset_sets_thinking_and_every_switch_and_checkboxes_make_it_custom() {
+        use quip_types::{Appearance, Collapse};
+        let (_, mut modal) = fixture(false);
+        select(&mut modal, 9);
+        assert!(matches!(modal.mode, Mode::Appearance));
+        let page = |modal: &mut Modal| -> Vec<String> {
+            let (rows, _) = modal.rows(100, 32, Style::default(), Style::default());
+            // Words only: choices align their values in columns.
+            rows.into_iter()
+                .map(|line| {
+                    line.to_string()
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                })
+                .filter(|row| row.contains("] ") || row.contains("Transcript"))
+                .collect()
+        };
+        let shown = |modal: &mut Modal, expected: &[&str]| {
+            let rows = page(modal);
+            assert_eq!(rows.len(), expected.len(), "{rows:?}");
+            for (row, expected) in rows.iter().zip(expected) {
+                assert!(row.ends_with(expected), "{row:?} for {expected:?}");
+            }
+        };
+        shown(
+            &mut modal,
+            &[
+                "[ ] Show thinking",
+                "[ ] Expand tool output",
+                "Transcript compact",
+                "[✔] Collapse reads and searches",
+                "[✔] Collapse shell commands",
+                "[✔] Collapse edits and writes",
+                "[✔] Collapse other tools",
+                "[✔] Collapse agent mail",
+            ],
+        );
+
+        // Enter on the preset row: Pi 1.8 turns every switch off and shows
+        // thinking, as Pi 1.8 draws its transcript.
+        select(&mut modal, 2);
+        assert_eq!(modal.draft.appearance, Appearance::pi());
+        assert!(
+            page(&mut modal)
+                .iter()
+                .any(|row| row.ends_with("Transcript Pi 1.8"))
+        );
+        assert!(modal.changed_appearance().is_some());
+
+        // One switch on makes the values neither preset.
+        modal.key(key(KeyCode::Down));
+        modal.key(key(KeyCode::Char(' ')));
+        assert_eq!(modal.selected, 3);
+        assert!(modal.draft.appearance.collapse.reads);
+        assert_eq!(modal.draft.appearance.preset(), None);
+        assert!(
+            page(&mut modal)
+                .iter()
+                .any(|row| row.ends_with("Transcript custom"))
+        );
+
+        // From custom, the preset row goes to compact, which keeps Ctrl+O's
+        // starting state.
+        modal.draft.appearance.expand_tool_output = true;
+        select(&mut modal, 2);
+        assert_eq!(
+            modal.draft.appearance,
+            Appearance {
+                expand_tool_output: true,
+                ..Appearance::default()
+            }
+        );
+        assert_eq!(modal.draft.appearance.collapse, Collapse::default());
+
+        // Each checkbox toggles its own switch.
+        for (index, switch) in [
+            (3, (|c: Collapse| c.reads) as fn(Collapse) -> bool),
+            (4, |c| c.shell),
+            (5, |c| c.changes),
+            (6, |c| c.other),
+            (7, |c| c.mail),
+        ] {
+            select(&mut modal, index);
+            assert!(!switch(modal.draft.appearance.collapse), "row {index}");
+            modal.key(key(KeyCode::Char(' ')));
+            assert!(switch(modal.draft.appearance.collapse), "row {index}");
+        }
+        select(&mut modal, 8);
+        assert!(matches!(modal.mode, Mode::Main));
+    }
+
+    #[test]
     fn pending_transfer_renders_progress_and_escape_cancels_without_losing_the_draft() {
         let (_, mut modal) = fixture(false);
         modal.draft.model_alias = Some("qwen4-standard".into());
@@ -1658,13 +1923,172 @@ mod tests {
                 .send(Outcome {
                     message: "Download cancelled.".into(),
                     close: false,
-                    profile: None
+                    profile: None,
+                    saved: None,
+                    appearance: None,
                 })
                 .is_ok()
         );
         assert!(!modal.take_outcome().unwrap().close);
         assert_eq!(modal.draft.model_alias.as_deref(), Some("qwen4-standard"));
         assert_eq!(modal.error.as_deref(), Some("Download cancelled."));
+    }
+
+    /// A short panel keeps its title, bar, countdown and hint, and gives up
+    /// the messages before the privacy notice, then the blank rows, before
+    /// any of the notice; the renderer cuts a taller dock from the top.
+    #[test]
+    fn a_short_panel_keeps_the_privacy_notice_and_drops_earlier_messages_first() {
+        let (_, mut modal) = fixture(false);
+        modal.draft.model_alias = Some("qwen4-standard".into());
+        let (control, progress) = SaveControl::new();
+        let (_sender, result) = oneshot::channel();
+        modal.result = Some(PendingSave {
+            control: control.clone(),
+            progress,
+            result,
+        });
+        control.transfer("Downloading", 3, "1.86 GB/62.06 GB".into());
+        control.notice(
+            "Hugging Face refused access to this model (HTTP 403). Looking for Qwen4 35B A3B Standard (8-bit) on Pirate Face…",
+        );
+        control.notice(
+            "Found 28 of 28 files on Pirate Face in mlx-community/Qwen4-35B-A3B-oQ8e-mtp (listed seeders: 0).",
+        );
+        control.notice(
+            "Hugging Face refused access to this model (HTTP 403), so Quip is downloading Qwen4 35B A3B Standard (8-bit) (62.1 GB) from the Pirate Face BitTorrent swarm.\n\
+             Trackers, DHT nodes and peers in the swarm can see your IP address and which model you are downloading.\n\
+             Quip checks every file against its own pinned SHA-256 before installing it, and stops sharing each torrent as soon as all of its files are verified.\n\
+             To turn this fallback off: quip settings set pirate_face_fallback false",
+        );
+        control.detail("Starting in 5 s. Press Ctrl-C to cancel.".into());
+        let mut screen = |width, height| -> Vec<String> {
+            modal
+                .rows(width, height, Style::default(), Style::default())
+                .0
+                .iter()
+                .map(ToString::to_string)
+                .collect()
+        };
+        let has = |screen: &[String], text: &str| screen.iter().any(|row| row.contains(text));
+
+        // Tall enough for everything, with the blank rows around it.
+        let tall = screen(80, 40);
+        assert!(has(&tall, "Looking for Qwen4") && has(&tall, "Found 28 of 28"));
+        assert!(tall[0].trim().is_empty() && tall.last().unwrap().trim().is_empty());
+
+        for (width, height) in [(80, 12), (80, 14), (60, 16), (100, 11)] {
+            let rows = screen(width, height);
+            assert!(rows.len() <= usize::from(height), "{height}: {rows:#?}");
+            assert!(has(&rows, "Downloading qwen4-standard"), "{rows:#?}");
+            assert!(has(&rows, "BitTorrent"), "{rows:#?}");
+            assert!(has(&rows, "pirate_face_fallback false"), "{rows:#?}");
+            assert!(has(&rows, "  3%"), "{rows:#?}");
+            assert!(has(&rows, "Starting in 5 s."), "{rows:#?}");
+            assert!(has(&rows, "escape/ctrl+c"), "{rows:#?}");
+            // The earlier messages went first.
+            assert!(!has(&rows, "Looking for Qwen4"), "{rows:#?}");
+        }
+
+        // Too short for the whole notice: it keeps its first line and ends
+        // in an ellipsis within the panel's width.
+        let rows = screen(80, 9);
+        assert!(rows.len() <= 9, "{rows:#?}");
+        assert!(has(&rows, "Downloading qwen4-standard"), "{rows:#?}");
+        assert!(has(
+            &rows,
+            "Hugging Face refused access to this model (HTTP 403), so Quip"
+        ));
+        assert!(!has(&rows, "pirate_face_fallback false"), "{rows:#?}");
+        let cut = rows
+            .iter()
+            .find(|row| row.trim_end().ends_with('…'))
+            .unwrap_or_else(|| panic!("no ellipsis in {rows:#?}"));
+        assert!(cut.width() < 80, "{cut:?}");
+        assert!(has(&rows, "Starting in 5 s.") && has(&rows, "escape/ctrl+c"));
+    }
+
+    #[test]
+    fn a_pirate_face_notice_shows_above_the_bar_and_the_countdown_can_be_cancelled() {
+        let (_, mut modal) = fixture(false);
+        modal.draft.model_alias = Some("qwen4-standard".into());
+        let (control, progress) = SaveControl::new();
+        let (_sender, result) = oneshot::channel();
+        modal.result = Some(PendingSave {
+            control: control.clone(),
+            progress,
+            result,
+        });
+        control.transfer("Downloading", 40, "24.80 GB/62.06 GB".into());
+        control.notice("Hugging Face refused access to this model (HTTP 403). Looking for Qwen4 on Pirate Face…");
+        control.notice(
+            "Hugging Face refused access to this model (HTTP 403), so Quip is downloading Qwen4 (37.3 GB) from the Pirate Face BitTorrent swarm.\nTo turn this fallback off: quip settings set pirate_face_fallback false",
+        );
+        control.detail("Starting in 5 s. Press Ctrl-C to cancel.".into());
+        assert!(modal.progress_changed());
+        let screen: Vec<String> = modal
+            .rows(80, 40, Style::default(), Style::default())
+            .0
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        let position = |text: &str| {
+            screen
+                .iter()
+                .position(|line| line.contains(text))
+                .unwrap_or_else(|| panic!("missing {text:?} in {screen:#?}"))
+        };
+        let title = position("Downloading qwen4-standard");
+        let looking = position("Hugging Face refused access");
+        let off = position("quip settings set pirate_face_fallback false");
+        let bar = position("40%");
+        let countdown = position("Starting in 5 s.");
+        assert!(title < looking && looking < off && off < bar && bar < countdown);
+        // Broken at spaces within the panel's width.
+        assert!(
+            screen
+                .iter()
+                .all(|line| line.trim_end().chars().count() <= 80)
+        );
+        let words: Vec<&str> = screen
+            .iter()
+            .flat_map(|line| line.split_whitespace())
+            .collect();
+        for word in ["BitTorrent", "Pirate", "Looking", "pirate_face_fallback"] {
+            assert!(words.contains(&word), "{word} in {screen:#?}");
+        }
+
+        // Progress keeps the notice and replaces the countdown.
+        control.transfer(
+            "Downloading from Pirate Face",
+            41,
+            "Pirate Face: 1 peer, 1 seeder".into(),
+        );
+        let screen: Vec<String> = modal
+            .rows(60, 40, Style::default(), Style::default())
+            .0
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert!(
+            screen
+                .iter()
+                .any(|line| line.contains("pirate_face_fallback false"))
+        );
+        assert!(screen.iter().any(|line| line.contains("1 peer, 1 seeder")));
+        assert!(!screen.iter().any(|line| line.contains("Starting in")));
+
+        assert_eq!(modal.key(key(KeyCode::Esc)), Effect::Stay);
+        assert!(control.cancellation().is_cancelled());
+        control.notice("late");
+        control.detail("late".into());
+        assert!(
+            modal
+                .rows(60, 40, Style::default(), Style::default())
+                .0
+                .iter()
+                .all(|line| !line.to_string().contains("late"))
+        );
     }
 
     #[test]
@@ -1686,6 +2110,66 @@ mod tests {
             drop(modal);
             assert_eq!(control.cancellation().is_cancelled(), !applying);
         }
+    }
+
+    /// A save that wrote only its live part, such as the agent permissions
+    /// while a busy daemon defers a model change, keeps the modal open on
+    /// its message and the draft, and no longer counts that part as unsaved.
+    #[tokio::test]
+    async fn a_partial_save_stays_open_and_counts_the_saved_part() {
+        struct Partial {
+            initial: Draft,
+        }
+        impl Session for Partial {
+            fn validate(&self, _: &Draft) -> Result<(), String> {
+                Ok(())
+            }
+            fn save(self: Arc<Self>, draft: Option<Draft>) -> SaveFuture {
+                Box::pin(async move {
+                    let draft = draft.expect("a draft with changes");
+                    Ok(Applied {
+                        message: "Agent permissions and appearance applied. The model change was not applied because the daemon is busy. Retry Save and apply after the current work finishes.".into(),
+                        profile: None,
+                        retry: Some(Draft {
+                            agents: draft.agents,
+                            appearance: draft.appearance,
+                            ..self.initial.clone()
+                        }),
+                    })
+                })
+            }
+        }
+        let (_, mut modal) = fixture(false);
+        modal.session = Arc::new(Partial {
+            initial: modal.original.clone(),
+        });
+        modal.draft.agents.permissions = quip_types::AgentPermissions::RESEARCH;
+        modal.draft.appearance.hide_thinking = false;
+        modal.draft.model_alias = Some("qwen4-standard".into());
+        select(&mut modal, 12);
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            loop {
+                if let Some(outcome) = modal.take_outcome() {
+                    break outcome;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        assert!(!outcome.close);
+        assert_eq!(outcome.appearance, Some(modal.draft.appearance));
+        assert_eq!(modal.error.as_deref(), Some(outcome.message.as_str()));
+        assert_eq!(modal.original.agents, modal.draft.agents);
+        assert_eq!(modal.original.appearance, modal.draft.appearance);
+        assert_eq!(modal.changed_appearance(), None);
+        // Only the model is left to save or discard.
+        let options = modal.main_options();
+        assert_eq!(options[12], "Save and apply changes");
+        assert_eq!(options[13], "Discard changes and close");
+        modal.draft.model_alias = modal.original.model_alias.clone();
+        assert_eq!(modal.main_options()[13], "Close");
     }
 
     #[tokio::test]

@@ -308,10 +308,13 @@ fn tools_paginate_within_the_run_without_filtering_states() {
         expected[1..]
     );
 
+    // Pausing fences the started read-only call; it has no effect to
+    // reconcile, so it settles as interrupted instead of unknown.
     set_state(&mut store, &run, RunState::Paused);
     let paused_tools = store.list_run_tools(run.id, None, 100).unwrap();
     assert_eq!(paused_tools.len(), 3);
-    assert_eq!(paused_tools[2].state, ToolState::OutcomeUnknown);
+    assert_eq!(paused_tools[2].state, ToolState::Settled);
+    assert!(paused_tools[2].outcome.as_ref().unwrap().is_error);
 }
 
 #[test]
@@ -438,7 +441,9 @@ fn query_indexes_are_added_to_existing_databases_and_avoid_payload_sorts() {
     drop(store);
     let db = Connection::open(&path).unwrap();
     db.execute_batch(
-        "DROP INDEX runs_session_id; DROP INDEX runs_executing_id; DROP INDEX tools_run_id;",
+        "DROP INDEX runs_session_id; DROP INDEX runs_executing_id; DROP INDEX tools_run_id;
+         DROP INDEX mail_reply_to; DROP INDEX mail_sender;
+         DROP INDEX tools_session_call; DROP INDEX tools_session_id;",
     )
     .unwrap();
     drop(db);
@@ -448,14 +453,34 @@ fn query_indexes_are_added_to_existing_databases_and_avoid_payload_sorts() {
         store.list_runs(Some(session.id), None, 1).unwrap(),
         std::slice::from_ref(&run)
     );
-    assert_eq!(store.list_run_tools(run.id, None, 1).unwrap(), [tool]);
+    assert_eq!(
+        store.list_run_tools(run.id, None, 1).unwrap(),
+        std::slice::from_ref(&tool)
+    );
     assert_eq!(store.list_executing_runs(None, 1).unwrap(), [run]);
+    let (summaries, _) = store
+        .tool_summaries(session.id, std::slice::from_ref(&tool.call_id))
+        .unwrap();
+    assert_eq!(summaries[0].tool_id, tool.id);
     let db = Connection::open(&path).unwrap();
+    for index in ["mail_reply_to", "mail_sender"] {
+        assert!(
+            db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'index' AND name = ?1)",
+                [index],
+                |row| row.get::<_, bool>(0),
+            )
+            .unwrap(),
+            "{index} was not restored"
+        );
+    }
     for sql in [
         "EXPLAIN QUERY PLAN SELECT record FROM runs WHERE id > '' ORDER BY id LIMIT 1000",
         "EXPLAIN QUERY PLAN SELECT record FROM runs INDEXED BY runs_session_id WHERE session_id = '' AND id > '' ORDER BY id LIMIT 1000",
         "EXPLAIN QUERY PLAN SELECT record FROM runs INDEXED BY runs_executing_id WHERE state IN ('running','waiting') AND id > '' ORDER BY id LIMIT 1000",
         "EXPLAIN QUERY PLAN SELECT record FROM tools INDEXED BY tools_run_id WHERE run_id = '' AND id > '' ORDER BY id LIMIT 1000",
+        "EXPLAIN QUERY PLAN SELECT record FROM tools INDEXED BY tools_session_call WHERE session_id = '' AND call_id = '' ORDER BY rowid DESC LIMIT 1",
+        "EXPLAIN QUERY PLAN SELECT record FROM tools INDEXED BY tools_session_id WHERE session_id = '' AND id > '' ORDER BY id LIMIT 1000",
     ] {
         let plan = db
             .prepare(sql)

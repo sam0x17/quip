@@ -149,7 +149,7 @@ impl Supervisor {
             .ok_or_else(|| {
                 Unavailable::Diagnostic(protocol(
                     ErrorCode::Busy,
-                    "too many chats are using extensions; retry shortly",
+                    crate::extensions::TOO_MANY_CHATS,
                 ))
             })
     }

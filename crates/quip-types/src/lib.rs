@@ -18,10 +18,15 @@ mod message;
 mod preferences;
 mod protocol;
 mod retry;
+mod tool_display;
+mod tool_target;
 mod transfer;
 
+pub mod image;
+pub mod rpc;
+
 pub use agent::*;
-pub use appearance::Appearance;
+pub use appearance::{Appearance, Collapse, TranscriptPreset};
 pub use chat_models::*;
 pub use command::*;
 pub use goal::*;
@@ -34,6 +39,8 @@ pub use message::*;
 pub use preferences::*;
 pub use protocol::*;
 pub use retry::*;
+pub use tool_display::*;
+pub use tool_target::*;
 pub use transfer::*;
 
 pub const JOURNAL_VERSION: u32 = 1;
@@ -42,8 +49,14 @@ pub const JOURNAL_VERSION: u32 = 1;
 /// added Claude Code and Codex imports and exports (`InspectForeign`,
 /// `CommitForeign`, `ExportExternal`, their results and the
 /// `ForeignImportPublished` event), `ListChatModels` and the `ScopedThinking`
-/// chat model change.
-pub const PROTOCOL_VERSION: u32 = 4;
+/// chat model change. Version 5 added agent comms: status mail, mail from
+/// Quip itself and delivery decisions, which earlier clients cannot decode
+/// either, run origins, mailbox summaries, each inbox item's state, and
+/// background jobs: `ListJobs`, `KillJob`, `ServerResult::Jobs`,
+/// `MailEvent::JobExited` and `MailEvent::JobLost`. Version 6 added the
+/// `WaitingForSettings` turn phase of a turn held while `settings.toml`
+/// cannot be read, which earlier clients cannot decode in a preview.
+pub const PROTOCOL_VERSION: u32 = 6;
 /// Lifecycle requests must also work while replacing the previous executable.
 pub const LIFECYCLE_PROTOCOL_VERSION: u32 = 1;
 

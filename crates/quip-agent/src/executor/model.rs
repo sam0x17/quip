@@ -1,5 +1,4 @@
 use super::*;
-use std::time::Instant;
 
 impl Executor {
     pub(super) async fn generate(
@@ -53,24 +52,53 @@ impl Executor {
         }
     }
 
+    /// Summarize older context into a checkpoint. `fixed` is the fixed
+    /// prompt of the request that needs the room; where the engine counts
+    /// tokens, the plan uses its count instead of the estimate in `costs`.
     pub(super) async fn compact(
         &self,
-        (lease, provider): (RunLease, &OpenAiProvider),
+        (lease, provider, fixed): (RunLease, &OpenAiProvider, &FixedPrompt),
         loaded: &LoadedContext,
         policy: CompactionPolicy,
         costs: &ContextCosts,
         reason: CompactionReason,
         (cancellation, revoked): (&Cancellation, Option<&Cancellation>),
     ) -> Result<Compacted, ExecutorError> {
-        // Say why when no summary can fit beside the system prompt.
+        let mut costs = costs.clone();
+        if !costs.system_counted {
+            match self
+                .count_fixed(provider, fixed, (cancellation, revoked))
+                .await
+            {
+                FixedCount::Counted(tokens) => costs.count_system(tokens),
+                FixedCount::Unavailable => {}
+                FixedCount::Cancelled => {
+                    return Err(ExecutorError::Invariant("compaction cancelled".into()));
+                }
+                FixedCount::Revoked => return Err(ExecutorError::EngineDisabled),
+            }
+        }
+        // The notes follow the summary in every later request, so the plan
+        // makes room for them as it does for the system prompt.
+        let notes = self
+            .journal
+            .controller_notes(loaded.branch.session_id)
+            .await?
+            .unwrap_or_default();
+        costs.fixed.other = costs
+            .fixed
+            .other
+            .saturating_add(compaction::notes_tokens(&notes));
+        // Say why when no summary can fit beside the system prompt and the
+        // notes.
         policy
-            .check_fixed_fit(costs)
+            .check_fixed_fit(&costs)
             .map_err(|error| ExecutorError::Context(error.to_string()))?;
         let plan = compaction::plan_compaction(
             &loaded.projection,
             loaded.branch.context_revision,
             policy,
-            costs.clone(),
+            costs,
             reason,
         )
         .map_err(|error| match error {
@@ -114,6 +142,7 @@ impl Executor {
                 return Err(failure);
             }
         };
+        let prepared = prepared.with_controller_notes(notes);
         if cancellation.is_cancelled() {
             return Err(ExecutorError::Invariant("compaction cancelled".into()));
         }
@@ -246,89 +275,6 @@ pub fn blocked_image_costs(projection: &NativeProjection) -> ContextCosts {
             .collect(),
         system_counted: false,
     }
-}
-
-/// What counting a request's system prompt needs.
-#[derive(Clone, Copy)]
-pub struct SystemCount<'a> {
-    pub cache: &'a SystemTokenCache,
-    pub provider: &'a OpenAiProvider,
-    /// The chat model of the request, which keys the count.
-    pub model: &'a str,
-    /// The request's options, so the count uses its reasoning level and
-    /// output limit.
-    pub options: &'a RequestOptions,
-}
-
-/// Replace the estimated system prompt and tool schemas in `costs` with
-/// their count by the backend's tokenizer, when the estimate is above
-/// [`compaction::MEASURED_SYSTEM_TOKENS`] and the provider counts tokens.
-/// The count comes from the cache, or from counting a request that carries
-/// the projection's system prompt and tools without its messages, which is
-/// then cached. When the backend refuses that request, as a chat template
-/// that requires a user query does, the prompt is counted with the one user
-/// message [`compaction::SYSTEM_COUNT_USER_MESSAGE`]. Smaller prompts keep
-/// the estimate, so their requests are unchanged. A failed count keeps the
-/// estimate too, and is not sent again for
-/// [`compaction::SYSTEM_COUNT_RETRY_AFTER`]; the request's own count
-/// reports a failure that stops it.
-pub async fn measure_system_costs(
-    costs: &mut ContextCosts,
-    projection: &NativeProjection,
-    blobs: &BlobStore,
-    count: SystemCount<'_>,
-) {
-    if costs.fixed.system() <= compaction::MEASURED_SYSTEM_TOKENS
-        || !count.provider.supports_token_counting()
-    {
-        return;
-    }
-    let key = compaction::SystemKey::new(count.model, &projection.system);
-    let tokens = match count.cache.get(&key) {
-        Some(tokens) => tokens,
-        None => {
-            if count.cache.failed_recently(&key, Instant::now()) {
-                return;
-            }
-            let Some(tokens) = count_system(projection, blobs, count).await else {
-                count.cache.insert_failure(key, Instant::now());
-                return;
-            };
-            let configured = compaction::ConfiguredPrompt::of(&projection.system);
-            count.cache.insert(key, configured, tokens);
-            tokens
-        }
-    };
-    costs.fixed = costs.fixed.with_measured_system(tokens);
-    costs.system_counted = true;
-}
-
-/// The backend's count of a request that carries the projection's system
-/// prompt and tools without its messages. A chat template that requires a
-/// user query, raising "No user query found in messages." without one,
-/// refuses such a request; when it is refused rather than failing in
-/// transit, a request with the one user message
-/// [`compaction::SYSTEM_COUNT_USER_MESSAGE`] is counted instead. That
-/// message's few tokens are charged with the prompt, so the count never
-/// falls short of the prompt's.
-async fn count_system(
-    projection: &NativeProjection,
-    blobs: &BlobStore,
-    count: SystemCount<'_>,
-) -> Option<u64> {
-    let mut request =
-        bridge::prepare_request_from(projection, projection.messages.len(), blobs, count.options)
-            .ok()?;
-    match count.provider.count_tokens(&request).await {
-        Ok(counted) => return Some(counted.input_tokens),
-        Err(error) if error.is_transient() => return None,
-        Err(_) => {}
-    }
-    request.messages.push(quip_models::RequestMessage::user(
-        compaction::SYSTEM_COUNT_USER_MESSAGE,
-    ));
-    let counted = count.provider.count_tokens(&request).await.ok()?;
-    Some(counted.input_tokens)
 }
 
 /// The result of an in-turn compaction.

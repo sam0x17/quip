@@ -353,6 +353,26 @@ fn the_fakes_refuse_other_invocations_and_non_empty_homes() {
 }
 
 #[test]
+fn the_rules_match_the_tested_cli_versions() {
+    // Changing a fake CLI's version must force a review of the rules checked
+    // against that version.
+    assert!(
+        FAKE_CLAUDE.contains(&format!(
+            "FAKE_CLAUDE_VERSION:-{}}}",
+            quip_external_config::claude::models::TESTED_CLAUDE_VERSION
+        )),
+        "fixtures/fake-cli/claude reports another version; review claude::models::ALIASES"
+    );
+    assert!(
+        FAKE_CODEX.contains(&format!(
+            "FAKE_CODEX_VERSION:-{}}}",
+            quip_external_config::codex::TESTED_CODEX_VERSION
+        )),
+        "fixtures/fake-cli/codex reports another version; review the Codex rules"
+    );
+}
+
+#[test]
 fn versions_parse_from_both_clis() {
     assert_eq!(
         parse_version(b"2.1.340 (Claude Code)\n").as_deref(),

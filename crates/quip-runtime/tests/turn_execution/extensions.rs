@@ -23,8 +23,11 @@ fn hello_extension() -> PathBuf {
                 return path.into();
             }
             let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+            // The test runs in this crate's directory and the build in the
+            // workspace, so a relative target directory is made absolute
+            // once, against the workspace, for both of them.
             let target = std::env::var_os("CARGO_TARGET_DIR")
-                .map(PathBuf::from)
+                .map(|dir| workspace.join(dir))
                 .unwrap_or_else(|| workspace.join("target"))
                 .join("hello-extension-fixture");
             let status = std::process::Command::new(option_env!("CARGO").unwrap_or("cargo"))
@@ -405,12 +408,15 @@ async fn disabled_extension_is_refused_without_starting() {
     let (disabled, disabled_ready) = oneshot::channel();
     let provider = ProviderTask(Some(tokio::spawn(async move {
         // Disabled from the start: nothing is advertised, and a guessed call
-        // is refused by the executor.
+        // is refused before any process starts.
         let (mut stream, first) = request(&provider).await;
         assert!(!has_tool(&first));
         reply(&mut stream, &tool("guess", GREET, json!({"name": "Ada"}))).await;
         let (mut stream, second) = request(&provider).await;
-        assert!(model_saw(&second, "exceeds this agent's permissions"));
+        assert!(model_saw(
+            &second,
+            "Extension is disabled in global settings."
+        ));
         reply(&mut stream, &done()).await;
 
         // Disabled after the tool was advertised to a running turn.

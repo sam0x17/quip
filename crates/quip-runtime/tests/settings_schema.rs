@@ -258,6 +258,41 @@ fn nested_preference_maps_merge_by_leaf_and_keep_their_comments() {
 }
 
 #[test]
+fn the_pirate_face_fallback_is_on_unless_the_file_turns_it_off() {
+    // A file from before the key, and a new one, leave the fallback on and
+    // never write the key.
+    assert!(Settings::default().pirate_face_fallback);
+    let settings = Settings::from_toml(PREFERENCES).unwrap();
+    assert!(settings.pirate_face_fallback);
+    assert!(!settings.to_toml().unwrap().contains("pirate_face_fallback"));
+
+    // Schema 1 takes the key as an addition, written only when it is off.
+    let document = PREFERENCES.replace(
+        "revision = 4\n",
+        "revision = 4\npirate_face_fallback = false # No BitTorrent.\n",
+    );
+    let off = Settings::from_toml(&document).unwrap();
+    assert!(!off.pirate_face_fallback);
+    assert_eq!(off.schema_version, SETTINGS_SCHEMA_VERSION);
+    let toml = off.to_toml().unwrap();
+    assert!(toml.contains("pirate_face_fallback = false"), "{toml}");
+    assert_eq!(Settings::from_toml(&toml).unwrap(), off);
+
+    // Turning it back on keeps the user's other values and comments and
+    // removes only the key.
+    let root = tempfile::tempdir().unwrap();
+    let (store, saved) = store_with(root.path(), &document);
+    assert!(!saved.settings.pirate_face_fallback);
+    let mut settings = saved.settings.clone();
+    settings.pirate_face_fallback = true;
+    let restored = store.update(&saved.stamp, settings).unwrap();
+    assert!(!restored.toml.contains("pirate_face_fallback"));
+    assert!(restored.toml.contains("# Per-model levels."));
+    assert!(restored.toml.contains("reserve_tokens = 32768"));
+    assert!(restored.settings.pirate_face_fallback);
+}
+
+#[test]
 fn documents_up_to_eight_mebibytes_are_accepted() {
     assert_eq!(MAX_SETTINGS_BYTES, 8 * 1024 * 1024);
     let root = tempfile::tempdir().unwrap();

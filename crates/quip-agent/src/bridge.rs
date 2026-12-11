@@ -816,6 +816,7 @@ mod tests {
             },
             artifacts: Arc::new(StoredArtifacts(blobs.clone())),
             process_observer: Arc::new(NoProcess),
+            jobs: None,
         };
         let output = NativeTools::new()
             .execute(

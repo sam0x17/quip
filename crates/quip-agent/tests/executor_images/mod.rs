@@ -727,10 +727,11 @@ async fn repeated_image_turns_on_a_32k_context_keep_every_newest_image() {
         let server = ScriptedServer::start(None).await;
         let mut fixture = Fixture::new(server.endpoint.clone());
         fixture.executor.policy = CompactionPolicy::for_capacity(32_768, 4_096).unwrap();
-        // The fixture's prompt and native tools cost about 3,900 tokens. Grow
-        // them to the roughly 10,000 a daemon's full tool set costs, so four
-        // screenshots no longer fit the default summary budget's leftover.
-        fixture.executor.custom_system_prompt = "Keep answers short. ".repeat(275);
+        // The fixture's prompt and native tools are estimated at about 1,400
+        // tokens. Grow them to about 10,000, near the 11,000 a daemon's full
+        // tool set with the browser is estimated at, so four screenshots no
+        // longer fit the default summary budget's leftover.
+        fixture.executor.custom_system_prompt = "Keep answers short. ".repeat(1_075);
         for turn in 0..TURNS {
             let attachments = (0..per_turn)
                 .map(|index| {

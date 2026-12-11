@@ -18,6 +18,8 @@ pub mod chat_setup;
 #[cfg(feature = "client")]
 mod client;
 #[cfg(feature = "server")]
+mod context_page;
+#[cfg(feature = "server")]
 pub mod engine;
 #[cfg(feature = "server")]
 mod ephemeral;
@@ -63,16 +65,18 @@ mod state;
 mod transfer;
 #[cfg(feature = "client")]
 mod transfer_client;
+#[cfg(feature = "client")]
+pub mod turn;
 #[cfg(feature = "server")]
 pub mod update_queue;
 
 #[cfg(feature = "server")]
 pub use browser::LightpandaConfig;
 #[cfg(feature = "client")]
-pub use client::{Client, proxy_rpc};
+pub use client::{Client, proxy_rpc, reconciliation};
 pub use environment::{EnvironmentStore, SessionCreation};
 #[cfg(feature = "server")]
-pub use execution::ExecutionConfig;
+pub use execution::{ExecutionConfig, JobConfig};
 #[cfg(feature = "client")]
 pub use lifecycle::{abort_shutdown, commit_shutdown, lifecycle_status, prepare_shutdown};
 pub use lifecycle::{goals_paused_notice, read_shutdown_receipt};

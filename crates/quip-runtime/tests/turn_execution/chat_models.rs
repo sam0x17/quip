@@ -596,9 +596,10 @@ async fn context_ceilings_are_validated_clamped_and_reach_the_request() {
     let initial = state(&mut client, session.id).await;
     assert_eq!(initial.context_limit, 200_000);
     // The configured limit is not a power of two but remains selectable.
-    // Quip's own prompt and tools leave a 16K ceiling no room for a retried
-    // summary below its trigger, so its smallest choice is 32K.
-    assert_eq!(initial.context_choices, [32_768, 65_536, 131_072, 200_000]);
+    assert_eq!(
+        initial.context_choices,
+        [16_384, 32_768, 65_536, 131_072, 200_000]
+    );
     assert_eq!(initial.display.context_tokens, 200_000);
     assert_eq!(
         initial.context_reason,
@@ -608,7 +609,7 @@ async fn context_ceilings_are_validated_clamped_and_reach_the_request() {
         initial.context_hint,
         "Raising it requires a larger context_tokens in the backend settings and a daemon restart."
     );
-    for tokens in [8_192, 16_384, 50_000, 262_144] {
+    for tokens in [8_192, 50_000, 262_144] {
         let result = client
             .request(update(&initial, ChatModelChange::Context(Some(tokens))))
             .await;
@@ -683,7 +684,7 @@ async fn context_ceilings_are_validated_clamped_and_reach_the_request() {
     let shrunk = state(&mut client, session.id).await;
     assert_eq!(shrunk.preferences.context_tokens, Some(131_072));
     assert_eq!(shrunk.display.context_tokens, 100_000);
-    assert_eq!(shrunk.context_choices, [32_768, 65_536, 100_000]);
+    assert_eq!(shrunk.context_choices, [16_384, 32_768, 65_536, 100_000]);
     let payload = finish_turn(&mut client, &listener, &session).await;
     assert_eq!(payload["max_tokens"], 12_500);
     daemon.stop().await;
@@ -703,7 +704,7 @@ async fn context_ceilings_are_validated_clamped_and_reach_the_request() {
     // The catalog reports the measured ceiling, not the configured one.
     assert_eq!(catalog(&mut client).await.models[0].context_tokens, 50_000);
     assert_eq!(measured.models[0].context_tokens, 50_000);
-    assert_eq!(measured.context_choices, [32_768, 50_000]);
+    assert_eq!(measured.context_choices, [16_384, 32_768, 50_000]);
     assert_eq!(measured.display.context_tokens, 50_000);
     assert_eq!(
         measured.context_reason,
@@ -752,12 +753,11 @@ async fn compact_keeps_recent_messages_within_the_chat_ceiling() {
 async fn a_ceiling_too_small_for_project_instructions_names_a_larger_choice() {
     let (listener, endpoint) = listener().await;
     let fixture = Fixture::new();
-    // About 14,000 estimated tokens of project instructions. With Quip's
-    // own prompt and tools they leave a 32K ceiling no room for its
-    // 8,192-token retried summary below its 24,576-token trigger.
+    // About 8,000 estimated tokens of project instructions. With Quip's own
+    // prompt and tools they no longer fit below a 16K ceiling's trigger.
     std::fs::write(
         fixture.cwd.join("AGENTS.md"),
-        "Follow this project rule. ".repeat(480),
+        "Follow this project rule. ".repeat(770),
     )
     .unwrap();
     let (daemon, mut client) = fixture
@@ -765,7 +765,7 @@ async fn a_ceiling_too_small_for_project_instructions_names_a_larger_choice() {
         .await;
     let session = fixture.session(&mut client).await;
     let initial = state(&mut client, session.id).await;
-    assert_eq!(initial.context_choices.first(), Some(&32_768));
+    assert_eq!(initial.context_choices.first(), Some(&16_384));
     finish_turn_with(
         &mut client,
         &listener,
@@ -776,10 +776,10 @@ async fn a_ceiling_too_small_for_project_instructions_names_a_larger_choice() {
     change(
         &mut client,
         &initial,
-        ChatModelChange::Context(Some(32_768)),
+        ChatModelChange::Context(Some(16_384)),
     )
     .await;
-    let advice = "choose 65536 tokens or more in /model";
+    let advice = "choose 32768 tokens or more in /model";
 
     // /compact cannot make room: it says so before sending any request.
     let ServerResult::Session(current) = ask(
@@ -856,9 +856,12 @@ async fn a_ceiling_too_small_for_project_instructions_names_a_larger_choice() {
     assert_eq!(run.state, RunState::Blocked);
     let reason = run.reason.unwrap_or_default();
     assert!(
-        reason.starts_with("the chat's 32768-token context ceiling cannot hold"),
+        reason.starts_with("the chat's 16384-token context ceiling cannot hold"),
         "{reason}"
     );
-    assert!(reason.ends_with(advice), "{reason}");
+    assert!(reason.contains(advice), "{reason}");
+    // Without a tokenizer endpoint the costs are estimates, and the reason
+    // says how to have them counted.
+    assert!(reason.ends_with("Quip counts them exactly"), "{reason}");
     daemon.stop().await;
 }

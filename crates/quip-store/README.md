@@ -1,8 +1,12 @@
 # quip-store
 
+> Part of [Quip](https://github.com/sam0x17/quip), a local coding agent. To install Quip, run
+> `cargo install --locked quip-cli`. This crate serves Quip's own crates, and
+> its API may change in any 0.x release.
+
 The SQLite journal for [Quip](https://github.com/sam0x17/quip). It stores
 sessions, immutable conversation trees, run ownership, tool outcomes, and mail
-between sessions. Publication is disabled while the workspace is under development.
+between sessions.
 
 `Store` is synchronous. The runtime owns it on a blocking worker and acquires the
 daemon directory lock before opening the database or recovering interrupted runs.
@@ -92,6 +96,18 @@ limit can shorten a page. Continue branch history from the last returned node
 (newest first, exclusive cursor), and events or mail from the last returned
 sequence. `list_sessions` currently returns a bounded recent window without a
 pagination cursor.
+
+`read_session_events` pages one session's events through the
+`events_session` index, and `session_head` gives the sequence of its newest
+event. `session_heads_since(after)` names each session with events after a
+sequence and its newest one, reading only the rows after the cursor. A caller
+that keeps the `last_event_sequence` it read after each transaction learns
+which sessions later commits touched. Only committed rows are reported; the
+next commit can reuse the sequence numbers of a transaction that rolled back.
+`read_session_nodes` pages all of one session's nodes, on every branch, in the
+order they were appended through the `nodes_session` index, continuing from the
+last returned node. `session_node_times` reads when up to a page's worth of one
+session's nodes were appended, without decoding them.
 
 `list_runs` and `list_run_tools` page in ascending ID order with exclusive cursors.
 Their indexes avoid sorting record payloads before the byte limit is applied.

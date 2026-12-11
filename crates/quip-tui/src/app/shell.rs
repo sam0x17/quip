@@ -51,6 +51,7 @@ impl App {
                 output: String::new(),
                 truncated: false,
                 artifact: None,
+                output_offset: 0,
             });
         }
         true

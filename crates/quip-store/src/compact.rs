@@ -82,11 +82,13 @@ pub fn checkpoint_payload(
     source_revision: Revision,
     system_checkpoint: SystemPatch,
 ) -> Result<NodePayload> {
+    // An imported chat has no agents or mail for notes to restate.
     let payload = NodePayload::Compaction {
         summary,
         first_kept,
         source_revision,
         system_checkpoint,
+        controller_notes: None,
     };
     validate_checkpoint(&payload)?;
     Ok(payload)
@@ -207,6 +209,7 @@ mod tests {
             first_kept: None,
             source_revision,
             system_checkpoint: SystemPatch::default(),
+            controller_notes: None,
         };
         assert!(matches!(
             store.commit_compaction(&stale, Some(checkpoint(0)), 3),
