@@ -30,7 +30,10 @@ use crate::{
     palette::Probe,
     presentation,
     terminal::TerminalGuard,
-    theme::{controller::ThemeController, registry::Registry},
+    theme::{
+        controller::{self, ThemeController},
+        registry::Registry,
+    },
     transcript::{Transcript, TranscriptTheme, safe_text},
 };
 use crossterm::event::{Event, EventStream, KeyCode, KeyEventKind, KeyModifiers, MouseEventKind};
@@ -172,6 +175,9 @@ pub(crate) async fn run(
     draw.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut expiry = tokio::time::interval(Duration::from_secs(1));
     expiry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut theme_watch = tokio::time::interval(controller::WATCH_INTERVAL);
+    theme_watch.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut theme_read: Option<tokio::task::JoinHandle<controller::Reloaded>> = None;
     let mut dirty = true;
     let mut paste_read: Option<attachments::Read> = None;
     'ui: loop {
@@ -222,6 +228,24 @@ pub(crate) async fn run(
             }
             _ = expiry.tick(), if app.screen == Screen::Picker && !app.pending && !app.switching && app.rows.iter().any(|row| row.ephemeral) => {
                 let _ = actions.try_send(Action::CheckEphemeral);
+            }
+            // Pi's theme watcher: look at the shown custom theme's file, and read it again off
+            // the UI thread once a change has settled.
+            _ = theme_watch.tick(), if theme_read.is_none() && app.theme.watching() => {
+                let mut stamps = Vec::new();
+                for file in app.theme.watched_files() {
+                    let metadata = tokio::fs::metadata(&file).await.ok();
+                    stamps.push(metadata.as_ref().and_then(controller::Stamp::of));
+                }
+                if let Some(read) = app.theme.watch_tick(&stamps) {
+                    theme_read = Some(tokio::task::spawn_blocking(move || read.run()));
+                }
+            }
+            reloaded = async { theme_read.as_mut().expect("a theme read").await }, if theme_read.is_some() => {
+                theme_read = None;
+                if let Ok(reloaded) = reloaded {
+                    dirty |= app.theme_file_changed(reloaded);
+                }
             }
             event = events.next() => match event {
                 Some(Ok(event)) => {
@@ -642,6 +666,15 @@ impl App {
             }
         }
         self.update_theme();
+    }
+
+    /// The theme watch read the shown theme's file again. Returns whether the styles changed.
+    fn theme_file_changed(&mut self, reloaded: controller::Reloaded) -> bool {
+        let changed = self.theme.reloaded(reloaded);
+        if changed {
+            self.update_theme();
+        }
+        changed
     }
 
     fn update_theme(&mut self) {

@@ -135,6 +135,8 @@ pub(crate) struct Registry {
     named: Vec<Named>,
     collisions: Vec<Collision>,
     warnings: Vec<Warning>,
+    /// The theme directories, the config directory's first.
+    directories: Vec<PathBuf>,
 }
 
 /// Pi's built-in `dark` and `light`, parsed once.
@@ -166,6 +168,27 @@ impl Registry {
             Some(named) => named.theme.as_ref().map(Found::Theme).map_err(Clone::clone),
             None => Err(format!("Theme not found: {name}")),
         }
+    }
+
+    /// Pi's theme watcher's `registeredThemes.set`: from now on `name` selects `theme`, the
+    /// watched file read again, wherever the theme it selected before came from.
+    pub(crate) fn replace(&mut self, name: &str, theme: ResolvedTheme) {
+        if let Some(entry) = self.themes.iter_mut().find(|entry| entry.name == name) {
+            entry.theme = theme;
+        } else if let Some(named) = self.named.iter_mut().find(|named| named.stem == name) {
+            named.theme = Ok(theme);
+        } else {
+            self.named.push(Named {
+                stem: name.to_owned(),
+                theme: Ok(theme),
+            });
+        }
+    }
+
+    /// The theme directories, `themes` under the config directory first, then Pi's, where
+    /// Pi's watcher looks for the file of the theme shown.
+    pub(crate) fn directories(&self) -> &[PathBuf] {
+        &self.directories
     }
 
     /// Pi's `getAvailableThemesWithPaths`: `system` first, then every other name once, sorted
@@ -556,6 +579,7 @@ pub(crate) fn build(sources: &Sources) -> Registry {
         named,
         collisions,
         warnings: loader.warnings,
+        directories: theme_dirs,
     }
 }
 

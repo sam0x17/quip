@@ -1,14 +1,24 @@
 //! Pi's theme controller (`theme-controller.js`): the one place that installs the terminal's
 //! styles. It resolves the theme setting against the terminal's appearance, falls back to the
-//! `system` theme with Pi's notice, previews a highlighted theme, and follows the terminal's
-//! color reports.
+//! `system` theme with Pi's notice, previews a highlighted theme, follows the terminal's color
+//! reports, and, as Pi's theme watcher does, shows the edits to the file of the custom theme on
+//! screen as they are saved.
 
 use super::{
     Appearance,
+    file::{self, ResolvedTheme},
     registry::{Found, Registry, SYSTEM},
     setting,
 };
 use crate::palette::{self, ActiveStyles, Reports};
+use std::{
+    path::PathBuf,
+    time::{Duration, SystemTime},
+};
+
+/// How often the theme watch looks at the shown theme's file. A change is read once it has
+/// held for one look, as Pi's watcher waits 100 ms for writes to stop.
+pub(crate) const WATCH_INTERVAL: Duration = Duration::from_millis(250);
 
 pub(crate) struct ThemeController {
     registry: Registry,
@@ -26,6 +36,76 @@ pub(crate) struct ThemeController {
     truecolor: bool,
     /// `COLORFGBG`, which decides the terminal's appearance until it reports its background.
     colorfgbg: Option<String>,
+    /// Pi's theme watcher, while a custom theme is shown.
+    watch: Option<Watch>,
+}
+
+/// Pi's theme watcher (`startThemeWatcher`): the file of the custom theme shown, in a theme
+/// directory, read again once a change to it settles.
+struct Watch {
+    /// The theme shown, whose file this is.
+    name: String,
+    state: WatchState,
+}
+
+enum WatchState {
+    /// The next look takes the first of these files that exists, `<config>/themes/<name>.json`
+    /// before Pi's, as Pi watches only a file that exists.
+    Finding(Vec<PathBuf>),
+    /// Watching `path`, as the last look saw it and as it was last read.
+    Watching {
+        path: PathBuf,
+        seen: Option<Stamp>,
+        read: Option<Stamp>,
+    },
+}
+
+/// What the theme watch compares between looks: a file's length, modification time and inode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Stamp {
+    len: u64,
+    modified: Option<SystemTime>,
+    inode: u64,
+}
+
+impl Stamp {
+    /// The stamp of a regular file, symlinks followed, or `None` for anything else.
+    pub(crate) fn of(metadata: &std::fs::Metadata) -> Option<Self> {
+        use std::os::unix::fs::MetadataExt;
+        metadata.is_file().then(|| Self {
+            len: metadata.len(),
+            modified: metadata.modified().ok(),
+            inode: metadata.ino(),
+        })
+    }
+}
+
+/// A watched theme file to read again off the UI thread.
+#[derive(Debug)]
+pub(crate) struct Reread {
+    name: String,
+    path: PathBuf,
+}
+
+impl Reread {
+    /// Pi's `loadThemeFromPath`, within Quip's file cap. It blocks.
+    pub(crate) fn run(self) -> Reloaded {
+        let theme = file::read(&self.path)
+            .and_then(|bytes| file::parse(&self.path.to_string_lossy(), &bytes))
+            .ok();
+        Reloaded {
+            name: self.name,
+            path: self.path,
+            theme,
+        }
+    }
+}
+
+/// A watched theme file read again: its theme, or `None` when it did not load.
+pub(crate) struct Reloaded {
+    name: String,
+    path: PathBuf,
+    theme: Option<ResolvedTheme>,
 }
 
 impl Default for ThemeController {
@@ -50,6 +130,7 @@ impl ThemeController {
             reports: Reports::default(),
             truecolor: false,
             colorfgbg,
+            watch: None,
         }
     }
 
@@ -131,6 +212,100 @@ impl ThemeController {
         self.apply()
     }
 
+    /// Whether the theme watch looks at a file at its next tick.
+    pub(crate) fn watching(&self) -> bool {
+        self.watch.is_some()
+    }
+
+    /// The files the theme watch looks at next, in order: the shown theme's file in each theme
+    /// directory until one exists, then that file.
+    pub(crate) fn watched_files(&self) -> Vec<PathBuf> {
+        match self.watch.as_ref().map(|watch| &watch.state) {
+            None => Vec::new(),
+            Some(WatchState::Finding(files)) => files.clone(),
+            Some(WatchState::Watching { path, .. }) => vec![path.clone()],
+        }
+    }
+
+    /// One look of the theme watch, given the stamp of each of [`Self::watched_files`] in
+    /// order. Returns the file to read again once a change has held for a look. A missing
+    /// file keeps the theme shown, and the watch reads it again once it is back, as Pi's does.
+    pub(crate) fn watch_tick(&mut self, stamps: &[Option<Stamp>]) -> Option<Reread> {
+        let watch = self.watch.as_mut()?;
+        match &mut watch.state {
+            WatchState::Finding(files) => {
+                let found = files
+                    .iter()
+                    .zip(stamps)
+                    .find_map(|(path, stamp)| Some((path.clone(), (*stamp)?)));
+                match found {
+                    Some((path, stamp)) => {
+                        watch.state = WatchState::Watching {
+                            path,
+                            seen: Some(stamp),
+                            read: Some(stamp),
+                        };
+                    }
+                    None => self.watch = None,
+                }
+                None
+            }
+            WatchState::Watching { path, seen, read } => {
+                let now = stamps.first().copied().flatten();
+                let settled = now.is_some() && now == *seen && now != *read;
+                *seen = now;
+                if !settled {
+                    return None;
+                }
+                *read = now;
+                Some(Reread {
+                    name: watch.name.clone(),
+                    path: path.clone(),
+                })
+            }
+        }
+    }
+
+    /// A watched file read again. Its theme replaces the one its name selected and shows at
+    /// once, as Pi's watcher does. A file that did not load, or one the watch has moved on
+    /// from, keeps the theme shown. Returns whether the styles changed.
+    pub(crate) fn reloaded(&mut self, reloaded: Reloaded) -> bool {
+        let current = self.watch.as_ref().is_some_and(|watch| {
+            watch.name == reloaded.name
+                && matches!(&watch.state, WatchState::Watching { path, .. } if *path == reloaded.path)
+        });
+        let Some(theme) = reloaded.theme.filter(|_| current) else {
+            return false;
+        };
+        self.registry.replace(&reloaded.name, theme);
+        self.refresh(false);
+        true
+    }
+
+    /// Arm Pi's watcher for the theme shown, or stop it. Pi watches neither `system` nor a
+    /// theme named `dark` or `light`, even a custom one, and keeps watching the theme it
+    /// already watches.
+    fn arm(&mut self, shown: Option<String>) {
+        let Some(name) = shown.filter(|name| !matches!(name.as_str(), "dark" | "light" | SYSTEM))
+        else {
+            self.watch = None;
+            return;
+        };
+        if self.watch.as_ref().is_some_and(|watch| watch.name == name) {
+            return;
+        }
+        let files: Vec<PathBuf> = self
+            .registry
+            .directories()
+            .iter()
+            .map(|dir| dir.join(format!("{name}.json")))
+            .collect();
+        self.watch = (!files.is_empty()).then_some(Watch {
+            name,
+            state: WatchState::Finding(files),
+        });
+    }
+
     fn refresh(&mut self, notify: bool) -> Option<String> {
         let appearance = self.terminal_appearance();
         let selected = self.run_override.as_deref().or(self.setting.as_deref());
@@ -156,15 +331,19 @@ impl ThemeController {
             Some(preview) => setting::resolve(preview, appearance).unwrap_or(&self.active),
             None => &self.active,
         };
-        let styles = match self.registry.find(shown).unwrap_or(Found::System) {
-            Found::System => ActiveStyles::system(&self.reports, self.truecolor),
-            Found::Theme(theme) => ActiveStyles::theme(
-                theme.style_table(self.truecolor),
-                &self.reports,
-                self.truecolor,
+        let (styles, watched) = match self.registry.find(shown).unwrap_or(Found::System) {
+            Found::System => (ActiveStyles::system(&self.reports, self.truecolor), None),
+            Found::Theme(theme) => (
+                ActiveStyles::theme(
+                    theme.style_table(self.truecolor),
+                    &self.reports,
+                    self.truecolor,
+                ),
+                Some(shown.to_owned()),
             ),
         };
         palette::install(styles);
+        self.arm(watched);
         notice
     }
 }
@@ -379,6 +558,180 @@ mod tests {
         assert_eq!(controller.save(None), None);
         assert_eq!(controller.active(), "system");
         assert!(controller.save(Some("absent".into())).is_some());
+    }
+
+    /// The registry `make` builds, read again from the same directories.
+    fn rebuild(root: &tempfile::TempDir) -> Registry {
+        registry::build(&Sources {
+            config: &root.path().join("config"),
+            pi_agent_dir: None,
+            home: None,
+            cwd: root.path(),
+            settings: &[],
+            cli: &[] as &[PathBuf],
+            no_themes: false,
+        })
+    }
+
+    fn stamp(len: u64, second: u64, inode: u64) -> Option<Stamp> {
+        Some(Stamp {
+            len,
+            modified: Some(std::time::UNIX_EPOCH + Duration::from_secs(second)),
+            inode,
+        })
+    }
+
+    /// Write `name`'s theme file in the config theme directory, with `accent`.
+    fn write_theme(root: &tempfile::TempDir, name: &str, accent: &str) {
+        let mut document: serde_json::Value = serde_json::from_str(BUILTINS[0].1).unwrap();
+        document["name"] = name.into();
+        document["colors"]["accent"] = accent.into();
+        fs::write(
+            root.path().join(format!("config/themes/{name}.json")),
+            document.to_string(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn the_watch_shows_a_saved_edit_once_it_settles_and_keeps_the_last_good_theme() {
+        let (root, mut controller) = make(Some("mint"), None);
+        controller.apply();
+        assert_eq!(accent(), MINT);
+        let path = root.path().join("config/themes/mint.json");
+        assert!(controller.watching());
+        assert_eq!(controller.watched_files(), std::slice::from_ref(&path));
+        // The first look finds the file, and an unchanged file is not read.
+        assert!(controller.watch_tick(&[stamp(1, 1, 7)]).is_none());
+        assert_eq!(controller.watched_files(), std::slice::from_ref(&path));
+        assert!(controller.watch_tick(&[stamp(1, 1, 7)]).is_none());
+
+        // A change is read once it holds for a look.
+        write_theme(&root, "mint", "#123456");
+        assert!(controller.watch_tick(&[stamp(2, 2, 7)]).is_none());
+        assert!(controller.watch_tick(&[stamp(3, 3, 7)]).is_none());
+        let read = controller.watch_tick(&[stamp(3, 3, 7)]).expect("a change");
+        assert!(controller.reloaded(read.run()));
+        assert_eq!(accent(), Some(Color::Rgb(0x12, 0x34, 0x56)));
+        assert_eq!(controller.active(), "mint");
+
+        // An invalid file keeps the last good theme, and is not read again until it changes.
+        fs::write(&path, "{").unwrap();
+        controller.watch_tick(&[stamp(1, 4, 7)]);
+        let read = controller.watch_tick(&[stamp(1, 4, 7)]).expect("a change");
+        assert!(!controller.reloaded(read.run()));
+        assert_eq!(accent(), Some(Color::Rgb(0x12, 0x34, 0x56)));
+        assert!(controller.watch_tick(&[stamp(1, 4, 7)]).is_none());
+
+        // A missing file keeps it too, and once back, as an editor's atomic save puts a new
+        // file in its place, it is read again.
+        assert!(controller.watch_tick(&[None]).is_none());
+        assert!(controller.watch_tick(&[None]).is_none());
+        assert!(controller.watching());
+        write_theme(&root, "mint", "#00ff88");
+        assert!(controller.watch_tick(&[stamp(9, 5, 8)]).is_none());
+        let read = controller
+            .watch_tick(&[stamp(9, 5, 8)])
+            .expect("a new file");
+        assert!(controller.reloaded(read.run()));
+        assert_eq!(accent(), MINT);
+    }
+
+    #[test]
+    fn the_watch_follows_the_theme_shown_and_drops_a_read_it_moved_on_from() {
+        let (root, mut controller) = make(Some("mint"), None);
+        controller.apply();
+        controller.watch_tick(&[stamp(1, 1, 7)]);
+        write_theme(&root, "mint", "#123456");
+        controller.watch_tick(&[stamp(2, 2, 7)]);
+        let read = controller.watch_tick(&[stamp(2, 2, 7)]).expect("a change");
+        // Pi watches neither the built-ins nor `system`.
+        for setting in [Some("dark"), Some("light"), None] {
+            controller.save(setting.map(str::to_owned));
+            assert!(!controller.watching(), "{setting:?}");
+        }
+        assert!(!controller.reloaded(read.run()));
+        assert_eq!(accent(), fallback_accent());
+        // A preview is shown, so its file is watched, as Pi's `setTheme` starts the watcher.
+        controller.preview(Some("rose".into()));
+        assert_eq!(
+            controller.watched_files(),
+            [root.path().join("config/themes/rose.json")]
+        );
+        controller.preview(None);
+        assert!(!controller.watching());
+        // A theme whose file is in no theme directory is not watched.
+        let mut document: serde_json::Value = serde_json::from_str(BUILTINS[0].1).unwrap();
+        document["name"] = "elsewhere".into();
+        let elsewhere = root.path().join("elsewhere.json");
+        fs::write(&elsewhere, document.to_string()).unwrap();
+        let registry = registry::build(&Sources {
+            config: &root.path().join("config"),
+            pi_agent_dir: None,
+            home: None,
+            cwd: root.path(),
+            settings: &[elsewhere],
+            cli: &[] as &[PathBuf],
+            no_themes: false,
+        });
+        let mut controller = ThemeController::new(registry, Some("elsewhere".into()), None, None);
+        controller.apply();
+        assert_eq!(controller.active(), "elsewhere");
+        assert!(controller.watching());
+        assert!(controller.watch_tick(&[None]).is_none());
+        assert!(!controller.watching());
+        // A custom `dark` is not watched either.
+        write_theme(&root, "dark", "#123456");
+        let mut controller = ThemeController::new(rebuild(&root), Some("dark".into()), None, None);
+        controller.set_truecolor(true);
+        controller.apply();
+        assert_eq!(accent(), Some(Color::Rgb(0x12, 0x34, 0x56)));
+        assert!(!controller.watching());
+    }
+
+    #[test]
+    fn the_watch_prefers_the_config_directory_and_replaces_the_theme_wherever_it_loaded_from() {
+        let root = tempfile::tempdir().unwrap();
+        let pi = root.path().join("pi");
+        fs::create_dir_all(pi.join("themes")).unwrap();
+        fs::create_dir_all(root.path().join("config/themes")).unwrap();
+        let mut document: serde_json::Value = serde_json::from_str(BUILTINS[0].1).unwrap();
+        document["name"] = "mint".into();
+        document["colors"]["accent"] = "#00ff88".into();
+        // The theme loads from `theme_paths`, while both theme directories hold a file of its
+        // name, as Pi's watcher looks in its own directory whatever the theme's source.
+        let listed = root.path().join("listed.json");
+        fs::write(&listed, document.to_string()).unwrap();
+        fs::write(pi.join("themes/mint.json"), document.to_string()).unwrap();
+        let registry = registry::build(&Sources {
+            config: &root.path().join("config"),
+            pi_agent_dir: Some(&pi),
+            home: None,
+            cwd: root.path(),
+            settings: &[listed],
+            cli: &[] as &[PathBuf],
+            no_themes: false,
+        });
+        let mut controller = ThemeController::new(registry, Some("mint".into()), None, None);
+        controller.set_truecolor(true);
+        controller.apply();
+        let files = controller.watched_files();
+        assert_eq!(
+            files,
+            [
+                root.path().join("config/themes/mint.json"),
+                pi.join("themes/mint.json")
+            ]
+        );
+        // The config directory has no such file, so Pi's is watched.
+        assert!(controller.watch_tick(&[None, stamp(1, 1, 7)]).is_none());
+        assert_eq!(controller.watched_files(), [pi.join("themes/mint.json")]);
+        document["colors"]["accent"] = "#123456".into();
+        fs::write(pi.join("themes/mint.json"), document.to_string()).unwrap();
+        controller.watch_tick(&[stamp(2, 2, 7)]);
+        let read = controller.watch_tick(&[stamp(2, 2, 7)]).expect("a change");
+        assert!(controller.reloaded(read.run()));
+        assert_eq!(accent(), Some(Color::Rgb(0x12, 0x34, 0x56)));
     }
 
     #[test]

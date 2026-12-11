@@ -2279,6 +2279,16 @@ under the working directory's `.quip/themes` or `.pi/themes`, and
 other control characters are removed from theme names and paths before they
 are drawn, so a theme file cannot send them to the terminal.
 
+While a custom theme is on screen, the terminal watches its file as Pi's theme
+watcher does: `<name>.json` in `themes` under the config directory, else in
+`themes` under Pi's agent directory, whichever exists when the theme is shown,
+whatever file the theme was loaded from. It looks four times a second, and once
+a change has held for one look it reads the file again away from the screen's
+work and repaints with it. A file that is missing or does not load keeps the
+last theme that did, without a note. `system`, the built-in `dark` and `light`,
+a custom theme of either name and a theme with no file in either directory are
+not watched.
+
 ### Print, piped input, and JSONL
 
 Print mode waits for its requested turn and writes only its final assistant text
