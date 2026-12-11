@@ -23,7 +23,13 @@ pub const BUILTIN_TOOL_NAMES: [&str; 7] = ["read", "bash", "edit", "write", "gre
 pub const LOAD_SKILL_TOOL: &str = "load_skill";
 /// Never disabled for a child chat, so a child can always reach its parent.
 /// A chat that may spawn keeps them too, so it can answer its children.
-pub const CHANNEL_TOOLS: &[&str] = &["agent_send", "agent_wait", "agent_list", "agent_result"];
+pub const CHANNEL_TOOLS: &[&str] = &[
+    "agent_send",
+    "agent_wait",
+    "agent_list",
+    "agent_result",
+    "agent_mail_read",
+];
 /// The most entries one tool list may hold.
 pub const MAX_TOOL_ENTRIES: usize = 256;
 /// The longest tool list entry, in bytes.
@@ -639,6 +645,7 @@ mod tests {
         "agent_interrupt",
         "agent_follow_up",
         "agent_result",
+        "agent_mail_read",
         "git_integrate",
         "git_worktree",
         "propose_plan",
@@ -647,7 +654,13 @@ mod tests {
         "ext__hello__greet",
     ];
     const BUILT_IN: &[&str] = &["read", "bash", "edit", "write", "grep", "find", "ls"];
-    const CHANNEL: &[&str] = &["agent_list", "agent_send", "agent_wait", "agent_result"];
+    const CHANNEL: &[&str] = &[
+        "agent_list",
+        "agent_send",
+        "agent_wait",
+        "agent_result",
+        "agent_mail_read",
+    ];
     const EXTENSION_CLASS: &[&str] = &[
         "agent_spawn",
         "agent_list",
@@ -656,6 +669,7 @@ mod tests {
         "agent_interrupt",
         "agent_follow_up",
         "agent_result",
+        "agent_mail_read",
         "git_integrate",
         "git_worktree",
         "propose_plan",
@@ -888,6 +902,7 @@ mod tests {
                     "agent_send",
                     "agent_wait",
                     "agent_result",
+                    "agent_mail_read",
                 ]),
             ),
             // With --no-builtin-tools they add built-ins back.
@@ -941,6 +956,7 @@ mod tests {
                     "agent_interrupt",
                     "agent_follow_up",
                     "agent_result",
+                    "agent_mail_read",
                 ]),
             ),
             // Excluding spawn alone leaves the channel tools selected.
@@ -1145,7 +1161,8 @@ mod tests {
                 "agent_list",
                 "agent_send",
                 "agent_wait",
-                "agent_result"
+                "agent_result",
+                "agent_mail_read"
             ])
         );
         assert_eq!(filter.chain(), chain.as_slice());
@@ -1252,7 +1269,8 @@ mod tests {
                 "agent_list",
                 "agent_send",
                 "agent_wait",
-                "agent_result"
+                "agent_result",
+                "agent_mail_read"
             ])
         );
         // Settings exclusions cannot cut a child off from its parent.
