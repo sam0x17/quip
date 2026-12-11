@@ -8,7 +8,9 @@
 //! extension commands and MCP views do, so the worker keeps answering
 //! meanwhile and neither waits for a pending chat command. The daemon lets a
 //! connection other than the one that opened an ephemeral chat bind it only
-//! while the chat runs a turn, so an ephemeral chat's are sent on the
+//! while the chat runs a turn. An ephemeral chat's therefore run on a
+//! connection of their own, bound to the chat, while the worker sees a turn
+//! running there and the daemon accepts the binding, and otherwise on the
 //! worker's own connection, which waits as long as a side connection would.
 //!
 //! The newest read replaces an older one, and the newest reload an older
@@ -127,20 +129,45 @@ impl Delivery {
     }
 }
 
+/// Where a chat's inventory read or reload is asked.
+enum Route {
+    /// The worker's own connection, which holds an idle ephemeral chat.
+    Worker,
+    /// A connection of its own: a new one for a persistent chat, which needs
+    /// no binding, or one already bound to an ephemeral chat that runs a
+    /// turn.
+    Side(Option<Client>),
+}
+
 impl Worker {
-    /// The attached chat, if it is `session_id`, and whether it is
-    /// ephemeral.
-    fn resource_target(&self, session_id: SessionId) -> Option<bool> {
+    /// Where to ask for `session_id`, or `None` when it is not the attached
+    /// chat.
+    async fn resource_route(&self, session_id: SessionId) -> Option<Route> {
         self.attached
             .as_ref()
-            .filter(|session| session.id == session_id)
-            .map(|_| self.private_scope == Some(session_id))
+            .filter(|session| session.id == session_id)?;
+        if self.private_scope != Some(session_id) {
+            return Some(Route::Side(None));
+        }
+        let running = self.run.as_ref().is_some_and(|run| {
+            run.session_id == session_id
+                && matches!(run.state, RunState::Running | RunState::Waiting)
+        });
+        // The turn may have ended since the worker last looked, so the
+        // daemon has the last word.
+        if running
+            && let Ok(client) = extensions::side_connection(&self.paths, session_id, true).await
+        {
+            return Some(Route::Side(Some(client)));
+        }
+        Some(Route::Worker)
     }
 
     /// Reads the attached chat's inventory, replacing any read still in
-    /// flight. An ephemeral chat's inventory is read before this returns.
+    /// flight. On the worker's own connection the inventory is read before
+    /// this returns.
     pub(super) async fn read_resources(&mut self, session_id: SessionId) {
-        let Some(private) = self.resource_target(session_id) else {
+        let Some(route) = self.resource_route(session_id).await else {
             return;
         };
         self.resources.reads.abort_all();
@@ -148,17 +175,17 @@ impl Worker {
         let timeout = self.resources.timeout;
         let delivery = self.resources.order.next();
         let action = ClientAction::GetSessionResources { session_id };
-        if private {
+        let Route::Side(client) = route else {
             let inventory = inventory(self.ask_worker(action, timeout).await);
             delivery
                 .inventory(&self.updates, session_id, inventory)
                 .await;
             return;
-        }
+        };
         let paths = self.paths.clone();
         let updates = self.updates.clone();
         self.resources.reads.spawn(async move {
-            let inventory = inventory(side_request(&paths, action, timeout).await);
+            let inventory = inventory(side_request(&paths, client, action, timeout).await);
             delivery.inventory(&updates, session_id, inventory).await;
         });
     }
@@ -167,10 +194,10 @@ impl Worker {
     /// and asks the daemon to reload its resources, replacing any reload
     /// still in flight. The answer arrives as [`Update::Reloaded`], also
     /// when the chat is no longer attached, so the terminal never waits for
-    /// one that was not sent. An ephemeral chat's reload is answered before
-    /// this returns.
+    /// one that was not sent. On the worker's own connection it is answered
+    /// before this returns.
     pub(super) async fn reload_resources(&mut self, session_id: SessionId) {
-        let Some(private) = self.resource_target(session_id) else {
+        let Some(route) = self.resource_route(session_id).await else {
             self.emit(Update::Reloaded {
                 session_id,
                 result: Err("the chat is no longer open".into()),
@@ -184,15 +211,15 @@ impl Worker {
         let timeout = self.resources.timeout;
         let delivery = self.resources.order.next();
         let action = ClientAction::ReloadSessionResources { session_id };
-        if private {
+        let Route::Side(client) = route else {
             let result = reloaded(self.ask_worker(action, timeout).await);
             delivery.reload(&self.updates, session_id, result).await;
             return;
-        }
+        };
         let paths = self.paths.clone();
         let updates = self.updates.clone();
         self.resources.reloads.spawn(async move {
-            let result = reloaded(side_request(&paths, action, timeout).await);
+            let result = reloaded(side_request(&paths, client, action, timeout).await);
             delivery.reload(&updates, session_id, result).await;
         });
     }
@@ -250,16 +277,21 @@ enum Failure {
     Said(String),
 }
 
-/// One request on a new connection, which the reply or the wait ends. A
-/// persistent chat needs no binding.
+/// One request on a connection of its own, which the reply or the wait ends:
+/// `client` when it is already bound to an ephemeral chat, or else a new
+/// connection.
 async fn side_request(
     paths: &RuntimePaths,
+    client: Option<Client>,
     action: ClientAction,
     timeout: Duration,
 ) -> Result<ServerResult, Failure> {
-    let mut client = connect(paths)
-        .await
-        .map_err(|error| Failure::Said(error.to_string()))?;
+    let mut client = match client {
+        Some(client) => client,
+        None => connect(paths)
+            .await
+            .map_err(|error| Failure::Said(error.to_string()))?,
+    };
     match tokio::time::timeout(timeout, client.request(action)).await {
         Ok(Ok(result)) => Ok(result),
         Ok(Err(RuntimeError::Remote(error))) => Err(Failure::Said(refusal(&error))),

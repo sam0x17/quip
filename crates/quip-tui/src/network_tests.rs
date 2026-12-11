@@ -2089,6 +2089,134 @@ async fn a_read_never_replaces_the_inventory_of_a_reload_that_overtook_it() {
     );
 }
 
+/// A running turn in `session`.
+fn running_run(session: &Session) -> Run {
+    Run {
+        id: RunId::new(),
+        session_id: session.id,
+        branch_id: session.active_branch,
+        epoch: 1,
+        state: RunState::Running,
+        reason: None,
+        pause_requested: false,
+        pause_reason: None,
+    }
+}
+
+#[tokio::test]
+async fn an_ephemeral_chat_that_runs_a_turn_reads_on_a_bound_connection_of_its_own() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let (_directory, paths, listener) = fixture();
+        let (session, _) = session();
+        let id = session.id;
+        let inventory = ResourceInventory {
+            instructions: vec!["/project/AGENTS.md".into()],
+            ..Default::default()
+        };
+        let (server, mut requests) = serve_answers(
+            listener,
+            &session,
+            &inventory,
+            Answers {
+                ephemeral: true,
+                bind_any: true,
+                read_delay: SLOW,
+                ..Answers::default()
+            },
+        );
+        let (mut worker, mut rx) = resource_worker(paths, &session);
+        worker.private_scope = Some(id);
+        let active_run = ClientAction::GetActiveRun { session_id: id };
+        assert!(worker.ask(active_run.clone()).await.is_ok());
+        worker.run = Some(running_run(&session));
+
+        // The worker keeps polling the turn while the inventory is read.
+        let started = Instant::now();
+        worker.handle(Action::ReadResources(id)).await.unwrap();
+        assert!(worker.ask(active_run).await.is_ok());
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(matches!(
+            next_resource_update(&mut rx).await,
+            Update::Resources { session_id, inventory: received }
+                if session_id == id && received == inventory
+        ));
+        server.abort();
+
+        let seen = drain(&mut requests);
+        let read_on = seen
+            .iter()
+            .find(|(_, action)| matches!(action, ClientAction::GetSessionResources { .. }))
+            .map(|(connection, _)| *connection)
+            .unwrap();
+        assert_ne!(read_on, 0, "{seen:?}");
+        let side: Vec<_> = seen
+            .iter()
+            .filter(|(connection, _)| *connection == read_on)
+            .map(|(_, action)| action)
+            .collect();
+        assert!(
+            matches!(
+                side[..],
+                [
+                    ClientAction::BindSession { session_id: bound },
+                    ClientAction::GetSessionResources { session_id: read },
+                ] if *bound == id && *read == id
+            ),
+            "{seen:?}"
+        );
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn an_ephemeral_read_uses_the_worker_connection_when_the_turn_ended_meanwhile() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let (_directory, paths, listener) = fixture();
+        let (session, _) = session();
+        let id = session.id;
+        let inventory = ResourceInventory {
+            instructions: vec!["/project/AGENTS.md".into()],
+            ..Default::default()
+        };
+        // The daemon refuses a second connection's binding: the turn the
+        // worker last saw has ended.
+        let (server, mut requests) = serve_answers(
+            listener,
+            &session,
+            &inventory,
+            Answers {
+                ephemeral: true,
+                ..Answers::default()
+            },
+        );
+        let (mut worker, mut rx) = resource_worker(paths, &session);
+        worker.private_scope = Some(id);
+        assert!(
+            worker
+                .ask(ClientAction::GetActiveRun { session_id: id })
+                .await
+                .is_ok()
+        );
+        worker.run = Some(running_run(&session));
+        worker.handle(Action::ReadResources(id)).await.unwrap();
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Update::Resources { session_id, inventory: received })
+                if session_id == id && received == inventory
+        ));
+        server.abort();
+        let seen = drain(&mut requests);
+        assert!(
+            seen.iter().any(|(connection, action)| *connection == 0
+                && matches!(action, ClientAction::GetSessionResources { .. })),
+            "{seen:?}"
+        );
+    })
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
 async fn an_ephemeral_reload_names_the_30_second_wait_only_when_the_reply_took_it() {
     tokio::time::timeout(Duration::from_secs(10), async {
