@@ -87,3 +87,47 @@ fn frame_ends_quiet_and_timeouts_are_reported() {
     let finish = terminal.finish(Duration::from_millis(50)).unwrap();
     assert_eq!(finish.status, None);
 }
+
+#[test]
+fn a_program_that_exits_early_ends_a_wait_with_its_status() {
+    let mut terminal = Terminal::spawn(shell("echo bye; exit 7")).unwrap();
+    let timeout = terminal
+        .wait_for(Predicate::contains("never shown"), WAIT)
+        .unwrap_err();
+    assert!(timeout.waited < Duration::from_secs(5), "{timeout:?}");
+    assert_eq!(
+        timeout.exit.and_then(|status| status.code()),
+        Some(7),
+        "{timeout:?}"
+    );
+    assert!(
+        timeout
+            .to_string()
+            .ends_with("(the program ended with exit status: 7)"),
+        "{timeout}"
+    );
+    assert!(timeout.screen.contains("bye"), "{timeout:?}");
+    let finish = terminal.finish(WAIT).unwrap();
+    assert_eq!(finish.status.and_then(|status| status.code()), Some(7));
+    let exited = finish.exited_at.expect("the exit was seen");
+    assert!(exited >= terminal.spawned_at());
+    assert!(finish.terminal_restored(), "{finish:?}");
+}
+
+#[test]
+fn a_descendant_holding_the_terminal_does_not_hold_a_wait() {
+    // The background job ignores the hangup and keeps the terminal open
+    // after the program exits.
+    let mut terminal = Terminal::spawn(shell("trap '' HUP; sleep 8 & exit 3")).unwrap();
+    let timeout = terminal
+        .wait_for(Predicate::contains("never shown"), WAIT)
+        .unwrap_err();
+    assert!(timeout.waited < Duration::from_secs(6), "{timeout:?}");
+    assert_eq!(
+        timeout.exit.and_then(|status| status.code()),
+        Some(3),
+        "{timeout:?}"
+    );
+    let finish = terminal.finish(WAIT).unwrap();
+    assert_eq!(finish.status.and_then(|status| status.code()), Some(3));
+}

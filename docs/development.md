@@ -2515,8 +2515,12 @@ position, device attributes, the kitty keyboard protocol and OSC colors) and
 counts synchronized-output frames. A reader thread only stamps output with
 its arrival time; a parser thread evaluates the `Predicate`s a test waits
 for, and a predicate is satisfied when the first chunk after which it holds
-arrived. `finish` reports whether the program left line editing and echo as
-it found them. `pty::keys` encodes keys, including `CSI u` with modifiers.
+arrived. A reaper thread waits for the program to exit and closes the
+harness's descriptor of its terminal, because Linux does not hang up a
+pseudo-terminal when its session leader exits; a wait the exit ends reports
+the exit status. `finish` reports when the program exited and whether it left
+line editing and echo as it found them. `pty::keys` encodes keys, including
+`CSI u` with modifiers.
 
 Run the package's self-tests with:
 

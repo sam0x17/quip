@@ -130,7 +130,8 @@ The `pty` feature adds `pty`, a harness for terminal programs that depends on
 - `Terminal::spawn(Spawn)` opens a pseudo-terminal (120x40 by default) with
   rustix's safe calls and starts a program through a trampoline with an empty
   environment plus the variables the test names. The harness keeps its own
-  descriptor of the secondary side until the program is reaped.
+  descriptor of the secondary side until the program exits, which a reaper
+  thread waits for and records.
 - A reader thread stamps each chunk of output with its arrival time and does
   nothing else; a parser thread feeds it to a `vt100` screen, answers cursor
   position, device attribute, kitty keyboard and OSC 10/11/4 color queries
@@ -140,9 +141,12 @@ The `pty` feature adds `pty`, a harness for terminal programs that depends on
   before the input that should satisfy one is written, and `wait` returns
   the arrival time of the first chunk after which it held, so a latency is
   `wait - write` with neither thread's scheduling in it. `quiet` waits for a
-  pause in the output, and a `Timeout` carries the screen.
+  pause in the output, and a `Timeout` carries the screen. A wait ends as
+  soon as the program has exited and its output has ended (or 2 s after
+  either alone), and its `Timeout` carries the exit status.
 - `finish` waits for the program, kills its process group if it does not
-  exit, and reports whether it restored line editing and echo.
+  exit, and reports when it exited and whether it restored line editing and
+  echo.
 - `pty::keys` holds key encodings: control bytes, `CSI u` sequences with
   modifiers and bracketed paste.
 

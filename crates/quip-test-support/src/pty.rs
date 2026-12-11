@@ -6,11 +6,11 @@
 //! through the PTY trampoline ([`crate::pty_exec`]) with the secondary side
 //! as its standard input, output and error, so the program leads its own
 //! session with that terminal as its controlling terminal. The harness keeps
-//! its own descriptor of the secondary side open until the program has been
-//! reaped, so a read of the primary side never ends before the program has
+//! its own descriptor of the secondary side open until the program has
+//! exited, so a read of the primary side never ends before the program has
 //! opened its side, which Linux would report as `EIO`.
 //!
-//! Two threads serve each terminal:
+//! Three threads serve each terminal:
 //!
 //! - a reader does blocking 64 KiB reads of the primary side, stamps each
 //!   chunk with [`Instant::now`] as it arrives and sends it on, doing no
@@ -19,7 +19,13 @@
 //!   real terminal answers ([`Replies`]), counts synchronized-output frame
 //!   ends (`CSI ? 2026 l`) and evaluates the [`Predicate`]s a test waits
 //!   for. A predicate is satisfied at the arrival time of the first chunk
-//!   after which it holds.
+//!   after which it holds;
+//! - a reaper blocks until the program exits, records when and how, and
+//!   closes the harness's descriptor of the secondary side. Linux does not
+//!   hang up a pseudo-terminal when its session leader exits, so without
+//!   this a program that exits early would leave every wait running to its
+//!   timeout. A wait that ends because the program exited reports its exit
+//!   status.
 //!
 //! [`keys`] holds the byte encodings of the keys tests send.
 
@@ -33,6 +39,7 @@ use replies::Responder;
 use rustix::{
     fs::{Mode, OFlags, open},
     io::{Errno, FdFlags, fcntl_setfd},
+    process::{Pid, WaitId, WaitIdOptions, waitid},
     pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt},
     termios::{LocalModes, Winsize, tcgetattr, tcsetwinsize},
 };
@@ -53,6 +60,12 @@ use std::{
 /// How long [`Terminal`] waits for its threads to finish after the program
 /// exits; a descendant that keeps the terminal open is left behind.
 const THREAD_LIMIT: Duration = Duration::from_secs(2);
+
+/// How long a wait goes on after the program has exited, or after its
+/// output has ended while it seems to run, so the rest of the output and
+/// the exit status can arrive. A descendant that keeps the terminal open
+/// cannot hold a wait longer than this.
+const END_GRACE: Duration = Duration::from_secs(2);
 
 /// The size of one read of the primary side.
 const READ_BYTES: usize = 64 * 1024;
@@ -264,13 +277,15 @@ pub fn inverse_cells(screen: &vt100::Screen) -> Vec<(u16, u16)> {
     cells
 }
 
-/// A predicate that did not hold in time.
+/// A predicate that did not hold in time, or before the program ended.
 #[derive(Clone, Debug)]
 pub struct Timeout {
     pub predicate: String,
     pub waited: Duration,
     /// Whether the program had closed the terminal.
     pub closed: bool,
+    /// How the program exited, if it had.
+    pub exit: Option<ExitStatus>,
     /// The screen when the wait ended.
     pub screen: String,
 }
@@ -279,15 +294,14 @@ impl fmt::Display for Timeout {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "{} did not hold within {:?}{}",
-            self.predicate,
-            self.waited,
-            if self.closed {
-                " (the program closed the terminal)"
-            } else {
-                ""
-            }
-        )
+            "{} did not hold within {:?}",
+            self.predicate, self.waited
+        )?;
+        match (self.exit, self.closed) {
+            (Some(status), _) => write!(f, " (the program ended with {status})"),
+            (None, true) => f.write_str(" (the program closed the terminal)"),
+            (None, false) => Ok(()),
+        }
     }
 }
 
@@ -311,6 +325,8 @@ pub struct Activity {
 pub struct Finish {
     /// `None` when it did not exit in time and was killed.
     pub status: Option<ExitStatus>,
+    /// When the harness saw it exit on its own; `None` when it was killed.
+    pub exited_at: Option<Instant>,
     /// The terminal's local modes before the program started and after it
     /// ended; a program that leaves raw mode behind clears `ICANON` and
     /// `ECHO`.
@@ -337,35 +353,92 @@ struct Watch {
     satisfied: Option<Instant>,
 }
 
+/// The program's exit as the reaper saw it.
+#[derive(Clone, Copy, Debug)]
+struct Exit {
+    at: Instant,
+    /// `None` only if the status could not be collected.
+    status: Option<ExitStatus>,
+    /// The terminal's local modes just after the exit.
+    modes: Option<LocalModes>,
+}
+
 struct State {
     parser: vt100::Parser<Responder>,
     watches: Vec<Watch>,
     next_watch: u64,
     activity: Activity,
-    closed: bool,
+    /// When the output ended: every descriptor of the secondary side closed.
+    closed: Option<Instant>,
+    exit: Option<Exit>,
+}
+
+impl State {
+    /// When a wait must end because the program has ended: once its output
+    /// has ended and it has exited, or [`END_GRACE`] after either alone.
+    fn ended_by(&self) -> Option<Instant> {
+        match (self.closed, self.exit) {
+            (Some(closed), Some(exit)) => Some(closed.max(exit.at)),
+            (Some(closed), None) => Some(closed + END_GRACE),
+            (None, Some(exit)) => Some(exit.at + END_GRACE),
+            (None, None) => None,
+        }
+    }
+
+    fn timeout(&self, predicate: String, waited: Duration) -> Timeout {
+        Timeout {
+            predicate,
+            waited,
+            closed: self.closed.is_some(),
+            exit: self.exit.and_then(|exit| exit.status),
+            screen: self.parser.screen().contents(),
+        }
+    }
+}
+
+/// The program and the harness's descriptor of its terminal. Only a holder
+/// of this lock reaps the program, so while `status` is `None` its PID and
+/// process group are still its own.
+struct Process {
+    child: Child,
+    status: Option<ExitStatus>,
+    secondary: Option<OwnedFd>,
+}
+
+impl Process {
+    fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+        if self.status.is_none() {
+            self.status = self.child.try_wait()?;
+        }
+        Ok(self.status)
+    }
 }
 
 struct Shared {
     state: Mutex<State>,
     changed: Condvar,
+    process: Mutex<Process>,
 }
 
 impl Shared {
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|error| error.into_inner())
     }
+
+    fn process(&self) -> MutexGuard<'_, Process> {
+        self.process
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+    }
 }
 
 /// A program running under a pseudo-terminal. Dropping it kills the program
 /// and its process group.
 pub struct Terminal {
-    child: Option<Child>,
-    reaped: Option<ExitStatus>,
     pid: u32,
     size: Size,
     spawned_at: Instant,
     writer: Arc<Mutex<File>>,
-    secondary: Option<OwnedFd>,
     modes_before: LocalModes,
     shared: Arc<Shared>,
     threads: Vec<JoinHandle<()>>,
@@ -393,16 +466,6 @@ impl Terminal {
             spawn.scrollback,
             Responder::new(spawn.replies),
         );
-        let shared = Arc::new(Shared {
-            state: Mutex::new(State {
-                parser,
-                watches: Vec::new(),
-                next_watch: 0,
-                activity: Activity::default(),
-                closed: false,
-            }),
-            changed: Condvar::new(),
-        });
         let writer = Arc::new(Mutex::new(File::from(primary.try_clone()?)));
         let reader = File::from(primary);
 
@@ -423,28 +486,51 @@ impl Terminal {
         let spawned_at = Instant::now();
         let child = command.spawn()?;
         let pid = child.id();
+        let shared = Arc::new(Shared {
+            state: Mutex::new(State {
+                parser,
+                watches: Vec::new(),
+                next_watch: 0,
+                activity: Activity::default(),
+                closed: None,
+                exit: None,
+            }),
+            changed: Condvar::new(),
+            process: Mutex::new(Process {
+                child,
+                status: None,
+                secondary: Some(secondary),
+            }),
+        });
+        // From here on dropping the terminal kills the program.
+        let mut terminal = Self {
+            pid,
+            size: spawn.size,
+            spawned_at,
+            writer,
+            modes_before,
+            shared,
+            threads: Vec::with_capacity(3),
+        };
 
         let (chunks, received) = mpsc::channel::<(Instant, Vec<u8>)>();
         let read_thread = std::thread::Builder::new()
             .name(format!("pty-read-{pid}"))
             .spawn(move || read_chunks(reader, chunks))?;
-        let parsing = shared.clone();
-        let replying = writer.clone();
+        terminal.threads.push(read_thread);
+        let parsing = terminal.shared.clone();
+        let replying = terminal.writer.clone();
         let parse_thread = std::thread::Builder::new()
             .name(format!("pty-parse-{pid}"))
             .spawn(move || parse_chunks(received, &parsing, &replying))?;
-        Ok(Self {
-            child: Some(child),
-            reaped: None,
-            pid,
-            size: spawn.size,
-            spawned_at,
-            writer,
-            secondary: Some(secondary),
-            modes_before,
-            shared,
-            threads: vec![read_thread, parse_thread],
-        })
+        terminal.threads.push(parse_thread);
+        let reaping = terminal.shared.clone();
+        let reading = terminal.writer.clone();
+        let reap_thread = std::thread::Builder::new()
+            .name(format!("pty-reap-{pid}"))
+            .spawn(move || reap(pid, &reaping, &reading))?;
+        terminal.threads.push(reap_thread);
+        Ok(terminal)
     }
 
     /// The program's process ID, which is also its session and process
@@ -514,12 +600,7 @@ impl Terminal {
                 return Ok(last);
             }
             if now >= deadline {
-                return Err(Timeout {
-                    predicate: format!("no output for {quiet:?}"),
-                    waited: now - started,
-                    closed: state.closed,
-                    screen: state.parser.screen().contents(),
-                });
+                return Err(state.timeout(format!("no output for {quiet:?}"), now - started));
             }
             let wake = (last + quiet).min(deadline);
             state = self
@@ -546,13 +627,8 @@ impl Terminal {
     }
 
     /// Whether the program has exited; reaps it if so.
-    pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
-        if self.reaped.is_none()
-            && let Some(child) = self.child.as_mut()
-        {
-            self.reaped = child.try_wait()?;
-        }
-        Ok(self.reaped)
+    pub fn try_wait(&self) -> io::Result<Option<ExitStatus>> {
+        self.shared.process().try_wait()
     }
 
     /// Waits up to `timeout` for the program to exit, kills it (and its
@@ -560,60 +636,79 @@ impl Terminal {
     /// Then closes the harness's side, so the threads drain the rest of the
     /// output and stop.
     pub fn finish(&mut self, timeout: Duration) -> io::Result<Finish> {
-        let deadline = Instant::now() + timeout;
-        let status = loop {
-            if let Some(status) = self.try_wait()? {
-                break Some(status);
-            }
-            if Instant::now() >= deadline {
-                self.kill();
-                break None;
-            }
-            std::thread::sleep(Duration::from_millis(2));
+        let mut exit = self.wait_exit(timeout);
+        // A reaper that could not wait leaves the exit to this poll.
+        let exited = exit.is_some() || self.try_wait()?.is_some();
+        if !exited {
+            self.kill();
+        }
+        if exit.is_none() {
+            exit = self.wait_exit(THREAD_LIMIT);
+        }
+        let status = if exited {
+            self.shared.process().status
+        } else {
+            None
         };
         // Read through the primary side: on macOS the secondary side stops
         // answering once its session leader has exited, and on both systems
-        // the primary side reports the secondary side's modes.
-        let modes_after = {
+        // the primary side reports the secondary side's modes. The reaper
+        // reads them just after the exit, before it closes the harness's
+        // descriptor of the secondary side.
+        let modes_after = exit.and_then(|exit| exit.modes).or_else(|| {
             let writer = self
                 .writer
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
             tcgetattr(&*writer).ok().map(|termios| termios.local_modes)
-        };
+        });
         self.close();
         Ok(Finish {
             status,
+            exited_at: exit.filter(|_| exited).map(|exit| exit.at),
             modes_before: self.modes_before,
             modes_after,
             screen: self.contents(),
         })
     }
 
-    /// Kills the program and its process group and reaps it.
-    pub fn kill(&mut self) {
-        if self.reaped.is_some() {
-            return;
+    /// Waits up to `timeout` for the reaper to record the program's exit.
+    fn wait_exit(&self, timeout: Duration) -> Option<Exit> {
+        let deadline = Instant::now() + timeout;
+        let mut state = self.shared.lock();
+        loop {
+            let now = Instant::now();
+            if state.exit.is_some() || now >= deadline {
+                return state.exit;
+            }
+            state = self
+                .shared
+                .changed
+                .wait_timeout(state, deadline - now)
+                .unwrap_or_else(|error| error.into_inner())
+                .0;
         }
-        let Some(child) = self.child.as_mut() else {
-            return;
-        };
-        // Not reaped, so the PID and the group the program leads are still
-        // its own.
-        if let Some(pid) = i32::try_from(self.pid)
-            .ok()
-            .and_then(rustix::process::Pid::from_raw)
-        {
-            let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
-        }
-        let _ = child.kill();
-        self.reaped = child.wait().ok();
     }
 
-    /// Closes the harness's descriptor of the secondary side and waits
-    /// briefly for the reader and parser to stop.
+    /// Kills the program and its process group and reaps it.
+    pub fn kill(&mut self) {
+        let mut process = self.shared.process();
+        if process.status.is_some() {
+            return;
+        }
+        // Not reaped, so the PID and the group the program leads are still
+        // its own.
+        if let Some(pid) = i32::try_from(self.pid).ok().and_then(Pid::from_raw) {
+            let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+        }
+        let _ = process.child.kill();
+        process.status = process.child.wait().ok();
+    }
+
+    /// Closes the harness's descriptor of the secondary side, if the reaper
+    /// has not, and waits briefly for the threads to stop.
     fn close(&mut self) {
-        self.secondary = None;
+        self.shared.process().secondary = None;
         let deadline = Instant::now() + THREAD_LIMIT;
         while self.threads.iter().any(|thread| !thread.is_finished()) && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(2));
@@ -641,9 +736,9 @@ pub struct Expectation {
 
 impl Expectation {
     /// Waits up to `timeout` and returns when the predicate was satisfied.
+    /// The wait ends sooner when the program has ended (see [`Timeout`]).
     pub fn wait(self, timeout: Duration) -> Result<Instant, Timeout> {
         let started = Instant::now();
-        let deadline = started + timeout;
         let mut state = self.shared.lock();
         loop {
             let index = state
@@ -655,15 +750,13 @@ impl Expectation {
                 state.watches.remove(index);
                 return Ok(at);
             }
+            let deadline = state
+                .ended_by()
+                .map_or(started + timeout, |ended| ended.min(started + timeout));
             let now = Instant::now();
-            if now >= deadline || state.closed {
+            if now >= deadline {
                 let watch = state.watches.remove(index);
-                return Err(Timeout {
-                    predicate: watch.predicate.name().to_owned(),
-                    waited: now - started,
-                    closed: state.closed,
-                    screen: state.parser.screen().contents(),
-                });
+                return Err(state.timeout(watch.predicate.name().to_owned(), now - started));
             }
             state = self
                 .shared
@@ -765,8 +858,60 @@ fn parse_chunks(chunks: mpsc::Receiver<(Instant, Vec<u8>)>, shared: &Shared, wri
             let _ = writer.write_all(&replies);
         }
     }
-    shared.lock().closed = true;
+    shared.lock().closed = Some(Instant::now());
     shared.changed.notify_all();
+}
+
+/// Blocks until the program exits, then records the exit and closes the
+/// harness's descriptor of the secondary side, so the reader sees the end of
+/// the output once no descendant holds the terminal.
+fn reap(pid: u32, shared: &Shared, writer: &Mutex<File>) {
+    if !wait_for_exit(pid, shared) {
+        return;
+    }
+    let at = Instant::now();
+    let modes = {
+        let writer = writer.lock().unwrap_or_else(|error| error.into_inner());
+        tcgetattr(&*writer).ok().map(|termios| termios.local_modes)
+    };
+    let status = {
+        let mut process = shared.process();
+        let status = process.try_wait().ok().flatten();
+        process.secondary = None;
+        status
+    };
+    shared.lock().exit = Some(Exit { at, status, modes });
+    shared.changed.notify_all();
+}
+
+/// Waits for the program to exit without reaping it; `false` if that cannot
+/// be known.
+fn wait_for_exit(pid: u32, shared: &Shared) -> bool {
+    const POLL: Duration = Duration::from_millis(5);
+    let Some(pid) = i32::try_from(pid).ok().and_then(Pid::from_raw) else {
+        return false;
+    };
+    // `NOWAIT` leaves the program to be reaped under the process lock, so
+    // [`Terminal::kill`] never signals a PID that has been reaped. `CHILD`
+    // means it was reaped there already.
+    loop {
+        match waitid(
+            WaitId::Pid(pid),
+            WaitIdOptions::EXITED | WaitIdOptions::NOWAIT,
+        ) {
+            Ok(_) | Err(Errno::CHILD) => return true,
+            Err(Errno::INTR) => {}
+            Err(_) => break,
+        }
+    }
+    // A system that refuses the wait: reaping under the lock is as safe.
+    loop {
+        match shared.process().try_wait() {
+            Ok(Some(_)) => return true,
+            Ok(None) => std::thread::sleep(POLL),
+            Err(_) => return false,
+        }
+    }
 }
 
 #[cfg(test)]
