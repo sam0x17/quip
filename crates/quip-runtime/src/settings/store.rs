@@ -657,6 +657,7 @@ pub(super) fn settings_for_merge(settings: &Settings) -> SettingsResult<Document
     )?;
     insert_table(&mut document, &["mcp"], &settings.mcp)?;
     insert_table(&mut document, &["extensions"], &settings.extensions)?;
+    insert_table(&mut document, &["tools"], &settings.tools)?;
     insert_table(&mut document, &["context"], &settings.context)?;
     insert_table(&mut document, &["thinking"], &settings.thinking)?;
     insert_table(

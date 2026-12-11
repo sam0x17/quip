@@ -56,6 +56,8 @@ pub const APPLY_CLASSES: &[(&str, ApplyClass)] = &[
     ("lightpanda", ApplyClass::Immediate),
     // The longest entry wins, so the rest of `[agents]` keeps its own class.
     ("agents.permissions", ApplyClass::Immediate),
+    // Every tool call and the tool list of every model request read it.
+    ("tools", ApplyClass::Immediate),
     ("agents", ApplyClass::NextUse),
     // The agent scheduler and every mail view read it at each decision, so
     // mail that arrives after a save follows the saved value.
@@ -123,6 +125,7 @@ pub fn changes(before: &Settings, after: &Settings) -> SettingsResult<Vec<Settin
         model_storage: _,
         mcp: _,
         extensions: _,
+        tools: _,
         context: _,
         thinking: _,
         goals: _,
@@ -422,6 +425,10 @@ url = "http://127.0.0.1:1/mcp"
 
 [extensions.example]
 command = "/bin/true"
+
+[tools]
+default = ["read", "grep"]
+exclude = ["mcp__github__*"]
 "#;
         let mut settings = Settings::from_toml(&document).unwrap();
         settings.execution = crate::settings::ExecutionSettings::ExternalQwen(Default::default());
@@ -465,6 +472,7 @@ command = "/bin/true"
         ("external_editor", ApplyClass::Client),
         ("appearance", ApplyClass::Client),
         ("lightpanda", ApplyClass::Immediate),
+        ("tools", ApplyClass::Immediate),
         ("agents", ApplyClass::NextUse),
         ("mcp", ApplyClass::NextUse),
         ("extensions", ApplyClass::NextUse),
@@ -607,6 +615,21 @@ command = "/bin/true"
         );
         assert!(changes(&after, &after).unwrap().is_empty());
         assert_eq!(activation(&[]), "none");
+    }
+
+    #[test]
+    fn a_tools_change_applies_at_the_next_check_without_a_restart() {
+        let before = Settings::default();
+        let mut after = before.clone();
+        after.tools.exclude = vec!["bash".into()];
+        let found = changes(&before, &after).unwrap();
+        assert_eq!(paths(&found), [("tools.exclude", ApplyClass::Immediate)]);
+        assert_eq!(activation(&found), "immediate");
+        assert!(applies_live(&found[0], false));
+        assert!(restart_pending(&before, &after).unwrap().is_empty());
+        // Back to the defaults, the table is left out again: one change.
+        let found = changes(&after, &before).unwrap();
+        assert_eq!(paths(&found), [("tools.exclude", ApplyClass::Immediate)]);
     }
 
     /// The entries match whole keys, so `agents.permissions` covers its

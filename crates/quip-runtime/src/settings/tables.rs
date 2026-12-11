@@ -1,7 +1,8 @@
 //! The tables a running daemon reads before each use, each on its own.
 //!
-//! The agent permissions, the Lightpanda switch, the MCP servers and the
-//! extensions are read again before every model request and tool call. A
+//! The agent permissions, the Lightpanda switch, the MCP servers, the
+//! extensions and `[tools]` are read again before every model request and
+//! tool call. A
 //! strict parse of the whole file would let an unrelated mistake, or a
 //! table that a newer Quip added, take all of them away in the middle of a
 //! turn. These readers parse only their own tables, and the agent reader
@@ -43,6 +44,7 @@ use std::{
 use toml_edit::{Document, DocumentMut, Item, Key, TableLike};
 
 mod permissions;
+mod tools;
 pub use permissions::{AgentPermissionsError, AgentPermissionsWrite};
 
 /// How long a settings file that disappeared keeps its last contents in force.
@@ -147,6 +149,11 @@ pub(super) struct Recent {
     mcp_parsed: Option<(Arc<[u8]>, McpSettings)>,
     /// The last valid `[extensions]` parse and the contents it parsed.
     extensions_parsed: Option<(Arc<[u8]>, ExtensionsSettings)>,
+    /// The last `[tools]` that read, or before one, the daemon's startup
+    /// table.
+    tools: Option<quip_types::ToolSettings>,
+    /// The last `[tools]` parse, valid or not, and the contents it parsed.
+    tools_parsed: Option<(Arc<[u8]>, tools::Parse)>,
 }
 
 impl Recent {

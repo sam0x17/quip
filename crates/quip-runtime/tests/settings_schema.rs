@@ -279,6 +279,106 @@ fn the_pirate_face_fallback_is_on_unless_the_file_turns_it_off() {
     assert!(restored.settings.pirate_face_fallback);
 }
 
+/// `[tools]` joins schema 1 as an addition: absent and default it is never
+/// written, `settings set` edits its leaves in place, and a list that names
+/// a tool other than a built-in one in `tools.default`, or an unknown key,
+/// is refused with the file left as it was.
+#[test]
+fn the_tools_table_is_an_addition_set_by_leaf_and_checked_before_saving() {
+    assert!(Settings::default().tools.is_default());
+    let plain = Settings::from_toml(COMMENTED).unwrap();
+    assert!(plain.tools.is_default());
+    assert!(!plain.to_toml().unwrap().contains("[tools]"));
+    let document = format!(
+        "{COMMENTED}\n# Tools every chat may use.\n[tools]\ndefault = [\"read\", \"+grep\", \"-read\"]\nexclude = [\"mcp__github__*\"] # No GitHub.\n"
+    );
+    let settings = Settings::from_toml(&document).unwrap();
+    assert_eq!(
+        settings.tools.default.as_deref(),
+        Some(&["read".to_owned(), "+grep".into(), "-read".into()][..])
+    );
+    assert_eq!(settings.tools.exclude, ["mcp__github__*"]);
+    assert_eq!(settings.tools.default_tools(), ["grep"]);
+    assert_eq!(
+        Settings::from_toml(&settings.to_toml().unwrap()).unwrap(),
+        settings
+    );
+
+    let root = tempfile::tempdir().unwrap();
+    let (store, saved) = store_with(root.path(), COMMENTED);
+    let excluded = store
+        .set(&saved.stamp, "tools.exclude", Some(r#"["bash"]"#))
+        .unwrap();
+    assert_eq!(excluded.settings.tools.exclude, ["bash"]);
+    assert!(excluded.toml.contains("[tools]\nexclude = [\"bash\"]\n"));
+    assert!(excluded.toml.contains("# End of local settings."));
+    let empty_default = store
+        .set(&excluded.stamp, "tools.default", Some("[]"))
+        .unwrap();
+    assert_eq!(empty_default.settings.tools.default, Some(Vec::new()));
+    assert!(empty_default.settings.tools.default_tools().is_empty());
+
+    let before = fs::read(settings_file(root.path())).unwrap();
+    for value in [r#"["agent_spawn"]"#, r#"["+mcp__x"]"#, r#"["Read"]"#] {
+        let error = store
+            .set(&empty_default.stamp, "tools.default", Some(value))
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "invalid settings: tools.default names built-in tools (read, bash, edit, write, \
+             grep, find, ls); use tools.exclude for other tools",
+            "{value}"
+        );
+    }
+    for (value, message) in [
+        (
+            r#"[" bash"]"#,
+            "tools.exclude entries must not start or end with whitespace",
+        ),
+        (
+            r#"[""]"#,
+            "tools.exclude entries must be nonempty single lines of at most 256 bytes",
+        ),
+    ] {
+        let error = store
+            .set(&empty_default.stamp, "tools.exclude", Some(value))
+            .unwrap_err();
+        assert_eq!(error.to_string(), format!("invalid settings: {message}"));
+    }
+    let unknown = format!("{}allow = [\"read\"]\n", empty_default.toml);
+    let error = store
+        .update_document(&empty_default.stamp, &unknown)
+        .unwrap_err();
+    assert!(
+        matches!(&error, SettingsError::UnknownSetting(key) if key == "allow"),
+        "{error}"
+    );
+    assert_eq!(fs::read(settings_file(root.path())).unwrap(), before);
+
+    // Unsetting both keys keeps the table's header, and any comment on it,
+    // as for the other tables, and the defaults apply.
+    let commented = store
+        .update_document(
+            &empty_default.stamp,
+            &empty_default
+                .toml
+                .replace("[tools]\n", "# Tools every chat may use.\n[tools]\n"),
+        )
+        .unwrap();
+    let cleared = store.set(&commented.stamp, "tools.default", None).unwrap();
+    let cleared = store.set(&cleared.stamp, "tools.exclude", None).unwrap();
+    assert!(cleared.settings.tools.is_default());
+    assert!(
+        cleared
+            .toml
+            .contains("# Tools every chat may use.\n[tools]\n"),
+        "{}",
+        cleared.toml
+    );
+    assert!(!cleared.toml.contains("exclude"));
+    assert!(cleared.toml.contains("# End of local settings."));
+}
+
 #[test]
 fn documents_up_to_eight_mebibytes_are_accepted() {
     assert_eq!(MAX_SETTINGS_BYTES, 8 * 1024 * 1024);

@@ -26,8 +26,14 @@ journal format or the library APIs.
 - `/permissions` and `quip settings permissions` set the `full`, `no-shell` or
   `read-only` agent permission preset. They write only `[agents.permissions]`,
   so they work while a whole save refuses the file.
-- The `immediate` apply class, for `[agents.permissions]` and `lightpanda`, in
-  save receipts and `quip settings show --json`.
+- The `immediate` apply class, for `[agents.permissions]`, `lightpanda` and
+  `[tools]`, in save receipts and `quip settings show --json`.
+- A `[tools]` table in `settings.toml` sets the built-in tools each root chat
+  starts from (`tools.default`) and the tools no chat or sub-agent may use
+  (`tools.exclude`, which takes `*` patterns). Running chats follow a change
+  at their next tool call or model request, without a restart, and a table
+  Quip cannot read holds turns until it is fixed.
+  [Saved tool selections](https://github.com/sam0x17/quip/blob/main/docs/development.md#saved-tool-selections)
 - A refused tool call tells the model what was refused, why, and how the user
   can allow it. A call refused before it starts settles without starting.
 - A goal whose work needs a permission that the settings turned off blocks on

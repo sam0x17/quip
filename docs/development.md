@@ -193,7 +193,7 @@ to an apply class:
 | Class | Settings | Takes effect |
 |---|---|---|
 | `client` | `auto_update`, `external_editor`, `[appearance]` | In the terminal that saved it; other terminals when they start |
-| `immediate` | `[agents.permissions]`, `lightpanda` | At the daemon's next check: the next tool call and the tool list of the next model request, also in running chats and for a request already waiting for an inference slot. A goal blocked on a permission resumes when it is granted |
+| `immediate` | `[agents.permissions]`, `lightpanda`, `[tools]` | At the daemon's next check: the next tool call and the tool list of the next model request, also in running chats and for a request already waiting for an inference slot. A goal blocked on a permission resumes when it is granted |
 | `next_use` | the rest of `[agents]` (with its own row for `[agents.mail]`), `[mcp]`, `[extensions]`, `prompt_paths`, `pirate_face_fallback` | The next time the daemon uses it, such as before a tool call or the next mail decision; `pirate_face_fallback` at the start of the next model download |
 | `next_turn` | `system_prompt`, `[skills]` | When the next turn starts; a running turn keeps its prompt and skills |
 | `next_daemon_start` | `[execution]`, `[model_storage]`, `lightpanda_executable`, `lightpanda_idle_timeout_seconds` | When the daemon next starts |
@@ -225,9 +225,9 @@ saved since the daemon started never makes it look out of date. If the saved
 file becomes invalid or is removed, the daemon keeps its last valid
 `system_prompt` and `[skills]` and reports the error, which names keys but
 never values.
-`[agents]`, the `lightpanda` switch, `[mcp]` and `[extensions]` are read on
-their own. A removed file means their defaults: full access, the switch on,
-and no MCP servers or extensions. An invalid one follows
+`[agents]`, the `lightpanda` switch, `[mcp]`, `[extensions]` and `[tools]` are
+read on their own. A removed file means their defaults: full access, the
+switch on, no MCP servers or extensions, and every tool. An invalid one follows
 [Problems in settings.toml](#problems-in-settingstoml).
 
 `settings apply` asks the running daemon to read the saved file and reports the
@@ -705,8 +705,8 @@ drops as any turn does. The next turn that may read files reloads them.
 
 #### Problems in settings.toml
 
-Quip reads the agent permissions, the `lightpanda` switch, `[mcp]` and
-`[extensions]` each from their own part of `settings.toml`. A key or table this
+Quip reads the agent permissions, the `lightpanda` switch, `[mcp]`,
+`[extensions]` and `[tools]` each from their own part of `settings.toml`. A key or table this
 build does not know, such as one a newer Quip saved or a misspelled
 `[agents.permission]`, never widens the permissions: the rest of the file
 applies only as far as the last file Quip read whole allowed, or before one,
@@ -721,8 +721,9 @@ restarts. `quip doctor` reports each of these. No file means the defaults, full
 access, whether it was missing at startup or removed later. A file that an
 editor renames away and writes again within a second changes nothing.
 
-A file Quip cannot read, because of a syntax error or an invalid `[agents]` or
-`[agents.permissions]` table, neither narrows nor widens the permissions.
+A file Quip cannot read, because of a syntax error or an invalid `[agents]`,
+`[agents.permissions]` or `[tools]` table, neither narrows nor widens the
+permissions or the tools.
 Running turns wait before their next model request or tool call, without an
 inference slot, and the terminal shows `Waiting for settings.toml (<keys>).
 quip doctor shows the problem.` That turn phase needs local protocol 6, so
@@ -732,8 +733,11 @@ ancestor. No goal attempt or sub-agent turn starts. A goal stays running and
 is not charged for the wait, and `/goal status` gives the reason. Within a
 second of the fix, the work goes on with the same tools, plus any server,
 extension or Lightpanda the fix enabled. Browsers, MCP servers and extensions
-that are already open stay open. These messages name keys or a
-line number, never a value.
+that are already open stay open. A `[tools]` table with a key this build does
+not know, or with a list it refuses, holds turns the same way, named as
+`tools.default is invalid` or `tools.allow is unknown`, and the table last read
+stays in force meanwhile. These messages name keys or a line number, never a
+value.
 
 #### Goals that need a permission
 
@@ -812,13 +816,41 @@ that the model names anyway, settles without starting, and the model reads
 records `{"tool_selection_denied": {"tool": "bash", "source": "chat"},
 "not_started": true}`. When the refusal has more than one cause, a research
 workspace or a parent's limits are named first, then the selection, then the
-agent permissions in settings. The global `[tools]` settings that will narrow
-every chat are not read yet; once they are, a tool they turn off is refused as
-`bash is turned off by tools.exclude in Quip settings.` with source
-`settings`, unless the chat's own selection already leaves it out. The text
-names `tools.default` instead when that key alone leaves the tool out, and
-`tools.default and tools.exclude` when both do, so changing the keys it names
-is enough to turn the tool back on.
+agent permissions in settings.
+
+The `[tools]` table in `settings.toml` narrows every chat:
+
+```toml
+[tools]
+# The built-in tools each root chat starts from. Omit it for all seven.
+default = ["read", "bash", "edit", "write", "grep", "find", "ls"]
+# Names or * patterns that no chat or sub-agent may use.
+exclude = ["mcp__github__*"]
+```
+
+`tools.default` names built-in tools only. Plain names replace the seven, an
+empty list leaves none, and `+name` and `-name` entries then add or remove one
+in order, so `["-bash"]` keeps the other six. It sets only a root chat's
+starting tools: a selection saved with `--tools` may name a built-in tool it
+leaves out, and so may that chat's sub-agents. Agent, Git, MCP, Lightpanda and
+extension tools are not built-in tools, so `tools.default` never removes them;
+`tools.exclude` does, for every chat and sub-agent, whatever its selection. A
+`*` in an entry matches any run of characters, and names are case-sensitive.
+`quip settings set tools.exclude '["bash"]'` saves a list, and `quip settings
+set tools.exclude --unset` removes it. The table is `immediate`: Quip reads it
+again at each check, so a change reaches running chats at their next tool call
+and model request without a restart, and the tools it turns off leave each
+chat's tool list in one patch. A saved selection never widens it. A call to a
+tool only the settings turn off is refused as `bash is turned off by
+tools.exclude in Quip settings.` with source `settings`, unless the chat's own
+selection already leaves it out. The text names `tools.default` instead when
+that key alone leaves the tool out, and `tools.default and tools.exclude` when
+both do, so changing the keys it names is enough to turn the tool back on.
+Saving a `tools.default` that names any other tool, or a list with an empty
+entry, an entry over 256 bytes or with spaces around it, or more than 256
+entries, is refused and leaves the file as it was. A table that cannot be read
+holds turns, as [Problems in settings.toml](#problems-in-settingstoml)
+describes.
 
 If a chat's ancestry cannot be read, because the journal lists a missing
 parent or more than 17 levels, or a selection saved in it cannot be decoded,

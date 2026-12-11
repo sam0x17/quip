@@ -20,7 +20,8 @@ pub use tables::{AgentPermissionsError, AgentPermissionsWrite, AgentTables, Agen
 use crate::{AgentSettings, ExecutionConfig, execution::BackendModels};
 use quip_models::{EndpointConfig, catalog::catalog_entry};
 pub use quip_types::{
-    ContextPreferences, GoalPreferences, ImagePreferences, ThinkingPreferences, UiPreferences,
+    ContextPreferences, GoalPreferences, ImagePreferences, ThinkingPreferences, ToolSettings,
+    UiPreferences,
 };
 use quip_types::{DaemonIdentity, TimestampMs};
 use serde::{Deserialize, Serialize};
@@ -105,6 +106,10 @@ pub struct Settings {
     pub mcp: McpSettings,
     #[serde(default, skip_serializing_if = "ExtensionsSettings::is_empty")]
     pub extensions: ExtensionsSettings,
+    /// The tools every chat starts from and those no chat may use, read at
+    /// each tool check.
+    #[serde(default, skip_serializing_if = "ToolSettings::is_default")]
+    pub tools: ToolSettings,
     #[serde(default, skip_serializing_if = "ContextPreferences::is_default")]
     pub context: ContextPreferences,
     #[serde(default, skip_serializing_if = "ThinkingPreferences::is_default")]
@@ -147,6 +152,7 @@ impl Default for Settings {
             model_storage: ModelStorage::default(),
             mcp: McpSettings::default(),
             extensions: ExtensionsSettings::default(),
+            tools: ToolSettings::default(),
             context: ContextPreferences::default(),
             thinking: ThinkingPreferences::default(),
             goals: GoalPreferences::default(),
@@ -663,6 +669,7 @@ impl Settings {
         self.model_storage.validate()?;
         self.mcp.validate()?;
         self.extensions.validate()?;
+        self.tools.validate().map_err(SettingsError::Invalid)?;
         self.context.validate().map_err(SettingsError::Invalid)?;
         self.thinking.validate().map_err(SettingsError::Invalid)?;
         self.ui.validate().map_err(SettingsError::Invalid)?;
@@ -851,6 +858,7 @@ impl Settings {
     ) {
         config.custom_system_prompt = self.system_prompt.clone();
         config.agents = self.agents;
+        config.tools = self.tools.clone();
         config.agents_from_settings = true;
         config.request_options.replay_thinking = replay_thinking;
         config.policy.replay_thinking = replay_thinking;

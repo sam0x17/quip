@@ -521,7 +521,7 @@ fn check_settings(
 /// What a running daemon makes of settings that do not load whole: it reads
 /// the agent permissions from their own tables but widens nothing from such
 /// a file, keeps those it last read for a newer file, and holds turns while
-/// they cannot be read.
+/// they, or `[tools]`, cannot be read.
 fn check_agent_settings(report: &mut Report, store: &SettingsStore, error: &SettingsError) {
     if let SettingsError::UnsupportedVersion(version) = error
         && *version > quip_runtime::settings::SETTINGS_SCHEMA_VERSION
@@ -533,6 +533,7 @@ fn check_agent_settings(report: &mut Report, store: &SettingsStore, error: &Sett
         );
         return;
     }
+    let tools = store.load_tools().err();
     match store.load_agents() {
         AgentsRead::Held(keys) => report.record(
             "agent_settings",
@@ -541,7 +542,8 @@ fn check_agent_settings(report: &mut Report, store: &SettingsStore, error: &Sett
                 "Waiting for settings.toml ({keys}). Turns, goal attempts and child turns wait until it is fixed."
             ),
         ),
-        AgentsRead::Ready { unread, .. } => report.record(
+        // While `[tools]` holds the turns, no narrowing applies either.
+        AgentsRead::Ready { unread, .. } if tools.is_none() => report.record(
             "agent_settings",
             Status::Notice,
             format!(
@@ -549,7 +551,16 @@ fn check_agent_settings(report: &mut Report, store: &SettingsStore, error: &Sett
                 unread.unwrap_or_else(|| error.to_string())
             ),
         ),
-        AgentsRead::Missing => {}
+        AgentsRead::Ready { .. } | AgentsRead::Missing => {}
+    }
+    if let Some(keys) = tools {
+        report.record(
+            "tool_settings",
+            Status::Failed,
+            format!(
+                "Waiting for settings.toml ({keys}). Turns, goal attempts and child turns wait until it is fixed."
+            ),
+        );
     }
 }
 
@@ -818,6 +829,11 @@ mod tests {
     }
 
     fn agent_settings_check(text: &str) -> Option<(Status, String)> {
+        settings_check(text, "agent_settings")
+    }
+
+    /// The check `name` that a saved file holding `text` gives.
+    fn settings_check(text: &str, name: &str) -> Option<(Status, String)> {
         let root = tempfile::tempdir().unwrap();
         let config = root.path().join("config");
         let store = SettingsStore::open(&config).unwrap();
@@ -835,8 +851,27 @@ mod tests {
         report
             .checks
             .iter()
-            .find(|check| check.name == "agent_settings")
+            .find(|check| check.name == name)
             .map(|check| (check.status, check.detail.clone()))
+    }
+
+    #[test]
+    fn doctor_reports_a_tools_table_the_daemon_holds_turns_for() {
+        let text = "schema_version = 1\nrevision = 1\n\n[execution]\nmode = \"journal_only\"\n\n[tools]\ndefault = [\"sk-not-shown\"]\n";
+        let (status, detail) = settings_check(text, "tool_settings").unwrap();
+        assert!(status == Status::Failed, "{detail}");
+        assert_eq!(
+            detail,
+            "Waiting for settings.toml (tools.default is invalid). Turns, goal attempts and child turns wait until it is fixed."
+        );
+        // The agent permissions then neither narrow nor widen, so their
+        // notice about a file read in part does not apply.
+        assert!(settings_check(text, "agent_settings").is_none());
+        // A table that reads is not reported.
+        let unknown = text.replace("revision = 1\n", "revision = 1\nfuture = 1\n");
+        let unknown = unknown.replace("default = [\"sk-not-shown\"]", "exclude = [\"bash\"]");
+        assert!(settings_check(&unknown, "tool_settings").is_none());
+        assert!(settings_check(&unknown, "agent_settings").is_some());
     }
 
     #[test]

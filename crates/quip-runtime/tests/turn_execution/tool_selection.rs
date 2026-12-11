@@ -1,9 +1,12 @@
 //! In the daemon, a chat's saved tool flags decide which tools its requests
 //! offer and which calls start, for a durable chat and for a temporary one,
 //! whose flags live in its memory journal. A change saved between turns
-//! applies to the next one.
-use super::permissions_live::{begin, say};
+//! applies to the next one. The `[tools]` settings narrow every chat at the
+//! next check, mid-turn and without a restart, and a `[tools]` table that
+//! cannot be read holds the turn until it is fixed.
+use super::permissions_live::{advertised, begin, saved, say, start, system_patches};
 use super::*;
+use quip_runtime::SettingsStore;
 
 fn flags(tools: Option<&[&str]>, exclude: &[&str]) -> ToolFlags {
     let strings = |entries: &[&str]| entries.iter().map(|entry| (*entry).to_owned()).collect();
@@ -178,6 +181,179 @@ async fn a_temporary_chat_reads_its_selection_from_its_memory_journal() {
         "{tools:?}"
     );
     say(&mut stream, "Done.").await;
+    assert_eq!(
+        finished_run(&mut client, run.id).await.state,
+        RunState::Completed
+    );
+    drop(client);
+    daemon.stop().await;
+}
+
+/// What `quip settings set tools.exclude VALUE` writes.
+fn set_exclude(store: &SettingsStore, value: Option<&str>) {
+    let stamp = store.load().unwrap().stamp;
+    store.set(&stamp, "tools.exclude", value).unwrap();
+}
+
+#[tokio::test]
+async fn a_tools_exclusion_saved_mid_turn_reaches_the_next_call_and_request() {
+    let (listener, endpoint) = listener().await;
+    let fixture = Fixture::new();
+    let store = saved(&fixture, endpoint, AgentPermissions::FULL);
+    let (daemon, mut client) = start(&fixture, &store).await;
+    let session = fixture.session(&mut client).await;
+    let run = begin(&mut client, &session).await;
+    let (mut stream, first) = request(&listener).await;
+    assert!(advertised(&first, "bash"), "{first}");
+
+    // Saved while the model answers with a call to the tool it was offered.
+    set_exclude(&store, Some(r#"["bash"]"#));
+    reply(
+        &mut stream,
+        &tool("bash-1", "bash", json!({"command": "echo never"})),
+    )
+    .await;
+    let (mut stream, second) = request(&listener).await;
+    assert!(!advertised(&second, "bash"), "{second}");
+    for name in ["read", "write", "edit", "agent_spawn"] {
+        assert!(advertised(&second, name), "{name}: {second}");
+    }
+    let refusal = "bash is turned off by tools.exclude in Quip settings.";
+    assert!(second["messages"].to_string().contains(refusal), "{second}");
+    say(&mut stream, "Noted.").await;
+    assert_eq!(
+        finished_run(&mut client, run.id).await.state,
+        RunState::Completed
+    );
+    let [call] = <[ToolInvocation; 1]>::try_from(invocations(&mut client, run.id).await).unwrap();
+    assert_eq!(call.state, ToolState::Settled);
+    assert_eq!(
+        call.outcome.unwrap().structured_content,
+        json!({"tool_selection_denied": {"tool": "bash", "source": "settings"}, "not_started": true})
+    );
+    let nodes = history(&mut client, session.active_branch).await;
+    let removed: Vec<_> = system_patches(&nodes)
+        .iter()
+        .flat_map(|patch| patch.tools_removed.clone())
+        .collect();
+    assert_eq!(removed, ["bash"]);
+
+    // Removing the key gives the tool back to the next turn.
+    set_exclude(&store, None);
+    let ServerResult::Branch(branch) = ask(
+        &mut client,
+        ClientAction::GetBranch {
+            branch_id: session.active_branch,
+        },
+    )
+    .await
+    else {
+        panic!("expected the branch");
+    };
+    let run = receipt_run(&command(
+        ask(
+            &mut client,
+            ClientAction::StartTurn(Box::new(prompt(&session, branch.context_revision))),
+        )
+        .await,
+    ));
+    let (mut stream, third) = request(&listener).await;
+    assert!(advertised(&third, "bash"), "{third}");
+    say(&mut stream, "Done.").await;
+    assert_eq!(
+        finished_run(&mut client, run.id).await.state,
+        RunState::Completed
+    );
+    drop(client);
+    daemon.stop().await;
+}
+
+/// Replaces `settings.toml` the way an editor that saves atomically does.
+fn rewrite(fixture: &Fixture, text: &str) {
+    let temporary = fixture.paths.config.join("settings.toml.edit");
+    fs::write(&temporary, text).unwrap();
+    fs::set_permissions(&temporary, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::rename(&temporary, fixture.paths.config.join("settings.toml")).unwrap();
+}
+
+/// A `[tools]` table this build cannot read neither narrows nor widens:
+/// the call waits, without a request or a refusal, and runs soon after the
+/// fix, under the fixed table, without a restart.
+#[tokio::test]
+async fn an_invalid_tools_table_holds_the_turn_until_it_is_fixed() {
+    let (listener, endpoint) = listener().await;
+    let fixture = Fixture::new();
+    let store = saved(&fixture, endpoint, AgentPermissions::FULL);
+    let (daemon, mut client) = start(&fixture, &store).await;
+    let session = fixture.session(&mut client).await;
+    let run = begin(&mut client, &session).await;
+    let (mut stream, first) = request(&listener).await;
+    assert!(advertised(&first, "bash"), "{first}");
+    let good = fs::read_to_string(fixture.paths.config.join("settings.toml")).unwrap();
+    rewrite(
+        &fixture,
+        &format!("{good}\n[tools]\ndefault = [\"agent_spawn\"]\n"),
+    );
+    reply(
+        &mut stream,
+        &tool(
+            "write-1",
+            "write",
+            json!({"path": "held.txt", "content": "written after the fix\n"}),
+        ),
+    )
+    .await;
+    let preview = bounded(async {
+        loop {
+            if let ServerResult::TurnPreview(Some(preview)) = ask(
+                &mut client,
+                ClientAction::GetTurnPreview {
+                    run_id: run.id,
+                    after: None,
+                },
+            )
+            .await
+                && preview.phase == TurnPhase::WaitingForSettings
+            {
+                break preview;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert_eq!(
+        preview.settings_keys.as_deref(),
+        Some("tools.default is invalid")
+    );
+    assert!(
+        timeout(Duration::from_millis(700), listener.accept())
+            .await
+            .is_err(),
+        "no request while held"
+    );
+    assert!(!fixture.cwd.join("held.txt").exists());
+    assert!(
+        invocations(&mut client, run.id).await.is_empty(),
+        "nothing refused or started"
+    );
+
+    rewrite(
+        &fixture,
+        &format!("{good}\n[tools]\nexclude = [\"bash\"]\n"),
+    );
+    let fixed = std::time::Instant::now();
+    let (mut stream, second) = request(&listener).await;
+    assert!(
+        fixed.elapsed() < Duration::from_secs(3),
+        "resumed after the fix"
+    );
+    assert_eq!(
+        fs::read_to_string(fixture.cwd.join("held.txt")).unwrap(),
+        "written after the fix\n"
+    );
+    assert!(!advertised(&second, "bash"), "{second}");
+    assert!(advertised(&second, "write"), "{second}");
+    say(&mut stream, "Saved.").await;
     assert_eq!(
         finished_run(&mut client, run.id).await.state,
         RunState::Completed

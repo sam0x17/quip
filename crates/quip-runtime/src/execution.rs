@@ -58,6 +58,9 @@ pub struct ExecutionConfig {
     pub(crate) engine_routes: Option<Arc<crate::engine::EngineRoutes>>,
     pub(crate) chat_models: Arc<[ChatModel]>,
     pub agents: AgentSettings,
+    /// The `[tools]` table the daemon started with, in force until the
+    /// saved file's table reads.
+    pub tools: ToolSettings,
     /// Rate limits on turns that agent mail starts. They are constants, not
     /// settings; tests override them here.
     pub mail_limits: MailLimits,
@@ -230,6 +233,7 @@ impl ExecutionConfig {
             engine_routes: None,
             chat_models: Arc::from([model]),
             agents: AgentSettings::default(),
+            tools: ToolSettings::default(),
             mail_limits: MailLimits::default(),
             jobs: JobConfig::default(),
             agents_from_settings: false,
@@ -414,6 +418,7 @@ impl Supervisor {
         let settings = crate::SettingsStore::open(&paths.config)
             .map_err(|error| RuntimeError::State(error.to_string()))?;
         settings.start_with(config.agents);
+        settings.start_tools_with(config.tools.clone());
         let builtin_skills = std::sync::OnceLock::new();
         if config.skill_settings.enabled && config.skill_settings.builtin {
             let _ = builtin_skills.set(write_builtin_skills(&paths.state));
@@ -1222,9 +1227,10 @@ impl Supervisor {
                     ceiling
                 })
             }),
-            // The `[tools]` settings are not read yet: every chat's
-            // selection starts from the default tools.
-            tool_settings: None,
+            tool_settings: Some({
+                let coordination = self.coordination.clone();
+                Arc::new(move || coordination.tools())
+            }),
             quip_paths: Some(self.protected_paths.clone()),
             coordinated,
             browser: self
