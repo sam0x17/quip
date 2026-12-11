@@ -123,9 +123,10 @@ read, and that read began over two seconds after the file was modified, they
 reuse the last parse. `SettingsStore::load_cached` does this for the whole
 file. `load_agents`, `load_mcp`, `load_extensions` and `load_tools`, which the
 permission checks, the agent policies and mail views, the MCP and extension
-tools and each chat's tool selection call, do it for their own tables. A
-`[tools]` table that cannot be read holds turns, as unreadable agent tables
-do. Given a `SettingsBaseline` in
+tools and each chat's tool selection call, do it for their own tables. A file
+this build cannot read whole never widens `[tools]`, as it never widens the
+agent tables, and a `[tools]` table that cannot be read holds turns, as
+unreadable agent tables do. Given a `SettingsBaseline` in
 `ServeOptions`, the daemon's `LiveSettings` gives each run it prepares,
 including a child run, the saved custom prompt and skill settings, keeps the
 last valid values when the file is invalid, and reports both applied revisions
