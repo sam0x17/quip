@@ -371,7 +371,7 @@ pub(crate) struct ChatScope {
     placement: Arc<Placement>,
     /// A turn's own scope starts processes with its own placement. Any other
     /// scope uses the placement of the chat's running turn while one runs.
-    turn: bool,
+    own_placement: bool,
     admission: Arc<Semaphore>,
 }
 
@@ -400,7 +400,7 @@ impl TurnExtensions {
     /// Pins the chat's processes to this turn's placement until it drops,
     /// whether or not the chat has an entry in the chat table yet.
     fn new(mut scope: ChatScope, lease: RunLease) -> Self {
-        scope.turn = true;
+        scope.own_placement = true;
         scope.pins.pin(scope.session, scope.placement.clone());
         let turn = Self {
             scope,
@@ -540,7 +540,7 @@ impl Extensions {
             added: self.added.clone(),
             pins: self.pins.clone(),
             placement,
-            turn: false,
+            own_placement: false,
             admission: self.admission.clone(),
         }
     }
@@ -844,7 +844,7 @@ impl ChatScope {
     /// The placement a process started now gets: a turn's own, or else the
     /// running turn's, so no request outside a turn replaces its process.
     fn placement(&self) -> Arc<Placement> {
-        if self.turn {
+        if self.own_placement {
             return self.placement.clone();
         }
         self.pins
