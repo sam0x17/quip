@@ -138,7 +138,12 @@ pub async fn run(paths: RuntimePaths, options: PrintOptions) -> Result<()> {
         .map_err(|error| selection_error(&paths, error))?;
     let run_id = RunId::new();
     let mut outage: Option<DaemonWait> = None;
-    let (session, ephemeral, command) = loop {
+    let Prepared {
+        session,
+        ephemeral,
+        command,
+        notice,
+    } = loop {
         let result = tokio::select! {
             result = select_and_prepare(&mut client, &paths, &selection, &options, run_id) => result,
             _ = interrupts.recv() => return Err(before_turn_interrupt()),
@@ -165,18 +170,8 @@ pub async fn run(paths: RuntimePaths, options: PrintOptions) -> Result<()> {
             crate::terminal_safe(cwd_override)
         );
     }
-    // Project resources that will not start are named on stderr, unless
-    // --approve or --no-approve decided them; stdout keeps only the answer.
-    if options.setup.approve.is_none() {
-        let notice = tokio::select! {
-            result = tokio::time::timeout(TRUST_TIMEOUT, chat_setup::read_trust_notice(&mut client, session.id)) => {
-                result.map_err(|_| "daemon request timed out while reading project trust")??
-            }
-            _ = interrupts.recv() => return Err(before_turn_interrupt()),
-        };
-        if let Some(notice) = notice {
-            eprintln!("{notice}");
-        }
+    if let Some(notice) = notice {
+        eprintln!("{notice}");
     }
     let private_scope = ephemeral.then_some(session.id);
     let command_id = command.id;
@@ -495,19 +490,47 @@ async fn request(client: &mut Client, action: ClientAction) -> Result<ServerResu
     Ok(turn::request(client, action).await?)
 }
 
-/// Selects the chat and builds its turn on `client`, as one attempt that a
-/// daemon going away ends with its connection error.
+/// What print mode has before it sends the turn.
+struct Prepared {
+    session: Session,
+    ephemeral: bool,
+    command: CommandRequest,
+    /// The project trust notice for stderr.
+    notice: Option<&'static str>,
+}
+
+/// Selects the chat, reads its project trust and builds its turn on
+/// `client`, as one attempt that a daemon going away ends with its
+/// connection error or its drain refusal.
 async fn select_and_prepare(
     client: &mut Client,
     paths: &RuntimePaths,
     selection: &turn::PreparedSelection,
     options: &PrintOptions,
     run_id: RunId,
-) -> std::result::Result<(Session, bool, CommandRequest), RuntimeError> {
+) -> std::result::Result<Prepared, RuntimeError> {
     let (session, ephemeral) =
         turn::select_prepared(client, paths, selection, &options.setup, true).await?;
+    // Project resources that will not start are named on stderr, unless
+    // --approve or --no-approve decided them; stdout keeps only the answer.
+    let notice = match options.setup.approve {
+        Some(_) => None,
+        None => tokio::time::timeout(
+            TRUST_TIMEOUT,
+            chat_setup::read_trust_notice(client, session.id),
+        )
+        .await
+        .map_err(|_| {
+            RuntimeError::State("daemon request timed out while reading project trust".into())
+        })??,
+    };
     let command = prepare_turn(client, &session, run_id, options.prompt.clone()).await?;
-    Ok((session, ephemeral, command))
+    Ok(Prepared {
+        session,
+        ephemeral,
+        command,
+        notice,
+    })
 }
 
 /// Builds the turn as the terminal client would: a prompt naming one of its
