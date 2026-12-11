@@ -4477,20 +4477,21 @@ says `No models available.` and to start the daemon or run `quip setup`.
 
 ### Theme files
 
-When it starts, the terminal gathers Pi theme files in Pi's order, and the
+When it starts, the terminal gathers theme files in the reference agent's order, and the
 first file to claim a name keeps it:
 
 1. each `theme_paths` entry, in order. An entry that does not exist is skipped
    without a note;
 2. the `.json` files in `themes` under the config directory, `~/.quip/themes`
    by default;
-3. the `.json` files in `themes` under Pi's agent directory
-   (`PI_CODING_AGENT_DIR`, else `~/.pi/agent`);
+3. the `.json` files in `themes` under the compatible agent directory (see
+   [Project instructions and prompt
+   templates](#project-instructions-and-prompt-templates));
 4. each `--theme PATH`, in the order given. A path that does not exist gets
    the note `theme path does not exist`, and one that is neither a directory
    nor a `.json` file gets `theme path is not a json file`.
 
-Pi's three theme flags apply to the terminal chat that `quip`, `resume`,
+The reference agent's three theme flags apply to the terminal chat that `quip`, `resume`,
 `continue` or `--session` opens, and only for that run:
 
 ```sh
@@ -4501,33 +4502,33 @@ Pi's three theme flags apply to the terminal chat that `quip`, `resume`,
 
 `--theme PATH` loads a theme file or directory and can repeat. Because these
 paths load last, a theme whose name the earlier sources already claim keeps
-their file, as in Pi. A relative path starts at the working directory, and a
+their file, as in the reference agent. A relative path starts at the working directory, and a
 leading `~` and a `file://` URL expand. `--use-theme NAME` or
 `--use-theme LIGHT/DARK` replaces the saved theme setting for the run without
-saving it; a theme that cannot load falls back to `system` with Pi's notice,
+saving it; a theme that cannot load falls back to `system` with the reference agent's notice,
 and saving a theme in `/settings` ends it. `--no-themes` loads neither the
 `theme_paths` setting nor the two `themes` directories, while `--theme` paths
-still load, and a name can still be found in a `themes` directory, as Pi
+still load, and a name can still be found in a `themes` directory, as the reference agent
 finds one in its own. A `--use-theme` without a theme name, or followed by an
-argument that starts with `-`, prints Pi's `Error: --use-theme requires a
+argument that starts with `-`, prints the reference agent's `Error: --use-theme requires a
 theme name`, in command-line order with any `--thinking` warnings, and exits 1
-before anything starts. Print mode accepts the flags and ignores them, as Pi
+before anything starts. Print mode accepts the flags and ignores them, as the reference agent
 applies them only to its terminal. Like the model flags, they may also follow
 `resume` or `continue`, the last `--use-theme` wins, `--theme` paths add up,
 and other subcommands refuse them.
 
 A directory loads its `.json` files in name order. It follows symlinks to
 files and skips subdirectories and names that start with a dot. A `themes`
-directory that cannot be read, or is a file, is skipped without a note, as Pi
+directory that cannot be read, or is a file, is skipped without a note, as the reference agent
 skips its own. A file reached twice loads once. A theme named `system` is ignored, because `system` always
-means Pi's generated theme, and a theme named `dark` or `light` replaces Pi's
+means the reference agent's generated theme, and a theme named `dark` or `light` replaces the reference agent's
 built-in one. A name that none of these files claims is looked up as
-`<name>.json` in the two `themes` directories, as Pi looks in its own, and a
-name found nowhere fails with Pi's `Theme not found: <name>`.
+`<name>.json` in the two `themes` directories, as the reference agent looks in its own, and a
+name found nowhere fails with the reference agent's `Theme not found: <name>`.
 
 When two files claim one name, or a file cannot be read or loaded, a
 `[Theme conflicts]` section follows the header, whether or not the header is
-expanded. It uses Pi's layout and colors, with paths under the home directory
+expanded. It uses the reference agent's layout and colors, with paths under the home directory
 shortened to `~`:
 
 ```text
@@ -4535,24 +4536,24 @@ shortened to `~`:
   "solarized" collision:
     ✓ user ~/work/solarized.json
     ✗ ~/.quip/themes/solarized.json (skipped)
-  ~/.pi/agent/themes/broken.json
+  compatible agent directory/themes/broken.json
     Variable reference not found: base03
 ```
 
-A path that is a loaded theme's file starts with Pi's label for where it came
+A path that is a loaded theme's file starts with the reference agent's label for where it came
 from: `user` for a `theme_paths` file and `auto (user)` for a file found in
 either `themes` directory. Other paths, such as a skipped copy, have no label.
 A `--theme` file takes the label of the `theme_paths` or
 `themes` file at the same path, even when `--no-themes` keeps those from
 loading. Otherwise they are `user` under either `themes` directory, `project`
-under the working directory's `.quip/themes` or `.pi/themes`, and
-`path (temp)` elsewhere, as in Pi. Escape sequences and
+under `themes` in the working directory's `.quip` or legacy project directory, and
+`path (temp)` elsewhere, as in the reference agent. Escape sequences and
 other control characters are removed from theme names and paths before they
 are drawn, so a theme file cannot send them to the terminal.
 
-While a custom theme is on screen, the terminal watches its file as Pi's theme
+While a custom theme is on screen, the terminal watches its file as the reference agent's theme
 watcher does: `<name>.json` in `themes` under the config directory, else in
-`themes` under Pi's agent directory, whichever exists when the theme is shown,
+`themes` under the compatible agent directory, whichever exists when the theme is shown,
 whatever file the theme was loaded from. It looks four times a second, and once
 a change has held for one look it reads the file again away from the screen's
 work and repaints with it. A file that is missing or does not load keeps the
@@ -4652,7 +4653,7 @@ that action fails with a `quip restart` hint before any chat is made. It then
 creates a new chat with the model flags and name, binds a saved chat by ID or
 continues the newest saved chat in the working directory, applies the flags,
 and only then writes one `rpc_ready` record; a failed start writes nothing to
-stdout and returns the reason. Unlike Pi's `--continue`, which starts a new
+stdout and returns the reason. Unlike the reference agent's `--continue`, which starts a new
 session in a directory without one, continuing there fails as not found, as
 print mode's does. Each input line runs in its own task and gets
 one response with its `id` when it finishes, in any order. `hello`, `ping`,
@@ -4662,13 +4663,13 @@ and at most two of `get_messages`, `get_entries`, `get_tree`,
 `get_fork_messages`, `get_last_assistant_text` and `read_blob` run at a time:
 `get_state`, `get_available_models`, `get_available_thinking_levels`,
 `get_session_stats`, `get_commands`, `get_queue`, and the steering and
-follow-up modes, which accept only `one-at-a-time`. As in Pi 1.8,
+follow-up modes, which accept only `one-at-a-time`. As in the reference agent 1.8,
 `get_fork_messages` lists the user messages of every branch in the order they
 were written, and `get_last_assistant_text` passes over replies that only
 call tools and stopped or failed replies without text. Other commands answer
 `Unknown command` until they are served. At most 32 requests are in flight
 beside `hello`, `ping`, `cancel`, `subscribe` and `abort_bash`; `cancel` drops a read's daemon request,
-which closes that connection. Results have Pi's shapes: `AgentMessage` values,
+which closes that connection. Results have the reference agent's shapes: `AgentMessage` values,
 session entries with ISO times, and models with zero costs and no `baseUrl`.
 Stored text and images are inline unless a read asks for `blobs: "ref"`, and a
 result over the 64 MiB record limit fails `too_large` with a paging hint,

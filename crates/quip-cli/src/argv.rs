@@ -284,7 +284,7 @@ mod tests {
             // `-n` takes a value, so `-nt` after it is the name.
             (&["-n", "-nt"], &["-n", "-nt"]),
             (&["--name", "-nt", "-nt"], &["--name", "-nt", "--no-tools"]),
-            // Pi takes any next argument as --theme's path, but none that
+            // Upstream takes any next argument as --theme's path, but none that
             // starts with a dash as --use-theme's name.
             (
                 &["--theme", "-nt", "-nt"],

@@ -62,13 +62,13 @@ impl From<LaunchMode> for Launch {
     }
 }
 
-/// Theme options for one run of the terminal client, as Pi's `--theme`, `--use-theme` and
+/// Theme options for one run of the terminal client, as the upstream `--theme`, `--use-theme` and
 /// `--no-themes` set them. None of them is saved.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Presentation {
     /// Theme files or directories to load after every other theme source, in order. A name
     /// another source already defined keeps that source's theme. Each path is trimmed, a
-    /// leading `~` expands and a relative path starts at the working directory, as Pi's
+    /// leading `~` expands and a relative path starts at the working directory, as the upstream
     /// resource loader reads them, every time the themes load.
     pub theme_paths: Vec<PathBuf>,
     /// The theme setting for this run, a name or `light/dark`, in place of the saved one, as

@@ -1,7 +1,7 @@
-//! Pi's theme controller (`theme-controller.js`): the one place that installs the terminal's
+//! The upstream theme controller (`theme-controller.js`): the one place that installs the terminal's
 //! styles. It resolves the theme setting against the terminal's appearance, falls back to the
-//! `system` theme with Pi's notice, previews a highlighted theme, follows the terminal's color
-//! reports, and, as Pi's theme watcher does, shows the edits to the file of the custom theme on
+//! `system` theme with the upstream notice, previews a highlighted theme, follows the terminal's color
+//! reports, and, as the upstream theme watcher does, shows the edits to the file of the custom theme on
 //! screen as they are saved.
 
 use super::{
@@ -17,7 +17,7 @@ use std::{
 };
 
 /// How often the theme watch looks at the shown theme's file. A change is read once it has
-/// held for one look, as Pi's watcher waits 100 ms for writes to stop.
+/// held for one look, as the upstream watcher waits 100 ms for writes to stop.
 pub(crate) const WATCH_INTERVAL: Duration = Duration::from_millis(250);
 
 pub(crate) struct ThemeController {
@@ -28,7 +28,7 @@ pub(crate) struct ThemeController {
     run_override: Option<String>,
     /// The setting highlighted in the settings panel's Theme submenu.
     preview: Option<String>,
-    /// The theme the setting resolved to, or `system` after a fallback. A preview Pi cannot
+    /// The theme the setting resolved to, or `system` after a fallback. A preview upstream cannot
     /// resolve keeps it.
     active: String,
     /// The terminal's color reports so far.
@@ -36,11 +36,11 @@ pub(crate) struct ThemeController {
     truecolor: bool,
     /// `COLORFGBG`, which decides the terminal's appearance until it reports its background.
     colorfgbg: Option<String>,
-    /// Pi's theme watcher, while a custom theme is shown.
+    /// The upstream theme watcher, while a custom theme is shown.
     watch: Option<Watch>,
 }
 
-/// Pi's theme watcher (`startThemeWatcher`): the file of the custom theme shown, in a theme
+/// The upstream theme watcher (`startThemeWatcher`): the file of the custom theme shown, in a theme
 /// directory, read again once a change to it settles.
 struct Watch {
     /// The theme shown, whose file this is.
@@ -50,7 +50,7 @@ struct Watch {
 
 enum WatchState {
     /// The next look takes the first of these files that exists, `<config>/themes/<name>.json`
-    /// before Pi's, as Pi watches only a file that exists.
+    /// before the compatible agent directory's, as upstream watches only a file that exists.
     Finding(Vec<PathBuf>),
     /// Watching `path`, as the last look saw it and as it was last read.
     Watching {
@@ -88,7 +88,7 @@ pub(crate) struct Reread {
 }
 
 impl Reread {
-    /// Pi's `loadThemeFromPath`, within Quip's file cap. It blocks.
+    /// The upstream `loadThemeFromPath`, within Quip's file cap. It blocks.
     pub(crate) fn run(self) -> Reloaded {
         let theme = file::read(&self.path)
             .and_then(|bytes| file::parse(&self.path.to_string_lossy(), &bytes))
@@ -166,7 +166,7 @@ impl ThemeController {
         self.preview.as_deref()
     }
 
-    /// Pi's `getTerminalTheme`: the reported background's appearance, else `COLORFGBG`'s, else
+    /// The upstream `getTerminalTheme`: the reported background's appearance, else `COLORFGBG`'s, else
     /// dark.
     pub(crate) fn terminal_appearance(&self) -> Appearance {
         palette::detect_appearance(&self.reports, self.colorfgbg.as_deref())
@@ -177,22 +177,22 @@ impl ThemeController {
         self.truecolor = truecolor;
     }
 
-    /// Pi's `applyFromSettings`: install the theme that `--use-theme`, else the saved setting,
+    /// The upstream `applyFromSettings`: install the theme that `--use-theme`, else the saved setting,
     /// names for the terminal's appearance, or `system` without either. When a setting names a
-    /// theme that cannot load, install `system` and return Pi's notice.
+    /// theme that cannot load, install `system` and return the upstream notice.
     pub(crate) fn apply(&mut self) -> Option<String> {
         self.refresh(true)
     }
 
-    /// Pi's `applyTerminalColors`: re-resolve with the terminal's new reports, so a `light/dark`
+    /// The upstream `applyTerminalColors`: re-resolve with the terminal's new reports, so a `light/dark`
     /// pair can switch sides and `system` is solved again. It never returns a notice.
     pub(crate) fn on_reports(&mut self, reports: Reports) {
         self.reports = reports;
         self.refresh(false);
     }
 
-    /// Pi's `preview`: show a setting highlighted in the Theme submenu, resolved as a setting is.
-    /// A setting Pi cannot resolve shows the active theme, and one that cannot load shows
+    /// The upstream `preview`: show a setting highlighted in the Theme submenu, resolved as a setting is.
+    /// A setting upstream cannot resolve shows the active theme, and one that cannot load shows
     /// `system`, without a notice. `None` ends the preview.
     pub(crate) fn preview(&mut self, setting: Option<String>) {
         self.preview = setting;
@@ -200,9 +200,9 @@ impl ThemeController {
     }
 
     /// A theme chosen in the settings panel's Theme submenu and saved, even the saved one:
-    /// Pi's `onThemeChange` calls `setThemeSetting`, which ends `--use-theme`, and the preview
+    /// The upstream `onThemeChange` calls `setThemeSetting`, which ends `--use-theme`, and the preview
     /// ends. The panel calls this only for a chosen theme, so a save of other settings keeps
-    /// the theme and `--use-theme` as they are, as Pi keeps them.
+    /// the theme and `--use-theme` as they are, as upstream keeps them.
     pub(crate) fn save(&mut self, setting: Option<String>) -> Option<String> {
         self.run_override = None;
         self.setting = setting;
@@ -210,7 +210,7 @@ impl ThemeController {
         self.apply()
     }
 
-    /// Pi's `/reload`: the theme files loaded again and, when the settings could be read, the
+    /// The upstream `/reload`: the theme files loaded again and, when the settings could be read, the
     /// saved setting read again (`Some(None)` for none). `--use-theme` stays, a preview ends,
     /// and the watch starts over on the reloaded files. Then [`Self::apply`], with its notice.
     pub(crate) fn reload(
@@ -244,7 +244,7 @@ impl ThemeController {
 
     /// One look of the theme watch, given the stamp of each of [`Self::watched_files`] in
     /// order. Returns the file to read again once a change has held for a look. A missing
-    /// file keeps the theme shown, and the watch reads it again once it is back, as Pi's does.
+    /// file keeps the theme shown, and the watch reads it again once it is back, as the upstream does.
     pub(crate) fn watch_tick(&mut self, stamps: &[Option<Stamp>]) -> Option<Reread> {
         let watch = self.watch.as_mut()?;
         match &mut watch.state {
@@ -282,7 +282,7 @@ impl ThemeController {
     }
 
     /// A watched file read again. Its theme replaces the one its name selected and shows at
-    /// once, as Pi's watcher does. A file that did not load, or one the watch has moved on
+    /// once, as the upstream watcher does. A file that did not load, or one the watch has moved on
     /// from, keeps the theme shown. Returns whether the styles changed.
     pub(crate) fn reloaded(&mut self, reloaded: Reloaded) -> bool {
         let current = self.watch.as_ref().is_some_and(|watch| {
@@ -297,7 +297,7 @@ impl ThemeController {
         true
     }
 
-    /// Arm Pi's watcher for the theme shown, or stop it. Pi watches neither `system` nor a
+    /// Arm the upstream watcher for the theme shown, or stop it. Upstream watches neither `system` nor a
     /// theme named `dark` or `light`, even a custom one, and keeps watching the theme it
     /// already watches.
     fn arm(&mut self, shown: Option<String>) {
@@ -378,7 +378,7 @@ mod tests {
     use std::{fs, path::PathBuf};
 
     /// A registry with custom themes `mint` (accent `#00ff88`) and `rose` (`#ff0088`), both
-    /// copies of Pi's dark theme, and a broken `cracked.json` in the config theme directory.
+    /// copies of the upstream dark theme, and a broken `cracked.json` in the config theme directory.
     fn registry() -> (tempfile::TempDir, Registry) {
         let root = tempfile::tempdir().unwrap();
         let dir = root.path().join("config/themes");
@@ -392,7 +392,7 @@ mod tests {
         fs::write(dir.join("cracked.json"), "{}").unwrap();
         let registry = registry::build(&Sources {
             config: &root.path().join("config"),
-            pi_agent_dir: None,
+            agent_dir: None,
             home: None,
             cwd: root.path(),
             settings: &[],
@@ -489,7 +489,7 @@ mod tests {
     }
 
     #[test]
-    fn a_theme_that_cannot_load_falls_back_with_pi_s_notice_only_when_set() {
+    fn a_theme_that_cannot_load_falls_back_with_the_upstream_notice_only_when_set() {
         let (_root, mut controller) = make(Some("absent"), None);
         assert_eq!(
             controller.apply().as_deref(),
@@ -536,7 +536,7 @@ mod tests {
         controller.preview(Some("light".into()));
         assert_eq!(accent(), builtin_accent("light"));
         assert_eq!(controller.active(), "rose");
-        // A preview Pi cannot resolve shows the active theme; one that cannot load shows
+        // A preview upstream cannot resolve shows the active theme; one that cannot load shows
         // system, and neither reports.
         controller.preview(Some("a/b/c".into()));
         assert_eq!(accent(), ROSE);
@@ -562,7 +562,7 @@ mod tests {
         assert_eq!(controller.run_override(), None);
         assert_eq!(controller.active(), "light");
         assert_eq!(accent(), builtin_accent("light"));
-        // Choosing the saved theme again ends it too, as Pi's submenu does.
+        // Choosing the saved theme again ends it too, as the upstream submenu does.
         let (_root, mut controller) = make(Some("mint"), Some("rose"));
         controller.apply();
         assert_eq!(accent(), ROSE);
@@ -579,7 +579,7 @@ mod tests {
     fn rebuild(root: &tempfile::TempDir) -> Registry {
         registry::build(&Sources {
             config: &root.path().join("config"),
-            pi_agent_dir: None,
+            agent_dir: None,
             home: None,
             cwd: root.path(),
             settings: &[],
@@ -684,14 +684,14 @@ mod tests {
         write_theme(&root, "mint", "#123456");
         controller.watch_tick(&[stamp(2, 2, 7)]);
         let read = controller.watch_tick(&[stamp(2, 2, 7)]).expect("a change");
-        // Pi watches neither the built-ins nor `system`.
+        // Upstream watches neither the built-ins nor `system`.
         for setting in [Some("dark"), Some("light"), None] {
             controller.save(setting.map(str::to_owned));
             assert!(!controller.watching(), "{setting:?}");
         }
         assert!(!controller.reloaded(read.run()));
         assert_eq!(accent(), fallback_accent());
-        // A preview is shown, so its file is watched, as Pi's `setTheme` starts the watcher.
+        // A preview is shown, so its file is watched, as the upstream `setTheme` starts the watcher.
         controller.preview(Some("rose".into()));
         assert_eq!(
             controller.watched_files(),
@@ -706,7 +706,7 @@ mod tests {
         fs::write(&elsewhere, document.to_string()).unwrap();
         let registry = registry::build(&Sources {
             config: &root.path().join("config"),
-            pi_agent_dir: None,
+            agent_dir: None,
             home: None,
             cwd: root.path(),
             settings: &[elsewhere],
@@ -731,20 +731,20 @@ mod tests {
     #[test]
     fn the_watch_prefers_the_config_directory_and_replaces_the_theme_wherever_it_loaded_from() {
         let root = tempfile::tempdir().unwrap();
-        let pi = root.path().join("pi");
-        fs::create_dir_all(pi.join("themes")).unwrap();
+        let agent = root.path().join("agent");
+        fs::create_dir_all(agent.join("themes")).unwrap();
         fs::create_dir_all(root.path().join("config/themes")).unwrap();
         let mut document: serde_json::Value = serde_json::from_str(BUILTINS[0].1).unwrap();
         document["name"] = "mint".into();
         document["colors"]["accent"] = "#00ff88".into();
         // The theme loads from `theme_paths`, while both theme directories hold a file of its
-        // name, as Pi's watcher looks in its own directory whatever the theme's source.
+        // name, as the upstream watcher looks in its own directory whatever the theme's source.
         let listed = root.path().join("listed.json");
         fs::write(&listed, document.to_string()).unwrap();
-        fs::write(pi.join("themes/mint.json"), document.to_string()).unwrap();
+        fs::write(agent.join("themes/mint.json"), document.to_string()).unwrap();
         let registry = registry::build(&Sources {
             config: &root.path().join("config"),
-            pi_agent_dir: Some(&pi),
+            agent_dir: Some(&agent),
             home: None,
             cwd: root.path(),
             settings: &[listed],
@@ -759,14 +759,14 @@ mod tests {
             files,
             [
                 root.path().join("config/themes/mint.json"),
-                pi.join("themes/mint.json")
+                agent.join("themes/mint.json")
             ]
         );
-        // The config directory has no such file, so Pi's is watched.
+        // The config directory has no such file, so the agent directory's is watched.
         assert!(controller.watch_tick(&[None, stamp(1, 1, 7)]).is_none());
-        assert_eq!(controller.watched_files(), [pi.join("themes/mint.json")]);
+        assert_eq!(controller.watched_files(), [agent.join("themes/mint.json")]);
         document["colors"]["accent"] = "#123456".into();
-        fs::write(pi.join("themes/mint.json"), document.to_string()).unwrap();
+        fs::write(agent.join("themes/mint.json"), document.to_string()).unwrap();
         controller.watch_tick(&[stamp(2, 2, 7)]);
         let read = controller.watch_tick(&[stamp(2, 2, 7)]).expect("a change");
         assert!(controller.reloaded(read.run()));

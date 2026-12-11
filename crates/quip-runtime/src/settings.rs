@@ -96,10 +96,10 @@ pub struct Settings {
     /// Additional Markdown prompt files or directories, relative to the session cwd.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub prompt_paths: Vec<PathBuf>,
-    /// Additional Pi theme files or directories for the terminal. Relative
+    /// Additional theme files or directories for the terminal. Relative
     /// entries start at the config directory, and a leading `~` names the
     /// home directory. Only the terminal reads them. Each entry is a plain
-    /// path: Pi's glob entries and its `!`, `+` and `-` overrides are kept as
+    /// path: the upstream glob entries and its `!`, `+` and `-` overrides are kept as
     /// written but not supported yet.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub theme_paths: Vec<PathBuf>,

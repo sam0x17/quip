@@ -622,7 +622,7 @@ struct App {
     theme: ThemeController,
     /// Errors raised while the picker hides the transcript, such as the startup theme fallback.
     /// Opening a chat clears the transcript's notices, so these are shown after that, ahead of
-    /// the chat's history, where Pi shows them after its own picker.
+    /// the chat's history, where upstream shows them after its own picker.
     held_errors: Vec<String>,
     /// Whether the terminal renders 24-bit color.
     truecolor: bool,
@@ -4685,7 +4685,7 @@ mod tests {
         );
     }
 
-    /// A registry whose config theme directory holds `fixture`, Pi's light theme with its own
+    /// A registry whose config theme directory holds `fixture`, the upstream light theme with its own
     /// user message background, dim text and editor border.
     fn fixture_themes() -> (tempfile::TempDir, crate::theme::ResolvedTheme) {
         let root = tempfile::tempdir().unwrap();
@@ -4717,7 +4717,7 @@ mod tests {
         });
         let themes = registry::build(&Sources {
             config,
-            pi_agent_dir: None,
+            agent_dir: None,
             home: None,
             cwd: config,
             settings: &[],
@@ -4804,7 +4804,7 @@ mod tests {
     }
 
     #[test]
-    fn a_saved_theme_that_cannot_load_falls_back_with_pi_s_error() {
+    fn a_saved_theme_that_cannot_load_falls_back_with_the_upstream_error() {
         let mut app = attached();
         app.theme = ThemeController::new(
             Registry::default(),
@@ -4830,7 +4830,7 @@ mod tests {
     #[test]
     fn a_theme_error_raised_over_the_picker_shows_in_the_chat_it_opens() {
         // `quip resume` starts on the picker, which hides the transcript, and opening a chat
-        // clears the transcript's notices. Pi runs its picker first and shows the error after.
+        // clears the transcript's notices. Upstream runs its picker first and shows the error after.
         let existing = attached();
         let nodes = vec![message(&existing, Role::User, "Prompt about opal")];
         let mut app = App {
@@ -4854,7 +4854,7 @@ mod tests {
             .find(" Error: Failed to load theme \"absent\": Theme not found: absent")
             .unwrap_or_else(|| panic!("{shown}"));
         assert!(shown.contains(" Fell back to the system theme."), "{shown}");
-        // As in Pi, the error comes before the chat's history.
+        // As in upstream, the error comes before the chat's history.
         assert!(error < shown.find("Prompt about opal").unwrap(), "{shown}");
         assert!(app.held_errors.is_empty());
     }

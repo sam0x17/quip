@@ -257,7 +257,7 @@ fn assistant_messages_name_the_models_provider_and_their_stop_reason() {
         })
     );
     // Tool results take the name of the call they answer, and drop Quip's
-    // error line in favor of Pi's flag, in either of its forms.
+    // error line in favor of the upstream flag, in either of its forms.
     for marker in ["Tool reported an error:\n", "Tool reported an error:"] {
         let result = Message {
             role: Role::Tool,
@@ -518,7 +518,7 @@ fn shell_system_and_context_records_have_their_entry_shapes() {
             })
         )
     );
-    // A compaction that keeps nothing names itself, as Pi's does.
+    // A compaction that keeps nothing names itself, as the upstream does.
     assert_eq!(
         shaper.entry(&compaction(None))["firstKeptEntryId"],
         "11111111-1111-4111-8111-111111111111"
@@ -568,13 +568,13 @@ fn records_without_an_entry_type_are_quip_custom_entries() {
     );
     assert_eq!(
         shaper.entry(&node(NodePayload::ImportedOpaque {
-            source_format: "pi".into(),
+            source_format: "legacy".into(),
             original: json!({"type": "mystery"}),
         })),
         with(
             "custom",
             json!({"customType": "quip.imported",
-            "data": {"sourceFormat": "pi", "original": {"type": "mystery"}}})
+            "data": {"sourceFormat": "legacy", "original": {"type": "mystery"}}})
         )
     );
     let target: NodeId = "33333333-3333-4333-8333-333333333333".parse().unwrap();
@@ -620,9 +620,12 @@ fn records_without_an_entry_type_are_quip_custom_entries() {
         ),
         (
             ImportedMetadata::Custom {
-                kind: "pi.virtual-model-state".into(),
+                kind: "example.virtual-model-state".into(),
             },
-            with("custom", json!({"customType": "pi.virtual-model-state"})),
+            with(
+                "custom",
+                json!({"customType": "example.virtual-model-state"}),
+            ),
         ),
         (
             ImportedMetadata::ExcludedShell,

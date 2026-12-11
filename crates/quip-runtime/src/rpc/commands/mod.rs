@@ -1,5 +1,5 @@
 //! The commands this build serves, by name, and the lane each runs in.
-//! Any other command type fails with Pi's `Unknown command: <type>`.
+//! Any other command type fails with the upstream `Unknown command: <type>`.
 
 mod control;
 mod events;
@@ -25,7 +25,7 @@ use std::sync::Arc;
 
 /// A command's successful result.
 pub(crate) enum Data {
-    /// No `data`, as Pi answers `set_steering_mode`.
+    /// No `data`, as upstream answers `set_steering_mode`.
     None,
     Value(Value),
     /// The JSON text of `data`, for results too deep to hold as a value.

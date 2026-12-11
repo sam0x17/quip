@@ -1,4 +1,4 @@
-//! Reads `quip-rpc` input as Pi's `jsonl.js` splits it: records end at LF
+//! Reads `quip-rpc` input as the upstream `jsonl.js` splits it: records end at LF
 //! only, one CR before the LF is dropped, U+2028 and U+2029 stay inside a
 //! record, invalid UTF-8 becomes U+FFFD, and a last line without an LF is a
 //! record when the input ends.

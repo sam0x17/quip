@@ -1,4 +1,4 @@
-//! `--theme`, `--use-theme` and `--no-themes`: Pi's error for a
+//! `--theme`, `--use-theme` and `--no-themes`: the upstream error for a
 //! `--use-theme` without a theme name stops before anything starts, print
 //! mode ignores the flags, and a terminal launch loads and applies them.
 
@@ -8,20 +8,20 @@ use crate::pty::terminal;
 const NO_NAME: &str = "Error: --use-theme requires a theme name\n";
 
 #[test]
-fn a_use_theme_without_a_theme_name_stops_with_pi_text_without_a_daemon() {
+fn a_use_theme_without_a_theme_name_stops_with_the_upstream_text_without_a_daemon() {
     let directory = tempfile::tempdir().unwrap();
     let state = directory.path().join("missing-state");
     let config = directory.path().join("missing-config");
     let thinking = "Warning: Invalid thinking level \"bogus\". Valid values: off, minimal, low, medium, high, xhigh, max\n";
     for (flags, expected) in [
         (&["--use-theme"][..], NO_NAME.to_owned()),
-        // Print mode ignores the flags but not their errors, as in Pi.
+        // Print mode ignores the flags but not their errors, as in upstream.
         (&["--print", "--use-theme", "", "hello"], NO_NAME.to_owned()),
         (
             &["--use-theme", "dark", "resume", "--use-theme"],
             NO_NAME.to_owned(),
         ),
-        // A following flag is not the name, and the diagnostics keep Pi's
+        // A following flag is not the name, and the diagnostics keep the upstream
         // form and command-line order, across `resume` too.
         (
             &["--thinking", "bogus", "--use-theme", "--no-themes"],
@@ -104,7 +104,7 @@ fn print_mode_ignores_the_theme_flags() {
 
 /// `[Theme conflicts]` lists each missing `--theme` path, in order and
 /// relative to the working directory, but not a broken theme that
-/// `--no-themes` keeps from loading, and draws in the warning color of Pi's
+/// `--no-themes` keeps from loading, and draws in the warning color of the upstream
 /// `light` theme, `#8f6802`, which `--use-theme light` selects.
 #[test]
 fn a_terminal_launch_loads_and_applies_the_theme_flags() {

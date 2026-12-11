@@ -84,7 +84,7 @@ fn walk(tree: &Value) -> Vec<(Value, Option<String>)> {
 }
 
 #[tokio::test]
-async fn interleaved_reads_are_each_answered_once_by_id_in_pis_shapes() {
+async fn interleaved_reads_are_each_answered_once_by_id_in_the_upstream_shapes() {
     let (listener, endpoint) = listener().await;
     let fixture = Fixture::new();
     let (daemon, mut client) = fixture.start(&endpoint, None).await;
@@ -482,7 +482,7 @@ async fn the_last_assistant_text_passes_over_a_reply_that_only_calls_tools() {
         .await;
     assert_eq!(data(&text), &json!({"text": "Here is X"}));
     // The tool's error line, written at the start of its text as an import
-    // writes it, is Pi's flag.
+    // writes it, is the upstream flag.
     let messages = host
         .call(json!({"id": "messages", "type": "get_messages"}))
         .await;
@@ -539,7 +539,7 @@ async fn fork_messages_list_the_user_messages_of_every_branch_in_the_order_they_
             {"entryId": first.to_string(), "text": "first"},
             {"entryId": aside.to_string(), "text": "aside"},
             {"entryId": second.to_string(), "text": "second"},
-            // Pi keeps a prompt whose text is blank but not empty.
+            // Upstream keeps a prompt whose text is blank but not empty.
             {"entryId": blank.to_string(), "text": "  "},
         ])
     );

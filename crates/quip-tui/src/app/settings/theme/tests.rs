@@ -38,7 +38,7 @@ fn text(menu: &Menu, width: u16) -> Vec<String> {
 }
 
 #[test]
-fn single_mode_lists_system_then_automatic_then_the_themes_as_pi_does() {
+fn single_mode_lists_system_then_automatic_then_the_themes_as_upstream_does() {
     let menu = Menu::open("dark", names(), Appearance::Dark);
     assert_eq!(
         text(&menu, 80),
@@ -64,7 +64,7 @@ fn single_mode_lists_system_then_automatic_then_the_themes_as_pi_does() {
         " → ✓ system     Theme created from your terminal's colors"
     );
     // A theme no file defines, and an unusable setting, check and highlight `system`, as
-    // Pi's `preferredTheme` falls back to it.
+    // the upstream `preferredTheme` falls back to it.
     for setting in ["absent", "a/b/c", ""] {
         let menu = Menu::open(setting, names(), Appearance::Dark);
         let rows = text(&menu, 80);
@@ -74,7 +74,7 @@ fn single_mode_lists_system_then_automatic_then_the_themes_as_pi_does() {
 }
 
 #[test]
-fn a_pair_opens_the_automatic_menu_with_pi_s_rows_and_descriptions() {
+fn a_pair_opens_the_automatic_menu_with_the_upstream_rows_and_descriptions() {
     let menu = Menu::open(" light / solarized ", names(), Appearance::Dark);
     assert_eq!(
         text(&menu, 80),
@@ -94,7 +94,7 @@ fn a_pair_opens_the_automatic_menu_with_pi_s_rows_and_descriptions() {
             "   enter/space to change · escape/ctrl+c to cancel",
         ]
     );
-    // A narrow panel wraps the description and cuts the hint as pi-tui does.
+    // A narrow panel wraps the description and cuts the hint as the upstream TUI does.
     let rows = text(&menu, 40);
     let description = rows
         .iter()
@@ -143,7 +143,7 @@ fn moving_the_highlight_previews_it_and_the_lists_wrap_around() {
     menu.wheel(false);
     menu.wheel(false);
     assert_eq!(menu.preview(), Some("system"));
-    // j, k and Space are not Pi's list keys, and leave the highlight.
+    // j, k and Space are not the upstream list keys, and leave the highlight.
     for code in [KeyCode::Char('j'), KeyCode::Char('k'), KeyCode::Char(' ')] {
         assert_eq!(menu.key(key(code)), Outcome::Stay);
     }
@@ -165,7 +165,7 @@ fn moving_the_highlight_previews_it_and_the_lists_wrap_around() {
 #[test]
 fn the_light_and_dark_lists_preview_the_highlighted_name_alone() {
     let mut menu = Menu::open("light/dark", names(), Appearance::Dark);
-    // j and k do nothing; Space opens the row as Enter does in pi-tui's SettingsList.
+    // j and k do nothing; Space opens the row as Enter does in the upstream TUI's SettingsList.
     assert_eq!(menu.key(key(KeyCode::Char('j'))), Outcome::Stay);
     assert_eq!(text(&menu, 80)[5], " → Light theme  light");
     assert_eq!(menu.key(key(KeyCode::Char(' '))), Outcome::Stay);
@@ -243,7 +243,7 @@ fn clicks_choose_the_row_under_the_pointer() {
     assert_eq!(menu.click(1), Outcome::Stay);
     assert_eq!(menu.rows(80, 40).1, [(5, 0), (6, 1), (7, 2), (8, 3)]);
     assert_eq!(menu.click(2), Outcome::Choose("dark/dark".into()));
-    // A short panel shows fewer themes, with Pi's position line.
+    // A short panel shows fewer themes, with the upstream position line.
     let menu = Menu::open("dark", names(), Appearance::Dark);
     let (rows, hits) = menu.rows(80, 9);
     assert_eq!(hits, [(4, 1), (5, 2)]);
@@ -267,7 +267,7 @@ fn theme_names_reach_the_terminal_without_escape_sequences() {
 }
 
 #[test]
-fn the_submenus_draw_in_pi_s_select_list_and_settings_list_colors() {
+fn the_submenus_draw_in_the_upstream_select_list_and_settings_list_colors() {
     let mint = {
         let mut document: serde_json::Value = serde_json::from_str(BUILTINS[0].1).unwrap();
         document["name"] = "mint".into();
@@ -325,7 +325,7 @@ fn the_submenus_draw_in_pi_s_select_list_and_settings_list_colors() {
     }
 }
 
-/// A registry with the custom theme `mint`, Pi's dark theme with the accent `#00ff88`.
+/// A registry with the custom theme `mint`, the upstream dark theme with the accent `#00ff88`.
 fn mint_registry() -> (tempfile::TempDir, Registry) {
     let root = tempfile::tempdir().unwrap();
     let dir = root.path().join("config/themes");
@@ -336,7 +336,7 @@ fn mint_registry() -> (tempfile::TempDir, Registry) {
     fs::write(dir.join("mint.json"), document.to_string()).unwrap();
     let registry = registry::build(&Sources {
         config: &root.path().join("config"),
-        pi_agent_dir: None,
+        agent_dir: None,
         home: None,
         cwd: root.path(),
         settings: &[],
@@ -623,7 +623,7 @@ async fn a_save_that_chose_no_theme_leaves_the_terminal_s_theme_alone() {
             .count()
     };
     // A saved theme that cannot load reports once, at startup, and saving another setting
-    // does not apply the theme again, as Pi re-applies it only when one is chosen.
+    // does not apply the theme again, as upstream re-applies it only when one is chosen.
     let (_root, mut app) = chat(Some("absent"), None, false);
     let modal = app.settings.take();
     assert_eq!(notices(&mut app), 1);

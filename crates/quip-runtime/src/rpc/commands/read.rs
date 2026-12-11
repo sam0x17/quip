@@ -31,7 +31,7 @@ const PAGING_HINT: &str = "read it in pages with limit and offset, or with blobs
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 enum Blobs {
-    /// Inline, as Pi shows everything.
+    /// Inline, as upstream shows everything.
     #[default]
     Inline,
     /// As references `read_blob` reads.
@@ -55,7 +55,7 @@ async fn catalog(lease: &mut Lease) -> Result<Vec<ChatModel>, RpcError> {
     }
 }
 
-/// `get_state`: Pi's keys, then Quip's.
+/// `get_state`: the upstream keys, then Quip's.
 pub(super) async fn get_state(shared: &Arc<Shared>) -> Outcome {
     let pool = shared.pool();
     let binding = &pool.binding;
@@ -317,7 +317,7 @@ pub(super) async fn stored_text(
     blob_bodies(lease, sources, MAX_RPC_OUTPUT_RECORD_BYTES as u64, hint).await
 }
 
-/// A message's text blocks joined without a separator, as Pi's
+/// A message's text blocks joined without a separator, as the upstream
 /// `contentText(content, "")`, with stored text from `bodies`.
 pub(super) fn text_of(content: &[ContentBlock], bodies: &HashMap<String, Vec<u8>>) -> String {
     let mut text = String::new();
@@ -336,7 +336,7 @@ pub(super) fn text_of(content: &[ContentBlock], bodies: &HashMap<String, Vec<u8>
 }
 
 /// `get_fork_messages`: the user messages with text on every branch of the
-/// chat, in the order they were appended, as Pi lists its session's entries.
+/// chat, in the order they were appended, as upstream lists its session's entries.
 pub(super) async fn get_fork_messages(shared: &Arc<Shared>) -> Outcome {
     let pool = shared.pool();
     let session_id = pool.binding.session_id;
@@ -393,7 +393,7 @@ pub(super) async fn get_fork_messages(shared: &Arc<Shared>) -> Outcome {
     Ok(Data::Value(json!({ "messages": messages })))
 }
 
-/// Whether Pi's `getLastAssistantText` sees text in a reply: a text block
+/// Whether the upstream `getLastAssistantText` sees text in a reply: a text block
 /// that is not blank. Stored text counts unless its preview, which holds all
 /// of a short text, is blank.
 fn has_text(content: &[ContentBlock]) -> bool {
@@ -410,8 +410,8 @@ fn has_text(content: &[ContentBlock]) -> bool {
 }
 
 /// The content of a node `get_last_assistant_text` stops at: a reply that
-/// ended normally, Pi's `stopReason` `stop`, even without text, or any other
-/// reply with text. As in Pi, a reply that only calls tools, and one stopped
+/// ended normally, the upstream `stopReason` `stop`, even without text, or any other
+/// reply with text. As in upstream, a reply that only calls tools, and one stopped
 /// or failed before it wrote text, are passed over.
 fn last_reply(payload: &NodePayload) -> Option<&[ContentBlock]> {
     let (content, stopped) = match payload {
@@ -636,7 +636,7 @@ async fn context_messages(
     ))
 }
 
-/// `get_messages`: the model's context, as Pi's `AgentMessage` values,
+/// `get_messages`: the model's context, as the upstream `AgentMessage` values,
 /// oldest first. `offset` and `limit` page it; `blobs: "ref"` leaves stored
 /// text and images as references.
 pub(super) async fn get_messages(shared: &Arc<Shared>, record: Value) -> Outcome {
@@ -755,7 +755,7 @@ async fn entry_bodies(
     })
 }
 
-/// `get_entries`: every node of the chat, on every branch, as Pi's session
+/// `get_entries`: every node of the chat, on every branch, as the upstream session
 /// entries in the order they were appended. `since` names the last entry the
 /// client has; `limit` bounds the page.
 pub(super) async fn get_entries(shared: &Arc<Shared>, record: Value) -> Outcome {
@@ -799,7 +799,7 @@ struct TreeOptions {
     blobs: Blobs,
 }
 
-/// `get_tree`: the chat's nodes as Pi's tree of `{entry, children, label?,
+/// `get_tree`: the chat's nodes as the upstream tree of `{entry, children, label?,
 /// labelTimestamp?}`, children oldest first. A long chat nests deeply, so the
 /// result is written as text without recursion.
 pub(super) async fn get_tree(shared: &Arc<Shared>, record: Value) -> Outcome {
@@ -997,7 +997,7 @@ mod tests {
     }
 
     #[test]
-    fn the_last_reply_is_one_that_ended_normally_or_has_text_as_in_pi() {
+    fn the_last_reply_is_one_that_ended_normally_or_has_text_as_upstream() {
         // A reply that ended normally counts even without text.
         assert!(last_reply(&reply(vec![ContentBlock::text("Here is X")])).is_some());
         assert!(last_reply(&reply(vec![thinking()])).is_some());

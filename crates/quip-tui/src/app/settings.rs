@@ -265,7 +265,7 @@ pub(super) struct Modal {
     result: Option<PendingSave>,
     themes: Themes,
     /// Whether a theme was chosen in the Theme submenu, even the saved one. Saving then ends
-    /// `--use-theme`, as choosing a theme in Pi's submenu does.
+    /// `--use-theme`, as choosing a theme in the upstream submenu does.
     theme_chosen: bool,
     /// Whether this terminal still runs or queues a save of a row that
     /// saves at once. A draft save waits until none is left, so the
@@ -516,7 +516,7 @@ impl Modal {
         self.theme_chosen.then(|| self.theme_setting().to_owned())
     }
 
-    /// The draft's theme setting, `system` without one, as Pi's `getThemeSelection() ||
+    /// The draft's theme setting, `system` without one, as the upstream `getThemeSelection() ||
     /// SYSTEM_THEME_NAME`.
     fn theme_setting(&self) -> &str {
         self.draft
@@ -660,7 +660,7 @@ impl Modal {
         Effect::Stay
     }
 
-    /// One mouse wheel step. Pi's theme lists move without wrapping; the other pages take it
+    /// One mouse wheel step. The upstream theme lists move without wrapping; the other pages take it
     /// as an arrow key.
     pub(super) fn wheel(&mut self, down: bool) -> Effect {
         if self.result.is_none()
@@ -895,7 +895,7 @@ impl Modal {
     }
 
     /// Act on what the Theme submenu returned. A chosen theme goes into the draft, `system`
-    /// as no setting, and the page returns to its Theme row, as Pi's `SettingsList` does.
+    /// as no setting, and the page returns to its Theme row, as the upstream `SettingsList` does.
     fn theme_outcome(&mut self, outcome: theme::Outcome) {
         match outcome {
             theme::Outcome::Stay => {}

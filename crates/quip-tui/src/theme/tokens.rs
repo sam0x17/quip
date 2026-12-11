@@ -16,7 +16,7 @@ pub(crate) struct Token {
     pub(crate) slot: Slot,
     /// The token whose color an omitted optional token takes. Required tokens have none.
     pub(crate) fallback: Option<&'static str>,
-    /// Pi's description of the token, checked against Pi's.
+    /// The upstream description of the token, checked against upstream's.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) description: &'static str,
 }

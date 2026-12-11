@@ -38,7 +38,7 @@ pub(crate) struct ExportColors {
 
 impl ResolvedTheme {
     /// The color of the token at `index` in [`TOKENS`].
-    // Tests compare these with Pi's colors; an HTML export that adopts theme colors reads them
+    // Tests compare these with the upstream colors; an HTML export that adopts theme colors reads them
     // and `export` (design Q10).
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn color(&self, index: usize) -> ColorValue {

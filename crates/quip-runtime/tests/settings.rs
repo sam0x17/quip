@@ -744,7 +744,7 @@ fn a_theme_setting_round_trips_with_its_comments() {
         Some("solarized")
     );
 
-    // Pi's `system` is stored as no theme, which removes the key.
+    // The upstream `system` is stored as no theme, which removes the key.
     let mut settings = renamed.settings.clone();
     settings.appearance.theme = None;
     let cleared = store.update(&renamed.stamp, settings).unwrap();
@@ -886,9 +886,9 @@ fn theme_paths_round_trip_with_their_comments_within_their_bounds() {
 }
 
 #[test]
-fn pi_pattern_entries_in_theme_paths_load_and_are_kept_as_written() {
-    // Pi's `themes` takes globs and `!`, `+` and `-` overrides. Quip does
-    // not interpret them yet, but a list copied from Pi must still load.
+fn pattern_entries_in_theme_paths_load_and_are_kept_as_written() {
+    // The upstream `themes` takes globs and `!`, `+` and `-` overrides. Quip does
+    // not interpret them yet, but a list copied from upstream must still load.
     let fixture = Fixture::new();
     let store = fixture.store();
     let initial = store.initialize(Settings::default()).unwrap();

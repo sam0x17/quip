@@ -1,12 +1,12 @@
-//! Quip's chats in Pi 1.8's shapes: the `AgentMessage` values of
+//! Quip's chats in the upstream 1.8 shapes: the `AgentMessage` values of
 //! `get_messages`, the session entries of `get_entries` and `get_tree`, the
 //! `Model` object, and usage.
 //!
-//! Pi's keys keep Pi's names. Where Quip has no value Pi requires, the shape
+//! The upstream keys keep the upstream names. Where Quip has no value upstream requires, the shape
 //! says so plainly: costs are zero and compaction token counts are null.
-//! Stored blobs are inline, as Pi stores everything, unless a request asks
+//! Stored blobs are inline, as upstream stores everything, unless a request asks
 //! for references, which carry a `blob` reference that `read_blob` reads in
-//! place of the bytes. Records Pi has no entry for, such as agent mail, are
+//! place of the bytes. Records upstream has no entry for, such as agent mail, are
 //! `custom` entries whose `customType` starts with `quip.`.
 
 use quip_types::{
@@ -17,16 +17,16 @@ use quip_types::{
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 
-/// Pi's `api` for every model Quip routes, all of which speak an
+/// The upstream `api` for every model Quip routes, all of which speak an
 /// OpenAI-compatible chat completions API.
-pub(crate) const PI_API: &str = "openai-completions";
+pub(crate) const RPC_MODEL_API: &str = "openai-completions";
 
 /// The text that starts an erring tool's result: a block of its own in the
 /// journal's form, with or without a line break, or the start of the
 /// result's text in an imported chat.
 const TOOL_ERROR_MARKER: &str = "Tool reported an error:";
 
-/// Pi's `Model` object for a model the daemon routes. Quip records no
+/// The upstream `Model` object for a model the daemon routes. Quip records no
 /// prices, so costs are zero, and no endpoint, so there is no `baseUrl`.
 pub(crate) fn model(model: &ChatModel) -> Value {
     let input: &[&str] = if model.images {
@@ -37,7 +37,7 @@ pub(crate) fn model(model: &ChatModel) -> Value {
     json!({
         "id": model.id,
         "name": model.name,
-        "api": PI_API,
+        "api": RPC_MODEL_API,
         "provider": model.provider,
         "reasoning": model.thinking_levels.iter().any(|level| *level != ReasoningLevel::Off),
         "input": input,
@@ -47,8 +47,8 @@ pub(crate) fn model(model: &ChatModel) -> Value {
     })
 }
 
-/// The Pi thinking levels a model offers: `["off"]` for one without levels,
-/// as Pi reports a model without reasoning.
+/// The upstream thinking levels a model offers: `["off"]` for one without levels,
+/// as upstream reports a model without reasoning.
 pub(crate) fn thinking_levels(model: Option<&ChatModel>) -> Vec<&'static str> {
     let levels: Vec<_> = model
         .map(|model| model.thinking_levels.as_slice())
@@ -63,7 +63,7 @@ pub(crate) fn thinking_levels(model: Option<&ChatModel>) -> Vec<&'static str> {
     }
 }
 
-/// Quip's prompt count, which already includes the cached part, and Pi's
+/// Quip's prompt count, which already includes the cached part, and the upstream
 /// separate uncached count. A stream cut short can report its cache detail
 /// before its prompt total.
 fn prompt(usage: &TokenUsage) -> (u64, u64) {
@@ -72,7 +72,7 @@ fn prompt(usage: &TokenUsage) -> (u64, u64) {
     (prompt, prompt - cached)
 }
 
-/// Pi's `Usage`, with zero costs.
+/// The upstream `Usage`, with zero costs.
 pub(crate) fn usage(usage: &TokenUsage) -> Value {
     let (prompt, uncached) = prompt(usage);
     json!({
@@ -97,7 +97,7 @@ pub(crate) fn tokens(usage: &TokenUsage) -> Value {
     })
 }
 
-/// A Unix time in milliseconds as Pi writes entry timestamps:
+/// A Unix time in milliseconds as upstream writes entry timestamps:
 /// `2024-12-03T14:00:00.000Z`.
 pub(crate) fn iso_time(ms: TimestampMs) -> String {
     let seconds = ms / 1000;
@@ -179,7 +179,7 @@ impl Bodies {
     }
 }
 
-/// Builds Pi shapes, remembering each tool call's name for the results that
+/// Builds upstream shapes, remembering each tool call's name for the results that
 /// follow it, which Quip's tool results do not repeat.
 pub(crate) struct Shaper<'a> {
     models: &'a [ChatModel],
@@ -343,7 +343,7 @@ impl<'a> Shaper<'a> {
         let mut shape = Map::new();
         shape.insert("role".into(), "assistant".into());
         shape.insert("content".into(), self.blocks(content));
-        shape.insert("api".into(), PI_API.into());
+        shape.insert("api".into(), RPC_MODEL_API.into());
         shape.insert("provider".into(), self.provider(model).into());
         shape.insert("model".into(), model.unwrap_or_default().into());
         shape.insert(
@@ -355,7 +355,7 @@ impl<'a> Shaper<'a> {
         shape
     }
 
-    /// Pi's `AgentMessage` for a message of the model's context.
+    /// The upstream `AgentMessage` for a message of the model's context.
     pub fn message(&mut self, message: &Message, timestamp: TimestampMs) -> Value {
         match message.role {
             Role::User => json!({
@@ -383,7 +383,7 @@ impl<'a> Shaper<'a> {
                 .into()
             }
             Role::Tool => {
-                // Pi's flag replaces the marker; what follows it, after one
+                // The upstream flag replaces the marker; what follows it, after one
                 // line break, stays as the first block.
                 let (first, rest, error) = match message.content.split_first() {
                     Some((ContentBlock::Text { text, .. }, rest)) => {
@@ -460,7 +460,7 @@ impl<'a> Shaper<'a> {
         shape.into()
     }
 
-    /// Pi's session entry for a node.
+    /// The upstream session entry for a node.
     pub fn entry(&mut self, node: &ConversationNode) -> Value {
         let at = node.created_at;
         let mut entry = Map::new();
@@ -519,7 +519,7 @@ impl<'a> Shaper<'a> {
             } => {
                 let mut fields = vec![
                     ("summary", summary.clone().into()),
-                    // Pi names the compaction itself when it keeps nothing.
+                    // Upstream names the compaction itself when it keeps nothing.
                     (
                         "firstKeptEntryId",
                         first_kept.unwrap_or(node.id).to_string().into(),

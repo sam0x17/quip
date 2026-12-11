@@ -1,8 +1,8 @@
-//! Pi's Theme submenus in `/settings` → Appearance (`settings-selector.js` `ThemeSubmenu`,
-//! drawn as `settings-submenu.js` `SelectSubmenu` and pi-tui's `SettingsList`): choose one
+//! The upstream Theme submenus in `/settings` → Appearance (`settings-selector.js` `ThemeSubmenu`,
+//! drawn as `settings-submenu.js` `SelectSubmenu` and the upstream TUI's `SettingsList`): choose one
 //! theme, or one theme for a light terminal and one for a dark one, previewing the
-//! highlighted theme as Pi does. The keys are Pi's defaults; Quip's `j`/`k` do not apply here.
-//! See ../../PI-LICENSE for the upstream MIT notice.
+//! highlighted theme as upstream does. The keys are the upstream defaults; Quip's `j`/`k` do not apply here.
+//! The upstream MIT notice is the license file in this crate's `src` directory.
 
 use crate::{
     app::dialog::{
@@ -85,7 +85,7 @@ enum Screen {
     Side(Side, SelectList),
 }
 
-/// Pi's `ThemeSubmenu`, opened on a theme setting.
+/// The upstream `ThemeSubmenu`, opened on a theme setting.
 pub(super) struct Menu {
     /// Every theme the panel offers, `system` first.
     names: Vec<String>,
@@ -95,13 +95,13 @@ pub(super) struct Menu {
     light: String,
     dark: String,
     screen: Screen,
-    /// The setting Pi last passed to `onThemePreview`, or `None` before the first one.
+    /// The setting upstream last passed to `onThemePreview`, or `None` before the first one.
     preview: Option<String>,
 }
 
 impl Menu {
     /// Open on `setting`, a theme name or `light/dark`. A pair opens the automatic menu, as
-    /// Pi's `this.mode = autoTheme ? "automatic" : "single"`.
+    /// the upstream `this.mode = autoTheme ? "automatic" : "single"`.
     pub(super) fn open(setting: &str, names: Vec<String>, terminal: Appearance) -> Self {
         let pair = setting::parse_auto(setting);
         let fixed = (pair.is_none() && !setting.contains('/')).then_some(setting);
@@ -141,7 +141,7 @@ impl Menu {
             Screen::Single(list) | Screen::Side(_, list) => {
                 let before = list.selected_index();
                 let action = list.key(key);
-                // pi-tui's page keys report a change only when the highlight moves; Up and
+                // the upstream TUI's page keys report a change only when the highlight moves; Up and
                 // Down always do, even round a list of one.
                 let paged = matches!(key.code, KeyCode::PageUp | KeyCode::PageDown);
                 if paged && list.selected_index() == before {
@@ -199,7 +199,7 @@ impl Menu {
         }
     }
 
-    /// A click on row `index` of the current list selects it and acts on it, as a Pi click
+    /// A click on row `index` of the current list selects it and acts on it, as an upstream click
     /// does.
     pub(super) fn click(&mut self, index: usize) -> Outcome {
         match &mut self.screen {
@@ -217,7 +217,7 @@ impl Menu {
         }
     }
 
-    /// Pi's `onSelectionChange`: preview the highlighted theme. In single mode, the
+    /// The upstream `onSelectionChange`: preview the highlighted theme. In single mode, the
     /// `automatic` row previews the pair; in the light and dark lists, each name is previewed
     /// alone.
     fn highlighted(&mut self) {
@@ -311,7 +311,7 @@ impl Menu {
         format!("{}/{}", self.light, self.dark)
     }
 
-    /// Pi's `getActiveAutomaticTheme`.
+    /// The upstream `getActiveAutomaticTheme`.
     fn active_automatic(&self) -> &str {
         match self.terminal {
             Appearance::Light => &self.light,
@@ -319,7 +319,7 @@ impl Menu {
         }
     }
 
-    /// Pi's `singleModeThemeItems`: `system`, then `automatic`, then the other themes, with
+    /// The upstream `singleModeThemeItems`: `system`, then `automatic`, then the other themes, with
     /// the single theme highlighted and checked.
     fn single_screen(&self) -> Screen {
         let mut items = theme_items(&self.names, &self.single);
@@ -427,7 +427,7 @@ impl Menu {
         (lines, hits)
     }
 
-    /// pi-tui's `SettingsList.renderMainList` for the automatic menu.
+    /// the upstream TUI's `SettingsList.renderMainList` for the automatic menu.
     fn settings_rows(
         &self,
         lines: &mut Vec<Line<'static>>,
@@ -511,7 +511,7 @@ fn submenu_rows(
     lines.extend(footer);
 }
 
-/// Pi's `Text` with no padding: wrapped at word boundaries, made terminal-safe.
+/// The upstream `Text` with no padding: wrapped at word boundaries, made terminal-safe.
 fn text(lines: &mut Vec<Line<'static>>, text: &str, style: Style, width: u16) {
     lines.extend(text_lines(&[Span::styled(text.to_owned(), style)], width));
 }
@@ -520,7 +520,7 @@ fn heading() -> Style {
     role("accent").add_modifier(Modifier::BOLD)
 }
 
-/// pi-tui's `truncateToWidth` with its default `...`.
+/// the upstream TUI's `truncateToWidth` with its default `...`.
 fn ellipsis(text: &str, width: usize) -> String {
     if text.width() <= width {
         text.to_owned()
@@ -539,7 +539,7 @@ fn submenu(items: Vec<SelectItem>, current: &str) -> SelectList {
     list
 }
 
-/// Pi's `themeItems`: every theme, the current one checked, `system` with its description.
+/// The upstream `themeItems`: every theme, the current one checked, `system` with its description.
 fn theme_items(names: &[String], current: &str) -> Vec<SelectItem> {
     names
         .iter()
@@ -555,7 +555,7 @@ fn theme_items(names: &[String], current: &str) -> Vec<SelectItem> {
         .collect()
 }
 
-/// Pi's `preferredTheme`: `preferred` when it is offered, else `fallback` when it is, else the
+/// The upstream `preferredTheme`: `preferred` when it is offered, else `fallback` when it is, else the
 /// first theme.
 fn preferred(names: &[String], preferred: Option<&str>, fallback: &str) -> String {
     let offered = |name: &str| names.iter().any(|candidate| candidate == name);

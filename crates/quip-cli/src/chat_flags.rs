@@ -60,10 +60,10 @@ pub struct ChatFlags {
     /// Load a theme file or directory (can be used multiple times)
     ///
     /// These load after the theme_paths setting and the themes directories
-    /// under the config directory and Pi's agent directory, so a theme whose
-    /// name one of those already defines keeps that definition, as in Pi. A
+    /// under the config directory and the compatible agent directory, so a theme whose
+    /// name one of those already defines keeps that definition, as in upstream. A
     /// relative path starts at the working directory.
-    // Pi takes the next argument as the path, whatever it is. Here a value
+    // Upstream takes the next argument as the path, whatever it is. Here a value
     // may start with a dash, but a subcommand name is read as the
     // subcommand, as after the model flags.
     #[arg(
@@ -79,7 +79,7 @@ pub struct ChatFlags {
     /// is not saved, and saving a theme in /settings ends it. Print mode
     /// ignores it.
     // A missing value is kept as an empty one, so each occurrence without a
-    // theme name gets Pi's error, as each does in Pi.
+    // theme name gets the upstream error, as each does in upstream.
     #[arg(
         long,
         value_name = "NAME[/NAME]",
@@ -92,7 +92,7 @@ pub struct ChatFlags {
     ///
     /// The theme_paths setting and the themes directories load nothing.
     /// --theme paths still load, and a theme in a themes directory can still
-    /// be chosen by name, as in Pi.
+    /// be chosen by name, as in upstream.
     #[arg(long, overrides_with = "no_themes")]
     pub no_themes: bool,
 }
@@ -169,7 +169,7 @@ impl ChatFlags {
 
     /// The terminal's theme options for this run. The last `--use-theme`
     /// with a theme name wins; [`ChatFlags::setup`] reports the others.
-    /// `--theme` paths are read as Pi's `resolveCliPaths` reads them: a
+    /// `--theme` paths are read as the upstream `resolveCliPaths` reads them: a
     /// leading `~` and a `file://` URL expand, and a relative path starts at
     /// `cwd`, so the paths name the same files each time the terminal loads
     /// its themes.
@@ -335,7 +335,7 @@ mod tests {
     }
 
     #[test]
-    fn theme_flags_reach_the_terminal_as_pi_reads_them() {
+    fn theme_flags_reach_the_terminal_as_upstream_reads_them() {
         let cwd = Path::new("/work");
         for setting in ["light", "light/dark"] {
             let flags = parse(&["--use-theme", setting, "hello"]);
@@ -348,10 +348,10 @@ mod tests {
                 }
             );
         }
-        // Each --theme adds a path, which may start with a dash, as Pi takes
+        // Each --theme adds a path, which may start with a dash, as upstream takes
         // the next argument. A relative path starts at the working directory
         // and a file URL becomes its path; the terminal resolves `..` and
-        // trims each path when it loads, as Pi's resource loader does.
+        // trims each path when it loads, as the upstream resource loader does.
         let flags = parse(&[
             "--theme",
             "solarized.json",
@@ -382,7 +382,7 @@ mod tests {
             }
         );
         // A leading `~` is the home directory, not a directory named `~`
-        // under the working directory; `~name` is not expanded, as in Pi.
+        // under the working directory; `~name` is not expanded, as in upstream.
         let home = std::env::home_dir().expect("a home directory");
         let flags = parse(&[
             "--theme",
@@ -411,8 +411,8 @@ mod tests {
     }
 
     #[test]
-    fn each_use_theme_without_a_theme_name_is_pis_error() {
-        // Pi also reports `Unknown option: -` for `--use-theme -`, where
+    fn each_use_theme_without_a_theme_name_is_the_upstream_error() {
+        // Upstream also reports `Unknown option: -` for `--use-theme -`, where
         // clap takes the `-` as the name.
         for argv in [
             &["--use-theme"][..],
@@ -423,15 +423,15 @@ mod tests {
         ] {
             assert_eq!(errors(&parse(argv)), [NO_NAME], "{argv:?}");
         }
-        // A following flag is not the theme name, as in Pi, and still applies.
+        // A following flag is not the theme name, as in upstream, and still applies.
         let flags = parse(&["--use-theme", "--no-themes"]);
         assert_eq!(errors(&flags), [NO_NAME]);
         assert!(flags.no_themes);
     }
 
     #[test]
-    fn flag_diagnostics_keep_command_line_order_as_pi_reports_them() {
-        // Pi's parseArgs gives these, in this order, for the same arguments.
+    fn flag_diagnostics_keep_command_line_order_as_upstream_reports_them() {
+        // The upstream parseArgs gives these, in this order, for the same arguments.
         assert_eq!(
             errors(&parse(&["--use-theme", "--thinking", "bogus"])),
             [NO_NAME.to_owned(), invalid_level("bogus")]
@@ -491,8 +491,8 @@ mod tests {
     }
 
     #[test]
-    fn theme_flags_repeat_as_pi_reads_them() {
-        // Pi takes the next argument as --theme's path even when it is a
+    fn theme_flags_repeat_as_upstream_reads_them() {
+        // Upstream takes the next argument as --theme's path even when it is a
         // flag, and --no-themes may be given more than once.
         let flags = parse(&[
             "--theme",

@@ -84,7 +84,7 @@ pub(crate) fn load_in(
     );
     let themes = registry::build(&Sources {
         config: &paths.config,
-        pi_agent_dir: agent_dir.as_deref(),
+        agent_dir: agent_dir.as_deref(),
         home: home.as_deref(),
         cwd,
         settings: &theme_paths,
@@ -232,7 +232,7 @@ mod tests {
         for (path, name) in [
             ("config/saved/a.json", "saved"),
             ("config/themes/a.json", "configured"),
-            ("pi/themes/a.json", "from-pi"),
+            ("agent/themes/a.json", "from-agent"),
             ("home/flag.json", "flag"),
         ] {
             let path = root.path().join(path);
@@ -242,10 +242,10 @@ mod tests {
         let paths =
             RuntimePaths::new(root.path().join("state"), root.path().join("config")).unwrap();
         let home = root.path().join("home");
-        let pi = root.path().join("pi");
+        let agent = root.path().join("agent");
         let var = |name: &str| match name {
             "HOME" => Some(home.clone().into_os_string()),
-            "PI_CODING_AGENT_DIR" => Some(pi.clone().into_os_string()),
+            AGENT_DIR_VAR => Some(agent.clone().into_os_string()),
             _ => None,
         };
         let options = Presentation {
@@ -271,7 +271,10 @@ mod tests {
             var,
             root.path(),
         );
-        assert_eq!(names(&loaded), ["saved", "configured", "from-pi", "flag"]);
+        assert_eq!(
+            names(&loaded),
+            ["saved", "configured", "from-agent", "flag"]
+        );
         assert_eq!(loaded.theme_paths, [PathBuf::from("saved")]);
         // Settings that cannot be read keep the `theme_paths` of the last ones read.
         let loaded = load_in(
@@ -283,7 +286,10 @@ mod tests {
             var,
             root.path(),
         );
-        assert_eq!(names(&loaded), ["saved", "configured", "from-pi", "flag"]);
+        assert_eq!(
+            names(&loaded),
+            ["saved", "configured", "from-agent", "flag"]
+        );
         assert_eq!(loaded.theme_paths, [PathBuf::from("saved")]);
         // Without settings or kept `theme_paths`, everything else still loads.
         let loaded = load_in(
@@ -295,7 +301,7 @@ mod tests {
             var,
             root.path(),
         );
-        assert_eq!(names(&loaded), ["configured", "from-pi", "flag"]);
+        assert_eq!(names(&loaded), ["configured", "from-agent", "flag"]);
         assert_eq!(
             loaded.keybindings.keymap.unwrap().keys(Action::AppExit)[0].raw(),
             "ctrl+d"

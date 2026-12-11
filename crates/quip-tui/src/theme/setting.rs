@@ -91,7 +91,7 @@ mod tests {
                 "{refused:?}"
             );
         }
-        // Names are kept as written, as Pi keeps them; the controller reads them later.
+        // Names are kept as written, as upstream keeps them; the controller reads them later.
         for name in ["light", "light/dark", " light ", "a/b/c", "dark-"] {
             assert_eq!(parse_use_theme(name), Ok(name.into()));
         }

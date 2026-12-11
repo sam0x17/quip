@@ -1,4 +1,4 @@
-//! The session RPC: Pi 1.8's `--mode rpc` protocol over stdin and stdout,
+//! The session RPC: the upstream 1.8 `--mode rpc` protocol over stdin and stdout,
 //! served by a client process against the daemon. `quip-rpc` version 1.
 //!
 //! [`serve_rpc`] binds one chat, writes `rpc_ready`, then answers one JSONL
@@ -621,7 +621,7 @@ async fn accept(
         }
     };
     drop(text);
-    // Pi reads dialog answers on the same stream and never answers them.
+    // Upstream reads dialog answers on the same stream and never answers them.
     if record.get("type").and_then(Value::as_str) == Some("extension_ui_response") {
         return None;
     }
