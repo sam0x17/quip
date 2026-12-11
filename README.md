@@ -1,32 +1,93 @@
-# <img src="assets/quip-textmark.svg" alt="Quip" width="160">
+<p align="center">
+  <img src="https://raw.githubusercontent.com/sam0x17/quip/main/assets/quip-textmark.svg" alt="Quip" width="200">
+</p>
 
-A local coding agent written in Rust, with a Pi-inspired terminal interface and daemon-owned sessions.
+<p align="center">
+  A local coding agent written in Rust, with a Pi-inspired terminal interface and daemon-owned sessions.
+</p>
 
-The daemon runs chats and goals after you close the terminal. Quip includes file, search and shell tools, a per-chat Lightpanda browser, configurable MCP servers, native Rust extensions, automatic context compaction, and on-demand loading of installed Codex and Claude skills.
+<p align="center">
+  <a href="https://crates.io/crates/quip-cli"><img alt="crates.io" src="https://img.shields.io/crates/v/quip-cli.svg?label=crates.io"></a>
+  <a href="https://docs.rs/quip-tools"><img alt="docs.rs" src="https://img.shields.io/docsrs/quip-tools?label=docs.rs"></a>
+  <a href="https://github.com/sam0x17/quip/actions/workflows/checks.yml?query=branch%3Amain"><img alt="CI" src="https://github.com/sam0x17/quip/actions/workflows/checks.yml/badge.svg?branch=main"></a>
+  <a href="https://github.com/sam0x17/quip/blob/main/LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue.svg"></a>
+  <a href="https://github.com/sam0x17/quip/blob/main/docs/development.md"><img alt="MSRV 1.89" src="https://img.shields.io/badge/MSRV-1.89-orange.svg"></a>
+  <a href="https://crates.io/crates/quip-cli"><img alt="Downloads" src="https://img.shields.io/crates/d/quip-cli.svg"></a>
+</p>
 
-## Run on a Mac
+Quip runs your chats in a local daemon, so work continues after you close the terminal. It ships its own file, search and shell tools, a per-chat Lightpanda browser, configurable MCP servers, native Rust extensions, automatic context compaction, and on-demand loading of installed Codex and Claude skills. `quip setup` installs and manages a local model: Qwen4 on oMLX on Apple Silicon, or a llama.cpp CUDA candidate on Linux.
 
-On Apple Silicon with macOS 15 or later, at least 96 GiB of unified memory, and Cargo on your PATH, install the development build from GitHub and start its user service.
+## Install
+
+```sh
+cargo install --locked quip-cli && quip setup
+```
+
+This installs the `quip` command from [crates.io](https://crates.io/crates/quip-cli) and prepares a Mac for local inference. On Linux with an RTX 4090, run `quip setup --linux-candidate` instead, as described under Setup. If you do not have `cargo`, install Rust with [rustup](https://rustup.rs). Building Quip also needs a C compiler and linker, such as the Xcode Command Line Tools on macOS.
+
+Run `quip doctor` to check the installation.
+
+## Highlights
+
+- **Daemon-owned chats.** The daemon owns every accepted turn. Detach with a double Ctrl-C, close the terminal, and reattach later with `quip resume`.
+- **Goals and agents.** `/goal` keeps working toward an objective across turns. Delegated agents ask and answer questions over agent mail, and coding agents use separate Git worktrees by default.
+- **Built-in tools.** File, search and shell tools are built in, and search runs in Rust without `fd` or `ripgrep`. Each chat can have its own Lightpanda browser and the MCP servers you configure, over stdio or Streamable HTTP.
+- **Extensions and skills.** Native Rust extensions add model tools, slash commands and transcript panels. Installed Codex and Claude skills load on demand.
+- **Local inference.** Setup downloads and verifies the model. The daemon loads it on demand and unloads it after an idle timeout.
+- **Portable history.** Export chats as HTML or JSONL, import Pi sessions, and move conversations to and from Claude Code and Codex.
+- **Scriptable.** `--print` and `--json` run one turn non-interactively and write plain text or JSONL events.
+
+## Requirements
+
+| Host | Requirements |
+| --- | --- |
+| Mac | Apple Silicon, macOS 15 or later, at least 96 GiB of unified memory |
+| Linux candidate | x86_64, a 24 GiB GeForce RTX 4090, NVIDIA driver 570.124.06 or newer, at least 60 GiB of system RAM visible to Linux |
+| Existing endpoint | x86_64 Linux or an Apple Silicon Mac, with a Qwen-compatible chat-completions endpoint you already run |
+
+Building Quip needs Rust 1.89 or later with Cargo, and a C compiler and linker. Coding agents' worktrees and the Git install use Git.
+
+## Setup
+
+### Mac
+
+On Apple Silicon with macOS 15 or later, at least 96 GiB of unified memory, and Cargo on your PATH, install Quip and start its user service:
+
+```sh
+cargo install --locked quip-cli && quip setup
+```
+
+Setup defaults to the 8-bit abliterated Qwen4 model. The download is about 62 GB. Quip can reuse verified qwen-pi weights at their existing location. The daemon loads the model on demand and unloads it after the configured idle timeout. Run `quip doctor` to check the installation.
+
+### Linux
+
+On x86_64 Linux with a 24 GiB GeForce RTX 4090, driver 570.124.06 or newer, and at least 60 GiB of system RAM visible to Linux, use the Linux candidate:
+
+```sh
+cargo install --locked quip-cli && quip setup --linux-candidate
+```
+
+Setup installs a private llama.cpp CUDA environment and a systemd user service. The default Q3_K_M weights and F16 projector total 30.6 GB. The candidate defaults to 32,768 context tokens, 1,024 output tokens and one inference slot. After the idle timeout, Quip unloads the model so its llama.cpp process exits and frees the GPU. The next request loads it again. systemd stops the service at logout unless user lingering is on. Setup and `quip doctor` report it and print `loginctl enable-linger`; Quip never enables it. On December 9, 2026, both Q3_K_M variants passed agent, vision, reasoning, long-context and idle-unload checks on an RTX 4090 at up to 184,320 context tokens. Quip cannot yet detect when llama.cpp quietly moves tensors to the CPU, so the Linux catalog entry stays unqualified. [RTX 4090 qualification](https://github.com/sam0x17/quip/blob/main/docs/linux-feasibility.md#rtx-4090-qualification)
+
+### An existing endpoint
+
+On x86_64 Linux or an Apple Silicon Mac, the daemon can use an existing Qwen-compatible chat-completions endpoint instead of a managed model. `quip daemon run --endpoint URL` starts a foreground daemon. For a persistent service, save the execution profile with `quip settings`, then run `quip daemon install` and `quip daemon start`. The [development guide](https://github.com/sam0x17/quip/blob/main/docs/development.md#development-chats) covers endpoint options and isolated state directories.
+
+### Updates
+
+A crates.io install checks for new releases when you open a terminal chat, in the background and at most once a day. It requests `https://index.crates.io/qu/ip/quip-cli` and sends only `User-Agent: quip/<version>` and the cache tag crates.io returned last time. When a newer release exists, the next chat asks whether to update now, ask again next time, or skip that version. **Update now** runs `cargo install --locked quip-cli@<version>`, restarts the daemon once no turn is active, and opens the chat on the new version. Turn the check off with **Automatic Quip updates** in `/settings` or `QUIP_NO_UPDATE_CHECK=1`; it is also off when `CI` is set. [Update check design](https://github.com/sam0x17/quip/blob/main/docs/update-check.md)
+
+### Follow main
+
+To track the latest development build instead of crates.io releases, install from GitHub:
 
 ```sh
 cargo install --locked --git https://github.com/sam0x17/quip quip-cli && quip setup
 ```
 
-Setup defaults to the 8-bit abliterated Qwen4 model. The download is about 62 GB. Quip can reuse verified qwen-pi weights at their existing location. The daemon loads the model on demand and unloads it after the configured idle timeout. Run `quip doctor` to check the installation.
+The Git install checks for updates when you open a terminal chat. Use `quip update --wait` to check immediately, or turn off **Automatic Quip updates** in `/settings`. Installs pinned to a tag, commit or another branch keep their selected source.
 
-The Git install checks for updates when you open a terminal chat. Use `quip update --wait` to check immediately, or turn off **Automatic Quip updates** in `/settings`.
-
-## Try the Linux candidate
-
-On x86_64 Linux with a 24 GiB GeForce RTX 4090, driver 570.124.06 or newer, and at least 60 GiB of system RAM visible to Linux, use the development build.
-
-```sh
-cargo install --locked --git https://github.com/sam0x17/quip quip-cli && quip setup --linux-candidate
-```
-
-Setup installs a private llama.cpp CUDA environment and a systemd user service. The default Q3_K_M weights and F16 projector total 30.6 GB. The candidate defaults to 32,768 context tokens, 1,024 output tokens and one inference slot. After the idle timeout, Quip unloads the model so its llama.cpp process exits and frees the GPU. The next request loads it again. systemd stops the service at logout unless user lingering is on. Setup and `quip doctor` report it and print `loginctl enable-linger`; Quip never enables it. GPU inference, the largest usable context and idle unloading still need real-hardware qualification. [Linux feasibility and measurements](docs/linux-feasibility.md)
-
-## Chat
+## Quick start
 
 ```sh
 quip                         # New interactive chat in this directory
@@ -40,34 +101,83 @@ quip --print 'Inspect the failing tests'
 quip --json 'Inspect the failing tests'
 ```
 
+Type `/hotkeys` in a chat for the keyboard shortcuts.
+
+## Using Quip
+
+### Chats and attachments
+
 Attach files at launch with `quip "@notes for review.md" @screenshot.png "Compare these"`. In a chat, drop files into the editor or press Ctrl-V to paste from the clipboard. Quip sends the captured contents, including when you queue the message for later. Each file can be up to 4 MiB. Images can be PNG, JPEG, GIF, or WebP. Context sizing charges an image for its pixel dimensions, not its file size: a 1920 x 1080 screenshot counts as 2,042 tokens however it is encoded. Quip sends images at their original size. The oMLX and llama.cpp servers that Quip manages scale large ones down. An endpoint that Quip does not manage is charged as if it might not.
 
-Inside a chat, use `/rename`, `/tree`, `/fork`, and `/clone` to manage its history. `/delete` deletes the current chat after a confirmation that defaults to No: only `y` deletes. In the resume picker, Ctrl-D asks the same question for the selected chat. Deleting archives the chat with its delegated agent chats and cancels any paused work; it refuses while the chat is still working. The transcript stays in the journal. List deleted chats with `quip session list --archived` and restore one with `quip session unarchive ID`. An ephemeral chat exists only in memory, so deleting it discards it and it cannot be restored. Use `/goal` to start or inspect ongoing work and `/agents` to see delegated tasks or send a reply. Coding agents use separate Git worktrees by default. While a turn runs, Enter steers after its current tool group, Alt+Enter queues a follow-up, and Alt+Up brings queued text back into the editor. Use Ctrl-X or `/copy` to copy the last assistant reply. In the fullscreen chat, Ctrl-Shift-F searches the transcript and Ctrl-Up or Ctrl-Down jumps between prompts. Double Ctrl-C detaches the terminal. Type `/hotkeys` for the keyboard shortcuts.
+Inside a chat, use `/rename`, `/tree`, `/fork`, and `/clone` to manage its history. `/delete` deletes the current chat after a confirmation that defaults to No: only `y` deletes. In the resume picker, Ctrl-D asks the same question for the selected chat. Deleting archives the chat with its delegated agent chats and cancels any paused work; it refuses while the chat is still working. The transcript stays in the journal. List deleted chats with `quip session list --archived` and restore one with `quip session unarchive ID`. An ephemeral chat exists only in memory, so deleting it discards it and it cannot be restored.
 
-`/export` saves the chat as a self-contained HTML page in the working directory, with every branch, a tree of entries, rendered Markdown, and the system prompt and tools. `/export chat.jsonl` writes a file that keeps every branch and attachment but not the captured environment. `/import chat.jsonl` asks for confirmation, then opens a Quip export or a Pi v3 session as a new chat bound to the current environment. If the recorded directory does not exist here, it offers to use the current one instead. Paths accept `~/` and `file://` as in Pi. Nothing in the file runs, and importing the same file again returns the same chat. From a shell, use `quip session export ID [PATH]`, `quip session import PATH`, or `quip --export FILE` to render a session file without the daemon. [Export and import](docs/development.md#export-and-import-chats)
+While a turn runs, Enter steers after its current tool group, Alt+Enter queues a follow-up, and Alt+Up brings queued text back into the editor. Use Ctrl-X or `/copy` to copy the last assistant reply. In the fullscreen chat, Ctrl-Shift-F searches the transcript and Ctrl-Up or Ctrl-Down jumps between prompts. Double Ctrl-C detaches the terminal.
 
-`quip session external list --from claude` lists the Claude Code sessions recorded in the current folder, newest first; `--from codex` lists Codex threads. Add `--all` for every session, `--include-archived` for archived Codex threads, or `--json` for scripts. It reads `$CLAUDE_CONFIG_DIR` or `~/.claude` and `$CODEX_HOME` or `~/.codex` directly, without the daemon, and exits 7 when the store is missing. [Claude Code and Codex sessions](docs/development.md#claude-code-and-codex-sessions)
+### Goals and agents
 
-`quip session import --from claude --latest` imports the newest Claude Code session recorded in the current folder as a new chat; use `--session-id ID` or a file path instead, and `--from codex` for Codex threads, including compressed `.jsonl.zst` rollouts. A Claude Code or Codex file passed without `--from` is recognized. Add `--dry-run` to see what the chat would hold without creating it, and `--yes` to import without the confirmation prompt, which scripts need. The history is fitted to the new chat's context: older turns are summarized and the newest kept, within half the usable window unless `--fill` or `--budget-tokens` says otherwise. Nothing from the transcript runs, a call that never got a result is marked as not run, and the values of credential variables in your current environment are redacted from it. The chat runs in the current folder unless `--cwd` or `--use-recorded-cwd` says otherwise. Importing the same file again returns the same chat; a session that has grown since becomes a new chat. [Importing a session](docs/development.md#importing-a-session)
+Use `/goal` to start or inspect ongoing work and `/agents` to see delegated tasks or send a reply. Coding agents use separate Git worktrees by default.
 
-`quip session export CHAT --to claude` writes a chat as a new Claude Code session recorded in the current folder and prints the `claude --resume` command that continues it; `--to codex` writes a new Codex thread for `codex resume`. Quip sizes the history for the model your Claude Code or Codex would use there, keeps the newest turns and summarizes the rest within half its usable window (`--fill` and `--budget-tokens` change that), and writes tool calls and their output as text. A Codex thread is stamped with the provider Codex is configured to use; if your recent threads use another, Quip warns and `--codex-provider ID` picks a configured one. Credential values from the chat's environment are redacted, and an existing file is never overwritten. Add `--dry-run` to see the plan and `--yes` to write without the confirmation prompt. [Exporting a session](docs/development.md#exporting-a-session)
+Agents have full access by default. `/permissions` switches all chats between the `full`, `no-shell` and `read-only` presets, as `quip settings permissions` does from a shell, and **Agent permissions and coordination** in `/settings` sets file, shell, browser, and subagent access one by one. A change needs no restart. It reaches running chats, goals and subagents at their next tool call and their next model request, which offers only the tools the permissions allow; a tool that has already started is not stopped. The same panel sets the maximum number of active children per agent (default 4), the maximum nesting depth (default 2), and the workspace for new subagents. [Agent permissions](https://github.com/sam0x17/quip/blob/main/docs/development.md#agent-permissions)
 
-In a chat, ask Quip to bring in a Claude Code or Codex conversation, or to hand the chat over to one. The built-in `conversation-transfer` skill runs these commands, reports how much of the history fits, and asks before it writes anything. Processes Quip starts for a chat, such as its shell commands, find the chat's id in `QUIP_SESSION_ID`, and its daemon's directories in `QUIP_HOME` and `QUIP_CONFIG_HOME`. Set `builtin = false` under `[skills]` to turn the skill off. [Moving conversations](docs/interchange.md)
-
-Open **Agent permissions and coordination** in `/settings` to change file, shell, browser, and subagent access for all chats. Saved permissions take effect on the next tool call. The same panel sets the maximum number of active children per agent (default 4), the maximum nesting depth (default 2), and the workspace for new subagents.
+### Models and context
 
 Use `/model` to change a chat's model, reasoning effort and context ceiling in one panel. `/effort` opens it on the effort row, and `/effort high` sets the level directly. Each chat uses the largest context the daemon allows unless you choose a smaller ceiling. That limit is the smallest of the model limit, the backend limit and a capacity measurement for this host, when one has been recorded. `quip doctor` reports the limit and why it has that value.
 
-At launch, `--model PATTERN`, `--provider NAME` and `--thinking LEVEL` choose the chat's model and level as Pi's flags do, before the first turn, in a new chat, `resume`, `continue` or `--print`. An unknown model prints Pi's error and exits before the chat opens. `--list-models [SEARCH]` prints Pi's model table, from the saved settings when no daemon is running. [Launch flags](docs/development.md#terminal-controls)
-
-Native extensions add model tools, slash commands, and transcript panels. Add one under `[extensions.NAME]` in `~/.quip/settings.toml`, then turn it on with `quip extension enable NAME`. [Native extensions](docs/development.md#native-extensions) explains the settings, and [hello-extension](examples/hello-extension) is a small example.
+At launch, `--model PATTERN`, `--provider NAME` and `--thinking LEVEL` choose the chat's model and level as Pi's flags do, before the first turn, in a new chat, `resume`, `continue` or `--print`. An unknown model prints Pi's error and exits before the chat opens. `--list-models [SEARCH]` prints Pi's model table, from the saved settings when no daemon is running. [Launch flags](https://github.com/sam0x17/quip/blob/main/docs/development.md#terminal-controls)
 
 Quip compacts context automatically as a chat fills up. In an idle chat, use `/compact` to summarize older messages now. You can tell it what to preserve, for example `/compact keep the failing tests and the attempted fixes`. The original messages and tool results stay in the transcript. A summary keeps text but not images, so automatic compaction never summarizes the message you just sent if it has images. If that message is too large to fit beside a summary, the turn stops and asks you to send fewer images.
 
-The development daemon also runs on x86_64 Linux with an existing Qwen-compatible endpoint. The macOS migration command supports explicit qwen-pi service cutover and rollback. Additional Pi interface controls are under development. [Development guide](docs/development.md) · [Implementation progress](docs/progress.md) · [Reviewed plan](docs/implementation-plan.md)
+### Export and import
+
+`/export` saves the chat as a self-contained HTML page in the working directory, with every branch, a tree of entries, rendered Markdown, and the system prompt and tools. `/export chat.jsonl` writes a file that keeps every branch and attachment but not the captured environment. `/import chat.jsonl` asks for confirmation, then opens a Quip export or a Pi v3 session as a new chat bound to the current environment. If the recorded directory does not exist here, it offers to use the current one instead. Paths accept `~/` and `file://` as in Pi. Nothing in the file runs, and importing the same file again returns the same chat. From a shell, use `quip session export ID [PATH]`, `quip session import PATH`, or `quip --export FILE` to render a session file without the daemon. [Export and import](https://github.com/sam0x17/quip/blob/main/docs/development.md#export-and-import-chats)
+
+### Claude Code and Codex
+
+`quip session external list --from claude` lists the Claude Code sessions recorded in the current folder, newest first; `--from codex` lists Codex threads. Add `--all` for every session, `--include-archived` for archived Codex threads, or `--json` for scripts. It reads `$CLAUDE_CONFIG_DIR` or `~/.claude` and `$CODEX_HOME` or `~/.codex` directly, without the daemon, and exits 7 when the store is missing. [Claude Code and Codex sessions](https://github.com/sam0x17/quip/blob/main/docs/development.md#claude-code-and-codex-sessions)
+
+`quip session import --from claude --latest` imports the newest Claude Code session recorded in the current folder as a new chat; use `--session-id ID` or a file path instead, and `--from codex` for Codex threads, including compressed `.jsonl.zst` rollouts. A Claude Code or Codex file passed without `--from` is recognized. Add `--dry-run` to see what the chat would hold without creating it, and `--yes` to import without the confirmation prompt, which scripts need. The history is fitted to the new chat's context: older turns are summarized and the newest kept, within half the usable window unless `--fill` or `--budget-tokens` says otherwise. Nothing from the transcript runs, a call that never got a result is marked as not run, and the values of credential variables in your current environment are redacted from it. The chat runs in the current folder unless `--cwd` or `--use-recorded-cwd` says otherwise. Importing the same file again returns the same chat; a session that has grown since becomes a new chat. [Importing a session](https://github.com/sam0x17/quip/blob/main/docs/development.md#importing-a-session)
+
+`quip session export CHAT --to claude` writes a chat as a new Claude Code session recorded in the current folder and prints the `claude --resume` command that continues it; `--to codex` writes a new Codex thread for `codex resume`. Quip sizes the history for the model your Claude Code or Codex would use there, keeps the newest turns and summarizes the rest within half its usable window (`--fill` and `--budget-tokens` change that), and writes tool calls and their output as text. A Codex thread is stamped with the provider Codex is configured to use; if your recent threads use another, Quip warns and `--codex-provider ID` picks a configured one. Credential values from the chat's environment are redacted, and an existing file is never overwritten. Add `--dry-run` to see the plan and `--yes` to write without the confirmation prompt. [Exporting a session](https://github.com/sam0x17/quip/blob/main/docs/development.md#exporting-a-session)
+
+In a chat, ask Quip to bring in a Claude Code or Codex conversation, or to hand the chat over to one. The built-in `conversation-transfer` skill runs these commands, reports how much of the history fits, and asks before it writes anything. Processes Quip starts for a chat, such as its shell commands, find the chat's id in `QUIP_SESSION_ID`, and its daemon's directories in `QUIP_HOME` and `QUIP_CONFIG_HOME`. Set `builtin = false` under `[skills]` to turn the skill off. [Moving conversations](https://github.com/sam0x17/quip/blob/main/docs/interchange.md)
+
+### Extensions
+
+Native extensions add model tools, slash commands, and transcript panels. Add one under `[extensions.NAME]` in `~/.quip/settings.toml`, then turn it on with `quip extension enable NAME`. [Native extensions](https://github.com/sam0x17/quip/blob/main/docs/development.md#native-extensions) explains the settings, [hello-extension](https://github.com/sam0x17/quip/tree/main/examples/hello-extension) is a small example, and the [`quip-tools` SDK](https://docs.rs/quip-tools) documents the protocol.
+
+## Documentation
+
+- [Development guide](https://github.com/sam0x17/quip/blob/main/docs/development.md): settings, services, terminal controls, agents, interchange, and checks
+- [Moving conversations](https://github.com/sam0x17/quip/blob/main/docs/interchange.md) between Quip, Claude Code and Codex
+- [Linux feasibility and measurements](https://github.com/sam0x17/quip/blob/main/docs/linux-feasibility.md)
+- [Implementation progress](https://github.com/sam0x17/quip/blob/main/docs/progress.md) and the [reviewed plan](https://github.com/sam0x17/quip/blob/main/docs/implementation-plan.md)
+- [Changelog](https://github.com/sam0x17/quip/blob/main/CHANGELOG.md)
+- API documentation on docs.rs, starting with the [`quip-tools` extension SDK](https://docs.rs/quip-tools)
+
+## Status
+
+Quip is pre-release software. Version 0.1.0 reserves the crate names and publishes the current build; 1.0 will follow once the release gates in the [implementation plan](https://github.com/sam0x17/quip/blob/main/docs/implementation-plan.md) pass. Until then, settings, the journal format and the library APIs may change between releases. Additional Pi interface controls are under development. The macOS migration command supports explicit qwen-pi service cutover and rollback. [Implementation progress](https://github.com/sam0x17/quip/blob/main/docs/progress.md) records what has been verified so far.
 
 Quip uses oMLX on Apple Silicon, llama.cpp for the Linux CUDA candidate, and Lightpanda for browsing. Its pinned oMLX patch fixes a Qwen4 prefill cache leak.
 
-MIT licensed. The crate author is [sam0x17](https://github.com/sam0x17).
+## Development
 
-The workspace pins Rust 1.100.0 and supports a minimum of Rust 1.89.
+The workspace pins Rust 1.100.0 and supports a minimum of Rust 1.89. The [development guide](https://github.com/sam0x17/quip/blob/main/docs/development.md) lists the checks CI runs, and [releasing](https://github.com/sam0x17/quip/blob/main/docs/releasing.md) describes how versions reach crates.io and GitHub.
+
+| Crate | Purpose |
+| --- | --- |
+| [`quip-cli`](https://crates.io/crates/quip-cli) | The `quip` command |
+| [`quip-tui`](https://crates.io/crates/quip-tui) | Terminal interface |
+| [`quip-runtime`](https://crates.io/crates/quip-runtime) | Daemon, local client transport and managed engines |
+| [`quip-agent`](https://crates.io/crates/quip-agent) | Turn execution, context, compaction and goals |
+| [`quip-tools`](https://crates.io/crates/quip-tools) | Native tools, MCP client and the extension SDK |
+| [`quip-models`](https://crates.io/crates/quip-models) | Model transports, catalogs and backend adapters |
+| [`quip-store`](https://crates.io/crates/quip-store) | SQLite session journal |
+| [`quip-types`](https://crates.io/crates/quip-types) | Shared protocol and journal types |
+| [`quip-external-session`](https://crates.io/crates/quip-external-session) | Claude Code and Codex session formats |
+| [`quip-external-config`](https://crates.io/crates/quip-external-config) | What Claude Code and Codex configuration selects |
+| [`quip-secrets`](https://crates.io/crates/quip-secrets) | Secret redaction |
+
+## License
+
+MIT licensed. The crate author is [sam0x17](https://github.com/sam0x17).

@@ -682,7 +682,7 @@ pub(crate) fn preview(
         NodePayload::BranchSummary { summary, .. } => {
             (TreeEntryKind::BranchSummary, shorten(&summary))
         }
-        NodePayload::AgentMail { items } => {
+        NodePayload::AgentMail { items, .. } => {
             let count = items.len();
             let preview = if count == 1 {
                 "1 agent message".to_owned()

@@ -257,8 +257,9 @@ pub fn latest_for_cwd(
 }
 
 /// Lists rollouts newest first by modification time, one row per thread id
-/// (its first file by [`newest_first`]), at most `limit` rows. Missing roots
-/// are empty.
+/// (its first file by [`newest_first`]), at most `limit` rows. Rows modified
+/// in the same millisecond go by the newer name time, then by path, so the
+/// order never depends on the directory read order. Missing roots are empty.
 pub fn list(
     home: &Path,
     scope: &Scope,

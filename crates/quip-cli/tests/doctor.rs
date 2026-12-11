@@ -148,9 +148,11 @@ fn doctor_compares_live_startup_settings_and_keeps_endpoint_secrets_private() {
     for check in ["daemon", "desired_settings", "applied_settings", "backend"] {
         assert_eq!(diagnostic(&current, check), "ok");
     }
-    // Settings read after startup apply without a restart.
+    // Settings read after startup apply without a restart, agent
+    // permissions among them.
     let mut desired = original.settings;
     desired.lightpanda = false;
+    desired.agents.permissions = quip_types::AgentPermissions::RESEARCH;
     desired.system_prompt = "quip-doctor-private-prompt-changed".into();
     let hot = store.update(&original.stamp, desired.clone()).unwrap();
     let output = doctor(&paths);

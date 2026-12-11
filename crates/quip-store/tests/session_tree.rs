@@ -562,6 +562,7 @@ fn tree_copy_uses_resolved_labels_and_preserves_checkpoints() {
             first_kept: Some(old_label),
             source_revision: old_revision,
             system_checkpoint: SystemPatch::default(),
+            controller_notes: None,
         },
     );
     let CommandResult::Branch(sibling) = execute(
@@ -817,6 +818,7 @@ fn stats_count_every_native_branch_once_and_keep_cache_inside_prompt_volume() {
             first_kept: None,
             source_revision: revision,
             system_checkpoint: SystemPatch::default(),
+            controller_notes: None,
         },
     );
     let stats = store.session_stats(session.id, &blobs).unwrap();

@@ -206,7 +206,7 @@ fn apply_with_waiting(
             } else {
                 None
             };
-            if let NodePayload::AgentMail { items } = payload {
+            if let NodePayload::AgentMail { items, .. } = payload {
                 agents::validate_mail_context(c, *session_id, items, consumption)?;
             }
             let node = ConversationNode {
@@ -218,6 +218,19 @@ fn apply_with_waiting(
                 created_at: now,
             };
             append_node(c, &mut session, &mut branch, &node)?;
+            if let (Some(lease), NodePayload::Message(message)) = (lease, payload)
+                && message.role == Role::Assistant
+                && !message
+                    .content
+                    .iter()
+                    .any(|block| matches!(block, ContentBlock::ToolCall { .. }))
+            {
+                // Remembered so a resumed executor can tell its own final
+                // response from one that ended an earlier run.
+                let mut run = matching_run(c, *lease)?;
+                run.final_response = Some(*id);
+                put_run(c, &run)?;
+            }
             if let Some(consumption) = consumption {
                 c.execute(
                     "UPDATE mailbox_cursors SET consumed = ?1 WHERE session_id = ?2",
@@ -231,6 +244,27 @@ fn apply_with_waiting(
                     },
                     now,
                 )?;
+                agents::mail_consumed(c, *session_id, consumption, now)?;
+            }
+            // What a model request returned, in full or cut short.
+            let response = match payload {
+                NodePayload::Message(message) => message.role == Role::Assistant,
+                NodePayload::InterruptedAssistant { .. } => true,
+                _ => false,
+            };
+            if let Some(lease) = lease
+                && response
+                && schema::version(c)? >= schema::AGENT_COMMS_SCHEMA_VERSION
+            {
+                if matches!(payload, NodePayload::Message(_)) {
+                    // The model has answered everything it was given.
+                    c.execute(
+                        "UPDATE mailbox_cursors SET read = consumed
+                         WHERE session_id = ?1 AND read != consumed",
+                        [session_id.to_string()],
+                    )?;
+                }
+                agents::count_answer_request(c, lease.run_id)?;
             }
             Ok(CommandResult::Node { node, branch })
         }
@@ -478,6 +512,9 @@ fn apply_with_waiting(
             transition_run(c, &mut run, *state, reason.clone(), now)?;
             Ok(CommandResult::Run(run))
         }
+        Command::RequestRunBoundaryPause { lease, cause } => Ok(CommandResult::Run(
+            agents::request_boundary_pause(c, *lease, *cause, now)?,
+        )),
         Command::RecordModelRetry { lease, update } => model_retry::record(c, *lease, update, now),
         Command::ResumeRun {
             run_id,
@@ -516,6 +553,7 @@ fn apply_with_waiting(
             // Explicit recovery and goal re-claims start a fresh retry budget.
             run.model_retry = None;
             put_run(c, &run)?;
+            agents::run_resumed(c, run.id)?;
             emit(c, run.session_id, Event::RunChanged(run.clone()), now)?;
             Ok(CommandResult::Run(run))
         }
@@ -528,7 +566,7 @@ fn apply_with_waiting(
             effect,
         } => {
             let run = executing_run(c, *lease, false)?;
-            agents::require_execution(c, run.session_id, run.branch_id)?;
+            agents::may_execute(c, &run)?;
             if run.pause_requested {
                 return Err(StoreError::Conflict(
                     "run has a pending user pause request".into(),
@@ -570,7 +608,7 @@ fn apply_with_waiting(
         }
         Command::StartTool { lease, id } => {
             let run = executing_run(c, *lease, false)?;
-            agents::require_execution(c, run.session_id, run.branch_id)?;
+            agents::may_execute(c, &run)?;
             if run.pause_requested {
                 return Err(StoreError::Conflict(
                     "run has a pending user pause request".into(),
@@ -626,6 +664,12 @@ fn apply_with_waiting(
                     tool.state = ToolState::Settled;
                     tool.outcome = Some(outcome.clone());
                 }
+                // A refusal decided before the start settles the call
+                // directly, so a crash never leaves it started.
+                ToolState::Prepared if outcome.not_started() => {
+                    tool.state = ToolState::Settled;
+                    tool.outcome = Some(outcome.clone());
+                }
                 ToolState::Settled if tool.outcome.as_ref() == Some(outcome) => {}
                 ToolState::Settled => {
                     return Err(StoreError::Conflict(
@@ -633,7 +677,8 @@ fn apply_with_waiting(
                     ));
                 }
                 _ => return Err(StoreError::Conflict(
-                    "only a started invocation can settle; unknown effects require reconciliation"
+                    "only a started invocation, or a prepared one refused before it started, can \
+                     settle; unknown effects require reconciliation"
                         .into(),
                 )),
             }
@@ -718,7 +763,34 @@ fn apply_with_waiting(
             tool.outcome = Some(outcome.clone());
             put_tool(c, &tool)?;
             emit(c, tool.session_id, Event::ToolChanged(tool.clone()), now)?;
+            agents::reconciled(c, &tool, now)?;
             Ok(CommandResult::Tool(tool))
+        }
+        Command::SettleUnrunCall {
+            lease,
+            call_id,
+            name,
+            arguments,
+            disposition,
+            expected_revision,
+            node_id,
+        } => Ok(CommandResult::Tool(agents::settle_unrun(
+            c,
+            *lease,
+            call_id,
+            name,
+            arguments,
+            *disposition,
+            *expected_revision,
+            *node_id,
+            now,
+        )?)),
+        Command::EndAnswerRun { lease } => {
+            let run = executing_run(c, *lease, true)?;
+            if agents::answer_record(c, run.id)?.is_none() {
+                return Err(StoreError::Conflict("the run is not an answer run".into()));
+            }
+            Ok(CommandResult::Run(agents::end_answer(c, run, now)?))
         }
         Command::SendMail { mail, lease } => {
             if agents::typed_mail_required(c, mail.from, mail.to)? {
@@ -859,6 +931,46 @@ pub(super) fn begin_run(
             "reconcile unknown tool outcomes before starting another run".into(),
         ));
     }
+    // A turn of its own replaces the work turn a busy answer run owed it.
+    agents::turns::clear_owed_turn(c, session_id)?;
+    insert_run(c, id, session_id, branch_id, now)
+}
+
+/// Begin a run for a one-turn answer run, which may execute where work may
+/// not: under a paused ancestor, for a paused or finished agent, or with an
+/// earlier unknown outcome.
+pub(super) fn begin_answer_run(
+    c: &Connection,
+    id: RunId,
+    session_id: SessionId,
+    branch_id: BranchId,
+    now: TimestampMs,
+) -> Result<Run> {
+    let session = writable_session(c, session_id)?;
+    let branch = own_branch(c, session_id, branch_id)?;
+    if pi_import::require_executable(c, &session, &branch)? {
+        return Err(StoreError::Conflict(
+            "start imported history with a new user turn".into(),
+        ));
+    }
+    if session.active_branch != branch_id {
+        return Err(StoreError::Conflict(
+            "run must own the selected branch".into(),
+        ));
+    }
+    if live_run(c, session_id)?.is_some() {
+        return Err(StoreError::Busy("session already has a live run".into()));
+    }
+    insert_run(c, id, session_id, branch_id, now)
+}
+
+fn insert_run(
+    c: &Connection,
+    id: RunId,
+    session_id: SessionId,
+    branch_id: BranchId,
+    now: TimestampMs,
+) -> Result<Run> {
     unused(c, "runs", &id.to_string())?;
     let run = Run {
         id,
@@ -869,6 +981,7 @@ pub(super) fn begin_run(
         reason: None,
         pause_requested: false,
         pause_reason: None,
+        final_response: None,
         model_retry: None,
     };
     c.execute(
@@ -1248,21 +1361,64 @@ pub(super) fn session_has_unknown(c: &Connection, id: SessionId) -> Result<bool>
         |r| r.get(0),
     )?)
 }
+/// Fence the run's started tools, before its epoch advances. An agent
+/// coordination call settles from its receipt, or as not applied without one,
+/// because its effect commits atomically. A read-only tool has no effect to
+/// reconcile, so it settles as interrupted. Any other tool's outcome is
+/// unknown. Returns whether any tool was started.
 pub(super) fn mark_started_unknown(c: &Connection, run: &Run, now: TimestampMs) -> Result<bool> {
+    let settled = agents::recovery::recover_known_tools(c, run, now)?;
     let mut stmt =
         c.prepare("SELECT id FROM tools WHERE run_id = ?1 AND state = 'started' ORDER BY id")?;
     let ids = stmt
         .query_map([run.id.to_string()], |r| r.get::<_, String>(0))?
         .collect::<std::result::Result<Vec<_>, _>>()?;
-    let changed = !ids.is_empty();
+    let changed = settled || !ids.is_empty();
     for id in ids {
         let id = id
             .parse()
             .map_err(|_| StoreError::Corrupt("invalid tool invocation ID".into()))?;
         let mut tool = tool(c, id)?;
-        tool.state = ToolState::OutcomeUnknown;
+        if tool.effect == EffectKind::ReadOnly {
+            tool.state = ToolState::Settled;
+            tool.outcome = Some(ToolOutcome {
+                content: vec![ContentBlock::text(INTERRUPTED_READ_ONLY)],
+                is_error: true,
+                structured_content: serde_json::Value::Null,
+            });
+        } else if let Some(job) = agents::jobs::job_of_tool(c, id)? {
+            // The call detached just before the stop: its command runs on as
+            // a job, which recovery re-attaches or reports lost.
+            tool.state = ToolState::Settled;
+            tool.outcome = Some(detached_outcome(&job));
+        } else {
+            tool.state = ToolState::OutcomeUnknown;
+        }
         put_tool(c, &tool)?;
         emit(c, tool.session_id, Event::ToolChanged(tool), now)?;
     }
     Ok(changed)
 }
+
+/// The provisional result of a call that detached into `job`, as the shell
+/// gives it, with no output yet.
+fn detached_outcome(job: &JobRecord) -> ToolOutcome {
+    let shown = serde_json::json!({
+        "status": "detached",
+        "job": job.id,
+        "pid": job.process.pid,
+        "output_so_far": "",
+        "note": JOB_DETACHED_NOTE,
+    });
+    let text = serde_json::to_string_pretty(&shown).unwrap_or_else(|_| shown.to_string());
+    let mut structured_content = shown;
+    structured_content["outcome_unknown"] = false.into();
+    ToolOutcome {
+        content: vec![ContentBlock::text(text)],
+        is_error: false,
+        structured_content,
+    }
+}
+
+const INTERRUPTED_READ_ONLY: &str =
+    "Interrupted before it finished. It has no side effects; run it again if needed.";

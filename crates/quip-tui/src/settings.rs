@@ -4,7 +4,7 @@
 //! complete configuration and the revision used to detect concurrent edits.
 
 use quip_runtime::RuntimePaths;
-use quip_types::{AgentSettings, DisplayProfile};
+use quip_types::{AgentPermissions, AgentSettings, DisplayProfile};
 use std::{future::Future, num::NonZeroU32, path::PathBuf, pin::Pin, sync::Arc};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
@@ -47,6 +47,79 @@ pub trait Source: Send + Sync {
     fn source_revision(&self, _paths: &RuntimePaths) -> Option<String> {
         None
     }
+
+    /// The agent permissions the saved settings allow now, as the daemon
+    /// reads them before each check, or `None` while they cannot be read
+    /// whole.
+    fn agent_permissions(&self, _paths: &RuntimePaths) -> Option<AgentPermissions> {
+        None
+    }
+
+    /// Why [`Source::agent_permissions`] cannot read the saved permissions
+    /// whole, when the reason is one the user can fix in the file.
+    fn agent_permissions_problem(&self, _paths: &RuntimePaths) -> Option<PermissionsProblem> {
+        None
+    }
+
+    /// Sets the agent permissions in the saved settings at once, writing
+    /// only `[agents.permissions]`, so it works while other settings keep a
+    /// whole save from working. It can wait for the settings lock, so the
+    /// terminal calls it on a blocking thread. An error is a message for the
+    /// user.
+    fn set_agent_permissions(
+        &self,
+        _paths: &RuntimePaths,
+        _permissions: AgentPermissions,
+    ) -> Result<PermissionsSaved, String> {
+        Err("Agent permissions cannot be changed from this terminal.".into())
+    }
+}
+
+/// What a write of the agent permissions found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PermissionsSaved {
+    /// What the settings allowed before, or `None` when that could not be
+    /// read.
+    pub previous: Option<AgentPermissions>,
+    /// Whether the settings file changed.
+    pub changed: bool,
+    /// What in the file, as written, keeps the permissions from applying as
+    /// they are.
+    pub problem: Option<PermissionsProblem>,
+}
+
+/// What keeps the saved agent permissions from applying as the file says,
+/// named by key, never by value.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PermissionsProblem {
+    /// This build cannot read the file whole, for this reason. The daemon
+    /// lets the file allow no more than the last file it read whole, which
+    /// a client cannot see, so even a narrowing may not be all of it.
+    Unread(String),
+    /// The daemon cannot read the agent settings, for this reason, so agent
+    /// work waits until they read.
+    Held(String),
+}
+
+impl PermissionsProblem {
+    /// What is wrong in the file, by key, such as `misspelled is unknown`.
+    pub fn reason(&self) -> &str {
+        match self {
+            Self::Unread(reason) | Self::Held(reason) => reason,
+        }
+    }
+
+    /// What the user should know, as a sentence that says what to fix.
+    pub fn note(&self) -> String {
+        match self {
+            Self::Unread(problem) => format!(
+                "Until settings.toml is fixed ({problem}; quip doctor shows where), Quip allows no more than the last valid file did."
+            ),
+            Self::Held(problem) => format!(
+                "Agent work waits until settings.toml is fixed ({problem}; quip doctor shows where)."
+            ),
+        }
+    }
 }
 
 pub struct Snapshot {
@@ -79,6 +152,12 @@ pub type SaveFuture = Pin<Box<dyn Future<Output = Result<Applied, String>> + Sen
 pub struct Applied {
     pub message: String,
     pub profile: Option<DisplayProfile>,
+    /// Set when the save wrote only part of the draft, such as agent
+    /// permissions that apply at once while a model change waits for a busy
+    /// daemon: the draft of what the settings now hold. The editor stays open
+    /// with the message and the draft, counts these values as saved, and
+    /// saving again retries the rest.
+    pub retry: Option<Draft>,
 }
 
 /// Progress of one settings save. Only preparation and model transfer can be cancelled.

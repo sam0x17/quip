@@ -68,10 +68,22 @@ pub(super) const COMMANDS: &[(&str, &str)] = &[
     ("pi-settings", "Alias for /appearance"),
     ("appearance", "Change transcript display preferences"),
     ("goal", "Start, inspect, or control a persistent goal"),
-    ("agents", "Inspect coordinated agents and their mail"),
+    ("agents", "List, message and control coordinated agents"),
+    (
+        "jobs",
+        "[kill <job-id>] — List background commands, or stop one",
+    ),
+    (
+        "reconcile",
+        "[tool-id] succeeded|failed — Record what a tool call with an unknown outcome did",
+    ),
     (
         "effort",
         "<level> — Set reasoning effort (opens the /model panel)",
+    ),
+    (
+        "permissions",
+        "<full|no-shell|read-only> — Set agent permissions (opens selector UI)",
     ),
 ];
 
@@ -612,11 +624,11 @@ mod tests {
                 "  tree           Navigate session tree (switch branches)",
                 "  thinking       <level> — Set thinking level",
                 "  scoped-models  Enable/disable models for Ctrl+P cycling",
-                "  (1/32)",
+                "  (1/35)",
             ]
         );
         menu.move_selection(false, false);
-        assert_eq!(apply_command(&mut menu, "/"), "/effort ");
+        assert_eq!(apply_command(&mut menu, "/"), "/permissions ");
 
         menu.refresh("  /res");
         assert_eq!(

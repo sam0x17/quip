@@ -3,26 +3,25 @@ members = ["crates/*", "examples/*"]
 resolver = "3"
 
 [workspace.package]
-version = "0.1.0-alpha.1"
+version = "0.1.0"
 edition = "2024"
 rust-version = "1.89"
 authors = ["sam0x17"]
 license = "MIT"
 repository = "https://github.com/sam0x17/quip"
-publish = false
 
 [workspace.dependencies]
-quip-types = { path = "crates/quip-types", version = "0.1.0-alpha.1" }
-quip-store = { path = "crates/quip-store", version = "0.1.0-alpha.1" }
-quip-models = { path = "crates/quip-models", version = "0.1.0-alpha.1" }
-quip-tools = { path = "crates/quip-tools", version = "0.1.0-alpha.1", default-features = false }
-quip-agent = { path = "crates/quip-agent", version = "0.1.0-alpha.1" }
-quip-tui = { path = "crates/quip-tui", version = "0.1.0-alpha.1" }
-quip-runtime = { path = "crates/quip-runtime", version = "0.1.0-alpha.1", default-features = false }
-quip-external-config = { path = "crates/quip-external-config", version = "0.1.0-alpha.1", default-features = false }
-quip-external-session = { path = "crates/quip-external-session", version = "0.1.0-alpha.1" }
-quip-secrets = { path = "crates/quip-secrets", version = "0.1.0-alpha.1" }
-serde = { version = "1.0.229", features = ["derive"] }
+quip-types = { path = "crates/quip-types", version = "0.1.0" }
+quip-store = { path = "crates/quip-store", version = "0.1.0" }
+quip-models = { path = "crates/quip-models", version = "0.1.0" }
+quip-tools = { path = "crates/quip-tools", version = "0.1.0", default-features = false }
+quip-agent = { path = "crates/quip-agent", version = "0.1.0" }
+quip-tui = { path = "crates/quip-tui", version = "0.1.0" }
+quip-runtime = { path = "crates/quip-runtime", version = "0.1.0", default-features = false }
+quip-external-config = { path = "crates/quip-external-config", version = "0.1.0", default-features = false }
+quip-external-session = { path = "crates/quip-external-session", version = "0.1.0" }
+quip-secrets = { path = "crates/quip-secrets", version = "0.1.0" }
+serde = { version = "1.0.230", features = ["derive"] }
 serde_json = { version = "1.0.157", features = ["preserve_order"] }
 thiserror = "2.0.21"
 uuid = { version = "1.29.3", features = ["v7", "serde"] }

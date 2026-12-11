@@ -15,6 +15,7 @@ impl Store {
         Ok(Self {
             connection,
             path: None,
+            limits: Default::default(),
         })
     }
 

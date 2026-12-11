@@ -296,7 +296,8 @@ impl SkillCatalog {
             .filter(|skill| !skill.disable_model_invocation)
     }
 
-    pub fn load(&self, name: &str, invocation: Invocation) -> Result<LoadedSkill, SkillError> {
+    /// The entry `load` would read, found without touching the filesystem.
+    pub fn find(&self, name: &str, invocation: Invocation) -> Result<&SkillDescriptor, SkillError> {
         let skill = self
             .skills
             .iter()
@@ -305,6 +306,11 @@ impl SkillCatalog {
         if invocation == Invocation::Model && skill.disable_model_invocation {
             return Err(SkillError::ModelInvocationDisabled);
         }
+        Ok(skill)
+    }
+
+    pub fn load(&self, name: &str, invocation: Invocation) -> Result<LoadedSkill, SkillError> {
+        let skill = self.find(name, invocation)?;
         if let SkillSource::ClaudePlugin { plugin } = &skill.source {
             let roots = plugins::plugin_roots(&self.paths, &self.limits)?;
             if !roots.iter().any(|root| {

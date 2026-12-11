@@ -5,7 +5,7 @@ workspace example and is not published. It depends only on the SDK feature of
 `quip-tools`:
 
 ```toml
-quip-tools = { version = "0.1.0-alpha.1", default-features = false, features = ["sdk"] }
+quip-tools = { version = "0.1.0", default-features = false, features = ["sdk"] }
 ```
 
 The extension offers:

@@ -173,6 +173,9 @@ pub enum Command {
     RequestRunPause { lease: RunLease },
     /// Persist a deliberate runtime stop before cancelling its executing work.
     RequestRunStopPause { lease: RunLease },
+    /// Pause a coordinated run at its next boundary: its generation stops,
+    /// started tools finish, and no further tool starts.
+    RequestRunBoundaryPause { lease: RunLease, cause: PauseCause },
     /// Acquires a new fencing epoch for a paused/blocked/interrupted run and
     /// clears its automatic model-retry record.
     ResumeRun { run_id: RunId, expected_epoch: u64 },
@@ -222,6 +225,19 @@ pub enum Command {
         id: ToolInvocationId,
         outcome: ToolOutcome,
     },
+    /// Give a call that an answer run will not execute a result: a call that
+    /// never started, or a placeholder for one whose outcome is unknown.
+    SettleUnrunCall {
+        lease: RunLease,
+        call_id: String,
+        name: String,
+        arguments: Value,
+        disposition: UnrunCall,
+        expected_revision: Revision,
+        node_id: NodeId,
+    },
+    /// End an answer run: restore the run it resumed, or complete it.
+    EndAnswerRun { lease: RunLease },
     SendMail {
         mail: AgentMail,
         #[serde(default)]
@@ -231,6 +247,17 @@ pub enum Command {
         session_id: SessionId,
         through: MailSequence,
     },
+}
+
+/// What an answer run records for a call it will not execute.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnrunCall {
+    /// The call never started; it is settled as not run.
+    Skipped,
+    /// The call started and its outcome is unknown; it keeps that state and
+    /// gains a placeholder result.
+    UnknownPlaceholder,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

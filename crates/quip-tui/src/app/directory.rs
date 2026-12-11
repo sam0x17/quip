@@ -871,6 +871,7 @@ mod tests {
             pause_requested: false,
             pause_reason: None,
             model_retry: None,
+            final_response: None,
         };
         app.update(Update::DirectoryMissing(refused(&app, Refused::RunResume)));
         assert_eq!(app.editor.text(), "/run-resume");

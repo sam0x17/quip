@@ -408,6 +408,14 @@ fn navigation_labels_hover_and_click_while_wheel_events_fall_through() {
     assert_eq!(search.mode, Mode::Next);
     assert_eq!(search.mouse(at(MouseEventKind::Moved, 60)), (false, true));
     assert_eq!(search.hover, None);
+    // Losing focus drops the underline, as Pi's focus-out does.
+    assert!(!search.clear_hover());
+    search.mouse(at(MouseEventKind::Moved, 90));
+    assert!(search.clear_hover());
+    assert_eq!(search.hover, None);
+    terminal.draw(|frame| search.draw(frame)).unwrap();
+    let buffer = terminal.backend().buffer();
+    assert!((73..96).all(|x| !buffer[(x, 3)].modifier.contains(Modifier::UNDERLINED)));
 }
 
 #[test]

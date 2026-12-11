@@ -188,6 +188,8 @@ jobs:
           python3 - <<'PY'
           import json
           from pathlib import Path, PurePosixPath
+          import posixpath
+          import re
           import subprocess
 
           metadata = json.loads(subprocess.check_output([
@@ -199,33 +201,66 @@ jobs:
           root = Path(metadata["workspace_root"])
           assert (root / "Cargo.lock").is_file(), "workspace lockfile is missing"
           generated = {".cargo_vcs_info.json", "Cargo.lock", "Cargo.toml", "Cargo.toml.orig"}
+          include = re.compile(r'include_(?:str|bytes)!\(\s*"([^"]*)"\s*\)')
 
+          # Every crate is published to crates.io except the example extension.
+          unpublished = {"quip-hello-extension"}
+          assert unpublished <= set(local), "an unpublished package is missing"
+          # quip-cli's crates.io page is the repository README.
+          readmes = {"quip-cli": "../../README.md"}
           for package in packages:
               name = package["name"]
+              published = name not in unpublished
               for key, expected in {
-                  "publish": [], "edition": "2024", "rust_version": "1.89",
-                  "authors": ["sam0x17"], "license": "MIT", "readme": "README.md",
+                  "publish": None if published else [], "edition": "2024",
+                  "rust_version": "1.89", "authors": ["sam0x17"], "license": "MIT",
+                  "readme": readmes.get(name, "README.md"),
                   "repository": "https://github.com/sam0x17/quip",
               }.items():
                   assert package[key] == expected, f"{name}: unexpected {key}: {package[key]!r}"
               assert package["description"], f"{name}: missing description"
+              if published:
+                  assert package["documentation"], f"{name}: missing documentation"
+                  assert 1 <= len(package["keywords"]) <= 5, f"{name}: keywords"
+                  assert 1 <= len(package["categories"]) <= 5, f"{name}: categories"
               directory = Path(package["manifest_path"]).parent
               assert (directory / "LICENSE").read_bytes() == (root / "LICENSE").read_bytes(), name
               for dependency in package["dependencies"]:
                   if dependency.get("path"):
                       target = local[dependency["name"]]
                       assert dependency["req"] == "^" + target["version"], (name, dependency)
+                      # crates.io needs every dependency, including dev ones, to exist.
+                      assert not published or dependency["name"] not in unpublished, (name, dependency)
               files = set(subprocess.check_output([
                   "cargo", "package", "-p", name, "--list", "--locked", "--allow-dirty",
               ], text=True).splitlines())
+              # Tests that need the workspace are left out of the package and
+              # Cargo drops their targets, so only the shipped code is required.
               required = {"Cargo.toml", "README.md", "LICENSE"}
               required.update(Path(t["src_path"]).relative_to(directory).as_posix()
-                              for t in package["targets"])
+                              for t in package["targets"]
+                              if not {"test", "bench", "example"} & set(t["kind"]))
               assert required <= files, f"{name}: missing package files: {sorted(required - files)}"
               for filename in files:
                   path = PurePosixPath(filename)
                   assert not path.is_absolute() and ".." not in path.parts, (name, filename)
                   allowed = filename in generated | {"README.md", "LICENSE"}
                   assert allowed or path.parts[0] in {"src", "tests"}, (name, filename)
+                  if path.suffix != ".rs":
+                      continue
+                  # A packaged file may embed only files in the same package.
+                  for literal in include.findall((directory / filename).read_text()):
+                      embedded = posixpath.normpath(path.parent / literal)
+                      assert embedded in files, f"{name}: {filename} embeds unpackaged {literal}"
               print(f"{name}: metadata and {len(files)} package paths checked")
+
+          # Dependency snippets in the documentation name the workspace version.
+          version = local["quip-cli"]["version"]
+          snippet = re.compile(r'^(quip-[a-z-]+) = (?:"([^"]*)"|\{.*\bversion = "([^"]*)")', re.M)
+          for pattern in ("*.md", "docs/**/*.md", "crates/*/*.md", "examples/*/*.md"):
+              for document in sorted(root.glob(pattern)):
+                  for match in snippet.finditer(document.read_text()):
+                      found = match[2] or match[3]
+                      assert found == version, f"{document}: {match[1]} {found}, expected {version}"
+          print(f"documentation dependency snippets name {version}")
           PY
