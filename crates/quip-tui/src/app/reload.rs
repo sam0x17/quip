@@ -272,9 +272,6 @@ impl App {
         // The daemon may list other models now, and the chat's MCP servers
         // connect again, which warns about the ones that need attention.
         if let Some(session_id) = reload.session_id {
-            // Resources that changed since the folder's decision wait for
-            // review, which the trust question asks about.
-            self.trust_reloaded(session_id);
             for action in [
                 Action::ReadChatModels(session_id),
                 Action::McpReloaded(session_id),
@@ -283,6 +280,10 @@ impl App {
                     self.status = QUEUE_BUSY.into();
                 }
             }
+            // Resources that changed since the folder's decision wait for
+            // review, which the trust question asks about.
+            self.trust_reloaded(session_id);
+            self.send_trust_reads(actions);
         }
     }
 
