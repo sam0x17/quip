@@ -172,8 +172,9 @@ impl McpServer {
     }
 }
 
-/// A control request from Claude Code.
-#[derive(Clone, Debug, PartialEq)]
+/// A control request from Claude Code. Its `Debug` gives the subtype, ids
+/// and sizes, never a tool call's arguments.
+#[derive(Clone, PartialEq)]
 pub enum Control {
     /// A permission ask for one tool call.
     CanUseTool {
@@ -184,6 +185,29 @@ pub enum Control {
     Mcp { server: String, message: Value },
     /// Any other subtype, as a bounded code.
     Other(Option<String>),
+}
+
+impl fmt::Debug for Control {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::CanUseTool { tool_use_id } => f
+                .debug_struct("CanUseTool")
+                .field("tool_use_id", tool_use_id)
+                .finish(),
+            Self::Mcp { server, message } => f
+                .debug_struct("Mcp")
+                .field("server", &provider_code(server))
+                .field("method", &code(&message["method"]))
+                .field("message_bytes", &json_bytes(message))
+                .finish(),
+            Self::Other(subtype) => f.debug_tuple("Other").field(subtype).finish(),
+        }
+    }
+}
+
+/// How long `value` is as JSON.
+fn json_bytes(value: &Value) -> usize {
+    serde_json::to_vec(value).map_or(0, |bytes| bytes.len())
 }
 
 /// What `system/init` says, as labels (CT §8.1).
@@ -262,8 +286,9 @@ impl fmt::Debug for ResultFrame {
     }
 }
 
-/// One stdout line.
-#[derive(Clone, Debug)]
+/// One stdout line. Its `Debug` gives types, codes and sizes, never the
+/// model's text, thinking or tool input.
+#[derive(Clone)]
 pub enum Frame {
     /// `stream_event`: one raw Anthropic SSE event.
     StreamEvent(Value),
@@ -283,6 +308,39 @@ pub enum Frame {
     Other,
     /// A line that isn't a JSON object.
     Invalid,
+}
+
+impl fmt::Debug for Frame {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::StreamEvent(event) => {
+                let delta = event
+                    .get("delta")
+                    .or_else(|| event.get("content_block"))
+                    .map(|inner| code(&inner["type"]));
+                f.debug_struct("StreamEvent")
+                    .field("type", &code(&event["type"]))
+                    .field("inner", &delta.flatten())
+                    .field("bytes", &json_bytes(event))
+                    .finish()
+            }
+            Self::Assistant(frame) => f.debug_tuple("Assistant").field(frame).finish(),
+            Self::ControlRequest {
+                request_id,
+                request,
+            } => f
+                .debug_struct("ControlRequest")
+                .field("request_id", &provider_code(request_id))
+                .field("request", request)
+                .finish(),
+            Self::ControlResponse => f.write_str("ControlResponse"),
+            Self::Result(result) => f.debug_tuple("Result").field(result).finish(),
+            Self::Init(labels) => f.debug_tuple("Init").field(labels).finish(),
+            Self::ApiRetry => f.write_str("ApiRetry"),
+            Self::Other => f.write_str("Other"),
+            Self::Invalid => f.write_str("Invalid"),
+        }
+    }
 }
 
 /// A string field as a bounded code: at most 64 printable characters.
@@ -588,6 +646,49 @@ mod tests {
         ));
         for invalid in [&b"not json"[..], b"[1,2]", b"\"text\""] {
             assert!(matches!(Frame::parse(invalid), Frame::Invalid));
+        }
+    }
+
+    /// No frame's or control request's `Debug` shows the model's text,
+    /// thinking or tool input, or a tool call's arguments.
+    #[test]
+    fn frame_debug_never_shows_content() {
+        let frames = [
+            json!({"type": "stream_event", "event": {"type": "content_block_delta", "index": 0,
+                "delta": {"type": "text_delta", "text": "PRIVATE-TEXT"}}}),
+            json!({"type": "stream_event", "event": {"type": "content_block_delta", "index": 1,
+                "delta": {"type": "thinking_delta", "thinking": "PRIVATE-THINKING"}}}),
+            json!({"type": "stream_event", "event": {"type": "content_block_delta", "index": 2,
+                "delta": {"type": "input_json_delta", "partial_json": "{\"path\":\"PRIVATE"}}}),
+            json!({"type": "stream_event", "event": {"type": "content_block_start", "index": 3,
+                "content_block": {"type": "tool_use", "id": "toolu_1", "name": "bash",
+                    "input": {"command": "PRIVATE-COMMAND"}}}}),
+            json!({"type": "control_request", "request_id": "r1",
+                "request": {"subtype": "mcp_message", "server_name": "quip",
+                    "message": {"jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                        "params": {"name": "bash", "arguments": {"command": "PRIVATE-ARGS"}}}}}),
+            json!({"type": "control_request", "request_id": "r2",
+                "request": {"subtype": "can_use_tool", "tool_name": "bash",
+                    "input": {"command": "PRIVATE-INPUT"}, "tool_use_id": "toolu_1"}}),
+            json!({"type": "assistant", "message": {"content": [{"type": "text",
+                "text": "PRIVATE-BLOCK"}]}}),
+            json!({"type": "result", "subtype": "success", "result": "PRIVATE-RESULT"}),
+        ];
+        let mut shown = String::new();
+        for frame in frames {
+            shown.push_str(&format!("{:?}\n", parse(frame)));
+        }
+        assert!(!shown.contains("PRIVATE"), "{shown}");
+        for label in [
+            "text_delta",
+            "thinking_delta",
+            "input_json_delta",
+            "tool_use",
+            "tools/call",
+            "toolu_1",
+            "bytes",
+        ] {
+            assert!(shown.contains(label), "{label}: {shown}");
         }
     }
 
