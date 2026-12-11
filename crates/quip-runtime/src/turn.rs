@@ -287,12 +287,18 @@ pub fn template_candidate(input: &str) -> Option<&str> {
 ///
 /// `template` is [`template_candidate`] or a client's narrower check, such as
 /// one that leaves the client's built-in commands alone.
+///
+/// A `/skill:` command whose skill the daemon found but could not read gives
+/// `report` the daemon's message. The command is then expanded as a template
+/// only, and sent as typed when no template has its name, also by a daemon
+/// from before the `templates_only` field, which answers the same error.
 pub async fn prepare_turn(
     client: &mut Client,
     session: &Session,
     run_id: RunId,
     prompt: UserPrompt,
     template: fn(&str) -> Option<&str>,
+    report: impl FnOnce(&str),
 ) -> Result<CommandRequest> {
     prompt.validate_limits()?;
     let ServerResult::Branch(branch) = request(
@@ -312,15 +318,28 @@ pub async fn prepare_turn(
         .template_input()
         .filter(|input| template(input).is_some())
     {
-        let ServerResult::ExpandedPrompt(expansion) = request(
-            client,
-            ClientAction::ExpandPromptTemplate {
-                session_id: session.id,
-                input: input.to_owned(),
+        let ask = |templates_only| ClientAction::ExpandPromptTemplate {
+            session_id: session.id,
+            input: input.to_owned(),
+            templates_only,
+        };
+        let response = request(client, ask(false)).await;
+        let response = match (skill_block::split_skill_command(input), response) {
+            (Some((name, _)), Err(error)) => match skill_load_error(name, &error) {
+                Some(message) => {
+                    report(message);
+                    match request(client, ask(true)).await {
+                        Err(error) if skill_load_error(name, &error).is_some() => {
+                            ServerResult::ExpandedPrompt(None)
+                        }
+                        response => response?,
+                    }
+                }
+                None => return Err(error),
             },
-        )
-        .await?
-        else {
+            (_, response) => response?,
+        };
+        let ServerResult::ExpandedPrompt(expansion) = response else {
             return Err(state("daemon returned the wrong prompt expansion response"));
         };
         if let Some(expanded) = &expansion {
@@ -410,6 +429,20 @@ pub async fn read_text_blob(client: &mut Client, source: &BlobRef) -> Result<Str
 
 fn state(message: &str) -> RuntimeError {
     RuntimeError::State(message.into())
+}
+
+/// The daemon's message for a `/skill:` command whose skill `name` it found
+/// but could not read.
+fn skill_load_error<'a>(name: &str, error: &'a RuntimeError) -> Option<&'a str> {
+    match error {
+        RuntimeError::Remote(error)
+            if error.code == ErrorCode::InvalidRequest
+                && skill_block::is_skill_load_error(name, &error.message) =>
+        {
+            Some(&error.message)
+        }
+        _ => None,
+    }
 }
 
 #[cfg(test)]

@@ -514,10 +514,10 @@ fn debug_with_arguments_stays_with_a_template_named_debug() {
                 description: "Debug a failure".into(),
                 argument_hint: None,
                 path: "/project/.quip/prompts/debug.md".into(),
+                scope: Default::default(),
             }],
             ..ResourceInventory::default()
         },
-        reloaded: false,
     });
     let (tx, mut rx) = mpsc::channel(4);
     app.editor.set_text(" \u{feff}/debug\t\n").unwrap();

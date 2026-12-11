@@ -7,6 +7,8 @@ pub(crate) mod environment;
 mod extension_commands;
 pub(crate) mod goals;
 mod jobs;
+mod mcp_controls;
+pub(crate) mod reload;
 mod user_shell;
 pub(crate) use agents::MailViews;
 pub(crate) use branch_summary::SummaryHistory;
@@ -14,9 +16,14 @@ pub(crate) use chat_models::{BackendModels, DaemonDisplay, ImportDestination};
 pub use jobs::JobConfig;
 
 use crate::{
-    EnvironmentStore, LightpandaConfig, Result, RuntimeError, RuntimePaths, browser::Browsers,
-    ephemeral::EphemeralChat, extensions::Extensions, journal::JournalHandle, live::LivePreviews,
+    EnvironmentStore, LightpandaConfig, Result, RuntimeError, RuntimePaths,
+    browser::Browsers,
+    ephemeral::EphemeralChat,
+    extensions::Extensions,
+    journal::JournalHandle,
+    live::LivePreviews,
     mcp::McpServers,
+    resources::{BuiltinSkills, TurnResources},
 };
 use quip_agent::{
     bridge::{RequestOptions, StoredArtifacts},
@@ -31,7 +38,11 @@ use quip_store::{BlobStore, CommandDisposition};
 use quip_tools::skills::{self, DiscoveryLimits, SkillPaths, SkillSettings};
 use quip_tools::{ToolError, native::*};
 use quip_types::*;
-use std::{collections::HashMap, path::PathBuf, sync::Arc};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 use tokio::{
     sync::{Semaphore, mpsc, oneshot},
     task::{Id, JoinError, JoinSet},
@@ -335,12 +346,8 @@ pub(crate) struct Supervisor {
     /// The daemon's directories, canonical, which a `quip` run by a chat's
     /// processes connects to.
     quip_paths: RuntimePaths,
-    /// The state directory the skills shipped with Quip are written under.
-    state_dir: PathBuf,
-    /// The root of the skills shipped with Quip, written at start when the
-    /// settings turn them on, or else by the first turn whose live settings
-    /// do. Holds `None` when they could not be written.
-    builtin_skills: std::sync::OnceLock<Option<PathBuf>>,
+    /// The skills shipped with Quip, which chat inventories share.
+    builtin_skills: BuiltinSkills,
     config: ExecutionConfig,
     journal: JournalHandle,
     environments: EnvironmentStore,
@@ -389,19 +396,6 @@ pub(crate) struct Supervisor {
     pub(crate) previews: LivePreviews,
 }
 
-/// Writes the skills shipped with Quip under `state` and returns their root,
-/// or `None` after reporting why they could not be written.
-fn write_builtin_skills(state: &std::path::Path) -> Option<PathBuf> {
-    match skills::materialize_builtin(state) {
-        Ok(materialized) => Some(materialized.root),
-        Err(error) => {
-            // Chats still run, without the built-in skills.
-            eprintln!("quip: the built-in skills could not be written: {error}");
-            None
-        }
-    }
-}
-
 pub(crate) enum TaskCompletion {
     Turn(std::result::Result<(RunLease, std::result::Result<(), String>), JoinError>),
     BranchSummary(branch_summary::SummaryCompletion),
@@ -428,10 +422,10 @@ impl Supervisor {
         let settings = crate::SettingsStore::open(&paths.config)
             .map_err(|error| RuntimeError::State(error.to_string()))?;
         settings.start_with(config.agents);
-        let builtin_skills = std::sync::OnceLock::new();
-        if config.skill_settings.enabled && config.skill_settings.builtin {
-            let _ = builtin_skills.set(write_builtin_skills(&paths.state));
-        }
+        // Written at start when the settings offer them, or else by the
+        // first turn or inventory whose live settings do.
+        let builtin_skills = BuiltinSkills::new(&paths.state);
+        builtin_skills.root(&config.skill_settings);
         let coordination = Arc::new(agents::Coordination::new(
             journal.clone(),
             blobs.clone(),
@@ -454,7 +448,6 @@ impl Supervisor {
             },
             // `new` resolves the existing directories to canonical paths.
             quip_paths: RuntimePaths::new(&paths.state, &paths.config)?,
-            state_dir: paths.state.clone(),
             builtin_skills,
             environments: EnvironmentStore::open(&paths.state)?,
             tools,
@@ -484,6 +477,7 @@ impl Supervisor {
                 .transpose()?,
             mcp: McpServers::new(
                 settings.clone(),
+                crate::mcp::view::settings_path(paths),
                 config.agents_from_settings,
                 tool_signal.clone(),
             ),
@@ -729,6 +723,9 @@ impl Supervisor {
     }
 
     pub async fn handle(&mut self, control: Control) {
+        let Some(control) = self.mcp_control(control).await else {
+            return;
+        };
         let Some(control) = self.extension_control(control).await else {
             return;
         };
@@ -770,6 +767,9 @@ impl Supervisor {
                 .map(|job| ServerResult::Jobs(vec![job]))
                 .map_err(|error| protocol(ErrorCode::InvalidRequest, error.to_string())),
             ClientAction::SessionEnvironment(request) => self.change_binding(*request).await,
+            ClientAction::ReloadSessionResources { session_id } => {
+                self.reload_resources(session_id, control.ephemeral).await
+            }
             _ => Err(protocol(
                 ErrorCode::InvalidRequest,
                 "unsupported execution control",
@@ -1023,16 +1023,15 @@ impl Supervisor {
             })
     }
 
-    /// The root of the skills shipped with Quip when `turn` offers them.
-    /// They are written at most once per daemon, so a turn that turns them
-    /// on after a start without them writes them first.
-    fn builtin_skills(&self, turn: &TurnSettings) -> Option<&PathBuf> {
-        if !(turn.skill_settings.enabled && turn.skill_settings.builtin) {
-            return None;
-        }
-        self.builtin_skills
-            .get_or_init(|| write_builtin_skills(&self.state_dir))
-            .as_ref()
+    /// What chat inventories need to list the skills and settings this
+    /// supervisor's turns read: the configured discovery, the live settings
+    /// and the skills shipped with Quip.
+    pub(crate) fn turn_resources(&self) -> TurnResources {
+        TurnResources::new(
+            &self.config,
+            self.live_settings.clone(),
+            self.builtin_skills.clone(),
+        )
     }
 
     fn prepare_execution(
@@ -1065,15 +1064,14 @@ impl Supervisor {
         };
         let turn = self.turn_settings();
         let skill_paths = if turn.skill_settings.enabled {
-            match &self.config.skill_paths {
-                Some(paths) => Some(paths.clone()),
-                None => SkillPaths::from_environment_snapshot(&environment)
-                    .map_err(|error| protocol(ErrorCode::InvalidRequest, error.to_string()))?,
-            }
-            .map(|paths| match (&paths.builtin, self.builtin_skills(&turn)) {
-                (None, Some(root)) => paths.with_builtin(root),
-                _ => paths,
-            })
+            crate::resources::skill_paths(
+                self.config.skill_paths.as_ref(),
+                &environment,
+                Path::new(session.effective_cwd()),
+                &self.resource_config_dir,
+            )
+            .map_err(|error| protocol(ErrorCode::InvalidRequest, error.to_string()))?
+            .map(|paths| self.builtin_skills.add(paths, &turn.skill_settings))
         } else {
             None
         };

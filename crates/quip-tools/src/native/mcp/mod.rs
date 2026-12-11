@@ -3,7 +3,10 @@
 mod connection;
 mod output;
 
-use super::{Cancellation, ToolContext};
+use super::{
+    Cancellation, ToolContext,
+    launch_check::{LaunchCheckError, LaunchFile},
+};
 use crate::{ToolError, ToolResult};
 use connection::{Connection, ServerTarget, map_service_error};
 use quip_types::ToolDefinition;
@@ -38,6 +41,11 @@ pub enum McpEndpoint {
         args: Vec<OsString>,
         cwd: PathBuf,
         environment: Vec<(OsString, OsString)>,
+        /// Files checked with [`launch_check::verify`](super::launch_check::verify)
+        /// before each spawn: empty, or `executable` followed by files the
+        /// arguments name, each as the argument joined to `cwd`. A mismatch
+        /// refuses the spawn.
+        verify: Vec<LaunchFile>,
     },
     Http {
         url: String,
@@ -67,6 +75,8 @@ pub enum McpError {
     Http(u16),
     #[error("MCP stdio process could not start ({0})")]
     Spawn(io::ErrorKind),
+    #[error("MCP stdio process was not started: {0}")]
+    LaunchCheck(#[from] LaunchCheckError),
     #[error("MCP session expired")]
     Expired,
     #[error("MCP connection ended")]
@@ -101,7 +111,10 @@ pub struct McpSession {
 }
 
 impl McpSession {
-    pub fn new(server: String, endpoint: McpEndpoint) -> Result<Self, McpError> {
+    /// Checks a server name as [`McpSession::new`] does: 1 to 32 ASCII
+    /// letters, digits, `_` or `-`, without `__` or a trailing `_`, and not
+    /// Lightpanda's reserved name in any case.
+    pub fn check_name(server: &str) -> Result<(), McpError> {
         if server.is_empty()
             || server.len() > 32
             || !server.bytes().all(valid_provider_character)
@@ -111,6 +124,11 @@ impl McpSession {
         {
             return Err(McpError::Configuration("invalid or reserved server name"));
         }
+        Ok(())
+    }
+
+    pub fn new(server: String, endpoint: McpEndpoint) -> Result<Self, McpError> {
+        Self::check_name(&server)?;
         Ok(Self {
             prefix: format!("mcp__{server}__"),
             target: ServerTarget::new(endpoint)?,
@@ -136,6 +154,17 @@ impl McpSession {
                 .connection
                 .as_ref()
                 .is_some_and(Connection::list_changed)
+    }
+
+    /// The tools the last successful discovery offered, as each tool's name
+    /// for the model (prefixed, or shortened with a hash when the tool's name
+    /// is too long or contains a dot) and the name the server gave it, in
+    /// model-name order. Empty before discovery, after a failed one, and
+    /// after `close`.
+    pub fn offered_tools(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.tools
+            .iter()
+            .map(|(prefixed, raw)| (prefixed.as_str(), raw.as_str()))
     }
 
     pub fn close(&mut self) -> bool {

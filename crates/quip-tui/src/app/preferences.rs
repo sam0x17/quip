@@ -1,13 +1,11 @@
 //! The terminal preferences of `[ui]`, read from the settings snapshot when
 //! the terminal starts.
 
-use super::{App, render::pad_line};
+use super::App;
 use crate::{
     TerminalMode,
     editor::{Editor, EditorView},
-    palette::role,
     settings::Snapshot,
-    transcript::wrap_preview,
 };
 use quip_types::{QuietStartup, UiPreferences};
 use ratatui::text::{Line, Span};
@@ -124,36 +122,6 @@ impl App {
     /// The editor's columns at `width` with the saved padding.
     pub(super) fn editor_columns(&self, width: u16) -> EditorColumns {
         EditorColumns::new(width, self.preferences.ui.editor_padding_x)
-    }
-
-    /// The upstream resource diagnostics under a quiet startup
-    /// (`showDiagnosticsWhenQuiet`): below the header, or alone when there
-    /// is none, whether or not Ctrl+O is pressed, each block followed by a
-    /// blank row. A full startup lists them with the loaded resources in
-    /// the header.
-    pub(super) fn quiet_diagnostics(&self, width: u16) -> Vec<Line<'static>> {
-        let mut lines = Vec::new();
-        if self.preferences.quiet_startup == QuietStartup::Off {
-            return lines;
-        }
-        for (label, entries) in [
-            ("[Resource diagnostics]", &self.resources.diagnostics),
-            ("[Extension issues]", &self.extension_issues),
-        ] {
-            if entries.is_empty() {
-                continue;
-            }
-            lines.push(Line::styled(label, role("warning")));
-            for entry in entries {
-                lines.extend(
-                    wrap_preview(entry, width.saturating_sub(1))
-                        .into_iter()
-                        .map(|line| pad_line(line, role("warning"))),
-                );
-            }
-            lines.push(Line::raw(""));
-        }
-        lines
     }
 
     /// Applies the settings a terminal read when it started. Without them,

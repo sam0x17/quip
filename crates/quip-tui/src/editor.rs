@@ -125,7 +125,9 @@ impl Editor {
         Ok(())
     }
 
-    /// Apply completion to the characters before the caret and retain its suffix.
+    /// Apply completion to the characters before the caret and retain its
+    /// suffix. As in the reference TUI, a value that ends in a space keeps a
+    /// space that follows the caret.
     pub fn complete(
         &mut self,
         start: usize,
@@ -138,9 +140,6 @@ impl Editor {
         }
         let mut end = self.cursor;
         if consume_quote && self.text[end..].starts_with('"') {
-            end += 1;
-        }
-        if value.ends_with(' ') && self.text[end..].starts_with(' ') {
             end += 1;
         }
         let free = MAX_INPUT_BYTES - (self.text.len() - (end - start));

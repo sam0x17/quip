@@ -70,6 +70,8 @@ mod test_support;
 mod transfer;
 #[cfg(feature = "client")]
 mod transfer_client;
+#[cfg(feature = "server")]
+pub mod trust;
 #[cfg(feature = "client")]
 pub mod turn;
 #[cfg(feature = "server")]

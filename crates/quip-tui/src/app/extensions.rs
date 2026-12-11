@@ -43,11 +43,16 @@ impl App {
         if menu_open {
             self.refresh_completion();
         }
-        self.extension_issues = diagnostics.iter().map(|issue| safe_text(issue)).collect();
+        // A tab becomes three spaces, as the reference agent's listing draws
+        // it.
+        self.extension_issues = diagnostics
+            .iter()
+            .map(|issue| safe_text(&issue.replace('\t', "   ")))
+            .collect();
         if !quiet && let Some(issue) = self.extension_issues.first() {
             self.status = match self.extension_issues.len() {
                 1 => issue.clone(),
-                count => format!("{issue} ({} more under ctrl+o)", count - 1),
+                count => format!("{issue} ({} more under [Extension issues])", count - 1),
             };
         }
     }
@@ -228,6 +233,7 @@ mod tests {
             description: String::new(),
             argument_hint: None,
             path: "hello.md".into(),
+            scope: None,
         }];
 
         let (actions, mut messages) = mpsc::channel(4);
@@ -354,7 +360,7 @@ mod tests {
         });
         assert_eq!(
             app.status,
-            "Extension broken: extension could not start: NotFound (1 more under ctrl+o)"
+            "Extension broken: extension could not start: NotFound (1 more under [Extension issues])"
         );
         assert_eq!(app.extension_issues.len(), 2);
     }

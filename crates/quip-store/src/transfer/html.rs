@@ -6,6 +6,8 @@
 //! remote loads through its content security policy, and images are embedded
 //! as data URIs only after their bytes identify a supported image format.
 
+mod skill;
+
 use super::*;
 use crate::session_tree;
 use pulldown_cmark::{Alignment, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
@@ -761,6 +763,10 @@ impl<W: Write> Renderer<'_, W> {
             }) => session_tree::tool_preview(self.c, &node, call)?,
             _ => None,
         };
+        let skill = match &node.payload {
+            NodePayload::Message(message) => self.tree_skill(message)?,
+            _ => None,
+        };
         let entry = session_tree::preview(node, on_path, tool);
         let (class, role) = match entry.kind {
             TreeEntryKind::User => ("k-user", Some(("tree-role-user", "user:"))),
@@ -815,6 +821,18 @@ impl<W: Write> Renderer<'_, W> {
         if let Some(label) = label {
             self.page
                 .element("<span class=\"tree-label\">[", label, "]</span> ")?;
+        }
+        // The tree names a skill block's skill and its arguments.
+        if let Some(skill) = skill.filter(|_| class == "k-user") {
+            self.page
+                .raw("<span class=\"tree-role-skill\">skill:</span> ")?;
+            self.page.text(&skill.name)?;
+            if let Some(args) = &skill.args {
+                self.page
+                    .raw(" \u{b7} <span class=\"tree-role-user\">user:</span> ")?;
+                self.page.text(&tree_text(args))?;
+            }
+            return self.page.raw("</span></a>\n");
         }
         let muted = matches!(
             entry.kind,
@@ -905,6 +923,9 @@ impl<W: Write> Renderer<'_, W> {
         match &node.payload {
             NodePayload::Message(message) => match message.role {
                 Role::User => {
+                    if self.skill_invocation(&anchor, node.created_at, message, &result)? {
+                        return Ok(());
+                    }
                     self.page.raw(&open("user-message"))?;
                     self.timestamp(node.created_at)?;
                     self.content(&message.content, &result)?;
@@ -1897,6 +1918,7 @@ body {
 .tree-content { color: var(--text); }
 .tree-label { color: var(--warning); }
 .tree-role-user { color: var(--accent); }
+.tree-role-skill { color: var(--customMessageLabel); }
 .tree-role-assistant { color: var(--success); }
 .tree-muted { color: var(--muted); }
 .tree-compaction { color: var(--borderAccent); }
@@ -1972,6 +1994,7 @@ details[open] > summary::before { content: '\25be  '; }
 .custom-message-hidden { opacity: 0.7; }
 .compaction-label, .skill-invocation-label, .custom-label { color: var(--customMessageLabel); font-weight: bold; }
 .compaction-content, .skill-invocation-content { margin-top: var(--line-height); }
+.skill-invocation + .user-message { margin-top: var(--line-height); }
 .branch-summary-header { font-weight: bold; color: var(--borderAccent); }
 .system-entry { display: flex; flex-direction: column; gap: var(--line-height); }
 .system-prompt, .tools-list { background: var(--container-bg); border-radius: 4px; padding: var(--line-height); }

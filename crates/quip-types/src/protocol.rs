@@ -1,7 +1,12 @@
 use crate::*;
 use serde::{Deserialize, Serialize};
 
+mod mcp;
 mod prompt_text;
+mod resources;
+
+pub use mcp::*;
+pub use resources::*;
 
 /// Includes the terminating newline. Large tool output belongs in blob storage.
 pub const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
@@ -20,21 +25,6 @@ pub const MAX_COMPACTION_INSTRUCTIONS_BYTES: usize = 8192;
 pub struct SessionCursor {
     pub updated_at: TimestampMs,
     pub id: SessionId,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ResourceInventory {
-    pub instructions: Vec<String>,
-    pub templates: Vec<PromptTemplateInfo>,
-    pub diagnostics: Vec<String>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PromptTemplateInfo {
-    pub name: String,
-    pub description: String,
-    pub argument_hint: Option<String>,
-    pub path: String,
 }
 
 /// Active inference settings safe to display in terminal clients.
@@ -162,12 +152,19 @@ pub struct McpServerStatus {
     pub enabled: bool,
     pub connected_sessions: u32,
     pub last_error: Option<String>,
+    /// Global settings, or a project folder's definition.
+    #[serde(default, skip_serializing_if = "ResourceSource::is_global")]
+    pub source: ResourceSource,
+    /// The folder of a project row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_root: Option<String>,
 }
 
 /// Raw text after an extension command's name.
 pub const MAX_EXTENSION_COMMAND_ARGUMENT_BYTES: usize = 16 * 1024;
 
-/// A globally configured native extension and its processes across chats.
+/// A native extension, from global settings or one project folder, and its
+/// processes across chats.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExtensionStatus {
     pub name: String,
@@ -181,6 +178,12 @@ pub struct ExtensionStatus {
     pub commands: Vec<String>,
     pub panels: Vec<String>,
     pub last_error: Option<String>,
+    /// Global settings, or a project folder's executable.
+    #[serde(default, skip_serializing_if = "ResourceSource::is_global")]
+    pub source: ResourceSource,
+    /// The folder of a project row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_root: Option<String>,
 }
 
 /// A slash command offered by an extension in one chat.
@@ -477,6 +480,13 @@ pub enum ClientAction {
         session_id: SessionId,
         #[serde(with = "prompt_text")]
         input: String,
+        /// Expand `input` as a prompt template only, never as a `/skill:`
+        /// command. A `/skill:` command expands as a template after the
+        /// client reports that the named skill could not be loaded, so the
+        /// client asks again with this set. A daemon from before the field ignores it and
+        /// answers with the same error.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        templates_only: bool,
     },
     /// Create a memory-only root chat and bind this connection to its journal.
     OpenEphemeral {
@@ -738,6 +748,27 @@ pub enum ClientAction {
     /// They belong to the persistent store, so a connection bound to an
     /// ephemeral chat reaches them too.
     Environments(EnvironmentAction),
+    // mcp-reload
+    /// Read or change one chat's MCP connections.
+    Mcp(Box<McpSessionRequest>),
+    // project-trust
+    /// Read the trust of a chat's folder and the resources it defines. Never
+    /// writes. The handshake does not say whether a daemon serves this
+    /// request and the next: one of this protocol version may refuse both
+    /// with `InvalidRequest`, and a client then reports project trust as
+    /// unavailable from that daemon.
+    GetProjectTrust {
+        session_id: SessionId,
+    },
+    /// Save a trust choice for a chat's folder, or for the chat alone.
+    SetProjectTrust(Box<ProjectTrustUpdate>),
+    // mcp-reload
+    /// Reload a chat's resources for `/reload`: restart its MCP connections
+    /// unless a turn runs in it, then read its inventory. Busy while the
+    /// daemon stops.
+    ReloadSessionResources {
+        session_id: SessionId,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -845,6 +876,15 @@ pub enum ServerResult {
     // env-robustness
     EnvironmentPurge(PurgeReport),
     EnvironmentList(EnvironmentPage),
+    // mcp-reload
+    /// The chat's MCP servers after the requested action.
+    McpSession(Box<McpSessionView>),
+    // project-trust
+    /// A chat folder's trust, also after a choice was saved.
+    ProjectTrust(Box<ProjectTrustView>),
+    // mcp-reload
+    /// A chat's resources after a reload.
+    ResourcesReloaded(Box<ResourceReload>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]

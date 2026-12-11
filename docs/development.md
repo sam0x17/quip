@@ -303,7 +303,7 @@ to an apply class:
 | Class | Settings | Takes effect |
 |---|---|---|
 | `client` | `auto_update`, `external_editor`, `[appearance]`, `[ui]` | In the terminal that saved it; other terminals when they start. Terminals read `[ui]` when they start, and `/settings` applies a change of `[ui]` or `appearance.hide_thinking` at once in the terminal that makes it |
-| `immediate` | `[agents.permissions]`, `lightpanda` | At the daemon's next check: the next tool call and the tool list of the next model request, also in running chats and for a request already waiting for an inference slot. A goal blocked on a permission resumes when it is granted |
+| `immediate` | `[agents.permissions]`, `lightpanda`, `default_project_trust` | At the daemon's next check: the next tool call and the tool list of the next model request, also in running chats and for a request already waiting for an inference slot, and `default_project_trust` at the next project-trust read. A goal blocked on a permission resumes when it is granted |
 | `next_use` | the rest of `[agents]` (with its own row for `[agents.mail]`), `[mcp]`, `[extensions]`, `prompt_paths`, `pirate_face_fallback`, `[goals]`, `[images]` except `auto_resize` | The next time the daemon uses it, such as before a tool call, the next mail decision or, for `[images]`, a model request; `pirate_face_fallback` at the start of the next model download; `[goals]` at the next daemon start's goal recovery, with no restart reported as pending |
 | `next_turn` | `system_prompt`, `[skills]`, `[context]`, `[thinking]` | When the next turn starts; a running turn keeps its prompt, skills, compaction policy and thinking levels |
 | `next_daemon_start` | `[execution]`, `[model_storage]`, `lightpanda_executable`, `lightpanda_idle_timeout_seconds` | When the daemon next starts |
@@ -354,9 +354,11 @@ without a daemon, and `desired_stamp` is `null`. A daemon started without a
 settings file and without command-line overrides applies a file saved later
 as it does any other save. The command never restarts the daemon itself.
 
-In chat, `/settings` edits the system prompt and global skill discovery.
-Use the arrow keys to move and Space or Enter to toggle a checkbox. Fullscreen
-mode also accepts clicks. Choose **Save and apply changes** to save the draft.
+In chat, `/settings` edits the system prompt and global skill discovery,
+including the Codex, Claude, User and Project skill sources described under
+Skills. Use the arrow keys to move and Space or Enter to toggle a checkbox.
+Fullscreen mode also accepts clicks. Choose **Save and apply changes** to save
+the draft.
 A draft that changes only the prompt, skills, context policy, default thinking
 level, goal recovery, agents, Lightpanda, appearance or update checks is saved
 without restarting the daemon; new turns use a saved prompt, skills, context
@@ -536,16 +538,20 @@ their `quip daemon` counterparts. Stop and restart refuse while work is active.
 Use `--force` to record a pause and wait for owned work to wind down. Restart
 preserves those paused runs for explicit resume. `quip daemon rollback` restores
 the previous registration after stop, or removes it after a first install.
-The settings file keeps schema 1 while new tables are added to it, and a build
-refuses a file with a table it does not know. Before rolling back to a build
-without native extensions, remove every `[extensions.NAME]` table, even a
-disabled one, or that build's daemon will not start. Builds from this one on
-name the unknown table in the error. Likewise, before rolling back to a build
-without compact transcript rows, remove `[appearance.collapse]`; that build
-also shows thinking by default again. A settings document may be up to 8 MiB.
-Builds before the preference tables refuse a document over 256 KiB, and their
-daemon will not start, so shrink the file below that before rolling back to
-one.
+The settings file keeps schema 1 while new tables and keys are added to it,
+and a build refuses a file with a table or key it does not know. Before rolling
+back to a build without native extensions, remove every `[extensions.NAME]`
+table, even a disabled one, or that build's daemon will not start. Builds from
+this one on name the unknown table in the error. Likewise, before rolling back
+to a build without compact transcript rows, remove `[appearance.collapse]`;
+that build also shows thinking by default again. Before rolling back to a build
+without project trust, remove a `default_project_trust` line, which Quip writes
+only for `always` or `never`. Before rolling back to a build without the user
+and project skill roots, remove `user = false` and `project = false` from
+`[skills]`; Quip writes them only while a source is off. A settings document
+may be up to 8 MiB. Builds before the preference tables refuse a document over
+256 KiB, and their daemon will not start, so shrink the file below that before
+rolling back to one.
 
 Settings also accept the preference tables `[context]` (`auto_compaction`,
 `reserve_tokens`, `keep_recent_tokens`), `[thinking]` (`default` and a
@@ -989,6 +995,15 @@ browser and removes its temporary profile. Set `lightpanda_idle_timeout_seconds`
 to change the default of 60 seconds. A request already dispatched when you
 disable Lightpanda can finish within its original deadline.
 
+A chat's MCP view (below) lists Lightpanda after the configured servers. A
+view that connects checks the daemon's tool catalog in the background and
+starts no browser for the chat. Reconnecting Lightpanda closes the chat's
+browser and checks the catalog again. A failed check stays until a reconnect,
+applying the saved flag or a successful check clears it. When the settings
+name an executable but the daemon started without one, the row asks you to
+restart the daemon. A daemon that started with an executable keeps the row
+until it restarts, also after the settings stop naming one.
+
 ### Configured MCP servers
 
 Set up a named server in the global settings file. Stdio uses an absolute
@@ -1015,6 +1030,15 @@ auth = { kind = "file", path = "/absolute/path/to/private-bearer-token" }
 HTTP bearer credentials can come from a private file or a variable in the
 chat's captured environment. Use HTTPS or a loopback address when sending
 bearer credentials. Each enabled server gets its own connection per root chat.
+A turn opens it when it collects tool definitions, unless a client connected it
+for the chat already. The terminal connects a chat's enabled servers in the
+background when it opens the chat, and keeps them open while the chat stays
+open in it. Requests to different servers in the
+same chat do not wait for each other, so a slow tool call holds up only its own
+server. A connection stays open while a turn runs in its chat or a client keeps
+the chat open. Without either, it closes after 60 idle seconds, or as soon as
+its server has exited. It also closes when its settings change or it is disabled, or when
+the daemon stops.
 When a chat's snapshot does not set the variable, the server is not connected
 for that chat and its tools are not offered; nothing falls back to the daemon's
 own environment. The server's last error then names the variable, as in
@@ -1024,10 +1048,28 @@ counts the chats whose snapshot lacks it.
 
 `quip mcp list` lists the global definitions. Use `quip mcp enable notes` to
 approve a server and `quip mcp status notes` to inspect its connections and last
-error. Enabling a server needs no new turn: running chats offer its tools from
-their next model request. `quip mcp disable notes` applies at the next dispatch
-check and closes the server's connections within seconds, also during a turn.
-A request already admitted can finish within its deadline.
+error. A failed connection stays the last error while a turn runs in the chat
+or a client keeps the chat open, also when it failed before connecting, for
+example for a missing credential or at the connection limit, and for 60
+seconds after that. A later successful connection, a change to the server's
+settings, a reconnect or applying the saved enabled flag clears it. A
+connection whose server has exited stops counting as connected. Enabling a
+server needs no new turn: running chats offer its tools from their next model
+request. `quip mcp disable notes` applies at the next dispatch check and closes
+the server's connections within seconds, also during a turn. A request already
+admitted can finish within its deadline. Both commands change only the server's
+`enabled` key, keep the file's comments and write nothing when the key already
+has the value. When another client saved the file between the read and the
+write, they read it again and write once more; a second conflict fails. The
+terminal's settings host saves the same flag in the same way for the `/mcp`
+manager's Enable and Disable. For
+Lightpanda it saves the top-level `lightpanda` flag. On is the default, which
+the file omits, so enabling Lightpanda removes the `lightpanda = false` line
+and moves the line's comments to the end of the file, as a `/settings` save
+does. Enabling Lightpanda is refused while the file names no
+`lightpanda_executable`, as in `/settings`, also when the daemon still lists
+Lightpanda because it started with one: the executable applies only at the next
+daemon start.
 
 The global settings file controls which MCP servers a root chat can use. Generic
 servers can run commands or modify files, so MCP tools, like extension tools,
@@ -1038,8 +1080,76 @@ the next request drops the servers' tools, and full access offers them again
 from the next request, through the same connection while it is open. A
 narrowing does not close a connection: like any other, it closes once it has
 gone unused for 60 seconds.
-Lightpanda has its own browser permission. Project manifest review and in-chat
-MCP controls are planned separately.
+Lightpanda has its own browser permission. Project manifest review is planned
+separately.
+
+The local protocol has a per-chat MCP request, which the `/mcp` manager sends.
+Each answer is the chat's view after the request:
+every configured server with its state (disabled, starting, connecting,
+connected, disconnected, failed with its error, or unavailable with the
+reason), its command line, or its URL without userinfo and with each query
+value shown as `…`, a connect attempt number that only the chat's own connects
+advance, and the tools it offers under the names its server gave. A view can
+connect the chat's enabled servers. Such a connect runs in the background for
+up to 30 seconds and holds no lock a turn waits on: a turn waits at most 3
+seconds for it, once, and otherwise leaves the server out of its model requests
+until it finishes. A view never retries a server whose connection failed.
+Reconnect closes the chat's session and connects again; a retried Reconnect
+that names an earlier attempt does nothing. When a newer connect starts before
+an older one ends, only the newer one decides the server's state, and the older
+one closes what it opened. Applying the saved enabled flag connects an enabled
+server, or closes a disabled one at once, after which its advertised tools are
+refused. A view can also mark the chat's sessions used, which keeps them open
+and their failures recorded; when a server announced that its tools changed, it
+lists them again under the same attempt number. Child chats, and root chats
+without full agent permissions, see every server as unavailable with the
+reason; widened permissions apply at the next view. A stopping daemon answers
+only views that connect nothing. A daemon refuses every request from a client
+of another protocol version except lifecycle requests, so run `quip restart`
+after updating. A daemon started without an inference endpoint answers with an
+empty view that says it runs no MCP servers. Both refuse an unknown chat, and a
+deleted chat as binding it does. A connection must bind an ephemeral chat
+before sending it this request, as for other commands, and an ephemeral chat's
+failures show without their text.
+
+The same protocol has a request that reloads one chat's resources, for
+`/reload`. The daemon restarts the chat's MCP connections, unless a turn runs
+in the chat, and then reads the chat's inventory again, as the startup listing
+shows it, on one of its resource workers, so a slow skill tree holds up
+neither the daemon's other requests nor the chat's other connections. The
+answer carries the inventory and what happened to the connections: restarted,
+after which the chat's next connecting view or turn starts a new server
+process; not restarted, with `MCP servers were not restarted because a turn is
+running. Run /reload again after it finishes.`; or unavailable, for a child
+chat and for every chat of a daemon started without an inference endpoint,
+which still answers with the inventory. A restart also stops a connect that a
+view started and that still runs, and closes the server it started, so no
+connection still connecting outlives the reload. Lightpanda is not restarted;
+Reconnect in `/mcp` checks it again. A reload never changes a running turn.
+Unknown and deleted chats are refused as for the MCP request, an ephemeral
+chat must be bound first, and a stopping daemon refuses the request. The
+terminal's `/reload` sends it, and restarts the chat's extensions with the
+extension listing's own request.
+
+The same protocol has requests to read the project trust of a chat's folder and
+to save a trust choice, for the MCP servers and extensions a project folder
+defines. They answer with the folder's decision and each resource's state
+against it, and a choice names the folder and the resources the user
+reviewed, so that it never lands on a folder the user did not see. Until the
+daemon can start project resources, it refuses both with `project trust is not
+available in this daemon yet`, keeps the connection open and writes nothing.
+A client learns from that refusal, not from the protocol version, whether its
+daemon serves project trust.
+`quip mcp status` and `quip extension status` print rows from the global
+settings file as before.
+
+The settings file accepts a fallback for a folder that no decision covers:
+`default_project_trust = "ask"`, the default, which the file leaves out,
+`"always"` or `"never"`. Saved decisions will be kept in
+`<state>/trust/projects.json`, a private file outside the journal, so chat
+exports and imports never carry them; the legacy harness's `trust.json` and
+`defaultProjectTrust` are not imported. The daemon reads neither yet, so
+project MCP servers and extensions still never start.
 
 ### Native extensions
 
@@ -1101,7 +1211,7 @@ commands. A command whose name matches a built-in, Quip's own such as
 `/permissions` included, is skipped with the warning `Extension command
 '/NAME' conflicts with built-in interactive command. Skipping in
 autocomplete.`
-The first extension diagnostic appears in the status line, and ctrl+o lists
+The first extension diagnostic appears in the status line, and the startup listing shows
 them all under `[Extension issues]`. When names collide, an extension command
 runs instead of a prompt template. When two extensions declare the
 same command, Quip keeps the one whose extension name sorts first and reports
@@ -1714,8 +1824,10 @@ naming each tool call it had started; other
 interrupted output ends with `Interrupted (not executed)` and its reason. A checkbox
 hides thinking, and images up to 8 MiB are embedded as data URIs. The header
 gives the chat's dates, directory, models, message and token counts, and how
-many entries are on the active branch. Quip escapes all recorded text, and the
-page's content security policy allows only inline styles and data images.
+many entries are on the active branch. A `/skill:` command's message shows as
+a collapsed skill card and its arguments, as described under Skills and
+captured environments. Quip escapes all recorded text, and the page's content
+security policy allows only inline styles and data images.
 Text attachments larger than 4 MiB show only their preview. `quip --export`
 reads a Quip JSONL export or a v3 session file and writes
 `quip-session-FILE.html` by default. The page names the session ID recorded in
@@ -1817,14 +1929,26 @@ Current limits:
   local protocol 2, those from before the chat model catalog and Claude Code
   and Codex transfers use protocol 3, those from before status mail and
   background jobs use protocol 4, those from before turns held for
-  unreadable settings use protocol 5, and those from before environment
-  bindings use protocol 6; this build uses protocol 7. A protocol 3, 4, 5 or
-  6 daemon answers every request from this client, new actions included, with
-  a version mismatch, which the client reports with a hint to run
-  `quip restart`. Only daemons from before protocol 3 close the connection
-  on a request they cannot read; the client reports that with the same hint. A
-  terminal still open from an older build gets a mismatch from an updated
-  daemon; open it again. Run `quip restart` after updating.
+  unreadable settings use protocol 5, those from before environment bindings
+  use protocol 6, and those from before the per-chat MCP and reload requests
+  use protocol 7; this build uses protocol 8. Older daemons still accept
+  lifecycle requests such as `quip restart`. A protocol 3 to 7 daemon answers
+  every other request from this client, new actions included, with a version
+  mismatch, which the client reports with a hint to run `quip restart`. Only
+  daemons from before protocol 3 close the connection on a request they cannot
+  read; the client reports that with the same hint. A terminal still open from
+  an older build gets a mismatch from an updated daemon; open it again. Run
+  `quip restart` after updating.
+- The daemon lets a connection other than the one that opened an ephemeral
+  chat bind it only while the chat runs a turn. While the terminal sees a turn
+  running there, it reads an ephemeral chat's resources, and sends its
+  `/reload`, on a connection of its own bound to the chat. Otherwise it uses
+  the connection that holds the chat, waiting up to 30 seconds, during which
+  it sends that chat nothing else. A wait that runs out closes that
+  connection, which ends the chat unless a turn runs there. Extension
+  commands, including the extension restart of `/reload`, and the `/mcp`
+  manager use connections of their own, so in an ephemeral chat they fail,
+  reporting that the session was not found, unless a turn runs there.
 - A v3 session file is committed before its environment is bound. If binding fails,
   the chat stays unbound; run `quip session refresh-env SESSION_ID --cwd DIR`
   while the daemon runs, or `quip migration bind-session` while it is stopped.
@@ -3597,7 +3721,104 @@ or Ctrl+T on a long chat, and a terminal resize clear the screen and
 scrollback and print the whole chat again. The resume picker opens on that screen
 before entering the default fullscreen chat. `quip resume` opens the All view
 when another project has a running or waiting chat. Use Tab to switch scopes.
-In-chat MCP server controls are in development.
+
+Use `/mcp` to manage the chat's MCP servers, also during a turn. The manager
+takes the editor's place, below the working row. Like any command, it is
+refused, with the draft kept, while a prompt or command you just sent awaits
+its receipt. It lists failed servers first, then disconnected, starting or
+connecting, connected and disabled ones, each with its state and scope. Enter
+opens a server's menu. Tools lists a connected server's tools, Reconnect
+starts a new connection, and Enable or Disable saves the server's `enabled`
+key in the global settings file and applies it to the chat; a server that a
+project's settings define or override has neither. Switches are saved one
+after another in the order you chose them, also after the manager closes.
+Exposure shows every exposure choice, but Quip declares MCP tools directly, so
+the others cannot be saved. Escape or Ctrl+C goes back, and closes the manager
+from the list. The mouse wheel scrolls the transcript. While the manager is
+open it connects the chat's enabled servers and refreshes the list every 2
+seconds, or every 250 milliseconds while a server connects, over its own
+connection to the daemon. A failed save shows on the server's menu until its
+next action, and the manager shows a server's message again when it reopens in
+the same chat.
+
+Opening a chat connects its enabled MCP servers in the background. Once none
+is connecting, or after 30 seconds, a warning lists settings errors and
+servers that failed:
+
+```text
+Warning: MCP servers need attention:
+  config: <error>
+  notes: failed: <first line of the error>
+Run /mcp to fix.
+```
+
+Child chats and chats without full agent permissions connect nothing and get
+no warning. While the chat stays open, the terminal asks the daemon every 20
+seconds to keep its MCP sessions open, also with the manager closed. Opening
+the same chat again, as a tree change does, connects nothing new.
+
+`/mcp reconnect [server]` closes a server's connection and connects again. It
+takes a server that connects, is connected, disconnected or failed. Without a
+name it picks the only such server, or the only one that failed or
+disconnected, and otherwise asks which in a selector, which takes the
+editor's place until Enter, Escape or Ctrl+C. A question that arrives while a
+dialog, the tree, or the model or settings panel is open waits until it
+closes, and a reconnect picked without asking leaves a delete confirmation
+open. It then waits for the attempt and reports
+`Reconnected to MCP server "<name>" (<state>).`, or the error's first line.
+Quip's servers use bearer credentials from the settings rather than OAuth, so
+`/mcp login` and `/mcp logout` say how to configure one. An unknown server
+name is an error. Subcommands started right after opening a chat wait for its
+servers to settle. Other arguments show the usage. Tab
+completes the subcommands and, after `reconnect `, the chat's servers with
+their state.
+
+`/reload` reloads the chat's resources. While a response streams it only warns
+`Wait for the current response to finish before reloading.`, and while
+compaction, manual or automatic, or a `/tree` branch summary runs, `Wait for
+compaction to finish before reloading.` The first warning stands below the
+streaming reply and stays there once the reply is saved. Every status, warning
+and error line that arrives while a reply streams does the same, and stands
+before the reply's tool calls that start streaming after it. These warnings
+come at once, also while a command's receipt is pending, and clear the editor;
+any other `/reload` waits for a pending receipt with the draft kept. Otherwise
+it closes the `/mcp` manager and shows `Reloading keybindings, extensions,
+skills, prompts, themes, and context files...` in the editor's place, which
+takes every key but a double Ctrl+C, while the daemon reloads the chat's
+resources and the terminal reads its settings file again off the UI thread.
+The daemon restarts the chat's MCP connections, unless a turn runs in the
+chat, and its extension processes, and lists the chat's context files,
+templates, skills and extensions again. Other chats keep their MCP connections
+and extension processes, and Lightpanda keeps running, as the reload request
+above describes. Nothing changes until both halves answer. Then the chat is
+rebuilt: earlier status, warning and error lines leave the transcript, a Show
+thinking choice saved in `/appearance` since the terminal last applied one
+takes effect, while an unsaved Ctrl+T choice and the Ctrl+O state stay, and
+the startup listing and the slash menu follow the new resources. A warning
+says when the MCP servers were not restarted because a turn runs, and
+`Reloaded keybindings, extensions, skills, prompts, themes, and context files`
+follows. The terminal then reads the chat's models again and connects its MCP
+servers again, which repeats the warning about servers that need attention. If
+the daemon refuses or does not answer within 30 seconds, the box goes and
+`Error: Reload failed: <message>` says why. The extensions have restarted
+anyway, since the listing request restarts them alongside, but the transcript,
+the listing and the slash menu stay as they were, and an inventory read still
+in flight, such as the one after attaching, arrives as usual; after a
+successful reload such a read never replaces the reload's inventory. Without
+an open chat only the settings file is read. Leaving the chat ends its reload
+without a message. A persistent chat's reload goes on a connection of its own,
+so it does not wait for a command's receipt, and a slow skill tree does not
+hold up the terminal's other requests. Before the warning about MCP servers,
+the reload names the daemon's live settings problems: `settings.toml error:
+<error>` when the settings file cannot be read, and `Settings need a daemon
+restart to apply: <paths>. Choose "Apply saved settings / reload resources" in
+/settings.` when saved settings wait for a restart. The daemon reads its
+settings before it lists the resources, so the listing shows what the chat's
+next turn reads, and a daemon that runs without inference reports neither.
+
+After a `/settings` save the terminal reads the chat's resources again
+without a status, so the listing and the slash menu follow changed
+`prompt_paths` and extensions without `/reload`.
 
 ### Terminal preferences
 
@@ -3980,18 +4201,79 @@ started the client, so a `quip` run there reaches the daemon that knows the
 chat even when that daemon was started with `--state-dir` and
 `--config-dir`. None of them is a secret. Skill
 discovery reads `HOME`, with optional absolute `CODEX_HOME` and
-`CLAUDE_CONFIG_DIR` overrides, to find global Codex skills, global Claude skills,
-and enabled user-installed Claude plugin skills. Without a captured `HOME`,
-there are no implicit global skill directories.
+`CLAUDE_CONFIG_DIR` overrides and the variable that also locates the legacy
+agent directory's instruction files. Without a captured `HOME`, discovery
+finds no skills.
+
+Discovery searches these roots in order, and the first skill with a given
+name wins:
+
+1. `additional_dirs` from settings.
+2. User roots: the `skills` directories of Quip's config directory
+   (`~/.quip/skills`) and of the legacy agent directory, then
+   `~/.agents/skills`.
+3. Global Codex skills, global Claude skills, and enabled user-installed
+   Claude plugin skills.
+4. Project roots of the chat's working directory: its `.quip/skills` and the
+   legacy project directory's `skills`, then `.agents/skills` in it and in
+   each parent directory up to the one that holds `.git`, whether a directory
+   or a worktree's file, or up to the filesystem root outside a repository.
+5. The built-in skills Quip writes under its state directory, unless
+   `builtin = false` in `[skills]`. Any other skill of the same name replaces
+   one without a warning.
+
+Project skills come after the user's, so a repository cannot replace a user's
+skill of the same name; the startup listing names each such collision under
+`[Skill warnings]`. A trusted folder's project skills could come first once
+Quip's project trust decisions reach discovery. Project roots
+hold text the model reads, so project trust does not gate them, and
+`project = false` in `[skills]` turns them off. A project root that is also a
+user root, such as `.agents/skills` or `.quip/skills` in a chat that runs in
+the home directory, counts as the user's, and `user = false` turns off the
+user roots.
+
+The user and project roots follow their own rules. A directory with a
+`SKILL.md` is one skill, and nothing below it is searched. Markdown files
+directly in the `skills` directories of Quip's config directory, the legacy
+agent directory, `.quip` and the legacy project directory, or anywhere below
+an `.agents/skills` directory, are skills when their frontmatter has a
+description, named by their `name` or else by the directory they were found
+in; other Markdown files are passed over without a warning. In every root, the
+directory that names a skill is the one discovery found, so a skill reached
+through a symbolic link takes the link's name rather than its target's. Hidden
+entries and `node_modules` are skipped. A missing root, a directory that
+cannot be read and a symbolic link that cannot be followed, whether broken,
+looping or barred, are passed over without a warning, while a skill file that
+cannot be read is reported. `.gitignore`, `.ignore` and `.fdignore` files in
+the root and below it hide what they match, without regard to case, with each
+file's patterns prefixed by its directory's path. Nothing in a hidden
+directory can be re-included, and a nested ignore file's `/` hides its own
+directory. An ignore file that cannot be read adds no rules and no warning. An
+ignore file over 64 KiB, or one past 4,096 patterns in a root, leaves its
+directory out with a warning. The additional, Codex, Claude and plugin roots
+find only `SKILL.md` files and also skip `target`, `venv` and `__pycache__`.
+Project roots may use at most a quarter of each discovery limit, 128 skills,
+4,096 directory entries, 256 directories and 2 MiB of paths, so a large
+repository cannot crowd out the global roots; past that, `project skill limit
+reached; later project skills were not loaded` appears under `[Skill
+warnings]`, naming the first project skill left out. A file that is not a
+skill, a disabled skill or a duplicate name never counts toward a skill limit.
+Discovery runs when each turn starts, so a new project skill reaches the model
+at the chat's next turn, and the slash menu when the chat opens or after
+`/reload`.
 
 The model initially receives a bounded metadata index of skill names,
 descriptions, and paths. That index uses some context; full bodies are read only
 when the model calls `load_skill` for a relevant skill. Loaded instructions are
 stored with source provenance and enter the active context without duplicating
-an already loaded body. Configure discovery in the `[skills]` table using
-`enabled`, `codex`, `claude`, `claude_plugins`, `builtin`, `additional_dirs`,
-and `disabled_skills`. Changes apply when the next turn starts, without a
-daemon restart.
+an already loaded body. The index gives a user or project skill's source as
+`user` or `project` only, not its root's path. Configure discovery in the
+`[skills]` table using `enabled`, `codex`, `claude`, `claude_plugins`,
+`user`, `project`, `builtin`, `additional_dirs`, and `disabled_skills`; `user`
+and `project` are on unless set to `false`. Changes apply when the next turn
+starts, without a daemon restart. The terminal's startup listing shows the
+same skills under `[Skills]`, and a skill whose name an earlier source took
+under `[Skill warnings]`.
 
 Quip ships one skill, `conversation-transfer`, which drives `quip session
 external list`, `quip session import --from` and `quip session export --to`
@@ -4011,6 +4293,67 @@ roots, it is searched only for chats whose captured environment has `HOME`.
 The key is written only while it is `false`. A build from before the built-in
 skills refuses a file that has it, so turn it back on, or remove it, before
 rolling back to one.
+
+Enter `/skill:name args` to send a skill's instructions yourself. The name
+runs to the first space, and the terminal drops trailing whitespace before
+expansion, so a newline after the name does not become part of it. The daemon
+looks the name up among the skills the chat's next turn would find, reads that
+skill's file again, and replaces the command with a skill block:
+
+```text
+<skill name="name" location="/path/where/discovery/found/SKILL.md">
+References are relative to /path/where/discovery/found.
+
+The file's text without its frontmatter
+</skill>
+
+args
+```
+
+The block names the file where discovery found it, before symlinks are
+resolved, and the arguments follow only when there are any. Bytes in the
+file's body that are not UTF-8 become U+FFFD; the model's
+`load_skill` still refuses such a body. A skill marked
+`disable-model-invocation: true` can be sent this way too. When no skill has
+the name, including while skills are off or the skill is listed in
+`disabled_skills`, the command reaches the prompt templates, so a template
+named `skill:name` still expands; otherwise the text is sent as typed. If the
+skill's file cannot be read, for example because it changed since discovery
+or is larger than the 2 MiB skill limit, the terminal shows
+`Skill "name" could not be loaded: <reason>`, and print mode and
+`session prompt` write that message to stderr. Then a template
+named `skill:name` expands in the command's place, and otherwise the command
+is sent as typed. For that second step the client asks the daemon to expand
+the command as a template only, with the optional `templates_only` field of
+the prompt expansion request; a daemon from before the field answers with the
+same error, and the command is sent as typed. Queued commands keep the
+expanded block if the file changes later, and editor history keeps the
+command as typed.
+
+The slash menu lists each skill the chat's inventory names as `skill:name`,
+after the built-in commands, the prompt templates, the extension commands and
+`mcp`. Each description starts with a source tag: `[p]` for a project skill
+and `[u]` for a user skill, including Codex, Claude, plugin, `additional_dirs`
+and built-in skills. A `[t]` tag, for a skill path given on the command line,
+waits for Quip to accept such paths. A name with whitespace, `/` or a control
+character is left out, because the command ends at the first space. The menu
+takes the list from the inventory read when a chat opens, after a settings
+save and after `/reload`.
+
+In the transcript a message that holds a skill block shows as a skill card,
+not the raw block: `[skill] name (ctrl+o to expand)` in the custom message
+colors, which Ctrl+O expands to the name in bold and the skill's text as
+Markdown. The arguments follow as an ordinary user message. A message over 256
+KiB is saved as a text blob with a 16 KiB preview, so its card shows the
+preview, arguments included, and the saved text's size on a line after it. A
+click toggles the card. An unnamed chat still goes by the message's text,
+block included, as its picker row shows it. The HTML export shows the same
+message as a collapsed `[skill]` card followed by the arguments, then any
+pasted text saved as a blob, and its tree names the entry `skill: name · user:
+args`. A message saved whole as a text blob shows as a card, and is named so
+in the tree, only when the page reads it back, up to its 4 MiB text limit; a
+larger one is an ordinary message in both. A JSONL export keeps the block's
+text as written.
 
 Each chat records the revision of its environment snapshot, starting at 1, and
 `quip session show` prints it once it changes. A chat runs in its directory
@@ -4151,8 +4494,7 @@ chat, whose environment stays in the daemon's memory, `/env` says so and
 `/env refresh` is refused with `Environment refresh is unavailable for
 ephemeral chats.` `/env` is a hidden built-in, like `/pause`: autocomplete
 does not offer it, and a prompt template or extension command named `env` is
-not available. Typing `/env ` does not offer `refresh` yet; that waits for the
-argument-completion hook that comes with `/mcp`. `.local/verification/env-refresh.py` creates a chat from one
+not available. Typing `/env ` offers `refresh`. `.local/verification/env-refresh.py` creates a chat from one
 environment, opens it from a terminal where a variable differs and checks
 `/env`, `/env refresh` and a `!` command before and after, with temporary
 directories and a loopback stub endpoint that no request reaches.
@@ -4383,8 +4725,34 @@ directories are searched last. Relative paths start at the chat's working
 directory.
 
 Use `/reload` to refresh slash completion after adding or removing templates.
-Ctrl+O shows the instruction and template paths in the startup header,
-including diagnostics for unreadable, malformed, or duplicate resources.
+Below the startup header, the terminal lists the chat's resources. `[Context]`
+names the instruction files in the order they are read, relative to the
+working directory when they are inside it. `[Skills]` names the skills the
+chat's next turn offers the model, `[Prompts]` the template commands, and
+`[Extensions]` the enabled extensions its turns may start, by their names in
+settings, each in sorted order. Extensions start only in root chats and only
+while the agent permissions are full, so a child chat, a chat under restricted
+permissions and a daemon without inference list none. Ctrl+O expands
+`[Context]` to one path per line, with `~` for the home directory, and groups
+the other sections under `project`, for the working directory's
+`.quip/prompts`, the legacy project directory's `prompts` and the project
+skill roots, and `user`, for everything else, with a Claude plugin's skills
+under `plugin:<name>` and each extension at its executable's path. A
+`prompt_paths` template is a `user` template even inside the project's prompt
+directories.
+
+Problems show without Ctrl+O. `[Skill warnings]` lists skills that could not
+be read, and `[Prompt conflicts]` templates that could not be read or whose
+name an earlier template took, with the copy that loaded marked `✓` and each
+skipped copy `✗`. Unreadable context files appear under `[Resource
+diagnostics]`, and so does an invalid `settings.toml`: the listing then
+leaves out the `prompt_paths` templates and the extensions, while a daemon
+with inference still lists the skills its turns use. Each list keeps at most
+64 prompt and context warnings together and 128 skill warnings, and ends with
+how many more it left out. If the listing would pass 6 MiB, which takes
+thousands of long or escaped paths, long messages are cut first, then
+warnings from the longest list, then the last skills' descriptions, then the
+last skills, and the warnings and skills left out are counted the same way.
 Missing default directories are skipped. A submitted or queued template
 keeps its expanded text if the file changes. Edits to project instructions
 take effect on the next execution. Discovery reads text files and never runs
@@ -4689,6 +5057,17 @@ test at a live installation's state directory. The
 projection behavior. Its committed fixtures can be consumed without installing
 the reference agent; recapturing them requires the pinned reference agent and
 Node versions recorded there.
+
+Terminal parity is checked against the installed reference agent, version
+1.8.0, in a real pseudo-terminal. A local script drives the reference agent
+and a Quip binary built from the checkout with the same keys at the same size,
+with fake model endpoints, fake MCP servers where a check needs them, and
+temporary HOME, state and config directories. It compares each screen's text
+and visible styles after named allowances, such as the logo or a settings
+path. The scripts and captures are not part of the repository: they are kept
+on the maintainer's machine under the ignored `.local/verification/`, so a
+checkout cannot rerun them, and [progress](progress.md) records what they
+showed.
 
 The terminal's theme reader follows the reference agent 1.8.0's theme code,
 recorded in `crates/quip-tui/tests/fixtures/reference-theme.json`. The

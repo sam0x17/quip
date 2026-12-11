@@ -56,6 +56,8 @@ pub const APPLY_CLASSES: &[(&str, ApplyClass)] = &[
     ("lightpanda", ApplyClass::Immediate),
     // The longest entry wins, so the rest of `[agents]` keeps its own class.
     ("agents.permissions", ApplyClass::Immediate),
+    // A project-trust read takes it from the file each time.
+    ("default_project_trust", ApplyClass::Immediate),
     ("agents", ApplyClass::NextUse),
     // The agent scheduler and every mail view read it at each decision, so
     // mail that arrives after a save follows the saved value.
@@ -138,6 +140,7 @@ pub fn changes(before: &Settings, after: &Settings) -> SettingsResult<Vec<Settin
         lightpanda_executable: _,
         lightpanda_idle_timeout_seconds: _,
         pirate_face_fallback: _,
+        default_project_trust: _,
     } = after;
     let before = settings_for_merge(before)?;
     let after = settings_for_merge(after)?;
@@ -428,6 +431,7 @@ lightpanda = false
 lightpanda_executable = "/bin/lightpanda"
 lightpanda_idle_timeout_seconds = 120
 pirate_face_fallback = false
+default_project_trust = "never"
 "#,
         ) + r#"
 [appearance]
@@ -500,6 +504,7 @@ command = "/bin/true"
         ("external_editor", ApplyClass::Client),
         ("appearance", ApplyClass::Client),
         ("lightpanda", ApplyClass::Immediate),
+        ("default_project_trust", ApplyClass::Immediate),
         ("agents", ApplyClass::NextUse),
         ("mcp", ApplyClass::NextUse),
         ("extensions", ApplyClass::NextUse),

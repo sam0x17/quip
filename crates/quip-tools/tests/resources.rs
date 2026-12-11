@@ -1,7 +1,7 @@
 #![cfg(feature = "native")]
 
-use quip_tools::resources::{MAX_SYSTEM_FILE_BYTES, ProjectResources};
-use quip_types::compat;
+use quip_tools::resources::{MAX_SYSTEM_FILE_BYTES, OmittedDiagnostics, ProjectResources};
+use quip_types::{DiagnosticSeverity, ResourceDiagnostic, ResourceScope, compat};
 use std::{
     fs,
     os::unix::fs::symlink,
@@ -166,6 +166,75 @@ fn project_templates_precede_global_templates_and_cli_paths_fill_missing_names()
             .count(),
         4
     );
+    // Each skipped copy is a structured collision naming the copy that loaded.
+    let collisions: Vec<_> = inventory
+        .prompt_diagnostics
+        .iter()
+        .filter_map(|diagnostic| diagnostic.collision.as_ref())
+        .collect();
+    assert_eq!(collisions.len(), 4);
+    for collision in collisions {
+        assert_eq!(collision.name, "review");
+        assert_eq!(collision.winner_path, winner.to_str().unwrap());
+    }
+    let review = inventory
+        .prompt_diagnostics
+        .iter()
+        .find(|diagnostic| diagnostic.collision.is_some())
+        .unwrap();
+    assert_eq!(review.message, "name \"/review\" collision");
+    assert_eq!(review.severity, DiagnosticSeverity::Warning);
+    assert_eq!(
+        review.path.as_deref(),
+        Some(
+            f.project
+                .join(compat::PROJECT_DIR)
+                .join("prompts")
+                .join("review.md")
+                .to_str()
+                .unwrap()
+        )
+    );
+    assert!(inventory.context_diagnostics.is_empty());
+    let scope = |name: &str| {
+        inventory
+            .templates
+            .iter()
+            .find(|template| template.name == name)
+            .unwrap()
+            .scope
+    };
+    for (name, expected) in [
+        ("review", ResourceScope::Project),
+        ("link", ResourceScope::Project),
+        ("global", ResourceScope::User),
+        (".named", ResourceScope::User),
+        ("one file", ResourceScope::User),
+    ] {
+        assert_eq!(scope(name), Some(expected), "{name}");
+    }
+}
+
+#[test]
+fn a_prompt_path_inside_the_project_prompts_is_a_user_template() {
+    // Discovery skips dotfiles in .quip/prompts, so this template comes
+    // only from the global prompt_paths.
+    let f = Fixture::new();
+    let hidden = put(f.project.join(".quip/prompts/.hidden.md"), "hidden body");
+    put(f.project.join(".quip/prompts/shown.md"), "shown body");
+    let inventory = f.load(&f.project, &[hidden]).manifest();
+    let scopes: Vec<_> = inventory
+        .templates
+        .iter()
+        .map(|template| (template.name.as_str(), template.scope))
+        .collect();
+    assert_eq!(
+        scopes,
+        [
+            (".hidden", Some(ResourceScope::User)),
+            ("shown", Some(ResourceScope::Project)),
+        ]
+    );
 }
 
 #[test]
@@ -234,6 +303,43 @@ fn bad_resources_report_paths_and_leave_other_templates_usable() {
     for fragment in ["bad.md", "large.md", "missing prompts", "AGENTS.md"] {
         assert!(inventory.diagnostics.iter().any(|d| d.contains(fragment)));
     }
+    // The same warnings, split by origin, with their paths apart.
+    let paths = |list: &[ResourceDiagnostic]| -> Vec<String> {
+        list.iter()
+            .map(|diagnostic| {
+                assert_eq!(diagnostic.severity, DiagnosticSeverity::Warning);
+                assert!(diagnostic.collision.is_none());
+                let path = diagnostic.path.clone().unwrap();
+                assert!(!diagnostic.message.contains(&path));
+                path
+            })
+            .collect()
+    };
+    let mut prompts = paths(&inventory.prompt_diagnostics);
+    prompts.sort();
+    assert_eq!(
+        prompts,
+        [
+            f.project.join(".quip/prompts/bad.md"),
+            f.project.join(".quip/prompts/large.md"),
+            f.project.join("missing prompts"),
+        ]
+        .map(|path| path.to_string_lossy().into_owned())
+    );
+    // A case-insensitive file system reads the file again as AGENTS.MD.
+    let context = paths(&inventory.context_diagnostics);
+    assert!(!context.is_empty());
+    for path in &context {
+        assert!(
+            path.eq_ignore_ascii_case(&f.project.join("AGENTS.md").to_string_lossy()),
+            "{path}"
+        );
+    }
+    assert_eq!(inventory.diagnostics.len(), prompts.len() + context.len());
+    assert_eq!(
+        resources.omitted_diagnostics(),
+        OmittedDiagnostics::default()
+    );
     assert!(
         !inventory
             .diagnostics
@@ -433,7 +539,7 @@ fn home_as_the_working_directory_reads_its_quip_files_once_as_global_files() {
     fs::create_dir_all(&agent).unwrap();
     let system = put(config.join("SYSTEM.md"), "home system");
     let append = put(config.join("APPEND_SYSTEM.md"), "home append");
-    // The project's `APPEND_SYSTEM.md` in the compatible project directory is the
+    // The project's `APPEND_SYSTEM.md` in the legacy project directory is the
     // project file, apart from the agent directory.
     let project_append = put(
         home.join(compat::PROJECT_DIR).join("APPEND_SYSTEM.md"),
@@ -451,7 +557,7 @@ fn home_as_the_working_directory_reads_its_quip_files_once_as_global_files() {
     assert!(!prompt.contains("home append\n"));
     assert!(resources.manifest().diagnostics.is_empty());
 
-    // The same holds when the agent directory is the compatible project directory.
+    // The same holds when the agent directory is the legacy project directory.
     let resources =
         ProjectResources::load(&home, &config, Some(&home.join(compat::PROJECT_DIR)), &[]).unwrap();
     assert_eq!(resources.append_prompt(), Some("home append"));
@@ -459,5 +565,31 @@ fn home_as_the_working_directory_reads_its_quip_files_once_as_global_files() {
     assert_eq!(
         listed(&resources),
         [&system, &append].map(|path| text(path))
+    );
+}
+
+#[test]
+fn prompt_and_context_warnings_share_one_limit_and_count_the_rest() {
+    let f = Fixture::new();
+    // Context files are read first, so their warnings come first.
+    put(f.config.join("AGENTS.override.md"), "invalid\0context");
+    put(f.project.join("AGENTS.override.md"), "invalid\0context");
+    for index in 0..70 {
+        put(
+            f.project.join(format!(".quip/prompts/bad-{index:02}.md")),
+            "---\ndescription: [}}\n---\nbody",
+        );
+    }
+    let resources = f.load(&f.project, &[]);
+    let inventory = resources.manifest();
+    assert_eq!(inventory.context_diagnostics.len(), 2);
+    assert_eq!(inventory.prompt_diagnostics.len(), 62);
+    assert_eq!(inventory.diagnostics.len(), 64);
+    assert_eq!(
+        resources.omitted_diagnostics(),
+        OmittedDiagnostics {
+            prompt: 8,
+            context: 0
+        }
     );
 }

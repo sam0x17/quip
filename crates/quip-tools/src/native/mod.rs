@@ -4,6 +4,7 @@ pub mod extension;
 mod files;
 mod gate;
 mod git;
+pub mod launch_check;
 #[cfg(feature = "mcp")]
 pub mod mcp;
 pub mod process;

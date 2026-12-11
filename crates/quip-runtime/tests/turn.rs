@@ -125,6 +125,7 @@ async fn a_template_candidate_is_expanded_and_frozen_with_the_branch_revision() 
                 RunId::new(),
                 UserPrompt::from("/pause now"),
                 turn::template_candidate,
+                |_| {},
             )
             .await
             .unwrap(),
@@ -133,7 +134,7 @@ async fn a_template_candidate_is_expanded_and_frozen_with_the_branch_revision() 
     .await;
     assert!(matches!(
         &seen[..],
-        [ClientAction::GetBranch { branch_id }, ClientAction::ExpandPromptTemplate { session_id, input }]
+        [ClientAction::GetBranch { branch_id }, ClientAction::ExpandPromptTemplate { session_id, input, templates_only: false }]
             if *branch_id == chat.active_branch && *session_id == chat.id && input == "/pause now"
     ));
     let turn = turn.unwrap();
@@ -155,6 +156,7 @@ async fn a_narrower_template_check_sends_the_prompt_as_written() {
                 RunId::new(),
                 UserPrompt::from("/pause now"),
                 |input| turn::template_candidate(input).filter(|name| *name != "pause"),
+                |_| {},
             )
             .await
             .unwrap(),
@@ -166,6 +168,73 @@ async fn a_narrower_template_check_sends_the_prompt_as_written() {
     let (revision, message) = begun(&turn);
     assert_eq!(revision, 3);
     assert_eq!(only_text(message), "/pause now");
+}
+
+/// A `/skill:` command whose skill cannot be read is reported, then expanded
+/// as a template only; a daemon from before `templates_only` answers the
+/// same error, and the command is sent as typed.
+#[tokio::test]
+async fn an_unreadable_skill_is_reported_and_then_tried_as_a_template_only() {
+    let chat = session(Path::new("/"), 1);
+    let unreadable = || {
+        Err(ProtocolError::new(
+            ErrorCode::InvalidRequest,
+            skill_block::skill_load_error("fix", "the file changed"),
+        ))
+    };
+    for (expansion, sent) in [
+        (
+            Ok(ServerResult::ExpandedPrompt(Some("Template text.".into()))),
+            "Template text.",
+        ),
+        (unreadable(), "/skill:fix now"),
+    ] {
+        let replies = vec![
+            Ok(ServerResult::Branch(branch(&chat, 2))),
+            unreadable(),
+            expansion,
+        ];
+        let mut reported = Vec::new();
+        let mut turn = None;
+        let seen = scripted(replies, async |client| {
+            turn = Some(
+                turn::prepare_turn(
+                    client,
+                    &chat,
+                    RunId::new(),
+                    UserPrompt::from("/skill:fix now"),
+                    turn::template_candidate,
+                    |message| reported.push(message.to_owned()),
+                )
+                .await
+                .unwrap(),
+            );
+        })
+        .await;
+        assert!(
+            matches!(
+                &seen[..],
+                [
+                    ClientAction::GetBranch { .. },
+                    ClientAction::ExpandPromptTemplate {
+                        templates_only: false,
+                        ..
+                    },
+                    ClientAction::ExpandPromptTemplate {
+                        templates_only: true,
+                        ..
+                    },
+                ]
+            ),
+            "{seen:?}"
+        );
+        assert_eq!(
+            reported,
+            [skill_block::skill_load_error("fix", "the file changed")]
+        );
+        let turn = turn.unwrap();
+        assert_eq!(only_text(begun(&turn).1), sent);
+    }
 }
 
 #[tokio::test]
@@ -183,6 +252,7 @@ async fn an_empty_expansion_or_a_foreign_branch_refuses_the_turn() {
             RunId::new(),
             "/review".into(),
             turn::template_candidate,
+            |_| {},
         )
         .await
         .err();
@@ -200,6 +270,7 @@ async fn an_empty_expansion_or_a_foreign_branch_refuses_the_turn() {
             RunId::new(),
             "hello".into(),
             turn::template_candidate,
+            |_| {},
         )
         .await
         .err();

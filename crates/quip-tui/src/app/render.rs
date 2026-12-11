@@ -11,7 +11,7 @@ use crate::{
     palette::{editor_border, logo, role},
     transcript::{Live, safe_text, wrap_preview},
 };
-use quip_types::{QueuedInputKind, ResourceInventory, RunState, SessionShellActivity, TurnPhase};
+use quip_types::{QueuedInputKind, RunState, SessionShellActivity, TurnPhase};
 use ratatui::{
     Frame,
     layout::Rect,
@@ -402,6 +402,29 @@ impl App {
             ));
             dock.push(Line::raw(""));
         }
+        // The reference agent's `/mcp` manager and selector replace the editor
+        // and keep the loader above.
+        if let Some(manager) = self.mcp_rows(width, height, dock.len()) {
+            dock.extend(manager);
+            dock.extend(self.footer(width));
+            return Surface {
+                document,
+                prompts,
+                dock,
+                cursor: None,
+            };
+        }
+        // So does the reference agent's reload box.
+        if let Some(rows) = self.reload_rows(width) {
+            dock.extend(rows);
+            dock.extend(self.footer(width));
+            return Surface {
+                document,
+                prompts,
+                dock,
+                cursor: None,
+            };
+        }
         dock.push(rule(width, self.border_style()));
         let editor_row = dock.len() as u16;
         dock.extend(
@@ -435,11 +458,9 @@ impl App {
             width,
             self.tools,
             self.logo_frame,
-            &self.resources,
-            &self.extension_issues,
             self.preferences.quiet_startup,
         );
-        lines.extend(self.quiet_diagnostics(width));
+        lines.extend_from_slice(self.loaded_resources(width));
         let offset = lines.len();
         // The calls of a live run that have not settled are drawn on every
         // frame, where they go among the cached rows (design 3.6).
@@ -592,6 +613,7 @@ impl App {
             && self.tree.is_none()
             && self.rename_dialog.is_none()
             && self.import_prompt.is_none()
+            && !self.mcp.is_open()
             && self.directory_prompt.is_none()
             && width >= 7
             && first_visible < limit
@@ -615,14 +637,7 @@ impl App {
         // the terminal's scrollback, could change it.
         if !self.logo_visible && self.logo_frame != 0 && top_on_screen {
             self.logo_frame = 0;
-            let rows = header(
-                width,
-                self.tools,
-                0,
-                &self.resources,
-                &self.extension_issues,
-                self.preferences.quiet_startup,
-            );
+            let rows = header(width, self.tools, 0, self.preferences.quiet_startup);
             for (line, row) in surface.document.iter_mut().zip(rows) {
                 *line = row;
             }
@@ -836,18 +851,33 @@ impl App {
         (!call_id.is_empty()).then(|| call_id.clone())
     }
 
-    /// The streaming reply, and its prompt mark: like the upstream streaming
-    /// assistant message, a reply without tool calls marks its first row.
+    /// The tool calls of the reply streaming below the transcript, or `None`
+    /// when no reply streams. A notice that arrives meanwhile follows it.
+    pub(super) fn streaming_reply(&self) -> Option<usize> {
+        self.preview
+            .as_ref()
+            .filter(|preview| preview.phase == TurnPhase::Generating)
+            .map(|preview| preview.tools.len())
+    }
+
+    /// The streaming reply, and its prompt mark: like the upstream
+    /// streaming assistant message, a reply without tool calls marks its first row.
     /// Its calls are drawn as the transcript draws calls that have not
     /// settled: live rows, or pending boxes. Also returns the ID of
-    /// each call drawn, with the first of its rows.
+    /// each call drawn, with the first of its rows. The notices that arrived
+    /// while it streamed follow its text and the tool calls it showed then,
+    /// also once it stopped until it is saved.
     fn preview_rows(
         &self,
         width: u16,
         live: &Live<'_>,
     ) -> (Vec<Line<'static>>, Option<usize>, Vec<(String, usize)>) {
         let Some(preview) = &self.preview else {
-            return (Vec::new(), None, Vec::new());
+            return (
+                self.transcript.streaming_notice_rows(width, ..),
+                None,
+                Vec::new(),
+            );
         };
         let mut lines = Vec::new();
         let mut calls = Vec::new();
@@ -877,6 +907,7 @@ impl App {
                 calls.push((tool.call_id.clone(), usize::from(spaced)));
                 lines.extend(rows);
             }
+            lines.extend(self.transcript.streaming_notice_rows(width, ..));
             return (lines, None, calls);
         }
         if preview.truncated {
@@ -894,7 +925,12 @@ impl App {
         ));
         let mark = (preview.tools.is_empty() && lines.len() > first).then_some(first);
         let mut spaced = !lines.is_empty() || !self.transcript.ends_with_row();
-        for tool in &preview.tools {
+        for (call, tool) in preview.tools.iter().enumerate() {
+            let notices = self.transcript.streaming_notice_rows(width, call..=call);
+            if !notices.is_empty() {
+                lines.extend(notices);
+                spaced = true;
+            }
             let (rows, row) = self.transcript.tool_preview_rows(
                 &tool.name,
                 &tool.arguments,
@@ -907,6 +943,10 @@ impl App {
             lines.extend(rows);
             spaced = !row;
         }
+        lines.extend(
+            self.transcript
+                .streaming_notice_rows(width, preview.tools.len()..),
+        );
         (lines, mark, calls)
     }
 
@@ -1356,16 +1396,14 @@ fn rule(width: u16, style: Style) -> Line<'static> {
     Line::styled("─".repeat(usize::from(width)), style)
 }
 
-/// The startup header. The upstream `quietStartup` trims it: `header` keeps the
-/// logo, version and key hints but lists no loaded resources, and `true`
-/// draws none. A quiet startup's diagnostics follow the header
-/// (`App::quiet_diagnostics`).
+/// The reference agent's startup header: the version, key hints and intro. The
+/// listing of the chat's resources follows it. The upstream `quietStartup`
+/// trims it: `header` keeps the logo, version and key hints, and `true` draws
+/// no header at all. Either way the listing then shows only its diagnostics.
 fn header(
     width: u16,
     expanded: bool,
     frame: usize,
-    resources: &ResourceInventory,
-    extension_issues: &[String],
     quiet: quip_types::QuietStartup,
 ) -> Vec<Line<'static>> {
     if quiet == quip_types::QuietStartup::On {
@@ -1437,57 +1475,6 @@ fn header(
             Span::raw(" "),
             Span::styled(onboarding, role("dim")),
         ]));
-    }
-    if expanded && quiet == quip_types::QuietStartup::Off {
-        // Upstream draws its warning headings, such as "[Extension issues]", in the
-        // warning color.
-        for (label, entries, style, heading) in [
-            (
-                "[Context]",
-                resources
-                    .instructions
-                    .iter()
-                    .map(String::as_str)
-                    .collect::<Vec<_>>(),
-                role("muted"),
-                role("accent"),
-            ),
-            (
-                "[Prompts]",
-                resources
-                    .templates
-                    .iter()
-                    .map(|t| t.path.as_str())
-                    .collect(),
-                role("muted"),
-                role("accent"),
-            ),
-            (
-                "[Resource diagnostics]",
-                resources.diagnostics.iter().map(String::as_str).collect(),
-                role("warning"),
-                role("warning"),
-            ),
-            (
-                "[Extension issues]",
-                extension_issues.iter().map(String::as_str).collect(),
-                role("warning"),
-                role("warning"),
-            ),
-        ] {
-            if entries.is_empty() {
-                continue;
-            }
-            lines.push(Line::raw(""));
-            lines.push(Line::styled(label, heading));
-            for entry in entries {
-                lines.extend(
-                    wrap_preview(entry, width.saturating_sub(1))
-                        .into_iter()
-                        .map(|line| pad_line(line, style)),
-                );
-            }
-        }
     }
     lines.push(Line::raw(""));
     add_header_logo(&mut lines, width, expanded, frame);
@@ -1638,47 +1625,17 @@ fn prompt_tokens(usage: &quip_types::TokenUsage) -> u64 {
 #[cfg(test)]
 mod header_tests {
     use super::*;
-    use quip_types::QuietStartup;
+    use quip_types::{QuietStartup, ResourceInventory};
 
-    #[test]
-    fn expanded_header_lists_extension_issues() {
-        let issues = ["Extension broken: extension could not start: NotFound".to_owned()];
-        let rows = |expanded| -> Vec<String> {
-            header(
-                100,
-                expanded,
-                0,
-                &ResourceInventory::default(),
-                &issues,
-                QuietStartup::Off,
-            )
-            .iter()
-            .map(|line| line.to_string().trim().to_owned())
-            .collect()
-        };
-        let expanded = rows(true);
-        let label = expanded
-            .iter()
-            .position(|row| row == "[Extension issues]")
-            .expect("extension issues section");
-        assert_eq!(expanded[label + 1], issues[0]);
-        let lines = header(
-            100,
-            true,
-            0,
-            &ResourceInventory::default(),
-            &issues,
-            QuietStartup::Off,
-        );
-        assert_eq!(lines[label].style, role("warning"));
-        assert!(!rows(false).iter().any(|row| row.contains("Extension")));
-    }
-
-    fn quiet_rows(quiet: QuietStartup, expanded: bool, issues: &[String]) -> Vec<String> {
-        header(100, expanded, 0, &resources(), issues, quiet)
+    fn rows(lines: &[Line<'_>]) -> Vec<String> {
+        lines
             .iter()
             .map(|line| line.to_string().trim_end().to_owned())
             .collect()
+    }
+
+    fn quiet_rows(quiet: QuietStartup, expanded: bool) -> Vec<String> {
+        rows(&header(100, expanded, 0, quiet))
     }
 
     fn resources() -> ResourceInventory {
@@ -1689,32 +1646,23 @@ mod header_tests {
                 description: "Review".into(),
                 argument_hint: None,
                 path: "/project/.quip/prompts/review.md".into(),
+                scope: None,
             }],
             diagnostics: vec!["Context file is too large".into()],
+            ..Default::default()
         }
     }
 
     #[test]
     fn quiet_startup_trims_the_header_or_drops_it() {
-        let issues = ["Extension broken: extension could not start".to_owned()];
-        let off = quiet_rows(QuietStartup::Off, false, &issues);
+        let off = quiet_rows(QuietStartup::Off, false);
         assert!(off.iter().any(|row| {
             row.ends_with(" Press ctrl+o to show full startup help and loaded resources.")
         }));
-        let expanded = quiet_rows(QuietStartup::Off, true, &issues);
-        for label in [
-            "[Context]",
-            "[Prompts]",
-            "[Resource diagnostics]",
-            "[Extension issues]",
-        ] {
-            assert!(expanded.iter().any(|row| row == label), "{label}");
-        }
 
-        // `header`: the logo, version and hints stay; the onboarding line
-        // drops " and loaded resources", and the header lists nothing, even
-        // with Ctrl+O. The diagnostics follow it.
-        let trimmed = quiet_rows(QuietStartup::Header, false, &issues);
+        // `header`: the logo, version and hints stay, and the onboarding line
+        // drops " and loaded resources".
+        let trimmed = quiet_rows(QuietStartup::Header, false);
         let version = format!("v{}", env!("CARGO_PKG_VERSION"));
         assert!(trimmed.iter().any(|row| row.ends_with(&version)));
         assert!(trimmed.iter().any(|row| row.ends_with("ctrl+o more")));
@@ -1725,53 +1673,61 @@ mod header_tests {
         );
         assert!(!trimmed.iter().any(|row| row.contains("loaded resources")));
         assert_eq!(trimmed.len(), off.len());
-        let expanded = quiet_rows(QuietStartup::Header, true, &issues);
+        let expanded = quiet_rows(QuietStartup::Header, true);
         assert!(
             expanded
                 .iter()
                 .any(|row| row.ends_with(" ctrl+z to suspend"))
         );
-        assert!(!expanded.iter().any(|row| row.starts_with('[')));
-        assert!(!expanded.iter().any(|row| row.contains("AGENTS.md")));
         assert_eq!(expanded.last().map(String::as_str), Some(""));
 
         // `true`: no header at all.
-        assert!(quiet_rows(QuietStartup::On, false, &issues).is_empty());
-        assert!(quiet_rows(QuietStartup::On, true, &issues).is_empty());
+        assert!(quiet_rows(QuietStartup::On, false).is_empty());
+        assert!(quiet_rows(QuietStartup::On, true).is_empty());
     }
 
     #[test]
-    fn a_quiet_startup_shows_its_diagnostics_below_the_header_without_ctrl_o() {
+    fn a_quiet_startup_lists_only_the_diagnostics_below_the_header_without_ctrl_o() {
         let mut app = crate::app::tests::attached();
         app.status.clear();
         app.resources = resources();
         app.extension_issues = vec!["Extension broken: extension could not start".into()];
-        let diagnostics = [
-            "[Resource diagnostics]",
-            " Context file is too large",
-            "",
+        // A full startup lists the resources too, below the header.
+        app.tools = true;
+        let header_rows = quiet_rows(QuietStartup::Off, true);
+        let (document, _) = app.document(100);
+        let listed = rows(&document[header_rows.len()..]);
+        for label in [
+            "[Context]",
+            "[Prompts]",
             "[Extension issues]",
-            " Extension broken: extension could not start",
+            "[Resource diagnostics]",
+        ] {
+            assert!(listed.iter().any(|row| row == label), "{label} {listed:?}");
+        }
+        let diagnostics = [
+            "[Extension issues]",
+            "  Extension broken: extension could not start",
+            "",
+            "[Resource diagnostics]",
+            "  Context file is too large",
             "",
         ];
         for quiet in [QuietStartup::Header, QuietStartup::On] {
             app.preferences.quiet_startup = quiet;
             for expanded in [false, true] {
                 app.tools = expanded;
-                let header = quiet_rows(quiet, expanded, &app.extension_issues);
+                let header_rows = quiet_rows(quiet, expanded);
                 let (document, _) = app.document(100);
-                let rows: Vec<String> = document
-                    .iter()
-                    .map(|line| line.to_string().trim_end().to_owned())
-                    .collect();
-                assert_eq!(rows[..header.len()], header[..], "{quiet:?}");
-                assert_eq!(rows[header.len()..], diagnostics, "{quiet:?} {expanded}");
-                let heading = &document[header.len()];
-                assert_eq!(heading.style, role("warning"));
+                let shown = rows(&document);
+                assert_eq!(shown[..header_rows.len()], header_rows[..], "{quiet:?}");
+                assert_eq!(
+                    shown[header_rows.len()..],
+                    diagnostics,
+                    "{quiet:?} {expanded}"
+                );
             }
         }
-        app.preferences.quiet_startup = QuietStartup::Off;
-        assert!(app.quiet_diagnostics(100).is_empty());
     }
 
     #[test]

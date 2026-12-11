@@ -22,7 +22,6 @@ pub(super) struct Suggestion {
 
 pub(super) struct Search {
     pub prefix: String,
-    pub column: usize,
     pub forced: bool,
     pub insert_single: bool,
     pub items: Vec<Suggestion>,
@@ -47,7 +46,6 @@ impl Search {
         });
         Self {
             prefix: prefix.to_owned(),
-            column: 0,
             forced,
             insert_single: explicit_tab,
             items: Vec::new(),

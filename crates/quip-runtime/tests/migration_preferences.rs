@@ -90,7 +90,7 @@ fn reviewed_preferences_overlay_supported_fields_and_preserve_source_and_quip_ov
     "#;
     let source = source(root.path(), document);
     fs::create_dir_all(source.runtime.join(AGENT_DIR)).unwrap();
-    let agent = br#"{"externalEditor":"private editor","theme":"private theme","extensions":["private command"]}"#;
+    let agent = br#"{"externalEditor":"private editor","theme":"private theme","extensions":["private command"],"defaultProjectTrust":"always"}"#;
     fs::write(source.runtime.join(AGENT_DIR).join("settings.json"), agent).unwrap();
     let inventory = source.inventory(InventoryLimits::default()).unwrap();
     let preferences = source.review_preferences(inventory).unwrap();
@@ -130,6 +130,13 @@ fn reviewed_preferences_overlay_supported_fields_and_preserve_source_and_quip_ov
     assert!(report.contains("launcher.skills.future_skill"));
     assert!(report.contains("agent.theme"));
     assert!(report.contains("agent.extensions"));
+    // The imported project trust fallback is reported, never applied:
+    // Quip's decisions pin reviewed resources, which folder booleans cannot.
+    assert!(report.contains(".defaultProjectTrust"));
+    assert_eq!(
+        quip.default_project_trust,
+        quip_types::DefaultProjectTrust::Ask
+    );
     assert!(!report.contains("private "));
     assert_eq!(
         fs::read(source.config.join("settings.toml")).unwrap(),

@@ -75,6 +75,8 @@ enum MainRow {
     SkillDiscovery,
     CodexSkills,
     ClaudeSkills,
+    UserSkills,
+    ProjectSkills,
     SkillDirectories,
     Context,
     Thinking,
@@ -90,7 +92,7 @@ enum MainRow {
     Close,
 }
 
-const MAIN_ROWS: [MainRow; 22] = [
+const MAIN_ROWS: [MainRow; 24] = [
     MainRow::Model,
     MainRow::Instances,
     MainRow::IdleUnload,
@@ -100,6 +102,8 @@ const MAIN_ROWS: [MainRow; 22] = [
     MainRow::SkillDiscovery,
     MainRow::CodexSkills,
     MainRow::ClaudeSkills,
+    MainRow::UserSkills,
+    MainRow::ProjectSkills,
     MainRow::SkillDirectories,
     MainRow::Context,
     MainRow::Thinking,
@@ -569,6 +573,8 @@ impl Modal {
                     MainRow::SkillDiscovery => Some(&mut self.draft.skills_enabled),
                     MainRow::CodexSkills => Some(&mut self.draft.codex_skills),
                     MainRow::ClaudeSkills => Some(&mut self.draft.claude_skills),
+                    MainRow::UserSkills => Some(&mut self.draft.user_skills),
+                    MainRow::ProjectSkills => Some(&mut self.draft.project_skills),
                     MainRow::ResumeGoals => Some(&mut self.draft.goals.resume_after_restart),
                     MainRow::AutoUpdate => Some(&mut self.draft.auto_update),
                     _ => None,
@@ -628,6 +634,8 @@ impl Modal {
                 MainRow::SkillDiscovery
                 | MainRow::CodexSkills
                 | MainRow::ClaudeSkills
+                | MainRow::UserSkills
+                | MainRow::ProjectSkills
                 | MainRow::ResumeGoals
                 | MainRow::AutoUpdate => unreachable!(),
             },
@@ -985,6 +993,8 @@ impl Modal {
             MainRow::SkillDiscovery => checkbox("Skill discovery", self.draft.skills_enabled),
             MainRow::CodexSkills => checkbox("Codex skills", self.draft.codex_skills),
             MainRow::ClaudeSkills => checkbox("Claude skills", self.draft.claude_skills),
+            MainRow::UserSkills => checkbox("User skills", self.draft.user_skills),
+            MainRow::ProjectSkills => checkbox("Project skills", self.draft.project_skills),
             MainRow::SkillDirectories => format!(
                 "Additional skill directories: {}",
                 self.draft.additional_skill_dirs.len()
@@ -1733,6 +1743,8 @@ mod tests {
                 skills_enabled: true,
                 codex_skills: true,
                 claude_skills: true,
+                user_skills: true,
+                project_skills: true,
                 ..Draft::default()
             },
             max_instances: None,
@@ -1792,6 +1804,20 @@ mod tests {
         assert_eq!(text[5], "");
         assert!(text[6].contains("Separate model instances"));
         assert!(text.iter().any(|row| row.contains("[✔]  Codex skills")));
+        let skills: Vec<_> = text
+            .iter()
+            .filter(|row| row.contains(" skills"))
+            .map(|row| row.trim_start_matches([' ', '▸']).trim_end())
+            .collect();
+        assert_eq!(
+            skills,
+            [
+                "[✔]  Codex skills",
+                "[✔]  Claude skills",
+                "[✔]  User skills",
+                "[✔]  Project skills",
+            ]
+        );
         select_row(&mut modal, MainRow::Model);
         assert_eq!(modal.model_options().len(), 3);
         modal.key(key(KeyCode::Enter));
@@ -1879,6 +1905,16 @@ mod tests {
         modal.key(key(KeyCode::Esc));
         select_row(&mut modal, MainRow::CodexSkills);
         assert!(!modal.draft.codex_skills);
+        select_row(&mut modal, MainRow::UserSkills);
+        assert!(!modal.draft.user_skills);
+        assert_eq!(option(&modal, MainRow::UserSkills), "[ ]  User skills");
+        select_row(&mut modal, MainRow::ProjectSkills);
+        assert!(!modal.draft.project_skills);
+        assert_eq!(
+            option(&modal, MainRow::ProjectSkills),
+            "[ ]  Project skills"
+        );
+        assert!(modal.draft.claude_skills && modal.draft.skills_enabled);
         assert!(host.session.saved.lock().unwrap().is_empty());
         assert_eq!(modal.key(key(KeyCode::Esc)), Effect::Close);
     }

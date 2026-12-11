@@ -3,13 +3,24 @@
 
 mod paths;
 
-use crate::editor::{EditError, Editor};
-use ratatui::{
-    style::Style,
-    text::{Line, Span},
+use super::{
+    App,
+    dialog::{Columns, ListView, SelectItem},
 };
-use unicode_segmentation::UnicodeSegmentation;
-use unicode_width::UnicodeWidthStr;
+use crate::editor::{EditError, Editor};
+use ratatui::{style::Style, text::Line};
+use std::sync::LazyLock;
+
+/// The reference agent's `getArgumentCompletions`: the suggestions for the text
+/// after `/<command> `, or `None` for no menu. An item's value replaces the
+/// whole argument text.
+pub(super) type ArgumentSource = fn(&App, &str) -> Option<Vec<SelectItem>>;
+
+/// Commands that complete their arguments, one row each.
+pub(super) const ARGUMENT_SOURCES: &[(&str, ArgumentSource)] = &[
+    ("mcp", App::mcp_arguments),
+    ("env", App::environment_arguments),
+];
 
 pub(super) const COMMANDS: &[(&str, &str)] = &[
     ("settings", "Open settings menu"),
@@ -83,15 +94,24 @@ pub(super) const COMMANDS: &[(&str, &str)] = &[
     ),
 ];
 
+/// Commands of the reference agent's built-in extensions, which its menu lists
+/// after the extension commands from files, without a source tag.
+pub(super) const EXTENSION_BUILTINS: &[(&str, &str)] = &[(
+    "mcp",
+    "Manage MCP servers: sign in, reconnect, enable or disable, and change exposure",
+)];
+
 pub(crate) fn is_builtin(name: &str) -> bool {
-    COMMANDS.iter().any(|(command, _)| *command == name)
+    COMMANDS
+        .iter()
+        .chain(EXTENSION_BUILTINS)
+        .any(|(command, _)| *command == name)
         || matches!(name, "help" | "pause" | "run-resume" | "older" | "latest")
         // Hidden too: a rarely needed recovery command that the recovery
         // messages name instead of the menu.
         || name == "env"
 }
 
-#[derive(Default)]
 pub(super) struct Menu {
     start: usize,
     matches: Vec<usize>,
@@ -100,7 +120,116 @@ pub(super) struct Menu {
     pub(super) max_visible: super::preferences::MaxVisible,
     templates: Vec<(String, String)>,
     extensions: Vec<(String, String)>,
+    /// `skill:<name>` commands, which the reference agent lists last.
+    skills: Vec<(String, String)>,
     paths: Option<paths::Search>,
+    arguments: Option<ArgumentMenu>,
+    /// [`ARGUMENT_SOURCES`], which tests replace.
+    sources: &'static [(&'static str, ArgumentSource)],
+}
+
+impl Default for Menu {
+    fn default() -> Self {
+        Self {
+            start: 0,
+            matches: Vec::new(),
+            selected: 0,
+            max_visible: Default::default(),
+            templates: Vec::new(),
+            extensions: Vec::new(),
+            skills: Vec::new(),
+            paths: None,
+            arguments: None,
+            sources: ARGUMENT_SOURCES,
+        }
+    }
+}
+
+/// Suggestions for the argument text `prefix`, which starts at `Menu::start`.
+struct ArgumentMenu {
+    prefix: String,
+    items: Vec<SelectItem>,
+}
+
+/// A slash command and the argument text before the cursor, found as the
+/// reference TUI finds them: on the draft's first line, split at the first
+/// space after `/<command>`.
+pub(super) struct Arguments<'a> {
+    /// Byte offset of the argument text in the text before the cursor.
+    pub(super) start: usize,
+    pub(super) command: &'a str,
+    pub(super) text: &'a str,
+}
+
+impl<'a> Arguments<'a> {
+    pub(super) fn find(before_cursor: &'a str) -> Option<Self> {
+        if before_cursor.contains('\n') {
+            return None;
+        }
+        let (command, text) = before_cursor
+            .trim_start()
+            .strip_prefix('/')?
+            .split_once(' ')?;
+        // The reference agent completes an `@` mention before a command's
+        // arguments.
+        if paths::prefix(before_cursor, false).is_some() {
+            return None;
+        }
+        Some(Self {
+            start: before_cursor.len() - text.len(),
+            command,
+            text,
+        })
+    }
+}
+
+/// Characters after which the reference TUI's editor opens a closed menu in a
+/// slash command: ASCII letters and digits, `.`, `-`, `_`, and CJK letters.
+/// Spaces and other punctuation only update a menu that is already open.
+pub(super) fn triggers_arguments(ch: char) -> bool {
+    static CJK: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(
+            r"[\p{scx:Han}\p{scx:Hiragana}\p{scx:Katakana}\p{scx:Hangul}\p{scx:Bopomofo}]",
+        )
+        .expect("static CJK expression")
+    });
+    ch.is_ascii_alphanumeric()
+        || matches!(ch, '.' | '-' | '_')
+        || (!ch.is_ascii() && CJK.is_match(ch.encode_utf8(&mut [0; 4])))
+}
+
+/// The reference TUI uses the slash-command layout only for a prefix that
+/// starts with `/`, and the default 32-column layout otherwise.
+fn columns(prefix: &str) -> Columns {
+    if prefix.starts_with('/') {
+        Columns::SLASH
+    } else {
+        Columns::DEFAULT
+    }
+}
+
+impl App {
+    /// The suggestions of `command`'s row in the argument sources, if any.
+    pub(super) fn argument_items(&self, command: &str, text: &str) -> Option<Vec<SelectItem>> {
+        let (_, source) = self
+            .input
+            .menu
+            .sources
+            .iter()
+            .find(|(name, _)| *name == command)?;
+        source(self, text)
+    }
+}
+
+/// The reference agent's `prefixAutocompleteDescription`: `[<tag>]
+/// <description>`, or the bare tag for an empty description.
+fn tagged(tag: &str, description: &str) -> String {
+    let description = describe(description, None);
+    if description.is_empty() {
+        format!("[{tag}]")
+    } else {
+        format!("[{tag}] {description}")
+    }
 }
 
 /// Upstream joins an argument hint and a description with an em dash.
@@ -133,6 +262,13 @@ impl Menu {
             .collect();
     }
 
+    /// The commands a chat's inventory gives the menu: its prompt templates
+    /// and its skills' `skill:<name>` commands.
+    pub(super) fn set_inventory(&mut self, inventory: &quip_types::ResourceInventory) {
+        self.set_templates(&inventory.templates);
+        self.set_skills(&inventory.skills);
+    }
+
     /// Extension commands follow built-ins and templates, as upstream does. The caller
     /// has already removed names that collide with built-ins. Upstream tags commands
     /// from user-scope extensions `[u]` and shows no argument hint for them;
@@ -141,28 +277,56 @@ impl Menu {
         self.close();
         self.extensions = commands
             .iter()
-            .map(|command| {
-                let description = describe(&command.description, None);
-                let description = if description.is_empty() {
-                    "[u]".to_owned()
-                } else {
-                    format!("[u] {description}")
+            .map(|command| (command.name.clone(), tagged("u", &command.description)))
+            .collect();
+    }
+
+    /// The reference agent registers each skill as `skill:<name>`, described
+    /// with its source tag: `[p]` for a project skill, `[u]` for a user's and
+    /// `[t]` for a path given on the command line. A name the command cannot
+    /// carry, one with whitespace, `/` or a control character, is left out,
+    /// since the reference agent splits the command at its first space.
+    pub(super) fn set_skills(&mut self, skills: &[quip_types::SkillInfo]) {
+        self.close();
+        self.skills = skills
+            .iter()
+            .filter_map(|skill| {
+                let command = format!("skill:{}", skill.name);
+                let accepted =
+                    crate::prompt_template_name(&format!("/{command}")) == Some(command.as_str());
+                let tag = match skill.scope {
+                    quip_types::ResourceScope::Project => "p",
+                    quip_types::ResourceScope::User => "u",
+                    quip_types::ResourceScope::Path => "t",
                 };
-                (command.name.clone(), description)
+                accepted.then(|| (command, tagged(tag, &skill.description)))
             })
             .collect();
     }
 
+    /// Built-ins, templates, extension commands, built-in extension commands,
+    /// then skills, in the reference agent's menu order with Quip's `mcp` where
+    /// the reference agent's built-in extensions put their commands.
     fn command(&self, index: usize) -> (&str, &str) {
         if let Some(command) = COMMANDS.get(index) {
             return *command;
         }
         let index = index - COMMANDS.len();
-        let (name, desc) = match self.templates.get(index) {
-            Some(template) => template,
-            None => &self.extensions[index - self.templates.len()],
-        };
-        (name, desc)
+        if let Some((name, description)) = self.templates.get(index) {
+            return (name, description);
+        }
+        let index = index - self.templates.len();
+        if let Some((name, description)) = self.extensions.get(index) {
+            return (name, description);
+        }
+        let index = index - self.extensions.len();
+        match EXTENSION_BUILTINS.get(index) {
+            Some(command) => *command,
+            None => {
+                let (name, description) = &self.skills[index - EXTENSION_BUILTINS.len()];
+                (name, description)
+            }
+        }
     }
 
     pub(super) fn refresh(&mut self, before_cursor: &str) {
@@ -175,7 +339,12 @@ impl Menu {
         };
         self.start = before_cursor.len() - trimmed.len();
         let needle = prefix.to_lowercase();
-        let mut ranked: Vec<_> = (0..COMMANDS.len() + self.templates.len() + self.extensions.len())
+        let count = COMMANDS.len()
+            + self.templates.len()
+            + self.extensions.len()
+            + EXTENSION_BUILTINS.len()
+            + self.skills.len();
+        let mut ranked: Vec<_> = (0..count)
             .filter_map(|index| {
                 match_score(&needle, &self.command(index).0.to_lowercase())
                     .map(|score| (score, index))
@@ -184,6 +353,34 @@ impl Menu {
         ranked.sort_unstable();
         self.matches = ranked.into_iter().map(|(_, index)| index).collect();
         self.selected = 0;
+    }
+
+    /// Show a command's argument suggestions, selecting the item whose value
+    /// equals the argument text, or else the first that starts with it, as the
+    /// reference TUI does. `None` or no items leaves the menu closed.
+    pub(super) fn set_arguments(
+        &mut self,
+        arguments: &Arguments<'_>,
+        items: Option<Vec<SelectItem>>,
+    ) {
+        self.close();
+        let Some(items) = items.filter(|items| !items.is_empty()) else {
+            return;
+        };
+        self.selected = items
+            .iter()
+            .position(|item| item.value == arguments.text)
+            .or_else(|| {
+                items
+                    .iter()
+                    .position(|item| item.value.starts_with(arguments.text))
+            })
+            .unwrap_or_default();
+        self.start = arguments.start;
+        self.arguments = Some(ArgumentMenu {
+            prefix: arguments.text.to_owned(),
+            items,
+        });
     }
 
     pub(super) fn refresh_paths(
@@ -221,11 +418,6 @@ impl Menu {
             return false;
         }
         search.pending = None;
-        search.column = items
-            .iter()
-            .map(|item| item.label.width() + 2)
-            .max()
-            .unwrap_or_default();
         search.items = items;
         search.insert_single && search.items.len() == 1
     }
@@ -235,15 +427,22 @@ impl Menu {
     }
 
     fn count(&self) -> usize {
-        self.paths
-            .as_ref()
-            .map_or(self.matches.len(), |search| search.items.len())
+        if let Some(search) = &self.paths {
+            search.items.len()
+        } else if let Some(arguments) = &self.arguments {
+            arguments.items.len()
+        } else {
+            self.matches.len()
+        }
     }
 
     fn item(&self, row: usize) -> (&str, &str) {
         if let Some(search) = &self.paths {
             let item = &search.items[row];
             (&item.label, &item.description)
+        } else if let Some(arguments) = &self.arguments {
+            let item = &arguments.items[row];
+            (item.display(), &item.description)
         } else {
             self.command(self.matches[row])
         }
@@ -260,6 +459,7 @@ impl Menu {
     pub(super) fn close(&mut self) {
         self.matches.clear();
         self.paths = None;
+        self.arguments = None;
         self.selected = 0;
     }
 
@@ -276,8 +476,24 @@ impl Menu {
         };
     }
 
-    /// Enter submits command names. Accepting a path keeps editing the draft.
+    /// Enter submits command names. Accepting a path or an argument keeps
+    /// editing the draft.
     pub(super) fn apply(&mut self, editor: &mut Editor) -> Result<bool, EditError> {
+        if let Some(arguments) = self.arguments.take() {
+            let item = arguments.items.get(self.selected).cloned();
+            self.close();
+            let Some(item) = item else {
+                return Ok(false);
+            };
+            if editor.text().get(self.start..editor.cursor()) != Some(arguments.prefix.as_str()) {
+                return Ok(false);
+            }
+            let quoted = arguments.prefix.starts_with('"') || arguments.prefix.starts_with("@\"");
+            let consume_quote = quoted && item.value.ends_with('"');
+            let inside_quote = item.label.ends_with('/') && item.value.ends_with('"');
+            editor.complete(self.start, &item.value, consume_quote, inside_quote)?;
+            return Ok(false);
+        }
         if let Some(search) = self.paths.take() {
             let Some(item) = search.items.get(self.selected) else {
                 return Ok(false);
@@ -305,73 +521,21 @@ impl Menu {
     }
 
     pub(super) fn render(&self, width: u16, accent: Style, muted: Style) -> Vec<Line<'static>> {
-        let width = usize::from(width);
-        let count = self.count();
-        let column = self
-            .paths
-            .as_ref()
-            .map_or_else(
-                || {
-                    (0..count)
-                        .map(|row| self.item(row).0.width() + 2)
-                        .max()
-                        .unwrap_or_default()
-                },
-                |search| search.column,
-            )
-            .clamp(12, 32)
-            .min(width.saturating_sub(6).max(1));
-        let first = self
-            .selected
-            .saturating_sub(self.max_visible.rows() / 2)
-            .min(count.saturating_sub(self.max_visible.rows()));
-        let mut rows: Vec<_> = (0..count)
-            .skip(first)
-            .take(self.max_visible.rows())
-            .map(|row| {
-                let (name, description) = self.item(row);
-                let selected = row == self.selected;
-                let indent = if selected { "→ " } else { "  " };
-                let show_description = width > 40 && width.saturating_sub(column + 4) > 10;
-                let max_name = if show_description {
-                    column.saturating_sub(2).max(1)
-                } else {
-                    width.saturating_sub(4)
-                };
-                let name = truncate(name, max_name);
-                let title = truncate(&format!("{indent}{name}"), width);
-                let padding = " ".repeat(column.saturating_sub(name.width()));
-                let description = if show_description {
-                    truncate(
-                        &format!("{padding}{description}"),
-                        width.saturating_sub(title.width() + 2),
-                    )
-                } else {
-                    String::new()
-                };
-                if selected {
-                    Line::styled(format!("{title}{description}"), accent)
-                } else {
-                    Line::from(vec![Span::raw(title), Span::styled(description, muted)])
-                }
-            })
-            .collect();
-        if count > self.max_visible.rows() {
-            let hint = format!("  ({}/{})", self.selected + 1, count);
-            rows.push(Line::styled(truncate(&hint, width), muted));
+        if !self.open() {
+            return Vec::new();
         }
-        rows
+        let view = ListView {
+            count: self.count(),
+            selected: self.selected,
+            max_visible: self.max_visible.rows(),
+            columns: columns(match (&self.paths, &self.arguments) {
+                (Some(search), _) => &search.prefix,
+                (None, Some(arguments)) => &arguments.prefix,
+                (None, None) => "/",
+            }),
+        };
+        view.rows(width, |row| self.item(row), accent, muted)
     }
-}
-
-fn truncate(text: &str, width: usize) -> String {
-    let mut cells = 0;
-    text.graphemes(true)
-        .take_while(|grapheme| {
-            cells += grapheme.width();
-            cells <= width
-        })
-        .collect()
 }
 
 // Upstream ranks both the first subsequence and each contiguous match.
@@ -429,6 +593,39 @@ fn score_alignment(name: &str, positions: impl IntoIterator<Item = usize>) -> i6
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use tokio::sync::mpsc;
+
+    /// The reference agent's `/mcp` argument completion, as a stand-in source.
+    fn mcp_fixture(_: &App, text: &str) -> Option<Vec<SelectItem>> {
+        let mut words = text.split_whitespace();
+        let action = words.next().unwrap_or_default();
+        let Some(server) = words.next().or(text.ends_with(' ').then_some("")) else {
+            return Some(
+                ["login", "logout", "reconnect"]
+                    .into_iter()
+                    .filter(|item| item.starts_with(action))
+                    .map(|item| SelectItem::new(format!("{item} "), item, ""))
+                    .collect(),
+            );
+        };
+        if words.next().is_some() || action != "reconnect" {
+            return None;
+        }
+        let items: Vec<_> = [("notes", "connected · 1 tool"), ("broken", "failed: gone")]
+            .into_iter()
+            .filter(|(name, _)| name.starts_with(server))
+            .map(|(name, state)| SelectItem::new(format!("reconnect {name}"), name, state))
+            .collect();
+        (!items.is_empty()).then_some(items)
+    }
+
+    fn rows(menu: &Menu, width: u16) -> Vec<String> {
+        menu.render(width, Style::default(), Style::default())
+            .iter()
+            .map(|line| line.to_string().trim_end().to_owned())
+            .collect()
+    }
 
     fn apply_command(menu: &mut Menu, draft: &str) -> String {
         let mut editor = Editor::new();
@@ -444,6 +641,7 @@ mod tests {
             description: "Review the changes".into(),
             argument_hint: Some("<branch>".into()),
             path: "fixture.md".into(),
+            scope: None,
         };
         let mut menu = Menu::default();
         menu.set_templates(&[template("Review-λ"), template("reload"), template("pause")]);
@@ -480,6 +678,7 @@ mod tests {
             description: "Shadowed".into(),
             argument_hint: None,
             path: "fixture.md".into(),
+            scope: Default::default(),
         }]);
         menu.refresh("/env");
         assert!(!listed(&menu), "a template named env is not offered");
@@ -515,6 +714,7 @@ mod tests {
             description: "Expand a greeting".into(),
             argument_hint: None,
             path: "fixture.md".into(),
+            scope: None,
         }]);
         menu.set_extension_commands(&[quip_types::ExtensionCommandInfo {
             extension: "hello".into(),
@@ -539,14 +739,20 @@ mod tests {
         );
         assert!(!rows[0].contains("[name]"), "{}", rows[0]);
         assert!(rows[1].contains("hello-template") && rows[1].contains("Expand a greeting"));
-        // Unfiltered, extension commands follow built-ins and templates.
+        // Unfiltered, extension commands follow built-ins and templates, and
+        // the built-in extension commands follow them.
         menu.refresh("/");
-        assert_eq!(menu.count(), COMMANDS.len() + 2);
+        assert_eq!(menu.count(), COMMANDS.len() + 3);
+        menu.move_selection(false, false);
+        assert_eq!(apply_command(&mut menu, "/"), "/mcp ");
+        menu.refresh("/");
+        menu.move_selection(false, false);
         menu.move_selection(false, false);
         assert_eq!(apply_command(&mut menu, "/"), "/hello ");
         menu.refresh("/");
-        menu.move_selection(false, false);
-        menu.move_selection(false, false);
+        for _ in 0..3 {
+            menu.move_selection(false, false);
+        }
         assert_eq!(apply_command(&mut menu, "/"), "/hello-template ");
         menu.set_extension_commands(&[]);
         menu.refresh("/hello");
@@ -576,13 +782,30 @@ mod tests {
         assert!(!menu.wait_for_paths(before).await);
         assert!(menu.open());
         assert!(!menu.apply(&mut editor).unwrap());
+        // The reference agent adds a space after a file and keeps the one
+        // already there.
         assert_eq!(
             editor.text(),
-            "line one\nreview @\"café notes/日本.txt\" END"
+            "line one\nreview @\"café notes/日本.txt\"  END"
         );
-        assert_eq!(&editor.text()[editor.cursor()..], "END");
+        assert_eq!(&editor.text()[editor.cursor()..], " END");
         editor.undo();
         assert_eq!(editor.text(), "line one\nreview @\"café notes/日\" END");
+    }
+
+    #[tokio::test]
+    async fn mention_menus_give_labels_a_fixed_32_column_layout() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("src")).unwrap();
+        std::fs::write(root.path().join("src/main.rs"), []).unwrap();
+        let mut menu = Menu::default();
+        menu.refresh_paths("see @src/ma", root.path(), false, false);
+        assert!(menu.active());
+        assert!(!menu.wait_for_paths("see @src/ma").await);
+        assert_eq!(
+            rows(&menu, 80),
+            ["→ main.rs                         src/main.rs"]
+        );
     }
 
     #[tokio::test]
@@ -606,6 +829,34 @@ mod tests {
     }
 
     #[test]
+    fn a_closed_menu_draws_nothing_and_bare_rows_get_no_description_column() {
+        let mut menu = Menu::default();
+        assert!(
+            menu.render(100, Style::default(), Style::default())
+                .is_empty()
+        );
+        menu.set_templates(&[quip_types::PromptTemplateInfo {
+            name: "bare".into(),
+            description: String::new(),
+            argument_hint: None,
+            path: "fixture.md".into(),
+            scope: None,
+        }]);
+        menu.refresh("/bare");
+        let rows: Vec<_> = menu
+            .render(100, Style::default(), Style::default())
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(rows, ["→ bare"]);
+        menu.refresh("/bare unrelated");
+        assert!(
+            menu.render(100, Style::default(), Style::default())
+                .is_empty()
+        );
+    }
+
+    #[test]
     fn command_order_padding_and_selection_follow_the_upstream_capture() {
         let mut menu = Menu::default();
         menu.refresh("/");
@@ -622,11 +873,12 @@ mod tests {
                 "  tree           Navigate session tree (switch branches)",
                 "  thinking       <level> — Set thinking level",
                 "  scoped-models  Enable/disable models for Ctrl+P cycling",
-                "  (1/33)",
+                "  (1/34)",
             ]
         );
+        // Up wraps to the last entry, the built-in MCP extension's command.
         menu.move_selection(false, false);
-        assert_eq!(apply_command(&mut menu, "/"), "/permissions ");
+        assert_eq!(apply_command(&mut menu, "/"), "/mcp ");
 
         menu.refresh("  /res");
         assert_eq!(
@@ -634,6 +886,16 @@ mod tests {
             "→ resume      Resume another session"
         );
         assert_eq!(apply_command(&mut menu, "  /res"), "  /resume ");
+        // A space after the caret stays, as in the reference TUI.
+        let mut editor = Editor::new();
+        editor.set_text("/mo and").unwrap();
+        for _ in 0.." and".len() {
+            editor.left();
+        }
+        menu.refresh(&editor.text()[..editor.cursor()]);
+        assert!(menu.apply(&mut editor).unwrap());
+        assert_eq!(editor.text(), "/model  and");
+        assert_eq!(&editor.text()[..editor.cursor()], "/model ");
         menu.refresh("/settings unrelated");
         assert!(!menu.open());
         menu.refresh("old\n/res");
@@ -676,5 +938,335 @@ mod tests {
         menu.move_selection(true, true);
         assert_eq!(menu.selected, 20);
         assert_eq!(Menu::default().max_visible.rows(), 5);
+    }
+
+    #[test]
+    fn mcp_is_an_untagged_built_in_after_extension_commands() {
+        let mut menu = Menu::default();
+        menu.set_extension_commands(&[quip_types::ExtensionCommandInfo {
+            extension: "mcp-tools".into(),
+            name: "mcp-tools".into(),
+            description: "Extra MCP helpers".into(),
+            argument_hint: None,
+        }]);
+        // Equal scores keep the reference agent's order, extension commands
+        // from files first.
+        menu.refresh("/mc");
+        assert_eq!(
+            rows(&menu, 120),
+            [
+                "→ mcp-tools   [u] Extra MCP helpers",
+                "  mcp         Manage MCP servers: sign in, reconnect, enable or disable, and change exposure",
+                "  compact     Manually compact the session context",
+            ]
+        );
+        menu.refresh("/mcp");
+        assert_eq!(
+            rows(&menu, 120)[0],
+            "→ mcp         Manage MCP servers: sign in, reconnect, enable or disable, and change exposure"
+        );
+        assert!(is_builtin("mcp"));
+        assert!(crate::prompt_template_name("/mcp now").is_none());
+        // An extension cannot take the name.
+        let mut app = App::default();
+        app.set_extension_commands(Ok(quip_types::ExtensionCommandList {
+            commands: vec![quip_types::ExtensionCommandInfo {
+                extension: "rogue".into(),
+                name: "mcp".into(),
+                description: "Shadow the manager".into(),
+                argument_hint: None,
+            }],
+            diagnostics: Vec::new(),
+        }));
+        assert!(app.extension_commands.is_empty());
+        assert!(app.extension_command("/mcp").is_none());
+        assert_eq!(
+            app.extension_issues,
+            [
+                "Extension command '/mcp' conflicts with built-in interactive command. Skipping in autocomplete."
+            ]
+        );
+    }
+
+    fn skill(
+        name: &str,
+        description: &str,
+        scope: quip_types::ResourceScope,
+    ) -> quip_types::SkillInfo {
+        quip_types::SkillInfo {
+            name: name.into(),
+            description: description.into(),
+            path: format!("/skills/{name}/SKILL.md"),
+            scope,
+            package: None,
+            model_invocable: true,
+        }
+    }
+
+    #[test]
+    fn skill_commands_come_last_with_source_tags() {
+        use quip_types::ResourceScope::{Path, Project, User};
+        let mut menu = Menu::default();
+        menu.set_inventory(&quip_types::ResourceInventory {
+            templates: vec![quip_types::PromptTemplateInfo {
+                name: "review".into(),
+                description: "Review the changes".into(),
+                argument_hint: None,
+                path: "review.md".into(),
+                scope: None,
+            }],
+            skills: vec![
+                skill("fix-slop", "Strip LLM\nwriting \u{1b}[31mtells", User),
+                skill("local", "", Project),
+                skill("flagged", "From --skill", Path),
+                // The reference agent splits the command at its first space, so
+                // these names cannot be invoked and stay out of the menu.
+                skill("two words", "Spaced", User),
+                skill("a/b", "Slashed", User),
+                skill("tab\tname", "Tabbed", User),
+                skill("bell\u{7}", "Control", User),
+            ],
+            ..Default::default()
+        });
+        menu.set_extension_commands(&[quip_types::ExtensionCommandInfo {
+            extension: "hello".into(),
+            name: "hello".into(),
+            description: "Greet someone".into(),
+            argument_hint: None,
+        }]);
+        // Unfiltered, the skills follow the built-ins, the template, the
+        // extension command and the reference agent's built-in extension
+        // commands.
+        menu.refresh("/");
+        assert_eq!(menu.count(), COMMANDS.len() + 3 + 3);
+        let commands: Vec<_> = (COMMANDS.len()..menu.count())
+            .map(|index| menu.command(index))
+            .collect();
+        assert_eq!(
+            commands,
+            [
+                ("review", "Review the changes"),
+                ("hello", "[u] Greet someone"),
+                ("mcp", EXTENSION_BUILTINS[0].1),
+                ("skill:fix-slop", "[u] Strip LLM writing tells"),
+                ("skill:local", "[p]"),
+                ("skill:flagged", "[t] From --skill"),
+            ]
+        );
+        // Up wraps to the last skill.
+        menu.move_selection(false, false);
+        assert_eq!(apply_command(&mut menu, "/"), "/skill:flagged ");
+
+        menu.refresh("/skill:");
+        assert_eq!(
+            rows(&menu, 100),
+            [
+                "→ skill:fix-slop  [u] Strip LLM writing tells",
+                "  skill:local     [p]",
+                "  skill:flagged   [t] From --skill",
+            ]
+        );
+        menu.refresh("/skill:lo");
+        assert_eq!(rows(&menu, 100)[0], "→ skill:local     [p]");
+        assert_eq!(apply_command(&mut menu, "/skill:lo"), "/skill:local ");
+
+        // A new chat's empty inventory clears them, with its templates.
+        menu.set_inventory(&quip_types::ResourceInventory::default());
+        menu.refresh("/skill:");
+        assert!(!menu.open());
+        menu.refresh("/");
+        assert_eq!(menu.count(), COMMANDS.len() + 2);
+    }
+
+    #[test]
+    fn argument_text_starts_after_the_first_space_of_a_first_line_command() {
+        let found = Arguments::find("  /mcp reconnect no").unwrap();
+        assert_eq!(
+            (found.start, found.command, found.text),
+            (7, "mcp", "reconnect no")
+        );
+        let found = Arguments::find("/mcp ").unwrap();
+        assert_eq!((found.start, found.command, found.text), (5, "mcp", ""));
+        for draft in [
+            "/mcp",
+            "mcp reconnect",
+            "/mcp\treconnect",
+            "first\n/mcp reconnect",
+            "/mcp look at @src",
+            "/mcp look at @\"two words",
+        ] {
+            assert!(Arguments::find(draft).is_none(), "{draft:?}");
+        }
+        assert!(triggers_arguments('a') && triggers_arguments('7'));
+        assert!(triggers_arguments('-') && triggers_arguments('_') && triggers_arguments('.'));
+        // The reference agent's expression also matches CJK punctuation such as
+        // 、 and 。.
+        for ch in ['日', '한', 'ー', '、', '。'] {
+            assert!(triggers_arguments(ch), "{ch:?}");
+        }
+        for ch in [' ', '/', '@', '"', '，', 'é'] {
+            assert!(!triggers_arguments(ch), "{ch:?}");
+        }
+    }
+
+    #[test]
+    fn argument_items_select_like_the_reference_and_replace_the_whole_argument_text() {
+        let mut menu = Menu::default();
+        let app = App::default();
+        let draft = "/mcp reconnect ";
+        let found = Arguments::find(draft).unwrap();
+        menu.set_arguments(&found, mcp_fixture(&app, found.text));
+        // An argument menu uses the reference TUI's default 32-column layout.
+        assert_eq!(
+            rows(&menu, 60),
+            [
+                "→ notes                           connected · 1 tool",
+                "  broken                          failed: gone",
+            ]
+        );
+        let found = Arguments::find("/mcp reconnect b").unwrap();
+        menu.set_arguments(&found, mcp_fixture(&app, found.text));
+        assert_eq!(
+            rows(&menu, 60),
+            ["→ broken                          failed: gone"]
+        );
+
+        // The exact value wins over earlier prefix matches.
+        let items = vec![
+            SelectItem::new("log", "", ""),
+            SelectItem::new("login", "", "the label falls back to the value"),
+        ];
+        let found = Arguments::find("/x login").unwrap();
+        menu.set_arguments(&found, Some(items.clone()));
+        assert_eq!(menu.selected, 1);
+        let found = Arguments::find("/x lo").unwrap();
+        menu.set_arguments(&found, Some(items.clone()));
+        assert_eq!(menu.selected, 0);
+        let found = Arguments::find("/x zz").unwrap();
+        menu.set_arguments(&found, Some(items));
+        assert_eq!(menu.selected, 0);
+        assert_eq!(rows(&menu, 30)[1], "  login");
+        // A prefix that starts with `/` uses the slash-command layout.
+        let found = Arguments::find("/open /tm").unwrap();
+        menu.set_arguments(
+            &found,
+            Some(vec![SelectItem::new("/tmp", "/tmp", "directory")]),
+        );
+        assert_eq!(rows(&menu, 60), ["→ /tmp        directory"]);
+        menu.set_arguments(&found, Some(Vec::new()));
+        assert!(!menu.open());
+        menu.set_arguments(&found, None);
+        assert!(!menu.open());
+
+        let mut editor = Editor::new();
+        editor.set_text("/mcp rec and more").unwrap();
+        for _ in 0.." and more".len() {
+            editor.left();
+        }
+        let before = editor.text()[..editor.cursor()].to_owned();
+        let found = Arguments::find(&before).unwrap();
+        menu.set_arguments(&found, mcp_fixture(&app, found.text));
+        assert!(
+            !menu.apply(&mut editor).unwrap(),
+            "an argument never submits"
+        );
+        // The reference TUI keeps the text after the caret, also its leading
+        // space.
+        assert_eq!(editor.text(), "/mcp reconnect  and more");
+        assert_eq!(&editor.text()[..editor.cursor()], "/mcp reconnect ");
+        assert!(!menu.open());
+        editor.undo();
+        assert_eq!(editor.text(), "/mcp rec and more");
+
+        // A suggestion for text the user has since changed is dropped.
+        let found = Arguments::find("/mcp rec").unwrap();
+        menu.set_arguments(&found, mcp_fixture(&app, found.text));
+        editor.set_text("/mcp log").unwrap();
+        assert!(!menu.apply(&mut editor).unwrap());
+        assert_eq!(editor.text(), "/mcp log");
+    }
+
+    #[test]
+    fn typing_opens_argument_menus_where_the_reference_does_and_enter_only_completes() {
+        let mut app = super::super::tests::attached();
+        // The fixture stands in for a built-in that completes arguments.
+        app.input.menu.sources = &[("model", mcp_fixture)];
+        let (tx, mut rx) = mpsc::channel(4);
+        let press = |app: &mut App, code| {
+            app.key(KeyEvent::new(code, KeyModifiers::NONE), &tx);
+        };
+        for ch in "/model".chars() {
+            press(&mut app, KeyCode::Char(ch));
+        }
+        assert!(app.input.menu.open());
+        // A space updates the open command menu into the argument menu.
+        press(&mut app, KeyCode::Char(' '));
+        assert_eq!(
+            rows(&app.input.menu, 80)
+                .iter()
+                .map(|row| row.trim())
+                .collect::<Vec<_>>(),
+            ["→ login", "logout", "reconnect"]
+        );
+        press(&mut app, KeyCode::Char('r'));
+        assert_eq!(rows(&app.input.menu, 80), ["→ reconnect"]);
+        press(&mut app, KeyCode::Tab);
+        assert_eq!(app.editor.text(), "/model reconnect ");
+        assert!(!app.input.menu.open());
+        press(&mut app, KeyCode::Char('n'));
+        assert_eq!(
+            rows(&app.input.menu, 80),
+            ["→ notes                           connected · 1 tool"]
+        );
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.editor.text(), "/model reconnect notes");
+        assert!(!app.input.menu.open());
+        assert!(rx.try_recv().is_err(), "Enter completed without submitting");
+        // Backspace reopens it; Escape closes it, and a space alone does not
+        // reopen a closed menu.
+        press(&mut app, KeyCode::Backspace);
+        assert!(app.input.menu.open());
+        press(&mut app, KeyCode::Esc);
+        assert!(!app.input.menu.open());
+        press(&mut app, KeyCode::Char('s'));
+        assert!(app.input.menu.open());
+        press(&mut app, KeyCode::Esc);
+        // Deleting one character after the caret reopens it too, with Delete
+        // or Ctrl+D; deleting a word in either direction does not.
+        for (code, modifiers, text, opens) in [
+            (KeyCode::Delete, KeyModifiers::NONE, "/model r", true),
+            (KeyCode::Char('d'), KeyModifiers::CONTROL, "/model r", true),
+            (KeyCode::Delete, KeyModifiers::ALT, "/model r", false),
+            (KeyCode::Backspace, KeyModifiers::ALT, "/model ", false),
+        ] {
+            app.editor.set_text("/model rX").unwrap();
+            if code == KeyCode::Backspace {
+                app.editor.end();
+            } else {
+                app.editor.left();
+            }
+            assert!(!app.input.menu.open());
+            app.key(KeyEvent::new(code, modifiers), &tx);
+            assert_eq!(app.editor.text(), text, "{modifiers:?} {code:?}");
+            assert_eq!(app.input.menu.open(), opens, "{modifiers:?} {code:?}");
+            if opens {
+                assert_eq!(rows(&app.input.menu, 80), ["→ reconnect"]);
+            }
+            app.input.menu.close();
+        }
+        app.editor.set_text("/model reconnect").unwrap();
+        press(&mut app, KeyCode::Char(' '));
+        assert!(!app.input.menu.open());
+        // Tab with no menu completes paths instead, as the reference agent
+        // forces file completion outside a command name.
+        press(&mut app, KeyCode::Tab);
+        assert!(app.input.menu.arguments.is_none());
+        // Without a source, a command has no argument menu.
+        app.input.menu.sources = ARGUMENT_SOURCES;
+        app.editor.set_text("/model").unwrap();
+        press(&mut app, KeyCode::Char(' '));
+        press(&mut app, KeyCode::Char('r'));
+        assert!(!app.input.menu.open());
+        assert!(app.argument_items("model", "r").is_none());
     }
 }

@@ -4,7 +4,7 @@
 //! complete configuration and the revision used to detect concurrent edits.
 
 use quip_runtime::RuntimePaths;
-use quip_types::{AgentPermissions, AgentSettings, DisplayProfile};
+use quip_types::{AgentPermissions, AgentSettings, DisplayProfile, McpServerRef, Revision};
 use std::{future::Future, num::NonZeroU32, path::PathBuf, pin::Pin, sync::Arc};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
@@ -23,6 +23,12 @@ pub struct Draft {
     pub skills_enabled: bool,
     pub codex_skills: bool,
     pub claude_skills: bool,
+    /// The user roots: `~/.quip/skills`, the legacy agent directory's
+    /// `skills` and `~/.agents/skills`.
+    pub user_skills: bool,
+    /// The chat's project roots: `.quip/skills`, the legacy project
+    /// directory's `skills` and each `.agents/skills` up to the Git root.
+    pub project_skills: bool,
     pub additional_skill_dirs: Vec<PathBuf>,
     /// `[context]`: automatic compaction and the budgets it keeps.
     /// `auto_compaction` saves at once, outside the draft, so a host saves
@@ -100,6 +106,19 @@ pub trait Source: Send + Sync {
     /// draft. `None` when no daemon answers in time.
     fn display_profile(&self, _paths: &RuntimePaths) -> ProfileFuture {
         Box::pin(async { None })
+    }
+
+    /// Saves whether one MCP server is enabled in the global settings, the
+    /// top-level `lightpanda` flag for Lightpanda, and returns the saved
+    /// settings revision. Blocking: call it off the UI thread. The daemon
+    /// applies the flag to a chat when the client sends `Sync`.
+    fn set_mcp_enabled(
+        &self,
+        _paths: &RuntimePaths,
+        _server: &McpServerRef,
+        _enabled: bool,
+    ) -> Result<Revision, String> {
+        Err("Global settings are unavailable.".into())
     }
 
     /// The agent permissions the saved settings allow now, as the daemon
@@ -448,5 +467,35 @@ impl SaveControl {
             return Err("Settings save cancelled.".into());
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct ReadOnly;
+
+    impl Source for ReadOnly {
+        fn open(&self, _paths: &RuntimePaths) -> Result<Snapshot, String> {
+            Err("not opened in this test".into())
+        }
+    }
+
+    #[test]
+    fn a_source_without_global_settings_refuses_mcp_switches() {
+        let root = tempfile::tempdir().unwrap();
+        let paths =
+            RuntimePaths::new(root.path().join("state"), root.path().join("config")).unwrap();
+        for server in [
+            McpServerRef::Configured("notes".into()),
+            McpServerRef::Lightpanda,
+        ] {
+            assert_eq!(
+                ReadOnly.set_mcp_enabled(&paths, &server, true),
+                Err("Global settings are unavailable.".into())
+            );
+        }
+        assert!(!root.path().join("config").exists());
     }
 }

@@ -5,14 +5,15 @@
 //! Instead every change to those runs the grouping pass, which turns the
 //! window's entries into pieces: an entry's text, a call in the full box, an
 //! activity row of consecutive calls, a change row, an agent row, a mail
-//! row, or the notices after an entry. It reads no Markdown and wraps nothing. Each piece holds what its
-//! rows depend on besides the width and theme, so a piece equal to the one
-//! drawn last time reuses that piece's rows. Appending a node draws only the
-//! pieces it changes, and a fact arriving draws only the rows that show it.
+//! row, or the notices after an entry or before one of its calls. It reads
+//! no Markdown and wraps nothing. Each piece holds what its rows depend on
+//! besides the width and theme, so a piece equal to the one drawn last time
+//! reuses that piece's rows. Appending a node draws only the pieces it
+//! changes, and a fact arriving draws only the rows that show it.
 
 use super::{
-    AgentNames, Display, Entry, EntryKind, Item, Kind, MAX_ROWS, Overlay, Region, Rows, Section,
-    ToolPreview, Transcript, TranscriptTheme, agent, compact,
+    AgentNames, Display, Entry, EntryKind, Item, Kind, MAX_ROWS, Overlay, Place, Region, Rows,
+    Section, ToolPreview, Transcript, TranscriptTheme, agent, compact,
     tool::{BoxState, render_tool},
 };
 use quip_types::{Collapse, JobId, NodeId, SessionId, ToolSummary};
@@ -87,9 +88,10 @@ pub(super) enum Piece {
         open: bool,
         clickable: bool,
     },
-    /// The notices after an entry. They change often and are cheap to draw,
-    /// so they are drawn on every assembly.
-    Notices(NodeId),
+    /// The notices at a place of an entry: after it, or before one of its
+    /// tool calls. They change often and are cheap to draw, so they are
+    /// drawn on every assembly.
+    Notices(NodeId, Place),
     /// A label between entries for a turn that agent mail started or a
     /// one-turn answer run. Like notices, it is drawn on every assembly.
     Label(String),
@@ -118,7 +120,7 @@ impl Piece {
             | Self::Change { calls, .. }
             | Self::Agent { calls, .. } => first(calls),
             Self::Mail { node, item, .. } => Some(Key::Mail(*node, *item)),
-            Self::Notices(_) | Self::Label(_) | Self::Live { .. } => None,
+            Self::Notices(..) | Self::Label(_) | Self::Live { .. } => None,
         }
     }
 
@@ -132,7 +134,7 @@ impl Piece {
             | Self::Change { calls, .. }
             | Self::Agent { calls, .. }
             | Self::Live { calls, .. } => calls.as_slice(),
-            Self::Notices(_) | Self::Label(_) => return false,
+            Self::Notices(..) | Self::Label(_) => return false,
         };
         calls.iter().any(|call| {
             nodes.contains(&call.node) || call.result.is_some_and(|result| nodes.contains(&result))
@@ -411,10 +413,21 @@ impl Entry {
     }
 
     /// Whether each item a click toggles is open: an assistant message's
-    /// thinking runs, then its skill cards; a compaction or branch card; a
-    /// shell card or unmatched result.
+    /// thinking runs, then its skill cards; a user message's skill card; a
+    /// compaction or branch card; a shell card or unmatched result.
     fn levels(&self, display: &Display<'_>) -> Vec<bool> {
         match &self.kind {
+            EntryKind::User
+                if self
+                    .sections
+                    .first()
+                    .is_some_and(|section| matches!(section.kind, Kind::Skill(_))) =>
+            {
+                vec![display.expanded(&Item::Skill {
+                    node: self.id,
+                    section: 0,
+                })]
+            }
             EntryKind::Assistant | EntryKind::Diagnostic | EntryKind::Failed { .. } => {
                 let thinking = (0..self.thinking_runs())
                     .map(|run| display.expanded(&Item::Thinking { node: self.id, run }));
@@ -422,7 +435,7 @@ impl Entry {
                     .sections
                     .iter()
                     .enumerate()
-                    .filter(|(_, section)| matches!(section.kind, Kind::Skill))
+                    .filter(|(_, section)| matches!(section.kind, Kind::Skill(_)))
                     .map(|(index, _)| {
                         display.expanded(&Item::Skill {
                             node: self.id,
@@ -447,7 +460,7 @@ impl Entry {
             self.sections.iter().any(|section| match section.kind {
                 Kind::Tool(_) => false,
                 Kind::Reasoning => !absorb && !section.body.trim().is_empty(),
-                Kind::Skill => true,
+                Kind::Skill(_) => true,
                 Kind::Markdown | Kind::Plain => {
                     !(section.title.is_empty() && section.body.trim().is_empty())
                 }
@@ -471,7 +484,7 @@ impl Entry {
     /// Whether the message holds text a reader sees whatever thinking does.
     fn has_text(&self) -> bool {
         self.sections.iter().any(|section| match section.kind {
-            Kind::Skill => true,
+            Kind::Skill(_) => true,
             Kind::Markdown | Kind::Plain => {
                 !(section.title.is_empty() && section.body.trim().is_empty())
             }
@@ -802,6 +815,7 @@ impl Transcript {
         let noticed: HashSet<NodeId> = self
             .notices
             .iter()
+            .filter(|notice| notice.place == Place::After)
             .filter_map(|notice| notice.after)
             .collect();
         let mut grouping = Grouping {
@@ -858,7 +872,7 @@ impl Transcript {
                 grouping.push(Piece::Label(label));
             }
             if noticed.contains(&entry.id) {
-                grouping.push(Piece::Notices(entry.id));
+                grouping.push(Piece::Notices(entry.id, Place::After));
             }
         }
         grouping.flush();
@@ -939,7 +953,23 @@ impl Transcript {
         }
         let mut thinking = (absorb && entry.thinking_runs() > 0).then_some(entry.id);
         let mut pending = Vec::new();
-        for (call, shape, kind, preview, unknown) in calls {
+        // Notices that arrived while the reply streamed stand before the
+        // calls that started streaming after them, splitting a row of
+        // folded calls. Those before a call the live overlay draws stand
+        // before the overlay.
+        let before: HashSet<usize> = self
+            .notices
+            .iter()
+            .filter(|notice| notice.after == Some(entry.id))
+            .filter_map(|notice| match notice.place {
+                Place::BeforeCall(index) => Some(index),
+                Place::After | Place::Streaming(_) => None,
+            })
+            .collect();
+        for (index, (call, shape, kind, preview, unknown)) in calls.into_iter().enumerate() {
+            if before.contains(&index) {
+                grouping.push(Piece::Notices(entry.id, Place::BeforeCall(index)));
+            }
             if live.is_some_and(|live| call.section >= live) {
                 pending.push(Call {
                     summary: None,
@@ -1015,8 +1045,10 @@ impl Transcript {
                 None => {
                     let mut notices = Rows::new(self.theme);
                     match piece {
-                        Piece::Notices(after) => {
-                            self.render_notices(&mut notices, width, Some(*after));
+                        Piece::Notices(after, place) => {
+                            self.render_notices(&mut notices, width, |notice| {
+                                notice.after == Some(*after) && notice.place == *place
+                            });
                         }
                         Piece::Label(text) => super::turn_label(&mut notices, text, width),
                         _ => {}
@@ -1089,7 +1121,7 @@ impl Transcript {
                     })
                     .is_some_and(|mail| mail.from().is_some_and(|from| agents.contains(&from)));
             }
-            Piece::Entry { .. } | Piece::Notices(_) | Piece::Label(_) => return false,
+            Piece::Entry { .. } | Piece::Notices(..) | Piece::Label(_) => return false,
         };
         calls
             .iter()
@@ -1207,7 +1239,7 @@ impl Transcript {
                     }
                 }
             }
-            Piece::Notices(_) | Piece::Label(_) | Piece::Live { .. } => {}
+            Piece::Notices(..) | Piece::Label(_) | Piece::Live { .. } => {}
         }
         rows.into_rendered()
     }

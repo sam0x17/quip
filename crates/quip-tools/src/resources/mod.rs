@@ -3,7 +3,10 @@ mod system_files;
 mod template;
 
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
-use quip_types::{MAX_STORED_TEXT_BYTES, PromptTemplateInfo, ResourceInventory, compat};
+use quip_types::{
+    DiagnosticSeverity, MAX_STORED_TEXT_BYTES, PromptTemplateInfo, ResourceCollision,
+    ResourceDiagnostic, ResourceInventory, ResourceScope, compat,
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, OpenOptions},
@@ -38,9 +41,31 @@ pub struct ProjectResources {
     system_files: SystemPromptFiles,
     inventory: ResourceInventory,
     bodies: BTreeMap<String, String>,
+    omitted: OmittedDiagnostics,
+}
+
+/// Warnings past the shared limit of 64, which the inventory leaves out.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OmittedDiagnostics {
+    /// Prompt template warnings and name collisions.
+    pub prompt: usize,
+    /// Context file warnings.
+    pub context: usize,
+}
+
+/// Which inventory list a warning belongs to.
+#[derive(Clone, Copy)]
+enum Origin {
+    Prompt,
+    Context,
 }
 
 impl ProjectResources {
+    /// Templates in the working directory's `.quip/prompts` and the legacy
+    /// project directory's `prompts` are `project` templates. Those in the
+    /// Quip config and compatible agent directories, and the `extra_prompts` from
+    /// the global `prompt_paths`, are `user` templates, since they hold
+    /// global settings.
     pub fn load(
         cwd: &Path,
         config: &Path,
@@ -66,20 +91,27 @@ impl ProjectResources {
         // The upstream package-manager rank places project auto-discovery before user auto-discovery.
         // The resource loader appends additional CLI template paths after those ranked entries.
         let roots = [
-            Some(cwd.join(".quip/prompts")),
-            Some(cwd.join(compat::PROJECT_DIR).join("prompts")),
-            Some(config.join("prompts")),
-            agent_dir.map(|p| p.join("prompts")),
+            Some((cwd.join(".quip/prompts"), ResourceScope::Project)),
+            Some((
+                cwd.join(compat::PROJECT_DIR).join("prompts"),
+                ResourceScope::Project,
+            )),
+            Some((config.join("prompts"), ResourceScope::User)),
+            agent_dir.map(|p| (p.join("prompts"), ResourceScope::User)),
         ];
         let mut seen = BTreeSet::new();
-        for (path, explicit) in roots
+        for (path, scope, explicit) in roots
             .into_iter()
             .flatten()
-            .map(|p| (p, false))
-            .chain(extra_prompts.iter().map(|p| (cwd.join(p), true)))
+            .map(|(path, scope)| (path, scope, false))
+            .chain(
+                extra_prompts
+                    .iter()
+                    .map(|p| (cwd.join(p), ResourceScope::User, true)),
+            )
         {
             if seen.insert((path.clone(), explicit)) {
-                resources.collect(&path, explicit, &mut budget);
+                resources.collect(&path, scope, explicit, &mut budget);
             }
         }
         resources
@@ -115,8 +147,8 @@ impl ProjectResources {
         // The compatible agent directory may be relative to the captured cwd. Never consult the daemon's HOME.
         let agent_dir = compat_agent_dir.map(|dir| cwd.join(dir));
         let system_files = SystemPromptFiles::discover(cwd, config, agent_dir.as_deref());
-        for message in &system_files.diagnostics {
-            resources.diagnostic(message.clone());
+        for (path, message) in &system_files.diagnostics {
+            resources.warn(Origin::Context, path, message);
         }
         // The system prompt files are listed first, in the order the prompt uses them.
         for loaded in [&system_files.system, &system_files.append]
@@ -183,7 +215,11 @@ impl ProjectResources {
                 .expect("string section is serializable")
                 .len();
             if bytes > remaining {
-                resources.warn(&path, "project instructions exceed the combined byte limit");
+                resources.warn(
+                    Origin::Context,
+                    &path,
+                    "project instructions exceed the combined byte limit",
+                );
                 continue;
             }
             remaining -= bytes;
@@ -208,8 +244,16 @@ impl ProjectResources {
         self.system_files.append_prompt()
     }
 
+    /// The inventory: each warning is in the legacy `diagnostics` strings
+    /// and in `prompt_diagnostics` or `context_diagnostics`, which together
+    /// hold at most 64.
     pub fn manifest(&self) -> ResourceInventory {
         self.inventory.clone()
+    }
+
+    /// How many warnings [`manifest`](Self::manifest) leaves out.
+    pub fn omitted_diagnostics(&self) -> OmittedDiagnostics {
+        self.omitted
     }
 
     /// Return the single expansion of a known slash command.
@@ -221,14 +265,14 @@ impl ProjectResources {
             return Err(ResourceError("prompt exceeds its byte limit"));
         }
         let (name, args) = command
-            .split_once(template::js_whitespace)
+            .split_once(crate::js_whitespace)
             .unwrap_or((command, ""));
         self.bodies
             .get(name)
             .map(|body| {
                 template::expand(
                     body,
-                    args.trim_start_matches(template::js_whitespace),
+                    args.trim_start_matches(crate::js_whitespace),
                     MAX_STORED_TEXT_BYTES,
                 )
                 .map_err(ResourceError)
@@ -247,27 +291,31 @@ impl ProjectResources {
                     ));
                 }
                 Ok(None) => {}
-                Err(error) => self.warn(&path, error),
+                Err(error) => self.warn(Origin::Context, &path, error),
             }
         }
         None
     }
 
-    fn collect(&mut self, path: &Path, explicit: bool, budget: &mut Budget) {
+    fn collect(&mut self, path: &Path, scope: ResourceScope, explicit: bool, budget: &mut Budget) {
         let meta = match fs::metadata(path) {
             Ok(meta) => meta,
             Err(e) if !explicit && e.kind() == io::ErrorKind::NotFound => return,
             Err(_) => {
-                self.warn(path, "could not read prompt path");
+                self.warn(Origin::Prompt, path, "could not read prompt path");
                 return;
             }
         };
         if meta.is_file() && explicit && markdown(path) {
-            self.prompt_file(path, budget);
+            self.prompt_file(path, scope, budget);
             return;
         }
         if !meta.is_dir() {
-            self.warn(path, "prompt path must be a Markdown file or directory");
+            self.warn(
+                Origin::Prompt,
+                path,
+                "prompt path must be a Markdown file or directory",
+            );
             return;
         }
         let ignore = if explicit {
@@ -276,24 +324,24 @@ impl ProjectResources {
             match Self::ignore_rules(path) {
                 Ok(rules) => Some(rules),
                 Err(message) => {
-                    self.warn(path, message);
+                    self.warn(Origin::Prompt, path, message);
                     return;
                 }
             }
         };
         let Ok(entries) = fs::read_dir(path) else {
-            self.warn(path, "could not list prompt directory");
+            self.warn(Origin::Prompt, path, "could not list prompt directory");
             return;
         };
         let mut files = Vec::new();
         for entry in entries {
             if budget.entries == 0 {
-                self.warn(path, "prompt directory entry limit reached");
+                self.warn(Origin::Prompt, path, "prompt directory entry limit reached");
                 return;
             }
             budget.entries -= 1;
             let Ok(entry) = entry else {
-                self.warn(path, "could not read directory entry");
+                self.warn(Origin::Prompt, path, "could not read directory entry");
                 continue;
             };
             let file = entry.path();
@@ -311,7 +359,7 @@ impl ProjectResources {
         }
         files.sort();
         for file in files {
-            self.prompt_file(&file, budget);
+            self.prompt_file(&file, scope, budget);
         }
     }
 
@@ -335,9 +383,13 @@ impl ProjectResources {
         rules.build().map_err(|_| "invalid prompt ignore rules")
     }
 
-    fn prompt_file(&mut self, path: &Path, budget: &mut Budget) {
+    fn prompt_file(&mut self, path: &Path, scope: ResourceScope, budget: &mut Budget) {
         let Some(name) = path.file_stem().and_then(|p| p.to_str()) else {
-            self.warn(path, "invalid UTF-8 in prompt template name");
+            self.warn(
+                Origin::Prompt,
+                path,
+                "invalid UTF-8 in prompt template name",
+            );
             return;
         };
         if let Some(winner) = self
@@ -347,25 +399,23 @@ impl ProjectResources {
             .find(|info| info.name == name)
         {
             if Path::new(&winner.path) != path {
-                self.warn(
-                    path,
-                    &format!("prompt /{name} already loaded from {}", winner.path),
-                );
+                let winner = winner.path.clone();
+                self.collide(name, winner, path);
             }
             return;
         }
         if self.bodies.len() >= MAX_TEMPLATES || budget.bytes == 0 {
-            self.warn(path, "prompt catalog limit reached");
+            self.warn(Origin::Prompt, path, "prompt catalog limit reached");
             return;
         }
         let raw = match read_text(path, budget.bytes.min(MAX_TEMPLATE_BYTES)) {
             Ok(Some(raw)) => raw,
             Ok(None) => {
-                self.warn(path, "prompt template disappeared");
+                self.warn(Origin::Prompt, path, "prompt template disappeared");
                 return;
             }
             Err(error) => {
-                self.warn(path, error);
+                self.warn(Origin::Prompt, path, error);
                 return;
             }
         };
@@ -377,30 +427,70 @@ impl ProjectResources {
                     path: path.to_string_lossy().into_owned(),
                     description,
                     argument_hint,
+                    scope: Some(scope),
                 };
                 // Bound the actual wire size, including escapes in user-authored metadata.
                 let size = serde_json::to_vec(&info)
                     .expect("string metadata is serializable")
                     .len();
                 if size > budget.metadata {
-                    self.warn(path, "prompt metadata exceeds the catalog byte limit");
+                    self.warn(
+                        Origin::Prompt,
+                        path,
+                        "prompt metadata exceeds the catalog byte limit",
+                    );
                     return;
                 }
                 budget.metadata -= size;
                 self.inventory.templates.push(info);
                 self.bodies.insert(name.to_owned(), body);
             }
-            Err(message) => self.warn(path, message),
+            Err(message) => self.warn(Origin::Prompt, path, message),
         }
     }
 
-    fn warn(&mut self, path: &Path, message: &str) {
-        self.diagnostic(format!("{}: {message}", path.display()));
+    fn warn(&mut self, origin: Origin, path: &Path, message: &str) {
+        let diagnostic = ResourceDiagnostic {
+            severity: DiagnosticSeverity::Warning,
+            path: Some(path.to_string_lossy().into_owned()),
+            message: message.to_owned(),
+            collision: None,
+        };
+        self.record(origin, format!("{}: {message}", path.display()), diagnostic);
     }
 
-    fn diagnostic(&mut self, message: String) {
-        if self.inventory.diagnostics.len() < MAX_DIAGNOSTICS {
-            self.inventory.diagnostics.push(message);
+    /// A template whose name an earlier one took, reported as the reference
+    /// agent's `dedupePrompts` reports it.
+    fn collide(&mut self, name: &str, winner: String, loser: &Path) {
+        let loser = loser.to_string_lossy().into_owned();
+        let legacy = format!("{loser}: prompt /{name} already loaded from {winner}");
+        let diagnostic = ResourceDiagnostic {
+            severity: DiagnosticSeverity::Warning,
+            path: Some(loser.clone()),
+            message: format!("name \"/{name}\" collision"),
+            collision: Some(ResourceCollision {
+                name: name.to_owned(),
+                winner_path: winner,
+                loser_path: loser,
+            }),
+        };
+        self.record(Origin::Prompt, legacy, diagnostic);
+    }
+
+    fn record(&mut self, origin: Origin, legacy: String, diagnostic: ResourceDiagnostic) {
+        let inventory = &mut self.inventory;
+        let (list, omitted) = match origin {
+            Origin::Prompt => (&mut inventory.prompt_diagnostics, &mut self.omitted.prompt),
+            Origin::Context => (
+                &mut inventory.context_diagnostics,
+                &mut self.omitted.context,
+            ),
+        };
+        if inventory.diagnostics.len() < MAX_DIAGNOSTICS {
+            inventory.diagnostics.push(legacy);
+            list.push(diagnostic);
+        } else {
+            *omitted += 1;
         }
     }
 }

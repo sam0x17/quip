@@ -15,6 +15,7 @@ fn max_size_prompt_text_round_trips_under_both_frame_limits() {
         action: ClientAction::ExpandPromptTemplate {
             session_id: SessionId::new(),
             input: text.clone(),
+            templates_only: false,
         },
     };
     let mut frame = serde_json::to_vec(&request).unwrap();
@@ -48,6 +49,7 @@ fn expansion_checks_the_decoded_text_size_on_every_wire_path() {
     let request = ClientAction::ExpandPromptTemplate {
         session_id,
         input: text.clone(),
+        templates_only: false,
     };
     let encoded = STANDARD.encode(&text);
     let response = ServerResult::ExpandedPrompt(Some(text));
@@ -74,5 +76,34 @@ fn expansion_distinguishes_empty_text_from_a_missing_template() {
     for invalid in ["%%%", "/w=="] {
         let response = json!({ "type": "expanded_prompt", "data": invalid });
         assert!(serde_json::from_value::<ServerResult>(response).is_err());
+    }
+}
+
+/// A daemon from before `templates_only` decodes neither more nor less than
+/// it did, and ignores the field when it is set.
+#[test]
+fn templates_only_is_sent_only_when_set() {
+    let session_id = SessionId::new();
+    let encoded = STANDARD.encode("/skill:x");
+    for templates_only in [false, true] {
+        let request = ClientAction::ExpandPromptTemplate {
+            session_id,
+            input: "/skill:x".into(),
+            templates_only,
+        };
+        let mut data = json!({ "session_id": session_id, "input": encoded });
+        if templates_only {
+            data["templates_only"] = json!(true);
+        }
+        let wire = json!({ "type": "expand_prompt_template", "data": data });
+        assert_eq!(serde_json::to_value(&request).unwrap(), wire);
+        let ClientAction::ExpandPromptTemplate {
+            templates_only: decoded,
+            ..
+        } = serde_json::from_value(wire).unwrap()
+        else {
+            panic!("expected a prompt expansion request");
+        };
+        assert_eq!(decoded, templates_only);
     }
 }

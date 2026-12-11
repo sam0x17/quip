@@ -41,8 +41,8 @@ pub struct SystemPromptFiles {
     pub append: Option<LoadedText>,
     /// The project `APPEND_SYSTEM.md`, the first project instruction entry.
     pub project_append: Option<LoadedText>,
-    /// `path: reason` for skipped candidates and unused project files.
-    pub diagnostics: Vec<String>,
+    /// The path and reason for each skipped candidate and unused project file.
+    pub diagnostics: Vec<(PathBuf, &'static str)>,
 }
 
 impl SystemPromptFiles {
@@ -97,9 +97,8 @@ impl SystemPromptFiles {
         None
     }
 
-    fn warn(&mut self, path: &Path, message: &str) {
-        self.diagnostics
-            .push(format!("{}: {message}", path.display()));
+    fn warn(&mut self, path: &Path, message: &'static str) {
+        self.diagnostics.push((path.to_owned(), message));
     }
 }
 

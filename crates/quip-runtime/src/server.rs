@@ -261,6 +261,8 @@ async fn serve_inner(
             crate::EnvironmentStore::open(&paths.state).ok(),
         );
         let mut supervisor = execution.map(|config| Supervisor::new(config, &paths, journal.clone(), live_settings)).transpose()?;
+        // Inventories list what the supervisor's turns offer.
+        let turns = supervisor.as_ref().map(Supervisor::turn_resources);
         if let Some(supervisor) = &mut supervisor {
             supervisor.recover_agents().await?;
             supervisor.recover_jobs().await?;
@@ -285,7 +287,7 @@ async fn serve_inner(
         };
         if let Some(on_ready) = options.on_ready.take() { on_ready(&lifecycle.status().identity)?; }
         let ephemeral_chats = EphemeralChats::default();
-        let resources = crate::resources::SessionResources::new(&paths);
+        let resources = crate::resources::SessionResources::new(&paths, turns);
         let mut clients = JoinSet::new();
         let mut tool_reap = tokio::time::interval(Duration::from_secs(1));
         tool_reap.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -388,7 +390,10 @@ async fn serve_inner(
                             if !matches!(action.as_ref(), BranchSummaryAction::Start(_)))
                         || matches!(&control.action, ClientAction::UserShell(action) if !matches!(action.as_ref(), UserShellAction::Start(_)))
                         || matches!(&control.action, ClientAction::Compact(action)
-                            if !matches!(action.as_ref(), CompactionAction::Start(_)));
+                            if !matches!(action.as_ref(), CompactionAction::Start(_)))
+                        // A view that starts no connect still answers while the daemon stops.
+                        || matches!(&control.action, ClientAction::Mcp(request)
+                            if matches!(request.action, McpSessionAction::View { connect: false, .. }));
                     if !admission.is_open() && !may_drain {
                         let _ = control.reply.send(Err(protocol(ErrorCode::Busy, "daemon admission is closed for shutdown")));
                     } else if let Some(supervisor) = &mut supervisor { supervisor.handle(control).await; }
@@ -687,10 +692,36 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
             resources
                 .query(journal, bound.as_ref(), session_id, None)
                 .await
-        } else if let ClientAction::ExpandPromptTemplate { session_id, input } = request.action {
-            resources
-                .query(journal, bound.as_ref(), session_id, Some(input))
-                .await
+        } else if let ClientAction::ExpandPromptTemplate {
+            session_id,
+            input,
+            templates_only,
+        } = request.action
+        {
+            if templates_only {
+                resources
+                    .expand_template(journal, bound.as_ref(), session_id, input)
+                    .await
+            } else {
+                resources
+                    .query(journal, bound.as_ref(), session_id, Some(input))
+                    .await
+            }
+        } else if let ClientAction::ReloadSessionResources { session_id } = request.action {
+            crate::execution::reload::reload(
+                control.as_ref(),
+                &admission,
+                &resources,
+                journal,
+                bound.as_ref(),
+                session_id,
+            )
+            .await?
+        } else if matches!(
+            request.action,
+            ClientAction::GetProjectTrust { .. } | ClientAction::SetProjectTrust(_)
+        ) {
+            Err(crate::trust::not_available())
         } else if matches!(request.action, ClientAction::GetDisplayProfile) {
             Ok(ServerResult::DisplayProfile(
                 crate::execution::DaemonDisplay::answer(display_profile.as_ref()).await,
@@ -920,6 +951,7 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                     | ClientAction::ListChatModels
                     | ClientAction::AgentCommand(_)
                     | ClientAction::KillJob { .. }
+                    | ClientAction::Mcp(_)
             ) || (control.is_some()
                 && (matches!(
                     &request.action,
@@ -958,6 +990,14 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                 } else if matches!(request.action, ClientAction::ListChatModels) {
                     // A journal-only daemon routes no models.
                     Ok(ServerResult::ChatModelCatalog(ChatModelCatalog::default()))
+                } else if let ClientAction::Mcp(mcp) = &request.action {
+                    crate::mcp::view::journal_only(
+                        journal,
+                        bound.is_some(),
+                        resources.paths(),
+                        mcp.session_id,
+                    )
+                    .await
                 } else {
                     Err(protocol(
                         ErrorCode::InvalidRequest,
@@ -1096,6 +1136,8 @@ fn mutation_session(action: &ClientAction) -> Option<SessionId> {
         | ClientAction::ListExtensionCommands { session_id, .. } => Some(*session_id),
         ClientAction::SetChatModels(request) => Some(request.session_id),
         ClientAction::RunExtensionCommand(request) => Some(request.session_id),
+        ClientAction::Mcp(request) => Some(request.session_id),
+        ClientAction::ReloadSessionResources { session_id } => Some(*session_id),
         ClientAction::UserShell(action) => Some(action.scope().session_id),
         ClientAction::GoalCommand(request) => Some(request.session_id),
         ClientAction::AgentCommand(request) => Some(request.session_id),
@@ -1257,7 +1299,8 @@ fn dispatch(
         | ClientAction::ListChatModels
         | ClientAction::GoalCommand(_)
         | ClientAction::AgentCommand(_)
-        | ClientAction::KillJob { .. } => {
+        | ClientAction::KillJob { .. }
+        | ClientAction::Mcp(_) => {
             return Err(quip_store::StoreError::Invalid(
                 "execution control requires the supervisor".into(),
             ));
@@ -1368,9 +1411,16 @@ fn dispatch(
         ClientAction::GetGoalCard { session_id } => {
             ServerResult::GoalCard(goals::session_card_goal(store, blobs, session_id)?)
         }
-        ClientAction::GetSessionResources { .. } | ClientAction::ExpandPromptTemplate { .. } => {
+        ClientAction::GetSessionResources { .. }
+        | ClientAction::ExpandPromptTemplate { .. }
+        | ClientAction::ReloadSessionResources { .. } => {
             return Err(quip_store::StoreError::Invalid(
                 "text resources are supplied by the runtime".into(),
+            ));
+        }
+        ClientAction::GetProjectTrust { .. } | ClientAction::SetProjectTrust(_) => {
+            return Err(quip_store::StoreError::Invalid(
+                "project trust is supplied by the runtime".into(),
             ));
         }
         ClientAction::GetDisplayProfile => {

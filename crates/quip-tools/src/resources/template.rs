@@ -1,6 +1,7 @@
 //! Parsing and argument substitution for upstream-compatible Markdown prompt templates.
 //! The upstream license accompanies this module in `UPSTREAM-LICENSE`.
 
+use crate::js_whitespace;
 use regex::{Captures, Regex};
 use std::{collections::HashMap, sync::LazyLock};
 use yaml_rust2::{
@@ -156,10 +157,6 @@ pub(super) fn expand(body: &str, raw_args: &str, max_bytes: usize) -> Result<Str
         append(&text[end..])?;
     }
     Ok(result)
-}
-
-pub(super) fn js_whitespace(c: char) -> bool {
-    (c.is_whitespace() && c != '\u{0085}') || c == '\u{feff}'
 }
 
 // Keep the all-argument string and token boundaries once. Every positional
