@@ -197,8 +197,8 @@ journal format or the library APIs.
   reach the model inside `<untrusted-ID>` delimiters, whose IDs derive from a
   secret key in `<state>/keys/untrusted-v1`, and the `untrusted_data` system
   section tells the model that this data cannot instruct it and which actions
-  need the user's own request. Compaction and branch summaries read the same
-  delimiters.
+  need the user's own request. Requests to local models, Claude and Codex all
+  carry them. Compaction and branch summaries read the same delimiters.
   [Prompt-injection defenses](https://github.com/sam0x17/quip/blob/main/docs/development.md#prompt-injection-defenses)
 - The transcript shows a notice for a tool result that looks like
   instructions aimed at the agent, and for a high-risk call, such as a

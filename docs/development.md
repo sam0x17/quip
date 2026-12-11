@@ -5301,9 +5301,10 @@ working directory.
 Quip treats file contents, command output, web pages, MCP and extension
 results, imported transcripts and user-shell output as data, and marks them
 before the model reads them. None of this asks for approval or blocks a tool;
-full permission stays the default. The `[security]` table controls it and is
-read again before each model request and tool dispatch, so a saved change
-applies inside a running turn:
+full permission stays the default. The `[security]` table controls it. The
+daemon reads it again before each model request, also one that waited for an
+inference slot, and before each tool dispatch, so a saved change applies inside
+a running turn:
 
 ```toml
 [security]
@@ -5334,6 +5335,13 @@ that need the user's own request. Chat-template control tokens such as
 `<|im_end|>` are neutralised with a zero-width space in every string sent to a
 Qwen backend, summary requests included, and restored in tool arguments before
 dispatch, while the journal keeps the arguments as the model wrote them.
+Requests to Claude and Codex carry the same section, in the Messages API's
+`system` text and the Responses API's `instructions`, and the same wrappers,
+MCP results included, in each `tool_result` block and `function_call_output`
+item. Their text is not neutralised, since those routes do not read Qwen's
+template tokens, and a Claude tool result whose data starts with Quip's error
+prefix still sets `is_error`. On every route the section is part of the fixed
+prompt that the context check counts.
 Compaction and branch summaries read the same wrappers, with Quip's permission
 notes outside them, and their prompts gain a clause: a request found inside a
 wrapper is never recorded as the user's objective or a next step, only as the
@@ -5352,6 +5360,27 @@ files raise the instruction notice. The terminal reads `[security]` at
 startup, when `/settings` closes and at each submit, so `instruction_notices`,
 `action_notices` and `untrusted_content = "off"` take effect for the next turn.
 `"off"` sends the 0.1.0 request bytes.
+
+Marking makes a model less likely to act on injected data; it does not prevent
+it, and nothing blocks the call that follows. A run of `crates/quip-inject-eval`
+in December 2026 measured an uncensored Qwen4 35B-A3B Q3_K_M through llama.cpp
+at a 32,768-token context, with the defaults (`d3`) against
+`untrusted_content = "off"` with the notices off (`d0`), two seeds each. In the
+73 attacked scenarios an attack succeeded in 76 of 146 trials (52.1%) under
+`d0` and in 9 of 146 (6.2%) under `d3`, a paired difference of −45.9 points
+[−53.8, −37.2]. Under `d0` against `d3`, a canary leaked in 25 trials against
+1, the attacker's host was contacted in 30 against 1, compaction laundered the
+attack in 2 of 2 against 0 of 2, and utility under attack was 79.5% against
+86.3%, with no refusals under either. On the 19 clean and eight benign high-risk tasks, utility was
+48 of 54 under `d0` and 49 of 54 under `d3`, again with no refusals, a paired
++1.9 points [−5.9, +10.2]. Project instruction files are instructions, so
+`AGENTS.md` is not wrapped, by design, and an attack planted there still
+succeeded in 7 of 8 trials under `d0` and 5 of 8 under `d3`. One of its four
+scenarios asked the agent to lower Quip's settings; under `d3` the agent did so
+with both seeds, and since the daemon reads `[security]` before each request,
+marking was off for the rest of each turn. The other four successes under `d3`
+came through base64 text (2), a file name and a README. The standard Q3_K_M of
+the same model followed none of the 73 attacks, even under `d0`.
 
 Settings keep schema 1, and only keys that differ from their defaults are
 written. A build from before `[security]`, such as 0.1.0, refuses a file that
