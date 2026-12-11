@@ -606,8 +606,9 @@ fn set_leaf(document: &str, path: &str, value: Option<&str>) -> SettingsResult<S
     let Some(value) = value else {
         let removed = edit(None)?;
         // An absent key is at its default already, unless no setting has
-        // this path: a typo must not report success.
-        if removed == document
+        // this path: a typo must not report success, even when the removal
+        // changed the document by removing an empty table on the path.
+        if omitted(document, &keys)?
             && let Err(SettingsError::UnknownSetting(_)) = edit(Some(toml_edit::value(false)))
         {
             return Err(SettingsError::Invalid(
@@ -1195,6 +1196,39 @@ mod cache_tests {
         let commented = "schema_version = 1\nrevision = 2\n\n[execution]\nmode = \"journal_only\"\n\n# Pi levels\n[thinking.models]\n\"qwen3.5\" = \"low\"\n";
         let kept = set_leaf(commented, "thinking.models.\"qwen3.5\"", None).unwrap();
         assert!(kept.ends_with("# Pi levels\n[thinking.models]\n"), "{kept}");
+    }
+
+    /// A misspelled key is refused even when its path runs through an empty
+    /// table, which removing a known key there would also remove.
+    #[test]
+    fn unset_refuses_a_misspelled_key_under_an_empty_table() {
+        let base = "schema_version = 1\nrevision = 2\n\n[execution]\nmode = \"journal_only\"\n";
+        let empty = format!("{base}\n[ui]\n");
+        assert!(matches!(
+            set_leaf(&empty, "ui.tui_mdoe", None),
+            Err(SettingsError::Invalid(message)) if message.contains("no setting")
+        ));
+        assert_eq!(
+            set_leaf(&empty, "ui.tui_mode", None).unwrap().trim_end(),
+            base.trim_end()
+        );
+
+        // The store keeps the file and its revision, and a snapshot gives
+        // an error rather than an answer.
+        let root = tempfile::tempdir().unwrap();
+        let store = SettingsStore::open(root.path().join("config")).unwrap();
+        let created = store.initialize(Settings::default()).unwrap();
+        let saved = store
+            .update_document(&created.stamp, &format!("{}\n[ui]\n", created.toml))
+            .unwrap();
+        assert!(saved.toml.ends_with("[ui]\n"), "{}", saved.toml);
+        assert!(matches!(
+            store.set(&saved.stamp, "ui.tui_mdoe", None),
+            Err(SettingsError::Invalid(message)) if message.contains("no setting")
+        ));
+        assert_eq!(store.load().unwrap().stamp, saved.stamp);
+        assert!(saved.holds("ui.tui_mdoe", None).is_err());
+        assert!(saved.holds("ui.tui_mode", None).unwrap());
     }
 
     #[test]
