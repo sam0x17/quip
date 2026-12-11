@@ -173,6 +173,15 @@ impl App {
         }
     }
 
+    /// After a `/settings` save: the daemon lists a chat's prompt paths and
+    /// extensions from the saved settings, so the listing reads them again,
+    /// quietly.
+    pub(super) fn read_resources_after_save(&self, actions: &mpsc::Sender<Action>) {
+        if let Some(session) = &self.session {
+            let _ = actions.try_send(Action::ReadResources(session.id));
+        }
+    }
+
     /// Whether a reload waits for its halves, which the UI tick polls.
     pub(super) fn reloading(&self) -> bool {
         self.reload.is_some()
