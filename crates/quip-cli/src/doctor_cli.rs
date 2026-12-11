@@ -1369,6 +1369,8 @@ mod tests {
                 compute_mode: Some(ComputeMode::ExclusiveProcess),
                 mig_enabled: None,
                 display_active: Some(true),
+                index: Some(0),
+                pci_bus_id: Some("00000000:01:00.0".into()),
             }])
         }
 

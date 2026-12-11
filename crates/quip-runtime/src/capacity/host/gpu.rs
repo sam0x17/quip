@@ -17,9 +17,12 @@ pub const NVIDIA_SMI: &str = "/usr/bin/nvidia-smi";
 /// before the minimum driver, because nvidia-smi rejects the whole query when
 /// it does not know one field.
 const DEVICE_FIELDS: &str = "--query-gpu=uuid,name,compute_cap,memory.total,driver_version";
-/// Fields that only refine eligibility. A failure of this query leaves them
-/// unknown and never makes a GPU ineligible.
-const DETAIL_FIELDS: &str = "--query-gpu=uuid,compute_mode,mig.mode.current,display_active";
+/// Fields that only refine eligibility or name a GPU for people. A failure
+/// of this query leaves them unknown and never makes a GPU ineligible.
+/// `index` and `pci.bus_id` are as old as the device query's fields, so
+/// adding them cannot make the query fail on a supported driver.
+const DETAIL_FIELDS: &str =
+    "--query-gpu=uuid,compute_mode,mig.mode.current,display_active,index,pci.bus_id";
 const FREE_FIELDS: &str = "--query-gpu=uuid,memory.free";
 /// Free memory and utilization in one query, for a probe's 1 Hz samples.
 /// `utilization.gpu` is as old as the other required fields.
@@ -32,8 +35,8 @@ pub trait GpuInventory: Send + Sync {
     /// Every GPU with the fields eligibility needs. Rows that do not parse
     /// are left out.
     fn devices(&self) -> io::Result<Vec<GpuDevice>>;
-    /// Best-effort fields: compute mode, MIG mode and whether the GPU drives
-    /// a display.
+    /// Best-effort fields: compute mode, MIG mode, whether the GPU drives a
+    /// display, and its `nvidia-smi` index and PCI bus ID.
     fn details(&self) -> io::Result<Vec<GpuDetails>>;
     /// Each GPU's free memory.
     fn free_memory(&self) -> io::Result<Vec<GpuFreeMemory>>;
@@ -123,6 +126,13 @@ pub struct GpuDetails {
     /// `None` when the GPU does not support MIG, such as a GeForce card.
     pub mig_enabled: Option<bool>,
     pub display_active: Option<bool>,
+    /// The index `nvidia-smi` shows, which follows PCI order, so labels for
+    /// people use it. It changes when a card moves to another slot, so
+    /// nothing that must stay stable, such as the CUDA order or a digest,
+    /// uses it.
+    pub index: Option<u32>,
+    /// Such as `00000000:01:00.0`.
+    pub pci_bus_id: Option<String>,
 }
 
 /// Which processes may create a CUDA context on a GPU.
@@ -201,14 +211,16 @@ pub fn parse_device_row(row: &str) -> Option<GpuDevice> {
     })
 }
 
-/// The GPUs in `--query-gpu=uuid,compute_mode,mig.mode.current,display_active`
-/// output. Rows that do not parse are left out.
+/// The GPUs in
+/// `--query-gpu=uuid,compute_mode,mig.mode.current,display_active,index,pci.bus_id`
+/// output. Rows that do not have exactly these fields or a valid UUID are
+/// left out, and a field that does not parse is `None`.
 pub fn parse_details(output: &str) -> Vec<GpuDetails> {
     output
         .lines()
         .filter_map(|row| {
             let fields: Vec<_> = row.split(',').map(str::trim).collect();
-            let [uuid, mode, mig, display] = fields.as_slice() else {
+            let [uuid, mode, mig, display, index, bus] = fields.as_slice() else {
                 return None;
             };
             valid_uuid(uuid).then(|| GpuDetails {
@@ -222,6 +234,8 @@ pub fn parse_details(output: &str) -> Vec<GpuDetails> {
                 },
                 mig_enabled: enabled(mig),
                 display_active: enabled(display),
+                index: index.parse().ok(),
+                pci_bus_id: pci_bus_id(bus).map(str::to_owned),
             })
         })
         .collect()
@@ -322,6 +336,20 @@ fn compute_capability(text: &str) -> Option<&str> {
         .then_some(text)
 }
 
+/// A PCI bus ID such as `00000000:01:00.0`: hexadecimal digits separated
+/// by colons and a dot.
+fn pci_bus_id(text: &str) -> Option<&str> {
+    let (address, function) = text.rsplit_once('.')?;
+    let parts: Vec<&str> = address.split(':').collect();
+    (matches!(parts.len(), 2 | 3)
+        && parts
+            .iter()
+            .chain([&function])
+            .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        && text.len() <= 32)
+        .then_some(text)
+}
+
 fn enabled(text: &str) -> Option<bool> {
     match text {
         "Enabled" => Some(true),
@@ -352,6 +380,7 @@ pub(crate) mod tests {
 
     pub const FIRST: &str = "GPU-00000001-2345-6789-abcd-ef0123456789";
     pub const SECOND: &str = "GPU-00000002-2345-6789-abcd-ef0123456789";
+    pub const THIRD: &str = "GPU-00000003-2345-6789-abcd-ef0123456789";
 
     /// A GPU inventory with scripted answers.
     #[derive(Default)]
@@ -419,6 +448,8 @@ pub(crate) mod tests {
             compute_mode: Some(mode),
             mig_enabled: mig,
             display_active: Some(display),
+            index: None,
+            pci_bus_id: None,
         }
     }
 
@@ -469,12 +500,13 @@ pub(crate) mod tests {
     #[test]
     fn detail_rows_name_mig_exclusive_mode_and_an_attached_display() {
         let output = format!(
-            "{FIRST}, Exclusive_Process, [N/A], Enabled\n\
-             {SECOND}, Prohibited, Enabled, Disabled\n\
-             GPU-00000003-2345-6789-abcd-ef0123456789, Default, Disabled, [N/A]\n\
+            "{FIRST}, Exclusive_Process, [N/A], Enabled, 1, 00000000:02:00.0\n\
+             {SECOND}, Prohibited, Enabled, Disabled, 0, 00000000:01:00.0\n\
+             {THIRD}, Default, Disabled, [N/A], [N/A], [N/A]\n\
              GPU-00000004-2345-6789-abcd-ef0123456789, Exclusive_Thread, [Not Supported], \
-             Disabled\n\
-             not a GPU, Default, Disabled, Disabled\n"
+             Disabled, 3, 0000:0A:00.0\n\
+             not a GPU, Default, Disabled, Disabled, 4, 00000000:05:00.0\n\
+             {FIRST}, Default, Disabled, Disabled\n"
         );
         let details = parse_details(&output);
         let fields: Vec<_> = details
@@ -517,7 +549,31 @@ pub(crate) mod tests {
                 ),
             ]
         );
+        // The index and PCI bus ID name the GPU for people; `[N/A]` leaves
+        // them unknown.
+        let places: Vec<_> = details
+            .iter()
+            .map(|detail| (detail.index, detail.pci_bus_id.as_deref()))
+            .collect();
+        assert_eq!(
+            places,
+            [
+                (Some(1), Some("00000000:02:00.0")),
+                (Some(0), Some("00000000:01:00.0")),
+                (None, None),
+                (Some(3), Some("0000:0A:00.0")),
+            ]
+        );
         assert_eq!(ComputeMode::ExclusiveProcess.name(), "Exclusive_Process");
+        for invalid in [
+            "01:00",
+            "00000000:01:00.",
+            ":01:00.0",
+            "0000:01:00.0x",
+            "a:b:c:d.0",
+        ] {
+            assert_eq!(pci_bus_id(invalid), None, "{invalid}");
+        }
     }
 
     #[test]
@@ -563,7 +619,8 @@ pub(crate) mod tests {
                  case \"$1\" in\n\
                  --query-gpu=uuid,name,*) printf '%s\\n' '{FIRST}, NVIDIA GeForce RTX 4090, 8.9, \
                  24564, 595.91.07' '{SECOND}, NVIDIA GeForce RTX 4090, 8.9, 24564, 595.91.07' ;;\n\
-                 --query-gpu=uuid,compute_mode,*) echo '{FIRST}, Default, [N/A], Disabled' ;;\n\
+                 --query-gpu=uuid,compute_mode,*) echo '{FIRST}, Default, [N/A], Disabled, 0, \
+                 00000000:01:00.0' ;;\n\
                  --query-gpu=uuid,memory.free) echo '{FIRST}, 1104' ;;\n\
                  --query-gpu=uuid,memory.free,utilization.gpu) echo '{FIRST}, 1104, 97' ;;\n\
                  --query-compute-apps=*) echo '{FIRST}, 4242, 22944' ;;\n\
@@ -574,9 +631,11 @@ pub(crate) mod tests {
         let devices = retry_busy(|| smi.devices()).unwrap();
         assert_eq!(devices.len(), 2);
         assert_eq!(devices[1].uuid, SECOND);
+        let details = smi.details().unwrap();
+        assert_eq!(details[0].compute_mode, Some(ComputeMode::Default));
         assert_eq!(
-            smi.details().unwrap()[0].compute_mode,
-            Some(ComputeMode::Default)
+            (details[0].index, details[0].pci_bus_id.as_deref()),
+            (Some(0), Some("00000000:01:00.0"))
         );
         assert_eq!(
             smi.free_memory().unwrap(),
@@ -607,6 +666,12 @@ pub(crate) mod tests {
             lines[0],
             "--query-gpu=uuid,name,compute_cap,memory.total,driver_version|\
              --format=csv,noheader,nounits|HOME=unset LANG=C"
+        );
+        assert!(
+            lines[1].starts_with(
+                "--query-gpu=uuid,compute_mode,mig.mode.current,display_active,index,pci.bus_id|"
+            ),
+            "{log}"
         );
         assert_eq!(lines.len(), 5, "{log}");
         assert!(
