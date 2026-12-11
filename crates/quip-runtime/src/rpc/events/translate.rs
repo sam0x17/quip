@@ -119,6 +119,7 @@ struct Block {
 
 pub(crate) struct Translator {
     session_id: SessionId,
+    /// The chat's selected branch, whose nodes and queue it shows.
     branch_id: BranchId,
     models: Vec<ChatModel>,
     display: Option<DisplayProfile>,
@@ -590,6 +591,13 @@ impl Translator {
         {
             // An older state of the run than the one read at binding.
             return;
+        }
+        if working(run.state) {
+            // A working run's branch is the selected one: the daemon selects
+            // no other while a run works and takes no node from a run whose
+            // branch is not selected. After a rewind, the branch selected
+            // since may not be the replayed run's.
+            self.branch_id = run.branch_id;
         }
         let was = self
             .run

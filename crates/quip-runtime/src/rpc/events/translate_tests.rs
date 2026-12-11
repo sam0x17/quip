@@ -761,6 +761,45 @@ fn a_rewound_stream_resumes_session_events_at_the_next_run() {
 }
 
 #[test]
+fn a_run_replayed_from_before_another_branch_was_selected_shows_its_nodes() {
+    let mut chat = Chat::new();
+    let branch_id = BranchId::new();
+    let selection = Event::BranchSelected {
+        branch_id,
+        metadata_revision: 1,
+    };
+    chat.event(selection.clone());
+    // The stream rewinds to before the selection and replays a run on the
+    // branch selected then.
+    chat.translator.detach();
+    assert_eq!(kinds(&chat.start()), ["agent_start", "turn_start"]);
+    let user = chat.user("hi");
+    assert_eq!(kinds(&user), ["message_start", "message_end"]);
+    assert_eq!(user[1]["message"]["role"], "user");
+    let reply = chat.reply(vec![text_block("Hello")]);
+    assert_eq!(
+        kinds(&reply),
+        [
+            "message_start",
+            "message_update:text_start",
+            "message_update:text_end",
+            "message_end",
+            "turn_end"
+        ]
+    );
+    assert_eq!(reply[3]["message"]["stopReason"], "stop");
+    assert_eq!(
+        reply[3]["message"]["content"],
+        json!([{"type": "text", "text": "Hello"}])
+    );
+    let ended = chat.run(RunState::Completed);
+    assert_eq!(kinds(&ended), ["agent_end", "agent_settled"]);
+    assert_eq!(ended[0]["messages"].as_array().unwrap().len(), 2);
+    // The selection comes again after the run.
+    assert_eq!(kinds(&chat.event(selection)), ["branch_changed"]);
+}
+
+#[test]
 fn a_compaction_preview_starts_compaction_and_its_checkpoint_ends_it() {
     let mut chat = Chat::new();
     chat.start();
