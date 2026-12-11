@@ -7,14 +7,16 @@ use super::{
     Builder, ContentBlock, Kind, MAX_BLOCKS, Rows, Section, TRUNCATED, TextBlobKind, fragment,
 };
 use ratatui::{
-    style::{Color, Modifier, Style},
+    style::{Color, Modifier},
     text::Span,
 };
 
-/// Pi's `SkillInvocationMessageComponent`: a padded box in the custom
-/// message colors. Collapsed, one line: a bold `[skill]` label, the name and
-/// the expand hint. Expanded, the label on its own line, then the name in
-/// bold and the content.
+/// Pi's `SkillInvocationMessageComponent`: a padded box with the custom
+/// message background. Collapsed, one line: the bold `[skill]` label, the
+/// name and the expand hint. Expanded, the label on its own line, then the
+/// name in bold and the content. The name and the content take
+/// `customMessageText` from the theme rather than from the card's rows, so
+/// they keep it where `custom` holds only the background.
 pub(super) fn skill_card(
     rows: &mut Rows,
     width: u16,
@@ -23,24 +25,25 @@ pub(super) fn skill_card(
     expanded: bool,
 ) {
     let style = rows.theme.custom;
+    let text = style.patch(rows.theme.custom_text);
     let label = rows.theme.custom_label;
     rows.blank(style);
     if !expanded {
         let spans = [
-            Span::styled("[skill]", label.add_modifier(Modifier::BOLD)),
-            Span::styled(" ", label),
-            Span::raw(section.title.as_str()),
+            Span::styled("[skill]", label),
+            // Pi's bold ends before the space after the label.
+            Span::styled(" ", label.remove_modifier(Modifier::BOLD)),
+            Span::styled(section.title.as_str(), text),
             Span::styled(" (ctrl+o to expand)", rows.theme.dim),
         ];
         rows.styled(&spans, width, style, true);
     } else {
-        let spans = [Span::styled("[skill]", label.add_modifier(Modifier::BOLD))];
-        rows.styled(&spans, width, style, true);
+        rows.styled(&[Span::styled("[skill]", label)], width, style, true);
         if markdown {
-            let text = format!("**{}**\n\n{}", section.title, section.body);
-            rows.markdown(&text, width, style, false);
+            let markdown = format!("**{}**\n\n{}", section.title, section.body);
+            rows.markdown(&markdown, width, text, false);
         } else {
-            let bold = Style::new().add_modifier(Modifier::BOLD);
+            let bold = text.add_modifier(Modifier::BOLD);
             rows.styled(
                 &[Span::styled(section.title.as_str(), bold)],
                 width,
@@ -48,7 +51,7 @@ pub(super) fn skill_card(
                 true,
             );
             rows.blank(style);
-            rows.padded(&section.body, width, style, style, true);
+            rows.padded(&section.body, width, text, style, true);
         }
     }
     rows.blank(style);
@@ -216,19 +219,28 @@ mod tests {
         message(Role::User, vec![ContentBlock::text(text)])
     }
 
+    /// A theme whose `custom` holds only the card's background, so the card
+    /// must take `customMessageText` from `custom_text`.
     fn theme() -> TranscriptTheme {
         TranscriptTheme {
             user: Style::new().bg(Color::Indexed(17)),
-            custom: Style::new().bg(Color::Indexed(53)).fg(Color::Indexed(250)),
-            custom_label: Style::new().fg(Color::Indexed(141)),
+            custom: Style::new().bg(Color::Indexed(53)),
+            custom_text: Style::new().fg(Color::Indexed(250)),
+            custom_label: Style::new()
+                .fg(Color::Indexed(141))
+                .add_modifier(Modifier::BOLD),
             dim: Style::new().fg(Color::Indexed(244)),
             ..TranscriptTheme::default()
         }
     }
 
     fn transcript(nodes: &[ConversationNode]) -> Transcript {
+        transcript_themed(nodes, theme())
+    }
+
+    fn transcript_themed(nodes: &[ConversationNode], theme: TranscriptTheme) -> Transcript {
         let mut transcript = Transcript::new();
-        transcript.set_theme(theme());
+        transcript.set_theme(theme);
         transcript.replace(nodes);
         transcript
     }
@@ -236,6 +248,33 @@ mod tests {
     fn text(rows: &[Line<'_>]) -> Vec<String> {
         rows.iter()
             .map(|row| row.to_string().trim_end().to_owned())
+            .collect()
+    }
+
+    /// What a reader sees of each span, as skill_pty.py compares it: a
+    /// glyph's foreground, background, bold and italic, and only the
+    /// background of blank cells.
+    type Visible = (String, Option<Color>, Option<Color>, bool, bool);
+
+    fn visible(rows: &[Line<'_>]) -> Vec<Vec<Visible>> {
+        rows.iter()
+            .map(|row| {
+                row.spans
+                    .iter()
+                    .map(|span| {
+                        let style = row.style.patch(span.style);
+                        let glyphs = !span.content.trim().is_empty();
+                        let modifier = |modifier| glyphs && style.add_modifier.contains(modifier);
+                        (
+                            span.content.to_string(),
+                            style.fg.filter(|_| glyphs),
+                            style.bg,
+                            modifier(Modifier::BOLD),
+                            modifier(Modifier::ITALIC),
+                        )
+                    })
+                    .collect()
+            })
             .collect()
     }
 
@@ -264,9 +303,9 @@ mod tests {
             rows[2].spans,
             [
                 Span::raw(" "),
-                Span::styled("[skill]", theme.custom_label.add_modifier(Modifier::BOLD)),
-                Span::styled(" ", theme.custom_label),
-                Span::raw("fixture"),
+                Span::styled("[skill]", theme.custom_label),
+                Span::styled(" ", theme.custom_label.remove_modifier(Modifier::BOLD)),
+                Span::styled("fixture", theme.custom.patch(theme.custom_text)),
                 Span::styled(" (ctrl+o to expand)", theme.dim),
             ]
         );
@@ -300,20 +339,34 @@ mod tests {
         let theme = theme();
         assert_eq!(
             rows[2].spans[1],
-            Span::styled("[skill]", theme.custom_label.add_modifier(Modifier::BOLD))
+            Span::styled("[skill]", theme.custom_label)
         );
-        let name = rows[3]
-            .spans
-            .iter()
-            .find(|span| span.content == "fixture")
-            .unwrap();
-        assert!(name.style.add_modifier.contains(Modifier::BOLD));
-        let emphasis = rows[7]
-            .spans
-            .iter()
-            .find(|span| span.content == "thing")
-            .unwrap();
-        assert!(emphasis.style.add_modifier.contains(Modifier::ITALIC));
+        let text_color = Some(Color::Indexed(250));
+        let visible = visible(&rows);
+        let span = |row: usize, content: &str| {
+            visible[row]
+                .iter()
+                .find(|span| span.0 == content)
+                .cloned()
+                .unwrap()
+        };
+        let card = theme.custom.bg;
+        assert_eq!(
+            span(3, "fixture"),
+            ("fixture".into(), text_color, card, true, false)
+        );
+        assert_eq!(
+            span(7, "thing"),
+            ("thing".into(), text_color, card, false, true)
+        );
+        // Every glyph of the content is in customMessageText.
+        for row in [5, 7] {
+            for span in &visible[row] {
+                if !span.0.trim().is_empty() {
+                    assert_eq!((span.1, span.2), (text_color, card), "{span:?}");
+                }
+            }
+        }
         assert!(rows[1..].iter().all(|row| row.style.bg == theme.custom.bg));
         // Without arguments there is no user message and no prompt mark.
         assert!(transcript.prompt_rows().is_empty());
@@ -464,9 +517,9 @@ mod tests {
         assert_eq!(
             rows[2].spans[1..],
             [
-                Span::styled("[skill]", theme.custom_label.add_modifier(Modifier::BOLD)),
-                Span::styled(" ", theme.custom_label),
-                Span::raw("fix-slop"),
+                Span::styled("[skill]", theme.custom_label),
+                Span::styled(" ", theme.custom_label.remove_modifier(Modifier::BOLD)),
+                Span::styled("fix-slop", theme.custom.patch(theme.custom_text)),
                 Span::styled(" (ctrl+o to expand)", theme.dim),
             ]
         );
@@ -486,6 +539,46 @@ mod tests {
                 "",
             ]
         );
-        assert!(rows[3].spans[1].style.add_modifier.contains(Modifier::BOLD));
+        let text_color = Some(Color::Indexed(250));
+        let visible = visible(&rows);
+        assert_eq!(
+            visible[3][1],
+            ("fix-slop".into(), text_color, theme.custom.bg, true, false)
+        );
+        assert_eq!(visible[5][1].1, text_color);
+    }
+
+    #[test]
+    fn the_card_looks_the_same_whether_custom_carries_the_text_color_or_only_the_background() {
+        // The application's theme on this branch patches customMessageText
+        // into `custom`; themes-keybindings keeps only the background there.
+        let background = theme();
+        let both = TranscriptTheme {
+            custom: background.custom.patch(background.custom_text),
+            ..background
+        };
+        let nodes = [
+            user(&format!("{BLOCK}\n\nhi")),
+            message(
+                Role::Assistant,
+                vec![ContentBlock::Skill {
+                    name: "fix-slop".into(),
+                    source_path: "/skills/fix_slop/SKILL.md".into(),
+                    source: BlobRef {
+                        sha256: "c".repeat(64),
+                        byte_length: 120,
+                        media_type: "text/markdown".into(),
+                    },
+                }],
+            ),
+        ];
+        for expanded in [false, true] {
+            let [first, second] = [background, both].map(|theme| {
+                let mut transcript = transcript_themed(&nodes, theme);
+                transcript.set_visibility(true, expanded);
+                visible(transcript.rows(80))
+            });
+            assert_eq!(first, second, "expanded: {expanded}");
+        }
     }
 }

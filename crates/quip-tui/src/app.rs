@@ -544,7 +544,8 @@ impl App {
             accent: role("accent"),
             error: role("error"),
             warning: role("warning"),
-            custom_label: role("customMessageLabel"),
+            custom_text: role("customMessageText"),
+            custom_label: role("customMessageLabel").add_modifier(ratatui::style::Modifier::BOLD),
             dim: role("dim"),
         });
     }

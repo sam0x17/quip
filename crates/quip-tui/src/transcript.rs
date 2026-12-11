@@ -55,7 +55,10 @@ pub(crate) struct TranscriptTheme {
     pub(crate) accent: Style,
     pub(crate) error: Style,
     pub(crate) warning: Style,
-    /// Pi's `customMessageLabel`, for the `[skill]` label.
+    /// Pi's `customMessageText`: the text of a skill card. `custom` carries
+    /// the card's background.
+    pub(crate) custom_text: Style,
+    /// Pi's bold `customMessageLabel`, for the `[skill]` label.
     pub(crate) custom_label: Style,
     /// Pi's `dim`, for the hint after a collapsed card.
     pub(crate) dim: Style,
@@ -75,7 +78,8 @@ impl Default for TranscriptTheme {
             accent: ACCENT,
             error: ERROR,
             warning: WARNING,
-            custom_label: ACCENT,
+            custom_text: Style::new(),
+            custom_label: ACCENT.add_modifier(Modifier::BOLD),
             dim: MUTED,
         }
     }
