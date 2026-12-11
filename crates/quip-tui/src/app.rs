@@ -452,6 +452,8 @@ struct App {
     branch: Option<Branch>,
     run: Option<Run>,
     goal: Option<GoalCard>,
+    /// Whether the worker reported the goal card since the chat was shown.
+    goal_loaded: bool,
     agent: Option<AgentCard>,
     /// The attached chat's agent mail, for the pending area.
     mailbox: Option<Box<MailboxSummary>>,
@@ -587,6 +589,7 @@ impl Default for App {
             branch: None,
             run: None,
             goal: None,
+            goal_loaded: false,
             agent: None,
             mailbox: None,
             preview: None,
@@ -1069,6 +1072,7 @@ impl App {
                 self.run = run;
                 self.input_queue = None;
                 self.goal = None;
+                self.goal_loaded = false;
                 self.agent = None;
                 self.mailbox = None;
                 self.transcript.set_agent_names(&names);
@@ -1447,6 +1451,7 @@ impl App {
                     .is_some_and(|session| session.id == session_id)
                 {
                     self.goal = goal.clone();
+                    self.goal_loaded = true;
                 }
                 if let Some(row) = self
                     .rows

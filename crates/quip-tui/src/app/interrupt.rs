@@ -5,10 +5,13 @@
 //! place of the stopped one. The pause goes first, so the turn takes no more
 //! of the queue, and the queue is taken only once the daemon accepted the
 //! pause. A goal's turn, a sub-agent's and one on another branch keep their
-//! queue for when they go on, and Alt+Up still takes it.
+//! queue for when they go on, and Alt+Up still takes it. So does any turn
+//! until the worker has reported the chat's goal card since the chat was
+//! shown: before that, a goal's turn looks like a one-off turn.
 //!
-//! `app.rs` holds only the `pause_restore` field, the run loop's call to
-//! [`App::follow_pause`] after each update, `/pause` calling
+//! `app.rs` holds only the `pause_restore` and `goal_loaded` fields, with
+//! the lines that reset and set the latter beside `goal`, the run loop's
+//! call to [`App::follow_pause`] after each update, `/pause` calling
 //! [`App::interrupt`] and the arm for `Update::RestoredAfterPause`; `pause`,
 //! `update` and Alt+Up's restore are as they were.
 
@@ -32,7 +35,9 @@ impl App {
     /// can start it over, take its queue once the pause is accepted.
     pub(super) fn interrupt(&mut self, actions: &mpsc::Sender<Action>) {
         let restore = match (&self.session, &self.branch, &self.run) {
-            (Some(session), Some(branch), Some(run)) if self.starts_over(session, branch, run) => {
+            (Some(session), Some(branch), Some(run))
+                if self.goal_loaded && self.starts_over(session, branch, run) =>
+            {
                 Some(Restore {
                     session: session.id,
                     branch: branch.id,

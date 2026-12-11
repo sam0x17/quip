@@ -3433,7 +3433,8 @@ sends the text as a new turn in place of it, as described below, unless the
 turn left a tool call unsettled. This happens only for a root chat's turn on
 the branch shown that no goal holds: a goal's turn, a sub-agent's and one on
 another branch only pause, and keep their queue for when they go on, where
-Alt+Up still takes it. When the daemon refuses the take, as when the queue
+Alt+Up still takes it. So does any turn in the moment after a chat is shown,
+before the client has read whether a goal holds it. When the daemon refuses the take, as when the queue
 would not fit the editor beside the draft, every message stays queued and goes
 to the turn that comes next on the branch. The status then gives the daemon's
 reason, as in

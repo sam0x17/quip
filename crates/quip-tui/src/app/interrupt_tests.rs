@@ -25,12 +25,8 @@ fn queued(kind: QueuedInputKind, text: &str) -> QueuedInput {
     }
 }
 
-/// An attached chat whose turn works with one steering message and one
-/// follow-up queued, as the pending lines show them.
-fn working() -> (App, Run) {
-    let mut app = attached();
-    let run = running(&app);
-    app.run = Some(run.clone());
+/// The pending lines for one steering message and one follow-up.
+fn previews(app: &mut App) {
     let branch = app.branch.as_ref().unwrap().id;
     app.input_queue = Some((
         branch,
@@ -45,6 +41,21 @@ fn working() -> (App, Run) {
             },
         ],
     ));
+}
+
+/// An attached chat without a goal, as the worker reported, whose turn
+/// works with one steering message and one follow-up queued, as the pending
+/// lines show them.
+fn working() -> (App, Run) {
+    let mut app = attached();
+    let run = running(&app);
+    app.run = Some(run.clone());
+    let session_id = app.session.as_ref().unwrap().id;
+    app.update(Update::GoalCard {
+        session_id,
+        goal: None,
+    });
+    previews(&mut app);
     (app, run)
 }
 
@@ -212,6 +223,42 @@ fn turns_that_cannot_start_over_keep_their_queue() {
         assert_eq!(app.editor.text(), "draft");
         assert!(!app.input_queue.as_ref().unwrap().1.is_empty());
     }
+}
+
+/// Until the worker reports the goal card after the chat was shown, as
+/// after a reattach of the same chat, a goal's turn looks like a one-off
+/// turn, so Escape only pauses and the goal keeps its queue.
+#[test]
+fn escape_before_the_goal_card_is_read_only_pauses() {
+    let (mut app, run) = working();
+    let session = app.session.clone().unwrap();
+    app.update(Update::GoalCard {
+        session_id: session.id,
+        goal: Some(GoalCard {
+            objective: "ship it".into(),
+            status: GoalStatusKind::Running,
+            blocked_on: None,
+        }),
+    });
+    app.update(Update::Attached {
+        ephemeral: false,
+        session: Box::new(session),
+        branch: app.branch.clone().unwrap(),
+        nodes: Vec::new(),
+        run: Some(run.clone()),
+        summaries: Vec::new(),
+        names: Default::default(),
+    });
+    assert!(app.goal.is_none());
+    previews(&mut app);
+    let (tx, mut rx) = mpsc::channel(4);
+    app.editor.set_text("draft").unwrap();
+    escape(&mut app, &tx);
+    assert!(matches!(rx.try_recv(), Ok(Action::Pause(lease)) if lease == run.lease()));
+    pause_accepted(&mut app, &run, &tx);
+    assert!(rx.try_recv().is_err(), "the queue was taken");
+    assert_eq!(app.editor.text(), "draft");
+    assert_eq!(app.input_queue.as_ref().unwrap().1.len(), 2);
 }
 
 /// A refused pause takes nothing, a queue too large for the editor stays

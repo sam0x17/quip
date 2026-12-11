@@ -661,7 +661,9 @@ struct Worker {
     attached: Option<Session>,
     branch: Option<Branch>,
     run: Option<Run>,
-    goal_card: Option<GoalCard>,
+    /// The attached chat's goal card as last reported, or `None` until it
+    /// is first read after the attach.
+    goal_card: Option<Option<GoalCard>>,
     agent_card: Option<AgentCard>,
     mailbox: Option<Box<MailboxSummary>>,
     goal_refresh: Option<Instant>,

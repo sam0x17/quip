@@ -112,3 +112,74 @@ async fn a_refused_take_after_a_pause_says_the_queue_stays_queued_and_why() {
     .await
     .unwrap();
 }
+
+/// The worker reports the chat's goal card once after each attach, even
+/// when the chat has no goal, so Escape can tell a chat without a goal from
+/// one whose card is not read yet. A daemon that serves no cards counts as
+/// one without goals.
+#[tokio::test]
+async fn the_goal_card_is_reported_once_after_each_attach_even_without_a_goal() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_directory, paths, listener) = fixture();
+        let (session, _) = session();
+        let id = session.id;
+        let card = GoalCard {
+            objective: "ship it".into(),
+            status: GoalStatusKind::Running,
+            blocked_on: None,
+        };
+        let unserved = || {
+            Err(ProtocolError::new(
+                ErrorCode::InvalidRequest,
+                "invalid operation: no goal cards here",
+            ))
+        };
+        let answers = vec![
+            Ok(None),
+            Ok(None),
+            Ok(Some(card.clone())),
+            Ok(Some(card.clone())),
+            unserved(),
+            unserved(),
+        ];
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            for answer in answers {
+                let request = read_request(&mut stream).await;
+                assert!(matches!(
+                    request.action,
+                    ClientAction::GetGoalCard { session_id } if session_id == id
+                ));
+                reply_result(&mut stream, &request, answer.map(ServerResult::GoalCard)).await;
+            }
+        });
+        let mut worker = worker(paths);
+        let (updates, mut rx) = mpsc::channel(8);
+        worker.updates = updates;
+        let mut read = async |worker: &mut Worker, attached: bool| {
+            if attached {
+                // As an attach does.
+                worker.goal_card = None;
+            }
+            worker.refresh_goal_card(id).await;
+            let mut cards = Vec::new();
+            while let Ok(update) = rx.try_recv() {
+                if let Update::GoalCard { session_id, goal } = update {
+                    assert_eq!(session_id, id);
+                    cards.push(goal);
+                }
+            }
+            cards
+        };
+        assert_eq!(read(&mut worker, true).await, vec![None]);
+        assert_eq!(read(&mut worker, false).await, Vec::new());
+        assert_eq!(read(&mut worker, false).await, vec![Some(card.clone())]);
+        assert_eq!(read(&mut worker, true).await, vec![Some(card)]);
+        assert_eq!(read(&mut worker, true).await, vec![None]);
+        assert_eq!(read(&mut worker, false).await, Vec::new());
+        server.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
