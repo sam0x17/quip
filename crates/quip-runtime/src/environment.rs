@@ -54,11 +54,17 @@ fn invalid_environment() -> RuntimeError {
     RuntimeError::State("environment is invalid or exceeds the snapshot limit".into())
 }
 
+/// `perf_trace::VARIABLE`, which is behind the `client` feature.
+const PERF_TRACE_VARIABLE: &str = "QUIP_PERF_TRACE";
+
 /// This process's environment as a snapshot records it. A test build's fault
 /// plan variables stay out, so a plan for the daemon or a CLI never reaches the
-/// tools, servers and extensions that the snapshot launches.
+/// tools, servers and extensions that the snapshot launches, and so does the
+/// performance trace's directory, so a traced client's chat never traces them.
 fn current_variables() -> impl Iterator<Item = (OsString, OsString)> {
-    std::env::vars_os().filter(|(name, _)| !quip_types::fault::reserved(name))
+    std::env::vars_os().filter(|(name, _)| {
+        !quip_types::fault::reserved(name) && name.as_os_str() != PERF_TRACE_VARIABLE
+    })
 }
 
 fn inline_environment(variables: RawVariables) -> InlineEnvironment {
@@ -459,6 +465,7 @@ mod tests {
             .args(["--exact", &helper, "--ignored", "--nocapture"])
             .env("QUIP_FAULTS", "daemon:tool.dispatch.after_start=pause")
             .env("QUIP_FAULT_MARKERS", directory.path())
+            .env(crate::perf_trace::VARIABLE, directory.path())
             .env(CAPTURE_CONTROL, "kept")
             .env(CAPTURE_STATE, directory.path())
             .output()
@@ -473,6 +480,7 @@ mod tests {
             assert!(names.contains(&CAPTURE_STATE), "{line}");
             assert!(!names.contains(&"QUIP_FAULTS"), "{line}");
             assert!(!names.contains(&"QUIP_FAULT_MARKERS"), "{line}");
+            assert!(!names.contains(&crate::perf_trace::VARIABLE), "{line}");
         }
     }
 
