@@ -1116,7 +1116,7 @@ mod setup_tests {
             store.update(&current.stamp, settings).unwrap();
         };
         elsewhere(|settings| {
-            settings.appearance.hide_thinking = true;
+            settings.appearance.hide_thinking = false;
             settings.system_prompt = "Saved elsewhere.".into();
         });
 
@@ -1124,7 +1124,7 @@ mod setup_tests {
         edited.agents.permissions.files = AgentFileAccess::ReadWrite;
         let saved = store.update_live(&opened, &edited).unwrap().settings;
         assert_eq!(saved.agents.permissions.files, AgentFileAccess::ReadWrite);
-        assert!(saved.appearance.hide_thinking);
+        assert!(!saved.appearance.hide_thinking);
         assert_eq!(saved.system_prompt, "Saved elsewhere.");
 
         // `[agents]`, changed elsewhere since the edit began.

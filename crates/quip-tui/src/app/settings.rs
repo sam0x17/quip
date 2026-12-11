@@ -1556,7 +1556,7 @@ mod tests {
             initial: modal.original.clone(),
         });
         modal.draft.agents.permissions = quip_types::AgentPermissions::RESEARCH;
-        modal.draft.appearance.hide_thinking = true;
+        modal.draft.appearance.hide_thinking = false;
         modal.draft.model_alias = Some("qwen4-standard".into());
         select(&mut modal, 12);
         let outcome = tokio::time::timeout(std::time::Duration::from_secs(1), async {
