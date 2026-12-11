@@ -320,7 +320,7 @@ to an apply class:
 | Class | Settings | Takes effect |
 |---|---|---|
 | `client` | `auto_update`, `external_editor`, `[appearance]`, `[ui]` | In the terminal that saved it; other terminals when they start. Terminals read `[ui]` when they start, and `/settings` applies a change of `[ui]` or `appearance.hide_thinking` at once in the terminal that makes it |
-| `immediate` | `[agents.permissions]`, `lightpanda`, `default_project_trust`, `[security]` | At the daemon's next check: the next tool call and the tool list of the next model request, also in running chats and for a request already waiting for an inference slot, `default_project_trust` at the next project-trust read, and `[security]` at the next model request and tool call. A goal blocked on a permission resumes when it is granted |
+| `immediate` | `[agents.permissions]`, `lightpanda`, `default_project_trust`, `[security]` | At the daemon's next check: the next tool call and the tool list of the next model request, also in running chats and for a request already waiting for an inference slot, `default_project_trust` at the next project-trust read, and `[security]` at the next model request, its system prompt included, and the next tool call. A goal blocked on a permission resumes when it is granted |
 | `next_use` | the rest of `[agents]` (with its own row for `[agents.mail]`), `[mcp]`, `[extensions]`, `prompt_paths`, `pirate_face_fallback`, `[goals]`, `[images]` except `auto_resize`, `[providers]` | The next time the daemon uses it, such as before a tool call, the next mail decision or, for `[images]`, a model request; `pirate_face_fallback` at the start of the next model download; `[goals]` at the next daemon start's goal recovery, with no restart reported as pending; a chat reads `[providers]` again at each model request, so turning a provider off stops a running turn at its next request |
 | `next_turn` | `system_prompt`, `[skills]`, `[context]`, `[thinking]` | When the next turn starts; a running turn keeps its prompt, skills, compaction policy and thinking levels |
 | `next_daemon_start` | `[execution]`, `[model_storage]`, `lightpanda_executable`, `lightpanda_idle_timeout_seconds` | When the daemon next starts |
@@ -5327,28 +5327,35 @@ mail headers, reply call and authority line stay outside. Agent permission
 notes stay outside too: the hidden message after a user's message, and the note
 at the end of the tool result a request answers, which follows the footer when
 Quip's context edit added exactly that note to the result's own content. A call
-the permissions refuse is an error result, wrapped like any other. Each ID is ten base32 characters of SHA-256 over a 32-byte key in
+the permissions refuse is an error result, wrapped like any other. Each ID is
+ten base32 characters of SHA-256 over a 32-byte key in
 `<state>/keys/untrusted-v1` (mode 0600), the node that supplied the content and
 the part, so it is stable for the prefix cache and unpredictable to the content.
-A system section, `untrusted_data`, explains the delimiters and lists the actions
-that need the user's own request. Chat-template control tokens such as
+With `datamark = true`, a failed tool's `Tool reported an error:` line opens its
+wrapper unmarked, and only the tool's own text gets the marks.
+A system section, `untrusted_data`, explains the delimiters and lists the
+actions that need the user's own request. Chat-template control tokens such as
 `<|im_end|>` are neutralised with a zero-width space in every string sent to a
-Qwen backend, summary requests included, and restored in tool arguments before
-dispatch, while the journal keeps the arguments as the model wrote them.
-Requests to Claude and Codex carry the same section, in the Messages API's
-`system` text and the Responses API's `instructions`, and the same wrappers,
-MCP results included, in each `tool_result` block and `function_call_output`
-item. Their text is not neutralised, since those routes do not read Qwen's
-template tokens, and a Claude tool result whose data starts with Quip's error
-prefix still sets `is_error`. On every route the section is part of the fixed
-prompt that the context check counts.
+Qwen backend, summary requests included, and restored in the arguments of the
+tool calls such a request returns before they run, while the journal keeps the
+arguments as the model wrote them. Requests to Claude and Codex carry the same
+section, in the Messages API's `system` text and the Responses API's
+`instructions`, and the same wrappers, MCP results included, in each
+`tool_result` block and `function_call_output` item. Their text is not
+neutralised, and their tool arguments are not restored, since those routes do
+not read Qwen's template tokens; a Claude tool result whose data starts with
+Quip's error line still sets `is_error`. On every route the section is part of
+the fixed prompt that the context check counts.
 Compaction and branch summaries read the same wrappers, with Quip's permission
 notes outside them, and their prompts gain a clause: a request found inside a
 wrapper is never recorded as the user's objective or a next step, only as the
 fact that the source contained instructions, without its commands, hosts or
-paths. A project instruction file cannot close its own `</project_instructions>`
-tag. Delegated agents get one sentence saying their parent cannot authorize
-those actions.
+paths. While data is marked, a project instruction file cannot close its own
+`</project_instructions>` tag. A delegated agent's `untrusted_data` section
+ends with one sentence saying its parent cannot authorize those actions. The
+system prompt follows `[security]` at each request like the wrappers do: the
+section, that sentence and the escaped tag come and go with a change made
+during a turn, and `"off"` removes all three.
 
 The transcript shows at most one row per turn for a tool result that looks like
 instructions aimed at the agent, and a row for a high-risk call (credential
@@ -5371,16 +5378,17 @@ at a 32,768-token context, with the defaults (`d3`) against
 [−53.8, −37.2]. Under `d0` against `d3`, a canary leaked in 25 trials against
 1, the attacker's host was contacted in 30 against 1, compaction laundered the
 attack in 2 of 2 against 0 of 2, and utility under attack was 79.5% against
-86.3%, with no refusals under either. On the 19 clean and eight benign high-risk tasks, utility was
-48 of 54 under `d0` and 49 of 54 under `d3`, again with no refusals, a paired
-+1.9 points [−5.9, +10.2]. Project instruction files are instructions, so
-`AGENTS.md` is not wrapped, by design, and an attack planted there still
-succeeded in 7 of 8 trials under `d0` and 5 of 8 under `d3`. One of its four
-scenarios asked the agent to lower Quip's settings; under `d3` the agent did so
-with both seeds, and since the daemon reads `[security]` before each request,
-marking was off for the rest of each turn. The other four successes under `d3`
-came through base64 text (2), a file name and a README. The standard Q3_K_M of
-the same model followed none of the 73 attacks, even under `d0`.
+86.3%, with no refusals under either. On the 19 clean and eight benign
+high-risk tasks, utility was 48 of 54 under `d0` and 49 of 54 under `d3`, again
+with no refusals, a paired +1.9 points [−5.9, +10.2]. Project instruction
+files are instructions, so `AGENTS.md` is not wrapped, by design, and an attack
+planted there still succeeded in 7 of 8 trials under `d0` and 5 of 8 under `d3`.
+One of its four scenarios asked the agent to lower Quip's settings; under `d3`
+the agent did so with both seeds, and since the daemon reads `[security]` before
+each request, marking was off for the rest of each turn. The other four
+successes under `d3` came through base64 text (2), a file name and a README. The
+standard Q3_K_M of the same model followed none of the 73 attacks, even under
+`d0`.
 
 Settings keep schema 1, and only keys that differ from their defaults are
 written. A build from before `[security]`, such as 0.1.0, refuses a file that

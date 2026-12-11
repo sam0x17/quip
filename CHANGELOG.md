@@ -208,9 +208,9 @@ journal format or the library APIs.
   the system section and `"off"` sends the 0.1.0 requests;
   `instruction_notices` and `action_notices` turn the notices off; and
   `wrapper_notes`, `reminder` and `datamark` add opt-in defenses. The daemon
-  applies a change at the next model request or tool call, also in a running
-  turn. A build from before the table, such as 0.1.0, refuses a file that has
-  it.
+  applies a change at the next model request, its system prompt included, or
+  tool call, also in a running turn. A build from before the table, such as
+  0.1.0, refuses a file that has it.
 - `protocol = "llama_cpp"` for an `external_qwen` endpoint sends an external
   llama.cpp server the reasoning fields and token-count requests of Quip's
   managed llama.cpp backend. A build from before the key refuses a file that
@@ -307,12 +307,13 @@ journal format or the library APIs.
   `untrusted_content = "mark"` is the default: the system prompt gains the
   `untrusted_data` section, data arrives inside delimiters, chat-template
   control tokens such as `<|im_end|>` in text sent to a Qwen backend gain a
-  zero-width space, which tool arguments lose again before the tool runs, and
-  a project instruction file cannot close its own `</project_instructions>`
-  tag.
-  Delegated agents are told that their parent cannot authorize the actions
-  that need the user's own request. `untrusted_content = "off"` under
-  `[security]` restores the 0.1.0 requests.
+  zero-width space, which the arguments of the tool calls such a request
+  returns lose again before the tool runs, and a project instruction file
+  cannot close its own `</project_instructions>` tag. A delegated agent's
+  `untrusted_data` section ends by telling it that its parent cannot
+  authorize the actions that need the user's own request.
+  `untrusted_content = "off"` under `[security]` restores the 0.1.0
+  requests, from the next request of a running turn.
   [Prompt-injection defenses](https://github.com/sam0x17/quip/blob/main/docs/development.md#prompt-injection-defenses)
 
 ### Removed

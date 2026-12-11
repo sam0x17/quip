@@ -117,7 +117,10 @@ evaluation harness, is not published either; `publish = false` keeps
    The rehearsal packages every crate, runs each package's tests from its
    archive and installs `quip-cli` from a temporary local registry. The dry run
    packages each crate, builds its library and binaries (not its tests) against
-   the packages before it, and stops short of uploading. Fix any warning, such
+   the packages before it, and stops short of uploading. Give it a fresh
+   `CARGO_TARGET_DIR`, such as one from `mktemp -d`, since Cargo reuses an
+   earlier extraction of its temporary registry and can then build a stale
+   package of a crate whose version has not changed. Fix any warning, such
    as a yanked dependency in `Cargo.lock`, before going on. The exception is
    Cargo's "ignoring test ... is not included in the published package" for
    each test that a crate's `include` list leaves out.
