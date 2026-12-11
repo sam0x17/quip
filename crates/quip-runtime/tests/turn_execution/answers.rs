@@ -491,6 +491,205 @@ async fn finished_child_answers_and_keeps_its_result_byte_identical() {
     daemon.stop().await;
 }
 
+/// The tools an answer run's framing names when it may only use mail.
+const MAIL_ONLY_TOOLS: &str =
+    "agent_send (update, question, answer), agent_list, agent_result and agent_mail_read";
+
+/// The project instruction in the directory the root runs in, which a
+/// request's system prompt carries only when its run executes there.
+const ROOT_RULE: &str = "root-directory-rule";
+
+/// Points `chat` at `directory` in place of its missing stored directory.
+async fn override_cwd(
+    client: &mut Client,
+    chat: &Session,
+    directory: &std::path::Path,
+    descendants: bool,
+) {
+    let expected_revision = crate::environment::current(client, chat)
+        .await
+        .metadata_revision;
+    crate::environment::change_binding(
+        client,
+        Command::SetSessionCwdOverride {
+            session_id: chat.id,
+            expected_revision,
+            cwd: Some(directory.to_str().unwrap().into()),
+            descendants,
+        },
+    )
+    .await
+    .unwrap();
+}
+
+/// A root whose stored directory is gone and which runs in an override
+/// that holds [`ROOT_RULE`], returned with that override.
+async fn overridden_root(fixture: &Fixture, client: &mut Client, name: &str) -> (Session, PathBuf) {
+    let gone = fixture.cwd.join("gone");
+    fs::create_dir(&gone).unwrap();
+    let root = crate::environment::chat_in(fixture, client, &gone).await;
+    fs::remove_dir(&gone).unwrap();
+    let directory = fixture.cwd.join(name);
+    fs::create_dir(&directory).unwrap();
+    fs::write(directory.join("AGENTS.md"), ROOT_RULE).unwrap();
+    override_cwd(client, &root, &directory, true).await;
+    (root, directory)
+}
+
+/// The user asks the finished `child`, whose own directory is gone; it
+/// answers in one turn with mail tools only, in the directory that holds
+/// [`ROOT_RULE`].
+async fn answers_with_mail_only(
+    client: &mut Client,
+    listener: &TcpListener,
+    root: SessionId,
+    child: AgentId,
+) {
+    let asked = user_mail(client, (root, child), MailKind::Question, QUESTION).await;
+    let (mut call, body) = request(listener).await;
+    assert!(from_child(&body));
+    assert_model_mail(&body, QUESTION, AgentMailOrigin::User);
+    let context = text(&body);
+    assert!(context.contains(MAIL_ONLY_TOOLS), "{context}");
+    assert!(context.contains(ROOT_RULE), "{context}");
+    reply(
+        &mut call,
+        &send_call(
+            "answer",
+            json!({
+                "recipient": root, "kind": "answer", "body": ANSWER,
+                "reply_to": asked.item.mail.id,
+            }),
+        ),
+    )
+    .await;
+    let (mut call, body) = request(listener).await;
+    assert!(from_child(&body));
+    say(&mut call, "Answered.").await;
+    settle_root(client, listener, root).await;
+    child_at(client, child, AgentState::Complete).await;
+}
+
+/// A finished worktree child whose worktree is gone answers from its
+/// root's override while the root's stored directory is missing.
+#[tokio::test]
+async fn finished_worktree_child_answers_from_its_roots_override() {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture
+        .start_config(Some(concurrent_config(&endpoint)))
+        .await;
+    let (root, _) = overridden_root(&fixture, &mut client, "override").await;
+    drop(client);
+    daemon.stop().await;
+
+    // The child completes in a worktree of its own, as its controller
+    // records a report, and its worktree is removed afterwards.
+    let child = SessionId::new();
+    let worktree = fixture
+        .cwd
+        .parent()
+        .unwrap()
+        .join(format!("worktree-{child}"));
+    fs::create_dir(&worktree).unwrap();
+    {
+        let mut store = quip_store::Store::open(fixture.paths.database()).unwrap();
+        let blobs = quip_store::BlobStore::open(fixture.paths.state.join("blobs")).unwrap();
+        let policy = quip_store::AgentPolicy::new("fixture-qwen".into());
+        let spawn = AgentCommand::Spawn(Box::new(SpawnAgent {
+            id: child,
+            parent_id: root.id,
+            branch_id: BranchId::new(),
+            parent_goal: None,
+            name: "Child".into(),
+            objective: "Change the fixture in a worktree of its own.".into(),
+            model: None,
+            permissions: AgentPermissions {
+                files: AgentFileAccess::ReadWrite,
+                shell: true,
+                browser: false,
+                spawn: false,
+            },
+            workspace: AgentWorkspace::Worktree {
+                directory: worktree.to_str().unwrap().into(),
+                branch: format!("quip/{child}"),
+                base_commit: "a".repeat(40),
+            },
+        }));
+        let complete = AgentCommand::Update {
+            id: child,
+            expected_revision: 1,
+            state: AgentState::Complete,
+            reason: None,
+            result: Some(Box::new(AgentResult {
+                summary: RESULT.into(),
+                commit: None,
+                diff: None,
+                checks: Vec::new(),
+                changed_paths: Vec::new(),
+                unresolved: Vec::new(),
+            })),
+        };
+        let now = quip_runtime::now_ms();
+        for (actor, command, at) in [
+            (quip_store::AgentActor::User, spawn, now),
+            (quip_store::AgentActor::Controller, complete, now + 1),
+        ] {
+            let request = AgentRequest {
+                id: CommandId::new(),
+                command,
+            };
+            store
+                .execute_agent(&request, actor, &policy, &blobs, at)
+                .unwrap();
+        }
+    }
+    let (daemon, mut client) = fixture
+        .start_config(Some(concurrent_config(&endpoint)))
+        .await;
+    // The root reads the child's completion.
+    settle_root(&mut client, &listener, root.id).await;
+    fs::remove_dir(&worktree).unwrap();
+
+    answers_with_mail_only(&mut client, &listener, root.id, child).await;
+    daemon.stop().await;
+}
+
+/// A finished child whose inherited override is gone answers from its
+/// root's current override, not from its own.
+#[tokio::test]
+async fn finished_child_whose_inherited_override_is_gone_answers_from_its_roots_override() {
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture
+        .start_config(Some(concurrent_config(&endpoint)))
+        .await;
+    let (root, second) = overridden_root(&fixture, &mut client, "second").await;
+    // The root runs in another override when it starts a research child,
+    // which inherits that override.
+    let first = fixture.cwd.join("first");
+    fs::create_dir(&first).unwrap();
+    override_cwd(&mut client, &root, &first, true).await;
+    let child = finished_child(&mut client, &listener, root.id).await;
+    let ServerResult::Session(session) = ask(
+        &mut client,
+        ClientAction::GetSession {
+            session_id: child.id,
+        },
+    )
+    .await
+    else {
+        panic!("expected the child's chat");
+    };
+    assert_eq!(session.effective_cwd(), first.to_str().unwrap());
+    // The root moves back alone, and the child's directory goes away.
+    override_cwd(&mut client, &root, &second, false).await;
+    fs::remove_dir(&first).unwrap();
+
+    answers_with_mail_only(&mut client, &listener, root.id, child.id).await;
+    daemon.stop().await;
+}
+
 /// A restart during an answer run resumes the answer run, and the child's
 /// turn returns to paused after it.
 #[tokio::test]

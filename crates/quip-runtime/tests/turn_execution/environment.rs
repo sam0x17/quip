@@ -233,7 +233,11 @@ async fn goal_status(
 
 /// A chat whose stored directory is `directory`, sharing the snapshot of a
 /// chat the fixture created.
-async fn chat_in(fixture: &Fixture, client: &mut Client, directory: &std::path::Path) -> Session {
+pub(super) async fn chat_in(
+    fixture: &Fixture,
+    client: &mut Client,
+    directory: &std::path::Path,
+) -> Session {
     let template = fixture.session(client).await;
     let created = command(
         ask(

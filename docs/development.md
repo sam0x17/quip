@@ -2851,7 +2851,10 @@ override when it has one, as after Pi's "Continue in", and otherwise in its
 stored directory, which the override leaves as it was. The `bash` tool, `!`
 commands, extensions, project instructions, prompt templates and skill
 discovery all use that directory; MCP servers keep the directory their
-settings name. A refresh replaces the chat's snapshot, optionally moving its
+settings name. A finished agent chat whose directory is gone answers its mail
+with mail tools only, from the directory its root runs in: the root's override
+when it has one, and never an override of the agent chat's own.
+A refresh replaces the chat's snapshot, optionally moving its
 stored directory, and an override sets or clears the directory the chat runs
 in. Both can carry the chat's agent chats along. Clients send either one as a
 session environment request; the daemon refuses them as plain journal
