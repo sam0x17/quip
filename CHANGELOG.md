@@ -117,7 +117,8 @@ journal format or the library APIs.
   [Agent permissions](https://github.com/sam0x17/quip/blob/main/docs/development.md#agent-permissions)
 - The local protocol is now 8, for turns that wait while `settings.toml`
   cannot be read, for environment bindings, for each chat's saved tool
-  selection and for the pause of an agent whose chat cannot run. Run
+  selection, for the pause of an agent whose chat cannot run and for a turn
+  that replaces a paused one. Run
   `quip restart` after updating; until then the client reports a version
   mismatch with the running daemon.
 - The first environment refresh or directory override moves the journal to
@@ -128,6 +129,13 @@ journal format or the library APIs.
   committed, never run with the daemon's own environment. The message names
   the fix, and a typed detail lets clients act on it. A goal refused this way
   waits, and runs again once a refresh or directory override fixes its chat.
+- Enter in a chat whose turn you paused, or a restart interrupted, starts a
+  new turn in its place instead of asking for `/run-resume`. The old turn
+  ends cancelled with the reason `interrupted by the user; superseded by a new
+  turn` and keeps what it wrote; tool calls it never ran get a `Not run`
+  result, and queued input goes to the new turn. Goal, sub-agent and blocked
+  turns, and turns with a tool call still settling, keep `/run-resume`.
+  [Terminal controls](https://github.com/sam0x17/quip/blob/main/docs/development.md#terminal-controls)
 - A sub-agent whose directory or environment snapshot cannot be used pauses
   instead of failing, and its parent gets one message with the fix. It
   resumes on its own after a refresh or directory override, or within 30

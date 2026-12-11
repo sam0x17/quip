@@ -3419,6 +3419,32 @@ An ephemeral chat keeps it in memory for the lifetime of the chat.
 Agent mail lines follow the hint; see **Coordinated agents and agent mail**.
 Use `/run-resume` to continue a paused or interrupted turn.
 
+Enter in a chat whose turn the user paused, or a restart interrupted, starts a
+new turn in place of that one, as a turn starts after an abort. The old turn
+ends Cancelled with the reason
+`interrupted by the user; superseded by a new turn`, in the same transaction
+that adds the new prompt, and what it committed stays in the transcript. A
+tool call it never ran gets the error result
+`Not run: the turn was stopped before this call ran.`, and a call that
+finished without its result gets the one recorded for it, so the next model
+request answers every call. Shell output the open calls held back appears
+before the new prompt, and input still queued on the branch goes to the new
+turn. While the stopped turn's executor finishes, the daemon answers Busy and
+the client sends the same command again, with
+`Waiting for the paused turn to stop; your prompt is sent next…` as the
+status. Enter while the pause is still being requested keeps the draft, with
+`The turn is still pausing. Your draft is preserved.` as the status.
+
+`/run-resume` continues the stopped turn instead, and it is the only way on
+for the turns Enter does not replace: a goal's, a sub-agent's, a blocked one,
+one on another branch, one with a tool call that has not settled, and one
+answering agent mail. Enter there keeps the draft with
+`Use /run-resume to continue the unfinished turn. Your draft is preserved.`,
+as it does when the daemon refuses the new turn because the chat changed
+since the client read it. `BeginTurn.supersede` names the lease of the turn to
+replace; any other client can send it, and a retry with the same command ID
+returns the first receipt.
+
 `/debug` writes Pi's diagnostic log to `logs/quip-debug.log` in the state
 directory, replacing the previous one, and adds a notice with its path. Pi
 names the same log `pi-debug.log`. As in Pi, the log records the terminal
