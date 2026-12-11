@@ -831,6 +831,31 @@ impl ChatInference {
         })
     }
 
+    /// `preferences` as a chat on the Claude or Codex `model` uses them:
+    /// without an effort of the chat's own that the model offers, the
+    /// effort `[thinking.models]` saves for the model, when it offers that
+    /// (EP §6.3). Otherwise the model's default applies.
+    fn with_saved_effort(
+        &self,
+        model: &ChatModel,
+        mut preferences: ChatModelPreferences,
+    ) -> ChatModelPreferences {
+        if let Some(external) = &model.external
+            && !preferences
+                .effort
+                .as_deref()
+                .is_some_and(|effort| external.offers_effort(effort))
+            && let Some(saved) = self
+                .thinking
+                .models
+                .get(&model.id)
+                .filter(|saved| external.offers_effort(saved))
+        {
+            preferences.effort = Some(saved.clone());
+        }
+        preferences
+    }
+
     /// The global default as the thinking selector marks it: the saved default as saved, else
     /// the backend's.
     fn thinking_default(&self) -> Option<String> {
@@ -871,7 +896,7 @@ impl ChatInference {
         if let Some(external) = view.external(&model.id) {
             let context = model.context.clone().unwrap_or_default();
             display.thinking = external
-                .effort(&preferences)
+                .effort(&self.with_saved_effort(model, preferences.clone()))
                 .unwrap_or_else(|| "off".into());
             display.context_tokens = external.ceiling(&preferences);
             display.context_policy = external
@@ -1129,6 +1154,7 @@ impl InferenceRouter for ChatInference {
                 return Ok(Routing::Blocked(reason));
             }
             let (model, reasoning) = self.selection(&view, &preferences);
+            let effort = || self.with_saved_effort(model, preferences.clone());
             if let (Some(external), Some(claude), Some(resolution)) = (
                 &self.external,
                 view.claude_model(&model.id),
@@ -1139,7 +1165,7 @@ impl InferenceRouter for ChatInference {
                     session,
                     resolution,
                     claude,
-                    &preferences,
+                    &effort(),
                     self.context.policy.overrides,
                 ));
             }
@@ -1153,7 +1179,7 @@ impl InferenceRouter for ChatInference {
                     session,
                     resolution,
                     codex,
-                    &preferences,
+                    &effort(),
                     self.context.policy.overrides,
                 ));
             }

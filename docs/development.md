@@ -2783,9 +2783,13 @@ max_concurrent_requests = 4
   their own context choices: a 1M model offers 200K, 400K (the default) and
   1M. `ChatModelChange::Effort` and `Context` set the chat's effort and
   per-model ceiling (`context_by_model`); a model switch clears an effort the
-  new model lacks. `--thinking` and `:<level>` reach efforts by clamping:
-  the level itself when the model offers it, else the first effort above
-  it, else the nearest below.
+  new model lacks. A chat without an effort of its own that the model
+  offers uses the effort `[thinking.models]` saves under the model's full
+  ID, such as `claude/claude-opus-5-5`, when the model offers it, else the
+  model's default; `[thinking].default` does not reach these models.
+  `--thinking` and `:<level>` reach efforts by clamping: the level itself
+  when the model offers it, else the first effort above it, else the
+  nearest below.
 - **Routes.** A Claude request takes a permit from the provider's own
   semaphore (`max_concurrent_requests`), not local admission. It compacts at
   Claude Code's threshold, the ceiling less 33,000 tokens, while keeping
@@ -2934,7 +2938,8 @@ max_concurrent_requests = 4
   it is not listed, Codex's default is. When either is not drivable, the next
   drivable model is, with a `codex.default_replaced` notice.
 - **Routes.** A Codex request goes to the provider's Responses endpoint with
-  `ResponsesProvider`, the chat's effort (else the catalog default), Quip's
+  `ResponsesProvider`, the chat's effort (else the one `[thinking.models]`
+  saves for the model, else the catalog default), Quip's
   `reasoning_summary` when the model supports summaries and the effort is
   not `none`, the catalog's verbosity, and the chat id as
   `prompt_cache_key`. It takes a permit from the provider's own semaphore.
@@ -4066,8 +4071,11 @@ writer of `[thinking].default`: Enter there puts the level in the draft, and
 **Save and apply changes** saves it. Ctrl+S itself never writes the settings
 file. When `/settings` cannot open, the status says why, the selector stays
 open until the chat's receipt, and the status then reads
-`Thinking level: LEVEL · REASON`. Ctrl+P and Shift+Tab still cycle models and
-levels.
+`Thinking level: LEVEL · REASON`. On a Claude or Codex model the selector
+lists the model's efforts, Enter and Ctrl+S send `ChatModelChange::Effort`,
+and Ctrl+S opens the model's own page of **Thinking per model** with the
+effort selected instead, since `[thinking].default` does not reach the
+model. Ctrl+P and Shift+Tab still cycle models and levels.
 
 A chat without a level of its own uses the level saved for its model in
 `[thinking.models]`, when that is one of the seven levels, else
@@ -4351,20 +4359,25 @@ changes** pressed while one of these saves is still running or queued shows
 Esc meanwhile cancels it with `Settings save cancelled.`
 
 **Thinking per model** opens the page `Thinking level per model`, which lists
-the chat's models as `<id> [<provider>]: <level>`, with `default` for a model
-without a level, the chat's model first, then the daemon's default model,
-then by provider. Typing filters the list by model ID and provider, best
-match first, and selects the first match; Backspace edits the filter, which
+the chat's models as `/model` labels them, `<label> [<provider>]: <level>`,
+such as `claude-opus-5-5 [Claude]`, with `default` for a model without a
+level, the chat's model first, then the daemon's default model, then by
+provider; a Claude or Codex model without efforts is not listed. Typing
+filters the list by label and provider, best match first, and selects the
+first match; Backspace edits the filter, which
 the page shows, and a model's page returns to the filtered list. Up and Down
 wrap around, and Page Up and Page Down move by ten rows and stop at the ends.
 A model opens its levels, or `off` alone for a model
-without reasoning, with `(current)` on the saved level and the selection on
-it, and **Use the default (LEVEL)** when a level is saved, which names the
-default it reverts to. Choosing a level saves `[thinking.models]` and returns
-to the list; Esc on a model's page returns to the list, and Esc on the list
-returns to the main page. A level chosen for the chat's model also becomes
-the chat's level, and clearing it gives the chat the default clamped to the
-model's levels, without a status. When that save is refused, the chat returns
+without reasoning, or a Claude or Codex model's efforts, with `(current)` on
+the saved level and the selection on it, and **Use the default (LEVEL)** when
+a level is saved, which names the default it reverts to (**Use the model's
+default (EFFORT)** for an effort). Choosing a level saves `[thinking.models]`
+under the model's full ID and returns to the list; Esc on a model's page
+returns to the list, and Esc on the list returns to the main page. A level
+chosen for the chat's model also becomes the chat's level, and clearing it
+gives the chat the default clamped to the model's levels, without a status;
+for a Claude or Codex model the effort goes as `ChatModelChange::Effort`, and
+clearing it gives the chat the model's default effort. When that save is refused, the chat returns
 to the level it had, unless its level changed again in the meantime. Clearing
 the last level removes the emptied `[thinking.models]` and `[thinking]` tables
 unless a comment is attached to them. Without models from the daemon, the list

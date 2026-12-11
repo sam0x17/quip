@@ -2781,7 +2781,7 @@ mod tests {
     }
 
     /// `model_state` with Claude Opus 5.5 listed through a gateway (EP §6.2).
-    fn claude_state(app: &App) -> ChatModelState {
+    pub(super) fn claude_state(app: &App) -> ChatModelState {
         let mut state = model_state(app);
         state.models.push(ChatModel {
             id: "claude/claude-opus-5-5".into(),
@@ -2832,7 +2832,7 @@ mod tests {
     }
 
     /// The chat on Claude Opus 5.5 at its default effort and ceiling.
-    fn on_claude(state: &mut ChatModelState) {
+    pub(super) fn on_claude(state: &mut ChatModelState) {
         state.preferences.model = Some("claude/claude-opus-5-5".into());
         state.display.model = "claude/claude-opus-5-5".into();
         state.display.thinking = "medium".into();

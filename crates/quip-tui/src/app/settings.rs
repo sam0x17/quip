@@ -1650,6 +1650,24 @@ impl super::App {
         modal.open_thinking(level);
         true
     }
+
+    /// Ctrl+S on a Claude or Codex model's effort in `/thinking`: opens
+    /// `/settings` on that model's own page of the thinking level per
+    /// model with `effort` selected, since `[thinking].default` does not
+    /// reach those models. Says whether it opened; when it did not, the
+    /// status says why.
+    pub(super) fn open_model_effort(&mut self, model: &str, effort: &str) -> bool {
+        self.open_settings();
+        if self.settings.is_none() {
+            return false;
+        }
+        self.models.modal = None;
+        let state = self.models.state();
+        if let Some(modal) = &mut self.settings {
+            modal.open_model_level(state, model, effort);
+        }
+        true
+    }
 }
 
 /// A modal over a fixture settings file, for other tests of the app.

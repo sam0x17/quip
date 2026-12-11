@@ -1,4 +1,6 @@
-use super::super::super::tests::{attached, chat_model_update, key, model_state, sent_change};
+use super::super::super::tests::{
+    attached, chat_model_update, claude_state, key, model_state, on_claude, sent_change,
+};
 use super::super::{MainRow, Modal, Mode};
 use super::*;
 use crate::settings::{
@@ -785,6 +787,58 @@ async fn a_level_for_the_chats_model_applies_to_the_chat() {
             .any(|action| matches!(action, Action::SetChatModels(_)))
     );
     assert_eq!(modal(&app).shown.levels.len(), 1);
+}
+
+/// A Claude model is listed by its row label and provider and offers its
+/// efforts, saved under its full ID. An effort for the chat's model applies
+/// to the chat as `ChatModelChange::Effort`, and clearing it gives the chat
+/// the model's default effort.
+#[tokio::test]
+async fn a_claude_models_page_offers_its_efforts_and_applies_them_as_effort() {
+    let (mut app, host, _) = with_host(Saved::default(), false, Vec::new());
+    let mut state = claude_state(&app);
+    on_claude(&mut state);
+    chat_model_update(&mut app, &state, None);
+    let (actions, mut messages) = mpsc::channel(8);
+    app.command("/settings", &actions);
+    open(&mut app, MainRow::ModelThinking, &actions);
+    assert_eq!(options(&app)[0], "claude-opus-5-5 [Claude]: default");
+    choose(&mut app, 0, &actions);
+    assert_eq!(
+        screen(&mut app, 100)[1],
+        " Thinking level for claude-opus-5-5 [Claude]"
+    );
+    assert_eq!(options(&app), ["low", "medium", "high", "xhigh", "max"]);
+    choose(&mut app, 4, &actions);
+    assert_eq!(
+        sent_change(&mut messages),
+        ChatModelChange::Effort(Some("max".into()))
+    );
+    state.preferences.effort = Some("max".into());
+    state.display.thinking = "max".into();
+    chat_model_update(
+        &mut app,
+        &state,
+        Some(ChatModelChange::Effort(Some("max".into()))),
+    );
+    finish_writes(&mut app, &actions).await;
+    assert_eq!(
+        host.writes(),
+        [(
+            "thinking.models.\"claude/claude-opus-5-5\"".to_owned(),
+            None,
+            Some("max".to_owned())
+        )]
+    );
+    while messages.try_recv().is_ok() {}
+    press(&mut app, KeyCode::Enter, &actions);
+    assert_eq!(options(&app)[4], "max (current)");
+    assert_eq!(options(&app)[5], "Use the model's default (medium)");
+    choose(&mut app, 5, &actions);
+    assert_eq!(
+        sent_change(&mut messages),
+        ChatModelChange::Effort(Some("medium".into()))
+    );
 }
 
 /// A refused level for the chat's model returns the chat to the level it

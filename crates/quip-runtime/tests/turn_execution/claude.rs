@@ -741,6 +741,59 @@ async fn context_settings_apply_to_a_claude_models_policy() {
     daemon.stop().await;
 }
 
+/// The effort `[thinking.models]` saves for a Claude model is the chat's
+/// effort there until the chat picks one of its own (EP §6.3).
+#[tokio::test]
+async fn a_saved_model_effort_applies_until_the_chat_picks_its_own() {
+    let (_listener, endpoint) = listener().await;
+    let claude = FakeAnthropic::start().await;
+    let fixture = Fixture::new();
+    let mut config = local_config(&endpoint);
+    config.providers.claude.enabled = quip_runtime::settings::ProviderEnabled::On;
+    config.thinking.models.insert(OPUS.into(), "low".into());
+    let (daemon, mut client) = fixture.start_config(Some(config)).await;
+    let session = fixture
+        .session_with_environment(
+            &mut client,
+            environment(
+                &home(&fixture, "saved effort home"),
+                &[
+                    ("ANTHROPIC_BASE_URL", &claude.base_url()),
+                    ("ANTHROPIC_AUTH_TOKEN", SNAPSHOT_TOKEN),
+                ],
+            ),
+        )
+        .await;
+    let initial = state(&mut client, session.id).await;
+    let chosen = change(&mut client, &initial, ChatModelChange::Model(OPUS.into()))
+        .await
+        .unwrap();
+    assert_eq!(chosen.preferences.effort, None);
+    assert_eq!(chosen.display.thinking, "low");
+    claude.push(anthropic::text("claude-opus-5-5", "Saved."));
+    let run = turn(&mut client, &session, "first").await;
+    finished_run(&mut client, run.id).await;
+    let own = change(
+        &mut client,
+        &chosen,
+        ChatModelChange::Effort(Some("high".into())),
+    )
+    .await
+    .unwrap();
+    assert_eq!(own.display.thinking, "high");
+    claude.push(anthropic::text("claude-opus-5-5", "Own."));
+    let run = turn(&mut client, &session, "second").await;
+    finished_run(&mut client, run.id).await;
+    let efforts: Vec<_> = claude
+        .requests()
+        .iter()
+        .filter(|request| request.path() == "/v1/messages")
+        .map(|request| request.json()["output_config"]["effort"].clone())
+        .collect();
+    assert_eq!(efforts, [json!("low"), json!("high")]);
+    daemon.stop().await;
+}
+
 /// A tool that prints its environment on a Claude chat journals and sends
 /// the snapshot's credential only as its name (EP §11.4).
 #[tokio::test]
