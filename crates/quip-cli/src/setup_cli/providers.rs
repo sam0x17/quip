@@ -370,18 +370,23 @@ mod tests {
     }
 
     /// A HOME whose `bin` holds the fake `claude` and `codex`, logging each
-    /// run to `fake-cli.log`.
-    fn fake_clis(home: &Home) -> Vec<(&'static str, String)> {
+    /// run to `fake-cli.log`. `None` outside a Git checkout without the
+    /// repository's shared fixtures, as in a package, which leaves them out.
+    fn fake_clis(home: &Home) -> Option<Vec<(&'static str, String)>> {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let fixtures = root.join("fixtures");
+        if !fixtures.join("fake-cli").exists() && !root.join(".git").exists() {
+            return None;
+        }
         let bin = home.home.join("bin");
         fs::create_dir_all(&bin).unwrap();
-        let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures");
         for name in ["claude", "codex"] {
             use std::os::unix::fs::PermissionsExt;
             let program = bin.join(name);
             fs::copy(fixtures.join("fake-cli").join(name), &program).unwrap();
             fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
         }
-        vec![
+        Some(vec![
             ("PATH", format!("{}:/usr/bin:/bin", bin.display())),
             (
                 "FAKE_CLI_LOG",
@@ -395,7 +400,7 @@ mod tests {
                     .to_string(),
             ),
             ("FAKE_CODEX_LOGIN", "chatgpt".into()),
-        ]
+        ])
     }
 
     #[test]
@@ -404,7 +409,9 @@ mod tests {
         let codex_home = home.home.join(".codex");
         fs::create_dir_all(&codex_home).unwrap();
         fs::write(codex_home.join("config.toml"), "model = \"gpt-5.5\"\n").unwrap();
-        let variables = fake_clis(&home);
+        let Some(variables) = fake_clis(&home) else {
+            return;
+        };
         let env: Vec<(&str, &str)> = variables
             .iter()
             .map(|(name, value)| (*name, value.as_str()))
