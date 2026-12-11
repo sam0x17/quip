@@ -70,6 +70,8 @@ pub struct PureCatalog {
     name: String,
     /// The slugs of its entries, in order.
     models: Arc<[String]>,
+    /// The slugs of the entries on the Responses Lite shape.
+    lite: Arc<[String]>,
 }
 
 impl std::fmt::Debug for PureCatalog {
@@ -87,6 +89,7 @@ impl std::fmt::Debug for PureCatalog {
 pub struct CatalogFile {
     path: PathBuf,
     models: Arc<[String]>,
+    lite: Arc<[String]>,
 }
 
 impl std::fmt::Debug for CatalogFile {
@@ -107,6 +110,13 @@ impl CatalogFile {
     /// Whether the file has an entry for `slug`.
     pub fn lists(&self, slug: &str) -> bool {
         self.models.iter().any(|model| model == slug)
+    }
+
+    /// Whether `slug`'s entry sets `use_responses_lite`: Codex then sends
+    /// the model's tools as an `additional_tools` input item instead of the
+    /// request's `tools` (CP §12.1).
+    pub fn lite(&self, slug: &str) -> bool {
+        self.lite.iter().any(|model| model == slug)
     }
 
     /// How many models it lists.
@@ -141,6 +151,7 @@ impl PureCatalog {
         }
         .ok_or_else(invalid)?;
         let mut listed = Vec::new();
+        let mut lite = Vec::new();
         let entries: Vec<Value> = models
             .iter()
             .filter_map(Value::as_object)
@@ -151,6 +162,9 @@ impl PureCatalog {
             })
             .map(|(slug, entry)| {
                 listed.push(slug.to_owned());
+                if entry.get("use_responses_lite").and_then(Value::as_bool) == Some(true) {
+                    lite.push(slug.to_owned());
+                }
                 Value::Object(pure_entry(entry))
             })
             .collect();
@@ -164,6 +178,7 @@ impl PureCatalog {
             bytes,
             name,
             models: listed.into(),
+            lite: lite.into(),
         })
     }
 
@@ -218,6 +233,7 @@ impl PureCatalog {
         written.map(|()| CatalogFile {
             path,
             models: Arc::clone(&self.models),
+            lite: Arc::clone(&self.lite),
         })
     }
 }

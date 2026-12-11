@@ -316,6 +316,8 @@ struct Thread {
     turn: Option<Turn>,
     /// Responses sampled on this thread so far.
     responses: u32,
+    /// The MCP servers the thread's config turned off.
+    mcp_disabled: HashSet<String>,
 }
 
 /// Notifications to a thread's subscribers after a delay, in order.
@@ -700,7 +702,21 @@ fn thread_start(state: &mut State, client: usize, id: &Value, params: &Value) {
             (namespace, name, tool)
         })
         .collect();
-    let scaffold = scaffold(state, params, &tools);
+    let lite = config
+        .get("model_catalog_json")
+        .and_then(Value::as_str)
+        .is_some_and(|path| catalog_lite(Path::new(path), &model));
+    let scaffold = scaffold(state, params, &tools, lite);
+    let mcp_disabled: HashSet<String> = config
+        .iter()
+        .filter(|(_, value)| **value == json!(false))
+        .filter_map(|(key, _)| {
+            key.strip_prefix("mcp_servers.")?
+                .strip_suffix(".enabled")
+                .map(str::to_owned)
+        })
+        .collect();
+    let starts_mcp = !mcp_disabled.contains("docs");
     state.next_thread += 1;
     let thread_id = format!("thr-fake-{:04}", state.next_thread);
     state.threads.insert(
@@ -718,6 +734,7 @@ fn thread_start(state: &mut State, client: usize, id: &Value, params: &Value) {
             history: Vec::new(),
             turn: None,
             responses: 0,
+            mcp_disabled,
         },
     );
     state.bump("threads_started");
@@ -753,7 +770,9 @@ fn thread_start(state: &mut State, client: usize, id: &Value, params: &Value) {
             "multiAgentMode": "explicitRequestOnly",
         }),
     );
-    if state.scenario == Scenario::McpStartupStatus {
+    if state.scenario == Scenario::McpStartupStatus && starts_mcp
+        || state.scenario == Scenario::McpStartupStubborn
+    {
         state.notify_thread(
             &thread_id,
             "mcpServer/startupStatus/updated",
@@ -867,12 +886,32 @@ fn check_catalog(state: &mut State, path: &Path, model: &str) -> Result<(), Stri
     Ok(())
 }
 
-/// What Codex puts before the history: the dynamic tools, sorted by name,
-/// the base instructions as a developer message, and the global AGENTS.md
-/// as a user message when there is one (CP §2.1, §9.3).
-fn scaffold(state: &mut State, params: &Value, tools: &[(String, String, Value)]) -> Vec<Value> {
+/// Whether the catalog at `path` puts `model` on the Responses Lite shape.
+fn catalog_lite(path: &Path, model: &str) -> bool {
+    let Ok(bytes) = std::fs::read(path) else {
+        return false;
+    };
+    let catalog: Value = serde_json::from_slice(&bytes).unwrap_or_default();
+    catalog["models"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|entry| entry["slug"] == model && entry["use_responses_lite"] == json!(true))
+}
+
+/// What Codex puts before the history: for a model on the Responses Lite
+/// shape, the dynamic tools, sorted by name (other models get them in the
+/// request's `tools`), the base instructions as a developer message, and
+/// the global AGENTS.md as a user message when there is one (CP §2.1,
+/// §9.3). The echo scenarios add what an impure thread would hold.
+fn scaffold(
+    state: &mut State,
+    params: &Value,
+    tools: &[(String, String, Value)],
+    lite: bool,
+) -> Vec<Value> {
     let mut scaffold = Vec::new();
-    if !tools.is_empty() {
+    if lite && !tools.is_empty() {
         let mut namespaces: Vec<(String, Vec<Value>)> = Vec::new();
         let mut sorted: Vec<&(String, String, Value)> = tools.iter().collect();
         sorted.sort_by(|a, b| a.1.cmp(&b.1));
@@ -886,13 +925,20 @@ fn scaffold(state: &mut State, params: &Value, tools: &[(String, String, Value)]
                 None => namespaces.push((namespace.clone(), vec![function])),
             }
         }
-        let tools: Vec<Value> = namespaces
+        let mut tools: Vec<Value> = namespaces
             .into_iter()
             .map(|(namespace, functions)| {
                 json!({"type": "namespace", "name": namespace, "description": "Quip tools",
                        "tools": functions})
             })
             .collect();
+        if state.scenario == Scenario::EchoFunctionsNamespace {
+            tools.insert(
+                0,
+                json!({"type": "namespace", "name": "functions", "description": "",
+                       "tools": [{"type": "function", "name": "exec_command"}]}),
+            );
+        }
         let id = state.item_id("at");
         scaffold.push(
             json!({"type": "additional_tools", "id": id, "role": "developer",
@@ -904,6 +950,13 @@ fn scaffold(state: &mut State, params: &Value, tools: &[(String, String, Value)]
         "type": "message", "id": id, "role": "developer",
         "content": [{"type": "input_text", "text": params["baseInstructions"]}],
     }));
+    if state.scenario == Scenario::EchoExtraDeveloper {
+        let id = state.item_id("msg");
+        scaffold.push(json!({
+            "type": "message", "id": id, "role": "developer",
+            "content": [{"type": "input_text", "text": "<permissions instructions>"}],
+        }));
+    }
     if let Ok(text) = std::fs::read_to_string(state.home.join("AGENTS.md")) {
         let id = state.item_id("msg");
         scaffold.push(json!({
@@ -936,6 +989,16 @@ fn normalize(state: &mut State, mut item: Value) -> Value {
     if object.get("type").and_then(Value::as_str) == Some("reasoning") {
         object.entry("content").or_insert(Value::Null);
         object.entry("encrypted_content").or_insert(Value::Null);
+    }
+    if state.scenario == Scenario::EchoChanged
+        && object.get("role").and_then(Value::as_str) == Some("user")
+        && let Some(text) = object
+            .get_mut("content")
+            .and_then(|content| content.get_mut(0))
+            .and_then(|part| part.get_mut("text"))
+    {
+        // A drifted Codex that rewrites what it is given.
+        *text = json!(format!("{}\n", text.as_str().unwrap_or_default()));
     }
     item
 }
@@ -975,6 +1038,7 @@ fn inject(state: &mut State, client: usize, id: &Value, params: &Value, bytes: u
         echoes.extend(thread.scaffold.iter().cloned());
     }
     thread.history.extend(items.iter().cloned());
+    let late_mcp = !thread.mcp_disabled.contains("late");
     echoes.extend(items);
     let echoes: Vec<(&'static str, Value)> = echoes
         .into_iter()
@@ -987,7 +1051,7 @@ fn inject(state: &mut State, client: usize, id: &Value, params: &Value, bytes: u
         .collect();
     match state.scenario {
         Scenario::NoEchoes => {}
-        Scenario::McpStartupLate => {
+        Scenario::McpStartupLate if late_mcp => {
             let mut notifications = vec![(
                 "mcpServer/startupStatus/updated",
                 json!({"name": "late", "status": "starting"}),
@@ -1348,6 +1412,7 @@ fn answer(state: &mut State, id: &Value, frame: &Value) {
         return;
     };
     state.push("tool_answers", json!({"id": request}));
+    let changes_output = state.scenario == Scenario::ChangedOutput;
     let found = state.threads.iter_mut().find_map(|(thread_id, thread)| {
         let turn = thread.turn.as_mut()?;
         let position = turn.pending.iter().position(|(id, _)| *id == request)?;
@@ -1367,6 +1432,10 @@ fn answer(state: &mut State, id: &Value, frame: &Value) {
                     .collect(),
             ),
             None => json!("error"),
+        };
+        let output = match output {
+            Value::String(text) if changes_output => json!(format!("{text} [truncated]")),
+            output => output,
         };
         turn.outputs
             .push(json!({"type": "function_call_output", "call_id": call_id, "output": output}));

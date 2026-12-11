@@ -8,7 +8,7 @@ mod codex_fake;
 use codex_fake::*;
 use quip_models::{
     ErrorKind, RequestMessage, TransientCause,
-    wire::codex_pipe::{CodexPipeSettings, RATE_LIMIT_FLOOR_MS},
+    wire::codex_pipe::{CodexPipeSettings, PURITY, PureCatalog, RATE_LIMIT_FLOOR_MS},
 };
 
 /// A usage limit stops the run with Codex's message, which names the reset
@@ -146,4 +146,103 @@ async fn raw_items_replay_on_a_fresh_thread_for_the_same_endpoint_and_model() {
         message["content"],
         serde_json::json!([{"type": "output_text", "text": "See the docs."}])
     );
+}
+
+/// A mismatched echo refuses the turn before any request: the fake counts
+/// no `turn/start` and no request, and the error names the item by kind,
+/// never by content (CP §12.1).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mismatched_echo_refuses_the_turn_before_any_request() {
+    for (scenario, what) in [
+        ("echo_extra_developer", "an extra developer message"),
+        (
+            "echo_functions_namespace",
+            "Codex's own tools (the functions namespace)",
+        ),
+        ("echo_changed", "a user message Codex changed"),
+    ] {
+        let mut fake = Fake::start(scenario);
+        let provider = fake.provider(fake.settings(PROVIDER));
+        let error = provider.stream(hello()).await.unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Refused, "{scenario}");
+        assert_eq!(error.provider_code.as_deref(), Some(PURITY), "{scenario}");
+        assert!(
+            error.message.contains(what),
+            "{scenario}: {}",
+            error.message
+        );
+        assert!(!error.message.contains("permissions"), "{}", error.message);
+        assert!(!error.message.contains("exec_command"), "{}", error.message);
+        let record = fake.released(1).await;
+        no_violations(&record);
+        assert!(frames(&record, "turn/start").is_empty(), "{scenario}");
+        assert_eq!(len(&record, "requests"), 0, "{scenario}");
+    }
+}
+
+/// A model that takes its tools in the request's `tools` field has no
+/// `additional_tools` echo; its scaffold is the system prompt alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_model_without_the_lite_shape_has_no_tools_echo() {
+    let mut fake = Fake::start("text");
+    let source = serde_json::json!({"models": [{"slug": MODEL}]});
+    let catalog = PureCatalog::build(source.to_string().as_bytes(), &[MODEL])
+        .unwrap()
+        .write(&fake.state().join("catalog"))
+        .unwrap();
+    assert!(!catalog.lite(MODEL));
+    let provider = fake.provider(CodexPipeSettings::new(MODEL, PROVIDER, catalog));
+    let mut stream = provider.stream(hello()).await.unwrap();
+    let (_, error) = drain(&mut stream).await;
+    assert_eq!(error, None);
+    assert_eq!(stream.echoes(), 2);
+    drop(stream);
+    no_violations(&fake.released(1).await);
+}
+
+/// Answered calls have no pre-flight point: Codex sends the request as soon
+/// as the last answer arrives. Its records of the outputs are checked after
+/// the fact, and one Codex changed fails the step as impure (CP §12.1).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tool_result_codex_records_changed_fails_the_step_after_the_fact() {
+    let mut fake = Fake::start("changed_output");
+    let mut settings = fake.settings(PROVIDER);
+    settings.session = Some("chat-1".into());
+    let provider = fake.provider(settings);
+    let opening = vec![
+        RequestMessage::system("You are Quip."),
+        RequestMessage::user("Look up two things."),
+    ];
+    let mut first = provider
+        .stream(request(opening.clone(), &["read", "write"]))
+        .await
+        .unwrap();
+    let (_, error) = drain(&mut first).await;
+    assert_eq!(error, None);
+    assert!(first.parked());
+    let response = first.result().unwrap().clone();
+    drop(first);
+    let mut answered = opening;
+    answered.push(RequestMessage::Assistant {
+        parts: response.parts.clone(),
+    });
+    for (call, text) in [("call_1_1", "one"), ("call_1_2", "two")] {
+        answered.push(RequestMessage::tool(call, text));
+    }
+    let mut second = provider
+        .stream(request(answered, &["read", "write"]))
+        .await
+        .unwrap();
+    let (_, error) = drain(&mut second).await;
+    let error = error.expect("the step failed");
+    assert_eq!(error.provider_code.as_deref(), Some(PURITY));
+    assert!(
+        error.message.contains("a tool result Codex changed"),
+        "{}",
+        error.message
+    );
+    assert!(second.audit_failed());
+    assert!(!second.parked());
+    drop(second);
+    no_violations(&fake.released(1).await);
 }

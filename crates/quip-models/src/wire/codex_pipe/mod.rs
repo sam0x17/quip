@@ -33,6 +33,7 @@
 //! This is milestone C1. The projection profile, the error mapping, the echo
 //! audit and calibration are C2's; selection and the surfaces C3's.
 
+mod audit;
 mod catalog;
 mod encode;
 mod errors;
@@ -44,13 +45,14 @@ mod replay;
 mod session;
 mod stream;
 
+pub use audit::{AGENTS_PREFIX, Scaffold, audit, check_item};
 pub use catalog::{
     CatalogFile, PURE_CONTEXT_WINDOW, PURE_TRUNCATION_BYTES, PureCatalog, pure_entry,
 };
 pub use encode::{ImageFacts, ImageFormat, JPEG_QUALITY, check_pairs, fit_images};
 pub use errors::{LOGIN, LOGIN_MESSAGE, RATE_LIMIT_FLOOR_MS, retried_error, turn_error};
 pub use lease::{LEASE_DIR, LeaseRecord, has_leftovers};
-pub use pipe::{CodexPipe, SweepReport};
+pub use pipe::{CodexPipe, PipeNotice, SweepReport};
 pub use project::{
     CHUNK_BYTES, INJECT_ENVELOPE_BYTES, ITEM_TOO_LARGE, MAX_ITEM_BYTES, Projected, check_items,
     chunk, history_name, limits_for, measure, project, project_response,

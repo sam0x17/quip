@@ -16,7 +16,7 @@ use quip_models::{
     RequestMessage, ToolCall,
     wire::codex_pipe::{
         CHUNK_BYTES, CodexPipeSettings, ECHO_WAIT, INJECT_ENVELOPE_BYTES, ITEM_TOO_LARGE, LOGIN,
-        LOGIN_MESSAGE, PURITY, PureCatalog, SETTLE, foreign_name,
+        LOGIN_MESSAGE, PURITY, PipeNotice, PureCatalog, SETTLE, foreign_name,
     },
 };
 use quip_types::{SealFamily, SealKind};
@@ -473,39 +473,59 @@ async fn a_thread_start_answer_that_drifted_releases_the_thread() {
     assert!(frames(&record, "turn/start").is_empty());
 }
 
+/// An MCP server that reports starting for the thread before its turn,
+/// and that the route's list didn't name, is turned off for the pipe's
+/// threads, with a notice naming it, and the step runs on a second fresh
+/// thread; the first never reached a turn (CP §12.1). A server the list
+/// already named fails the step instead. The server reports starting right
+/// after `thread/start`, or after the inject answer but before the echoes,
+/// which the step waits for.
 #[tokio::test(flavor = "multi_thread")]
-async fn an_mcp_server_starting_for_the_thread_fails_before_the_turn() {
-    let mut fake = Fake::start("mcp_startup_status");
-    let provider = fake.provider(fake.settings(PROVIDER));
-    let error = provider.stream(hello()).await.unwrap_err();
-    assert_eq!(error.kind, ErrorKind::Refused);
-    assert_eq!(error.provider_code.as_deref(), Some(PURITY));
-    let record = fake.released(1).await;
-    no_violations(&record);
-    assert!(frames(&record, "turn/start").is_empty());
-    assert!(record["requests"].as_array().unwrap().is_empty());
-}
-
-/// An MCP server whose status arrives after the inject answer, but before
-/// the echoes of the injected history, still fails the step before the
-/// turn: the step waits for the echoes.
-#[tokio::test(flavor = "multi_thread")]
-async fn an_mcp_server_starting_before_the_echoes_fails_before_the_turn() {
-    let mut fake = Fake::start("mcp_startup_late");
+async fn an_mcp_server_starting_before_the_turn_is_turned_off_and_the_step_retried() {
+    for (scenario, server) in [("mcp_startup_status", "docs"), ("mcp_startup_late", "late")] {
+        let mut fake = Fake::start(scenario);
+        let provider = fake.provider(fake.settings(PROVIDER));
+        let mut stream = provider.stream(hello()).await.unwrap();
+        let (events, error) = drain(&mut stream).await;
+        assert_eq!(error, None, "{scenario}");
+        assert_eq!(texts(&events), ["Hello", " from Codex."], "{scenario}");
+        assert_eq!(
+            provider.pipe().take_notices(),
+            [PipeNotice::McpServerDisabled {
+                name: server.into()
+            }],
+            "{scenario}"
+        );
+        assert!(provider.pipe().take_notices().is_empty(), "once");
+        drop(stream);
+        let record = fake.released(2).await;
+        no_violations(&record);
+        let starts = frames(&record, "thread/start");
+        assert_eq!(starts.len(), 2, "{scenario}");
+        let disabled = format!("mcp_servers.{server}.enabled");
+        assert!(starts[0]["params"]["config"].get(&disabled).is_none());
+        assert_eq!(starts[1]["params"]["config"][&disabled], false);
+        assert_eq!(frames(&record, "turn/start").len(), 1, "{scenario}");
+        assert_eq!(len(&record, "requests"), 1, "{scenario}");
+    }
+    // A server that starts although turned off fails the step after the one
+    // retry, before any turn.
+    let mut fake = Fake::start("mcp_startup_stubborn");
     let provider = fake.provider(fake.settings(PROVIDER));
     let error = provider.stream(hello()).await.unwrap_err();
     assert_eq!(error.kind, ErrorKind::Refused);
     assert_eq!(error.provider_code.as_deref(), Some(PURITY));
     assert!(error.message.contains("MCP server"), "{}", error.message);
-    let record = fake.released(1).await;
+    let record = fake.released(2).await;
     no_violations(&record);
+    assert_eq!(frames(&record, "thread/start").len(), 2);
     assert!(frames(&record, "turn/start").is_empty());
     assert!(record["requests"].as_array().unwrap().is_empty());
 }
 
 /// The limit of the pre-flight check: a server whose status arrives only
 /// after `turn/start` fails the step as impure once the request has gone
-/// out (CP §12.1's retry with the server disabled is milestone C2's).
+/// out.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_mcp_server_starting_after_the_turn_fails_the_step_after_its_request() {
     let mut fake = Fake::start("mcp_startup_after_turn");

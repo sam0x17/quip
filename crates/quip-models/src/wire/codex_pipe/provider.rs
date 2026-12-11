@@ -3,6 +3,7 @@
 //! be continued, else on a fresh ephemeral thread.
 
 use super::{
+    audit::{self, Scaffold},
     catalog::{CatalogFile, create_private_dir},
     encode,
     pipe::{self, Busy, CodexPipe, Live, StepGuard},
@@ -239,9 +240,36 @@ impl CodexPipeProvider {
                 reasoning_effort: settings.effort.clone(),
                 reasoning_summary: settings.summary.clone(),
                 verbosity: settings.verbosity.clone(),
-                disabled_mcp_servers: settings.disabled_mcp_servers.clone(),
+                disabled_mcp_servers: self.disabled_servers(),
                 custom_provider: (!settings.built_in).then(|| settings.provider_id.clone()),
             },
+        }
+    }
+
+    /// The MCP servers a thread turns off: the route's, and those the pipe
+    /// found starting although the route didn't name them (CP §12.1).
+    fn disabled_servers(&self) -> Vec<String> {
+        let mut servers = self.settings.disabled_mcp_servers.clone();
+        servers.extend(self.pipe.inner.extra_disabled());
+        servers.sort();
+        servers.dedup();
+        servers
+    }
+
+    /// What a fresh thread's echoes must start with (CP §12.1).
+    fn scaffold<'p>(&self, projected: &'p Projected, started: &ThreadStarted) -> Scaffold<'p> {
+        let mut tools: Vec<String> = projected
+            .tools
+            .tools()
+            .iter()
+            .map(|tool| tool.name.clone())
+            .collect();
+        tools.sort();
+        Scaffold {
+            base_instructions: &projected.base_instructions,
+            tools,
+            lite: self.settings.catalog.lite(&self.settings.model),
+            agents: !started.instruction_sources.is_empty(),
         }
     }
 
@@ -262,7 +290,7 @@ impl CodexPipeProvider {
             "base_instructions": projected.base_instructions,
             "tools": projected.tools,
             "catalog": settings.catalog.path(),
-            "disabled_mcp_servers": settings.disabled_mcp_servers,
+            "disabled_mcp_servers": self.disabled_servers(),
             "codex": connection.info().user_agent,
         });
         let digest = Sha256::digest(fields.to_string().as_bytes());
@@ -362,7 +390,10 @@ impl CodexPipeProvider {
         self.fresh(step, items, &sizes, cwd, busy, used).await
     }
 
-    /// A step on a fresh thread.
+    /// A step on a fresh thread. An MCP server that reports starting for
+    /// the thread before its turn, and that the route's list didn't name,
+    /// is turned off for the pipe's threads and the step retried once on
+    /// another fresh thread (CP §12.1).
     async fn fresh(
         &self,
         step: Step,
@@ -372,56 +403,32 @@ impl CodexPipeProvider {
         busy: Option<Busy>,
         used: ThreadUse,
     ) -> Result<CodexPipeStream> {
-        let inner = &self.pipe.inner;
-        let live = &step.live;
-        let connection = &live.connection;
-        let rpc = inner.options.rpc_watchdog;
-        let (chunk_bytes, cap) = project::limits_for(connection.max_outbound_frame());
-        let history = busy.is_some().then(|| items.clone());
-        let chunks = project::chunk(items, sizes, chunk_bytes, cap)?;
-        let expected = Expected {
-            model: &self.settings.model,
-            provider: &self.settings.provider_id,
-            effort: self.settings.effort.as_deref(),
-            service_tier: &self.settings.service_tier,
-            cwd: &cwd,
-            codex_home: self.pipe.codex_home(),
+        let mut retried = false;
+        let (thread, turn_id, queued, echoes) = loop {
+            match self.open(&step, &items, sizes, &cwd).await {
+                Ok(opened) => break opened,
+                Err(Opening::Mcp(name))
+                    if !retried
+                        && !self.settings.disabled_mcp_servers.contains(&name)
+                        && self.pipe.inner.disable_mcp(&name) =>
+                {
+                    retried = true;
+                }
+                Err(Opening::Mcp(_)) => {
+                    return Err(stream::purity("an MCP server starting for the thread"));
+                }
+                Err(Opening::Failed(error)) => return Err(error),
+            }
         };
-        let params = self.thread_start(&step.projected, cwd.clone());
-        let (started, route) = watch(
-            connection,
-            rpc,
-            "thread/start request",
-            connection.thread_start(params),
-        )
-        .await
-        .map_err(pipe_error)?;
-        // On a failure before the lease, dropping `route` releases the
-        // thread; after it, dropping the live thread does.
-        if let Err(what) = check_started(&started, &expected) {
-            return Err(stream::purity(what));
-        }
-        let lease = inner
-            .leases()
-            .and_then(|leases| leases.write(&live.socket, &started.thread_id, live.epoch))
-            .map_err(|_| {
-                ModelError::new(
-                    ErrorKind::Unsupported,
-                    "Quip couldn't write the Codex pipe's thread lease in its state directory",
-                )
-            })?;
-        let mut thread = pipe::live_thread(inner, live, route, lease);
-        let (queued, echoes) = inject(&mut thread, chunks, rpc).await?;
-        let turn_id = start_turn(&mut thread, rpc).await?;
-        let ending = match (busy, history) {
-            (Some(busy), Some(history)) => Ending::Park(Box::new(Park {
+        let ending = match busy {
+            Some(busy) => Ending::Park(Box::new(Park {
                 busy,
                 provider: self.clone(),
                 controls: step.controls.clone(),
-                epoch: live.epoch,
-                history,
+                epoch: step.live.epoch,
+                history: items,
             })),
-            _ => Ending::Release,
+            None => Ending::Release,
         };
         Ok(self.started(
             step,
@@ -433,6 +440,60 @@ impl CodexPipeProvider {
             ending,
             used,
         ))
+    }
+
+    /// Starts a fresh thread for `items`: `thread/start`, the checks on its
+    /// answer, the lease, the history injected and audited, and
+    /// `turn/start`.
+    async fn open(
+        &self,
+        step: &Step,
+        items: &[Value],
+        sizes: &[usize],
+        cwd: &Path,
+    ) -> std::result::Result<(LiveThread, TurnId, VecDeque<ThreadEvent>, usize), Opening> {
+        let inner = &self.pipe.inner;
+        let live = &step.live;
+        let connection = &live.connection;
+        let rpc = inner.options.rpc_watchdog;
+        let (chunk_bytes, cap) = project::limits_for(connection.max_outbound_frame());
+        let chunks = project::chunk(items.to_vec(), sizes, chunk_bytes, cap)?;
+        let expected = Expected {
+            model: &self.settings.model,
+            provider: &self.settings.provider_id,
+            effort: self.settings.effort.as_deref(),
+            service_tier: &self.settings.service_tier,
+            cwd,
+            codex_home: self.pipe.codex_home(),
+        };
+        let params = self.thread_start(&step.projected, cwd.to_owned());
+        let (started, route) = watch(
+            connection,
+            rpc,
+            "thread/start request",
+            connection.thread_start(params),
+        )
+        .await
+        .map_err(pipe_error)?;
+        // On a failure before the lease, dropping `route` releases the
+        // thread; after it, dropping the live thread does.
+        if let Err(what) = check_started(&started, &expected) {
+            return Err(stream::purity(what).into());
+        }
+        let lease = inner
+            .leases()
+            .and_then(|leases| leases.write(&live.socket, &started.thread_id, live.epoch))
+            .map_err(|_| {
+                ModelError::new(
+                    ErrorKind::Unsupported,
+                    "Quip couldn't write the Codex pipe's thread lease in its state directory",
+                )
+            })?;
+        let mut thread = pipe::live_thread(inner, live, route, lease);
+        let scaffold = self.scaffold(&step.projected, &started);
+        let (queued, echoes) = inject(&mut thread, chunks, rpc, Some(&scaffold), items).await?;
+        let turn_id = start_turn(&mut thread, rpc).await?;
+        Ok((thread, turn_id, queued, echoes))
     }
 
     /// A step on the chat's session thread, by `plan`.
@@ -457,8 +518,11 @@ impl CodexPipeProvider {
         let (chunk_bytes, cap) = project::limits_for(thread.connection().max_outbound_frame());
         let (turn_id, queued, echoes, expected) = match (plan, turn) {
             (Plan::Inject(new), TurnState::Idle) => {
+                let sent = new.clone();
                 let chunks = project::chunk(new, &sizes[held..], chunk_bytes, cap)?;
-                let (queued, echoes) = inject(&mut thread, chunks, rpc).await?;
+                let (queued, echoes) = inject(&mut thread, chunks, rpc, None, &sent)
+                    .await
+                    .map_err(Opening::into_error)?;
                 let turn_id = start_turn(&mut thread, rpc).await?;
                 (turn_id, queued, echoes, Vec::new())
             }
@@ -567,12 +631,38 @@ fn continuation(
     }
 }
 
-/// Injects `chunks` in order and waits for their echoes ([`preflight`]).
+/// Why a fresh thread didn't reach its turn.
+enum Opening {
+    /// An MCP server reported starting for the thread, by name.
+    Mcp(String),
+    Failed(ModelError),
+}
+
+impl Opening {
+    fn into_error(self) -> ModelError {
+        match self {
+            Self::Mcp(_) => stream::purity("an MCP server starting for the thread"),
+            Self::Failed(error) => error,
+        }
+    }
+}
+
+impl From<ModelError> for Opening {
+    fn from(error: ModelError) -> Self {
+        Self::Failed(error)
+    }
+}
+
+/// Injects `chunks` in order, waits for their echoes ([`preflight`]) and
+/// audits them against `sent`, after a fresh thread's `scaffold` (CP
+/// §12.1): on any difference the step fails before `turn/start`.
 async fn inject(
     thread: &mut LiveThread,
     chunks: Vec<Vec<Value>>,
     rpc: Duration,
-) -> Result<(VecDeque<ThreadEvent>, usize)> {
+    scaffold: Option<&Scaffold<'_>>,
+    sent: &[Value],
+) -> std::result::Result<(VecDeque<ThreadEvent>, usize), Opening> {
     let connection = Arc::clone(thread.connection());
     let injected = chunks.iter().map(Vec::len).sum();
     let last = chunks.last().and_then(|chunk| chunk.last()).map(echo_key);
@@ -586,7 +676,13 @@ async fn inject(
         .await
         .map_err(pipe_error)?;
     }
-    preflight(thread.route(), injected, last).await
+    let (queued, echoes) = preflight(thread.route(), injected, last).await?;
+    if injected == 0 {
+        // Nothing was injected, so Codex echoed nothing to check.
+        return Err(stream::purity("a step with no history to check").into());
+    }
+    audit::audit(&echoes, scaffold, sent).map_err(stream::purity)?;
+    Ok((queued, echoes.len()))
 }
 
 /// `turn/start` on `thread`, recorded in its lease.
@@ -613,8 +709,7 @@ async fn start_turn(thread: &mut LiveThread, rpc: Duration) -> Result<TurnId> {
 /// have arrived. An MCP server that reports starting for the thread
 /// meanwhile would put its tools in the request, so it fails the step as
 /// impure, as does a wait that runs out (CP §12.4). Returns the other
-/// events, for the stream, and the echo count. Comparing the echoes with
-/// what was injected is milestone C2's audit.
+/// events, for the stream, and the echoes, for the audit.
 ///
 /// A server whose status arrives only after `turn/start` still costs the
 /// request: the stream fails the step as impure once it sees the status.
@@ -622,18 +717,21 @@ async fn preflight(
     route: &mut ThreadEvents,
     injected: usize,
     last: Option<EchoKey>,
-) -> Result<(VecDeque<ThreadEvent>, usize)> {
+) -> std::result::Result<(VecDeque<ThreadEvent>, Vec<Value>), Opening> {
     let mut queued = VecDeque::new();
-    let mut echoes = 0;
+    let mut echoes = Vec::new();
     let deadline = tokio::time::Instant::now() + ECHO_WAIT;
     let mut waiting = last.is_some();
     loop {
         let event = if waiting {
             match tokio::time::timeout_at(deadline, route.recv()).await {
                 Ok(Some(event)) => event,
-                Ok(None) => return Err(stream::closed(false)),
+                Ok(None) => return Err(stream::closed(false).into()),
+                // Enough echoes came, but not the last item's as sent: the
+                // audit names what differs.
+                Err(_) if echoes.len() >= injected => break,
                 Err(_) => {
-                    return Err(stream::purity("no pre-flight echo of the injected history"));
+                    return Err(stream::purity("no pre-flight echo of the injected history").into());
                 }
             }
         } else {
@@ -644,19 +742,19 @@ async fn preflight(
             }
         };
         match &event {
-            ThreadEvent::Notification(ThreadNotification::McpServerStartup { .. }) => {
-                return Err(stream::purity("an MCP server starting for the thread"));
+            ThreadEvent::Notification(ThreadNotification::McpServerStartup { name, .. }) => {
+                return Err(Opening::Mcp(name.clone()));
             }
             ThreadEvent::Notification(ThreadNotification::RawItemCompleted { turn_id, item })
                 if is_echo_turn(turn_id) =>
             {
-                echoes += 1;
-                if waiting && echoes >= injected && last.as_ref() == Some(&echo_key(item)) {
+                echoes.push(item.clone());
+                if waiting && echoes.len() >= injected && last.as_ref() == Some(&echo_key(item)) {
                     waiting = false;
                 }
             }
             ThreadEvent::Closed(reason) => {
-                return Err(stream::connection_lost(*reason, false));
+                return Err(stream::connection_lost(*reason, false).into());
             }
             _ => queued.push_back(event),
         }

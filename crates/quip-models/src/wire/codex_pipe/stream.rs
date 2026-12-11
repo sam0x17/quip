@@ -22,8 +22,10 @@
 //! step expects, Codex's copies of the outputs and queued messages it sent
 //! on a held thread, are checked off, and any other makes the thread unfit
 //! to keep. Items whose turn id starts with `auto-compact-` are the
-//! pre-flight echoes of what Quip injected (CP §12.1, milestone C2's audit);
-//! they are counted and skipped.
+//! pre-flight echoes of what Quip injected, which the provider audited
+//! before `turn/start` (CP §12.1); they are counted and skipped. Codex's
+//! records of a held thread's answered outputs are checked after the fact:
+//! one with other content than Quip sent fails the step as impure.
 //!
 //! **Tool calls.** The calls come from the raw `function_call` items. Each
 //! `item/tool/call` request that follows is only the handle Codex waits on
@@ -425,6 +427,7 @@ pub struct CodexPipeStream {
     echoes: usize,
     sampled_again: bool,
     codex_retried: bool,
+    audit_failed: bool,
     expected: Vec<EchoKey>,
     unexpected: usize,
     turn_status: Option<TurnStatus>,
@@ -487,6 +490,7 @@ impl CodexPipeStream {
             echoes,
             sampled_again: false,
             codex_retried: false,
+            audit_failed: false,
             expected: expected.iter().map(echo_key).collect(),
             unexpected: 0,
             turn_status: None,
@@ -551,6 +555,12 @@ impl CodexPipeStream {
     /// §11.2): the turn was interrupted instead.
     pub fn codex_retried(&self) -> bool {
         self.codex_retried
+    }
+
+    /// Whether Codex's record of something the step sent on a held thread
+    /// differed from it (CP §12.1's after-the-fact audit).
+    pub fn audit_failed(&self) -> bool {
+        self.audit_failed
     }
 
     /// How many pre-flight echoes arrived (CP §12.1).
@@ -821,12 +831,24 @@ impl CodexPipeStream {
     }
 
     /// One of Codex's own records on the step's turn: checked off when the
-    /// step expects it, else counted.
+    /// step expects it, else counted. A record of a tool result the step
+    /// sent, but with other content, is the after-the-fact audit of
+    /// answered calls failing (CP §12.1): the request already went out with
+    /// it, so the step fails as impure.
     fn record(&mut self, item: &Value) {
         let key = echo_key(item);
         match self.expected.iter().position(|expected| *expected == key) {
             Some(index) => {
                 self.expected.remove(index);
+            }
+            None if key.call_id().is_some()
+                && self
+                    .expected
+                    .iter()
+                    .any(|expected| expected.call_id() == key.call_id()) =>
+            {
+                self.audit_failed = true;
+                self.fail(purity("a tool result Codex changed"));
             }
             None => self.unexpected += 1,
         }

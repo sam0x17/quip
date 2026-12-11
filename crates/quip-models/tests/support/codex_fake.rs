@@ -171,7 +171,8 @@ impl Fake {
     /// Settings for [`MODEL`] on `provider_id`, with a pure catalog for it
     /// written under the state directory, as every pipe step needs.
     pub fn settings(&self, provider_id: &str) -> CodexPipeSettings {
-        let source = json!({"models": [{"slug": MODEL, "context_window": 272000}]});
+        let source = json!({"models": [{"slug": MODEL, "context_window": 272000,
+                                        "use_responses_lite": true}]});
         let catalog = PureCatalog::build(source.to_string().as_bytes(), &[MODEL])
             .unwrap()
             .write(&self.state().join("catalog"))

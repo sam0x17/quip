@@ -13,6 +13,9 @@ pub enum Scenario {
     /// Reasoning, text and two parallel calls to the first two declared
     /// tools; after their answers, a text answer.
     ToolCalls,
+    /// As `ToolCalls`, but Codex records each answered call's text output
+    /// changed, as a drifted Codex that truncated it would.
+    ChangedOutput,
     /// A call to a tool of Codex's own, which Codex executes itself before
     /// sampling again.
     CodexTool,
@@ -55,12 +58,23 @@ pub enum Scenario {
     /// An MCP server reports starting for the thread right after
     /// `thread/start`.
     McpStartupStatus,
+    /// As `McpStartupStatus`, even when the thread's config turned the
+    /// server off.
+    McpStartupStubborn,
     /// An MCP server reports starting for the thread 300 ms after the
     /// inject answer, before the echoes, which come right after it.
     McpStartupLate,
     /// An MCP server reports starting for the thread only once the turn
     /// has started, after the request went out.
     McpStartupAfterTurn,
+    /// The scaffold holds a developer message besides Quip's system
+    /// prompt, as a thread whose permissions text wasn't turned off would.
+    EchoExtraDeveloper,
+    /// The scaffold's `additional_tools` holds Codex's own `functions`
+    /// namespace besides Quip's, as an impure thread's does.
+    EchoFunctionsNamespace,
+    /// Codex records each injected user message with a changed text.
+    EchoChanged,
     /// `thread/inject_items` answers but echoes nothing.
     NoEchoes,
     /// `thread/inject_items` is never answered.
@@ -101,6 +115,7 @@ impl Scenario {
             "text" => Self::Text,
             "reasoning" => Self::Reasoning,
             "tool_calls" => Self::ToolCalls,
+            "changed_output" => Self::ChangedOutput,
             "codex_tool" => Self::CodexTool,
             "undeclared_tool" => Self::UndeclaredTool,
             "mixed_undeclared_tool" => Self::MixedUndeclaredTool,
@@ -115,7 +130,11 @@ impl Scenario {
             "thread_start_drift" => Self::ThreadStartDrift,
             "mcp_startup_status" => Self::McpStartupStatus,
             "mcp_startup_late" => Self::McpStartupLate,
+            "mcp_startup_stubborn" => Self::McpStartupStubborn,
             "mcp_startup_after_turn" => Self::McpStartupAfterTurn,
+            "echo_extra_developer" => Self::EchoExtraDeveloper,
+            "echo_functions_namespace" => Self::EchoFunctionsNamespace,
+            "echo_changed" => Self::EchoChanged,
             "no_echoes" => Self::NoEchoes,
             "slow_inject" => Self::SlowInject,
             "unresponsive_turn_start" => Self::UnresponsiveTurnStart,
@@ -155,7 +174,7 @@ impl Scenario {
                 })));
                 response.text(&format!("msg_fake_{tag}"), &["Done."]);
             }
-            (Self::ToolCalls, 0) => {
+            (Self::ToolCalls | Self::ChangedOutput, 0) => {
                 let id = format!("rs_fake_{tag}");
                 response.outputs.push(Output::SummaryDelta {
                     item: id.clone(),
@@ -202,7 +221,7 @@ impl Scenario {
                     })));
                 }
             }
-            (Self::ToolCalls | Self::RawItems, _) => {
+            (Self::ToolCalls | Self::ChangedOutput | Self::RawItems, _) => {
                 response.text(&format!("msg_fake_{tag}_{number}"), &["All done."]);
             }
             (Self::CodexTool, 0) => {

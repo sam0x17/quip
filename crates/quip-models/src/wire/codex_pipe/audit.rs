@@ -1,0 +1,524 @@
+//! The pre-flight echo audit (CP §12.1): before every `turn/start`, what
+//! Codex echoed of a thread must be exactly what Quip sent, apart from the
+//! normalizations Codex is known to apply (CP §6.2).
+//!
+//! With raw events on, Codex echoes the thread's initial context and every
+//! injected item as `rawResponseItem/completed` with a turn id starting
+//! `auto-compact-`, after the inject answer and before any request. On a
+//! fresh thread the echoes start with the scaffold:
+//!
+//! 1. for a model on the Responses Lite shape (the catalog's
+//!    `use_responses_lite`) with tools, an `additional_tools` item holding
+//!    one namespace, `quip`, with Quip's tools sorted by name; other models
+//!    get their tools in the request's `tools` field instead;
+//! 2. a developer message equal to Quip's system prompt;
+//! 3. at most one user message starting `# AGENTS.md instructions`, the
+//!    global `AGENTS.md`, which `thread/start`'s answer listed.
+//!
+//! The injected items follow, each equal to what Quip sent apart from ids,
+//! the `null` `content` and `encrypted_content` Codex gives reasoning, a
+//! dropped image `detail`, and the images Codex re-encodes itself, which
+//! must come out in the format and at the size Codex's rules give
+//! ([`ImageFacts::as_codex_sends`]). Anything else, such as another
+//! developer or user message, another tool namespace, Codex's own
+//! `functions` namespace, a changed or missing item, or an image replaced by
+//! text, fails the step before `turn/start` with `codex.pipe_purity`, naming
+//! the item by kind, never by content.
+
+use super::encode::ImageFacts;
+use serde_json::Value;
+
+/// How the global `AGENTS.md` echo starts.
+pub const AGENTS_PREFIX: &str = "# AGENTS.md instructions";
+
+/// What a fresh thread's echoes start with.
+#[derive(Clone, Debug)]
+pub struct Scaffold<'a> {
+    /// Quip's system prompt, the thread's base instructions.
+    pub base_instructions: &'a str,
+    /// Quip's tool names as the thread declared them, sorted by name.
+    pub tools: Vec<String>,
+    /// Whether the model takes its tools as an `additional_tools` item.
+    pub lite: bool,
+    /// Whether the thread loaded the global `AGENTS.md`.
+    pub agents: bool,
+}
+
+/// Checks the echoes of one inject: a fresh thread's scaffold, when
+/// `scaffold` is given, then `injected`. `Err` names the first difference
+/// by kind.
+pub fn audit(
+    echoes: &[Value],
+    scaffold: Option<&Scaffold<'_>>,
+    injected: &[Value],
+) -> Result<(), &'static str> {
+    let mut rest = echoes;
+    if let Some(scaffold) = scaffold {
+        rest = check_scaffold(rest, scaffold)?;
+    }
+    for sent in injected {
+        let Some((echo, tail)) = rest.split_first() else {
+            return Err("a history item Codex didn't record");
+        };
+        if let Err(what) = check_item(sent, echo) {
+            // An item Codex added before a faithful copy is an extra one.
+            return Err(match tail.first() {
+                Some(next) if check_item(sent, next).is_ok() => extra_kind(echo),
+                _ => what,
+            });
+        }
+        rest = tail;
+    }
+    match rest.first() {
+        None => Ok(()),
+        Some(extra) => Err(extra_kind(extra)),
+    }
+}
+
+fn check_scaffold<'e>(
+    echoes: &'e [Value],
+    scaffold: &Scaffold<'_>,
+) -> Result<&'e [Value], &'static str> {
+    let mut rest = echoes;
+    let mut next = || -> Result<&'e Value, &'static str> {
+        let (first, tail) = rest
+            .split_first()
+            .ok_or("a thread without Quip's system prompt")?;
+        rest = tail;
+        Ok(first)
+    };
+    if scaffold.lite && !scaffold.tools.is_empty() {
+        let item = next()?;
+        if kind(item) != Some("additional_tools") {
+            return Err("a thread without Quip's tools");
+        }
+        check_tools(item, &scaffold.tools)?;
+    }
+    let developer = next()?;
+    if kind(developer) == Some("additional_tools") {
+        return Err(tools_kind(developer));
+    }
+    if !(kind(developer) == Some("message")
+        && role(developer) == Some("developer")
+        && texts(developer) == [scaffold.base_instructions])
+    {
+        return Err(if role(developer) == Some("developer") {
+            "a developer message other than Quip's system prompt"
+        } else {
+            "a thread without Quip's system prompt"
+        });
+    }
+    if scaffold.agents
+        && let Some(first) = rest.first()
+        && kind(first) == Some("message")
+        && role(first) == Some("user")
+        && texts(first)
+            .first()
+            .is_some_and(|text| text.starts_with(AGENTS_PREFIX))
+    {
+        rest = &rest[1..];
+    }
+    Ok(rest)
+}
+
+/// The `additional_tools` item must hold exactly the `quip` namespace with
+/// Quip's tools, sorted by name.
+fn check_tools(item: &Value, expected: &[String]) -> Result<(), &'static str> {
+    let namespaces = item
+        .get("tools")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    if namespaces
+        .iter()
+        .any(|namespace| name(namespace) == Some("functions"))
+    {
+        return Err("Codex's own tools (the functions namespace)");
+    }
+    let [namespace] = namespaces else {
+        return Err("a tool namespace other than Quip's");
+    };
+    if kind(namespace) != Some("namespace")
+        || name(namespace) != Some(quip_codex_pipe::tools::NAMESPACE)
+    {
+        return Err("a tool namespace other than Quip's");
+    }
+    let names: Vec<&str> = namespace
+        .get("tools")
+        .and_then(Value::as_array)
+        .map(|tools| tools.iter().filter_map(name).collect())
+        .unwrap_or_default();
+    if names != expected {
+        return Err("tools other than Quip's");
+    }
+    Ok(())
+}
+
+/// One injected item against its echo.
+pub fn check_item(sent: &Value, echo: &Value) -> Result<(), &'static str> {
+    if kind(sent) != kind(echo) || role(sent) != role(echo) {
+        // Not a copy of the item at all: something Codex added before it.
+        return Err(extra_kind(echo));
+    }
+    let mut sent = sent.clone();
+    let mut echo = echo.clone();
+    for item in [&mut sent, &mut echo] {
+        if let Some(object) = item.as_object_mut() {
+            object.remove("id");
+        }
+    }
+    if kind(&echo) == Some("reasoning")
+        && let (Some(sent), Some(echo)) = (sent.as_object(), echo.as_object_mut())
+    {
+        for key in ["content", "encrypted_content"] {
+            if !sent.contains_key(key) && echo.get(key) == Some(&Value::Null) {
+                echo.remove(key);
+            }
+        }
+    }
+    let field = match kind(&sent) {
+        Some("message") => Some("content"),
+        Some("function_call_output") => Some("output"),
+        _ => None,
+    };
+    if let Some(field) = field
+        && let (Some(Value::Array(sent_parts)), Some(Value::Array(echo_parts))) =
+            (sent.get_mut(field), echo.get_mut(field))
+        && sent_parts.len() == echo_parts.len()
+    {
+        for (sent_part, echo_part) in sent_parts.iter_mut().zip(echo_parts.iter_mut()) {
+            check_part(sent_part, echo_part)?;
+        }
+    }
+    if sent == echo {
+        Ok(())
+    } else {
+        Err(changed_kind(&sent))
+    }
+}
+
+/// An image part against its echo, made equal when Codex's only changes
+/// are the ones it is known to make.
+fn check_part(sent: &mut Value, echo: &mut Value) -> Result<(), &'static str> {
+    if kind(sent) != Some("input_image") {
+        return Ok(());
+    }
+    if kind(echo) != Some("input_image") {
+        return Err("an image Codex replaced with text");
+    }
+    if echo.get("detail").is_none()
+        && let Some(object) = sent.as_object_mut()
+    {
+        object.remove("detail");
+    }
+    let url = |part: &Value| {
+        part.get("image_url")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    };
+    let (Some(sent_url), Some(echo_url)) = (url(sent), url(echo)) else {
+        return Ok(());
+    };
+    if sent_url == echo_url {
+        return Ok(());
+    }
+    let facts = ImageFacts::of(&sent_url).ok_or("an image Codex changed")?;
+    if !facts.reencoded_by_codex() || ImageFacts::of(&echo_url) != Some(facts.as_codex_sends()) {
+        return Err("an image Codex changed");
+    }
+    // Re-encoded as Codex's rules say: the same picture, in Codex's bytes.
+    echo["image_url"] = Value::String(sent_url);
+    Ok(())
+}
+
+/// An echo nothing Quip sent accounts for, by kind.
+fn extra_kind(item: &Value) -> &'static str {
+    match (kind(item), role(item)) {
+        (Some("additional_tools"), _) => tools_kind(item),
+        (Some("message"), Some("developer" | "system")) => "an extra developer message",
+        (Some("message"), Some("user")) => "an extra user message",
+        (Some("message"), _) => "an extra message",
+        (Some("function_call"), _) => "an extra tool call",
+        (Some("function_call_output"), _) => "an extra tool result",
+        (Some("reasoning"), _) => "an extra reasoning item",
+        _ => "an extra item of another kind",
+    }
+}
+
+fn tools_kind(item: &Value) -> &'static str {
+    let functions = item
+        .get("tools")
+        .and_then(Value::as_array)
+        .is_some_and(|namespaces| {
+            namespaces
+                .iter()
+                .any(|namespace| name(namespace) == Some("functions"))
+        });
+    if functions {
+        "Codex's own tools (the functions namespace)"
+    } else {
+        "a tool namespace other than Quip's"
+    }
+}
+
+/// A sent item Codex recorded differently, by kind.
+fn changed_kind(item: &Value) -> &'static str {
+    match (kind(item), role(item)) {
+        (Some("message"), Some("user")) => "a user message Codex changed",
+        (Some("message"), Some("assistant")) => "an assistant message Codex changed",
+        (Some("message"), _) => "a system note Codex changed",
+        (Some("function_call"), _) => "a tool call Codex changed",
+        (Some("function_call_output"), _) => "a tool result Codex changed",
+        (Some("reasoning"), _) => "a reasoning item Codex changed",
+        _ => "a history item Codex changed",
+    }
+}
+
+fn kind(item: &Value) -> Option<&str> {
+    item.get("type").and_then(Value::as_str)
+}
+
+fn role(item: &Value) -> Option<&str> {
+    item.get("role").and_then(Value::as_str)
+}
+
+fn name(item: &Value) -> Option<&str> {
+    item.get("name").and_then(Value::as_str)
+}
+
+fn texts(item: &Value) -> Vec<&str> {
+    item.get("content")
+        .and_then(Value::as_array)
+        .map(|parts| {
+            parts
+                .iter()
+                .filter_map(|part| part.get("text").and_then(Value::as_str))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use serde_json::json;
+
+    fn tools_item(namespaces: Value) -> Value {
+        json!({"type": "additional_tools", "id": "at_1", "role": "developer", "tools": namespaces})
+    }
+
+    fn quip_tools(names: &[&str]) -> Value {
+        json!([{"type": "namespace", "name": "quip", "description": "Quip tools",
+                "tools": names.iter().map(|name| json!({"type": "function", "name": name}))
+                    .collect::<Vec<_>>()}])
+    }
+
+    fn developer(text: &str) -> Value {
+        json!({"type": "message", "id": "msg_1", "role": "developer",
+               "content": [{"type": "input_text", "text": text}]})
+    }
+
+    fn user(text: &str) -> Value {
+        json!({"type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]})
+    }
+
+    fn scaffold(lite: bool) -> Scaffold<'static> {
+        Scaffold {
+            base_instructions: "You are Quip.",
+            tools: vec!["edit".into(), "read".into()],
+            lite,
+            agents: true,
+        }
+    }
+
+    /// A PNG header of this size, which is all the audit reads.
+    fn png_url(width: u32, height: u32) -> String {
+        let mut bytes = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+        bytes.extend(width.to_be_bytes());
+        bytes.extend(height.to_be_bytes());
+        bytes.extend([8, 6, 0, 0, 0]);
+        format!("data:image/png;base64,{}", STANDARD.encode(bytes))
+    }
+
+    fn with_id(mut item: Value, id: &str) -> Value {
+        item["id"] = json!(id);
+        item
+    }
+
+    #[test]
+    fn a_pure_thread_passes() {
+        let injected = [user("hi")];
+        let echoes = [
+            tools_item(quip_tools(&["edit", "read"])),
+            developer("You are Quip."),
+            user("# AGENTS.md instructions\n\n<INSTRUCTIONS>\nx\n</INSTRUCTIONS>"),
+            with_id(user("hi"), "msg_9"),
+        ];
+        assert_eq!(audit(&echoes, Some(&scaffold(true)), &injected), Ok(()));
+        // Without the global AGENTS.md.
+        let echoes = [echoes[0].clone(), echoes[1].clone(), echoes[3].clone()];
+        assert_eq!(audit(&echoes, Some(&scaffold(true)), &injected), Ok(()));
+        // A model that takes its tools in the request.
+        assert_eq!(
+            audit(&echoes[1..], Some(&scaffold(false)), &injected),
+            Ok(())
+        );
+        // A continued thread: only the new items.
+        assert_eq!(audit(&echoes[2..], None, &injected), Ok(()));
+    }
+
+    #[test]
+    fn anything_else_is_named_by_kind() {
+        let injected = [user("hi")];
+        let base = || {
+            vec![
+                tools_item(quip_tools(&["edit", "read"])),
+                developer("You are Quip."),
+                user("hi"),
+            ]
+        };
+        type Change = fn(&mut Vec<Value>);
+        let cases: [(Change, &str); 10] = [
+            (
+                |e| e.insert(2, developer("Be terse.")),
+                "an extra developer message",
+            ),
+            (
+                |e| e.insert(2, user("<environment_context/>")),
+                "an extra user message",
+            ),
+            (
+                |e| {
+                    e[0] = tools_item(
+                        json!([{"type": "namespace", "name": "functions", "tools": []},
+                                             quip_tools(&["edit", "read"])[0]]),
+                    )
+                },
+                "Codex's own tools (the functions namespace)",
+            ),
+            (
+                |e| {
+                    e[0] = tools_item(json!([quip_tools(&["edit", "read"])[0],
+                                             {"type": "namespace", "name": "mcp", "tools": []}]))
+                },
+                "a tool namespace other than Quip's",
+            ),
+            (
+                |e| e[0] = tools_item(quip_tools(&["read", "edit"])),
+                "tools other than Quip's",
+            ),
+            (
+                |e| e[1] = developer("You are Codex."),
+                "a developer message other than Quip's system prompt",
+            ),
+            (|e| e[2] = user("hi there"), "a user message Codex changed"),
+            (
+                |e| {
+                    e.pop();
+                },
+                "a history item Codex didn't record",
+            ),
+            (
+                |e| {
+                    e.push(json!({"type": "function_call_output", "call_id": "c", "output": "aborted"}))
+                },
+                "an extra tool result",
+            ),
+            (
+                |e| {
+                    e.remove(0);
+                },
+                "a thread without Quip's tools",
+            ),
+        ];
+        for (change, what) in cases {
+            let mut echoes = base();
+            change(&mut echoes);
+            assert_eq!(
+                audit(&echoes, Some(&scaffold(true)), &injected),
+                Err(what),
+                "{what}"
+            );
+        }
+        // A second AGENTS.md is an extra user message.
+        let agents = user("# AGENTS.md instructions\n\nx");
+        let echoes = [
+            base()[0].clone(),
+            base()[1].clone(),
+            agents.clone(),
+            agents,
+            user("hi"),
+        ];
+        assert_eq!(
+            audit(&echoes, Some(&scaffold(true)), &injected),
+            Err("an extra user message")
+        );
+    }
+
+    #[test]
+    fn codex_known_normalizations_pass() {
+        let sent = json!({"type": "reasoning", "summary": [], "encrypted_content": "gAAAA"});
+        let echo = json!({"type": "reasoning", "id": "rs_1", "summary": [],
+                          "encrypted_content": "gAAAA", "content": null});
+        assert_eq!(check_item(&sent, &echo), Ok(()));
+        let unsealed = json!({"type": "reasoning", "summary": []});
+        let echo =
+            json!({"type": "reasoning", "summary": [], "content": null, "encrypted_content": null});
+        assert_eq!(check_item(&unsealed, &echo), Ok(()));
+        let thought = json!({"type": "reasoning", "summary": [], "content": [{"type": "reasoning_text", "text": "x"}]});
+        assert_eq!(
+            check_item(&unsealed, &thought),
+            Err("a reasoning item Codex changed")
+        );
+
+        let url = png_url(2, 2);
+        let image = |detail: Option<&str>, url: &str| {
+            let mut part = json!({"type": "input_image", "image_url": url});
+            if let Some(detail) = detail {
+                part["detail"] = json!(detail);
+            }
+            json!({"type": "message", "role": "user", "content": [part]})
+        };
+        assert_eq!(
+            check_item(&image(Some("auto"), &url), &image(None, &url)),
+            Ok(())
+        );
+        assert_eq!(
+            check_item(&image(Some("auto"), &url), &image(Some("high"), &url)),
+            Err("a user message Codex changed")
+        );
+        let placeholder = json!({"type": "message", "role": "user", "content": [
+            {"type": "input_text", "text": "image content omitted because it could not be processed"}]});
+        assert_eq!(
+            check_item(&image(Some("auto"), &url), &placeholder),
+            Err("an image Codex replaced with text")
+        );
+        let other = png_url(2, 3);
+        assert_eq!(
+            check_item(&image(None, &url), &image(None, &other)),
+            Err("an image Codex changed")
+        );
+    }
+
+    #[test]
+    fn a_gif_codex_reencodes_must_come_back_as_png_at_its_size() {
+        let gif = |width: u16, height: u16| {
+            let mut bytes = b"GIF89a".to_vec();
+            bytes.extend(width.to_le_bytes());
+            bytes.extend(height.to_le_bytes());
+            bytes.extend([0, 0, 0]);
+            format!("data:image/gif;base64,{}", STANDARD.encode(bytes))
+        };
+        let png = png_url;
+        let item = |url: String| {
+            json!({"type": "message", "role": "user", "content": [
+            {"type": "input_image", "image_url": url}]})
+        };
+        assert_eq!(check_item(&item(gif(10, 20)), &item(png(10, 20))), Ok(()));
+        assert_eq!(
+            check_item(&item(gif(10, 20)), &item(png(20, 10))),
+            Err("an image Codex changed")
+        );
+    }
+}

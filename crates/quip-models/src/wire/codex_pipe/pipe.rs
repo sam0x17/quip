@@ -27,6 +27,7 @@ use quip_codex_pipe::{
     socket::{self, TrustedSocket},
 };
 use std::{
+    collections::{BTreeSet, HashSet},
     fmt, io,
     path::{Path, PathBuf},
     sync::{
@@ -134,12 +135,19 @@ impl CodexPipe {
                 }),
                 notify: Arc::new(Notify::new()),
                 reaper: AtomicBool::new(false),
+                extra_disabled: Mutex::new(BTreeSet::new()),
+                notices: Mutex::new((Vec::new(), HashSet::new())),
             }),
         }
     }
 
     pub fn codex_home(&self) -> &Path {
         &self.inner.codex_home
+    }
+
+    /// The notices queued since the last call, each once per pipe.
+    pub fn take_notices(&self) -> Vec<PipeNotice> {
+        std::mem::take(&mut lock(&self.inner.notices).0)
     }
 
     pub fn options(&self) -> &PipeOptions {
@@ -212,6 +220,46 @@ pub(crate) struct PipeInner {
     activity: Mutex<Activity>,
     notify: Arc<Notify>,
     reaper: AtomicBool,
+    /// MCP servers found starting for a thread although Quip's list didn't
+    /// name them, turned off for this pipe's later threads (CP §12.1).
+    extra_disabled: Mutex<BTreeSet<String>>,
+    /// Notices not yet shown, and every notice ever queued, so each shows
+    /// once.
+    notices: Mutex<(Vec<PipeNotice>, HashSet<PipeNotice>)>,
+}
+
+/// Something the pipe tells the user once (CP §12.3, §12.4), for the
+/// surfaces to show.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum PipeNotice {
+    /// The daemon's Codex version isn't one Quip has tested; requests are
+    /// checked one by one.
+    UntestedVersion { version: String },
+    /// Codex refused raw events, so the pipe runs without the pre-flight
+    /// audit and exact reasoning replay across thread rebuilds.
+    Degraded { version: String },
+    /// An MCP server the user's Codex starts for threads was missing from
+    /// Quip's list; the pipe turned it off for its threads and retried.
+    McpServerDisabled { name: String },
+}
+
+impl std::fmt::Display for PipeNotice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UntestedVersion { version } => write!(
+                f,
+                "Codex {version} hasn't been tested with Quip's Codex pipe; requests are checked one by one"
+            ),
+            Self::Degraded { version } => write!(
+                f,
+                "Codex {version} doesn't report raw events, so Quip's Codex pipe runs without its pre-flight check; calibration stands in for it"
+            ),
+            Self::McpServerDisabled { name } => write!(
+                f,
+                "Quip turned off the MCP server {name} for its Codex pipe threads"
+            ),
+        }
+    }
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -221,6 +269,30 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 impl PipeInner {
     pub(crate) fn pool(&self) -> MutexGuard<'_, Pool> {
         lock(&self.pool)
+    }
+
+    /// Queues `notice` unless it was queued before.
+    pub(crate) fn notice(&self, notice: PipeNotice) {
+        let mut notices = lock(&self.notices);
+        if notices.1.insert(notice.clone()) {
+            notices.0.push(notice);
+        }
+    }
+
+    /// The MCP servers this pipe turned off besides the route's.
+    pub(crate) fn extra_disabled(&self) -> Vec<String> {
+        lock(&self.extra_disabled).iter().cloned().collect()
+    }
+
+    /// Turns `name` off for later threads; `false` when it already was.
+    pub(crate) fn disable_mcp(&self, name: &str) -> bool {
+        let added = lock(&self.extra_disabled).insert(name.to_owned());
+        if added {
+            self.notice(PipeNotice::McpServerDisabled {
+                name: name.to_owned(),
+            });
+        }
+        added
     }
 
     /// The open connection, or a new one, with the report of the sweep a new

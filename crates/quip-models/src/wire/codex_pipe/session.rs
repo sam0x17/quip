@@ -541,6 +541,13 @@ pub(crate) struct EchoKey {
     text: String,
 }
 
+impl EchoKey {
+    /// The call id of the tool result it identifies, if any.
+    pub(crate) fn call_id(&self) -> Option<&str> {
+        self.call_id.as_deref()
+    }
+}
+
 pub(crate) fn echo_key(item: &Value) -> EchoKey {
     let field = |name: &str| item.get(name).and_then(Value::as_str).map(str::to_owned);
     let text = match item.get("content").or_else(|| item.get("output")) {
