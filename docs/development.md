@@ -712,14 +712,15 @@ cgroup namespace, such as `docker run --memory 64g`, the container's limit sits
 at the root of the visible cgroup tree, and it counts as well.
 
 Naming the GPUs a launch uses takes `nvidia-smi`, which the terminal must not
-wait for. Each engine launch, `quip probe --plan` and `quip settings set
-capacity.gpus` read the inventory with it and, on a host that lists more than
-one GPU, write `capacity/gpus.json`: owner-only, at most
+wait for. Each engine launch, `quip doctor`, `quip probe --plan` and `quip
+settings set capacity.gpus` read the inventory with it and, on a host that
+lists more than one GPU, write `capacity/gpus.json`: owner-only, at most
 16 KiB, schema 1, with the device and detail rows and the `/proc` driver
 version. Every other receipt lookup, `/settings` among them, reads only
 `/proc` and that file. A host that lists at most one GPU reads nothing more.
 On one that lists several, a cache that names other GPUs or another driver is
-ignored, and the lookup uses no set until the next launch refreshes it. Older builds never open the file.
+ignored, and the lookup uses no set until the next launch or doctor run
+refreshes it. Older builds never open the file.
 
 The daemon ignores a receipt for a different host or profile, or one below
 the 16,384-token minimum, and the doctor reports a notice that names the
@@ -812,7 +813,9 @@ no edit for them.
 `quip probe --plan` shows what the automatic probe would choose on this host.
 It starts no daemon or engine and writes no file. It prints the host facts,
 whether the host meets the managed backend's requirements, the capacity
-receipt with the reason it is missing or stale, the pins, and the predicted
+receipt with the reason it is missing or stale, the pins, which for managed
+llama.cpp on Linux include `GPUs: all` or the chosen GPUs' labels (`pins.gpus`
+in JSON, `"all"` or a list), and the predicted
 quantization tier, context and instance count with the reasons. It also prints
 the fallback for an automatic profile without a matching receipt and how long
 a probe would stop the model: on a Mac about 8 minutes, usually under 20 and
@@ -2249,6 +2252,21 @@ install the arm64 build. `quip doctor` prints the same requirements on one
 line, on a Mac and on x86_64 Linux. On Linux, facts that do not refuse the
 host, such as a GPU that drives a display, appear as notices in setup, in the
 doctor's `managed_backend_host` line and in the daemon's log.
+
+For managed llama.cpp on x86_64 Linux, the doctor's `gpus` check lists every
+GPU the driver lists, which one the model uses and why each other one is not
+used, so the `capacity.gpus` choice is always visible:
+
+```
+[ok] gpus  2 GPUs listed; the model uses GPU 0 (capacity.gpus = all). GPU 0 (GPU-e97ced9a…), NVIDIA GeForce RTX 4090, 24,564 MiB: CUDA0, every layer, the vision projector and the output layer; drives a display. GPU 1 (GPU-f3a81c52…), NVIDIA GeForce RTX 4090, 24,564 MiB: not used, this build runs the model on one GPU.
+```
+
+A GPU the choice leaves out reads `not chosen in capacity.gpus`, and the
+header says `the model uses GPU 1 only (capacity.gpus lists 1)`. The check is
+a notice when a listed GPU cannot run the model (`not used, compute 6.1, needs
+8.9`), when a chosen GPU is not listed (`GPU-0b3c56a1… is chosen in
+capacity.gpus but the NVIDIA driver does not list it.`), when no GPU can be
+used, or when the GPUs cannot be listed.
 
 On Linux the check also plans the quantization tier from the selected GPU's
 free memory, counting Quip's own loaded worker as free, and then checks the

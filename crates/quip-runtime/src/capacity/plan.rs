@@ -35,7 +35,7 @@ pub use memory::{
     ssd_ple_suggestion,
 };
 pub use quantization::{QuantizationInputs, QuantizationPlan, TierChoice, plan_quantization};
-pub use report::{PROBE_PLAN_SCHEMA, PlanContext, ProbePlan, probe_duration};
+pub use report::{PROBE_PLAN_SCHEMA, PlanContext, PlanGpus, ProbePlan, probe_duration};
 pub use vram::{
     GPU_CREEP_BYTES, GPU_RESERVE_BYTES, OverheadEstimate, ProjectorPlacement,
     QWEN4_B13085_OVERHEAD, VramModel, available_vram,

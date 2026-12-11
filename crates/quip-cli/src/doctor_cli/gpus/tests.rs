@@ -1,0 +1,182 @@
+use super::*;
+use quip_runtime::capacity::host::{
+    EligibilityOptions, LLAMA_GPU,
+    gpu::{ComputeMode, GpuDetails, GpuDevice},
+};
+
+const E97: &str = "GPU-e97ced9a-8975-3c69-2ee4-b5506c58b591";
+const F3A: &str = "GPU-f3a81c52-1d2e-4f7a-9c11-2e5d6f708192";
+const C1D: &str = "GPU-1c2d3e4f-0000-4000-8000-000000000001";
+const ABSENT: &str = "GPU-0b3c56a1-8d2e-4f7a-9c11-2e5d6f708192";
+
+fn device(uuid: &str, name: &str, capability: &str, mib: u64) -> GpuDevice {
+    GpuDevice {
+        uuid: uuid.into(),
+        name: name.into(),
+        compute_capability: Some(capability.into()),
+        memory_total_mib: Some(mib),
+        driver: Some("595.91.07".into()),
+    }
+}
+
+fn rtx_4090(uuid: &str) -> GpuDevice {
+    device(uuid, "NVIDIA GeForce RTX 4090", "8.9", 24_564)
+}
+
+fn row(uuid: &str, index: u32, display: bool) -> GpuDetails {
+    GpuDetails {
+        uuid: uuid.into(),
+        compute_mode: Some(ComputeMode::Default),
+        mig_enabled: None,
+        display_active: Some(display),
+        index: Some(index),
+        pci_bus_id: None,
+    }
+}
+
+fn read(
+    devices: Vec<GpuDevice>,
+    details: Vec<GpuDetails>,
+    choice: &GpuChoice,
+) -> Result<DetectedGpus, String> {
+    Ok(DetectedGpus {
+        selection: LLAMA_GPU.select_all(
+            &devices,
+            Some(&details),
+            EligibilityOptions::default(),
+            choice,
+        ),
+        devices,
+        details: Some(details),
+    })
+}
+
+/// One GPU: the model uses it, with everything on it.
+#[test]
+fn one_gpu_carries_the_whole_model() {
+    let all = GpuChoice::All;
+    assert_eq!(
+        describe(
+            read(vec![rtx_4090(E97)], vec![row(E97, 0, true)], &all),
+            &all
+        ),
+        (
+            Status::Ok,
+            "1 GPU listed; the model uses GPU 0 (capacity.gpus = all). GPU 0 (GPU-e97ced9a…), \
+             NVIDIA GeForce RTX 4090, 24,564 MiB: CUDA0, every layer, the vision projector \
+             and the output layer; drives a display."
+                .into()
+        )
+    );
+}
+
+/// Two GPUs in this build: the model uses one, nothing says split, and a
+/// GPU the choice leaves out says so.
+#[test]
+fn two_gpus_say_the_model_uses_one() {
+    let all = GpuChoice::All;
+    let two = |choice: &GpuChoice| {
+        read(
+            vec![rtx_4090(E97), rtx_4090(F3A)],
+            vec![row(E97, 0, true), row(F3A, 1, false)],
+            choice,
+        )
+    };
+    assert_eq!(
+        describe(two(&all), &all),
+        (
+            Status::Ok,
+            "2 GPUs listed; the model uses GPU 0 (capacity.gpus = all). GPU 0 (GPU-e97ced9a…), \
+             NVIDIA GeForce RTX 4090, 24,564 MiB: CUDA0, every layer, the vision projector \
+             and the output layer; drives a display. GPU 1 (GPU-f3a81c52…), NVIDIA GeForce \
+             RTX 4090, 24,564 MiB: not used, this build runs the model on one GPU."
+                .into()
+        )
+    );
+    let second = GpuChoice::listed([F3A]);
+    assert_eq!(
+        describe(two(&second), &second),
+        (
+            Status::Ok,
+            "2 GPUs listed; the model uses GPU 1 only (capacity.gpus lists 1). GPU 0 \
+             (GPU-e97ced9a…), NVIDIA GeForce RTX 4090, 24,564 MiB: not chosen in \
+             capacity.gpus. GPU 1 (GPU-f3a81c52…), NVIDIA GeForce RTX 4090, 24,564 MiB: \
+             CUDA0, every layer, the vision projector and the output layer."
+                .into()
+        )
+    );
+}
+
+/// A GPU that cannot run the model, a chosen GPU the driver does not list,
+/// no usable GPU, or an unreadable inventory make the check a notice.
+#[test]
+fn an_unusable_or_missing_gpu_is_a_notice() {
+    let all = GpuChoice::All;
+    let three = |choice: &GpuChoice| {
+        read(
+            vec![
+                rtx_4090(E97),
+                rtx_4090(F3A),
+                device(C1D, "NVIDIA GeForce GTX 1080", "6.1", 8_192),
+            ],
+            vec![row(E97, 0, false), row(F3A, 1, false), row(C1D, 2, false)],
+            choice,
+        )
+    };
+    let (status, detail) = describe(three(&all), &all);
+    assert_eq!(status, Status::Notice);
+    assert!(
+        detail.starts_with("3 GPUs listed; the model uses GPU 0 (capacity.gpus = all)."),
+        "{detail}"
+    );
+    assert!(
+        detail.ends_with(
+            " GPU 2 (GPU-1c2d3e4f…), NVIDIA GeForce GTX 1080, 8,192 MiB: not used, compute \
+             6.1, needs 8.9."
+        ),
+        "{detail}"
+    );
+
+    let with_absent = GpuChoice::listed([E97, ABSENT]);
+    let (status, detail) = describe(three(&with_absent), &with_absent);
+    assert_eq!(status, Status::Notice);
+    assert!(
+        detail.starts_with("3 GPUs listed; the model uses GPU 0 only (capacity.gpus lists 2)."),
+        "{detail}"
+    );
+    assert!(
+        detail.ends_with(
+            " GPU-0b3c56a1… is chosen in capacity.gpus but the NVIDIA driver does not list it."
+        ),
+        "{detail}"
+    );
+
+    let gone = GpuChoice::listed([ABSENT]);
+    let (status, detail) = describe(three(&gone), &gone);
+    assert_eq!(status, Status::Notice);
+    assert!(
+        detail.starts_with(
+            "3 GPUs listed; the model can use none of them (capacity.gpus lists 1). GPU 0 \
+             (GPU-e97ced9a…), NVIDIA GeForce RTX 4090, 24,564 MiB: not chosen in capacity.gpus."
+        ),
+        "{detail}"
+    );
+
+    assert_eq!(
+        describe(
+            Err("could not run nvidia-smi: timed out after 2 seconds".into()),
+            &all
+        ),
+        (
+            Status::Notice,
+            "Could not list the GPUs: could not run nvidia-smi: timed out after 2 seconds.".into()
+        )
+    );
+    assert_eq!(
+        describe(read(Vec::new(), Vec::new(), &all), &all),
+        (
+            Status::Notice,
+            "The NVIDIA driver lists no GPU (capacity.gpus = all).".into()
+        )
+    );
+}

@@ -38,6 +38,7 @@ use std::{
 };
 
 mod environments;
+mod gpus;
 
 #[derive(Debug)]
 pub(crate) struct ChecksFailed;
@@ -157,6 +158,7 @@ pub(crate) async fn run(
         .unwrap_or_default();
     let (status, detail) = tokio::task::spawn_blocking(move || host_check(gpu, &choice)).await?;
     report.record("managed_backend_host", status, detail);
+    gpus::check(&mut report, paths).await;
     check_tools(&mut report, &executable);
     let (daemon, service) = tokio::join!(
         inspect_daemon(paths),

@@ -1271,12 +1271,14 @@ fn the_json_plan_has_a_stable_shape() {
         keys(&json["pins"]),
         [
             "context_tokens",
+            "gpus",
             "instances",
             "output_tokens",
             "ple_ssd_offload",
             "quantization"
         ]
     );
+    assert_eq!(json["pins"]["gpus"], "all");
     assert_eq!(
         keys(&json["prediction"]["vram"]),
         [
@@ -1295,4 +1297,86 @@ fn the_json_plan_has_a_stable_shape() {
     assert_eq!(json["prediction"]["context_tokens"], 184_320);
     assert_eq!(json["prediction"]["quantizations"][1]["tier"], "Q3_K_M");
     assert_eq!(json["prediction"]["vram"]["fit"]["bytes_per_token"], 27_567);
+}
+
+/// The pins name `capacity.gpus` for managed llama.cpp on Linux: `all`, or
+/// each chosen GPU by its index and UUID, or by UUID alone when the driver
+/// does not list it. Other backends and hosts leave it out.
+#[test]
+fn the_linux_plan_pins_the_gpu_choice() {
+    use crate::capacity::host::{
+        GpuChoice,
+        gpu::{
+            GpuFreeMemory,
+            tests::{SECOND, indexed},
+        },
+    };
+    let directory = tempfile::tempdir().unwrap();
+    let mut settings = Settings {
+        execution: ExecutionSettings::ManagedLlamaCpp(ManagedLlamaSettings::default()),
+        ..Settings::default()
+    };
+    let plan = build(
+        &settings,
+        &linux_facts(),
+        &qualified_gpu(24_066),
+        directory.path(),
+    );
+    assert_eq!(plan.pins.gpus, Some(PlanGpus::All));
+    assert!(
+        plan.render().contains("\n  GPUs: all\n"),
+        "{}",
+        plan.render()
+    );
+
+    let absent = "GPU-0b3c56a1-8d2e-4f7a-9c11-2e5d6f708192";
+    settings.capacity.gpus = GpuChoice::listed([SECOND, absent]);
+    let rtx_4090 = |uuid| device(uuid, "NVIDIA GeForce RTX 4090", "8.9", 24_564, "595.91.07");
+    let gpus = FakeGpus {
+        devices: vec![rtx_4090(FIRST), rtx_4090(SECOND)],
+        details: Some(vec![indexed(FIRST, 0), indexed(SECOND, 1)]),
+        free: vec![GpuFreeMemory {
+            uuid: SECOND.into(),
+            free_mib: Some(24_066),
+        }],
+        ..FakeGpus::default()
+    };
+    let plan = build(&settings, &linux_facts(), &gpus, directory.path());
+    assert_eq!(
+        plan.pins.gpus,
+        Some(PlanGpus::Chosen(vec![
+            "GPU 1 (GPU-00000002…)".into(),
+            "GPU-0b3c56a1…".into(),
+        ]))
+    );
+    assert!(
+        plan.render()
+            .contains("\n  GPUs: GPU 1 (GPU-00000002…) and GPU-0b3c56a1…\n"),
+        "{}",
+        plan.render()
+    );
+    let json = serde_json::to_value(&plan).unwrap();
+    assert_eq!(
+        json["pins"]["gpus"],
+        serde_json::json!(["GPU 1 (GPU-00000002…)", "GPU-0b3c56a1…"])
+    );
+
+    // A Mac running the managed llama.cpp settings, and an external
+    // endpoint, leave it out.
+    let mac = HostFacts {
+        os: "macos".into(),
+        arch: "aarch64".into(),
+        platform: PlatformFacts::Other,
+    };
+    let plan = build(&settings, &mac, &FakeGpus::default(), directory.path());
+    assert_eq!(plan.pins.gpus, None);
+    assert!(!plan.render().contains("GPUs:"));
+    settings.execution = ExecutionSettings::ExternalQwen(ExternalQwenSettings::default());
+    let plan = build(&settings, &linux_facts(), &gpus, directory.path());
+    assert_eq!(plan.pins.gpus, None);
+    assert!(
+        serde_json::to_value(&plan).unwrap()["pins"]
+            .get("gpus")
+            .is_none()
+    );
 }
