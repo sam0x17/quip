@@ -1,0 +1,24 @@
+ Ran 1 command, read 2 files                                                   │
+                                                                               │
+                                                                               █
+ $ ls -la                                                                      █
+                                                                               █
+ ... (3 earlier lines, ctrl+o to expand)                                       │
+ drwx------  9 user  wheel  288 Dec 10 08:26 .git                              │
+ drwx------  3 user  wheel   96 Dec 10 08:26 data                              │
+ -rw-------  1 user  wheel  321 Dec 10 08:26 README.md                         │
+ drwx------  4 user  wheel  128 Dec 10 08:26 src                               │
+ drwx------  3 user  wheel   96 Dec 10 08:26 tests                             │
+                                                                               │
+                                                                               │
+                                                                               │
+ read src/calc.py                                                              │
+                                                                               │
+ """Tiny calculator used by the transcript-ui spike."""                        │
+                      ↓ Jump to latest message · Ctrl+End                      │
+
+────────────────────────────────────────────────────────────────────────────────
+
+────────────────────────────────────────────────────────────────────────────────
+/work/fixture/project (main)
+↑12k ↓384 0.2%/1.0M (auto)                                    local-qwen4 • high

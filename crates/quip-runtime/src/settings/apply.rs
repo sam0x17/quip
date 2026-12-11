@@ -392,7 +392,7 @@ lightpanda_idle_timeout_seconds = 120
 "#,
         ) + r#"
 [appearance]
-hide_thinking = true
+hide_thinking = false
 
 [skills]
 codex = false

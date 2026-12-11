@@ -1,0 +1,1933 @@
+//! Agent tool rows and mail rows (design 3.10): the launch block and tree
+//! (AR-02), one row per agent tool (AR-03), mail rows and cards (AR-04 for
+//! main's kinds), the route badge (AR-06), rows that depend on the journal
+//! alone (AR-07), plan rows (AR-08), the width drop order (4.8) and the
+//! readable boxes that Ctrl+O and a click open.
+
+use super::super::*;
+use super::{Receipt, names_in, short};
+use crate::transcript::group::Live;
+use quip_types::{
+    AgentInboxItem, AgentMail, AgentMailContext, AgentMailOrigin, Appearance, BranchId, MailId,
+    MailItem, MailKind, Message, SessionId,
+};
+use serde_json::{Value, json};
+use std::time::Duration;
+
+const SPAWNER: &str = "qwen3-coder-30b";
+const OTHER: &str = "gpt-oss-120b";
+const REVIEW: &str = "Review the migration in crates/quip-store for data-loss risks";
+const TEST: &str = "Run the store tests and report failures";
+
+/// A chat built node by node, its assistant messages written by `model`.
+struct Chat {
+    nodes: Vec<ConversationNode>,
+    model: Option<String>,
+    session: SessionId,
+}
+
+impl Default for Chat {
+    fn default() -> Self {
+        Self {
+            nodes: Vec::new(),
+            model: Some(SPAWNER.into()),
+            session: SessionId::new(),
+        }
+    }
+}
+
+impl Chat {
+    fn push(&mut self, payload: NodePayload) -> NodeId {
+        let node = ConversationNode {
+            id: NodeId::new(),
+            session_id: self.session,
+            branch_id: BranchId::new(),
+            parent: None,
+            payload,
+            created_at: 1,
+        };
+        let id = node.id;
+        self.nodes.push(node);
+        id
+    }
+
+    fn user(&mut self, text: &str) -> &mut Self {
+        self.push(NodePayload::Message(Message::text(Role::User, text)));
+        self
+    }
+
+    fn assistant(&mut self, content: Vec<ContentBlock>) -> &mut Self {
+        let mut message = Message::text(Role::Assistant, "");
+        message.content = content;
+        message.model.clone_from(&self.model);
+        self.push(NodePayload::Message(message));
+        self
+    }
+
+    fn result(&mut self, call_id: &str, output: &str, failed: bool) -> &mut Self {
+        let mut message = Message::text(Role::Tool, output);
+        if failed {
+            message
+                .content
+                .insert(0, ContentBlock::text("Tool reported an error:\n"));
+        }
+        message.tool_call_id = Some(call_id.into());
+        self.push(NodePayload::Message(message));
+        self
+    }
+
+    /// One delivered message in a node of its own.
+    fn mail(
+        &mut self,
+        from: SessionId,
+        kind: MailKind,
+        body: &str,
+        origin: Option<AgentMailOrigin>,
+    ) -> MailId {
+        let id = MailId::new();
+        self.push(NodePayload::AgentMail {
+            items: vec![inbox(id, from, kind, body, origin)],
+            framing: None,
+            envelope: None,
+        });
+        id
+    }
+
+    fn transcript(&self, appearance: Appearance, names: &AgentNames) -> Transcript {
+        let mut transcript = Transcript::new();
+        transcript.set_visibility(!appearance.hide_thinking, appearance.expand_tool_output);
+        transcript.set_collapse(appearance.collapse);
+        transcript.set_agent_names(names);
+        transcript.replace(&self.nodes);
+        transcript
+    }
+}
+
+fn inbox(
+    id: MailId,
+    from: SessionId,
+    kind: MailKind,
+    body: &str,
+    origin: Option<AgentMailOrigin>,
+) -> AgentInboxItem {
+    AgentInboxItem::new(
+        MailItem {
+            sequence: 1,
+            mail: AgentMail {
+                id,
+                from,
+                to: SessionId::new(),
+                reply_to: None,
+                kind,
+                body: body.into(),
+                attachments: Vec::new(),
+            },
+        },
+        origin.map(|origin| AgentMailContext::new(id, id, origin)),
+    )
+}
+
+fn call(call_id: &str, name: &str, arguments: Value) -> ContentBlock {
+    ContentBlock::ToolCall {
+        call_id: call_id.into(),
+        name: name.into(),
+        arguments,
+    }
+}
+
+fn spawn(call_id: &str, name: &str, objective: &str) -> ContentBlock {
+    call(
+        call_id,
+        "agent_spawn",
+        json!({ "name": name, "objective": objective, "workspace": "worktree" }),
+    )
+}
+
+/// What the daemon returns for a spawn or interrupt: the agent's record.
+fn agent_record(child: SessionId, model: &str, state: &str) -> String {
+    json!({
+        "command_id": quip_types::CommandId::new(),
+        "first_event": 4,
+        "last_event": 5,
+        "result": { "kind": "agent", "data": {
+            "id": child,
+            "parent_id": SessionId::new(),
+            "root_id": SessionId::new(),
+            "branch_id": BranchId::new(),
+            "parent_goal": null,
+            "depth": 1,
+            "objective": REVIEW,
+            "model": model,
+            "permissions": { "files": "read_write", "shell": true, "browser": false, "spawn": false },
+            "workspace": {
+                "kind": "worktree",
+                "directory": "/tmp/quip/worktrees/reviewer",
+                "branch": "agent/reviewer",
+                "base_commit": "0123456789abcdef0123456789abcdef01234567"
+            },
+            "state": state,
+            "reason": null,
+            "result": null,
+            "revision": 1,
+            "created_at": 1,
+            "updated_at": 1
+        }}
+    })
+    .to_string()
+}
+
+/// What the daemon returns for a send or follow-up: what its delivery
+/// decided, then the delivery context and the recipient's mailbox sequence.
+fn delivered(mail: MailId) -> String {
+    delivered_as(mail, "Sent.")
+}
+
+fn delivered_as(mail: MailId, delivery: &str) -> String {
+    let details = json!([{ "id": mail, "correlation_id": mail, "origin": "agent" }, 3]);
+    format!("{delivery}\n{details}")
+}
+
+fn text(transcript: &mut Transcript, width: u16) -> Vec<String> {
+    transcript
+        .rows(width)
+        .iter()
+        .map(|line| line.to_string().trim_end().to_owned())
+        .collect()
+}
+
+/// The rows from the first that contains `from`, without blank rows.
+fn shown(transcript: &mut Transcript, width: u16, from: &str) -> Vec<String> {
+    let rows = text(transcript, width);
+    let start = rows
+        .iter()
+        .position(|row| row.contains(from))
+        .unwrap_or_else(|| panic!("no row shows {from:?}:\n{}", rows.join("\n")));
+    rows[start..]
+        .iter()
+        .filter(|row| !row.is_empty())
+        .cloned()
+        .collect()
+}
+
+/// Click the item drawn on the first row that contains `on`.
+fn click(transcript: &mut Transcript, width: u16, on: &str) {
+    let rows = text(transcript, width);
+    let row = rows
+        .iter()
+        .position(|row| row.contains(on))
+        .unwrap_or_else(|| panic!("no row shows {on:?}:\n{}", rows.join("\n")));
+    assert!(
+        transcript.click(row, 3, width),
+        "nothing to click on {on:?}:\n{}",
+        rows.join("\n")
+    );
+}
+
+/// The parent `main`, two children and their names.
+struct Family {
+    main: SessionId,
+    reviewer: SessionId,
+    tester: SessionId,
+    names: AgentNames,
+}
+
+impl Family {
+    fn new() -> Self {
+        let (main, reviewer, tester) = (SessionId::new(), SessionId::new(), SessionId::new());
+        let names = [
+            (main, "main".to_owned()),
+            (reviewer, "Reviewer".to_owned()),
+            (tester, "Tester".to_owned()),
+        ]
+        .into_iter()
+        .collect();
+        Self {
+            main,
+            reviewer,
+            tester,
+            names,
+        }
+    }
+}
+
+/// AR-02: one spawn is a launch block; two in one message are a launch
+/// tree with names padded to one column, and neither changes when the
+/// children report back.
+#[test]
+fn spawns_are_a_launch_block_or_tree_that_never_changes() {
+    let family = Family::new();
+    let mut chat = Chat::default();
+    chat.user("Review and test the store.")
+        .assistant(vec![spawn("s1", "Reviewer", REVIEW)])
+        .result(
+            "s1",
+            &agent_record(family.reviewer, SPAWNER, "pending"),
+            false,
+        );
+    for appearance in [Appearance::default(), Appearance::pi()] {
+        let mut transcript = chat.transcript(appearance, &family.names);
+        assert_eq!(
+            shown(&mut transcript, 120, "⏺"),
+            [
+                format!(" ⏺ Reviewer({REVIEW})"),
+                "   ⎿  Started in the background · /agents to manage".to_owned(),
+            ],
+            "{appearance:?}"
+        );
+    }
+
+    let mut chat = Chat::default();
+    chat.user("Review and test the store.")
+        .assistant(vec![
+            spawn("s1", "Reviewer", REVIEW),
+            spawn("s2", "Tester", &format!("{TEST}\nThen say which failed.")),
+        ])
+        .result(
+            "s1",
+            &agent_record(family.reviewer, SPAWNER, "pending"),
+            false,
+        )
+        .result(
+            "s2",
+            &agent_record(family.tester, SPAWNER, "pending"),
+            false,
+        );
+    let tree = [
+        " ⏺ 2 agents started (/agents to manage)".to_owned(),
+        format!("    ├ Reviewer  {REVIEW}"),
+        format!("    └ Tester    {TEST}"),
+    ];
+    let mut transcript = chat.transcript(Appearance::default(), &family.names);
+    assert_eq!(shown(&mut transcript, 120, "⏺"), tree);
+    let before = text(&mut transcript, 120);
+    // The children finish and report back: the tree above is unchanged.
+    chat.mail(
+        family.reviewer,
+        MailKind::Result,
+        "No data-loss risks found.",
+        Some(AgentMailOrigin::Agent),
+    );
+    chat.mail(
+        family.tester,
+        MailKind::Result,
+        "All 212 store tests pass.",
+        Some(AgentMailOrigin::Agent),
+    );
+    let mut transcript = chat.transcript(Appearance::default(), &family.names);
+    let after = text(&mut transcript, 120);
+    assert_eq!(after[..before.len()], before[..]);
+    assert_eq!(
+        after[before.len()..],
+        [
+            " ⏺ Reviewer reported its result: No data-loss risks found.",
+            " ⏺ Tester reported its result: All 212 store tests pass.",
+        ]
+    );
+
+    // Hidden thinking between two spawns is Pi's `Thinking...` row, which
+    // ends the run: each spawn is a launch block.
+    let mut chat = Chat::default();
+    chat.user("Review and test the store.")
+        .assistant(vec![spawn("s1", "Reviewer", REVIEW)])
+        .result(
+            "s1",
+            &agent_record(family.reviewer, SPAWNER, "pending"),
+            false,
+        )
+        .assistant(vec![
+            ContentBlock::Thinking {
+                text: "And a tester.".into(),
+            },
+            spawn("s2", "Tester", TEST),
+        ])
+        .result(
+            "s2",
+            &agent_record(family.tester, SPAWNER, "pending"),
+            false,
+        );
+    let mut transcript = chat.transcript(Appearance::default(), &family.names);
+    assert_eq!(
+        shown(&mut transcript, 120, "⏺"),
+        [
+            format!(" ⏺ Reviewer({REVIEW})"),
+            "   ⎿  Started in the background · /agents to manage".to_owned(),
+            " Thinking...".to_owned(),
+            format!(" ⏺ Tester({TEST})"),
+            "   ⎿  Started in the background · /agents to manage".to_owned(),
+        ]
+    );
+}
+
+/// AR-06: the child's model follows line 2 only when it is not the
+/// spawner's, from the recorded agent, or the arguments before a result.
+#[test]
+fn the_route_badge_shows_only_a_model_other_than_the_spawners() {
+    let family = Family::new();
+    let mut chat = Chat::default();
+    chat.user("Review it twice.")
+        .assistant(vec![call(
+            "s1",
+            "agent_spawn",
+            json!({ "name": "Reviewer", "objective": REVIEW, "model": OTHER }),
+        )])
+        .result(
+            "s1",
+            &agent_record(family.reviewer, OTHER, "pending"),
+            false,
+        )
+        .assistant(vec![ContentBlock::text("And on my own model.")])
+        .assistant(vec![spawn("s2", "Tester", TEST)])
+        .result(
+            "s2",
+            &agent_record(family.tester, SPAWNER, "pending"),
+            false,
+        );
+    let mut transcript = chat.transcript(Appearance::default(), &family.names);
+    let rows = shown(&mut transcript, 120, "⏺");
+    assert_eq!(
+        rows[..2],
+        [
+            format!(" ⏺ Reviewer({REVIEW})"),
+            format!("   ⎿  Started in the background · {OTHER} · /agents to manage"),
+        ]
+    );
+    assert_eq!(
+        rows[3..],
+        [
+            format!(" ⏺ Tester({TEST})"),
+            "   ⎿  Started in the background · /agents to manage".to_owned(),
+        ]
+    );
+
+    // In a launch tree the badge follows the branch's objective, which is
+    // cut first, to eight columns, before the badge is dropped.
+    let mut chat = Chat::default();
+    chat.user("Review it on the larger model and test it on yours.")
+        .assistant(vec![
+            call(
+                "s1",
+                "agent_spawn",
+                json!({ "name": "Reviewer", "objective": REVIEW, "model": OTHER }),
+            ),
+            spawn("s2", "Tester", TEST),
+        ])
+        .result(
+            "s1",
+            &agent_record(family.reviewer, OTHER, "pending"),
+            false,
+        )
+        .result(
+            "s2",
+            &agent_record(family.tester, SPAWNER, "pending"),
+            false,
+        );
+    let mut transcript = chat.transcript(Appearance::default(), &family.names);
+    for (width, reviewer, tester) in [
+        (
+            120,
+            format!("    ├ Reviewer  {REVIEW} · {OTHER}"),
+            format!("    └ Tester    {TEST}"),
+        ),
+        (
+            60,
+            format!("    ├ Reviewer  Review the migration in cra… · {OTHER}"),
+            "    └ Tester    Run the store tests and report failures".to_owned(),
+        ),
+        (
+            40,
+            format!("    ├ Reviewer  Review… · {OTHER}"),
+            "    └ Tester    Run the store tests an…".to_owned(),
+        ),
+        (
+            39,
+            "    ├ Reviewer  Review the migration…".to_owned(),
+            "    └ Tester    Run the store tests a…".to_owned(),
+        ),
+    ] {
+        let rows = shown(&mut transcript, width, "agents started");
+        assert_eq!(rows[1..], [reviewer, tester], "at {width}");
+    }
+}
+
+/// 4.8: line 1 is cut to one row with `…`; line 2 drops the badge, then
+/// the manage hint, then cuts its words; the tree cuts objectives. No row
+/// wraps.
+#[test]
+fn narrow_agent_rows_drop_the_badge_then_the_hint_and_never_wrap() {
+    let family = Family::new();
+    let mut chat = Chat::default();
+    chat.user("Review it.")
+        .assistant(vec![spawn("s1", "Reviewer", REVIEW)])
+        .result(
+            "s1",
+            &agent_record(family.reviewer, OTHER, "pending"),
+            false,
+        );
+    let mut transcript = chat.transcript(Appearance::default(), &family.names);
+    let expect = [
+        (
+            80,
+            [
+                " ⏺ Reviewer(Review the migration in crates/quip-store for data-loss risks)",
+                "   ⎿  Started in the background · gpt-oss-120b · /agents to manage",
+            ],
+        ),
+        (
+            60,
+            [
+                " ⏺ Reviewer(Review the migration in crates/quip-store for…)",
+                "   ⎿  Started in the background · /agents to manage",
+            ],
+        ),
+        (
+            40,
+            [
+                " ⏺ Reviewer(Review the migration in c…)",
+                "   ⎿  Started in the background",
+            ],
+        ),
+        (20, [" ⏺ Reviewer(Revie…)", "   ⎿  Started in t…"]),
+    ];
+    for (width, rows) in expect {
+        assert_eq!(shown(&mut transcript, width, "⏺"), rows, "at {width}");
+    }
+
+    let mut chat = Chat::default();
+    chat.user("Review and test.").assistant(vec![
+        spawn("s1", "Reviewer", REVIEW),
+        spawn("s2", "A very long agent name indeed", TEST),
+    ]);
+    chat.result(
+        "s1",
+        &agent_record(family.reviewer, SPAWNER, "pending"),
+        false,
+    )
+    .result(
+        "s2",
+        &agent_record(family.tester, SPAWNER, "pending"),
+        false,
+    );
+    let mut transcript = chat.transcript(Appearance::default(), &family.names);
+    assert_eq!(
+        shown(&mut transcript, 40, "⏺"),
+        [
+            " ⏺ 2 agents started (/agents to manage)",
+            "    ├ Reviewer          Review the mig…",
+            "    └ A very long age…  Run the store…",
+        ]
+    );
+    assert_eq!(shown(&mut transcript, 30, "⏺")[0], " ⏺ 2 agents started");
+    for width in [1, 4, 12, 20, 40] {
+        for row in text(&mut transcript, width) {
+            assert!(
+                unicode_width::UnicodeWidthStr::width(row.as_str()) <= usize::from(width),
+                "{row:?} at {width}"
+            );
+        }
+    }
+}
+
+/// AR-03: each other agent tool is one row that names agents, never their
+/// IDs; an agent the client has no name for is its short ID.
+#[test]
+fn each_agent_tool_is_one_row_with_names_and_no_ids() {
+    let family = Family::new();
+    let stranger = SessionId::new();
+    let question = MailId::new();
+    let mut chat = Chat::default();
+    let send = |call_id: &str, to: SessionId, kind: &str, body: &str| {
+        call(
+            call_id,
+            "agent_send",
+            json!({ "recipient": to, "kind": kind, "body": body }),
+        )
+    };
+    chat.user("Coordinate them.").assistant(vec![
+        send(
+            "m1",
+            family.tester,
+            "update",
+            "The schema changed.\nRebase first.",
+        ),
+        send("m2", family.reviewer, "question", "Is the drop reversible?"),
+        send("m3", family.tester, "answer", "Yes, keep the fixtures."),
+        send(
+            "m4",
+            family.tester,
+            "redirect",
+            "Stop and test the migrations only.",
+        ),
+        send("m5", family.main, "result", "Both children finished."),
+        call(
+            "w1",
+            "agent_wait",
+            json!({ "kind": "child", "agent_id": family.tester }),
+        ),
+        call(
+            "w2",
+            "agent_wait",
+            json!({ "kind": "answer", "correlation_id": question }),
+        ),
+        call(
+            "i1",
+            "agent_interrupt",
+            json!({ "agent_id": family.tester }),
+        ),
+        call(
+            "f1",
+            "agent_follow_up",
+            json!({ "agent_id": family.reviewer, "objective": "Now review the rollback." }),
+        ),
+        call(
+            "f2",
+            "agent_follow_up",
+            json!({ "agent_id": stranger, "objective": " " }),
+        ),
+    ]);
+    for call_id in ["m1", "m2", "m3", "m4", "m5", "f1", "f2"] {
+        chat.result(call_id, &delivered(MailId::new()), false);
+    }
+    chat.result("w1", r#"{"waiting":true,"dependency":{}}"#, false)
+        .result("w2", r#"{"waiting":false,"dependency":{}}"#, false)
+        .result("i1", &agent_record(family.tester, SPAWNER, "paused"), false);
+    let mut transcript = chat.transcript(Appearance::default(), &family.names);
+    let rows = shown(&mut transcript, 120, "⏺");
+    assert_eq!(
+        rows,
+        [
+            " ⏺ Sent Tester an update: The schema changed.",
+            " ⏺ Asked Reviewer: Is the drop reversible?",
+            " ⏺ Answered Tester: Yes, keep the fixtures.",
+            " ⏺ Redirected Tester: Stop and test the migrations only.",
+            " ⏺ Reported the result to main: Both children finished.",
+            " ⏺ Wait for Tester",
+            &format!(" ⏺ Wait for an answer (question {})", short(question)),
+            " ⏺ Paused Tester",
+            " ⏺ Reopened Reviewer: Now review the rollback.",
+            &format!(" ⏺ Resumed agent {}", short(stranger)),
+        ]
+    );
+    for id in [family.main, family.reviewer, family.tester] {
+        assert!(rows.iter().all(|row| !row.contains(&id.to_string())));
+    }
+    // The same rows in the Pi preset: no switch governs agent tools.
+    let mut pi = chat.transcript(Appearance::pi(), &family.names);
+    assert_eq!(shown(&mut pi, 120, "⏺"), rows);
+}
+
+/// `agent_list` and `agent_result` fold into activity rows with `reads`,
+/// and are readable Pi boxes without it.
+#[test]
+fn agent_list_and_result_fold_into_activity_rows() {
+    let family = Family::new();
+    let mut chat = Chat::default();
+    chat.user("How are they doing?")
+        .assistant(vec![call("l1", "agent_list", json!({}))])
+        .result(
+            "l1",
+            &json!([
+                { "id": family.reviewer, "state": "running", "objective": REVIEW, "workspace": { "kind": "research" } },
+                { "id": family.tester, "state": "complete", "objective": TEST, "workspace": { "kind": "shared" } }
+            ])
+            .to_string(),
+            false,
+        )
+        .assistant(vec![ContentBlock::text("Tester finished.")])
+        .assistant(vec![call("r1", "agent_result", json!({ "agent_id": family.tester }))])
+        .result(
+            "r1",
+            &json!([family.tester, "complete", null, {
+                "summary": "All 212 store tests pass.",
+                "commit": "abc1234",
+                "diff": null,
+                "checks": [{ "command": "cargo test -p quip-store", "exit_code": 0 }],
+                "changed_paths": ["crates/quip-store/src/migrations.rs"],
+                "unresolved": []
+            }])
+            .to_string(),
+            false,
+        );
+    let mut transcript = chat.transcript(Appearance::default(), &family.names);
+    let rows = text(&mut transcript, 120);
+    assert!(rows.contains(&" Checked agents".to_owned()), "{rows:#?}");
+    assert!(
+        rows.contains(&" Read Tester's result".to_owned()),
+        "{rows:#?}"
+    );
+
+    let mut pi = chat.transcript(Appearance::pi(), &family.names);
+    pi.set_visibility(true, true);
+    let rows = text(&mut pi, 120);
+    for expected in [
+        format!(" Reviewer · running · {REVIEW}"),
+        format!(" Tester · complete · {TEST}"),
+        " Tester is complete".to_owned(),
+        " Summary: All 212 store tests pass.".to_owned(),
+        " Changed: crates/quip-store/src/migrations.rs".to_owned(),
+        " Check: cargo test -p quip-store · exit 0".to_owned(),
+        " Commit: abc1234".to_owned(),
+    ] {
+        assert!(rows.contains(&expected), "{expected:?} in {rows:#?}");
+    }
+    assert!(rows.iter().all(|row| !row.contains('{')), "{rows:#?}");
+
+    // In a group, one result read names whose it was, and more are counted.
+    let result = |call_id: &str, agent: SessionId, state: &str, reason: Value| {
+        (
+            call(call_id, "agent_result", json!({ "agent_id": agent })),
+            json!([agent, state, reason, null]).to_string(),
+        )
+    };
+    let (r1, r1_result) = result("r1", family.tester, "failed", json!("boom"));
+    let (r2, r2_result) = result("r2", family.reviewer, "cancelled", Value::Null);
+    let mut chat = Chat::default();
+    chat.user("How are they doing?")
+        .assistant(vec![call("l1", "agent_list", json!({})), r1.clone()])
+        .result("l1", "[]", false)
+        .result("r1", &r1_result, false)
+        .assistant(vec![ContentBlock::text("And the reviewer?")])
+        .assistant(vec![r1, r2, call("l2", "agent_list", json!({}))])
+        .result("r1", &r1_result, false)
+        .result("r2", &r2_result, false)
+        .result("l2", "[]", false);
+    let mut transcript = chat.transcript(Appearance::default(), &family.names);
+    let rows = text(&mut transcript, 120);
+    for expected in [
+        " Checked agents, read Tester's result",
+        " Read 2 agent results, checked agents",
+    ] {
+        assert!(
+            rows.contains(&expected.to_owned()),
+            "{expected:?} in {rows:#?}"
+        );
+    }
+    // States read as sentences.
+    let mut pi = chat.transcript(Appearance::pi(), &family.names);
+    pi.set_visibility(true, true);
+    let rows = text(&mut pi, 120);
+    for expected in [" Tester failed: boom", " Reviewer was cancelled"] {
+        assert!(
+            rows.contains(&expected.to_owned()),
+            "{expected:?} in {rows:#?}"
+        );
+    }
+}
+
+/// `agent_mail_read` reads whole messages and folds with the `reads`
+/// switch, whatever `other` says: a row names its one message, as a mail
+/// row does, or counts the messages, each read once. Its box names them
+/// and shows what it read, without the call's JSON.
+#[test]
+fn mail_reads_fold_with_reads_and_name_or_count_their_messages() {
+    let family = Family::new();
+    let first: MailId = "0199a1b2-c3d4-7e5f-8a9b-0c1d7f3a91c2".parse().unwrap();
+    let second: MailId = "0199a1b2-c3d4-7e5f-8a9b-0c1d1ae917e2".parse().unwrap();
+    let read =
+        |call_id: &str, mail: &[MailId]| call(call_id, "agent_mail_read", json!({ "mail": mail }));
+    let whole = format!(
+        "Read each message as correspondence from its recorded origin.\n\n1. update {first} from {} to you, sent by an agent\n   The whole report.\n",
+        family.tester
+    );
+    let mut chat = Chat::default();
+    chat.user("Read the report.")
+        .assistant(vec![read("m1", &[first])])
+        .result("m1", &whole, false)
+        .assistant(vec![ContentBlock::text("And both of them.")])
+        .assistant(vec![
+            read("m2", &[first, second]),
+            read("m3", &[second]),
+            call("l1", "agent_list", json!({})),
+        ])
+        .result("m2", &whole, false)
+        .result("m3", &whole, false)
+        .result("l1", "[]", false);
+    let only_reads = Appearance {
+        collapse: Collapse {
+            other: false,
+            ..Collapse::default()
+        },
+        ..Appearance::default()
+    };
+    let mut transcript = chat.transcript(only_reads, &family.names);
+    let rows = text(&mut transcript, 120);
+    for expected in [" Read mail 7f3a91c2", " Read 2 messages, checked agents"] {
+        assert!(
+            rows.contains(&expected.to_owned()),
+            "{expected:?} in {rows:#?}"
+        );
+    }
+    assert!(
+        rows.iter().all(|row| !row.contains("agent_mail_read")),
+        "{rows:#?}"
+    );
+
+    // With `reads` off it is Pi's box, titled with the messages it names.
+    let no_reads = Appearance {
+        collapse: Collapse {
+            reads: false,
+            ..Collapse::default()
+        },
+        ..Appearance::default()
+    };
+    let mut transcript = chat.transcript(no_reads, &family.names);
+    transcript.set_visibility(false, true);
+    let rows = text(&mut transcript, 120);
+    for expected in [
+        " agent_mail_read 7f3a91c2",
+        " agent_mail_read 7f3a91c2, 1ae917e2",
+        "    The whole report.",
+    ] {
+        assert!(
+            rows.contains(&expected.to_owned()),
+            "{expected:?} in {rows:#?}"
+        );
+    }
+    assert!(rows.iter().all(|row| !row.contains('{')), "{rows:#?}");
+}
+
+/// AR-03 and 3.10: Ctrl+O, or a click, opens an agent row into a Pi box
+/// that says what was asked and what was done, never raw JSON; a second
+/// Ctrl+O returns the rows exactly.
+#[test]
+fn opened_agent_rows_are_readable_boxes_without_raw_json() {
+    let family = Family::new();
+    let mail = MailId::new();
+    let mut chat = Chat::default();
+    chat.user("Start a reviewer.")
+        .assistant(vec![call(
+            "s1",
+            "agent_spawn",
+            json!({ "name": "Reviewer", "objective": format!("{REVIEW}\nList each risk."), "model": OTHER }),
+        )])
+        .result("s1", &agent_record(family.reviewer, OTHER, "pending"), false)
+        .assistant(vec![ContentBlock::text("Telling the tester.")])
+        .assistant(vec![call(
+            "m1",
+            "agent_send",
+            json!({ "recipient": family.tester, "kind": "update", "body": "The schema changed.\nRebase first." }),
+        )])
+        .result("m1", &delivered(mail), false);
+    let mut transcript = chat.transcript(Appearance::default(), &family.names);
+    let compact = text(&mut transcript, 120);
+    transcript.set_visibility(false, true);
+    let rows = shown(&mut transcript, 120, "agent_spawn");
+    assert_eq!(
+        rows,
+        [
+            " agent_spawn Reviewer",
+            " Objective:",
+            &format!(" {REVIEW}"),
+            " List each risk.",
+            " Workspace: worktree on agent/reviewer",
+            &format!(" Model: {OTHER}"),
+            " Permissions: read and write files, shell",
+            " Started in the background · /agents to manage",
+            " Telling the tester.",
+            " agent_send Tester · update",
+            " The schema changed.",
+            " Rebase first.",
+            &format!(" Sent to Tester · mail {}", short(mail)),
+        ]
+    );
+    transcript.set_visibility(false, false);
+    assert_eq!(text(&mut transcript, 120), compact);
+    // A click opens one row into its box at Pi's collapsed level, then its
+    // expanded box, then returns to the row.
+    click(&mut transcript, 120, "Sent Tester an update");
+    let rows = shown(&mut transcript, 120, "agent_send");
+    assert_eq!(
+        rows[..2],
+        [" agent_send Tester · update", " The schema changed."]
+    );
+    click(&mut transcript, 120, "agent_send");
+    assert!(
+        text(&mut transcript, 120).contains(&format!(" Sent to Tester · mail {}", short(mail)))
+    );
+    click(&mut transcript, 120, "agent_send");
+    assert_eq!(text(&mut transcript, 120), compact);
+}
+
+/// A send's box names the mail it delivered, under either form of its
+/// result, and repeats what its delivery decided when that was more than
+/// `Sent.`.
+#[test]
+fn a_send_box_names_its_mail_and_any_hold() {
+    let family = Family::new();
+    let held = "Sent and held: Tester is blocked (provider error).";
+    for (result, last) in [
+        (
+            json!([{ "id": MailId::new(), "correlation_id": MailId::new(), "origin": "agent" }, 3])
+                .to_string(),
+            None,
+        ),
+        (delivered_as(MailId::new(), held), Some(held)),
+    ] {
+        let mut chat = Chat::default();
+        chat.user("Tell the tester.")
+            .assistant(vec![call(
+                "m1",
+                "agent_send",
+                json!({ "recipient": family.tester, "kind": "update", "body": "Rebase first." }),
+            )])
+            .result("m1", &result, false);
+        let mut transcript = chat.transcript(Appearance::default(), &family.names);
+        transcript.set_visibility(false, true);
+        let rows = shown(&mut transcript, 120, "agent_send");
+        assert!(rows[2].starts_with(" Sent to Tester · mail "), "{rows:#?}");
+        assert_eq!(rows.get(3).map(|row| row.trim()), last, "{rows:#?}");
+    }
+}
+
+/// The rows of a transcript of the Pi preset, Ctrl+O on or off.
+fn pi_rows(chat: &Chat, names: &AgentNames, expanded: bool) -> Vec<String> {
+    let mut transcript = chat.transcript(Appearance::pi(), names);
+    transcript.set_visibility(true, expanded);
+    text(&mut transcript, 120)
+}
+
+/// A receipt too large for the window's share is cut, not dropped: a list
+/// keeps its first children and counts the rest, and a result keeps its
+/// checks and unresolved items and the start of its summary. Every entry
+/// stays within the node limit.
+#[test]
+fn large_receipts_are_cut_and_keep_checks_and_unresolved_items() {
+    let family = Family::new();
+    let child = |id: SessionId, objective: String| {
+        json!({ "id": id, "state": "running", "objective": objective,
+            "workspace": { "kind": "shared" } })
+    };
+    // 24 children with long objectives, as much as a result under 16 KiB
+    // holds, and 40 with short ones.
+    let long: Vec<SessionId> = (0..24).map(|_| SessionId::new()).collect();
+    let listed: Vec<Value> = long
+        .iter()
+        .enumerate()
+        .map(|(index, id)| child(*id, format!("Survey part {index} {}", "x".repeat(480))))
+        .collect();
+    let many: Vec<Value> = (0..40)
+        .map(|index| child(SessionId::new(), format!("Short task {index}")))
+        .collect();
+    let words: Vec<String> = (0..1700).map(|index| format!("word{index}")).collect();
+    let mut chat = Chat::default();
+    chat.user("How did they do?")
+        .assistant(vec![
+            call("l1", "agent_list", json!({})),
+            call("l2", "agent_list", json!({})),
+            call("r1", "agent_result", json!({ "agent_id": family.tester })),
+        ])
+        .result("l1", &Value::Array(listed).to_string(), false)
+        .result("l2", &Value::Array(many).to_string(), false)
+        .result(
+            "r1",
+            &json!([family.tester, "failed", "boom", {
+                "summary": words.join(" "),
+                "commit": null,
+                "diff": null,
+                "checks": [{ "command": "cargo test", "exit_code": 1 }],
+                "changed_paths": ["src/lib.rs"],
+                "unresolved": ["The flaky test still fails."]
+            }])
+            .to_string(),
+            false,
+        );
+    assert!(chat.nodes.iter().all(|node| match &node.payload {
+        NodePayload::Message(message) => message.content.iter().all(|block| match block {
+            ContentBlock::Text { text } => text.len() <= quip_types::MAX_TEXT_BLOB_PREVIEW_BYTES,
+            _ => true,
+        }),
+        _ => true,
+    }));
+    let transcript = chat.transcript(Appearance::pi(), &family.names);
+    assert!(
+        transcript
+            .entries
+            .iter()
+            .all(|entry| entry.bytes <= MAX_NODE_BYTES)
+    );
+    for expanded in [false, true] {
+        let rows = pi_rows(&chat, &family.names, expanded);
+        let first = format!(" agent {} · running · Survey part 0", short(long[0]));
+        assert!(rows.contains(&first), "{expanded}: {rows:#?}");
+        // A listed objective keeps its first 200 bytes and ends with `…`.
+        let start = rows.iter().position(|row| *row == first).unwrap();
+        let objective: String = rows[start + 1..]
+            .iter()
+            .take_while(|row| !row.contains("Survey part 1"))
+            .map(|row| row.trim())
+            .collect();
+        assert_eq!(
+            objective,
+            format!("{}…", "x".repeat(200 - "Survey part 0 ".len()))
+        );
+        assert!(rows.iter().all(|row| !row.contains('{')), "{rows:#?}");
+        assert!(
+            rows.contains(&" Tester failed: boom".to_owned()),
+            "{rows:#?}"
+        );
+        if expanded {
+            let shown = |what: &str| rows.iter().filter(|row| row.contains(what)).count();
+            assert_eq!(shown("Survey part"), 24, "{rows:#?}");
+            assert_eq!(shown("Short task"), 32, "{rows:#?}");
+            assert!(rows.contains(&" … 8 more agents".to_owned()), "{rows:#?}");
+            for expected in [
+                " Changed: src/lib.rs",
+                " Check: cargo test · exit 1",
+                " Unresolved: The flaky test still fails.",
+            ] {
+                assert!(
+                    rows.contains(&expected.to_owned()),
+                    "{expected:?} in {rows:#?}"
+                );
+            }
+            assert!(
+                rows.iter().any(|row| row.contains("word0 word1 word2")),
+                "{rows:#?}"
+            );
+            assert!(rows.iter().any(|row| row.contains("[Preview truncated")));
+        }
+    }
+}
+
+/// Cutting a receipt to its share keeps what fits and counts the rest: a
+/// list's first children, and a result's checks, unresolved items and
+/// changed paths within half the share before its summary.
+#[test]
+fn receipts_fit_their_share_and_count_what_they_leave_out() {
+    let list = json!(
+        (0..32)
+            .map(|index| json!({ "id": SessionId::new(), "state": "running",
+            "objective": format!("{index:03} {}", "y".repeat(300)) }))
+            .collect::<Vec<_>>()
+    );
+    let mut receipt =
+        Receipt::parse(&[ContentBlock::text(list.to_string())]).expect("a list receipt");
+    receipt.fit(2048);
+    assert!(receipt.bytes() <= 2048);
+    let Receipt::List(children) = &receipt else {
+        panic!("{receipt:?}");
+    };
+    assert_eq!(children.items.len(), 8);
+    assert_eq!(children.more, 24);
+
+    let items = |prefix: &str| -> Vec<String> {
+        (0..40)
+            .map(|index| format!("{prefix} {index:02} {}", "z".repeat(200)))
+            .collect()
+    };
+    let checks: Vec<Value> = items("check")
+        .into_iter()
+        .map(|command| json!({ "command": command, "exit_code": 1 }))
+        .collect();
+    let result = json!([SessionId::new(), "complete", null, {
+        "summary": "s".repeat(6000),
+        "checks": checks,
+        "changed_paths": items("path"),
+        "unresolved": items("open"),
+    }]);
+    let mut receipt =
+        Receipt::parse(&[ContentBlock::text(result.to_string())]).expect("a result receipt");
+    receipt.fit(8192);
+    assert!(receipt.bytes() <= 8192, "{}", receipt.bytes());
+    let Receipt::Result {
+        result: Some(outcome),
+        ..
+    } = &receipt
+    else {
+        panic!("{receipt:?}");
+    };
+    // 32 of each were read; the checks fill half the share first.
+    assert_eq!(outcome.checks.items.len() + outcome.checks.more, 40);
+    assert!(!outcome.checks.items.is_empty());
+    assert_eq!(outcome.unresolved.items.len() + outcome.unresolved.more, 40);
+    assert_eq!(outcome.changed.items.len() + outcome.changed.more, 40);
+    assert!(outcome.summary.starts_with("sss"));
+    assert!(outcome.summary.ends_with(TRUNCATED));
+}
+
+/// An agent call's result that is not a receipt, such as a result over
+/// 16 KiB that the executor saved as a blob, shows its stored text with
+/// Pi's fallback caps, as a tool without a renderer does, so the box is
+/// never empty.
+#[test]
+fn agent_boxes_fall_back_to_the_stored_result() {
+    let family = Family::new();
+    let mut chat = Chat::default();
+    chat.user("How did the tester do?").assistant(vec![
+        call("r1", "agent_result", json!({ "agent_id": family.tester })),
+        call("l1", "agent_list", json!({})),
+    ]);
+    let mut message = Message::text(Role::Tool, "");
+    message.content = vec![ContentBlock::TextBlob {
+        source: quip_types::BlobRef {
+            sha256: "c".repeat(64),
+            byte_length: 40_000,
+            media_type: "text/plain".into(),
+        },
+        preview: format!(
+            "[\"{}\",\"complete\",null,{{\"summary\":\"All",
+            family.tester
+        ),
+        kind: quip_types::TextBlobKind::Text,
+    }];
+    message.tool_call_id = Some("r1".into());
+    chat.push(NodePayload::Message(message));
+    let lines: Vec<String> = (1..=12).map(|line| format!("child {line}")).collect();
+    chat.result("l1", &lines.join("\n"), false);
+    let rows = pi_rows(&chat, &family.names, false);
+    let result = rows
+        .iter()
+        .position(|row| row == " agent_result Tester")
+        .unwrap_or_else(|| panic!("{rows:#?}"));
+    assert_eq!(
+        rows[result + 2],
+        format!(
+            " [\"{}\",\"complete\",null,{{\"summary\":\"All",
+            family.tester
+        )
+    );
+    assert_eq!(
+        rows[result + 3],
+        format!(" [Full saved text: 40000 bytes; blob {}]", "c".repeat(64))
+    );
+    let list = rows
+        .iter()
+        .position(|row| row == " agent_list")
+        .unwrap_or_else(|| panic!("{rows:#?}"));
+    assert_eq!(rows[list + 2], " child 1");
+    assert_eq!(rows[list + 11], " child 10");
+    assert_eq!(rows[list + 12], " ... (2 more lines, ctrl+o to expand)");
+    let rows = pi_rows(&chat, &family.names, true);
+    assert!(rows.contains(&" child 12".to_owned()), "{rows:#?}");
+    // With `reads` on, the same box opens from the row.
+    let mut transcript = chat.transcript(Appearance::default(), &family.names);
+    click(&mut transcript, 120, "checked agents");
+    let rows = shown(&mut transcript, 120, "agent_result Tester");
+    assert!(
+        rows.iter().any(|row| row.contains("[Full saved text")),
+        "{rows:#?}"
+    );
+}
+
+/// A refused or failed agent call is Pi's error box with the refusal text,
+/// whatever the switches say.
+#[test]
+fn failed_agent_calls_are_pi_error_boxes() {
+    let family = Family::new();
+    let mut chat = Chat::default();
+    chat.user("Start one.")
+        .assistant(vec![spawn("s1", "Reviewer", REVIEW)])
+        .result("s1", "Spawning agents is not allowed in this chat.", true);
+    for appearance in [Appearance::default(), Appearance::pi()] {
+        let mut transcript = chat.transcript(appearance, &family.names);
+        let rows = shown(&mut transcript, 120, "agent_spawn");
+        assert_eq!(
+            rows,
+            [
+                " agent_spawn Reviewer",
+                " Spawning agents is not allowed in this chat.",
+            ],
+            "{appearance:?}"
+        );
+        assert!(
+            !text(&mut transcript, 120)
+                .iter()
+                .any(|row| row.contains('⏺'))
+        );
+    }
+}
+
+/// Hidden thinking before an agent row keeps Pi's `Thinking...` row: only a
+/// message of folded calls absorbs it (design 3.3, D7), and an agent row is
+/// not folded. With every switch off nothing is absorbed, as in Pi, and
+/// Ctrl+O does not change thinking.
+#[test]
+fn hidden_thinking_before_an_agent_row_keeps_its_label() {
+    let family = Family::new();
+    let mut chat = Chat::default();
+    let thinking = |text: &str| ContentBlock::Thinking { text: text.into() };
+    chat.user("Wait, then check.")
+        .assistant(vec![
+            thinking("The tester needs time."),
+            call(
+                "w1",
+                "agent_wait",
+                json!({ "kind": "child", "agent_id": family.tester }),
+            ),
+        ])
+        .result("w1", r#"{"waiting":false,"dependency":{}}"#, false)
+        .assistant(vec![
+            thinking("Check the tree."),
+            call("b1", "bash", json!({ "command": "true" })),
+        ])
+        .result("b1", "", false);
+    let mut custom = Appearance::pi();
+    custom.hide_thinking = true;
+    for (appearance, last) in [(custom, " $ true"), (Appearance::default(), " Ran true")] {
+        let mut transcript = chat.transcript(appearance, &family.names);
+        let rows = shown(&mut transcript, 120, "Thinking...");
+        assert_eq!(
+            rows[..2],
+            [" Thinking...", " ⏺ Wait for Tester"],
+            "{appearance:?}"
+        );
+        let expected: &[&str] = if appearance.collapse == Collapse::none() {
+            // Pi's box of a command that printed nothing says so.
+            &[" Thinking...", last, " (no output)"]
+        } else {
+            // The command's message has only a folded call, which absorbs it.
+            &[last]
+        };
+        assert_eq!(rows[2..], *expected, "{appearance:?}");
+        if appearance.collapse == Collapse::none() {
+            let collapsed = text(&mut transcript, 120);
+            transcript.set_visibility(false, true);
+            let thinking = |rows: &[String]| {
+                rows.iter()
+                    .filter(|row| row.as_str() == " Thinking...")
+                    .count()
+            };
+            assert_eq!(thinking(&text(&mut transcript, 120)), thinking(&collapsed));
+        }
+    }
+}
+
+/// The rows of the last `rows` call with the live calls in place.
+fn with_live(transcript: &mut Transcript, width: u16) -> Vec<String> {
+    let rows = text(transcript, width);
+    let since = |_: &str| Some(Duration::from_secs(3));
+    let spinner = |_: Option<&str>| '⠋';
+    let live = Live {
+        spinner: &spinner,
+        elapsed: &since,
+    };
+    let overlay: Vec<String> = transcript
+        .live_rows(width, &live)
+        .iter()
+        .map(|line| line.to_string().trim_end().to_owned())
+        .collect();
+    let at = transcript.live_row().unwrap_or(rows.len());
+    rows[..at]
+        .iter()
+        .chain(&overlay)
+        .chain(&rows[at..])
+        .filter(|row| !row.is_empty())
+        .cloned()
+        .collect()
+}
+
+/// While pending, an agent call is a live row in the present tense, in
+/// every preset; Ctrl+O shows Pi's pending box instead.
+#[test]
+fn pending_agent_calls_are_live_rows() {
+    let family = Family::new();
+    let cases = [
+        (spawn("p", "Reviewer", REVIEW), "Starting Reviewer…"),
+        (
+            call(
+                "p",
+                "agent_send",
+                json!({ "recipient": family.tester, "kind": "update", "body": "Hi" }),
+            ),
+            "Messaging Tester",
+        ),
+        (
+            call(
+                "p",
+                "agent_wait",
+                json!({ "kind": "child", "agent_id": family.tester }),
+            ),
+            "Waiting for Tester",
+        ),
+        (
+            call("p", "agent_interrupt", json!({ "agent_id": family.tester })),
+            "Pausing Tester",
+        ),
+        (
+            call(
+                "p",
+                "agent_follow_up",
+                json!({ "agent_id": family.tester, "objective": "Again." }),
+            ),
+            "Reopening Tester",
+        ),
+        (call("p", "agent_list", json!({})), "Checking agents"),
+        (
+            call("p", "agent_result", json!({ "agent_id": family.tester })),
+            "Reading Tester's result",
+        ),
+        (
+            call(
+                "p",
+                "agent_mail_read",
+                json!({ "mail": ["0199a1b2-c3d4-7e5f-8a9b-0c1d7f3a91c2"] }),
+            ),
+            "Reading mail 7f3a91c2",
+        ),
+        (
+            call(
+                "p",
+                "agent_mail_read",
+                json!({ "mail": [MailId::new(), MailId::new()] }),
+            ),
+            "Reading 2 messages",
+        ),
+        (
+            call(
+                "p",
+                "propose_plan",
+                json!({ "summary": "Fix it.", "steps": ["One"] }),
+            ),
+            "Proposing a plan",
+        ),
+    ];
+    for (block, words) in cases {
+        let mut chat = Chat::default();
+        chat.user("Go.").assistant(vec![block]);
+        let mut transcript = chat.transcript(Appearance::default(), &family.names);
+        transcript.set_live(true);
+        assert_eq!(
+            with_live(&mut transcript, 120).last().map(String::as_str),
+            Some(format!(" ⠋ {words} · 3s").as_str()),
+        );
+        transcript.set_visibility(false, true);
+        let rows = with_live(&mut transcript, 120);
+        assert!(!rows.iter().any(|row| row.contains('⠋')), "{rows:#?}");
+    }
+}
+
+fn plan(children: Value) -> ContentBlock {
+    call(
+        "plan",
+        "propose_plan",
+        json!({
+            "summary": "Split the store migration.",
+            "steps": ["Add the column", "Backfill it", "Drop the old one"],
+            "children": children,
+        }),
+    )
+}
+
+/// AR-08: a plan is one always-visible row stating its outcome; opened,
+/// its box shows the steps and the grant facts.
+#[test]
+fn plan_rows_state_the_outcome_and_open_into_the_grant() {
+    let family = Family::new();
+    let children = json!([
+        { "model": OTHER, "effort": "high", "context": "128k", "count": 2, "purpose": "Review each step" },
+        { "model": SPAWNER, "count": 1, "purpose": "Run the tests" },
+    ]);
+    let cases = [
+        (
+            "Approved at 14:03 (plan 7f3a91c2).",
+            false,
+            " ⏺ Plan approved 14:03: 3 steps · 2 sub-agents on other models (plan 7f3a91c2)",
+        ),
+        (
+            "The user did not approve the plan. Keep planning.",
+            false,
+            " ⏺ Plan not approved: keep planning",
+        ),
+        ("The user declined the plan.", false, " ⏺ Plan declined"),
+        // A text this build does not know is quoted, not read as an answer.
+        (
+            "Something the TUI does not know.\nSecond line.",
+            false,
+            " ⏺ Plan: Something the TUI does not know.",
+        ),
+        (
+            "Not shown: no client was attached to approve it.",
+            true,
+            " ⏺ Plan not shown: no client was attached to approve it.",
+        ),
+    ];
+    for (result, failed, row) in cases {
+        let mut chat = Chat::default();
+        chat.user("Plan it.")
+            .assistant(vec![plan(children.clone())])
+            .result("plan", result, failed);
+        for appearance in [Appearance::default(), Appearance::pi()] {
+            let mut transcript = chat.transcript(appearance, &family.names);
+            assert_eq!(shown(&mut transcript, 120, "⏺"), [row], "{appearance:?}");
+        }
+    }
+    // Without sub-agents on other models, the row counts only the steps.
+    let mut chat = Chat::default();
+    chat.user("Plan it.")
+        .assistant(vec![plan(json!([{ "model": SPAWNER, "count": 1 }]))])
+        .result("plan", "Approved at 09:15 (plan 0c11).", false);
+    let mut transcript = chat.transcript(Appearance::default(), &family.names);
+    assert_eq!(
+        shown(&mut transcript, 120, "⏺"),
+        [" ⏺ Plan approved 09:15: 3 steps (plan 0c11)"]
+    );
+
+    let mut chat = Chat::default();
+    chat.user("Plan it.")
+        .assistant(vec![plan(children)])
+        .result("plan", "Approved at 14:03 (plan 7f3a91c2).", false);
+    let mut transcript = chat.transcript(Appearance::default(), &family.names);
+    transcript.set_visibility(false, true);
+    assert_eq!(
+        shown(&mut transcript, 120, "propose_plan"),
+        [
+            " propose_plan 3 steps · 2 sub-agents on other models",
+            " Summary: Split the store migration.",
+            " Steps:",
+            " 1. Add the column",
+            " 2. Backfill it",
+            " 3. Drop the old one",
+            " Sub-agents:",
+            &format!(" 2 × {OTHER} · effort high · context 128k: Review each step"),
+            &format!(" 1 × {SPAWNER}: Run the tests"),
+            " Approved at 14:03 (plan 7f3a91c2).",
+        ]
+    );
+}
+
+/// AR-04 for main's kinds: an update, result or answer is one row; a
+/// question shows its body up to ten lines and Pi's hint; a parent's
+/// redirect and the user's own message show the whole body.
+#[test]
+fn mail_rows_name_the_sender_and_show_questions_and_instructions() {
+    let family = Family::new();
+    let mut chat = Chat::default();
+    let question: Vec<String> = (1..=12).map(|line| format!("Line {line}")).collect();
+    chat.user("Wait for them.");
+    let agent = Some(AgentMailOrigin::Agent);
+    chat.mail(
+        family.tester,
+        MailKind::Update,
+        "Halfway.\nMore soon.",
+        agent,
+    );
+    chat.mail(family.tester, MailKind::Result, "All tests pass.", agent);
+    chat.mail(
+        family.reviewer,
+        MailKind::Answer,
+        "\nYes, it is reversible.",
+        agent,
+    );
+    chat.mail(
+        family.reviewer,
+        MailKind::Question,
+        &question.join("\n"),
+        agent,
+    );
+    chat.mail(
+        family.main,
+        MailKind::Redirect,
+        "Stop.\nTest the migrations.",
+        agent,
+    );
+    chat.mail(
+        family.main,
+        MailKind::Update,
+        "\n\n   \nAlso check the rollback.\nThanks.",
+        Some(AgentMailOrigin::User),
+    );
+    let stranger = SessionId::new();
+    chat.mail(stranger, MailKind::Update, "From before agent-comms.", None);
+    let mut transcript = chat.transcript(Appearance::default(), &family.names);
+    let mut expected = vec![
+        " ⏺ Tester: Halfway.".to_owned(),
+        " ⏺ Tester reported its result: All tests pass.".to_owned(),
+        " ⏺ Reviewer answered: Yes, it is reversible.".to_owned(),
+        " ⏺ Reviewer asks:".to_owned(),
+    ];
+    expected.extend(question[..10].iter().map(|line| format!("   {line}")));
+    expected.extend([
+        "   ... (2 more lines, ctrl+o to expand)".to_owned(),
+        " ⏺ main redirected you:".to_owned(),
+        "   Stop.".to_owned(),
+        "   Test the migrations.".to_owned(),
+        " ⏺ You, from main:".to_owned(),
+        "   Also check the rollback.".to_owned(),
+        "   Thanks.".to_owned(),
+        format!(" ⏺ agent {}: From before agent-comms.", short(stranger)),
+    ]);
+    assert_eq!(shown(&mut transcript, 120, "⏺"), expected);
+    // Rows follow each other without blank rows.
+    let rows = text(&mut transcript, 120);
+    let first = rows.iter().position(|row| row.contains('⏺')).unwrap();
+    assert!(rows[first..].iter().all(|row| !row.is_empty()), "{rows:#?}");
+}
+
+/// AR-04 and 3.2: with `mail` off, as in the Pi preset, each message is
+/// Pi's custom card titled `Agent activity` with its origin, kind, sender
+/// and short ID; with it on, Ctrl+O or a click opens a row into that card.
+#[test]
+fn mail_cards_show_origin_kind_sender_and_short_id() {
+    let family = Family::new();
+    let mut chat = Chat::default();
+    chat.user("Wait for them.");
+    let update = chat.mail(
+        family.tester,
+        MailKind::Update,
+        "Halfway.\n\n- **12** of 20 done",
+        Some(AgentMailOrigin::Agent),
+    );
+    let legacy = chat.mail(family.reviewer, MailKind::Result, "Done.", None);
+    let card = [
+        " Agent activity".to_owned(),
+        format!(" Agent update from Tester · {}", short(update)),
+        " Halfway.".to_owned(),
+        " - 12 of 20 done".to_owned(),
+        " Agent activity".to_owned(),
+        format!(" Legacy result from Reviewer · {}", short(legacy)),
+        " Done.".to_owned(),
+    ];
+    let mut pi = chat.transcript(Appearance::pi(), &family.names);
+    assert_eq!(shown(&mut pi, 80, "Agent activity"), card);
+    assert!(
+        pi.regions()
+            .iter()
+            .all(|region| !matches!(region.item, Item::Mail { .. }))
+    );
+
+    let mut transcript = chat.transcript(Appearance::default(), &family.names);
+    let compact = text(&mut transcript, 80);
+    transcript.set_visibility(false, true);
+    assert_eq!(shown(&mut transcript, 80, "Agent activity"), card);
+    transcript.set_visibility(false, false);
+    assert_eq!(text(&mut transcript, 80), compact);
+    click(&mut transcript, 80, "Tester: Halfway.");
+    assert_eq!(
+        shown(&mut transcript, 80, "Agent activity"),
+        card[..4]
+            .iter()
+            .cloned()
+            .chain([" ⏺ Reviewer reported its result: Done.".to_owned()])
+            .collect::<Vec<_>>()
+    );
+    click(&mut transcript, 80, "Halfway.");
+    assert_eq!(text(&mut transcript, 80), compact);
+}
+
+/// AR-07: rows depend on the journal and names alone, so a chat drawn
+/// piece by piece reads the same as one drawn at once after a restart, and
+/// so does every click; a reopened child and forty children over time
+/// included.
+#[test]
+fn agent_rows_read_the_same_on_replay_and_piece_by_piece() {
+    let family = Family::new();
+    let mut chat = Chat::default();
+    let mut names = family.names.clone();
+    chat.user("Start them all.");
+    let mut children = Vec::new();
+    for batch in 0..8 {
+        let spawns = (0..5)
+            .map(|index| {
+                let number = batch * 5 + index;
+                spawn(
+                    &format!("s{number}"),
+                    &format!("Worker {number}"),
+                    &format!("Task {number}"),
+                )
+            })
+            .collect();
+        chat.assistant(spawns);
+        for index in 0..5 {
+            let number = batch * 5 + index;
+            let child = SessionId::new();
+            names.insert(child, format!("Worker {number}"));
+            children.push(child);
+            chat.result(
+                &format!("s{number}"),
+                &agent_record(child, SPAWNER, "pending"),
+                false,
+            );
+        }
+        chat.assistant(vec![ContentBlock::text(format!("Batch {batch} started."))]);
+        chat.mail(
+            children[batch * 5],
+            MailKind::Result,
+            "Done.",
+            Some(AgentMailOrigin::Agent),
+        );
+    }
+    chat.assistant(vec![call(
+        "f",
+        "agent_follow_up",
+        json!({ "agent_id": children[0], "objective": "Do it again." }),
+    )])
+    .result("f", &delivered(MailId::new()), false)
+    .assistant(vec![spawn("bad", "Late", "Too late")])
+    .result("bad", "The chat has too many agents.", true)
+    .mail(
+        family.reviewer,
+        MailKind::Question,
+        "Ready?",
+        Some(AgentMailOrigin::Agent),
+    );
+
+    for appearance in [Appearance::default(), Appearance::pi()] {
+        for width in [20, 80, 120] {
+            let mut fresh = chat.transcript(appearance, &names);
+            let rows = fresh.rows(width).to_vec();
+            let mut incremental = Transcript::new();
+            incremental.set_visibility(!appearance.hide_thinking, false);
+            incremental.set_collapse(appearance.collapse);
+            for node in &chat.nodes {
+                incremental.append(node);
+                incremental.rows(width);
+            }
+            // Names arrive after the first paint of a page drawn without.
+            incremental.set_agent_names(&names);
+            assert_eq!(incremental.rows(width), rows, "{appearance:?} at {width}");
+            assert_eq!(incremental.regions(), fresh.regions());
+            let clicks = incremental.regions().len();
+            for index in (0..clicks).chain([0]) {
+                let start = incremental.regions()[index].rows.start;
+                assert!(incremental.click(start, 1, width));
+                let mut fresh = chat.transcript(appearance, &names);
+                fresh.overrides.clone_from(&incremental.overrides);
+                let rows = incremental.rows(width).to_vec();
+                assert_eq!(
+                    rows,
+                    fresh.rows(width),
+                    "{appearance:?} at {width} click {index}"
+                );
+                assert_eq!(incremental.regions(), fresh.regions());
+            }
+        }
+    }
+    let mut transcript = chat.transcript(Appearance::default(), &names);
+    let rows = shown(&mut transcript, 120, "⏺ 5 agents started");
+    assert_eq!(rows[1], "    ├ Worker 0  Task 0");
+    assert!(
+        rows.contains(&" ⏺ Reopened Worker 0: Do it again.".to_owned()),
+        "{rows:#?}"
+    );
+}
+
+/// AR-02, AR-07 and 3.10: a drawn agent row never changes. Fed node by
+/// node while a run is live, the rows each draw leaves above the live calls
+/// begin every later draw: a spawn that settles while a later spawn of its
+/// message is pending waits among the live calls until the launch tree is
+/// complete, and spawns of separate messages never share a tree.
+#[test]
+fn drawn_agent_rows_never_change_as_nodes_arrive() {
+    let family = Family::new();
+    let builder = SessionId::new();
+    let mut names = family.names.clone();
+    names.insert(builder, "Builder".into());
+    let mut chat = Chat::default();
+    chat.user("Review and test the store.")
+        .assistant(vec![
+            ContentBlock::text("Starting a reviewer and a tester."),
+            spawn("s1", "Reviewer", REVIEW),
+            spawn("s2", "Tester", TEST),
+            call(
+                "w1",
+                "agent_wait",
+                json!({ "kind": "child", "agent_id": family.tester }),
+            ),
+        ])
+        .result(
+            "s1",
+            &agent_record(family.reviewer, SPAWNER, "pending"),
+            false,
+        )
+        .result(
+            "s2",
+            &agent_record(family.tester, SPAWNER, "pending"),
+            false,
+        )
+        .result("w1", r#"{"waiting":true,"dependency":{}}"#, false);
+    chat.mail(
+        family.tester,
+        MailKind::Result,
+        "All tests pass.",
+        Some(AgentMailOrigin::Agent),
+    );
+    // Two spawns in separate messages, nothing visible between them.
+    chat.assistant(vec![spawn("s3", "Builder", "Build the release")])
+        .result("s3", &agent_record(builder, OTHER, "pending"), false)
+        .assistant(vec![spawn("s4", "Tester", TEST)])
+        .result(
+            "s4",
+            &agent_record(family.tester, SPAWNER, "pending"),
+            false,
+        )
+        .assistant(vec![call(
+            "m1",
+            "agent_send",
+            json!({ "recipient": family.reviewer, "kind": "question", "body": "Done yet?" }),
+        )])
+        .result("m1", &delivered(MailId::new()), false)
+        .assistant(vec![ContentBlock::text("All started.")]);
+    for appearance in [Appearance::default(), Appearance::pi()] {
+        for width in [40, 120] {
+            let mut transcript = Transcript::new();
+            transcript.set_visibility(!appearance.hide_thinking, false);
+            transcript.set_collapse(appearance.collapse);
+            transcript.set_agent_names(&names);
+            transcript.set_live(true);
+            let mut drawn: Vec<Vec<String>> = Vec::new();
+            for (count, node) in chat.nodes.iter().enumerate() {
+                transcript.append(node);
+                let rows = text(&mut transcript, width);
+                let at = transcript.live_row().unwrap_or(rows.len());
+                for (step, earlier) in drawn.iter().enumerate() {
+                    assert!(
+                        rows.starts_with(earlier),
+                        "{appearance:?} at {width}: node {count} changed what node {step} drew:\n{}\n---\n{}",
+                        earlier.join("\n"),
+                        rows.join("\n")
+                    );
+                }
+                drawn.push(rows[..at].to_vec());
+            }
+            transcript.set_live(false);
+            let rows = text(&mut transcript, width);
+            assert_eq!(rows, text(&mut chat.transcript(appearance, &names), width));
+        }
+    }
+    let mut transcript = chat.transcript(Appearance::default(), &names);
+    assert_eq!(
+        shown(&mut transcript, 120, "⏺"),
+        [
+            " ⏺ 2 agents started (/agents to manage)".to_owned(),
+            format!("    ├ Reviewer  {REVIEW}"),
+            format!("    └ Tester    {TEST}"),
+            " ⏺ Wait for Tester".to_owned(),
+            " ⏺ Tester reported its result: All tests pass.".to_owned(),
+            " ⏺ Builder(Build the release)".to_owned(),
+            format!("   ⎿  Started in the background · {OTHER} · /agents to manage"),
+            format!(" ⏺ Tester({TEST})"),
+            "   ⎿  Started in the background · /agents to manage".to_owned(),
+            " ⏺ Asked Reviewer: Done yet?".to_owned(),
+            " All started.".to_owned(),
+        ]
+    );
+}
+
+/// While a later spawn of its message is pending, a settled spawn waits
+/// among the live calls as its launch block, which a click opens into its
+/// box; once every spawn has settled, the tree is drawn once.
+#[test]
+fn a_settled_spawn_waits_with_the_live_calls_for_its_tree() {
+    let family = Family::new();
+    let mut chat = Chat::default();
+    chat.user("Review and test the store.")
+        .assistant(vec![
+            spawn("s1", "Reviewer", REVIEW),
+            spawn("s2", "Tester", TEST),
+        ])
+        .result(
+            "s1",
+            &agent_record(family.reviewer, SPAWNER, "pending"),
+            false,
+        );
+    let mut transcript = chat.transcript(Appearance::default(), &family.names);
+    transcript.set_live(true);
+    let rows = with_live(&mut transcript, 120);
+    let start = rows.iter().position(|row| row.contains('⏺')).unwrap();
+    assert_eq!(
+        rows[start..],
+        [
+            format!(" ⏺ Reviewer({REVIEW})"),
+            "   ⎿  Started in the background · /agents to manage".to_owned(),
+            " ⠋ Starting Tester… · 3s".to_owned(),
+        ]
+    );
+    assert_eq!(transcript.live_calls(), ["s1", "s2"]);
+    // Only the pending spawn has a time to keep.
+    assert_eq!(
+        transcript
+            .live_call_rows()
+            .iter()
+            .map(|(id, _)| id.as_str())
+            .collect::<Vec<_>>(),
+        ["s2"]
+    );
+    // A click on the waiting block opens its box, and another closes it.
+    let row = transcript.live_row().unwrap() + 1;
+    assert!(transcript.click(row, 3, 120));
+    let rows = with_live(&mut transcript, 120);
+    assert!(
+        rows.contains(&" agent_spawn Reviewer".to_owned()),
+        "{rows:#?}"
+    );
+    assert!(
+        rows.contains(&" ⠋ Starting Tester… · 3s".to_owned()),
+        "{rows:#?}"
+    );
+    // Under Ctrl+O both are boxes.
+    transcript.set_visibility(false, true);
+    let rows = with_live(&mut transcript, 120);
+    assert!(
+        rows.contains(&" agent_spawn Reviewer".to_owned()),
+        "{rows:#?}"
+    );
+    assert!(!rows.iter().any(|row| row.contains('⠋')), "{rows:#?}");
+    // With the run over, a pending spawn is no reason to wait.
+    transcript.set_visibility(false, false);
+    transcript.set_live(false);
+    let rows = text(&mut transcript, 120);
+    assert!(transcript.live_calls().is_empty());
+    assert!(
+        rows.contains(&format!(" ⏺ Reviewer({REVIEW})")),
+        "{rows:#?}"
+    );
+}
+
+/// New names draw the rows that show them again; the same names draw
+/// nothing again.
+#[test]
+fn rows_are_drawn_again_only_when_names_change() {
+    let family = Family::new();
+    let mut chat = Chat::default();
+    chat.user("Tell the tester.")
+        .assistant(vec![call(
+            "m1",
+            "agent_send",
+            json!({ "recipient": family.tester, "kind": "update", "body": "Go." }),
+        )])
+        .result("m1", &delivered(MailId::new()), false);
+    let mut transcript = chat.transcript(Appearance::default(), &AgentNames::new());
+    assert_eq!(
+        shown(&mut transcript, 80, "⏺"),
+        [format!(
+            " ⏺ Sent agent {} an update: Go.",
+            short(family.tester)
+        )]
+    );
+    let before = transcript.cache.drawn;
+    transcript.set_agent_names(&AgentNames::new());
+    transcript.rows(80);
+    assert_eq!(transcript.cache.drawn, before);
+    transcript.set_agent_names(&family.names);
+    assert_eq!(
+        shown(&mut transcript, 80, "⏺"),
+        [" ⏺ Sent Tester an update: Go."]
+    );
+    // A name is terminal-safe and bounded.
+    let mut names = AgentNames::new();
+    names.insert(family.tester, format!("Te\x1b[31mster{}", "x".repeat(100)));
+    transcript.set_agent_names(&names);
+    let rows = text(&mut transcript, 200);
+    assert!(rows.iter().all(|row| !row.contains('\x1b')), "{rows:#?}");
+}
+
+/// 3.14: names that change draw again only the pieces that show one of
+/// the agents whose name changed, not the window, which a spawn's result
+/// changes every time.
+#[test]
+fn a_changed_name_draws_again_only_the_pieces_that_show_it() {
+    let family = Family::new();
+    let mut chat = Chat::default();
+    for index in 0..60 {
+        chat.user(&format!("Question {index}"))
+            .assistant(vec![ContentBlock::text(format!("Answer **{index}**"))]);
+    }
+    chat.assistant(vec![
+        call(
+            "m1",
+            "agent_send",
+            json!({ "recipient": family.tester, "kind": "update", "body": "Go." }),
+        ),
+        call("l1", "agent_list", json!({})),
+    ])
+    .result("m1", &delivered(MailId::new()), false)
+    .result(
+        "l1",
+        &json!([{ "id": family.tester, "state": "running", "objective": TEST }]).to_string(),
+        false,
+    );
+    chat.mail(
+        family.reviewer,
+        MailKind::Update,
+        "Halfway.",
+        Some(AgentMailOrigin::Agent),
+    );
+    let mut names: AgentNames = [(family.reviewer, "Reviewer".to_owned())].into();
+    let mut transcript = chat.transcript(Appearance::default(), &names);
+    // Ctrl+O opens the list's box, which names the children it lists.
+    transcript.set_visibility(false, true);
+    transcript.rows(120);
+    let first = transcript.cache.drawn;
+    assert!(first > 120, "{first}");
+    let start = chat.nodes.len();
+    chat.assistant(vec![spawn("s1", "Tester", TEST)]).result(
+        "s1",
+        &agent_record(family.tester, SPAWNER, "pending"),
+        false,
+    );
+    for node in &chat.nodes[start..] {
+        transcript.append(node);
+    }
+    transcript.rows(120);
+    let appended = transcript.cache.drawn;
+    // The spawn's result names the child: the send's row and the list's
+    // box show it, and nothing else is drawn again.
+    names.insert(family.tester, "Tester".into());
+    transcript.set_agent_names(&names);
+    let rows = text(&mut transcript, 120);
+    assert_eq!(transcript.cache.drawn - appended, 2);
+    assert!(
+        rows.contains(&" Tester · running · Run the store tests and report failures".to_owned())
+    );
+    // The name leaves the map with its spawn: the same two again.
+    names.remove(&family.tester);
+    transcript.set_agent_names(&names);
+    transcript.rows(120);
+    assert_eq!(transcript.cache.drawn - appended, 4);
+    // The mail's sender gets a new name: its piece alone.
+    names.insert(family.reviewer, "Critic".into());
+    transcript.set_agent_names(&names);
+    let rows = text(&mut transcript, 120);
+    assert_eq!(transcript.cache.drawn - appended, 5);
+    assert!(
+        rows.iter()
+            .any(|row| row.contains("Agent update from Critic")),
+        "{rows:#?}"
+    );
+    // The same names draw nothing again.
+    transcript.set_agent_names(&names);
+    transcript.rows(120);
+    assert_eq!(transcript.cache.drawn - appended, 5);
+}
+
+/// The names the nodes give and the agents the client must ask about.
+#[test]
+fn names_in_reads_spawn_names_and_lists_the_agents_referred_to() {
+    let family = Family::new();
+    let listed = SessionId::new();
+    let sender = SessionId::new();
+    let mut chat = Chat::default();
+    chat.user("Go.")
+        .assistant(vec![
+            spawn("s1", "Reviewer", REVIEW),
+            call("s2", "agent_spawn", json!({ "objective": TEST })),
+            call(
+                "m1",
+                "agent_send",
+                json!({ "recipient": family.tester, "kind": "update", "body": "Hi" }),
+            ),
+            call("w1", "agent_wait", json!({ "kind": "child", "agent_id": family.reviewer })),
+            call("l1", "agent_list", json!({})),
+        ])
+        .result("s1", &agent_record(family.reviewer, SPAWNER, "pending"), false)
+        .result("s2", &agent_record(family.main, SPAWNER, "pending"), false)
+        .result("m1", &delivered(MailId::new()), false)
+        .result(
+            "l1",
+            &json!([{ "id": listed, "state": "running", "objective": "x", "workspace": { "kind": "shared" } }])
+                .to_string(),
+            false,
+        );
+    chat.mail(
+        sender,
+        MailKind::Update,
+        "Hello.",
+        Some(AgentMailOrigin::Agent),
+    );
+    let (known, referred) = names_in(&chat.nodes);
+    assert_eq!(
+        known.get(&family.reviewer).map(String::as_str),
+        Some("Reviewer")
+    );
+    assert_eq!(known.get(&family.main).map(String::as_str), Some("Agent"));
+    assert_eq!(referred, [family.tester, listed, sender]);
+}

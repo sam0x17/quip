@@ -323,6 +323,8 @@ fn open_base(
     // cursor queries stop at the page byte limit without sorting record payloads.
     // The mail indexes keep reply and open-question lookups, which run on every
     // scheduler pass and turn end, from scanning the append-only mail table.
+    // Tool summaries look calls up by chat; a chat's tools since a time are a
+    // range of its UUIDv7 IDs.
     tx.execute_batch(
         "CREATE INDEX IF NOT EXISTS runs_session_id ON runs(session_id, id);
          CREATE INDEX IF NOT EXISTS runs_executing_id ON runs(id)
@@ -330,7 +332,9 @@ fn open_base(
          CREATE INDEX IF NOT EXISTS tools_run_id ON tools(run_id, id);
          CREATE INDEX IF NOT EXISTS mail_reply_to ON mail(reply_to)
              WHERE reply_to IS NOT NULL;
-         CREATE INDEX IF NOT EXISTS mail_sender ON mail(sender, recipient);",
+         CREATE INDEX IF NOT EXISTS mail_sender ON mail(sender, recipient);
+         CREATE INDEX IF NOT EXISTS tools_session_call ON tools(session_id, call_id);
+         CREATE INDEX IF NOT EXISTS tools_session_id ON tools(session_id, id);",
     )?;
     Ok((tx, version))
 }

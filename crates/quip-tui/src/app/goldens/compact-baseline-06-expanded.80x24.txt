@@ -1,0 +1,24 @@
+
+ Waits for Surveyor to finish
+ The turn ended; Quip wakes it when Surveyor finishes
+
+
+
+ Agent activity
+
+ Agent update from Surveyor · ccd4089a
+
+ Started: reading notes.txt now.
+
+
+ Thinking...
+
+ Fixture scenario finished. The child reported value 42.
+
+ Tool output: expanded
+
+────────────────────────────────────────────────────────────────────────────────
+
+────────────────────────────────────────────────────────────────────────────────
+/work/fixture/project (main)
+↑12k ↓384 0.2%/1.0M (auto)                                    local-qwen4 • high

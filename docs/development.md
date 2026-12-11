@@ -272,8 +272,37 @@ permissions applied. The model change was not applied because the daemon is
 busy. Retry Save and apply after the current work finishes.` **Discard changes
 and close** then discards only the rest.
 **Appearance** (also available as `/appearance`) sets the defaults for showing
-thinking blocks and expanding tool output. Ctrl-T and Ctrl-O toggle those views
-in the current client.
+thinking blocks and expanding tool output, and how compact the transcript is.
+Thinking is hidden by default, as in Claude Code; Pi shows it. Ctrl-T and
+Ctrl-O toggle those views in the current client. Ctrl-T also saves its choice
+as the thinking default, as Pi saves `hideThinkingBlock`: only that field
+changes, the latest choice is saved last, and a failed save is silent. Without
+a settings file, Ctrl-T creates none, since a new file would hold every
+default; its choice holds for the current client. Ctrl-O is not saved, as in
+Pi.
+
+The **Transcript** row chooses a preset: `compact`, the default, turns every
+collapse switch on and hides thinking, and `Pi 1.8` turns every switch off and
+shows thinking, which draws the transcript exactly as Pi 1.8 does. Enter moves
+between them; the row reads `custom` when the values match neither. Five
+checkboxes set the switches one by one, each saved in `[appearance.collapse]`:
+
+```toml
+[appearance]
+hide_thinking = true
+
+[appearance.collapse]
+reads = true    # read, grep, find, ls, web_search, web_fetch, load_skill, agent_list, agent_result, agent_mail_read
+shell = true    # bash and shell, including commands that exit with a non-zero status
+changes = true  # edit and write
+other = true    # MCP, extension and any other tool
+mail = true     # agent mail, one row per message instead of Pi's card
+```
+
+A switch that is on draws its kind's successful calls as one-line rows (see
+[Terminal controls](#terminal-controls)); one that is off draws them in Pi's
+box. Settings apply in the terminal as soon as the panel saves them. The table
+is written only when a switch differs from its default.
 
 With
 managed oMLX, it also selects the model, sets the RAM-limited instance count,
@@ -324,7 +353,9 @@ The settings file keeps schema 1 while new tables are added to it, and a build
 refuses a file with a table it does not know. Before rolling back to a build
 without native extensions, remove every `[extensions.NAME]` table, even a
 disabled one, or that build's daemon will not start. Builds from this one on
-name the unknown table in the error. A settings document may be up to 8 MiB.
+name the unknown table in the error. Likewise, before rolling back to a build
+without compact transcript rows, remove `[appearance.collapse]`; that build
+also shows thinking by default again. A settings document may be up to 8 MiB.
 Builds before the preference tables refuse a document over 256 KiB, and their
 daemon will not start, so shrink the file below that before rolling back to
 one.
@@ -2224,8 +2255,16 @@ message's state and background jobs need local protocol 5 or later, so run
 
 The terminal client displays the transcript, current model progress, run state,
 and input editor. Live previews are temporary snapshots; saved messages replace
-them when committed. Oversized saved text shows a bounded preview and its blob
-reference. Full text remains stored for model replay and print output.
+them when committed. Each generation starts from an empty preview, so only a
+generating preview holds text the transcript lacks. In every other phase,
+whether a tool runs, the executor waits for the model, counts tokens or
+compacts after a call, or the run has completed, paused or blocked, the saved
+message holds the preview's text, thinking and calls, and the preview draws
+none of them; it draws only its latest call, and only when the transcript
+window lacks that call. Calls are matched by their durable ID, which the
+preview carries once the generation ends. Oversized saved text shows a
+bounded preview and its blob reference. Full text remains stored for model
+replay and print output.
 
 An image in a tool result shows Pi's fallback line, such as
 `[Image: [image/png] 800x600]`, wherever Pi shows the tool's output. As in Pi,
@@ -2266,11 +2305,13 @@ and code in their Markdown do not. The Q logo keeps its own colors.
 | Up / Down | Move through the draft or browse input history |
 | Alt-Up | Restore queued messages to the editor |
 | Tab | Complete a slash command |
-| Ctrl-T / Ctrl-O | Toggle reasoning / tool display |
+| Ctrl-T / Ctrl-O | Toggle reasoning / tool display. Ctrl-O opens every row into Pi's expanded boxes, a group under its row, while reads and fetched pages stay at Pi's collapsed header as long as the `reads` switch is on, and clears what clicks opened. Ctrl-T's choice is saved as the default |
 | Page Up / Page Down | Scroll the transcript. Fullscreen pages keep four rows of overlap. While the completion menu is open, they move its selection instead |
 | Ctrl-Home / Ctrl-End | Fullscreen only: scroll to the top or bottom of the transcript |
 | Ctrl-Up / Ctrl-Down | Fullscreen only: move the previous or next prompt to the top. Ctrl-Shift-Up and Ctrl-Shift-Down do the same except on WSL |
 | Ctrl-Shift-F | Fullscreen only: search the transcript. On WSL, use Ctrl-F |
+| Click | Fullscreen only: show one more level of one item. A row of several calls opens into Pi's collapsed boxes under it, and a click on the row closes them again. A row of one call becomes its collapsed box, then its expanded box, then its row again; an edit's row and its diff box toggle. A settled tool box, thinking block, or skill, compaction or branch-summary card toggles as Pi's click does. A click is a left press and release on one cell without a drag, and drops any text selection; a second press on the same word within 500 ms is a double click, which selects the word instead. A box or card is clickable inside its padding. Ctrl-O resets the rows, boxes and cards, and Ctrl-T the thinking blocks |
+| Alt-O | Inspect items, the keyboard's click, in either mode. The newest item on screen takes the selection background; Up and Down move to the previous or next item, and Enter or Space shows one more level of it, as a click does. Esc or Alt-O leaves without interrupting a turn, and any other key or a paste leaves and is then handled as usual. In regular mode it reaches only the items the next frame can redraw. On macOS, the key is Option-O |
 | Mouse drag | Fullscreen only: select transcript text and copy it when the button comes up |
 | Double / triple click | Fullscreen only: select a word or a line and copy it. Keep the button down and drag to extend by words or lines |
 | Esc | Interrupt an active turn or return from the picker to an attached chat |
@@ -2302,6 +2343,273 @@ until the view follows output again. Click the button, press Ctrl-End, or
 scroll down to the end to return to the newest output. Prompt jumps stop at
 each user prompt and at each reply without tool calls, including one that is
 still streaming.
+
+By default the transcript draws each successful tool call on one row, as
+Claude Code does, instead of in Pi's box. Consecutive reads, searches,
+listings, web calls, shell commands and other calls share an activity row,
+across assistant messages, that counts them by verb in the order they were
+first made, with the counts in bold: `Read 3 files, searched 2 patterns, ran 2
+commands`. Repeated reads of one path count once. A row of one call names what
+it acts on: `Read src/lib.rs:10-40`, `Searched /fn main/ in src (12
+matches)`, `Ran cargo test (240 lines, 3.1s)`; times under a second are left
+out. An edit or write has a row of its own, `Edited src/calc.py (+6 -4)` or
+`Created tests/test_edge.py (32 lines)`, and consecutive edits of one file
+share one, `(+9 -5, 2 edits)`. A shell command that exits with a non-zero
+status folds too, marked `· exit 1`, or `· 2 failed` on a shared row, in the
+error color, with one `⎿` line per failed command giving its last line of
+output. A command that printed nothing, or more than 16 KiB, whose history
+keeps only the head of the output, gets its exit there instead. The `⎿` line
+outlasts the mark when the terminal is too narrow for it. A command that
+moved to the background while it ran (see [Coordinated agents and agent
+mail](#coordinated-agents-and-agent-mail)) is still running when its call
+settles, so it has a row of its own that joins no other and is not counted
+among the commands that ran: `Moved cargo build to the background (job
+3c4d5e6f)`, naming the job by the eight characters `/jobs` shows, with no
+time or line count. Its exit arrives later as mail. Rows have no blank rows between them and one blank row around them.
+Hidden thinking before visible text still shows `Thinking...`; thinking in a
+message that has only folded calls draws nothing. A run of rows ends at text,
+visible thinking, a box, a change row, an agent or mail row, or a notice.
+
+The counts come from the calls' display facts (see [Tool display
+facts](#tool-display-facts)); without them, from an older daemon or an
+invocation recorded before them, a row names its target and leaves the counts
+out. A row never wraps. When it is too wide, the target is cut with `…` first,
+then the time and the line count are dropped, then the verb phrase is cut, and
+the diff counts and failure marks go last. These stay in Pi's boxes whatever
+the switches say: failed calls other than a shell command's exit, including
+refusals and cancellations, and a command whose exit is not known, which
+includes one Quip stopped at its timeout or output limit: its box keeps the
+note that says so. A failed
+call's box, as Pi draws a failure with its tool's own renderer, shows the cap
+of that tool while collapsed: a command's last five lines, grep's first
+fifteen, find's and ls's first twenty, read's first ten, an edit's or a
+write's whole error, and the first ten of a tool without a renderer. A call
+whose outcome is unknown is an error box followed by a dim line. In an
+ephemeral chat whose call is still unknown, that line names the command that
+settles it, `quip run
+reconcile-effect RUN_ID TOOL_ID succeeded|failed`, which reads only the
+ephemeral chats' effects. A saved chat's call has no such command yet, and a
+call recorded as settled whose result still reports an unknown effect has
+nothing left to settle, so for those the line says to check the effect before
+you continue. With every switch off, as in the `Pi 1.8` preset, the call is
+Pi's box as Pi draws it, with no line.
+
+While a run is live, a call that has not settled is a live row at the end of
+the transcript: Quip's spinner, the call's verb in the present tense with its
+target, and, for the call the run is executing, from the first second, how
+long it has run by the terminal's clock since the terminal first saw it start:
+`⠋ Reading src/lib.rs`, `⠋ Searching /TODO/ in src`, `⠋ Writing NOTES.md…`, `⠋
+Editing src/calc.py…`, `⠋ Running cargo test · 12s`, `⠋ Starting Reviewer…`,
+`⠋ Waiting for Tester`. Quip runs a message's
+calls in order, so the calls after it wait, and they, like a call the model is
+still streaming, show no time. A write's or edit's text is not shown, hence
+the `…`. The row is cut as other rows are. With the kind's switch off, or while
+Ctrl-O is on, the call is Pi's pending box instead, with
+Pi's write preview. The rows before the first such call are drawn once; the
+calls after it are drawn on every frame, before the notices that follow them,
+so the spinner and the time move without drawing the transcript again. A call
+the model is still streaming is drawn the same way under the streaming reply.
+A pending call ends a run of rows, so a message's hidden thinking shows
+`Thinking...` while its call runs; when the call settles, it joins the row
+above it and the thinking is absorbed. A click on a live row shows the call's
+pending box, and a click on that box returns the row. In regular mode, a live
+row that rows after it have pushed into scrollback keeps the spinner frame and
+time it was last drawn with, since a change there would take a full reprint on
+every frame; the live rows still on the screen keep moving.
+
+Ctrl-O shows everything a row folds, as Claude Code's show-all view does, but
+in place, as Pi's Ctrl-O does. A row of one call becomes the call's box at
+Pi's expanded level. A row of several calls stays as a header, and each call's
+box follows it, with the `Thinking...` rows the row absorbed between them, as
+Pi draws each message. A read or a fetched page stays at Pi's collapsed level,
+its `read <path>` header without the file or the page's first ten lines, while
+the `reads` switch is on, so Ctrl-O never prints a whole file; with `reads`
+off it shows the file, as Pi does. An edit's box shows its diff. A second
+Ctrl-O folds every row again, and each Ctrl-O clears what clicks opened, as
+Pi's does. With every switch off, as in the `Pi 1.8` preset, there are no
+rows but agent rows, and Ctrl-O is Pi's.
+
+A click shows one more level of one item, as a click on a folded row does in
+Claude Code, and then Pi's click takes over. A row of several calls opens into
+each call's box at Pi's collapsed level: a command's last five lines, a
+search's first fifteen, a read's header without the file, and for a tool
+without a Pi renderer of its own, such as `web_fetch` or an MCP tool, Pi's
+fallback of its first ten lines. A click on one of those boxes toggles it as
+Pi's click does, so a second click on a read shows the file. A click on the
+row closes the group. A row of one call becomes its box at Pi's collapsed
+level, a second click shows Pi's expanded level, and a third returns the row.
+An edit's diff is the same at both levels, so its row and its diff box simply
+toggle. Under Ctrl-O a click on an open group's row closes it, and a click on
+a single call's expanded box returns its row.
+
+Alt-O does what a click does from the keyboard, and in regular mode, which has
+no mouse, it is the only way to open one item. It focuses the newest item on
+screen, which while the view follows output is the newest item in the chat: an
+activity, change, agent or mail row, a tool box, a thinking block, a mail
+card, or a skill, compaction or branch-summary card. The focused item takes
+the selection background over all its rows, a box's padding included, and the
+editor's cursor hides while it has focus. A terminal that reports no colors
+shows it in reverse video. Up and Down move to the previous or next item, and
+in fullscreen the view scrolls to keep the focused one shown, its last row
+above the jump button. Alt-O itself scrolls only when no row of the item is
+shown, so a view that follows output, showing only the tail of a tall item,
+stays put and keeps following. Enter or Space shows one more level of it, as a
+click does, and focus follows a row into the box it becomes and back to the
+row. Esc or a second Alt-O leaves and interrupts nothing, so a running turn
+goes on until the next Esc. Any other key, or a paste, leaves and is then
+handled as usual: typed or pasted text reaches the editor, so the next Enter
+sends it, and Ctrl-O toggles every row. Opening a dialog, a selector or
+search, or switching chats also ends focus. Leaving keeps the view where focus
+scrolled it.
+
+In regular mode, the rows above the ones the next frame can redraw are in
+scrollback, where any change takes a full reprint. So there Alt-O starts on,
+and Up and Down move among, only the items whose rows are all below that line;
+with none, Alt-O says `No items to inspect on screen.` An item that output
+pushes above that line keeps focus. Toggling it reprints the chat once, after
+fetching the diffs it shows, as Ctrl-O does. Leaving it or moving off it
+reprints nothing: its rows still on the screen lose the highlight, and those
+in scrollback keep it, as a live row there keeps its spinner frame, until a
+full reprint for another reason, such as Ctrl-O, draws them again.
+
+Agent tools have rows of their own, as Claude Code's background agents do.
+Pi has no agent tools, so no switch governs these rows, and the `Pi 1.8`
+preset draws them too. Each is drawn from the call, its result and the names
+of the chat's parent and children alone, never from an agent's current state,
+so it never changes once drawn and reads the same after a restart. A spawn is
+a launch block, `⏺ Reviewer(<the objective's first line>)` over `⎿  Started
+in the background · /agents to manage`, with the child's model between the two
+when it is not the model that made the call. Spawns of one message share a
+launch tree, `⏺ 2 agents started (/agents to manage)`, with each child's name
+and objective on a branch, and after the objective the child's model when it
+is not the spawner's; the objective is cut to eight columns before that model
+is dropped. While a later spawn of the message is still
+starting, the spawns before it that have started wait below the drawn rows
+with the running calls, each as its launch block, so the tree is drawn once,
+complete. Spawns of separate messages are separate blocks even with nothing
+visible between them: the first is drawn before the next message exists, and
+a tree would redraw it. Every other agent tool is
+one row: `⏺ Sent Tester an update: <first line>`, `⏺ Asked Reviewer: …`, `⏺
+Answered Tester: …`, `⏺ Redirected Tester: …`, `⏺ Reported the result to
+main: …`, `⏺ Wait for Tester`, `⏺ Wait for an answer (question 7f3a91c2)`, `⏺
+Paused Tester`, and `⏺ Reopened Tester: <objective>` or `⏺ Resumed Tester`.
+`agent_list`, `agent_result` and `agent_mail_read` fold into activity rows
+with the `reads` switch, as `Checked agents`, `Read Tester's result` and `Read
+mail 7f3a91c2`; a row of several calls names the agent of its one result,
+`checked agents, read Tester's result`, and counts several, `read 2 agent
+results`. A mail read names its one message by the eight characters its mail
+row shows and counts more, each message once, `read 2 messages`; its box
+names the messages and shows the text it read. A plan from
+`propose_plan` is one row that names its outcome: `⏺ Plan approved 14:03: 3
+steps · 2 sub-agents on other models (plan 7f3a91c2)`, `⏺ Plan not approved:
+keep planning`, `⏺ Plan declined`, or `⏺ Plan not shown: <reason>`; a result
+it does not recognise is quoted, `⏺ Plan: <its first line>`, rather than read
+as an answer. A refused
+or failed agent call stays Pi's error box. A row too wide for the terminal
+cuts the objective or message with `…`, then drops the model, then `/agents to
+manage`. Ctrl-O or a click opens an agent row into Pi's box, which says in
+words, never in JSON, what the call asked for and what its result recorded:
+a spawn's objective, workspace, model and permissions; a message's body and
+`Sent to Tester · mail 1ae917e2`; a result's summary, changed paths, checks
+and unresolved items; a plan's steps and the sub-agents it grants. A result
+keeps at most 8 KiB of what it recorded in the window: a list keeps its first
+32 children, each objective cut to 200 bytes, and a result its checks,
+unresolved items and changed paths before the start of its summary, and the
+box counts what was left out, such as `… 8 more agents`. A result that does
+not read as one, such as a result over 16 KiB that the executor saved as a
+blob, shows its stored text with Pi's ten-line fallback cap instead.
+
+Rows name agents as the chats do: the root chat is `main`, and a child goes by
+its spawn's `name`. Before it paints a history window, the terminal asks the
+daemon for the names a spawn in the window does not give, the parent's with
+`GetSession` and a child's with `ListAgents` and `GetSession`, and remembers
+them for the chat. An agent it cannot name, because the daemon was busy or the
+agent is neither the parent nor a child, shows `agent ` and the last eight
+characters of its ID.
+
+With the `mail` switch on, delivered agent mail is one row per message: `⏺
+Tester: <first line>` for an update, `⏺ Tester reported its result: …` and `⏺
+Reviewer answered: …`. A question shows its body under its row, up to ten
+lines and Pi's hint. A parent's redirect, `⏺ main redirected you:`, and your
+own message to a child, `⏺ You, from main:`, show their whole body, from its
+first line that is not blank. With
+`mail` off, as in the `Pi 1.8` preset, each message is Pi's custom card titled
+`Agent activity`, over its origin (`Agent`, `User`, or `Legacy` for mail
+older than coordinated agents), kind, sender and short ID, and the Markdown
+body. Ctrl-O or a click opens a mail row into that card.
+
+The rows are drawn from pieces. A grouping pass, which reads no Markdown and
+wraps nothing, turns the window's entries into pieces: an entry's text, a
+call's box, an activity row, a change row, an agent row, a message's row or
+card, or the notices after an entry. It
+runs whenever the window, a switch, a fact, a diff or a click changes. Each
+piece keeps the rows it was drawn with and everything they depend on besides
+the width and theme, so only pieces that changed are drawn again: appending a
+node draws the pieces it adds, a fact draws only the row that shows it, and a
+new or changed agent name draws only the rows and boxes that name that agent.
+Pieces are taken from the newest back until they hold more rows than the
+transcript keeps, so older pieces whose rows would be dropped are neither
+drawn nor kept, and the edits whose patches the terminal fetches are read from
+the pieces last drawn while nothing has changed.
+
+An edit in Pi's box, which is where an edit is with the `changes` switch off or
+while Ctrl-O is on, shows its diff as Pi 1.8 does, whether tool output is
+expanded or not: removed lines as `-12 text`, added lines as `+12 text`, four
+lines of context as ` 13 text`, and `...` where lines are skipped. When one
+line is replaced by one line, the words that changed are shown in inverse
+video, chosen as jsdiff's `diffWords` chooses them. The diff comes from the
+patch the edit recorded, which the terminal fetches with `GetToolPatch` once
+the call's display facts say it has one. An edit on a change row needs only its
+counts, so its patch is not fetched until its box is shown. Until the patch
+arrives, the box shows `Loading diff…`. A daemon too old to send patches shows
+`Diff unavailable from this daemon; quip restart to update`. A patch the daemon
+could not read, or one still failing after five tries against a busy or
+unreachable daemon, shows `Diff unavailable: the daemon could not send it`
+until the terminal reconnects. A patch the edit displayed only in part ends
+with `... (diff truncated; the full patch is saved as blob <sha12>)`. The patch
+arrives with the edit's display facts, which give the file's length after the
+edit, so line numbers are padded to the longer file's line breaks plus one and
+a final `...` is shown only when lines follow the last change, as in Pi. An
+edit recorded before those facts, or one sent by an older daemon, pads to the
+last line a hunk covers and shows a final `...` after four lines of context.
+Two differences from Pi remain open. `similar`, which produces Quip's patch,
+and jsdiff, which produces Pi's, can choose different hunks around repeated
+lines. Once a pending edit's arguments are final, Pi draws its diff before the
+tool runs, computed from the file in its own process. Quip's terminal does not
+read the project's files, and the daemon has no request for such a preview yet,
+so a pending edit's box, such as that of an edit waiting behind a running
+command, shows only its title until the call settles, as Pi's does while the
+arguments stream. This difference is not one of the deviations the design
+permits: closing it needs a daemon request that the design does not define yet.
+The local `pending` PTY scenario compares that state with Pi and reports it as
+a known gap. A pending write's box shows Pi's preview of its content: the first
+ten lines, without empty lines at the end, then `... (N more lines, M total,
+ctrl+o to expand)`. Pi highlights a write's lines when the path names a
+language; Quip draws them in the tool output color, as Pi does for other paths.
+Every shortened box ends with Pi's hint: the count muted, then `ctrl+o` dim and
+` to expand)` muted.
+
+Patches are fetched by a task of their own, on separate connections, so the
+250 ms refresh never waits for them. At most two are fetched at a time: edits
+on screen first, then the rest of the history window, newest first. Converted
+diffs are cached by tool ID, up to 8 MiB. The cache drops the diffs of edits
+that left the window first, then the window's oldest, and never one on screen.
+A diff dropped from the cache is fetched again only when its edit is on
+screen, and once the window's diffs do not all fit, the rest of the window is
+no longer fetched ahead.
+
+In regular mode, a box that appears above the screen changes rows in
+scrollback, which takes a full render, and so would each diff arriving after
+it. So there Ctrl-O, an appearance saved in `/settings` such as the `Pi 1.8`
+preset, and Alt-O's Enter or Space first fetch the diffs of the edits whose
+boxes they show, newest first and before any other, and change the transcript
+once they are in, or after two seconds at most. A second Ctrl-O while the
+first waits cancels it. Diffs that miss the two seconds show `Loading diff…`
+and appear together once all of them still being fetched are in, so they take
+at most one more full render. Diffs the terminal stopped fetching, those of edits that left the
+history window or that are off screen once the window's diffs no longer fit
+the cache, are not waited for. Fullscreen has no scrollback to reprint and
+changes at once.
 
 Fullscreen mode captures the mouse, so Quip selects text itself, as Pi 1.8
 does. Drag over the transcript to select it cell by cell; wide characters are
@@ -2378,7 +2686,8 @@ issue. `/login` and `/logout` describe endpoint credentials in
 installed version and source revision with a link to the commit history.
 `/pi-settings` opens the same appearance settings as `/appearance`.
 
-`/hotkeys` and `/help` show the keyboard shortcuts in the transcript. In
+`/hotkeys` and `/help` show the keyboard shortcuts in the transcript. Pi's
+Other table gains one row, Alt-O's, since it works in both modes. In
 fullscreen mode a Fullscreen table follows Pi's tables. It is a Quip
 addition, since Pi has no fullscreen mode, and regular mode leaves it out
 because its keys work only in fullscreen.
@@ -2498,7 +2807,9 @@ while keeping recent messages and the original transcript. Optional
 instructions guide the summary. Press Esc during compaction to cancel.
 
 Use `--tui-mode=regular` to keep the chat on the main terminal screen.
-The resume picker opens on that screen
+As in Pi, a change to rows that have scrolled into scrollback, such as Ctrl+O
+or Ctrl+T on a long chat, and a terminal resize clear the screen and
+scrollback and print the whole chat again. The resume picker opens on that screen
 before entering the default fullscreen chat. `quip resume` opens the All view
 when another project has a running or waiting chat. Use Tab to switch scopes.
 In-chat MCP server controls are in development.
@@ -2667,6 +2978,83 @@ an explicit `--epoch` when a caller needs to reject state changes since an
 earlier observation. After a daemon restart, inspect unfinished runs and resume
 them explicitly. Automatic goal
 continuation remains a later milestone.
+
+### Tool display facts
+
+The native tools record a few counts for the terminal in a result's structured
+content, under `display`, outside model context. `bash` counts every output
+line, including lines cut from what the model sees. `read` counts the lines the
+model received, `grep` and `find` their matches, `ls` its entries, and `write`
+the lines written, with `created` when the file did not exist. `edit` counts
+the added and removed lines and the hunks of its whole diff, even when the
+diff's text is cut, and the edited file's lines afterwards (`file_lines`, as
+`str::lines` counts them) and whether it ends with a line break
+(`final_newline`). When a result's structured content moves to a blob, the
+journal keeps `display` (at most 512 bytes), `exit_code`, `wall_time_seconds`,
+`outcome_unknown`, `timed_out`, `output_limit`, and a detached command's
+`status` and `job`, beside the blob reference. `quip_types::tool_target`
+names what a call works on, such as a path or a command, in at most 120
+characters with control and format characters removed.
+
+`GetToolSummaries { session_id, call_ids }` returns these facts for up to 256
+of a chat's call IDs, with each call's name, state, error flag, exit code and
+wall time, but never its arguments or output. A command Quip stopped at its
+timeout or output limit has no exit code there, since Quip's signal ended
+it, not the command itself. A `bash` call whose command moved into a
+background job names it in `job`: the call's result is provisional, and the
+command's exit arrives later as mail. An older terminal ignores `job`. A call recorded before display
+facts gets the facts that can be derived from its other fields: its line count
+comes only from a field that counted the same lines, so a command whose output
+was cut, or a tool other than `read`, `bash`, `grep`, `find` and `ls`, has
+none. A fork or clone copies a chat's calls but not their invocations, so a
+call it copied is summarized from the chat that made it, up to 16 copies back.
+An ID with no invocation is left out. A reply stops at 64 KiB and lists the IDs
+it did not reach in `more`. More than 256 IDs are refused as an invalid
+request, and one connection may ask four times at once, and then four times a
+second, before the daemon answers busy. A terminal that asks on each 250 ms
+refresh is never refused, however late in the refresh it asks. An ephemeral
+chat answers only on its bound connection. Each lookup uses the
+`tools_session_call` index; `tools_session_id` lists a chat's tools by ID. A
+journal gains both indexes when it opens, without a schema change.
+
+The request needs no protocol change: a daemon too old for it answers
+`InvalidRequest`, and the terminal stops asking on that connection, without an
+error, until it reconnects. The terminal asks for the calls of each history
+page before it draws the page. On a refresh it asks again, at most once a
+second, for calls that were cut, refused as busy or not yet settled, and for
+calls without a result while the chat has a run. The executor records a call
+only when it starts it, so a call asked about while it waited behind another
+may have no invocation yet; once its result is in the history, the terminal
+asks about it again with that history. The terminal draws the facts on compact
+rows and uses an edit's facts to fetch its patch. A summary also names the run
+that made the call, so in an ephemeral chat the line under an unknown outcome
+can name the command that settles it. The tests are in
+`crates/quip-store/tests/tool_summaries.rs`,
+`crates/quip-runtime/tests/turn_execution/tool_summaries.rs` (run with
+`--features server`) and `crates/quip-tui/src/network/summaries_tests.rs`.
+
+`GetToolPatch { tool_id, max_bytes }` returns the patch a settled `edit` call
+displayed, and nothing else of the call: `patch` is `None` for another tool, a
+failed edit or one still running, and an unknown ID is not found. The edit
+displays the first 50 KiB and 2000 lines of its patch and saves the whole patch
+as an artifact; the reply sets `truncated` and names that artifact in `blob`.
+When the call's structured content was moved to a blob, the daemon reads the
+patch from it, off the connection task, and holds only the patch while it
+parses. A blob it cannot read, for example one whose file is no longer
+private, is answered `Internal` (or `Busy`), never `InvalidRequest`, which a
+client takes to mean the daemon is too old for the request. `max_bytes` is 1 to 1 MiB; a longer patch is cut after its last whole
+line, and `truncated` is set. With a patch, `display` carries the edit's
+display facts, so the terminal can number the patch's lines as Pi numbers an
+edit's diff; it is absent for an edit recorded before them and from an older
+daemon. The scope is that of `GetTool`: an ephemeral
+chat's patches are read only on its bound connection. The tests are in
+`crates/quip-store/tests/tool_patch.rs` and
+`crates/quip-runtime/tests/turn_execution/tool_patch.rs`. The terminal's side
+is tested in `crates/quip-tui/src/transcript/diff_tests.rs` (against 160
+fixtures generated from Pi's own modules by `diff_fixtures/generate.mjs`, none
+left out, with jsdiff's patch standing in for `similar`'s),
+`crates/quip-tui/src/app/patches_tests.rs` and
+`crates/quip-tui/src/network/patches_tests.rs`.
 
 ### Skills and captured environments
 
@@ -2875,6 +3263,161 @@ Finally it installs `quip-cli` from the registry, checks its version and
 verifies that `quip path` reports the supplied state and config directories.
 The script removes the temporary directory on exit. It builds and tests every
 crate from scratch in that directory; set `TMPDIR` to put it on another disk.
+
+## Terminal screen tests
+
+Whole-screen goldens check what the TUI draws. A test drives an `App` with the
+worker's updates and keys, draws it to ratatui's `TestBackend` with a stopped
+clock and compares the screen with two files in
+`crates/quip-tui/src/app/goldens/`: `<name>.<width>x<height>.txt` holds the
+row text, and `.styles` holds the cursor and every run of cells with a
+non-default foreground, background or modifier. The header's version is
+written as `v<version>`. A test installs a palette on its thread before it
+draws, so no golden depends on a terminal probe or on which tests ran first.
+The dark palette is solved from the colors the PTY harness's terminal reports:
+a dark background, xterm's 16 colors and truecolor. Its goldens show the
+backgrounds of tool, message and selected rows. The fallback palette is what a
+terminal that reports no colors gets, and its goldens are named
+`<name>.fallback.<width>x<height>`. A failure lists every golden that differs
+with its first changed line, and every golden that no test checks. Review the
+new screens, then accept them; blessing also removes goldens no test checks:
+
+```sh
+QUIP_BLESS_GOLDENS=1 cargo test -p quip-tui --lib golden
+git diff crates/quip-tui/src/app/goldens
+```
+
+The `baseline-*` goldens draw the transcript fixture `goldens/baseline.json`, a
+root chat with a child agent, through the screens of the local baseline
+scenario below. They use the dark palette at 120x40 and 80x24 and at a tall
+size for the long screens, and the fallback palette at 120x40. The test also
+checks that the pending, success, custom message and user message backgrounds
+appear on given screens, so the goldens cannot lose them unnoticed. They record
+the transcript as it was before the transcript-ui work, except for the Pi
+parity fixes: a running tool call shows once, and an edit shows its diff. The
+walk applies the `Pi 1.8` preset, sends the calls' display facts with each
+history page and answers the patch the terminal asks for, so the edit shows
+its diff. The `compact-baseline-*` goldens take the same walk with the default
+appearance; there the edit's patch is asked for only once Ctrl-O shows its box.
+
+The `compact-calc-*` goldens draw `goldens/compact.json`, the chat of the local
+`compact` scenario: the calc fix turn of design 3.12 and a second turn of calls
+whose messages hold only hidden thinking. They check the turn at 120x40, 80x24,
+40x20 and 20x12, where rows are cut in the documented order, the whole turn on
+a tall screen, which is 30 rows from the prompt to the answer where Pi 1.8 with
+thinking hidden takes 112, and the second turn before and after Ctrl-T. The
+`compact-ctrl-o-*` goldens draw the turn after Ctrl-O, before and after the
+edit's patch arrives, at 120x40, 80x24 and a tall 120x260 (TX-02),
+and the `compact-click-*` goldens draw the clicks of TX-03: the group opened
+into its boxes, a read opened, a command's last lines and an edit's diff. The
+`compact-live-*` goldens draw the second turn's count of the sample rows while
+it runs, 12 seconds after the terminal first saw it, as a live row under the
+message's `Thinking...`, and after it settles, joined to the read's row
+(TX-04). Unit
+tests in `crates/quip-tui/src/transcript/group_tests.rs` cover each switch,
+failed commands, rows without facts, the boxes that stay, narrow widths, and
+the piece cache: rows drawn piece by piece as nodes, facts, switches and
+clicks arrive equal rows drawn at once, at 20, 80, 120 and 200 columns.
+
+The `focus-*` goldens draw Alt-O's item focus on the calc fix turn at 120x40
+and 80x24 (TX-11): the newest item focused, an edit's row, its diff box after
+Enter, and the failed command's box after Space. The tests in
+`crates/quip-tui/src/app/golden/focus.rs` also move focus through every item
+of a scrolled view, keeping each on screen, leave a view that follows output
+where it is when it shows only the tail of the focused box, open a group into
+its boxes and move into them, leave with Esc during a turn and check that only
+the next Esc pauses it, leave on a typed character, Ctrl-O and Ctrl-Shift-F,
+leave on a paste so that the next Enter sends it, and on a pasted file path,
+find nothing to inspect, end focus when another chat attaches, and draw the
+focus in reverse video with the fallback palette. Unit tests in
+`crates/quip-tui/src/app/focus_tests.rs` cover which keys focus takes.
+
+Regular mode has its own model test. The inline renderer plans each update
+(unchanged, rows repainted in place, a reprint from a row, or Pi's full
+render) and then writes it. Tests in `crates/quip-tui/src/terminal/model.rs`
+and the baseline walk, which draws after every update and key as the run loop
+does, feed the written bytes to a small terminal with scrollback and check that
+it shows exactly the document, scrollback included, after each update (TX-16).
+Further tests check that Ctrl-O and the `Pi 1.8` preset each take one full
+render with the diff already shown, that late diffs take at most one more,
+that a live row in scrollback holds still (TX-12), and that Alt-O's focus
+stays inside the window, toggles boxes there without a full render, toggles
+an item pushed above the window with one that already shows its diff, and
+leaves that item, or moves off it, without one, its rows in scrollback keeping
+the highlight until Ctrl-O reprints them (TX-11).
+The cursor can climb only over the document rows still on the screen: at most
+one row less than the terminal's height, and fewer after the document shrinks,
+because the rows above it have scrolled into scrollback. A change above that
+window, such as Ctrl+O on a long chat or a diff arriving late for an edit drawn
+earlier, and a new terminal width or height take Pi's full render, as in Pi's
+`doRender`: one synchronized update (`ESC[?2026h` ... `ESC[?2026l`) that clears
+the screen, homes the cursor, clears the scrollback and prints the whole
+document. On a short terminal, so does a call that settles into an activity row
+already in scrollback, as when `Ran 1 command, read 1 file` becomes `Ran 2
+commands, read 1 file`; Pi likewise renders everything again when a pending box
+in scrollback settles and changes its background. Clearing the document before
+a suspend only rewinds over the rows on screen. A randomized test applies
+appends, edits, insertions, removals, truncations and resizes to a document
+printed below a shell prompt. The logo animates in regular mode only while all
+of it is on screen, since a frame that changed a row in scrollback would take a
+full render. The draw that moves it off the screen also returns it to its front
+face, so no turned frame freezes into scrollback, and quitting rewrites no row
+there. Pi does not draw on exit, and a full render on exit would clear the
+terminal's scrollback.
+
+The PTY goldens run a debug `quip` in a pseudo-terminal against a scripted fake
+model and are kept out of Git in `.local/verification/transcript-ui/`. The
+scripts use only the Python 3 standard library. On macOS they run Quip under
+`sandbox-exec` with loopback-only networking. Each scenario uses a temporary
+home, state and config directory, and the runner refuses the installed binary:
+
+```sh
+cargo build -p quip-cli --locked
+python3 .local/verification/transcript-ui/run.py target/debug/quip
+python3 .local/verification/transcript-ui/run.py target/debug/quip baseline --bless
+```
+
+The fake model routes each request to a script by a `SCENARIO:` marker in the
+chat's first user message, an `AGENT:` marker in a child's system prompt, or a
+literal string the scenario registers, so parallel children never share one
+queue. A scenario holds a model reply
+open or blocks a tool on a FIFO to freeze a state, without sleeping. Captures
+are normalized: temporary paths, UUIDs, timestamps, durations, the version and
+spinner frames are masked. Each run leaves raw captures, request and daemon
+logs in `out/<scenario>/`. `fixture.py` turns the baseline and compact
+scenarios' recorded histories into `goldens/baseline.json` and
+`goldens/compact.json`, with the local user name replaced. The `baseline`,
+`clicks`, `edit_diffs` and `regular` scenarios, and `pi_oracle.py`, run with
+the `Pi 1.8` preset written by `quip settings init --stdin`. The `compact`
+scenario runs without settings: the calc turn as rows, absorbed thinking,
+Ctrl-T creating no settings file, and Ctrl-T's saved choice holding in a new
+terminal. `showhide` (TX-02 to TX-04) also runs without settings: a check held
+on a FIFO as a live row, Ctrl-O keeping reads at their header, and clicks
+opening one level at a time. `regular_compact` (TX-12) runs the default
+appearance in regular mode on a 12-row terminal and counts the scrollback
+clears after Ctrl-O, a second Ctrl-O and Ctrl-T: one each, with the edit's diff
+in the first reprint and no `Loading diff…`. `focus` (TX-11) sends Alt-O as
+`ESC o`. In fullscreen it focuses a check held on a FIFO, opens its pending box
+and returns the row, leaves with Esc while the turn goes on, moves to an edit
+and opens its diff, and leaves on a typed character that reaches the editor.
+In regular mode on a 12-row terminal it keeps focus on an edit that the
+answer pushes into scrollback, and counts one scrollback clear for the toggle,
+with the diff in, and none for leaving. `pi_oracle.py` compares Quip with Pi
+1.8 through `.local/verification/pi-ui-oracle`; it needs Pi under
+`~/.local/lib/node_modules` and the harness's virtual environment with `pyte`.
+The `edit_diffs` scenario (TX-06 with today's layout) runs Pi 1.8 from there and
+Quip, both in regular mode, through the same eight scripted edits and fails
+unless every edit's box has the same text and style runs in both. Three of
+them need the edit's file facts: a change four lines before the end of its
+file, a nine-line file and a file without a final line break. The
+harness's terminal erases with the current background, as xterm does, so
+rows Quip pads with an erase compare equal to rows Pi pads with spaces. The
+`pending` scenario (TX-06 with the preset) runs Pi and Quip through a write, an
+edit and a bash call whose replies the fake model holds after the last delta,
+before the finish chunk, so each call is pending with its arguments streamed.
+It fails unless each pending box matches Pi's, except Pi's `Elapsed` row under
+a running command, the existing timer gap. A blank cell compares only its
+background and the attributes visible on it.
 
 ## Fixtures and live qualification
 

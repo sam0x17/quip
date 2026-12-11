@@ -65,6 +65,9 @@ fn worker(paths: RuntimePaths) -> Worker {
         extensions: Default::default(),
         viewing_older: false,
         staged_import: None,
+        tool_summaries: Default::default(),
+        patches: Default::default(),
+        agent_names: Default::default(),
     }
 }
 
@@ -3947,3 +3950,12 @@ async fn copies_reach_the_clipboard_one_at_a_time_in_the_order_they_were_asked_f
     .await
     .unwrap();
 }
+
+#[path = "network/summaries_tests.rs"]
+mod summaries;
+
+#[path = "network/names_tests.rs"]
+mod names;
+
+#[path = "network/patches_tests.rs"]
+mod patches;

@@ -55,6 +55,14 @@ journal format or the library APIs.
   [Problems in settings.toml](https://github.com/sam0x17/quip/blob/main/docs/development.md#problems-in-settingstoml)
 - Your own `!` and `!!` commands no longer check the agent permissions, as in
   Pi: you are the one running them.
+- The transcript is decluttered. A successful tool call is one collapsed row,
+  such as `Edited src/x.py (+3 -1)` or `Ran <cmd> (13 lines) · exit 1`, and
+  consecutive calls share a row that counts them, such as `Read 3 files, ran
+  2 commands`. Agent tools and agent mail have rows in words instead of JSON.
+  Ctrl+O shows or hides every call's box, and in fullscreen a click shows or
+  hides one item; Alt+O does the same from the keyboard. Thinking is hidden by
+  default, and Ctrl+T shows or hides it. The `Pi 1.8` transcript preset in
+  `/settings` and the `[appearance.collapse]` switches bring back Pi's boxes.
 
 ### Fixed
 
