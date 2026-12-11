@@ -676,7 +676,8 @@ pub enum ChatModelChange {
     /// accepts `--models a:max`; it is clamped where it applies.
     ScopedThinking(BTreeMap<String, PiThinkingLevel>),
     /// Sets the effort of the selected external model; `None` returns to
-    /// the model's default. Older daemons refuse it as an unknown variant.
+    /// the model's default. Protocol 9 added it, so an older daemon answers
+    /// it with a version mismatch.
     Effort(Option<String>),
     /// Applies several non-batch changes in order as one revision. A thinking
     /// level or effort is validated against the model selected earlier in the

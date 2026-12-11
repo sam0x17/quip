@@ -93,8 +93,10 @@ sources or an unusable one's reason code, and `off_in_settings` tells a
 provider that is off apart from one `auto` hides. `ClientAction::CheckProvider`
 asks the daemon to resolve one provider again for a chat and run its explicit
 checks; the reply is a `ProviderCheckReport` of provenance fields and check
-lines, all labels. The action is new within protocol 4, so an older daemon
-refuses it as a request it cannot read.
+lines, all labels. Protocol 9 added the action, along with
+`ChatModelChange::Effort`, the effort choice of a Claude or Codex model, so a
+daemon from before them answers both with a version mismatch, as it answers
+every request from a protocol 9 client.
 
 `fuzzy` is a port of Pi 1.8's fuzzy matcher (`fuzzy_match` and
 `fuzzy_filter`). It scores lowercase UTF-16 code units in `f64` with Pi's

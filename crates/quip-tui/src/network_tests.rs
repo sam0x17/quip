@@ -2533,7 +2533,7 @@ async fn provider_checks_run_on_their_own_connection_and_report_refusals() {
                     if attempt == 0 {
                         reply(&mut stream, &next, ServerResult::ProviderCheck(Box::new(report.clone()))).await;
                     } else {
-                        // An older daemon can't read the action.
+                        // A refusal reaches the panel with its advice.
                         reply_result(
                             &mut stream,
                             &next,

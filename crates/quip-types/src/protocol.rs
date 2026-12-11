@@ -469,8 +469,8 @@ pub enum ClientAction {
     /// Resolve one of the chat's external providers again and run its
     /// explicit checks with the chat's environment snapshot (EP §6.5's
     /// Recheck): the CLI's version, its own login cross-check and a free
-    /// reachability request. A daemon older than this request refuses it as
-    /// unreadable.
+    /// reachability request. Protocol 9 added it, so an older daemon
+    /// answers it with a version mismatch.
     CheckProvider {
         session_id: SessionId,
         provider: ExternalProviderId,
