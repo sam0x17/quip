@@ -672,7 +672,22 @@ fn json<T: Serialize>(value: &T) -> Result<String> {
     }
     Ok(json)
 }
+std::thread_local! {
+    /// Bytes of stored records read on this thread (performance design 4.11).
+    static RECORD_BYTES_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Bytes of stored records this thread has read so far: every record a
+/// query reads into Rust counts once, whether or not its page keeps it. The
+/// daemon's performance trace reads it before and after each journal job.
+/// It never resets and wraps at `u64::MAX`, so take differences with
+/// `wrapping_sub`.
+pub fn record_bytes_read() -> u64 {
+    RECORD_BYTES_READ.with(std::cell::Cell::get)
+}
+
 fn check_record(value: &str) -> Result<()> {
+    RECORD_BYTES_READ.with(|read| read.set(read.get().wrapping_add(value.len() as u64)));
     if value.len() > MAX_RECORD_BYTES {
         return Err(StoreError::Corrupt(
             "stored record exceeds its size limit".into(),
