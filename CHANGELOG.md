@@ -35,8 +35,9 @@ journal format or the library APIs.
 - `/permissions` and `quip settings permissions` set the `full`, `no-shell` or
   `read-only` agent permission preset. They write only `[agents.permissions]`,
   so they work while a whole save refuses the file.
-- The `immediate` apply class, for `[agents.permissions]` and `lightpanda`, in
-  save receipts and `quip settings show --json`.
+- The `immediate` apply class, for `[agents.permissions]`, `lightpanda`,
+  `default_project_trust` and `[security]`, in save receipts and
+  `quip settings show --json`.
 - A refused tool call tells the model what was refused, why, and how the user
   can allow it. A call refused before it starts settles without starting.
 - A goal whose work needs a permission that the settings turned off blocks on
