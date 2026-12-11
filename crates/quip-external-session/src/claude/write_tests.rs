@@ -136,6 +136,156 @@ fn every_block() -> Vec<Entry> {
     ]
 }
 
+/// The folder a transport step records.
+const STEP_CWD: &str = "/home/u/.local/state/quip/claude-session/cwd";
+
+/// A model transport's header: `sdk-cli`, random ids, block lists, no
+/// title, and the empty branch Claude Code records outside a repository.
+fn step_header() -> SessionHeader {
+    SessionHeader {
+        session_id: Uuid::parse_str(SESSION).unwrap(),
+        cwd: STEP_CWD.into(),
+        version: Some("2.1.340".into()),
+        git_branch: Some(String::new()),
+        entrypoint: Entrypoint::SdkCli,
+        single_text: SingleText::Block,
+        title: None,
+        started_at_ms: STARTED,
+        ids: LineIds::Random,
+    }
+}
+
+/// The three context lines a transport pins (synthetic objects).
+fn pinned() -> [Entry; 3] {
+    [
+        Entry::Attachment(AttachmentLine::reminder(
+            json!({
+                "type": "environment",
+                "snapshot": {
+                    "workingDirectory": STEP_CWD,
+                    "isWorktree": false,
+                    "isGitRepo": false,
+                    "additionalWorkingDirectories": [],
+                    "platform": "linux",
+                    "shell": "bash",
+                    "osVersion": "Linux 6.8.0",
+                },
+            }),
+            "Conversation host: Quip.",
+        )),
+        Entry::Attachment(AttachmentLine::reminder(
+            json!({
+                "type": "model",
+                "identity": {
+                    "modelId": "claude-opus-5-5",
+                    "marketingName": "Opus 5.5",
+                    "knowledgeCutoff": "June 2026",
+                },
+                "text": "Synthetic model text.",
+            }),
+            "Model: claude-opus-5-5",
+        )),
+        Entry::Attachment(AttachmentLine::reminder(
+            json!({"type": "date", "date": "2026-12-09"}),
+            "Conversation started: 2026-12-02",
+        )),
+    ]
+}
+
+/// A transport step: the pinned lines, every block type, and the final
+/// request.
+fn step_session() -> Vec<Entry> {
+    let model = || Some("claude-opus-5-5".to_owned());
+    let mut entries = Vec::from(pinned());
+    entries.extend([
+        Entry::User(vec![
+            UserBlock::Text("What time is it in Tokyo? Here is the clock.".into()),
+            UserBlock::Image {
+                media_type: ImageMediaType::Png,
+                base64: "iVBORw0KGgo=".into(),
+            },
+        ]),
+        Entry::Assistant {
+            message_id: None,
+            model: model(),
+            content: vec![
+                AssistantBlock::Thinking {
+                    thinking: "Ask the clock.".into(),
+                    signature: "c2lnbmF0dXJl".into(),
+                },
+                AssistantBlock::RedactedThinking {
+                    data: "cmVkYWN0ZWQ=".into(),
+                },
+                text("Asking two tools."),
+                AssistantBlock::ToolUse {
+                    id: "toolu_01".into(),
+                    name: "get_time".into(),
+                    input: json!({"tz": "Asia/Tokyo"}),
+                },
+                AssistantBlock::ToolUse {
+                    id: "toolu_02".into(),
+                    name: "read".into(),
+                    input: json!({"path": "clock.png"}),
+                },
+            ],
+            stop_reason: StopReason::ToolUse,
+            usage: None,
+        },
+        Entry::User(vec![
+            result("toolu_01", "14:02 JST"),
+            UserBlock::ToolResult {
+                tool_use_id: "toolu_02".into(),
+                content: vec![
+                    ToolResultContent::Text("no such file".into()),
+                    ToolResultContent::Image {
+                        media_type: ImageMediaType::Jpeg,
+                        base64: "/9j/4AAQ".into(),
+                    },
+                ],
+                is_error: true,
+            },
+            UserBlock::Text("Carry on.".into()),
+        ]),
+        Entry::Assistant {
+            message_id: Some("msg_01ABC".into()),
+            model: model(),
+            content: vec![text("It is 14:02 in Tokyo.")],
+            stop_reason: StopReason::EndTurn,
+            usage: Some(Usage {
+                input_tokens: 12,
+                output_tokens: 3,
+            }),
+        },
+        user("Thanks. And in Lima?"),
+    ]);
+    entries
+}
+
+/// The rendered text with each entry's uuid replaced by `<line N>` and each
+/// generated message id by `msg_quip_<N>`, so renders that differ only in
+/// their ids compare equal.
+fn without_ids(rendered: &RenderedSession) -> String {
+    let mut text = String::from_utf8(rendered.bytes.clone()).unwrap();
+    for (index, uuid) in rendered.entry_uuids.iter().enumerate() {
+        text = text.replace(&uuid.to_string(), &format!("<line {index}>"));
+    }
+    const PREFIX: &str = "\"msg_quip_";
+    let mut out = String::new();
+    let mut rest = text.as_str();
+    let mut count = 0;
+    while let Some(at) = rest.find(PREFIX) {
+        let start = at + PREFIX.len();
+        out.push_str(&rest[..start]);
+        let end = start + rest[start..].find('"').unwrap();
+        assert!(is_valid_id(&rest[start..end]));
+        out.push_str(&format!("<{count}>"));
+        count += 1;
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
 #[test]
 fn goldens_cover_both_shapes_and_every_block_type() {
     golden(
@@ -154,6 +304,215 @@ fn goldens_cover_both_shapes_and_every_block_type() {
     golden(
         "claude/blocks.jsonl",
         &render(&sdk, &every_block()).unwrap().bytes,
+    );
+    // A transport step: attachment lines, block lists and random ids.
+    golden(
+        "claude/step.jsonl",
+        without_ids(&render(&step_header(), &step_session()).unwrap()).as_bytes(),
+    );
+}
+
+#[test]
+fn ids_and_entrypoints_change_only_their_own_fields() {
+    let expected = without_ids(&render(&step_header(), &step_session()).unwrap());
+    let derived = LineIds::Derived {
+        namespace: Uuid::nil(),
+        seed: [9; 32],
+    };
+    for entrypoint in [Entrypoint::Cli, Entrypoint::SdkCli] {
+        for ids in [LineIds::Random, derived] {
+            let header = SessionHeader {
+                entrypoint,
+                ids,
+                ..step_header()
+            };
+            let rendered = render(&header, &step_session()).unwrap();
+            let expected = expected.replace(
+                "\"entrypoint\":\"sdk-cli\"",
+                &format!("\"entrypoint\":\"{}\"", entrypoint.as_str()),
+            );
+            assert_eq!(without_ids(&rendered), expected, "{entrypoint:?} {ids:?}");
+            // Derived ids repeat; random ones don't.
+            let again = render(&header, &step_session()).unwrap();
+            assert_eq!(
+                again.entry_uuids == rendered.entry_uuids,
+                ids != LineIds::Random
+            );
+        }
+    }
+}
+
+#[test]
+fn every_entry_has_its_line_uuid_and_attachments_open_the_chain() {
+    let mut first_request = Vec::from(pinned());
+    first_request.push(user("What time is it in Tokyo?"));
+    for entries in [step_session(), first_request.clone()] {
+        let rendered = render(&step_header(), &entries).unwrap();
+        assert_eq!(rendered.entry_uuids.len(), entries.len());
+        assert_eq!(rendered.lines, entries.len());
+        let unique: std::collections::BTreeSet<_> = rendered.entry_uuids.iter().collect();
+        assert_eq!(unique.len(), entries.len());
+        assert_eq!(rendered.leaf_uuid, *rendered.entry_uuids.last().unwrap());
+        let lines = json_lines(&rendered.bytes);
+        assert_eq!(lines.len(), entries.len());
+        for (index, line) in lines.iter().enumerate() {
+            assert_eq!(line["uuid"], rendered.entry_uuids[index].to_string());
+            let parent = match index {
+                0 => Value::Null,
+                _ => json!(rendered.entry_uuids[index - 1].to_string()),
+            };
+            assert_eq!(line["parentUuid"], parent, "line {index}");
+            assert_eq!(line["sessionId"], SESSION);
+            assert_eq!(line["cwd"], STEP_CWD);
+            assert_eq!(line["entrypoint"], "sdk-cli");
+            assert_eq!(line["version"], "2.1.340");
+            assert_eq!(line["gitBranch"], "");
+            assert_eq!(line["userType"], "external");
+            assert_eq!(line["isSidechain"], false);
+            assert_eq!(
+                line["timestamp"],
+                format_rfc3339_ms(STARTED + index as i64 + 1)
+            );
+        }
+        for (line, entry) in lines.iter().zip(pinned()) {
+            let Entry::Attachment(attachment) = entry else {
+                unreachable!()
+            };
+            assert_eq!(line["type"], "attachment");
+            assert_eq!(line["attachment"], attachment.object);
+            assert_eq!(line["rendered"], json!([{"content": attachment.rendered}]));
+            assert_eq!(line["renderedRole"], "system");
+            assert!(line.get("message").is_none());
+        }
+    }
+    // With one message, the line before the last is the last attachment.
+    let rendered = render(&step_header(), &first_request).unwrap();
+    assert_eq!(
+        rendered.entry_uuids[first_request.len() - 2],
+        rendered.entry_uuids[2]
+    );
+    let Entry::Attachment(date) = &pinned()[2] else {
+        unreachable!()
+    };
+    assert_eq!(
+        date.rendered,
+        "<system-reminder>\nConversation started: 2026-12-02\n</system-reminder>"
+    );
+}
+
+#[test]
+fn attachments_open_the_session_and_must_say_something() {
+    const SECRET: &str = "SENTINEL-CONTENT-7f3a";
+    let attach = |rendered: &str| {
+        Entry::Attachment(AttachmentLine {
+            object: json!({"type": "environment", "note": SECRET}),
+            rendered: rendered.into(),
+        })
+    };
+    let said = || attach(&format!("<system-reminder>\n{SECRET}\n</system-reminder>"));
+    let secret_user = || user(SECRET);
+    let not_object = |object: Value| {
+        Entry::Attachment(AttachmentLine {
+            object,
+            rendered: "<system-reminder>\nx\n</system-reminder>".into(),
+        })
+    };
+    let cases: Vec<(Vec<Entry>, WriteError)> = vec![
+        (
+            vec![attach(""), secret_user()],
+            WriteError::EmptyAttachment { entry: 0 },
+        ),
+        (
+            vec![said(), attach(" \n\t"), secret_user()],
+            WriteError::EmptyAttachment { entry: 1 },
+        ),
+        (
+            vec![
+                said(),
+                attach("<system-reminder>\n</system-reminder>"),
+                secret_user(),
+            ],
+            WriteError::EmptyAttachment { entry: 1 },
+        ),
+        (
+            vec![
+                attach(" <system-reminder>\n \n</system-reminder>\n"),
+                secret_user(),
+            ],
+            WriteError::EmptyAttachment { entry: 0 },
+        ),
+        (
+            vec![not_object(json!([SECRET])), secret_user()],
+            WriteError::AttachmentNotObject { entry: 0 },
+        ),
+        (
+            vec![said(), not_object(json!(SECRET)), secret_user()],
+            WriteError::AttachmentNotObject { entry: 1 },
+        ),
+        (
+            vec![secret_user(), said()],
+            WriteError::MisplacedAttachment { entry: 1 },
+        ),
+        (
+            vec![
+                said(),
+                secret_user(),
+                assistant(vec![text(SECRET)]),
+                said(),
+                secret_user(),
+            ],
+            WriteError::MisplacedAttachment { entry: 3 },
+        ),
+        (
+            vec![
+                Entry::CompactBoundary { pre_tokens: 1 },
+                Entry::CompactSummary {
+                    text: SECRET.into(),
+                },
+                said(),
+                secret_user(),
+            ],
+            WriteError::MisplacedAttachment { entry: 2 },
+        ),
+        (
+            vec![
+                said(),
+                Entry::CompactBoundary { pre_tokens: 1 },
+                Entry::CompactSummary {
+                    text: SECRET.into(),
+                },
+                secret_user(),
+            ],
+            WriteError::MisplacedBoundary { entry: 1 },
+        ),
+        (vec![said(), said()], WriteError::NoMessages),
+        (
+            vec![said(), assistant(vec![text(SECRET)])],
+            WriteError::FirstMessageNotUser { entry: 1 },
+        ),
+        (
+            vec![said(), secret_user(), secret_user()],
+            WriteError::NotAlternating { entry: 2 },
+        ),
+    ];
+    for single_text in [SingleText::String, SingleText::Block] {
+        let header = SessionHeader {
+            single_text,
+            ..header()
+        };
+        for (entries, expected) in &cases {
+            let error = render(&header, entries).unwrap_err();
+            assert_eq!(error, *expected);
+            let message = error.to_string();
+            assert!(message.starts_with("entry ") || expected == &WriteError::NoMessages);
+            assert!(!message.contains(SECRET), "{message}");
+        }
+    }
+    // The rendered text is written as given, wrapped or not.
+    let rendered = render(&header(), &[attach("plain"), user("x")]).unwrap();
+    assert_eq!(
+        json_lines(&rendered.bytes)[1]["rendered"],
+        json!([{"content": "plain"}])
     );
 }
 
@@ -587,6 +946,13 @@ fn random_session(rng: &mut Rng, case: u64) -> Vec<Entry> {
             pre_tokens: rng.below(500_000),
         });
         entries.push(Entry::CompactSummary { text: rng.text() });
+    } else if rng.chance(50) {
+        for kind in 0..1 + rng.below(3) {
+            entries.push(Entry::Attachment(AttachmentLine::reminder(
+                json!({"type": format!("kind{kind}"), "value": rng.text()}),
+                &rng.text(),
+            )));
+        }
     }
     let mut open: Vec<String> = Vec::new();
     let mut call = 0;
@@ -685,7 +1051,7 @@ fn source(media_type: ImageMediaType, base64: &str) -> ImageSource {
 /// What `claude::read` should make of an entry the writer wrote.
 fn expected_body(entry: &Entry, message_id: Option<String>) -> Option<Body> {
     match entry {
-        Entry::CompactBoundary { .. } | Entry::CompactSummary { .. } => None,
+        Entry::CompactBoundary { .. } | Entry::CompactSummary { .. } | Entry::Attachment(_) => None,
         Entry::User(blocks) => Some(Body::User {
             prompt: blocks
                 .iter()
@@ -753,18 +1119,36 @@ fn written_sessions_read_back_to_the_same_entries() {
         if rng.chance(50) {
             header.single_text = SingleText::Block;
         }
+        if rng.chance(30) {
+            header.entrypoint = Entrypoint::SdkCli;
+        }
+        if rng.chance(30) {
+            header.ids = LineIds::Random;
+        }
         let rendered = render(&header, &entries).unwrap_or_else(|error| panic!("{case}: {error}"));
         let transcript = read::read(&rendered.bytes, &ReadOptions::default()).unwrap();
         assert_eq!(transcript.session_id.as_deref(), Some(SESSION));
         assert_eq!(transcript.cwd.as_deref(), Some("/work/demo"));
         assert_eq!(transcript.git_branch.as_deref(), Some("main"));
         assert_eq!(transcript.version.as_deref(), Some("2.1.340"));
-        assert_eq!(transcript.entrypoint.as_deref(), Some("cli"));
+        assert_eq!(
+            transcript.entrypoint.as_deref(),
+            Some(header.entrypoint.as_str())
+        );
         assert_eq!(transcript.title, header.title);
         assert_eq!(transcript.head, Some(rendered.leaf_uuid.to_string()));
         assert_eq!(transcript.stats.invalid_lines, 0);
         assert_eq!(transcript.stats.merged_entries, 0);
         assert_eq!(transcript.stats.other_branches, 0);
+        let attachments = entries
+            .iter()
+            .filter(|entry| matches!(entry, Entry::Attachment(_)))
+            .count();
+        if attachments > 0 {
+            // Claude Code's reader splices harness lines out the same way.
+            assert_eq!(transcript.stats.harness_spliced as usize, attachments);
+            assert_eq!(transcript.cwd.as_deref(), Some("/work/demo"));
+        }
         match &entries[0] {
             Entry::CompactBoundary { .. } => {
                 let Entry::CompactSummary { text } = &entries[1] else {

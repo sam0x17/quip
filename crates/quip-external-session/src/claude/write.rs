@@ -14,9 +14,9 @@
 //! it may be either a user or an assistant entry.
 //!
 //! Interchange exports use only text blocks. The structured blocks (tool
-//! calls and results, signed thinking, images) and [`SingleText::Block`]
-//! are here so a model transport that resumes a temporary session can use
-//! the same writer.
+//! calls and results, signed thinking, images), the attachment lines that
+//! may open a session and [`SingleText::Block`] are here so a model
+//! transport that resumes a temporary session can use the same writer.
 //!
 //! A text block that is empty or only whitespace is refused wherever it
 //! would be written, inside a tool result too: Claude Code drops such blocks
@@ -117,6 +117,51 @@ pub enum Entry {
     CompactSummary {
         text: String,
     },
+    /// A `type:"attachment"` line. Attachments may only open a session,
+    /// before its first message, and so never come with a compact pair.
+    Attachment(AttachmentLine),
+}
+
+/// An attachment line. Claude Code joins the rendered text of the
+/// attachment lines that open a session into one system message after the
+/// first user message, and compares each object with what it would compute
+/// itself, adding a notice of the change when they differ.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AttachmentLine {
+    /// The `attachment` object, written as given. It must be a JSON object;
+    /// the writer reads nothing in it.
+    pub object: Value,
+    /// Written as `rendered: [{"content": …}]` with `renderedRole:
+    /// "system"`. It must say something: an empty `<system-reminder>`
+    /// wrapper moves into the first user message, and a blank one turns that
+    /// message into a block list.
+    pub rendered: String,
+}
+
+const REMINDER_OPEN: &str = "<system-reminder>";
+const REMINDER_CLOSE: &str = "</system-reminder>";
+
+impl AttachmentLine {
+    /// An attachment whose rendered content is `text` in Claude Code's
+    /// `<system-reminder>` wrapper, the way Claude Code writes its own.
+    pub fn reminder(object: Value, text: &str) -> Self {
+        Self {
+            object,
+            rendered: format!("{REMINDER_OPEN}\n{text}\n{REMINDER_CLOSE}"),
+        }
+    }
+
+    /// Empty, only whitespace, or a `<system-reminder>` wrapper holding
+    /// only whitespace.
+    fn says_nothing(&self) -> bool {
+        let trimmed = self.rendered.trim();
+        trimmed
+            .strip_prefix(REMINDER_OPEN)
+            .and_then(|rest| rest.strip_suffix(REMINDER_CLOSE))
+            .unwrap_or(trimmed)
+            .trim()
+            .is_empty()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -226,7 +271,10 @@ pub struct RenderedSession {
     pub leaf_uuid: Uuid,
     /// Lines written, the title line included.
     pub lines: usize,
-    /// Each entry's line uuid, in entry order.
+    /// Each entry's line uuid, one per entry in entry order, attachments
+    /// included. With two or more entries, `entry_uuids[len - 2]` names the
+    /// line before the last, where `--resume-session-at` cuts a session
+    /// whose last entry is also sent as the next request.
     pub entry_uuids: Vec<Uuid>,
 }
 
@@ -271,6 +319,12 @@ pub enum WriteError {
     ResultWithoutCall { entry: usize, block: usize },
     /// A result after a text or image block of the same entry.
     ResultNotLeading { entry: usize, block: usize },
+    /// An attachment after a message or a compact line.
+    MisplacedAttachment { entry: usize },
+    /// An attachment whose rendered text says nothing.
+    EmptyAttachment { entry: usize },
+    /// An attachment whose object is not a JSON object.
+    AttachmentNotObject { entry: usize },
 }
 
 impl fmt::Display for WriteError {
@@ -343,6 +397,16 @@ impl fmt::Display for WriteError {
                 f,
                 "entry {entry}, block {block}: tool results must come before other blocks"
             ),
+            Self::MisplacedAttachment { entry } => write!(
+                f,
+                "entry {entry}: attachments can only come before the first message"
+            ),
+            Self::EmptyAttachment { entry } => {
+                write!(f, "entry {entry}: an attachment has no rendered text")
+            }
+            Self::AttachmentNotObject { entry } => {
+                write!(f, "entry {entry}: an attachment must be a JSON object")
+            }
         }
     }
 }
@@ -423,6 +487,9 @@ pub fn render(header: &SessionHeader, entries: &[Entry]) -> Result<RenderedSessi
             compact_metadata: None,
             is_compact_summary: None,
             is_visible_in_transcript_only: None,
+            attachment: None,
+            rendered: None,
+            rendered_role: None,
             uuid: &uuid_text,
             parent_uuid: parent_text.as_deref(),
             session_id: &session_id,
@@ -460,6 +527,14 @@ pub fn render(header: &SessionHeader, entries: &[Entry]) -> Result<RenderedSessi
                     role: "user",
                     content: user_content(blocks, header.single_text),
                 });
+            }
+            Entry::Attachment(attachment) => {
+                line.kind = "attachment";
+                line.attachment = Some(&attachment.object);
+                line.rendered = Some([RenderedPart {
+                    content: &attachment.rendered,
+                }]);
+                line.rendered_role = Some("system");
             }
             Entry::Assistant {
                 message_id,
@@ -499,7 +574,24 @@ fn validate(header: &SessionHeader, entries: &[Entry]) -> Result<(), WriteError>
     if header.cwd.is_empty() || !header.cwd.starts_with('/') {
         return Err(WriteError::CwdNotAbsolute);
     }
-    let mut start = 0;
+    // Attachments open the session; one anywhere else is refused below.
+    let attachments = entries
+        .iter()
+        .take_while(|entry| matches!(entry, Entry::Attachment(_)))
+        .count();
+    for (entry, item) in entries[..attachments].iter().enumerate() {
+        let Entry::Attachment(attachment) = item else {
+            unreachable!()
+        };
+        if !attachment.object.is_object() {
+            return Err(WriteError::AttachmentNotObject { entry });
+        }
+        if attachment.says_nothing() {
+            return Err(WriteError::EmptyAttachment { entry });
+        }
+    }
+    let mut start = attachments;
+    let mut compacted = false;
     if let Some(Entry::CompactBoundary { .. }) = entries.first() {
         match entries.get(1) {
             Some(Entry::CompactSummary { text }) => {
@@ -510,12 +602,14 @@ fn validate(header: &SessionHeader, entries: &[Entry]) -> Result<(), WriteError>
             _ => return Err(WriteError::BoundaryWithoutSummary { entry: 0 }),
         }
         start = 2;
+        compacted = true;
     }
     let mut previous_user = None::<bool>;
     let mut seen_calls: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
     let mut open_calls: Option<(usize, Vec<(usize, &str)>)> = None;
     for (entry, item) in entries.iter().enumerate().skip(start) {
         let user = match item {
+            Entry::Attachment(_) => return Err(WriteError::MisplacedAttachment { entry }),
             Entry::CompactBoundary { .. } => return Err(WriteError::MisplacedBoundary { entry }),
             Entry::CompactSummary { .. } => {
                 return Err(WriteError::SummaryWithoutBoundary { entry });
@@ -526,7 +620,7 @@ fn validate(header: &SessionHeader, entries: &[Entry]) -> Result<(), WriteError>
         match previous_user {
             // The compact summary is user content, so a session that opens
             // with the compact pair may continue with either role.
-            None if !user && start == 0 => {
+            None if !user && !compacted => {
                 return Err(WriteError::FirstMessageNotUser { entry });
             }
             Some(previous) if previous == user => {
@@ -646,7 +740,9 @@ fn validate(header: &SessionHeader, entries: &[Entry]) -> Result<(), WriteError>
                     open_calls = Some((entry, open));
                 }
             }
-            Entry::CompactBoundary { .. } | Entry::CompactSummary { .. } => unreachable!(),
+            Entry::CompactBoundary { .. } | Entry::CompactSummary { .. } | Entry::Attachment(_) => {
+                unreachable!()
+            }
         }
     }
     if let Some((entry, open)) = open_calls {
@@ -761,6 +857,12 @@ struct ChainLine<'a> {
     is_compact_summary: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     is_visible_in_transcript_only: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    attachment: Option<&'a Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rendered: Option<[RenderedPart<'a>; 1]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rendered_role: Option<&'static str>,
     uuid: &'a str,
     parent_uuid: Option<&'a str>,
     session_id: &'a str,
@@ -775,6 +877,11 @@ struct ChainLine<'a> {
     is_sidechain: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     message: Option<Message<'a>>,
+}
+
+#[derive(Serialize)]
+struct RenderedPart<'a> {
+    content: &'a str,
 }
 
 #[derive(Serialize)]
