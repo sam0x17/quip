@@ -129,12 +129,15 @@ pub fn layout_matches_pin(
     if layout.block_bytes.len() != pin.block_bytes.len()
         || allocated != u64::from(pin.allocated_blocks)
     {
-        return mismatch(
+        let counts = |blocks: usize, allocated: u64| {
             format!(
-                "has {} blocks, {allocated} of them allocated",
-                layout.block_bytes.len()
-            ),
-            format!("{} and {}", pin.block_bytes.len(), pin.allocated_blocks),
+                "{blocks} {}, {allocated} allocated",
+                if blocks == 1 { "block" } else { "blocks" }
+            )
+        };
+        return mismatch(
+            format!("has {}", counts(layout.block_bytes.len(), allocated)),
+            counts(pin.block_bytes.len(), u64::from(pin.allocated_blocks)),
         );
     }
     if let Some((block, (read, recorded))) = layout
@@ -152,6 +155,7 @@ pub fn layout_matches_pin(
     if layout.attention_blocks != pin.attention_blocks {
         let blocks = |blocks: &[u32]| match blocks {
             [] => "no block".to_owned(),
+            [block] => format!("block {block}"),
             blocks => {
                 let list: Vec<String> = blocks.iter().map(u32::to_string).collect();
                 format!("blocks {}", list.join(", "))
@@ -501,26 +505,46 @@ mod tests {
                 block_bytes: &[512, 256, 0],
                 ..LAYOUT
             }),
-            "model-Q3_K_M.gguf has 2 blocks, 1 of them allocated, under the placement of \
-             llama.cpp aa16847d7, but its pin records 3 and 1; the backend's placement rules \
-             or the file changed"
+            "model-Q3_K_M.gguf has 2 blocks, 1 allocated, under the placement of llama.cpp \
+             aa16847d7, but its pin records 3 blocks, 1 allocated; the backend's placement \
+             rules or the file changed"
         );
         assert_eq!(
             refused(LayerLayout {
                 allocated_blocks: 2,
                 ..LAYOUT
             }),
-            "model-Q3_K_M.gguf has 2 blocks, 1 of them allocated, under the placement of \
-             llama.cpp aa16847d7, but its pin records 2 and 2; the backend's placement rules \
-             or the file changed"
+            "model-Q3_K_M.gguf has 2 blocks, 1 allocated, under the placement of llama.cpp \
+             aa16847d7, but its pin records 2 blocks, 2 allocated; the backend's placement \
+             rules or the file changed"
+        );
+        assert_eq!(
+            refused(LayerLayout {
+                block_bytes: &[768],
+                allocated_blocks: 1,
+                attention_blocks: &[0],
+                output_bytes: 0,
+            }),
+            "model-Q3_K_M.gguf has 2 blocks, 1 allocated, under the placement of llama.cpp \
+             aa16847d7, but its pin records 1 block, 1 allocated; the backend's placement \
+             rules or the file changed"
         );
         assert_eq!(
             refused(LayerLayout {
                 attention_blocks: &[],
                 ..LAYOUT
             }),
-            "model-Q3_K_M.gguf holds KV cache in blocks 0, under the placement of llama.cpp \
+            "model-Q3_K_M.gguf holds KV cache in block 0, under the placement of llama.cpp \
              aa16847d7, but its pin records no block; the backend's placement rules or the \
+             file changed"
+        );
+        assert_eq!(
+            refused(LayerLayout {
+                attention_blocks: &[0, 1],
+                ..LAYOUT
+            }),
+            "model-Q3_K_M.gguf holds KV cache in block 0, under the placement of llama.cpp \
+             aa16847d7, but its pin records blocks 0, 1; the backend's placement rules or the \
              file changed"
         );
         assert_eq!(
