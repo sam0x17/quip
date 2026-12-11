@@ -18,7 +18,9 @@ const MAX_PROJECT_ANCESTORS: usize = 128;
 
 /// Extra paths take precedence, then the user roots, then Codex, Claude,
 /// installed Claude plugins, then the chat's project roots, so a project
-/// cannot shadow a user's skill, and last the skills shipped with Quip.
+/// cannot shadow a user's skill, and last the skills shipped with Quip. With
+/// [`SkillPaths::project_first`], for a folder a trust decision trusts, the
+/// project roots come first instead, and the rest keep their order.
 /// Duplicate names and aliases keep their first entry. Results are
 /// deterministic for a stable directory tree and settings snapshot.
 pub fn discover(
@@ -143,6 +145,15 @@ pub fn discover_with_cancellation(
     if roots.len() + usize::from(builtin.is_some()) > limits.max_roots {
         return Err(SkillError::Configuration("too many total skill roots"));
     }
+    // Project roots are bounded by their own share of the walker limits and
+    // by the ancestors searched, not by `max_roots`.
+    let projects = match &paths.cwd {
+        Some(cwd) if settings.project => project_roots(cwd, &user, cancellation)?,
+        _ => Vec::new(),
+    };
+    if paths.project_first {
+        walker.visit_projects(&projects)?;
+    }
     for root in &roots {
         super::check_cancelled(cancellation)?;
         if walker.exhausted {
@@ -150,21 +161,8 @@ pub fn discover_with_cancellation(
         }
         walker.visit_root(root);
     }
-    // Project roots are bounded by their own share of the walker limits and
-    // by the ancestors searched, not by `max_roots`.
-    if settings.project
-        && let Some(cwd) = &paths.cwd
-    {
-        let projects = project_roots(cwd, &user, cancellation)?;
-        walker.project = Some(ProjectUse::default());
-        for root in &projects {
-            super::check_cancelled(cancellation)?;
-            if walker.stopped() {
-                break;
-            }
-            walker.visit_root(root);
-        }
-        walker.project = None;
+    if !paths.project_first {
+        walker.visit_projects(&projects)?;
     }
     // The skills shipped with Quip come after every other root, so a skill of
     // any other source with the same name replaces one.
@@ -437,6 +435,22 @@ impl Walker<'_> {
         }
         self.entries += 1;
         true
+    }
+
+    /// Walks the chat's project roots within their share of the limits.
+    /// Running out of it stops only the project roots, so roots searched
+    /// before or after them are not starved, whichever comes first.
+    fn visit_projects(&mut self, roots: &[Root]) -> Result<(), SkillError> {
+        self.project = Some(ProjectUse::default());
+        for root in roots {
+            super::check_cancelled(self.cancellation)?;
+            if self.stopped() {
+                break;
+            }
+            self.visit_root(root);
+        }
+        self.project = None;
+        Ok(())
     }
 
     fn visit_root(&mut self, root: &Root) {

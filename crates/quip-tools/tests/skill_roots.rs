@@ -204,6 +204,118 @@ fn user_roots_come_before_codex_and_claude_and_project_roots_come_last() {
     );
 }
 
+/// Each skill's name and source kind.
+fn listed(catalog: &SkillCatalog) -> Vec<(&str, &'static str)> {
+    catalog
+        .skills
+        .iter()
+        .map(|skill| (skill.name.as_str(), kind(&skill.source)))
+        .collect()
+}
+
+/// Each collision's skipped copy and the copy that kept the name.
+fn collisions(catalog: &SkillCatalog) -> Vec<(PathBuf, PathBuf)> {
+    catalog
+        .diagnostics
+        .iter()
+        .map(|diagnostic| {
+            let collision = diagnostic.collision.as_ref().unwrap_or_else(|| {
+                panic!("expected only collisions, got {:?}", catalog.diagnostics)
+            });
+            (diagnostic.path.clone(), collision.winner.clone())
+        })
+        .collect()
+}
+
+#[test]
+fn a_trusted_folders_project_roots_come_before_every_other_root() {
+    let roots = Roots::new();
+    let additional = roots.base.join("additional");
+    let builtin = roots.base.join("builtin");
+    roots.skill(additional.join("extra/SKILL.md"), "extra");
+    let extra_far = roots.skill(additional.join("far/SKILL.md"), "far");
+    let user_edit = roots.skill(roots.home.join(".agents/skills/edit/SKILL.md"), "edit");
+    let codex_review = roots.skill(roots.home.join(".codex/skills/review/SKILL.md"), "review");
+    roots.skill(roots.home.join(".claude/skills/claude/SKILL.md"), "claude");
+    let project_review = roots.skill(roots.cwd.join(".quip/skills/review/SKILL.md"), "review");
+    let project_edit = roots.skill(roots.cwd.join(".agents/skills/edit/SKILL.md"), "edit");
+    let project_far = roots.skill(roots.repo.join(".agents/skills/far/SKILL.md"), "far");
+    roots.skill(builtin.join("shipped/SKILL.md"), "shipped");
+    roots.skill(builtin.join("edit/SKILL.md"), "edit");
+    let settings = SkillSettings {
+        additional_dirs: vec![additional],
+        ..SkillSettings::default()
+    };
+    let catalog = |paths: SkillPaths, settings: &SkillSettings| {
+        discover(
+            &paths.with_builtin(&builtin),
+            settings,
+            &DiscoveryLimits::default(),
+        )
+        .unwrap()
+    };
+
+    // Until the folder is trusted its project skills come after the user's,
+    // and each copy a project holds of a name taken earlier is skipped.
+    let untrusted = catalog(roots.paths(), &settings);
+    assert_eq!(
+        listed(&untrusted),
+        [
+            ("extra", "additional"),
+            ("far", "additional"),
+            ("edit", "user"),
+            ("review", "codex"),
+            ("claude", "claude"),
+            ("shipped", "builtin"),
+        ]
+    );
+    assert_eq!(
+        collisions(&untrusted),
+        [
+            (project_review.clone(), codex_review.clone()),
+            (project_edit.clone(), user_edit.clone()),
+            (project_far.clone(), extra_far.clone()),
+        ]
+    );
+
+    // A trusted folder's project roots come first, in their own order, and
+    // every other root keeps its place behind them. A built-in skill of a
+    // project skill's name is still replaced without a warning.
+    let trusted = catalog(roots.paths().with_project_first(true), &settings);
+    assert_eq!(
+        listed(&trusted),
+        [
+            ("review", "project"),
+            ("edit", "project"),
+            ("far", "project"),
+            ("extra", "additional"),
+            ("claude", "claude"),
+            ("shipped", "builtin"),
+        ]
+    );
+    assert_eq!(
+        collisions(&trusted),
+        [
+            (extra_far, project_far),
+            (user_edit, project_edit),
+            (codex_review, project_review),
+        ]
+    );
+
+    // With the project roots off the order is the same either way.
+    let no_project = SkillSettings {
+        project: false,
+        ..settings.clone()
+    };
+    assert_eq!(
+        names(&catalog(
+            roots.paths().with_project_first(true),
+            &no_project
+        )),
+        names(&catalog(roots.paths(), &no_project)),
+    );
+}
+
 #[test]
 fn the_ancestor_walk_stops_at_the_git_root_and_otherwise_reaches_the_filesystem_root() {
     let roots = Roots::new();
@@ -640,6 +752,67 @@ fn project_roots_stop_at_a_quarter_of_the_limits_and_leave_global_skills_loaded(
             .count()
             < 10
     );
+    assert_eq!(catalog.diagnostics.last().unwrap().message, PROJECT_LIMIT);
+}
+
+#[test]
+fn a_trusted_folders_project_roots_keep_to_their_quarter_of_the_limits() {
+    let roots = Roots::new();
+    for index in 0..3 {
+        roots.skill(
+            roots
+                .home
+                .join(format!(".codex/skills/global-{index}/SKILL.md")),
+            &format!("global-{index}"),
+        );
+    }
+    let project = roots.cwd.join(".agents/skills");
+    for index in 0..300 {
+        roots.skill(
+            project.join(format!("skill-{index:03}/SKILL.md")),
+            &format!("project-{index:03}"),
+        );
+    }
+    let paths = roots.paths().with_project_first(true);
+    let catalog = discover(
+        &paths,
+        &SkillSettings::default(),
+        &DiscoveryLimits::default(),
+    )
+    .unwrap();
+    // The project skills come first, stop at their quarter, and the global
+    // skills searched after them still load.
+    let names = names(&catalog);
+    assert_eq!(names.len(), 131);
+    assert_eq!(names[0], "project-000");
+    assert_eq!(names[127], "project-127");
+    assert_eq!(names[128..], ["global-0", "global-1", "global-2"]);
+    assert_eq!(catalog.diagnostics.len(), 1);
+    assert_eq!(
+        catalog.diagnostics[0].path,
+        project.join("skill-128/SKILL.md")
+    );
+    assert_eq!(catalog.diagnostics[0].message, PROJECT_LIMIT);
+
+    // A project tree of more directories than its quarter stops only the
+    // project roots there too.
+    let limits = DiscoveryLimits {
+        max_directories: 40,
+        ..DiscoveryLimits::default()
+    };
+    let catalog = discover(&paths, &SkillSettings::default(), &limits).unwrap();
+    assert_eq!(
+        catalog
+            .skills
+            .iter()
+            .filter(|skill| skill.source == SkillSource::Codex)
+            .count(),
+        3
+    );
+    assert!(matches!(
+        catalog.skills[0].source,
+        SkillSource::Project { .. }
+    ));
     assert_eq!(catalog.diagnostics.last().unwrap().message, PROJECT_LIMIT);
 }
 
