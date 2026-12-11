@@ -828,8 +828,15 @@ fn reseal(text: &str) -> String {
 /// `cargo test --release -p quip-store --test foreign_import a_maximum`.
 /// Unoptimized builds, which CI runs, commit a tenth of the maximum and
 /// must stay within the same rate allowing for an unoptimized SQLite
-/// ([`DEBUG_SLOWDOWN`]), so a slower transaction fails there too. The best
-/// of three runs counts, so a moment of load on the machine does not.
+/// ([`DEBUG_SLOWDOWN`]), so a slower transaction fails there too.
+///
+/// The limit applies to the CPU time of the thread that runs the import,
+/// which does all of its work. Wall time also counts waiting for a core and
+/// for the disk, which grows with the machine's load rather than with the
+/// transaction: at a load average near 50, the same unoptimized import took
+/// from 0.6 to 3 s while its CPU time stayed between 0.51 and 0.55 s. The
+/// best of three runs counts, since a thread that runs on a slower core uses
+/// more CPU time for the same work.
 #[test]
 fn a_maximum_import_commits_in_one_short_transaction() {
     const DEBUG_SLOWDOWN: u32 = 8;
@@ -852,20 +859,31 @@ fn a_maximum_import_commits_in_one_short_transaction() {
         let count = prepared.entries.len();
         assert!(count > nodes - 3 && count <= nodes);
         let started = std::time::Instant::now();
+        let cpu_started = thread_cpu_time();
         let outcome = journal
             .store
             .import_foreign(&request(), prepared, 2_000)
             .unwrap();
+        let work = thread_cpu_time() - cpu_started;
         let elapsed = started.elapsed();
-        eprintln!("committed {count} imported nodes in {elapsed:?}");
+        eprintln!("committed {count} imported nodes in {work:?} of CPU time, {elapsed:?} in all");
         assert_eq!(outcome.revision.entry_count, count as u64);
-        best = best.min(elapsed);
+        best = best.min(work);
         if best < limit {
             break;
         }
     }
     assert!(
         best < limit,
-        "the import transaction took {best:?}, over {limit:?}"
+        "the import transaction took {best:?} of CPU time, over {limit:?}"
     );
+}
+
+/// The CPU time the calling thread has used.
+fn thread_cpu_time() -> std::time::Duration {
+    let time = rustix::time::clock_gettime(rustix::time::ClockId::ThreadCPUTime);
+    std::time::Duration::new(
+        u64::try_from(time.tv_sec).unwrap(),
+        u32::try_from(time.tv_nsec).unwrap(),
+    )
 }
