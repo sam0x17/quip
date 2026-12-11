@@ -17,7 +17,14 @@
 //!   (`ipc.attach_independence`) and the most bytes of stored records the
 //!   daemon read for one request of each action the attach sent
 //!   (`ipc.record_independence`). `get_session_stats` reads the whole
-//!   session by design, so its record bytes are only reported.
+//!   session by design, so its record bytes are only reported. The
+//!   worker's own requests are sent before the mark, but three that the
+//!   attach starts on other connections are not ordered before it: the
+//!   extension command listing, a durable chat's inventory read and the MCP
+//!   watch's first view. Each counts in the first two figures, and in what
+//!   `ipc.record_independence` compares, only when it was sent before the
+//!   mark, so a slow run can count up to three fewer requests than a fast
+//!   one; `ipc.attach_independence` covers them either way.
 //! - The timing turn's breakdown (design 4.10, [`timing`]): a
 //!   `turn.<fixture>` row of the report's timings from the daemon's
 //!   executor spans, `timing.residual_pct` and `timing.generate_agreement`
