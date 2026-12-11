@@ -524,7 +524,11 @@ async fn override_cwd(
 
 /// A root whose stored directory is gone and which runs in an override
 /// that holds [`ROOT_RULE`], returned with that override.
-async fn overridden_root(fixture: &Fixture, client: &mut Client, name: &str) -> (Session, PathBuf) {
+pub(super) async fn overridden_root(
+    fixture: &Fixture,
+    client: &mut Client,
+    name: &str,
+) -> (Session, PathBuf) {
     let gone = fixture.cwd.join("gone");
     fs::create_dir(&gone).unwrap();
     let root = crate::environment::chat_in(fixture, client, &gone).await;

@@ -2616,7 +2616,9 @@ background. Quip does not stop a model's response or a started call to deliver
 mail; only `bash` moves aside.
 
 A job keeps its directory as busy as the turn that started it did, because a
-shared child that writes works alone in its checkout. While a shared child's
+shared child that writes works alone in its checkout. A job that a restarted
+daemon re-attaches holds the directory its chat runs in, the chat's override
+when it has one, as before the restart. While a shared child's
 job runs, no other chat starts a turn or a `!` command in an overlapping
 directory, and the root says `a shared child is still working in this
 directory`; while any other job runs there, a shared child that writes does

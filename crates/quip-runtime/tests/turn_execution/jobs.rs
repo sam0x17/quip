@@ -1838,6 +1838,83 @@ async fn detached_job_survives_restart_or_is_reported_lost() {
     daemon.stop().await;
 }
 
+/// A job that a restarted daemon re-attaches keeps busy the directory its
+/// chat runs in, as it did before the restart: for a root whose stored
+/// directory is gone, its override. A shared child that writes there, which
+/// inherits that override, waits for the job's end.
+#[tokio::test]
+async fn a_reattached_job_holds_its_chats_override() {
+    const EDIT: &str = "Edit the fixture.";
+    let fixture = Fixture::new();
+    let (listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture
+        .start_config(Some(job_config(&fixture, &endpoint, (4, 4))))
+        .await;
+    let gate = Gate::new(&fixture, "gate");
+    let (root, _) = super::answers::overridden_root(&fixture, &mut client, "override").await;
+    let child = super::answers::finished_child(&mut client, &listener, root.id).await;
+    let mut requests = Requests::new(&listener);
+    start_turn(&mut client, &root).await;
+    let (mut call, _) = requests.root().await;
+    reply(&mut call, &bash("build", &gate.quiet_build())).await;
+    let (_, build) = running_bash(&mut client, root.id).await;
+    user_mail(&mut client, (child.id, root.id), MailKind::Update, NEWS).await;
+    let (call, _) = requests.root().await;
+    let build = detached(&mut client, &build).await;
+    close(&mut client, root.id, call, "The build runs.").await;
+
+    // The build outlives the daemon, and the next one re-attaches it.
+    drop(client);
+    daemon.stop().await;
+    let (daemon, mut client) = fixture
+        .start_config(Some(job_config(&fixture, &endpoint, (4, 4))))
+        .await;
+    let running = jobs(&mut client, None).await;
+    assert_eq!(
+        running.iter().map(|job| job.id).collect::<Vec<_>>(),
+        [build.id]
+    );
+
+    // A new shared child that writes in the override waits for the build.
+    let writer = spawn_shared_child(&mut client, root.id, EDIT).await;
+    requests.none(Duration::from_millis(300)).await;
+    assert_eq!(
+        child_at(&mut client, writer.id, AgentState::Pending)
+            .await
+            .state,
+        AgentState::Pending
+    );
+
+    // The build's end wakes the root and lets the writer start.
+    gate.open().await;
+    let (mut built, mut reported, mut wrote) = (false, false, false);
+    while !(built && reported) {
+        let (mut call, body) = request(&listener).await;
+        if from_child(&body) {
+            assert!(text(&body).contains(EDIT), "{}", text(&body));
+            assert!(jobs(&mut client, Some(root.id)).await.is_empty());
+            say(&mut call, RESULT).await;
+            wrote = true;
+        } else {
+            let text = text(&body);
+            built |= text.contains("Its exit code is unknown: Quip restarted while it ran.");
+            // The finished child's report is there already.
+            reported |= text.matches("completed its assignment").count() == 2;
+            say(&mut call, "Noted.").await;
+        }
+    }
+    assert!(wrote);
+    child_at(&mut client, writer.id, AgentState::Complete).await;
+    bounded(async {
+        while !client_idle(&mut client, root.id).await {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    assert_no_unknown_effects(&mut client, &[root.id, child.id, writer.id]).await;
+    daemon.stop().await;
+}
+
 /// A restart, which every update makes, neither stops a job that keeps
 /// writing nor loses what it wrote: its output goes to a spool while no
 /// daemon runs, and the next daemon reports its end from there, also for a
