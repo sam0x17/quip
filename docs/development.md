@@ -1657,7 +1657,8 @@ step as one `claude -p` resuming a temporary session file. It is
 cwd/                          the neutral working directory, empty
 config/                       the isolated profile's CLAUDE_CONFIG_DIR
 calibration/<version>-<identity>.json
-                              one record per Claude Code binary, 0600
+                              one record per Claude Code binary, 0600,
+                              the newest two per binary path
 run/<instance>.lock           locked while its daemon lives
 run/<instance>/step-<uuidv7>/ s/<session id>.jsonl, system.txt, overlay.json,
                               pid, debug.log
@@ -1687,8 +1688,8 @@ computed per profile and replaces the daemon's: user-config and isolated pass
 the chat's snapshot without the variables a Claude Code session sets for its
 children (`CLAUDECODE`,
 `CLAUDE_CODE_SESSION_ID`, `CLAUDE_CODE_CHILD_*` and the rest of
-`REMOVED_VARIABLES`); calibration passes only `PATH`, `SHELL` and `LANG`, a
-fresh `HOME` and config dir, the loopback base URL and a dummy key. The
+`REMOVED_VARIABLES`); calibration passes only `PATH`, `SHELL`, `LANG` and
+`CLAUDE_CODE_SHELL`, a fresh `HOME` and config dir, the loopback base URL and a dummy key. The
 control variables go last, in the environment and in the overlay's `env`.
 
 `claude` runs in its own process group. A missed startup (20 s, from spawn)
@@ -1862,22 +1863,45 @@ exactly `request_messages` with Quip's system prompt, tools, effort and
 `max_tokens`, and whose audit must be clean; and, once per binary, a round
 answered with a signature 400 whose hidden strip the audit must see. It costs
 no tokens and a few seconds. The record is keyed by `BinaryIdentity` (real
-path, size and mtime) and the Quip version. A failed record blocks the route
+path, size and mtime) and the Quip version, and holds each model's
+calibration under `calibration_key`: the model and the snapshot's `SHELL` and
+`CLAUDE_CODE_SHELL`, which Claude Code's `environment` line names, so chats
+with different shells don't recalibrate each other. The store loads an
+identity's newest record and each save keeps the newest two of the binary's
+path. A failed record blocks the route
 with `ErrorKind::Refused` and `claude.session_calibration_failed`; a version
 below `MIN_CLAUDE_SESSION` gets `claude.session_version`; a version outside
-`TESTED_CLAUDE_SESSION` that passes gives a notice. After each step the
+`TESTED_CLAUDE_SESSION` that passes gives a notice. An update behind a stable
+path, a version manager's shim or a wrapper script, keeps the identity, so
+each step compares the version `system/init` reports with its calibration's:
+another one ends the step before its request, transient (or
+`claude.session_version` when too old), and the binary calibrates afresh;
+a wrapper whose calibration and steps see different versions is refused
+with `claude.session_calibration_failed`. After each step the
 audit (`audit`) reads the request records Claude Code appended to the session
 it resumed (`api-request`, `-shape`, `-blob`, `-route`, `thinking_stripped`),
 or with `audit = "debug-log"` the debug log, and checks one request, Quip's
 system prompt, tools, model, `max_tokens`, thinking and `context_management`,
 and the message digests. The gate (`ClaudeSessionGate::observe`) blocks at
-once on a changed system prompt, tool list or model, retries a changed
-conversation once (transient `ProviderFinishError`) after marking the model
-for recalibration and blocks the second time (`claude.session_drift`), falls
-back to the debug log when the records are missing, and keeps notices for a
-hidden resend, a credential label and drift (`take_notices`, or
-`ModelEvent::Notice` with `report_notices`). Blocks are saved in the record.
-A strip after a signature 400 sets the stream's `seals_stripped`.
+once on a changed system prompt, tool list or model. A changed conversation
+fails the step transient (`ProviderFinishError`) and recalibrates the
+model's key once per calibration: steps prepared from the same calibration
+all retry on that one recalibration, a verdict from a calibration since
+replaced only retries, and only a change from a fresh recalibration before
+any clean step blocks (`claude.session_drift`). A `date` line Claude Code
+wrote because the UTC date turned while the step ran retries with nothing
+recalibrated. A step with nothing to audit, one that made no request, gets
+no report; missing records switch the binary to the debug log only after
+Claude Code answered and ended by itself, and for ten minutes
+(`RECORDS_RECHECK`), after which a step reads the records again. The gate
+keeps notices for a hidden resend, a credential label and drift
+(`take_notices`, or `ModelEvent::Notice` with `report_notices`). Blocks are
+saved in the record. A strip after a signature 400 sets the stream's
+`seals_stripped`. Claude Code's `JSON.parse` holds every number as a double,
+so a tool call's input goes into the session as JavaScript holds it
+(`js_normalized`), with an integer beyond 2^53 rounded as Claude Code would
+send it, the digests print numbers as JavaScript does, and tool schemas are
+compared after the same normalization; the canary carries both kinds.
 
 `crates/quip-models/tests/claude_session_provider.rs` runs the provider
 against the fake, which also answers the MCP handshake before `system/init`,
@@ -1914,14 +1938,22 @@ line and a notice for any object it computes differently, appends the
 request records, and resends once after a 400 or 422 with the debug-log line.
 `FAKE_CLAUDE_VERSION` sets its version. More scenarios: `startup_failure`,
 `blocking_limit`, `turn_setup_failed`, `rate_limit_warning`,
-`rate_limit_rejected`, `digest_drift`, `system_drift` and `missing_records`.
-A calibration step passes the fake only `PATH`, `SHELL` and `LANG`, so
+`rate_limit_rejected`, `digest_drift`, `system_drift`, `missing_records` and
+`deferred_records` (its records are written only when it ends by itself, so
+a kill loses them). It reads the session, the stdin message and the tool list
+as `JSON.parse` does, each number the nearest double written back as
+JavaScript writes it. A calibration step passes the fake only `PATH`,
+`SHELL`, `LANG` and `CLAUDE_CODE_SHELL`, so
 `crates/quip-models/tests/claude_session_gate.rs` points a provider at a
 wrapper script that sets the fake's variables to stand for another binary. It
 covers the record per binary identity, a failed calibration blocking the
-route with nothing sent, the `[1m]` suffix, the version policy, recalibrating
-once and then blocking, an immediate block, hidden resends in the records and
-the debug log, missing records, the image file route and the error rows.
+route with nothing sent, the `[1m]` suffix, the version policy, a version
+changed behind the same path, a wrapper whose calibration sees another
+version, recalibrating once and then blocking, concurrent steps sharing one
+recalibration, templates per shell, an immediate block, hidden resends in
+the records and the debug log, missing records and their recheck, a step
+with nothing to audit, numbers beyond 2^53, the image file route and the
+error rows.
 
 ### Codex models in chats
 
