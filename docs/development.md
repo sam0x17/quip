@@ -2443,10 +2443,13 @@ a host that stops reading in time stops the reading of stdin. The daemon's
 the keepalive.
 The process streams the bound chat as event records over a daemon connection
 of its own, bound to an ephemeral chat as the others are, whose `WaitEvents`
-long poll of 15 s is never idle. It asks only for as many events as the event
-queue, 1,024 records and 16 MiB, has room for, so a host that stops reading
-holds the stream back without losing an event, and the daemon keeps nothing
-for it. Each journal event becomes records in the session events' shapes:
+long poll of 15 s keeps it busy while the host reads. It asks only for as many
+events as the event queue, 1,024 records and 16 MiB, has room for, so a host
+that stops reading holds the stream back without losing an event, and the
+daemon keeps nothing for it. While the queue is full the stream asks for
+nothing, so its connection may idle out and only the control connection's
+keepalive holds an ephemeral chat. `RpcTuning` sizes the queue, which tests
+make small. Each journal event becomes records in the session events' shapes:
 `agent_start` and `turn_start` when a run starts, starts again at a higher
 epoch or begins a scheduled retry; `message_start` and `message_end` for user
 messages and tool results; `tool_execution_start` and `tool_execution_end`,
@@ -2474,7 +2477,11 @@ session events (`sessionEvents`), journal events, previews and inline images on
 or off, keeping what it leaves out, and answers the cursor the stream continues
 from and the chat's head; with `after`, a cursor no later than that head, it
 rewinds the stream there and writes `resync {reason: "replay"}`, and session
-events resume at the next run that starts. `get_events` pages the chat's
+events resume at the next run that starts, with that run's messages even when
+another branch was selected since. The stream's cursor never passes the chat's
+head, however far other chats move the journal, so every cursor the process
+reports, in `rpc_ready`, `get_state`, `ping`, `subscribe` and resync records,
+can rewind it. `get_events` pages the chat's
 journal events in their native form, at most 256 at a time, with the chat's
 head. A lost daemon connection writes `connection_state {state: "lost"}`; the
 stream connects again after 100 ms, doubling to 2 s, writes
