@@ -19,6 +19,7 @@ impl Executor {
         existing: Option<&ToolInvocation>,
         (cancellation, stop): (Cancellation, &Cancellation),
         answer: Option<AnswerTools>,
+        neutralised: Option<&'static [&'static str]>,
         progress: &mut Progress,
     ) -> Result<Option<TurnOutcome>, ExecutorError> {
         let (call_id, name, arguments) = call;
@@ -140,15 +141,14 @@ impl Executor {
                 .map(Some);
         }
         progress.tool(&tool.call_id, &name, &arguments);
-        // The model saw neutralised control-token spellings and may copy them
-        // into its arguments; the tool gets the raw text. The journal keeps
-        // the arguments as generated.
+        // The model saw the spellings its request neutralised and may copy
+        // them into its arguments; the tool gets the raw text. A route that
+        // neutralised nothing restores nothing, so a Claude or Codex argument
+        // keeps a zero-width space it really holds. The journal keeps the
+        // arguments as generated.
         let mut arguments = arguments;
-        if self.current_security().marks() {
-            quip_models::control_tokens::restore_json(
-                &mut arguments,
-                quip_models::control_tokens::QWEN_CONTROL_TOKENS,
-            );
+        if let Some(tokens) = neutralised {
+            quip_models::control_tokens::restore_json(&mut arguments, tokens);
         }
         let mut context = self.tool_context.clone();
         context.artifacts = Arc::new(StoredArtifacts(self.blobs.clone()));

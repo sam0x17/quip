@@ -455,6 +455,17 @@ impl Executor {
         let mut image_sizes = ImageSizes::default();
         let mut initialized_permissions = None;
         let mut initialized_security = None;
+        // The control-token spellings the request that wrote the pending
+        // calls neutralised, which their arguments get back before dispatch:
+        // none on a route whose provider neutralises nothing, such as Claude
+        // or Codex. Calls an earlier execution's request wrote, as after a
+        // restart, take the executor's own provider's, since their route is
+        // not known until this execution routes a request.
+        let mut neutralised = if self.current_security().marks() {
+            self.provider.control_tokens()
+        } else {
+            None
+        };
         let mut skills_refreshed = false;
         let mut steering_checked = false;
         let mut notice = Notice::default();
@@ -609,6 +620,7 @@ impl Executor {
                             prior_tools.pending.get(&call_id),
                             (cancellation.clone(), &stop),
                             answer_tools,
+                            neutralised,
                             progress,
                         )
                         .await?
@@ -940,6 +952,7 @@ impl Executor {
                 options.max_output_tokens =
                     Some(u32::try_from(policy.output_tokens).unwrap_or(u32::MAX));
                 self.mark_options(&mut options, &security, provider);
+                neutralised = options.control_tokens;
                 let fixed = FixedPrompt::new(
                     provider,
                     route

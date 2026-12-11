@@ -3516,3 +3516,40 @@ async fn a_failed_mcp_tool_keeps_its_label_unmarked_on_codex_when_datamarked() {
     assert!(outputs[0].contains(UNMARKED_ERROR), "{}", outputs[0]);
     assert!(local.finish().await.is_empty());
 }
+
+#[tokio::test]
+async fn a_claude_tool_argument_keeps_a_zero_width_space_it_holds() {
+    let local = FakeServer::start(Vec::new()).await;
+    let claude = FakeAnthropic::start().await;
+    let mut fixture = Fixture::new(local.endpoint.clone());
+    let path = fixture.root.path().join("tokens.txt");
+    // The spelling Quip neutralises Qwen's `<|im_end|>` to, which Claude
+    // was never sent and wrote on purpose.
+    let spelling = "a <\u{200B}|im_end|> b";
+    claude.push(anthropic::tool_use(
+        CLAUDE,
+        "toolu_write",
+        "write",
+        json!({"path": path.to_str().unwrap(), "content": spelling}),
+    ));
+    claude.push(anthropic::text(CLAUDE, "Done."));
+    fixture.executor.inference_router = Some(Arc::new(claude_router(
+        &claude,
+        CountTokensSupport::Unsupported,
+    )));
+    fixture.executor.security = Some(Arc::new(SecurityPreferences::default));
+    fixture.executor.marker_key = Some(quip_agent::untrusted::MarkerKey::new([7; 32]));
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(10),
+        fixture
+            .executor
+            .execute(fixture.run.lease(), Cancellation::new()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(matches!(outcome, TurnOutcome::Completed), "{outcome:?}");
+    assert_eq!(claude.requests().len(), 2);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), spelling);
+    assert!(local.finish().await.is_empty());
+}
