@@ -1611,11 +1611,13 @@ this step. The import ledger (`foreign_import_sources`, `_revisions`, `_entries`
 `_receipts`) is append-only through triggers, and one transaction writes the
 chat, its nodes, both notices, any checkpoint and the ledger rows, 64 rows per
 statement. The transaction holds the journal, so an import is capped at
-150,000 nodes, which commit in under 2 seconds in an optimized build; the
-store's benchmark test checks that, and a coarser limit for unoptimized
-builds, against the CPU time of the thread that runs the import, which a
-loaded machine does not inflate as it does wall time. Each entry records its
-source key, parent key, line number and SHA-256. The same bytes from the same file return the chat that holds them
+150,000 nodes, which commit in under 2 seconds in an optimized build. The
+store's benchmark test checks that wall time when run by hand in an optimized
+build on an idle machine. In unoptimized builds, as CI runs it, the test
+checks a coarser limit against the CPU time of the thread that runs the
+import, which a loaded machine does not inflate as it does wall time. Each
+entry records its source key, parent key, line number and SHA-256. The same
+bytes from the same file return the chat that holds them
 (`applied: false`), and the preview shows the folder that chat runs in, with a
 notice when another folder was asked for, since an existing chat keeps its
 folder; a grown or changed session creates a new chat whose notices name the earlier one

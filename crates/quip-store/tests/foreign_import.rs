@@ -824,19 +824,25 @@ fn reseal(text: &str) -> String {
 
 /// The import transaction at its maximum, [`quip_store::MAX_FOREIGN_NODES`]
 /// nodes, must commit in under 2 s: an import holds the journal, and every
-/// chat waits for it. An optimized build checks that target:
-/// `cargo test --release -p quip-store --test foreign_import a_maximum`.
+/// chat waits for it. An optimized build checks that target in wall time,
+/// which is how long the journal is held, including the commit's wait for
+/// the disk: `cargo test --release -p quip-store --test foreign_import
+/// a_maximum`, run by hand on an otherwise idle machine. It has little room
+/// to spare: at load averages of 19 to 30 on an Apple M5 Max, the optimized
+/// import used 1.24 to 1.99 s of CPU time, and its wall time reached 8.4 s.
+///
 /// Unoptimized builds, which CI runs, commit a tenth of the maximum and
 /// must stay within the same rate allowing for an unoptimized SQLite
-/// ([`DEBUG_SLOWDOWN`]), so a slower transaction fails there too.
-///
-/// The limit applies to the CPU time of the thread that runs the import,
-/// which does all of its work. Wall time also counts waiting for a core and
-/// for the disk, which grows with the machine's load rather than with the
+/// ([`DEBUG_SLOWDOWN`]), so a slower transaction fails there too. That limit
+/// applies to the CPU time of the thread that runs the import, which does
+/// all of its work. Wall time also counts waiting for a core and for the
+/// disk, which grows with the machine's load rather than with the
 /// transaction: at a load average near 50, the same unoptimized import took
-/// from 0.6 to 3 s while its CPU time stayed between 0.51 and 0.55 s. The
-/// best of three runs counts, since a thread that runs on a slower core uses
-/// more CPU time for the same work.
+/// from 0.6 to 3 s while its CPU time stayed between 0.51 and 0.55 s.
+///
+/// Either way the best of three runs counts, since a moment of load
+/// lengthens the wall time and a slower core uses more CPU time for the
+/// same work.
 #[test]
 fn a_maximum_import_commits_in_one_short_transaction() {
     const DEBUG_SLOWDOWN: u32 = 8;
@@ -868,14 +874,15 @@ fn a_maximum_import_commits_in_one_short_transaction() {
         let elapsed = started.elapsed();
         eprintln!("committed {count} imported nodes in {work:?} of CPU time, {elapsed:?} in all");
         assert_eq!(outcome.revision.entry_count, count as u64);
-        best = best.min(work);
+        best = best.min(if optimized { elapsed } else { work });
         if best < limit {
             break;
         }
     }
+    let clock = if optimized { "" } else { " of CPU time" };
     assert!(
         best < limit,
-        "the import transaction took {best:?} of CPU time, over {limit:?}"
+        "the import transaction took {best:?}{clock}, over {limit:?}"
     );
 }
 
