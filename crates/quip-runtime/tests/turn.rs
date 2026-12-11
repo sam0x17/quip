@@ -658,6 +658,53 @@ async fn a_new_chat_is_created_with_the_tool_flags() {
     );
 }
 
+/// A new chat the process opens first gets the flags' name in the command
+/// that creates it, so no rename follows; a later new chat gets none.
+#[tokio::test]
+async fn a_new_first_chat_is_created_with_the_flags_name() {
+    let here = tempfile::tempdir().unwrap();
+    let setup = PreparedSetup {
+        name: Some("Refactor auth".into()),
+        ..PreparedSetup::default()
+    };
+    for (first, expected) in [(true, "Refactor auth"), (false, "")] {
+        let mut created = session(here.path(), 1);
+        created.name = expected.into();
+        let replies = vec![Ok(ServerResult::Command(Box::new(CommandOutcome {
+            command_id: CommandId::new(),
+            first_event: 1,
+            last_event: 1,
+            result: CommandResult::Session(created.clone()),
+        })))];
+        let seen = scripted(replies, async |client| {
+            let paths = RuntimePaths::new(here.path(), here.path().join("config")).unwrap();
+            let chosen = turn::select_session(
+                client,
+                &paths,
+                SessionSelection::New {
+                    cwd: here.path().to_owned(),
+                    ephemeral: true,
+                },
+                &setup,
+                first,
+                &mut Vec::new(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(chosen, selected(created.clone(), true));
+        })
+        .await;
+        let [ClientAction::OpenEphemeral { request, .. }] = &seen[..] else {
+            panic!("expected only the creation, got {seen:?}");
+        };
+        assert!(
+            matches!(&request.command, Command::CreateSession { name, .. } if name == expected),
+            "{:?}",
+            request.command
+        );
+    }
+}
+
 /// An existing chat opened without tool flags keeps its saved selection,
 /// and the selection comes back as a warning for the client to show.
 #[tokio::test]

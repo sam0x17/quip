@@ -112,3 +112,35 @@ fn a_flag_quip_does_not_implement_says_so_and_exits_1() {
         fixture.refused(arguments, stderr);
     }
 }
+
+/// An empty name, or one the journal cannot store, stops before the daemon
+/// is asked, wherever the flag stands.
+#[test]
+fn a_name_that_cannot_be_used_exits_1() {
+    let fixture = Fixture::new();
+    let long = "x".repeat(1025);
+    for (arguments, stderr) in [
+        (
+            &["--name", "  ", "hello"][..],
+            "Error: --name requires a non-empty value\n",
+        ),
+        (
+            &["-p", "-n", "", "hello"],
+            "Error: --name requires a non-empty value\n",
+        ),
+        (
+            &["continue", "--name", "a\nb"],
+            "Error: --name must be one line of at most 1024 bytes\n",
+        ),
+        (
+            &["resume", "-n", &long],
+            "Error: --name must be one line of at most 1024 bytes\n",
+        ),
+        (
+            &["-n", "", "--help"],
+            "Error: --name requires a non-empty value\n",
+        ),
+    ] {
+        fixture.refused(arguments, stderr);
+    }
+}

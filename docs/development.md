@@ -3487,6 +3487,17 @@ give a daemon, after any capacity receipt, without resolving a credential. If
 the daemon refuses the request, a warning says so and the settings' models are
 listed instead.
 
+`--name NAME` (or `-n NAME`) names the chat the command line opens. A new
+chat gets the name in the command that creates it. A chat that `--session`,
+`--continue`, `resume` or the startup picker opens is renamed before its turn
+starts or the terminal shows it. The name is trimmed, and the last `--name`
+wins, including after `resume` or `continue`. Only that first chat gets it:
+chats the terminal opens later with `/new`, `/resume`, `/fork` or `/clone`
+keep their own names. An empty name prints `Error: --name requires a
+non-empty value`, and a name with a line break or another control character,
+or longer than 1,024 bytes, prints `Error: --name must be one line of at most
+1024 bytes`. Both exit 1 before the daemon is asked.
+
 The reference CLI's resource, prompt and trust flags that Quip does not
 implement yet are refused with a reason rather than as unknown options, so a
 command line copied from it stops before anything runs. `-e` or

@@ -1,0 +1,147 @@
+//! `--name` and the other session flags in print mode, against a scripted
+//! daemon: a new chat gets its name in the command that creates it, and an
+//! existing chat is renamed before its turn.
+
+use super::*;
+
+/// Completes the turn with the answer `done`.
+fn complete_turn(fixture: &Fixture, mut stream: BufReader<UnixStream>) {
+    fixture.branch(&mut stream);
+    let (mut stream, run, request) = fixture.turn(stream, Message::text(Role::User, "test input"));
+    let ClientAction::StartTurn(command) = &request.action else {
+        unreachable!()
+    };
+    reply(&mut stream, &request, receipt(command.id, &run));
+    let request = read(&mut stream);
+    assert_events(&request);
+    reply(
+        &mut stream,
+        &request,
+        ServerResult::Events(vec![
+            node(
+                &run,
+                12,
+                NodePayload::Message(Message::text(Role::Assistant, "done")),
+            ),
+            ended(&run, 13, RunState::Completed),
+        ]),
+    );
+}
+
+/// Answers the command that creates a chat with the fixture's chat and
+/// returns the command.
+fn answer_creation(fixture: &Fixture, stream: &mut BufReader<UnixStream>) -> CommandRequest {
+    let request = read(stream);
+    let (ClientAction::Execute(create)
+    | ClientAction::OpenEphemeral {
+        request: create, ..
+    }) = &request.action
+    else {
+        panic!("expected the chat creation, got {:?}", request.action);
+    };
+    reply(
+        stream,
+        &request,
+        ServerResult::Command(Box::new(CommandOutcome {
+            command_id: create.id,
+            first_event: 1,
+            last_event: 1,
+            result: CommandResult::Session(fixture.session.clone()),
+        })),
+    );
+    (**create).clone()
+}
+
+/// A new chat is created with the trimmed name, in the command that
+/// creates it, so no rename follows.
+#[test]
+fn a_new_chat_is_created_with_its_name() {
+    let fixture = Fixture::new();
+    let mut command = fixture.base_command();
+    command
+        .current_dir("/tmp")
+        .args(["-p", "-n", "  Refactor auth  ", "test input"]);
+    let server = std::thread::spawn(move || {
+        let mut stream = accept(&fixture.listener);
+        let create = answer_creation(&fixture, &mut stream);
+        let Command::CreateSession { name, tools, .. } = &create.command else {
+            panic!("expected the chat creation, got {:?}", create.command);
+        };
+        assert_eq!(name, "Refactor auth");
+        assert_eq!(*tools, None);
+        complete_turn(&fixture, stream);
+    });
+    let output = command.output().unwrap();
+    server.join().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"done\n");
+    assert!(output.stderr.is_empty(), "{output:?}");
+}
+
+/// A chat `--session` opens is renamed before its turn, after its tool
+/// selection is read, against the revision it has, with the last name the
+/// command line gives.
+#[test]
+fn an_existing_chat_is_renamed_before_its_turn() {
+    let fixture = Fixture::new();
+    let mut command = fixture.base_command();
+    command.args([
+        "--print",
+        "-n",
+        "first",
+        "--session",
+        &fixture.session.id.to_string(),
+        "--name",
+        "Renamed",
+        "test input",
+    ]);
+    let server = std::thread::spawn(move || {
+        let mut stream = accept(&fixture.listener);
+        fixture.bind(&mut stream);
+        fixture.tools(&mut stream);
+        let request = read(&mut stream);
+        assert!(matches!(
+            request.action,
+            ClientAction::GetSession { session_id } if session_id == fixture.session.id
+        ));
+        reply(
+            &mut stream,
+            &request,
+            ServerResult::Session(fixture.session.clone()),
+        );
+        let request = read(&mut stream);
+        let ClientAction::Execute(rename) = &request.action else {
+            panic!("expected the rename, got {:?}", request.action);
+        };
+        let Command::RenameSession {
+            session_id,
+            expected_revision,
+            name,
+        } = &rename.command
+        else {
+            panic!("expected the rename, got {:?}", rename.command);
+        };
+        assert_eq!(*session_id, fixture.session.id);
+        assert_eq!(*expected_revision, fixture.session.metadata_revision);
+        assert_eq!(name, "Renamed");
+        let mut renamed = fixture.session.clone();
+        renamed.name = name.clone();
+        renamed.metadata_revision += 1;
+        reply(
+            &mut stream,
+            &request,
+            ServerResult::Command(Box::new(CommandOutcome {
+                command_id: rename.id,
+                first_event: 1,
+                last_event: 1,
+                result: CommandResult::Session(renamed),
+            })),
+        );
+        complete_turn(&fixture, stream);
+    });
+    let output = command.output().unwrap();
+    server.join().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"done\n");
+    assert!(output.stderr.is_empty(), "{output:?}");
+}

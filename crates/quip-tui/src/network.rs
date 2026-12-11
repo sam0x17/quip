@@ -998,9 +998,10 @@ impl Worker {
                 let ephemeral = self.ephemeral_launch || self.private_scope.is_some();
                 // A chat made before the launch flags applied, the launch chat,
                 // is created with their tool selection, so it never runs
-                // without it.
+                // without it, and with their name.
                 let creation = SessionCreation {
                     tools: self.chat_flags.creation_tools(),
+                    name: self.chat_flags.creation_name(),
                     ..SessionCreation::default()
                 };
                 let action = EnvironmentStore::create_session_with(

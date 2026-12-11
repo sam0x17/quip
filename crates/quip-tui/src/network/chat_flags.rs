@@ -149,6 +149,15 @@ impl ChatFlags {
         self.setup.tools.clone()
     }
 
+    /// The name a chat this client creates gets in the command that creates
+    /// it: the flags' name for the launch chat, and none for a later one.
+    pub(super) fn creation_name(&self) -> String {
+        match self.target {
+            Some(Target::Launch) => self.setup.name.clone().unwrap_or_default(),
+            _ => String::new(),
+        }
+    }
+
     /// The user chose to open the chat `id`: `/resume`, a picker choice, or
     /// the chat `/fork`, `/clone` or `/import` made. A choice in the startup
     /// picker is the launch chat.
@@ -277,9 +286,15 @@ impl Worker {
             &mut warnings,
         );
         let applied = match within(deadline, tools).await {
+            // A launch chat this client created has the name already.
             Ok(()) => within(
                 deadline,
-                chat_setup::apply_model_and_name(client, session_id, setup, application.launch),
+                chat_setup::apply_model_and_name(
+                    client,
+                    session_id,
+                    setup,
+                    application.launch && application.origin == ChatOrigin::Existing,
+                ),
             )
             .await
             .map_err(FlagsFailure::Later),

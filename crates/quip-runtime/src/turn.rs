@@ -62,7 +62,8 @@ pub struct SelectedSession {
 /// client shows it with the error.
 ///
 /// `first` marks the chat the process opened first, which alone gets the
-/// flags' name, as in [`chat_setup::apply`]. Print mode opens one chat, its
+/// flags' name, as in [`chat_setup::apply`]: a new chat in the command that
+/// creates it, an existing one by a rename. Print mode opens one chat, its
 /// first; a client that later switches to another chat passes `false`, so
 /// the chat it switches to keeps its own name.
 ///
@@ -92,7 +93,7 @@ pub async fn select_session(
         SessionSelection::New { .. } => ChatOrigin::Created,
         SessionSelection::Existing(_) | SessionSelection::Continue { .. } => ChatOrigin::Existing,
     };
-    let (mut session, ephemeral) = find_session(client, paths, selection, setup).await?;
+    let (mut session, ephemeral) = find_session(client, paths, selection, setup, first).await?;
     if !ephemeral {
         match directory(&session) {
             Directory::Stored {
@@ -110,9 +111,11 @@ pub async fn select_session(
             }
         }
     }
+    // A chat this call created has the name already.
+    let rename = first && origin == ChatOrigin::Existing;
     tokio::time::timeout(
         REQUEST_TIMEOUT,
-        chat_setup::apply(client, session.id, setup, first, origin, warnings),
+        chat_setup::apply(client, session.id, setup, rename, origin, warnings),
     )
     .await
     .map_err(|_| {
@@ -121,16 +124,21 @@ pub async fn select_session(
     Ok(SelectedSession { session, ephemeral })
 }
 
+/// Finds or creates the selected chat. A new chat is created with the
+/// flags' tool selection, and with their name when it is the process's
+/// first chat.
 async fn find_session(
     client: &mut Client,
     paths: &RuntimePaths,
     selection: SessionSelection,
     setup: &PreparedSetup,
+    first: bool,
 ) -> Result<(Session, bool)> {
     match selection {
         SessionSelection::New { cwd, ephemeral } => {
             let creation = SessionCreation {
                 tools: setup.tools.clone(),
+                name: setup.name.clone().filter(|_| first).unwrap_or_default(),
                 ..SessionCreation::default()
             };
             let action =

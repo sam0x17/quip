@@ -254,6 +254,65 @@ async fn a_new_chat_is_created_with_the_tool_flags_and_gets_the_model_flags() {
     .unwrap();
 }
 
+/// The name the chat the client created was given in the command that
+/// created it.
+fn created_name(seen: &[ClientAction]) -> String {
+    seen.iter()
+        .find_map(|action| match action {
+            ClientAction::Execute(command) => match &command.command {
+                Command::CreateSession { name, .. } => Some(name.clone()),
+                _ => None,
+            },
+            _ => None,
+        })
+        .expect("a chat was created")
+}
+
+/// The launch chat the client creates gets the name in the command that
+/// creates it, so no rename follows, and a chat `/new` creates after it gets
+/// none.
+#[tokio::test]
+async fn the_launch_chat_is_created_with_the_name_and_a_later_new_chat_without_it() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let (directory, paths, listener) = fixture();
+        let daemon = SharedDaemon::default();
+        let mut seen = serve_directory(listener, daemon.clone());
+        let mut worker = worker(paths);
+        let (updates, mut rx) = mpsc::channel(256);
+        worker.updates = updates;
+        worker.chat_flags =
+            chat_flags::ChatFlags::launch(flags(None, Some("launch name")), Vec::new());
+        let cwd = directory.path().to_owned();
+        worker
+            .handle(Action::New {
+                cwd: cwd.clone(),
+                prompt: None,
+            })
+            .await
+            .unwrap();
+        worker.chat_flags.launch_step_done(false);
+        let actions = drain_seen(&mut seen);
+        let launch = made(&actions);
+        assert!(warnings_after(&drain(&mut rx), launch).is_empty());
+        assert_eq!(created_name(&actions), "launch name");
+        assert_eq!(flag_requests(&actions, launch), [model_write()]);
+        assert!(daemon.lock().unwrap().renames.is_empty());
+
+        worker
+            .handle(Action::New { cwd, prompt: None })
+            .await
+            .unwrap();
+        let actions = drain_seen(&mut seen);
+        let later = made(&actions);
+        assert!(warnings_after(&drain(&mut rx), later).is_empty());
+        assert_eq!(created_name(&actions), "");
+        assert_eq!(flag_requests(&actions, later), [model_write()]);
+        assert!(daemon.lock().unwrap().renames.is_empty());
+    })
+    .await
+    .unwrap();
+}
+
 /// `/clone` and `/fork` copy the source chat's own selection, which the
 /// tool flags then replace, with the warning that names it.
 #[tokio::test]

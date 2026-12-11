@@ -1216,6 +1216,9 @@ mod model_flags;
 #[path = "print/tool_flags.rs"]
 mod tool_flags;
 
+#[path = "print/session_flags.rs"]
+mod session_flags;
+
 #[path = "support/pty.rs"]
 mod pty;
 

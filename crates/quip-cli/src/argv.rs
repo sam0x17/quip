@@ -189,18 +189,6 @@ mod tests {
         run(crate::Arguments::command(), argv)
     }
 
-    /// Quip's command with the `--name` flag a later batch adds, so a short
-    /// flag with a value can be exercised before it exists.
-    fn with_name_flag() -> Command {
-        crate::Arguments::command().arg(
-            Arg::new("name")
-                .long("name")
-                .short('n')
-                .allow_hyphen_values(true)
-                .action(ArgAction::Set),
-        )
-    }
-
     #[test]
     fn rewrites_the_chat_arguments_and_leaves_the_rest() {
         let table: &[(&[&str], &[&str])] = &[
@@ -307,7 +295,7 @@ mod tests {
             ),
         ];
         for (argv, expected) in table {
-            assert_eq!(run(with_name_flag(), argv), *expected, "{argv:?}");
+            assert_eq!(quip(argv), *expected, "{argv:?}");
         }
     }
 
@@ -376,5 +364,9 @@ mod tests {
             ]
         );
         assert_eq!(resumed.setup().0.tools.unwrap().exclude, ["b"]);
+        let named = parse(&["-n", "-nt", "-nt", "resume", "--name", "-na"]);
+        assert!(named.chat.no_tools);
+        assert_eq!(named.chat.name.as_deref(), Some("-nt"));
+        assert_eq!(named.chat_flags().name.as_deref(), Some("-na"));
     }
 }

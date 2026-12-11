@@ -104,7 +104,19 @@ struct ChatArgs {
     /// Disable MCP servers and their tools
     #[arg(long = "no-mcp", overrides_with = "no_mcp")]
     no_mcp: bool,
+    /// Set session display name
+    #[arg(
+        short = 'n',
+        long,
+        value_name = "NAME",
+        allow_hyphen_values = true,
+        overrides_with = "name"
+    )]
+    name: Option<String>,
 }
+
+/// The longest chat name the journal stores, in bytes.
+const MAX_NAME_BYTES: usize = 1024;
 
 /// The chat flags. Clap parses them as [`ChatArgs`] declares them, and the
 /// flags whose every occurrence counts are kept in command-line order.
@@ -118,6 +130,8 @@ pub struct ChatFlags {
     pub no_tools: bool,
     pub no_builtin_tools: bool,
     pub no_mcp: bool,
+    /// `--name` or `-n`, as given.
+    pub name: Option<String>,
     /// Every `--thinking`, `--tools` (or `-t`) and `--exclude-tools`, with
     /// its value, in command-line order.
     pub ordered: Vec<OrderedFlag>,
@@ -295,6 +309,7 @@ impl FromArgMatches for ChatFlags {
             no_tools: args.no_tools,
             no_builtin_tools: args.no_builtin_tools,
             no_mcp: args.no_mcp,
+            name: args.name,
             ordered: ordered.into_iter().map(|(_, flag)| flag).collect(),
         })
     }
@@ -380,6 +395,7 @@ impl ChatFlags {
             no_tools: self.no_tools || later.no_tools,
             no_builtin_tools: self.no_builtin_tools || later.no_builtin_tools,
             no_mcp: self.no_mcp || later.no_mcp,
+            name: later.name.or(self.name),
             ordered: self.ordered.into_iter().chain(later.ordered).collect(),
         }
     }
@@ -390,7 +406,8 @@ impl ChatFlags {
     /// that names its flag as typed; a flag Quip does not implement is an
     /// error that says why. The last valid level and list win. Any tool flag
     /// asks for a whole selection, which replaces the one a chat saved; none
-    /// leaves it.
+    /// leaves it. The name is trimmed, and an empty one, or one the journal
+    /// cannot store, is an error after the others.
     pub fn setup(&self) -> (ChatSetup, Vec<Diagnostic>) {
         let mut diagnostics = Vec::new();
         let mut thinking = None;
@@ -454,6 +471,17 @@ impl ChatFlags {
                 None
             })
         };
+        let name = self.name.as_deref().map(str::trim).and_then(|name| {
+            let problem = if name.is_empty() {
+                "--name requires a non-empty value"
+            } else if name.len() > MAX_NAME_BYTES || name.chars().any(char::is_control) {
+                "--name must be one line of at most 1024 bytes"
+            } else {
+                return Some(name.to_owned());
+            };
+            diagnostics.push(Diagnostic::error(problem));
+            None
+        });
         let setup = ChatSetup {
             models: ModelRequest {
                 provider: self.provider.clone(),
@@ -461,7 +489,7 @@ impl ChatFlags {
                 thinking,
                 scope: self.models.as_deref().map(parse_scope),
             },
-            name: None,
+            name,
             tools,
         };
         (setup, diagnostics)
@@ -789,6 +817,83 @@ mod tests {
                 exclude: strings(&["a"]),
                 ..ToolFlags::default()
             })
+        );
+    }
+
+    #[test]
+    fn the_name_is_trimmed_and_the_last_one_wins() {
+        let name = |argv: &[&str]| {
+            let (setup, diagnostics) = parse(argv).setup();
+            assert!(diagnostics.is_empty(), "{argv:?}: {diagnostics:?}");
+            setup.name
+        };
+        assert_eq!(name(&[]), None);
+        assert_eq!(
+            name(&["-n", " Refactor auth "]).as_deref(),
+            Some("Refactor auth")
+        );
+        assert_eq!(name(&["--name", "a", "-n", "b"]).as_deref(), Some("b"));
+        assert_eq!(name(&["--name=c"]).as_deref(), Some("c"));
+        // The value is the next argument, whatever it is.
+        assert_eq!(name(&["-n", "-nt"]).as_deref(), Some("-nt"));
+        assert_eq!(name(&["--name", "--print"]).as_deref(), Some("--print"));
+        // Inner spaces stay, and so does the longest name the journal keeps.
+        let longest = "é".repeat(MAX_NAME_BYTES / 2);
+        assert_eq!(name(&["-n", &longest]), Some(longest.clone()));
+        // A subcommand's name wins over the top-level one.
+        let merged = parse(&["-n", "top"]).then(parse(&["--model", "m"]));
+        assert_eq!(merged.setup().0.name.as_deref(), Some("top"));
+        let merged = parse(&["-n", "top"]).then(parse(&["-n", "later"]));
+        assert_eq!(merged.setup().0.name.as_deref(), Some("later"));
+        assert!(!parse(&["-n", "x"]).is_empty());
+    }
+
+    #[test]
+    fn an_empty_multi_line_or_too_long_name_is_an_error() {
+        let long = "x".repeat(MAX_NAME_BYTES + 1);
+        for (argv, error) in [
+            (
+                &["--name", ""][..],
+                "Error: --name requires a non-empty value",
+            ),
+            (&["-n", " \t "], "Error: --name requires a non-empty value"),
+            // Only the last name counts.
+            (
+                &["-n", "ok", "-n", ""],
+                "Error: --name requires a non-empty value",
+            ),
+            (
+                &["-n", "two\nlines"],
+                "Error: --name must be one line of at most 1024 bytes",
+            ),
+            (
+                &["-n", "bell\u{7}"],
+                "Error: --name must be one line of at most 1024 bytes",
+            ),
+            (
+                &["-n", &long],
+                "Error: --name must be one line of at most 1024 bytes",
+            ),
+        ] {
+            let (setup, diagnostics) = parse(argv).setup();
+            assert_eq!(setup.name, None, "{argv:?}");
+            assert_eq!(
+                diagnostics
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>(),
+                [error],
+                "{argv:?}"
+            );
+        }
+        assert!(messages(&["-n", "", "-n", "fine"]).is_empty());
+        // The name's error follows the flags' own.
+        assert_eq!(
+            messages(&["-n", "", "--thinking", "bogus"]),
+            [
+                "Warning: Invalid thinking level \"bogus\". Valid values: off, minimal, low, medium, high, xhigh, max",
+                "Error: --name requires a non-empty value",
+            ]
         );
     }
 
