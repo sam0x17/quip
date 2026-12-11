@@ -238,7 +238,7 @@ pub(crate) async fn run(
                     }
                     app.update(update);
                     app.apply_requested_chat_model(&actions);
-                    app.send_trust_reads(&actions);
+                    app.trust_after_update(&actions);
                     app.send_mcp_reconnects(&actions);
                     app.poll_prefetch();
                     app.sync_patches(&actions);
@@ -1132,7 +1132,6 @@ impl App {
                 self.show_startup_error();
                 self.switching = false;
                 self.directory_attached();
-                self.trust_attached();
             }
             Update::History {
                 branch,
@@ -1259,7 +1258,6 @@ impl App {
             }
             Update::Run(run) => {
                 self.observe_retry_end(run.as_ref());
-                self.trust_run(run.as_ref());
                 self.permissions_after_run(run.as_ref());
                 if run
                     .as_ref()

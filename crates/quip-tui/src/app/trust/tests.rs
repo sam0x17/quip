@@ -576,7 +576,7 @@ fn trust_says_why_it_has_no_dialog() {
 }
 
 #[test]
-fn trust_never_answers_behind_the_picker_after_its_chat_is_deleted_elsewhere() {
+fn trust_closes_with_a_chat_deleted_elsewhere_and_never_answers_behind_the_picker() {
     let (tx, mut rx) = mpsc::channel(8);
     let row = |session: &quip_types::Session| crate::network::PickerRow {
         ephemeral: false,
@@ -589,22 +589,28 @@ fn trust_never_answers_behind_the_picker_after_its_chat_is_deleted_elsewhere() {
         coordination: Default::default(),
     };
 
-    // Another client deletes the chat while `/trust` is open: the picker
-    // takes the keys, and Enter attaches the chat it selects.
+    // Another client deletes the chat while `/trust` is open: the dialog
+    // closes with the chat, and the picker takes the keys, so Enter
+    // attaches the chat it selects.
     let mut app = attached();
     // The picker lists the chats of the folder the client started in.
     app.launch_cwd = "/project with spaces".into();
+    app.trust_after_update(&tx);
     let session = app.session.clone().unwrap();
     let other = attached().session.unwrap();
     app.update(Update::TrustDialog {
         view: Box::new(view(session.id)),
         status: None,
     });
+    app.trust_after_update(&tx);
     assert!(app.trust_open());
     let mut archived = session.clone();
     archived.archived = true;
     app.update(Update::Session(archived));
+    app.trust_after_update(&tx);
+    assert!(app.trust.dialog.is_none());
     app.update(Update::Picker(vec![row(&other)]));
+    app.trust_after_update(&tx);
     assert!(!app.trust_open());
     assert_eq!(app.status, "This chat was deleted in another client.");
     press(&mut app, KeyCode::Enter, &tx);
@@ -635,6 +641,62 @@ fn trust_never_answers_behind_the_picker_after_its_chat_is_deleted_elsewhere() {
     press(&mut app, KeyCode::Enter, &tx);
     assert!(matches!(rx.try_recv(), Ok(Action::Attach(id)) if id == other.id));
     assert!(rx.try_recv().is_err());
+}
+
+/// `app`'s chat, or another, shown again as the worker shows it.
+fn show(app: &mut App, other: &App) {
+    let session = other.session.clone().unwrap();
+    let branch = other.branch.clone().unwrap();
+    app.update(Update::Attached {
+        ephemeral: false,
+        session: Box::new(session),
+        branch,
+        nodes: Vec::new(),
+        run: None,
+        summaries: Vec::new(),
+        names: Default::default(),
+    });
+}
+
+#[test]
+fn another_chat_shown_closes_trust_and_forgets_the_last_chats_lines() {
+    let (tx, mut rx) = mpsc::channel(8);
+    let mut app = attached();
+    app.trust_after_update(&tx);
+    let id = app.session.as_ref().unwrap().id;
+    let mut saved = changed_view(id);
+    saved.prompt = None;
+    app.update(Update::Trust {
+        view: Box::new(saved.clone()),
+        read: Read::Saved,
+    });
+    app.trust_after_update(&tx);
+    app.update(Update::TrustDialog {
+        view: Box::new(saved),
+        status: None,
+    });
+    app.trust_after_update(&tx);
+    assert!(app.trust_open());
+    assert!(!app.trust_lines().is_empty());
+
+    // The same chat shown again, as after a branch summary: `/trust` stays
+    // on the folder it read.
+    let same = App {
+        session: app.session.clone(),
+        branch: app.branch.clone(),
+        ..App::default()
+    };
+    show(&mut app, &same);
+    app.trust_after_update(&tx);
+    assert!(app.trust_open());
+
+    // Another chat: `/trust` closes, and its lines are the other chat's.
+    show(&mut app, &attached());
+    app.trust_after_update(&tx);
+    assert!(!app.trust_open());
+    assert!(app.trust_lines().is_empty());
+    press(&mut app, KeyCode::Enter, &tx);
+    assert!(!matches!(rx.try_recv(), Ok(Action::TrustChoice(_))));
 }
 
 /// The transcript's rows, after the startup header.
@@ -715,6 +777,9 @@ fn a_shown_chat_warns_once_about_resources_that_do_not_start() {
 
     // A chat with content gets a blank row before the line.
     let mut app = attached();
+    let (tx, mut rx) = mpsc::channel(8);
+    // As the client does after each update.
+    app.trust_after_update(&tx);
     let id = app.session.as_ref().unwrap().id;
     app.transcript.add_notice("Earlier output".into(), true);
     let mut trusted = changed_view(id);
@@ -758,15 +823,13 @@ fn a_shown_chat_warns_once_about_resources_that_do_not_start() {
 
     // A run that ends reads the folder again; the line is added once for
     // each set of resources.
-    let (tx, mut rx) = mpsc::channel(8);
-    let run = |app: &mut App, tx: &mpsc::Sender<Action>| {
-        let mut running: Run = running(app);
-        app.update(Update::Run(Some(running.clone())));
-        running.state = RunState::Completed;
-        app.update(Update::Run(Some(running)));
-        app.send_trust_reads(tx);
-    };
-    run(&mut app, &tx);
+    let mut running: Run = running(&app);
+    app.update(Update::Run(Some(running.clone())));
+    app.trust_after_update(&tx);
+    assert!(rx.try_recv().is_err());
+    running.state = RunState::Completed;
+    app.update(Update::Run(Some(running)));
+    app.trust_after_update(&tx);
     assert!(matches!(
         rx.try_recv(),
         Ok(Action::ReadTrust { session_id, read: Read::RunEnded }) if session_id == id
@@ -810,7 +873,7 @@ fn a_shown_chat_warns_once_about_resources_that_do_not_start() {
     });
     assert_eq!(count(&mut app), 2);
     // No run, no read.
-    app.send_trust_reads(&tx);
+    app.trust_after_update(&tx);
     assert!(rx.try_recv().is_err());
 }
 

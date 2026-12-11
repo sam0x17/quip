@@ -63,6 +63,9 @@ pub(super) struct Trust {
     /// A read the worker owes the attached chat: after a run ended, or
     /// after `/reload`.
     due: Option<(SessionId, Read)>,
+    /// The chat shown after the last update, and whether its run was
+    /// active then.
+    seen: Option<(SessionId, bool)>,
 }
 
 enum Dialog {
@@ -590,28 +593,35 @@ impl App {
         self.trust.view = Some(view);
     }
 
-    /// A chat was shown: its trust is read again with it.
-    pub(super) fn trust_attached(&mut self) {
-        self.trust.view = None;
-        self.trust.warned = None;
-        self.trust.due = None;
-        if matches!(self.trust.dialog, Some(Dialog::Manage(_))) {
-            self.trust.dialog = None;
+    /// Follows the chat shown and its run after each update, then asks for
+    /// the reads the chat is owed. Another chat shown starts with nothing
+    /// read and no `/trust` of the chat before, and a run of the chat shown
+    /// that ended may have changed the folder, which is read again.
+    pub(super) fn trust_after_update(&mut self, actions: &mpsc::Sender<Action>) {
+        let active = self
+            .run
+            .as_ref()
+            .is_some_and(|run| matches!(run.state, RunState::Running | RunState::Waiting));
+        let now = self.session.as_ref().map(|session| (session.id, active));
+        match (self.trust.seen, now) {
+            (Some((before, was_active)), Some((id, _))) if before == id => {
+                if was_active && !active {
+                    self.trust.due = Some((id, Read::RunEnded));
+                }
+            }
+            (_, now) => {
+                self.trust.view = None;
+                self.trust.warned = None;
+                let shown = now.map(|(id, _)| id);
+                if matches!(&self.trust.dialog, Some(Dialog::Manage(manage))
+                    if Some(manage.view.session_id) != shown)
+                {
+                    self.trust.dialog = None;
+                }
+            }
         }
-    }
-
-    /// Notes a run of the attached chat that ended, whose tools may have
-    /// changed the folder.
-    pub(super) fn trust_run(&mut self, run: Option<&quip_types::Run>) {
-        let active = |run: Option<&quip_types::Run>| {
-            run.is_some_and(|run| matches!(run.state, RunState::Running | RunState::Waiting))
-        };
-        if active(self.run.as_ref())
-            && !active(run)
-            && let Some(session) = &self.session
-        {
-            self.trust.due = Some((session.id, Read::RunEnded));
-        }
+        self.trust.seen = now;
+        self.send_trust_reads(actions);
     }
 
     /// After a reload the folder may hold resources waiting for review.
