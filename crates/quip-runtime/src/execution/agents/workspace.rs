@@ -1,6 +1,10 @@
 //! Workspace operations authorized by a coordinated agent or a local user.
 
-use crate::{journal::JournalHandle, now_ms, settings::filesystem::Directory};
+use crate::{
+    journal::JournalHandle,
+    now_ms,
+    settings::filesystem::{Directory, Lock},
+};
 use quip_store::{CommandDisposition, StoreError};
 use quip_tools::{
     ToolError, ToolResult,
@@ -17,7 +21,6 @@ use quip_types::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    fs::File,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -78,14 +81,9 @@ struct Receipt {
     directory: Arc<Directory>,
     filename: String,
     fingerprint: String,
-    lock: File,
-}
-
-impl Drop for Receipt {
-    fn drop(&mut self) {
-        // A child forked before this operation finished can still hold the fd.
-        let _ = fs2::FileExt::unlock(&self.lock);
-    }
+    // Unlocked when the receipt drops, even while a child forked before
+    // this operation finished still holds the descriptor.
+    _lock: Lock,
 }
 
 impl Workspaces {
@@ -379,7 +377,7 @@ impl Receipt {
             directory: Arc::new(directory),
             filename: format!("{}.json", operation.id),
             fingerprint,
-            lock,
+            _lock: lock,
         })
     }
 
@@ -614,7 +612,7 @@ mod tests {
         let receipt = Receipt::open(root.path(), operation, &"different arguments").unwrap();
         assert!(matches!(receipt.read(), Err(ToolError::Invalid(_))));
         // A concurrently spawned child can retain this descriptor until exec.
-        let inherited = receipt.lock.try_clone().unwrap();
+        let inherited = receipt._lock.file().try_clone().unwrap();
         assert!(Receipt::open(root.path(), operation, &"create one checkout").is_err());
         drop(receipt);
         let receipt = Receipt::open(root.path(), operation, &"create one checkout").unwrap();
