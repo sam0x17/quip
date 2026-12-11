@@ -74,7 +74,7 @@ packages the crate; CI refuses any other dependency on one.
 ## Before a release
 
 1. The owner has approved this version.
-2. The Checks workflow passed on all four jobs for the `main` commit being
+2. The Checks workflow passed on every job for the `main` commit being
    released:
 
    ```sh
@@ -115,13 +115,20 @@ packages the crate; CI refuses any other dependency on one.
    ```sh
    python3 scripts/rehearse-packages.py
    RUSTUP_TOOLCHAIN=1.89.0 python3 scripts/rehearse-packages.py
-   cargo publish --workspace --dry-run --locked
+   dry_run="$(mktemp -d)"
+   CARGO_TARGET_DIR="$dry_run" cargo publish --workspace --dry-run --locked
+   rm -rf "$dry_run"
    ```
 
    The rehearsal packages every published crate, runs each package's tests from
    its archive and installs `quip-cli` from a temporary local registry. The dry
    run packages each crate, builds its library and binaries (not its tests)
-   against the packages before it, and stops short of uploading. Fix any
+   against the packages before it, and stops short of uploading. It needs a
+   new, empty target directory: Cargo unpacks the packages it builds against
+   under `~/.cargo/registry/src`, in a directory named by a hash of the target
+   directory's path, and reuses whatever an earlier dry run from the same path
+   left there. In a reused target directory the dry run can build those older
+   sources and fail, or pass, on them. Fix any
    warning, such as a yanked dependency in `Cargo.lock`, before going on. The
    exception is Cargo's "ignoring test ... is not included in the published
    package" for each test that a crate's `include` list leaves out.
