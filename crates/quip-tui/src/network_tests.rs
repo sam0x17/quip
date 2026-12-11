@@ -2090,6 +2090,68 @@ async fn a_read_never_replaces_the_inventory_of_a_reload_that_overtook_it() {
 }
 
 #[tokio::test]
+async fn an_ephemeral_reload_names_the_30_second_wait_only_when_the_reply_took_it() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let (_directory, paths, listener) = fixture();
+        let (session, _) = session();
+        let id = session.id;
+        // Binding the reopened connection takes past its two seconds.
+        let (server, _requests) = serve_answers(
+            listener,
+            &session,
+            &ResourceInventory::default(),
+            Answers {
+                ephemeral: true,
+                bind_delay: Duration::from_secs(3600),
+                ..Answers::default()
+            },
+        );
+        let (mut worker, mut rx) = resource_worker(paths, &session);
+        worker.private_scope = Some(id);
+        worker.handle(Action::Reload(id)).await.unwrap();
+        assert!(matches!(
+            next_resource_update(&mut rx).await,
+            Update::Reloaded { session_id, result: Err(message) }
+                if session_id == id && message == "daemon response timed out; reconnecting"
+        ));
+        server.abort();
+
+        // A reply that takes the whole wait does, and closes the
+        // connection, since the reply may still come.
+        let (_directory, paths, listener) = fixture();
+        let (server, _requests) = serve_answers(
+            listener,
+            &session,
+            &ResourceInventory::default(),
+            Answers {
+                ephemeral: true,
+                reload_delay: Duration::from_secs(3600),
+                ..Answers::default()
+            },
+        );
+        let (mut worker, mut rx) = resource_worker(paths, &session);
+        worker.private_scope = Some(id);
+        worker.resources.set_timeout(Duration::from_millis(300));
+        assert!(
+            worker
+                .ask(ClientAction::GetActiveRun { session_id: id })
+                .await
+                .is_ok()
+        );
+        worker.handle(Action::Reload(id)).await.unwrap();
+        assert!(matches!(
+            next_resource_update(&mut rx).await,
+            Update::Reloaded { session_id, result: Err(message) }
+                if session_id == id && message == resources::RELOAD_TIMED_OUT
+        ));
+        assert!(worker.client.is_none());
+        server.abort();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn an_ephemeral_reload_answers_on_the_connection_that_keeps_the_chat_bound() {
     tokio::time::timeout(Duration::from_secs(10), async {
         let (_directory, paths, listener) = fixture();

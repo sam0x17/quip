@@ -570,9 +570,6 @@ async fn connect(paths: &RuntimePaths) -> Result<Client, TuiError> {
 /// takes longer drops the connection, and with it an ephemeral chat that no
 /// running work holds.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
-/// Why a request on the worker's connection failed when its reply took too
-/// long.
-const TIMED_OUT: &str = "daemon response timed out; reconnecting";
 
 async fn exchange(client: &mut Client, action: ClientAction) -> Result<ServerResult, TuiError> {
     exchange_within(client, action, REQUEST_TIMEOUT).await
@@ -585,7 +582,7 @@ async fn exchange_within(
 ) -> Result<ServerResult, TuiError> {
     Ok(tokio::time::timeout(limit, client.request(action))
         .await
-        .map_err(|_| TuiError::Message(TIMED_OUT.into()))??)
+        .map_err(|_| TuiError::Message("daemon response timed out; reconnecting".into()))??)
 }
 
 impl Worker {

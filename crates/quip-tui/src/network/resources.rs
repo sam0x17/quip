@@ -149,11 +149,7 @@ impl Worker {
         let delivery = self.resources.order.next();
         let action = ClientAction::GetSessionResources { session_id };
         if private {
-            let inventory = match self.ask_within(action, timeout).await {
-                Ok(ServerResult::SessionResources(inventory)) => inventory,
-                Ok(_) => failed("unexpected resource inventory response".into()),
-                Err(error) => failed(error.to_string()),
-            };
+            let inventory = inventory(self.ask_worker(action, timeout).await);
             delivery
                 .inventory(&self.updates, session_id, inventory)
                 .await;
@@ -189,15 +185,7 @@ impl Worker {
         let delivery = self.resources.order.next();
         let action = ClientAction::ReloadSessionResources { session_id };
         if private {
-            let result = match self.ask_within(action, timeout).await {
-                Ok(ServerResult::ResourcesReloaded(reload)) => Ok(*reload),
-                Ok(_) => Err("unexpected resource reload response".into()),
-                Err(TuiError::Runtime(RuntimeError::Remote(error))) => Err(refusal(&error)),
-                Err(TuiError::Message(message)) if message == TIMED_OUT => {
-                    Err(RELOAD_TIMED_OUT.into())
-                }
-                Err(error) => Err(error.to_string()),
-            };
+            let result = reloaded(self.ask_worker(action, timeout).await);
             delivery.reload(&self.updates, session_id, result).await;
             return;
         }
@@ -207,6 +195,32 @@ impl Worker {
             let result = reloaded(side_request(&paths, action, timeout).await);
             delivery.reload(&updates, session_id, result).await;
         });
+    }
+
+    /// Asks on the worker's own connection, which holds an idle ephemeral
+    /// chat. Reopening and binding that connection fail on their own
+    /// two-second limits, long before `timeout`, so only a reply that keeps
+    /// the daemon busy reaches it. Then the connection closes, since the
+    /// reply may still come.
+    async fn ask_worker(
+        &mut self,
+        action: ClientAction,
+        timeout: Duration,
+    ) -> Result<ServerResult, Failure> {
+        // The connection's own limit is later, so `timeout` ends a slow
+        // reply here.
+        let limit = timeout.saturating_mul(2);
+        match tokio::time::timeout(timeout, self.ask_within(action, limit)).await {
+            Ok(Ok(result)) => Ok(result),
+            Ok(Err(TuiError::Runtime(RuntimeError::Remote(error)))) => {
+                Err(Failure::Said(refusal(&error)))
+            }
+            Ok(Err(error)) => Err(Failure::Said(error.to_string())),
+            Err(_) => {
+                self.client = None;
+                Err(Failure::TimedOut)
+            }
+        }
     }
 }
 
@@ -228,7 +242,7 @@ fn reloaded(result: Result<ServerResult, Failure>) -> Result<ResourceReload, Str
     }
 }
 
-/// Why a request on a connection of its own failed.
+/// Why a request failed.
 enum Failure {
     /// The daemon took longer than the request's wait.
     TimedOut,
