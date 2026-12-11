@@ -64,6 +64,8 @@ pub mod service;
 pub mod settings;
 #[cfg(feature = "server")]
 mod state;
+#[cfg(all(test, feature = "server"))]
+mod test_support;
 #[cfg(feature = "server")]
 mod transfer;
 #[cfg(feature = "client")]

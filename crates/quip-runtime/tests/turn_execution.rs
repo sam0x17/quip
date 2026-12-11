@@ -77,6 +77,28 @@ async fn bounded<T>(future: impl Future<Output = T>) -> T {
         .expect("fixture operation must complete without an unbounded wait")
 }
 
+/// Writes an executable script through a child `sh`, so this process never
+/// holds it open for writing. A descriptor opened here would be copied into
+/// any process another test thread is starting at that moment, and Linux
+/// refuses to execute a file that is open for writing anywhere ("Text file
+/// busy").
+fn write_executable(path: &std::path::Path, script: &str) {
+    use std::io::Write;
+    let mut writer = std::process::Command::new("/bin/sh")
+        .args(["-c", "cat > \"$1\" && chmod 700 \"$1\"", "sh"])
+        .arg(path)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    writer
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(script.as_bytes())
+        .unwrap();
+    assert!(writer.wait().unwrap().success());
+}
+
 struct Fixture {
     _directory: tempfile::TempDir,
     paths: RuntimePaths,

@@ -121,7 +121,7 @@ pub trait Journal: Send + Sync {
     ) -> JournalFuture<'_, (MailboxCursor, Vec<AgentInboxItem>)> {
         Box::pin(async { Ok((MailboxCursor::default(), Vec::new())) })
     }
-    /// The format 2 envelope of a mail batch the session is about to read.
+    /// The envelope of a mail batch the session is about to read.
     /// `None` stages the batch in format 1.
     fn mail_envelope(
         &self,

@@ -81,7 +81,7 @@ pub(super) const ASKED_QUESTIONS: &str = concat!(
 /// The most obligations of each kind an envelope lists.
 const ENVELOPE_OBLIGATIONS: u32 = 8;
 
-/// The format 2 envelope of a mail batch `id` is about to read at `now`.
+/// The envelope of a mail batch `id` is about to read at `now`.
 pub(super) fn envelope(
     c: &Connection,
     id: SessionId,

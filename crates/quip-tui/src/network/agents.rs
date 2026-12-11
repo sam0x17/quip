@@ -64,11 +64,12 @@ impl Worker {
         }
     }
 
-    /// A chat's name for a notice, or the start of its ID.
+    /// A chat's name for a notice, or the end of its ID that the terminal
+    /// shows for mail.
     pub(super) async fn chat_name(&mut self, id: SessionId) -> String {
         match self.ask(ClientAction::GetSession { session_id: id }).await {
             Ok(ServerResult::Session(session)) if !session.name.trim().is_empty() => session.name,
-            _ => id.to_string().chars().take(8).collect(),
+            _ => agents::short(id),
         }
     }
 

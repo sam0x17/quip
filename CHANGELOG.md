@@ -225,6 +225,21 @@ journal format or the library APIs.
   A `quip setup` or update right after it could then fail, saying that another
   operation held the settings lock or that another process was staging or
   applying a Quip update. Quip now unlocks these files before closing them.
+- Agent mail names messages by the last eight characters of their IDs, as the
+  terminal does, in the mail the model reads and in Quip's refusals and
+  notices, such as "Not waiting: answer question 3c4d5e6f from Builder first".
+  It used the first eight, which are the time an ID was made, so two
+  questions, or a question and the asking agent's chat, made within about a
+  minute of each other showed the same eight characters. Mail staged by
+  earlier builds keeps its text. In the terminal, a chat or agent without a
+  name is also shown by the last eight characters of its ID.
+  [Agent mail](https://github.com/sam0x17/quip/blob/main/docs/development.md#coordinated-agents-and-agent-mail)
+- Creating a chat, or importing one, saves the environment with one write.
+  It made a system call for every few bytes of it, and on a busy machine a
+  few kilobytes of environment took seconds to save.
+- An `edit` with a long patch writes the patch's spill file through a buffer.
+  A patch of a few thousand lines made tens of thousands of system calls, and
+  on a busy machine the edit took several seconds.
 
 ## [0.1.0] - 2026-12-10
 

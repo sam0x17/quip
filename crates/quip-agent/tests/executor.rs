@@ -1425,12 +1425,10 @@ async fn a_failed_shell_call_settles_with_its_exit_code_wall_time_and_line_count
     let mut fixture = Fixture::new(server.endpoint.clone());
     let helper = fixture.root.path().join("test-exec-helper");
     // EOF on stdin grants the command; this helper stands in for the shell.
-    std::fs::write(
+    write_executable(
         &helper,
         "#!/bin/sh\n/bin/cat >/dev/null\nprintf 'one\\ntwo\\n56 checks, 4 failed'\nexit 1\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+    );
     fixture.executor.tool_context.exec_helper = helper;
     let outcome = tokio::time::timeout(
         Duration::from_secs(10),
@@ -1451,6 +1449,28 @@ async fn a_failed_shell_call_settles_with_its_exit_code_wall_time_and_line_count
     assert!(details["wall_time_seconds"].as_f64().unwrap() >= 0.0);
     assert_eq!(details["display"], json!({"lines": 3}));
     server.finish().await;
+}
+
+/// Writes an executable script through a child `sh`, so this process never
+/// holds it open for writing. A descriptor opened here would be copied into
+/// any process another test thread is starting at that moment, and Linux
+/// refuses to execute a file that is open for writing anywhere ("Text file
+/// busy").
+fn write_executable(path: &std::path::Path, script: &str) {
+    use std::io::Write;
+    let mut writer = std::process::Command::new("/bin/sh")
+        .args(["-c", "cat > \"$1\" && chmod 700 \"$1\"", "sh"])
+        .arg(path)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    writer
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(script.as_bytes())
+        .unwrap();
+    assert!(writer.wait().unwrap().success());
 }
 
 async fn wait_for_file(path: &std::path::Path) {
@@ -1479,8 +1499,10 @@ async fn cancelling_or_dropping_executor_stops_native_work_and_retains_uncertain
         let helper = fixture.root.path().join("test-exec-helper");
         // The native tool suite tests frame decoding. This helper isolates the
         // executor lifecycle: stdin EOF grants its deterministic sentinel work.
-        std::fs::write(&helper, "#!/bin/sh\n/bin/cat >/dev/null\nprintf 'captured before cancellation\\n'\nprintf started > started\nwhile [ ! -f release ]; do /bin/sleep 0.01; done\nprintf forbidden > forbidden.txt\n").unwrap();
-        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+        write_executable(
+            &helper,
+            "#!/bin/sh\n/bin/cat >/dev/null\nprintf 'captured before cancellation\\n'\nprintf started > started\nwhile [ ! -f release ]; do /bin/sleep 0.01; done\nprintf forbidden > forbidden.txt\n",
+        );
         fixture.executor.tool_context.exec_helper = helper;
         let cancellation = Cancellation::new();
         let mut execution = Box::pin(

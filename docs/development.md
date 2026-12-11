@@ -2738,10 +2738,17 @@ Mail reaches the model as numbered messages. Each says who sent it and when,
 and as whom when the user wrote it. A question shows the exact `agent_send`
 call that answers it, or says it was already answered. The batch ends with the
 questions its recipient owes and the answers it waits for. Mail staged before
-this change keeps its earlier form. An `answer` that names neither `reply_to`
-nor `recipient` answers the only open question its sender owes; with only
-`recipient`, the only one it owes that recipient. When that is not exactly one,
-the call is refused with the open question IDs. A second answer to the same
+this change keeps its earlier form. Messages are named by the last eight
+characters of their IDs, as in the terminal, here and in Quip's refusals and
+notices; the exact calls and the batch's JSON record give whole IDs. IDs are
+UUIDv7s, whose first eight characters are the time they were made and are
+shared by every message and chat made within about a minute, so naming a
+question by its start could name the asking child's chat or another question
+as well. Mail staged before the last eight were used (format 2 of the
+batch's record) keeps naming messages by the first eight. An `answer` that
+names neither `reply_to` nor `recipient` answers the only open question its
+sender owes; with only `recipient`, the only one it owes that recipient. When
+that is not exactly one, the call is refused with the open question IDs. A second answer to the same
 question is refused with the first, for example `Not sent: 7f3a1b2c was already
 answered by the user acting as you at 12:04: '...'. Send an update with
 reply_to to add to it.` When the user sends mail as one side of an edge, that

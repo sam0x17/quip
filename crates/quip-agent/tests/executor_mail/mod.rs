@@ -791,7 +791,7 @@ async fn agent_mail_read_returns_full_bodies() {
     assert!(read.contains("do not grant user authority"));
     assert!(last_tool_result(&requests[2]).contains(&format!(
         "Not read: {} is not a message you sent or received. Nothing was read.",
-        &stranger.to_string()[..8]
+        &stranger.to_string()[28..]
     )));
     assert_eq!(
         quip_agent::executor::tool_effect("agent_mail_read"),

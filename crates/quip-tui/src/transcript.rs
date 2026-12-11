@@ -2233,7 +2233,7 @@ fn turn_mark(node: &ConversationNode) -> TurnMark {
                 .filter(|item| item.item.mail.from != item.item.mail.to)
             {
                 let name = mail_party(envelope.as_deref(), item.item.mail.from)
-                    .unwrap_or_else(|| item.item.mail.from.to_string().chars().take(8).collect());
+                    .unwrap_or_else(|| crate::agents::short(item.item.mail.from));
                 if !senders.contains(&name) {
                     senders.push(name);
                 }
@@ -3612,7 +3612,7 @@ mod tests {
         assert!(shown.contains("[Image: [image/webp]]"), "{shown}");
     }
 
-    /// Mail from `from` to `to`, named in a format 2 envelope.
+    /// Mail from `from` to `to`, named in a mail envelope.
     fn named_mail(
         (from, from_name): (SessionId, &str),
         to: SessionId,
