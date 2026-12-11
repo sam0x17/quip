@@ -44,4 +44,5 @@ attaches to the one already running for a `CODEX_HOME`.
   messages are cut to 300 characters. The crate does no logging.
 
 The crate depends on Tokio and a pinned `tokio-tungstenite`, and on no Quip
-crate. Only the daemon uses it.
+crate. Only the daemon uses it: CI checks that it stays out of the runtime
+client's and the TUI's dependency trees.

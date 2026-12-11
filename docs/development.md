@@ -2308,16 +2308,18 @@ cargo tree -p quip-hello-extension --edges normal --prefix none --format '{p} fe
 Repeat the checks and isolated TUI build with `cargo +1.89.0` when changing
 features or dependencies.
 The runtime's normal client dependency tree must exclude `quip-store`,
-`quip-agent`, and `quip-models`. The SDK must also exclude
+`quip-agent`, `quip-models`, and `quip-codex-pipe`. The SDK must also exclude
 `quip-runtime`, the MCP client, and native search/process libraries. CI verifies
 these trees and checks that only the requested root feature is enabled. Keep the
 dependency exclusions current as native tools and MCP gain dependencies; the SDK
 must stay usable without either implementation. The example extension builds by
 itself with only `quip-tools/sdk`, and its normal dependency tree must exclude
-the runtime, Tokio, the MCP client, and native search/process libraries.
+the runtime, the Codex pipe, Tokio, the MCP client, and native search/process
+libraries.
 
 The TUI's normal, build, and development dependency trees must exclude
-`quip-agent`, `quip-store`, `quip-models`, and `quip-tools`. Its
+`quip-agent`, `quip-store`, `quip-models`, `quip-tools`, and
+`quip-codex-pipe`. Its
 `quip-runtime` dependency must enable exactly the `client` feature. CI builds
 the TUI separately and checks all three dependency kinds so test helpers cannot
 silently pull execution back into the terminal client.
