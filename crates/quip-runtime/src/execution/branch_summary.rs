@@ -328,6 +328,9 @@ impl Supervisor {
         if !start {
             return Ok(request.terminal(SummaryState::Interrupted));
         }
+        if let Some(hold) = self.probe_hold() {
+            return Err(protocol(ErrorCode::Busy, hold));
+        }
         if self.branch_summaries.owns_session(session)
             || self.active.values().any(|run| run.session_id == session)
             || self.at_active_work_limit()
@@ -365,14 +368,15 @@ impl Supervisor {
         let candidate = request.clone();
         let kind = request.span_kind();
         let task = self.branch_summaries.tasks.spawn(quip_agent::perf::run(kind, move || async move {
-            // Summaries respect the chat's own context ceiling, like its turns.
-            let ceiling = inference
-                .context_ceiling(session)
+            // Summaries respect the generation's and the chat's own context
+            // ceilings, like its turns.
+            let base = policy;
+            let (limit, ceiling) = inference
+                .context_ceilings(session)
                 .await
                 .map_err(store_error)?;
-            let maximum = policy;
-            let policy = policy
-                .with_ceiling(ceiling)
+            let (maximum, policy) = base
+                .with_ceilings(Some(limit), Some(ceiling))
                 .map_err(|error| protocol(ErrorCode::InvalidRequest, error.to_string()))?;
             let source = tokio::select! {
                 biased;
@@ -393,10 +397,18 @@ impl Supervisor {
             // An external model's route carries its own policy (EP §5.7),
             // and its shortfall names one of its model's context choices.
             let routed = route.policy.is_some();
-            let policy = route.policy.map_or(policy, |mut routed| {
-                routed.replay_thinking = policy.replay_thinking;
-                routed
-            });
+            let (maximum, policy) = match route.policy {
+                Some(mut routed) => {
+                    routed.replay_thinking = policy.replay_thinking;
+                    (maximum, routed)
+                }
+                // An engine restart since the ceilings were read can route
+                // to a generation with another limit; its requests follow
+                // that one.
+                None => base
+                    .with_ceilings(route.context_limit, route.context_tokens)
+                    .unwrap_or((maximum, policy)),
+            };
             let model = route
                 .model
                 .unwrap_or_else(|| route.provider.model().to_owned());

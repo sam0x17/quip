@@ -92,6 +92,13 @@ pub(crate) enum Action {
     McpReloaded(SessionId),
     ReadChatModels(SessionId),
     SetChatModels(ChatModelUpdate),
+    /// A capacity request the user made: `/probe`, its subcommands and the
+    /// re-probe actions. A status naming an unfinished run is followed
+    /// until it ends.
+    Capacity(CapacityCommand),
+    /// A capacity status read in the background: for the banner, after a
+    /// settings save and when `/model` opens. Its refusal is not a notice.
+    CapacityCheck,
     /// `/login`'s Recheck. Runs on a separate connection; the report
     /// arrives as an update.
     CheckProvider {
@@ -382,6 +389,17 @@ pub(crate) enum Update {
         state: SummaryUpdate,
     },
     Accepted,
+    /// Why the run's model dispatch waits for the GPU, or `None` once it
+    /// does not.
+    GpuWait(Option<String>),
+    /// The daemon's capacity and probe run, or why it refused the request,
+    /// with the daemon generation that answered, and whether the user made
+    /// the request or it was read in the background.
+    Capacity {
+        status: Result<Box<CapacityStatus>, String>,
+        generation: Option<String>,
+        requested: bool,
+    },
     SubmittingAttachments(SessionId, Vec<Attachment>),
     InputQueue {
         branch_id: BranchId,
@@ -606,6 +624,8 @@ pub(crate) async fn work(
         provider_checks: Default::default(),
         viewing_older: false,
         staged_import: None,
+        gpu_wait: GpuWaitPoll::default(),
+        capacity: CapacityPoll::default(),
         tool_summaries: Default::default(),
         patches: Default::default(),
         agent_names: Default::default(),
@@ -645,7 +665,7 @@ pub(crate) async fn work(
                 } else {
                     worker.refresh().await
                 };
-                let result = if result.is_ok() { worker.poll_shell().await } else { result };
+                let result = if result.is_ok() { worker.poll_capacity().await; worker.poll_shell().await } else { result };
                 if result.is_ok() {
                     worker.retry_image_dimensions().await;
                 }
@@ -696,10 +716,51 @@ struct Worker {
     provider_checks: providers::Checks,
     viewing_older: bool,
     staged_import: Option<StagedImport>,
+    gpu_wait: GpuWaitPoll,
+    capacity: CapacityPoll,
     tool_summaries: summaries::Summaries,
     patches: patches::Patches,
     agent_names: names::Names,
     directory: directory::State,
+}
+
+/// How often a running capacity probe is asked for its progress.
+const CAPACITY_POLL: Duration = Duration::from_secs(1);
+
+/// The capacity probe this terminal follows, and the daemon generation of
+/// this connection.
+#[derive(Default)]
+struct CapacityPoll {
+    follow: bool,
+    /// When the daemon last answered a capacity request, however it
+    /// answered.
+    checked: Option<Instant>,
+    generation: Option<String>,
+    /// The app reads capacity, so a new connection, which may reach a new
+    /// daemon, reads it again.
+    asked: bool,
+    /// A new connection since the last answer.
+    reconnected: bool,
+}
+
+/// How often the engine is asked why a run waiting for its model is held.
+/// Engine status reads the router, so it is polled slower than the run.
+const GPU_WAIT_POLL: Duration = Duration::from_secs(2);
+/// How long one engine status request may take, as for `quip status`. The
+/// daemon answers it in its main loop.
+const GPU_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// What the engine last said about a run that waits for its model.
+#[derive(Default)]
+struct GpuWaitPoll {
+    /// The phase of the run's latest preview.
+    phase: Option<TurnPhase>,
+    message: Option<String>,
+    checked: Option<Instant>,
+    /// The daemon's engine, once a status named it. Only managed llama.cpp
+    /// waits for the GPU, so other engines are not asked again on this
+    /// connection.
+    backend: Option<EngineBackend>,
 }
 
 /// The directory upstream offers for an import whose recorded one is missing.
@@ -769,6 +830,10 @@ impl Worker {
             ClientAction::OpenEphemeral { .. } | ClientAction::BindSession { .. }
         );
         if self.client.is_none() {
+            // A new connection may reach a daemon with another engine.
+            self.gpu_wait.backend = None;
+            self.capacity.generation = None;
+            self.capacity.reconnected = self.capacity.asked;
             let mut client = connect(&self.paths).await?;
             if let Some(session_id) = self.private_scope
                 && !scope_change
@@ -792,6 +857,59 @@ impl Worker {
             self.client = None;
         }
         result
+    }
+
+    /// Send a capacity request, which the user made or which is read in
+    /// the background, and report the answer. A refusal is the daemon's
+    /// sentence; the daemon generation is read once per connection for the
+    /// banner. Every answer counts toward the poll interval, so a daemon
+    /// that keeps refusing is asked once a second at most.
+    async fn capacity(&mut self, command: CapacityCommand, requested: bool) {
+        self.capacity.asked = true;
+        let answer = self.ask(ClientAction::Capacity(Box::new(command))).await;
+        let status = match answer {
+            Ok(ServerResult::Capacity(status)) => Ok(status),
+            Ok(_) => Err("The daemon answered the probe request with something else.".into()),
+            Err(TuiError::Runtime(RuntimeError::Remote(error))) => Err(refusal(&error)),
+            Err(error) => Err(error.to_string()),
+        };
+        self.capacity.checked = Some(Instant::now());
+        self.capacity.reconnected = false;
+        if let Ok(status) = &status {
+            self.capacity.follow = status
+                .run
+                .as_ref()
+                .is_some_and(|run| !run.phase.is_finished());
+            if self.capacity.generation.is_none() {
+                let inspected = self
+                    .ask(ClientAction::Lifecycle(LifecycleCommand::Inspect))
+                    .await;
+                if let Ok(ServerResult::Lifecycle(lifecycle)) = inspected {
+                    self.capacity.generation = Some(lifecycle.identity.instance_id.to_string());
+                }
+            }
+        }
+        let generation = self.capacity.generation.clone();
+        self.emit(Update::Capacity {
+            status,
+            generation,
+            requested,
+        })
+        .await;
+    }
+
+    /// Ask a followed probe for its progress, and a daemon reached on a new
+    /// connection for its capacity, at most once a second.
+    async fn poll_capacity(&mut self) {
+        if !(self.capacity.follow || self.capacity.reconnected)
+            || self
+                .capacity
+                .checked
+                .is_some_and(|at| at.elapsed() < CAPACITY_POLL)
+        {
+            return;
+        }
+        self.capacity(CapacityCommand::Status, false).await;
     }
 
     async fn chat_models(
@@ -1016,6 +1134,14 @@ impl Worker {
         }
         if let Action::CancelSummary(id) = action {
             return self.cancel_summary(id).await;
+        }
+        if let Action::Capacity(command) = action {
+            self.capacity(command, true).await;
+            return Ok(());
+        }
+        if let Action::CapacityCheck = action {
+            self.capacity(CapacityCommand::Status, false).await;
+            return Ok(());
         }
         if let Action::ToolPatches {
             session_id,
@@ -1267,6 +1393,8 @@ impl Worker {
             Action::Picker => self.picker().await?,
             Action::ReadChatModels(_)
             | Action::SetChatModels(_)
+            | Action::Capacity(_)
+            | Action::CapacityCheck
             | Action::CheckProvider { .. }
             | Action::RunExtensionCommand(_)
             | Action::CancelExtensionCommand(_)
@@ -1745,6 +1873,14 @@ impl Worker {
                         if transient_busy(error) =>
                     {
                         "The daemon is busy; retrying the delete…".to_owned()
+                    }
+                    // Nothing was accepted; the same command goes again
+                    // until the probe has ended.
+                    (_, TuiError::Runtime(RuntimeError::Remote(error))) if is_probe_hold(error) => {
+                        let doing = error
+                            .message
+                            .trim_end_matches("; retry the same command ID");
+                        format!("Waiting: {doing}; retrying…")
                     }
                     _ => format!("{error}. Command receipt pending; reconnecting."),
                 };
@@ -2292,9 +2428,13 @@ impl Worker {
                     stream_id: preview.stream_id.clone(),
                     revision: preview.revision,
                 });
+                self.gpu_wait.phase = Some(preview.phase);
                 self.emit(Update::Preview(preview)).await;
             }
+        } else {
+            self.gpu_wait.phase = None;
         }
+        self.refresh_gpu_wait().await;
         self.retry_summaries().await;
         self.refresh_mailbox(session.id).await;
         if self.goal_refresh.is_some_and(|at| Instant::now() >= at) {
@@ -2305,6 +2445,47 @@ impl Worker {
             }
         }
         Ok(())
+    }
+
+    /// While the run waits for its model, ask a managed llama.cpp engine
+    /// whether the model dispatch waits for the GPU. A daemon that cannot
+    /// say, such as one from before the GPU wait, shows nothing, and one that
+    /// does not answer within two seconds is asked again at the next poll.
+    async fn refresh_gpu_wait(&mut self) {
+        let message = if self.gpu_wait.phase == Some(TurnPhase::WaitingForModel) {
+            if self
+                .gpu_wait
+                .checked
+                .is_some_and(|at| at.elapsed() < GPU_WAIT_POLL)
+                || self
+                    .gpu_wait
+                    .backend
+                    .is_some_and(|backend| backend != EngineBackend::LlamaCpp)
+            {
+                return;
+            }
+            self.gpu_wait.checked = Some(Instant::now());
+            let status = self.ask(ClientAction::Engine(EngineCommand::Status));
+            match tokio::time::timeout(GPU_WAIT_TIMEOUT, status).await {
+                Ok(Ok(ServerResult::Engine(status))) => {
+                    self.gpu_wait.backend = Some(status.backend);
+                    status.gpu_wait
+                }
+                Ok(_) => None,
+                Err(_) => {
+                    // The reply may still arrive on this connection.
+                    self.client = None;
+                    None
+                }
+            }
+        } else {
+            self.gpu_wait.checked = None;
+            None
+        };
+        if message != self.gpu_wait.message {
+            self.gpu_wait.message = message.clone();
+            self.emit(Update::GpuWait(message)).await;
+        }
     }
 
     async fn refresh_input_queue(

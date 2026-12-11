@@ -15,6 +15,7 @@ mod paths;
 
 #[cfg(feature = "server")]
 mod browser;
+mod build_identity;
 #[cfg(feature = "server")]
 pub mod capacity;
 #[cfg(feature = "client")]
@@ -97,6 +98,7 @@ pub mod update_queue;
 
 #[cfg(feature = "server")]
 pub use browser::LightpandaConfig;
+pub use build_identity::{BuildIdentity, build_identity};
 #[cfg(feature = "client")]
 pub use client::{Client, proxy_rpc, reconciliation, refused_unread};
 pub use environment::{EnvironmentStore, NameDiff, SessionCreation};
@@ -114,9 +116,9 @@ pub use server::{ReadyCallback, ServeOptions, serve, serve_with_executor, serve_
 #[cfg(feature = "server")]
 pub use settings::{
     APPLIED_RECORD_VERSION, AppliedSettings, AppliedState, ApplyClass, AuthReference,
-    CredentialMode, ExecutionSettings, ExternalQwenSettings, LiveSettings, MAX_SETTINGS_BYTES,
-    MAX_SYSTEM_PROMPT_BYTES, ManagedOmlxSettings, SETTINGS_SCHEMA_VERSION, Settings,
-    SettingsBaseline, SettingsChange, SettingsError, SettingsResult, SettingsSnapshot,
+    CapacitySettings, CredentialMode, ExecutionSettings, ExternalQwenSettings, LiveSettings,
+    MAX_SETTINGS_BYTES, MAX_SYSTEM_PROMPT_BYTES, ManagedOmlxSettings, SETTINGS_SCHEMA_VERSION,
+    Settings, SettingsBaseline, SettingsChange, SettingsError, SettingsResult, SettingsSnapshot,
     SettingsStamp, SettingsStore, SkillPreferences, applied_state,
 };
 #[cfg(feature = "server")]

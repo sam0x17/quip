@@ -49,6 +49,9 @@ impl Source for Host {
             },
             models: Vec::new(),
             max_instances: None,
+            instance_report: None,
+            memory: None,
+            hardware_probe: None,
             session: Arc::new(Saves),
             preferences: Default::default(),
             overview: Default::default(),
@@ -733,6 +736,9 @@ async fn a_settings_save_reads_the_chats_inventory_again_quietly() {
     }
     assert!(app.settings.is_none());
     assert!(matches!(rx.try_recv(), Ok(Action::ReadResources(session_id)) if session_id == id));
+    // A save may restart the daemon or change its memory mode, so the
+    // capacity is read again too.
+    assert!(matches!(rx.try_recv(), Ok(Action::CapacityCheck)));
     assert!(rx.try_recv().is_err());
     assert!(app.reload.is_none());
     assert!(

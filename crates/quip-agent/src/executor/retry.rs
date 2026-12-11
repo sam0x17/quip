@@ -95,6 +95,10 @@ pub(super) struct RequestRetry {
     /// automatic compaction off the overflow blocks instead, so this stays
     /// unset.
     pub compact_first: bool,
+    /// The inference gate heard of a capacity error for this request. It
+    /// hears of the first only, so the smaller request after a capacity
+    /// compaction, or a retry of the same request, never counts as a second.
+    pub reported_capacity: bool,
     /// A retried request is in flight; its accepted response clears the record.
     pub live: bool,
 }

@@ -149,6 +149,14 @@ pub trait InferenceGate: Send + Sync {
     fn check_dispatch(&self) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>> {
         Box::pin(async { Ok(()) })
     }
+
+    /// A request of `prompt_tokens`, counted or estimated, met a capacity
+    /// error: the backend's memory guard refused it or it overflowed the
+    /// context. The engine keeps count so a ceiling too high for current
+    /// memory use can be lowered. Each model request reports its first
+    /// error only, across its retries, so the smaller retry after a capacity
+    /// compaction never counts as a second error. It must not block.
+    fn capacity_error(&self, _prompt_tokens: u64, _error: &ModelError) {}
 }
 
 /// Managed routes are selected again when execution returns from a tool group.
@@ -166,6 +174,12 @@ pub struct InferenceRoute {
     /// Per-chat context ceiling, bounded by the backend generation profile.
     /// `None` uses the executor's configured maximum.
     pub context_tokens: Option<u64>,
+    /// The backend generation's context ceiling, which bounds
+    /// `context_tokens` and the larger ceiling a chat is told to choose
+    /// when its own cannot hold the fixed prompt. `None` uses the
+    /// executor's configured maximum. A route with its own `policy` ignores
+    /// it: capacity applies to the managed local engine only.
+    pub context_limit: Option<u64>,
     /// The chat model this route serves, which keys counted system prompt
     /// costs. `None` uses the provider's model name.
     pub model: Option<String>,
@@ -849,15 +863,21 @@ impl Executor {
                 if revoked.is_some_and(Cancellation::is_cancelled) {
                     return self.block(lease, ENGINE_DISABLED_RUN_REASON).await;
                 }
-                // The route can change between retries, so the ceiling and
-                // the fixed prompt costs are recomputed on every pass.
-                let mut policy = match route.as_ref().and_then(|route| route.policy) {
-                    Some(policy) => policy,
-                    None => match self
-                        .policy
-                        .with_ceiling(route.as_ref().and_then(|route| route.context_tokens))
-                    {
-                        Ok(policy) => policy,
+                // The route can change between retries, so the ceilings and
+                // the fixed prompt costs are recomputed on every pass. A
+                // local route's generation ceiling bounds the chat's, and a
+                // chat is never told to choose a ceiling the generation
+                // cannot offer. A route with its own policy, such as an
+                // external model's, keeps its own window.
+                let mut base = self.policy;
+                base.replay_thinking = self.request_options.replay_thinking;
+                let (maximum, mut policy) = match route.as_ref().and_then(|route| route.policy) {
+                    Some(policy) => (base, policy),
+                    None => match base.with_ceilings(
+                        route.as_ref().and_then(|route| route.context_limit),
+                        route.as_ref().and_then(|route| route.context_tokens),
+                    ) {
+                        Ok(ceilings) => ceilings,
                         Err(error) => {
                             drop(permit);
                             return self.block(lease, error.to_string()).await;
@@ -934,14 +954,14 @@ impl Executor {
                 );
                 // A route with its own policy suggests among its model's
                 // choices; a local ceiling among powers of two up to the
-                // executor's window.
+                // generation's ceiling.
                 let choices = route
                     .as_ref()
                     .filter(|route| route.policy.is_some())
                     .map(|route| route.larger_policies.as_slice());
                 let shortfall = |policy: CompactionPolicy, fixed: FixedContextCosts| match choices {
                     Some(larger) => policy.choice_shortfall(larger, fixed),
-                    None => policy.ceiling_shortfall(self.policy, fixed),
+                    None => policy.ceiling_shortfall(maximum, fixed),
                 };
                 if let Some(tokens) = fixed.cached(&self.system_tokens) {
                     costs.count_system(tokens);
@@ -1101,6 +1121,12 @@ impl Executor {
                         _ = wait_for_engine_revoke(revoked) => return self.block(lease, ENGINE_DISABLED_RUN_REASON).await,
                         count = perf::timed_with(perf::Kind::CountTokens, || provider.count_tokens(&request), |count| count.input_tokens) => count,
                     };
+                    if let (Err(error), Some(gate)) = (&count, gate)
+                        && is_capacity(error)
+                        && !std::mem::replace(&mut retry.reported_capacity, true)
+                    {
+                        gate.capacity_error(fallback, error);
+                    }
                     match count {
                         Ok(count) => {
                             input_tokens = count.input_tokens;
@@ -1240,6 +1266,12 @@ impl Executor {
                 let generation = self
                     .generate(provider, request, &stop, revoked, progress)
                     .await;
+                if let (Generation::Interrupted { error, .. }, Some(gate)) = (&generation, gate)
+                    && is_capacity(error)
+                    && !std::mem::replace(&mut retry.reported_capacity, true)
+                {
+                    gate.capacity_error(input_tokens, error);
+                }
                 if let Generation::Interrupted { partial, error } = &generation
                     && is_capacity(error)
                     && !retry.recovered_capacity

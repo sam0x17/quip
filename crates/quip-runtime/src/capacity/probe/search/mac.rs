@@ -1,0 +1,371 @@
+//! The Mac search.
+
+use crate::capacity::{
+    CalibrationPoint, grouped,
+    plan::{GRANULARITY, InstanceCost, instance_context, round_down},
+    probe::GuardRejection,
+};
+
+/// The calibration prompts, in increasing size so that each step's lifetime
+/// peak is its own.
+pub const MAC_CALIBRATION_TOKENS: [u64; 2] = [32_768, 131_072];
+/// The third calibration point when the first two give an implausible
+/// slope. It is optional: past the soft time budget the probe skips it.
+pub const MAC_EXTRA_CALIBRATION_TOKENS: u64 = 65_536;
+/// A slope above this multiple of the planning estimate is implausible.
+pub const IMPLAUSIBLE_SLOPE_FACTOR: u64 = 4;
+/// The search stops after this many validations.
+pub const MAX_MAC_VALIDATIONS: u32 = 3;
+/// After a guard refusal the next candidate is this share of the ceiling
+/// the guard's numbers allow.
+pub const GUARD_BACKOFF_PERCENT: u64 = 97;
+/// A pass steps up only when its peak stayed within this share of `B`.
+pub const STEP_UP_PEAK_PERCENT: u64 = 85;
+/// The Mac's decode floor at depth, in tokens per second.
+pub const MAC_DECODE_FLOOR: f64 = 5.0;
+
+/// 0.875 of `context`, rounded down to 4,096 tokens: the next candidate
+/// after a contract abort, a recall failure or slow decode.
+pub fn step_down(context: u64) -> u64 {
+    round_down(context / 8 * 7 + context % 8 * 7 / 8)
+}
+
+/// 6.25% above `context`, rounded down to 4,096 tokens.
+pub fn step_up(context: u64) -> u64 {
+    round_down(context.saturating_add(context / 16))
+}
+
+/// The per-token cost `s` of `points`: the slope between two calibration
+/// sizes, or the least-squares slope over three or more. `None` when it is
+/// implausible: not positive, above [`IMPLAUSIBLE_SLOPE_FACTOR`] times the
+/// planning `estimate`, or from fewer than two prompt sizes.
+pub fn plausible_bytes_per_token(points: &[CalibrationPoint], estimate: u64) -> Option<u64> {
+    let slope = least_squares_slope(points)?;
+    let ceiling = u128::from(estimate.max(1)) * u128::from(IMPLAUSIBLE_SLOPE_FACTOR);
+    (slope > 0 && slope.unsigned_abs() <= ceiling).then_some(slope as u64)
+}
+
+/// The least-squares slope of peak bytes over prompt tokens, rounded
+/// toward zero, or `None` without two distinct prompt sizes.
+fn least_squares_slope(points: &[CalibrationPoint]) -> Option<i128> {
+    let n = i128::try_from(points.len()).ok()?;
+    let (mut x, mut y, mut xx, mut xy) = (0_i128, 0_i128, 0_i128, 0_i128);
+    for point in points {
+        let (px, py) = (
+            i128::from(point.prompt_tokens),
+            i128::from(point.peak_bytes),
+        );
+        x += px;
+        y += py;
+        xx += px * px;
+        xy += px * py;
+    }
+    let denominator = n * xx - x * x;
+    (denominator != 0).then(|| (n * xy - x * y) / denominator)
+}
+
+/// The context the guard's own numbers admit, less 3%: with the guard's
+/// per-token estimate `s_g = (estimated - current) / P`, the context
+/// `0.97 × (limit - current) / s_g`, rounded down to 4,096 tokens. The
+/// guard's current memory comes from its message, or its estimate less its
+/// KV figure, or else the probe's own `resident_bytes`. `None` when the
+/// refusal lacks its estimate or limit.
+pub fn guard_ceiling(
+    rejection: &GuardRejection,
+    prompt_tokens: u64,
+    resident_bytes: u64,
+) -> Option<u64> {
+    let estimated = rejection.estimated_bytes?;
+    let limit = rejection.limit_bytes?;
+    let current = rejection
+        .current_bytes
+        .or_else(|| estimated.checked_sub(rejection.kv_bytes?))
+        .unwrap_or(resident_bytes);
+    let kv = estimated.checked_sub(current).filter(|kv| *kv > 0)?;
+    let room = limit.checked_sub(current)?;
+    let tokens = u128::from(room) * u128::from(prompt_tokens) * u128::from(GUARD_BACKOFF_PERCENT)
+        / (u128::from(kv) * 100);
+    Some(round_down(u64::try_from(tokens).unwrap_or(u64::MAX)))
+}
+
+/// What a Mac search starts from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MacSearchInputs {
+    /// The memory budget `B` of the probe engine.
+    pub budget_bytes: u64,
+    /// The model limit `L`.
+    pub model_limit: u64,
+    /// The instances loaded, every one of which may run a request at the
+    /// ceiling at once.
+    pub instances: u32,
+    /// `R`: the probe engine's footprint with every instance loaded.
+    pub resident_bytes: u64,
+    /// `s`: the measured bytes per context token.
+    pub bytes_per_token: u64,
+    /// The largest calibration prompt that passed.
+    pub calibrated: u64,
+}
+
+/// How one validation ended.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum MacValidation {
+    /// Recall, decode and the resource contract held. `peak_bytes` is the
+    /// probe engine's peak footprint, when it was read.
+    Passed { peak_bytes: Option<u64> },
+    /// The backend's memory guard refused the prompt of `prompt_tokens`.
+    GuardRejected {
+        rejection: GuardRejection,
+        prompt_tokens: u64,
+    },
+    /// The resource contract stopped the step, or the backend ran out of
+    /// memory during it.
+    ContractAbort,
+    /// The markers did not come back, twice.
+    RecallFailed,
+    /// Decode at depth ran under the floor.
+    DecodeSlow,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Failure {
+    Guard,
+    Contract,
+    Recall,
+    Decode,
+}
+
+/// The Mac search's result.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MacResult {
+    pub context_tokens: u64,
+    /// A validation passed at the context. Otherwise it is the largest
+    /// calibration that passed.
+    pub validated: bool,
+    pub limited_by: String,
+}
+
+/// Chooses the Mac's validation candidates. See the [module](super).
+#[derive(Clone, Debug)]
+pub struct MacSearch {
+    inputs: MacSearchInputs,
+    predicted: u64,
+    candidate: Option<u64>,
+    /// The current candidate is the one step up.
+    stepping_up: bool,
+    stepped_up: bool,
+    validations: u32,
+    passed: Option<u64>,
+    /// The smallest candidate that failed, and how.
+    failed: Option<(u64, Failure)>,
+    guard_limited: bool,
+}
+
+impl MacSearch {
+    /// Predict `C* = min((B - R) / s, L)` for one instance, and for `k`
+    /// instances the context each keeps with all of them busy, rounded
+    /// down to 4,096 tokens. A prediction at or below the calibrated size
+    /// leaves nothing to validate.
+    pub fn new(inputs: MacSearchInputs) -> Self {
+        let instances = inputs.instances.max(1);
+        let cost = InstanceCost {
+            resident_bytes: inputs.resident_bytes / u64::from(instances),
+            bytes_per_token: inputs.bytes_per_token,
+            measured: true,
+        };
+        let predicted =
+            instance_context(instances, inputs.budget_bytes, cost, inputs.model_limit).unwrap_or(0);
+        Self {
+            inputs,
+            predicted,
+            candidate: (predicted > inputs.calibrated).then_some(predicted),
+            stepping_up: false,
+            stepped_up: false,
+            validations: 0,
+            passed: None,
+            failed: None,
+            guard_limited: false,
+        }
+    }
+
+    /// The context the memory model predicts.
+    pub fn predicted(&self) -> u64 {
+        self.predicted
+    }
+
+    /// The next context to validate, or `None` once the search is done.
+    pub fn candidate(&self) -> Option<u64> {
+        self.candidate
+    }
+
+    /// Whether the current candidate is the optional step up.
+    pub fn stepping_up(&self) -> bool {
+        self.stepping_up
+    }
+
+    pub fn validations(&self) -> u32 {
+        self.validations
+    }
+
+    /// Record how the current candidate's validation ended. After a pass,
+    /// `step_up_allowed` says whether the time budget allows a validation
+    /// at the given larger context.
+    pub fn record(&mut self, outcome: MacValidation, step_up_allowed: impl FnOnce(u64) -> bool) {
+        let Some(context) = self.candidate else {
+            return;
+        };
+        self.validations += 1;
+        let stepping_up = std::mem::take(&mut self.stepping_up);
+        let next = match outcome {
+            MacValidation::Passed { peak_bytes } => {
+                self.passed = Some(self.passed.map_or(context, |passed| passed.max(context)));
+                if stepping_up {
+                    None
+                } else {
+                    self.step_up(context, peak_bytes, step_up_allowed)
+                }
+            }
+            MacValidation::GuardRejected {
+                rejection,
+                prompt_tokens,
+            } => {
+                self.fail(context, Failure::Guard);
+                (!stepping_up).then(|| {
+                    self.guard_limited = true;
+                    guard_ceiling(&rejection, prompt_tokens, self.inputs.resident_bytes)
+                        .filter(|derived| *derived < context)
+                        .unwrap_or_else(|| step_down(context))
+                })
+            }
+            MacValidation::ContractAbort => {
+                self.step_down_after(context, Failure::Contract, stepping_up)
+            }
+            MacValidation::RecallFailed => {
+                self.step_down_after(context, Failure::Recall, stepping_up)
+            }
+            MacValidation::DecodeSlow => {
+                self.step_down_after(context, Failure::Decode, stepping_up)
+            }
+        };
+        self.candidate = next.filter(|next| {
+            *next > self.inputs.calibrated
+                && *next >= GRANULARITY
+                && self.validations < MAX_MAC_VALIDATIONS
+                && self.passed.is_none_or(|passed| *next > passed)
+        });
+        if self.candidate.is_none() {
+            self.stepping_up = false;
+        }
+    }
+
+    fn step_down_after(
+        &mut self,
+        context: u64,
+        failure: Failure,
+        stepping_up: bool,
+    ) -> Option<u64> {
+        self.fail(context, failure);
+        (!stepping_up).then(|| step_down(context))
+    }
+
+    fn fail(&mut self, context: u64, failure: Failure) {
+        if self.failed.is_none_or(|(smallest, _)| context < smallest) {
+            self.failed = Some((context, failure));
+        }
+    }
+
+    fn step_up(
+        &mut self,
+        context: u64,
+        peak_bytes: Option<u64>,
+        allowed: impl FnOnce(u64) -> bool,
+    ) -> Option<u64> {
+        if self.stepped_up
+            || context >= self.inputs.model_limit
+            || self.validations >= MAX_MAC_VALIDATIONS
+        {
+            return None;
+        }
+        let peak = peak_bytes?;
+        if u128::from(peak) * 100
+            > u128::from(self.inputs.budget_bytes) * u128::from(STEP_UP_PEAK_PERCENT)
+        {
+            return None;
+        }
+        let up = step_up(context).min(round_down(self.inputs.model_limit));
+        if up <= context || !allowed(up) {
+            return None;
+        }
+        self.stepped_up = true;
+        self.stepping_up = true;
+        Some(up)
+    }
+
+    /// The result once the search is done: the largest validated context,
+    /// or else the largest calibration that passed.
+    pub fn result(&self) -> MacResult {
+        self.validated()
+            .unwrap_or_else(|| self.fallback(self.inputs.calibrated))
+    }
+
+    /// The result with nothing validated, standing on the calibration of
+    /// `calibrated` tokens, such as a smaller one than the search started
+    /// from when a run asked an earlier run's calibrations again.
+    pub fn fallback(&self, calibrated: u64) -> MacResult {
+        let limited_by = if self.validations == 0 {
+            let mut limited_by = format!(
+                "the memory budget: the prediction of {} tokens is not above the {}-token \
+                 calibration",
+                grouped(self.predicted),
+                grouped(self.inputs.calibrated)
+            );
+            if calibrated != self.inputs.calibrated {
+                limited_by.push_str(&format!(
+                    ", and the {}-token calibration stands",
+                    grouped(calibrated)
+                ));
+            }
+            limited_by
+        } else {
+            format!(
+                "validation failures: {} validations failed, so the {}-token calibration stands",
+                self.validations,
+                grouped(calibrated)
+            )
+        };
+        MacResult {
+            context_tokens: calibrated,
+            validated: false,
+            limited_by,
+        }
+    }
+
+    /// The validated result only, as when the time budget ran out.
+    pub fn validated(&self) -> Option<MacResult> {
+        self.passed.map(|context| MacResult {
+            context_tokens: context,
+            validated: true,
+            limited_by: self.reason(context),
+        })
+    }
+
+    fn reason(&self, context: u64) -> String {
+        if context >= self.inputs.model_limit {
+            return "the model limit".into();
+        }
+        if self.guard_limited {
+            return "guard admission at probe-time memory".into();
+        }
+        match self.failed {
+            Some((failed, failure)) if failed > context => {
+                let what = match failure {
+                    Failure::Guard => "the memory guard refused",
+                    Failure::Contract => "the resource contract stopped",
+                    Failure::Recall => "recall failed at",
+                    Failure::Decode => "decode was too slow at",
+                };
+                format!("{what} {} tokens", grouped(failed))
+            }
+            _ => "the memory budget B".into(),
+        }
+    }
+}

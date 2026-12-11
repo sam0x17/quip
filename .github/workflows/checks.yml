@@ -261,6 +261,7 @@ jobs:
           members = set(metadata["workspace_members"])
           path_attribute = re.compile(r'#\[\s*path\s*=\s*"([^"]+)"\s*\]')
           declaration = re.compile(r'(?:pub(?:\([^)]*\))?\s+)?mod\s+(?:r#)?(\w+)\s*;')
+          inline_declaration = re.compile(r'(?:pub(?:\([^)]*\))?\s+)?mod\s+(?:r#)?(\w+)\s*\{')
 
           def split_attributes(line):
               """The #[...] attributes a line starts with, and the rest of it."""
@@ -281,26 +282,43 @@ jobs:
           def submodules(source, root):
               """The files that the `mod name;` declarations of `source` load.
 
-              Quip declares out-of-line modules only at the start of a line and
-              never inside an inline module; a file loaded any other way is
-              reported, never missed.
+              Quip declares out-of-line modules only at the start of a line.
+              One inside an inline module, such as `mod probe;` in a `mod tests`
+              block, loads its file from a directory named after that module;
+              the block is followed by its rustfmt indentation, from its
+              `mod name {` line to the `}` line indented as far. A file loaded
+              any other way, or a block whose end this misreads, is reported,
+              never missed.
               """
               # A crate root or mod.rs holds its modules beside it; another file
               # in a directory named after it.
               directory = source.parent if root or source.name == "mod.rs" else source.with_suffix("")
               path = None
+              # The open inline modules: their indentation and name.
+              inline = []
               for line in source.read_text().splitlines():
+                  indent = len(line) - len(line.lstrip())
+                  if inline and line.strip() == "}" and indent == inline[-1][0]:
+                      inline.pop()
+                      path = None
+                      continue
                   attributes, rest = split_attributes(line)
                   for attribute in attributes:
                       if match := path_attribute.fullmatch(attribute):
                           path = match[1]
+                  here = directory.joinpath(*(name for _, name in inline))
                   if match := declaration.fullmatch(rest):
                       if path is not None:
-                          # #[path] is relative to the declaring file's directory.
-                          yield source.parent / path
+                          # #[path] is relative to the declaring file's
+                          # directory, or inside an inline module to its
+                          # directory.
+                          yield (here if inline else source.parent) / path
                       else:
-                          yield directory / f"{match[1]}.rs"
-                          yield directory / match[1] / "mod.rs"
+                          yield here / f"{match[1]}.rs"
+                          yield here / match[1] / "mod.rs"
+                      path = None
+                  elif match := inline_declaration.fullmatch(rest):
+                      inline.append((indent, path if path is not None else match[1]))
                       path = None
                   elif rest and not rest.startswith("//"):
                       path = None
@@ -419,7 +437,9 @@ jobs:
               for filename in files:
                   path = PurePosixPath(filename)
                   assert not path.is_absolute() and ".." not in path.parts, (name, filename)
-                  allowed = filename in generated | {"README.md", "LICENSE"}
+                  # Target sources outside src/ and tests/, such as a build
+                  # script, are allowed because `required` names them.
+                  allowed = filename in generated | required
                   assert allowed or path.parts[0] in {"src", "tests"}, (name, filename)
                   if path.suffix != ".rs":
                       continue

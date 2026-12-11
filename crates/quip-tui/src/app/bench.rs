@@ -601,6 +601,9 @@ pub async fn open_headless(
         }
     );
     chat.app.profile = profile;
+    // As `app::run`: the capacity banner's dismissals live in the state
+    // directory.
+    chat.app.probe = super::probe::Probe::new(Some(&paths.state));
     chat.app.paths = Some(paths.clone());
     if standalone_picker {
         chat.app.screen = Screen::Picker;

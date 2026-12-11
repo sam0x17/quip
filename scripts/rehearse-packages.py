@@ -190,7 +190,13 @@ def rehearse(tmp):
     )
     binary = tmp / "installed/bin/quip"
     version = subprocess.check_output([binary, "--version"], cwd=tmp, env=env, text=True).strip()
-    if version != f"quip {cli['version']}":
+    # The version names the source commit. A crate from the registry has no
+    # Git checkout, so it says `unknown` unless a packager names the commit
+    # with QUIP_BUILD_COMMIT; a full commit ID is shortened to 12 characters.
+    commit = env.get("QUIP_BUILD_COMMIT", "").strip() or "unknown"
+    if len(commit) > 12 and all(c in "0123456789abcdefABCDEF" for c in commit):
+        commit = commit[:12]
+    if version != f"quip {cli['version']} ({commit})":
         raise ValueError(f"unexpected installed version: {version}")
     print(version, flush=True)
     state, config = tmp / "state", tmp / "config"

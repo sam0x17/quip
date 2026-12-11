@@ -643,6 +643,19 @@ impl CompactionPolicy {
         }
     }
 
+    /// This policy lowered to a backend generation's context `limit`, and
+    /// the chat policy under it for the chat's own `ceiling`. A `None` keeps
+    /// the level above it. The first policy is the maximum a chat ceiling is
+    /// measured against in [`Self::ceiling_shortfall`].
+    pub fn with_ceilings(
+        self,
+        limit: Option<u64>,
+        ceiling: Option<u64>,
+    ) -> Result<(Self, Self), CompactionError> {
+        let maximum = self.with_ceiling(limit)?;
+        Ok((maximum, maximum.with_ceiling(ceiling)?))
+    }
+
     /// The policy for one request with these fixed costs. When a configured
     /// reserve, larger than the automatic one (for an external model, the
     /// one its CLI's threshold leaves), does not
@@ -692,7 +705,8 @@ impl CompactionPolicy {
         Some(format!(
             "the {}-token context cannot hold the system prompt and tool schemas (about \
              {needed} tokens) and a summary below its {}-token compaction trigger; raise the \
-             context to {} tokens or more",
+             context to {} tokens or more with a capacity measurement or a context_tokens \
+             setting, or shorten the system prompt or project instructions such as AGENTS.md",
             self.context_window,
             self.with_fixed_costs(fixed).trigger_tokens(),
             smallest_ceiling_where(LARGEST_WINDOW, holds)

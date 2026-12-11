@@ -1,6 +1,7 @@
 //! Daemon-side adapters for managed inference processes.
 
 mod controller;
+mod generations;
 mod linux_managed;
 pub mod linux_provision;
 pub mod llama;
@@ -9,8 +10,17 @@ pub mod omlx;
 mod verified_model;
 
 use crate::{Result, RuntimeError, execution::protocol};
-pub(crate) use controller::{EngineControl, EngineController, EnginePlan, EngineRoutes};
-pub use linux_managed::{ManagedLlamaPlan, check_candidate_host};
+#[cfg(test)]
+pub(crate) use controller::ProbeScript;
+pub(crate) use controller::{
+    EngineControl, EngineController, EnginePlan, EngineRequest, EngineRoutes, PROBE_CANCEL_BOUND,
+    ProbeEnd, ProbeHandle, ProbeStop,
+};
+pub use controller::{EngineIntent, INVALID_ENGINE_INTENT, read_engine_intent};
+pub use generations::{ProbeEngineClaim, ProbeGenerations};
+pub use linux_managed::{
+    ManagedLlamaPlan, candidate_host, check_candidate_host, runs_managed_llama,
+};
 use quip_types::{EngineActivity, ErrorCode};
 
 pub(crate) enum EngineShutdownPermit {
@@ -86,6 +96,14 @@ impl ManagedEngine {
                     .map_err(state_error)?
                     .map(|status| (pid, status)))
             }
+        }
+    }
+
+    /// Why a dispatch is waiting for the GPU, while one is.
+    pub(crate) fn gpu_wait(&self) -> Option<String> {
+        match self {
+            Self::Omlx(_) => None,
+            Self::Llama(engine) => engine.gpu_wait(),
         }
     }
 

@@ -228,6 +228,20 @@ fn reply(stream: &mut BufReader<UnixStream>, request: &ClientRequest, result: Se
     stream.get_mut().flush().unwrap();
 }
 
+fn refuse(stream: &mut BufReader<UnixStream>, request: &ClientRequest, error: ProtocolError) {
+    serde_json::to_writer(
+        stream.get_mut(),
+        &ServerResponse {
+            version: PROTOCOL_VERSION,
+            request_id: request.request_id,
+            result: Err(error),
+        },
+    )
+    .unwrap();
+    stream.get_mut().write_all(b"\n").unwrap();
+    stream.get_mut().flush().unwrap();
+}
+
 fn node(run: &Run, sequence: u64, payload: NodePayload) -> JournalEvent {
     JournalEvent {
         version: JOURNAL_VERSION,
@@ -355,6 +369,72 @@ fn plain_print_emits_only_the_final_text_and_fetches_full_blob_bytes() {
     );
     assert_eq!(String::from_utf8(output.stdout).unwrap(), expected);
     assert!(output.stderr.is_empty());
+}
+
+/// While a capacity probe holds new turns, print mode sends the same turn
+/// again, saying what the probe does whenever that changes, and prints the
+/// answer once the turn is accepted after the probe.
+#[test]
+fn print_mode_sends_the_same_turn_again_while_a_capacity_probe_holds_new_turns() {
+    let fixture = Fixture::new();
+    let mut command = fixture.command(false);
+    let server = std::thread::spawn(move || {
+        let (mut stream, run, first) = fixture.prepare(
+            accept(&fixture.listener),
+            Message::text(Role::User, "test input"),
+            true,
+        );
+        let ClientAction::StartTurn(turn) = first.action.clone() else {
+            unreachable!()
+        };
+        let hold = |doing: &str| ProtocolError {
+            code: ErrorCode::Busy,
+            message: format!("a hardware probe {doing}; retry the same command ID"),
+            detail: None,
+        };
+        let mut request = first;
+        for doing in [
+            "is measuring the engine (step 2 of 5)",
+            "is measuring the engine (step 2 of 5)",
+            "is starting the engine again",
+        ] {
+            refuse(&mut stream, &request, hold(doing));
+            request = read(&mut stream);
+            let ClientAction::StartTurn(again) = &request.action else {
+                panic!("expected the same turn again");
+            };
+            assert_eq!(**again, *turn);
+        }
+        reply(&mut stream, &request, receipt(turn.id, &run));
+        let request = read(&mut stream);
+        assert_events(&request);
+        reply(
+            &mut stream,
+            &request,
+            ServerResult::Events(vec![
+                node(
+                    &run,
+                    12,
+                    NodePayload::Message(Message::text(Role::Assistant, "after the probe")),
+                ),
+                ended(&run, 13, RunState::Completed),
+            ]),
+        );
+    });
+    let output = command.output().unwrap();
+    server.join().unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(output.status.success(), "{stderr}");
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        "after the probe\n"
+    );
+    assert_eq!(
+        stderr,
+        "quip: a hardware probe is measuring the engine (step 2 of 5); the prompt is sent when \
+         it ends.\nquip: a hardware probe is starting the engine again; the prompt is sent when \
+         it ends.\n"
+    );
 }
 
 #[test]
@@ -1788,20 +1868,6 @@ fn print_mode_runs_in_an_existing_override_and_says_so_on_stderr() {
             elsewhere.display()
         )
     );
-}
-
-fn refuse(stream: &mut BufReader<UnixStream>, request: &ClientRequest, error: ProtocolError) {
-    serde_json::to_writer(
-        stream.get_mut(),
-        &ServerResponse {
-            version: PROTOCOL_VERSION,
-            request_id: request.request_id,
-            result: Err(error),
-        },
-    )
-    .unwrap();
-    stream.get_mut().write_all(b"\n").unwrap();
-    stream.get_mut().flush().unwrap();
 }
 
 /// Reads the request that clears the chat's directory override, expecting

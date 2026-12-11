@@ -58,7 +58,7 @@ pub fn collect(profile_id: &str, storage: &Path) -> Hardware {
         Platform::Other => Hardware::default(),
     };
     hardware.profile_id = profile_id.into();
-    hardware.host_fingerprint = quip_runtime::capacity::host_fingerprint().into();
+    hardware.host_fingerprint = quip_runtime::capacity::host_fingerprint();
     hardware
 }
 

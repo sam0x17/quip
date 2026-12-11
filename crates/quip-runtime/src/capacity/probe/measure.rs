@@ -1,0 +1,647 @@
+//! How a probe measures: the probe engines it starts, the session that
+//! loads and asks each one, and the step runner that holds every step to
+//! the resource contract, the time budget and the user's cancel.
+//!
+//! The [Mac](MacMeasurement) and [Linux](LinuxMeasurement) measurements
+//! drive the [searches](super::search) through these traits, so tests run
+//! them against simulated engines and samplers, and the daemon against
+//! [`crate::engine::omlx::OmlxOracle`] and
+//! [`crate::engine::llama::LlamaOracle`] through a [`RecallSession`].
+
+mod linux;
+mod mac;
+
+pub use linux::{LinuxMeasurement, LinuxProbeInputs, partial_offload_context};
+pub use mac::{MacMeasurement, MacProbeInputs};
+
+use super::{
+    Abort, AbortAction, Answer, Calibration, GateFailure, GateRefusal, LinuxSampler, LinuxWatch,
+    MacSampler, MacWatch, Markers, Oracle, OracleError, ProbeTrigger, RecallPrompt, RecallSpec,
+    Sampler, TimeBudget,
+    contract::{ESCALATION_WINDOW, GATE_SAMPLES},
+    sample::Timed,
+};
+use crate::{
+    capacity::{
+        CapacityProfile, MemoryModel, PlacementFacts, ProbeAlternative, ProbeConditions,
+        ProbeEngine, ProbeMeasurements, ProbeStep, QuantizationCandidate, VramFit,
+    },
+    engine::{llama::LlamaLoad, omlx::OmlxLoad},
+};
+use std::{
+    future::Future,
+    pin::Pin,
+    sync::{Arc, Mutex, PoisonError},
+    time::Duration,
+};
+use tokio::sync::watch;
+
+/// Filler tokens in the short production-shaped request after a load.
+pub const WARMUP_FILLER_TOKENS: u64 = 1_024;
+
+/// What a probe engine's load reported.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Loaded {
+    pub load_time: Duration,
+    /// The short request of production shape after the load.
+    pub warmup: Answer,
+    /// oMLX's guard ceiling after the load.
+    pub guard_ceiling_bytes: Option<u64>,
+    /// The llama.cpp worker and its verified placement.
+    pub worker_pid: Option<u32>,
+    pub placement: Option<PlacementFacts>,
+}
+
+impl From<OmlxLoad> for Loaded {
+    fn from(load: OmlxLoad) -> Self {
+        Self {
+            load_time: load.load_time,
+            warmup: load.warmup,
+            guard_ceiling_bytes: load.guard_ceiling_bytes,
+            worker_pid: None,
+            placement: None,
+        }
+    }
+}
+
+impl From<LlamaLoad> for Loaded {
+    fn from(load: LlamaLoad) -> Self {
+        Self {
+            load_time: load.load_time,
+            warmup: load.warmup,
+            guard_ceiling_bytes: None,
+            worker_pid: load.worker_pid,
+            placement: Some(load.placement),
+        }
+    }
+}
+
+/// A started probe engine as a measurement drives it.
+pub trait ProbeSession: Send {
+    /// Load the model and answer a short request of production shape.
+    fn load(&mut self) -> impl Future<Output = Result<Loaded, OracleError>> + Send;
+
+    /// Send a recall prompt of `prompt_tokens` tokens with fresh markers.
+    fn ask(
+        &mut self,
+        prompt_tokens: u64,
+    ) -> impl Future<Output = Result<Answer, OracleError>> + Send;
+}
+
+/// A [`ProbeSession`] over an [`Oracle`]: it calibrates the backend's
+/// token count once and sizes every prompt with it.
+pub struct RecallSession<O> {
+    oracle: O,
+    spec: RecallSpec,
+    calibration: Option<Calibration>,
+}
+
+impl<O: Oracle + Send> RecallSession<O> {
+    pub fn new(oracle: O, spec: RecallSpec) -> Self {
+        Self {
+            oracle,
+            spec,
+            calibration: None,
+        }
+    }
+
+    pub fn oracle(&self) -> &O {
+        &self.oracle
+    }
+
+    async fn prompt(&mut self, target_tokens: u64) -> Result<RecallPrompt, OracleError> {
+        let calibration = match self.calibration {
+            Some(calibration) => calibration,
+            None => {
+                let calibration = Calibration::measure(self.oracle.provider(), &self.spec).await?;
+                *self.calibration.insert(calibration)
+            }
+        };
+        let target = if target_tokens == 0 {
+            calibration.overhead_tokens() + WARMUP_FILLER_TOKENS
+        } else {
+            target_tokens
+        };
+        let markers = Markers::random()
+            .map_err(|error| OracleError::Backend(format!("could not draw markers: {error}")))?;
+        RecallPrompt::build(
+            self.oracle.provider(),
+            &self.spec,
+            &calibration,
+            markers,
+            target,
+        )
+        .await
+    }
+}
+
+impl<O> ProbeSession for RecallSession<O>
+where
+    O: Oracle + Send,
+    O::Load: Into<Loaded>,
+{
+    async fn load(&mut self) -> Result<Loaded, OracleError> {
+        // Sizing the warmup counts tokens, which llama.cpp's router does
+        // only for a loaded model.
+        self.oracle.ready_to_count().await?;
+        let warmup = self.prompt(0).await?;
+        Ok(self.oracle.load(&warmup).await?.into())
+    }
+
+    async fn ask(&mut self, prompt_tokens: u64) -> Result<Answer, OracleError> {
+        let prompt = self.prompt(prompt_tokens).await?;
+        self.oracle.ask(&prompt).await
+    }
+}
+
+/// The probe engine a measurement asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EngineSpec {
+    /// The context the engine stages: the model limit on a Mac, and the
+    /// context of the load on Linux.
+    pub context_tokens: u64,
+    pub instances: u32,
+    pub ple_ssd_offload: bool,
+    /// Linux: let llama.cpp put what does not fit on the CPU, to measure
+    /// past the full-offload ceiling.
+    pub partial_offload: bool,
+}
+
+/// The processes a sampler watches: the probe engine, or on Linux the
+/// probe router's process group, and the llama.cpp worker.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Watched {
+    pub engine: Option<u32>,
+    pub worker: Option<u32>,
+}
+
+/// A probe engine that runs, ready to load.
+pub struct StartedEngine<S> {
+    pub session: S,
+    /// What crash recovery needs to stop it.
+    pub identity: Option<ProbeEngine>,
+    pub processes: Watched,
+}
+
+/// Starts and stops a run's probe engines, one at a time.
+pub trait ProbeEngines: Send {
+    type Session: ProbeSession;
+
+    fn start(
+        &mut self,
+        spec: EngineSpec,
+    ) -> impl Future<Output = Result<StartedEngine<Self::Session>, OracleError>> + Send;
+
+    /// Stop the running probe engine, if any: SIGTERM, then SIGKILL of its
+    /// process group after 10 seconds.
+    fn stop(&mut self) -> impl Future<Output = ()> + Send;
+}
+
+/// A [`Sampler`] a measurement can point at its probe engine.
+pub trait ProbeSampler: Sampler {
+    fn watch(&mut self, processes: Watched);
+}
+
+impl ProbeSampler for MacSampler {
+    fn watch(&mut self, processes: Watched) {
+        self.watch_engine(processes.engine);
+    }
+}
+
+impl ProbeSampler for LinuxSampler {
+    fn watch(&mut self, processes: Watched) {
+        self.own_group(processes.engine);
+        self.watch_worker(processes.worker);
+    }
+}
+
+/// A probe's cancel, from the user or a stopping daemon. Clones share it.
+#[derive(Clone, Debug)]
+pub struct ProbeCancel(Arc<watch::Sender<bool>>);
+
+impl Default for ProbeCancel {
+    fn default() -> Self {
+        Self(Arc::new(watch::channel(false).0))
+    }
+}
+
+impl ProbeCancel {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn cancel(&self) {
+        self.0.send_replace(true);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        *self.0.borrow()
+    }
+
+    /// Resolves once the probe is cancelled.
+    pub async fn cancelled(&self) {
+        let mut receiver = self.0.subscribe();
+        // The sender lives in `self`, so the wait ends only by a cancel.
+        let _ = receiver.wait_for(|cancelled| *cancelled).await;
+    }
+}
+
+/// Why a run ended without measuring, with nothing changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeferReason {
+    /// Turns or shells kept the engine busy past the wait.
+    Busy,
+    /// Another compute job uses the GPU.
+    GpuBusy,
+    /// The host's memory is under pressure.
+    MemoryPressure,
+    /// An automatic probe would have loaded the weights from disk.
+    ColdWeights,
+}
+
+impl DeferReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Busy => "busy",
+            Self::GpuBusy => "gpu_busy",
+            Self::MemoryPressure => "memory_pressure",
+            Self::ColdWeights => "cold_weights",
+        }
+    }
+}
+
+/// What a measurement found, for the decision.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProbeResult {
+    pub context_tokens: u64,
+    /// Mac: 32,768. Linux: `min(32,768, C / 8)`.
+    pub output_tokens: u32,
+    pub instances: u32,
+    /// The count the instance plan recommends, which differs from
+    /// `instances` only under a pin.
+    pub recommended_instances: u32,
+    pub ple_ssd_offload: bool,
+    pub quantization: Option<String>,
+    /// A validation passed at the context, rather than a calibration
+    /// standing in after validations failed.
+    pub validated: bool,
+    pub limited_by: String,
+    /// Why the instance count and slots are what they are.
+    pub reasons: Vec<String>,
+    pub alternatives: Vec<ProbeAlternative>,
+    pub quantizations: Vec<QuantizationCandidate>,
+    pub steps: Vec<ProbeStep>,
+    pub conditions: ProbeConditions,
+    pub memory_model: Option<MemoryModel>,
+    pub vram_model: Option<VramFit>,
+    /// The receipt method's backend and mode, such as `omlx resident`.
+    pub method_label: String,
+    /// The receipt method's account of the validation, such as
+    /// `validated 589824 (recall 4/4, peak 101.2 GiB of B 104.9 GiB)`.
+    pub method_summary: String,
+}
+
+/// How a measurement ended.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Measured {
+    Result(Box<ProbeResult>),
+    Deferred { reason: DeferReason, detail: String },
+    Cancelled,
+    Failed(String),
+}
+
+/// One progress update.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StepProgress {
+    pub step: u32,
+    pub steps: u32,
+    pub detail: String,
+    pub eta: Option<Duration>,
+    /// A line the client shows once, such as what a cold load costs.
+    pub notice: Option<String>,
+}
+
+/// What a measurement reports to the run while it measures.
+pub trait MeasureRecorder: Send {
+    /// The running probe engine, or none, written to `probe-run.json`
+    /// before the measurement goes on.
+    fn engine(&mut self, engine: Option<ProbeEngine>) -> std::io::Result<()>;
+    /// Loads and calibrations a later run may reuse.
+    fn measurements(&mut self, measurements: ProbeMeasurements) -> std::io::Result<()>;
+    fn progress(&mut self, progress: StepProgress);
+}
+
+/// What a measurement knows about its run.
+pub struct MeasureContext<'a> {
+    pub run_id: &'a str,
+    pub trigger: ProbeTrigger,
+    pub profile: &'a CapacityProfile,
+    pub cancel: ProbeCancel,
+    /// Measurements of an earlier run of this profile that may be reused.
+    pub reusable: Option<ProbeMeasurements>,
+    pub recorder: &'a mut dyn MeasureRecorder,
+}
+
+/// A backend's measurement.
+pub trait Measurement: Send {
+    fn measure(
+        &mut self,
+        context: &mut MeasureContext<'_>,
+    ) -> impl Future<Output = Measured> + Send;
+}
+
+/// A step's contract watch.
+pub(crate) trait StepWatch: Send {
+    type Sample;
+    fn observe(&mut self, sample: Self::Sample) -> Option<Abort>;
+    fn cancelled(&mut self, at: Duration);
+    fn must_stop_engine(&self) -> bool;
+}
+
+impl StepWatch for MacWatch {
+    type Sample = super::MacSample;
+    fn observe(&mut self, sample: Self::Sample) -> Option<Abort> {
+        MacWatch::observe(self, sample)
+    }
+    fn cancelled(&mut self, at: Duration) {
+        MacWatch::cancelled(self, at);
+    }
+    fn must_stop_engine(&self) -> bool {
+        MacWatch::must_stop_engine(self)
+    }
+}
+
+impl StepWatch for LinuxWatch {
+    type Sample = super::LinuxSample;
+    fn observe(&mut self, sample: Self::Sample) -> Option<Abort> {
+        LinuxWatch::observe(self, sample)
+    }
+    fn cancelled(&mut self, at: Duration) {
+        LinuxWatch::cancelled(self, at);
+    }
+    fn must_stop_engine(&self) -> bool {
+        LinuxWatch::must_stop_engine(self)
+    }
+}
+
+/// How a step ended.
+#[derive(Debug)]
+pub(crate) enum Stepped<T> {
+    Done(T),
+    /// The resource contract stopped the step. `stop_engine` says the probe
+    /// engine must stop now: another job appeared, or its memory did not
+    /// settle after the request was cancelled.
+    Aborted {
+        abort: Abort,
+        stop_engine: bool,
+    },
+    Cancelled,
+    /// The hard time budget ran out during the step.
+    OutOfTime,
+}
+
+/// Runs steps while sampling the host, as one run's sampler and budget.
+pub(crate) struct Stepper<S: Sampler> {
+    sampler: Arc<Mutex<S>>,
+    cancel: ProbeCancel,
+    pub budget: TimeBudget,
+}
+
+impl<S> Stepper<S>
+where
+    S: ProbeSampler + 'static,
+    S::Sample: 'static,
+{
+    pub fn new(sampler: Arc<Mutex<S>>, cancel: ProbeCancel, budget: TimeBudget) -> Self {
+        Self {
+            sampler,
+            cancel,
+            budget,
+        }
+    }
+
+    fn interval(&self) -> Duration {
+        self.sampler
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .interval()
+    }
+
+    pub fn watch(&self, processes: Watched) {
+        self.sampler
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .watch(processes);
+    }
+
+    /// Read the host on a blocking thread.
+    pub async fn sample(&self) -> S::Sample {
+        let sampler = Arc::clone(&self.sampler);
+        match tokio::task::spawn_blocking(move || {
+            sampler
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .sample()
+        })
+        .await
+        {
+            Ok(sample) => sample,
+            Err(error) => std::panic::resume_unwind(error.into_panic()),
+        }
+    }
+
+    async fn tick(&self) -> bool {
+        let cancel = self.cancel.clone();
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => false,
+            () = tokio::time::sleep(self.interval()) => true,
+        }
+    }
+
+    /// Samples for at least `window` and [`GATE_SAMPLES`] samples, or
+    /// `None` when the run is cancelled or out of time first.
+    pub async fn collect(&self, window: Duration) -> Option<Vec<S::Sample>> {
+        if self.budget.exhausted() || self.cancel.is_cancelled() {
+            return None;
+        }
+        let mut samples = vec![self.sample().await];
+        loop {
+            let span = samples
+                .last()
+                .map(Timed::at)
+                .unwrap_or_default()
+                .saturating_sub(samples[0].at());
+            if samples.len() >= GATE_SAMPLES && span >= window {
+                return Some(samples);
+            }
+            if self.budget.exhausted() || !self.tick().await {
+                return None;
+            }
+            samples.push(self.sample().await);
+            // Keep the samples bounded: only the window's are judged.
+            if samples.len() > 4 * GATE_SAMPLES.max(64) {
+                samples.remove(0);
+            }
+        }
+    }
+
+    /// Run `work` as one step watched by `watch`, which already holds the
+    /// step's baseline. A contract abort that cancels the request drops
+    /// `work`, then keeps sampling until the escalation rule settles
+    /// whether the engine must stop.
+    pub async fn step<W, F>(&self, watch: &mut W, work: F) -> Stepped<F::Output>
+    where
+        W: StepWatch<Sample = S::Sample>,
+        F: Future,
+    {
+        if self.budget.exhausted() {
+            return Stepped::OutOfTime;
+        }
+        let mut work: Option<Pin<Box<F>>> = Some(Box::pin(work));
+        let cancel = self.cancel.clone();
+        let abort = loop {
+            let Some(running) = work.as_mut() else {
+                unreachable!("the work runs until the step ends");
+            };
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Stepped::Cancelled,
+                output = running => {
+                    let sample = self.sample().await;
+                    return match watch.observe(sample) {
+                        Some(abort) => {
+                            let stop_engine = abort.action() == AbortAction::StopEngine;
+                            Stepped::Aborted { abort, stop_engine }
+                        }
+                        None => Stepped::Done(output),
+                    };
+                }
+                () = tokio::time::sleep(self.interval()) => {
+                    let sample = self.sample().await;
+                    let at = sample.at();
+                    if let Some(abort) = watch.observe(sample) {
+                        break (abort, at);
+                    }
+                    if self.budget.exhausted() {
+                        return Stepped::OutOfTime;
+                    }
+                }
+            }
+        };
+        let (abort, at) = abort;
+        // Cancel the request.
+        drop(work.take());
+        if abort.action() == AbortAction::StopEngine {
+            return Stepped::Aborted {
+                abort,
+                stop_engine: true,
+            };
+        }
+        watch.cancelled(at);
+        loop {
+            if !self.tick().await {
+                return Stepped::Cancelled;
+            }
+            let sample = self.sample().await;
+            let settled = sample.at().saturating_sub(at) >= 2 * ESCALATION_WINDOW;
+            watch.observe(sample);
+            if watch.must_stop_engine() {
+                return Stepped::Aborted {
+                    abort,
+                    stop_engine: true,
+                };
+            }
+            if settled {
+                return Stepped::Aborted {
+                    abort,
+                    stop_engine: false,
+                };
+            }
+        }
+    }
+}
+
+/// How a measurement stops early.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum End {
+    Cancelled,
+    OutOfTime,
+    Deferred(DeferReason, String),
+    Failed(String),
+}
+
+/// What a run without a validated result says when its hard time budget
+/// runs out.
+pub const OUT_OF_TIME: &str =
+    "the probe's hard time budget ran out before a validation passed; the previous limits stay";
+
+impl End {
+    pub(crate) fn record(error: std::io::Error) -> Self {
+        Self::Failed(format!("could not record the probe run: {error}"))
+    }
+
+    /// Why a wait stopped early.
+    pub(crate) fn interrupted(cancel: &ProbeCancel) -> Self {
+        if cancel.is_cancelled() {
+            Self::Cancelled
+        } else {
+            Self::OutOfTime
+        }
+    }
+
+    pub(crate) fn measured(self) -> Measured {
+        match self {
+            Self::Cancelled => Measured::Cancelled,
+            Self::OutOfTime => Measured::Failed(OUT_OF_TIME.into()),
+            Self::Deferred(reason, detail) => Measured::Deferred { reason, detail },
+            Self::Failed(detail) => Measured::Failed(detail),
+        }
+    }
+
+    /// A start gate's refusal: cold weights, another GPU job, or memory
+    /// pressure defer the run; a host the gate cannot read fails it.
+    pub(crate) fn gate(refusal: &GateRefusal) -> Self {
+        let any = |test: fn(&GateFailure) -> bool| refusal.failures.iter().any(test);
+        let detail = refusal.to_string();
+        if any(|failure| matches!(failure, GateFailure::ColdWeights { .. })) {
+            Self::Deferred(DeferReason::ColdWeights, detail)
+        } else if any(|failure| {
+            matches!(
+                failure,
+                GateFailure::ForeignCompute(_) | GateFailure::Utilization { .. }
+            )
+        }) {
+            Self::Deferred(DeferReason::GpuBusy, detail)
+        } else if any(|failure| {
+            matches!(
+                failure,
+                GateFailure::Unreadable(_) | GateFailure::TooShort { .. }
+            )
+        }) {
+            Self::Failed(detail)
+        } else {
+            Self::Deferred(DeferReason::MemoryPressure, detail)
+        }
+    }
+}
+
+/// Milliseconds of a duration, for reports.
+pub(crate) fn millis(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// Tokens per second as a report records them.
+pub(crate) fn rate(rate: Option<f64>) -> Option<u32> {
+    rate.filter(|rate| rate.is_finite() && *rate >= 0.0)
+        .map(|rate| rate.round().min(f64::from(u32::MAX)) as u32)
+}
+
+/// Prefill tokens per second of `answer`, timed to its first token.
+pub(crate) fn prefill_rate(answer: &Answer) -> Option<f64> {
+    let first = answer.first_token?.as_secs_f64();
+    (first > 0.0).then(|| answer.counted_tokens as f64 / first)
+}
+
+#[cfg(test)]
+pub(crate) mod tests;

@@ -131,7 +131,7 @@ async fn permissions_and_a_model_on_a_busy_managed_daemon_save_the_permissions_a
 
     // Saving the same draft again sends only the model.
     seen.lock().unwrap().clear();
-    let applied = save_scripted(&session, &edited, &seen, Ok(Rest::Applied(None)))
+    let applied = save_scripted(&session, &edited, &seen, Ok(Rest::Applied(None, None)))
         .await
         .unwrap();
     assert_eq!(applied.message, "Shared settings applied.");
@@ -362,7 +362,7 @@ async fn combined_saves_name_what_applied_and_what_waits() {
         ),
         (
             model,
-            Ok(Rest::Applied(None)),
+            Ok(Rest::Applied(None, None)),
             "Shared settings applied.",
             false,
         ),

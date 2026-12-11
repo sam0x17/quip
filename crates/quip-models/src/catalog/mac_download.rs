@@ -1,4 +1,7 @@
-use super::CatalogEntry;
+use super::{
+    CatalogEntry, ModelVariant,
+    quant::{QuantFormat, QuantTier, TierFile, TierFileRole},
+};
 use crate::download::{Artifact, ArtifactManifest, DownloadError};
 use reqwest::Url;
 use serde::Deserialize;
@@ -22,6 +25,55 @@ struct SnapshotFile<'a> {
     path: &'a str,
     size: u64,
     sha256: &'a str,
+}
+
+const MAC_TIER_ID: &str = "oQ8e";
+
+const fn mac_tier(entry: &CatalogEntry, files: &'static [TierFile]) -> QuantTier {
+    QuantTier {
+        id: MAC_TIER_ID,
+        format: QuantFormat::MlxBits {
+            bits: 8,
+            recipe: Some(MAC_TIER_ID),
+        },
+        quality_rank: 1,
+        files,
+        pins: Some(entry.mac_artifact),
+    }
+}
+
+const fn snapshot(path: &'static str, size: u64) -> TierFile {
+    TierFile {
+        role: TierFileRole::Snapshot,
+        path,
+        size,
+        // Unified memory: GPU and host share one pool.
+        gpu_resident_bytes: None,
+        mtp_bytes: 0,
+        sha256: None,
+    }
+}
+
+const ABLITERATED_MAC: [QuantTier; 1] = [mac_tier(
+    &super::MODEL_CATALOG[0],
+    &[snapshot(
+        "Qwen4-35B-A3B-Uncensored-oQ8e-mtp",
+        62_059_353_720,
+    )],
+)];
+const STANDARD_MAC: [QuantTier; 1] = [mac_tier(
+    &super::MODEL_CATALOG[1],
+    &[snapshot("Qwen4-35B-A3B-oQ8e-mtp", 62_059_354_716)],
+)];
+
+/// The Mac quantization ladder: the one pinned 8-bit MLX snapshot (oMLX's
+/// `oQ8e` mixed-precision layout). Its file facts match the embedded
+/// snapshot metadata [`mac_download_manifest`] reads.
+pub fn mac_ladder(entry: &CatalogEntry) -> &'static [QuantTier] {
+    match entry.variant {
+        ModelVariant::Abliterated => &ABLITERATED_MAC,
+        ModelVariant::Standard => &STANDARD_MAC,
+    }
 }
 
 /// Build the verified-download manifest for the selected Mac catalog entry.
@@ -69,6 +121,10 @@ mod tests {
         for (entry, bytes) in MODEL_CATALOG.iter().zip([62_059_353_720, 62_059_354_716]) {
             let manifest = mac_download_manifest(entry).unwrap();
             assert_eq!(manifest.total_bytes(), bytes);
+            let ladder = mac_ladder(entry);
+            assert_eq!(ladder[0].total_bytes(), manifest.total_bytes());
+            assert_eq!(ladder[0].pins, Some(entry.mac_artifact));
+            assert_eq!(Some(ladder[0].files[0].path), entry.mac_artifact.directory);
             let files = manifest.artifacts();
             assert_eq!(files.len(), 28);
             for path in (1..=13)

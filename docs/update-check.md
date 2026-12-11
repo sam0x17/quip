@@ -366,11 +366,16 @@ own progress.
    custom Cargo home keeps its source replacement, registries and proxies.
    Nothing installed changes in this step.
 5. **Inspect and verify.** The temporary tracker must record `quip-cli
-   <version>` from crates.io, and the built `quip --version` must print
-   `quip <version>` within 30 seconds; the first run of a freshly linked
-   binary on macOS includes a security scan. The check runs in its own
-   process group, so a Ctrl-C reaches only Quip, which stops the check and
-   cancels. Quip checks once more for a pending Ctrl-C before step 6.
+   <version>` from crates.io, and the built `quip --version` must print one
+   line within 30 seconds: `quip <version>`, as 0.1.0 does, or `quip
+   <version> (<detail>)`, where the detail is the source commit, a
+   packager's `QUIP_BUILD_COMMIT` or `unknown`, as a build from crates.io
+   says. Another release, an empty detail or a second line fails. The first
+   run of a freshly linked binary on macOS includes a security scan. Later
+   releases keep this line's form, since a release with this check refuses
+   any other. The check runs in its own process group, so a Ctrl-C reaches
+   only Quip, which stops the check and cancels. Quip checks once more for a
+   pending Ctrl-C before step 6.
 6. **Hand over to the service.** Only when `<config>/service/owner.json`
    exists and the service runs this install's build. Before step 4, Quip
    reads the service status and hashes the launcher: the service's current
@@ -458,7 +463,7 @@ reported with what it changed, and Quip exits without opening the chat.
 | The release was yanked, or the index answers 404 | `Quip 0.1.2 is no longer available on crates.io. Quip 0.1.0 is unchanged.` | Same |
 | Ctrl-C during the build, the check of the new binary, or while waiting for active turns | `Update cancelled. Quip 0.1.0 is unchanged.` | Exit 130 |
 | The temporary tracker records something else | `Update failed: Cargo recorded <package> instead of quip-cli 0.1.2. Quip 0.1.0 is unchanged.` | Enter opens the chat |
-| The new binary fails `--version` | `Update failed: Quip 0.1.2 did not start (<detail>). Quip 0.1.0 is unchanged.` | Enter opens the chat |
+| The new binary fails `--version`, or prints neither `quip 0.1.2` nor `quip 0.1.2 (<detail>)` | `Update failed: Quip 0.1.2 did not start (<detail>). Quip 0.1.0 is unchanged.` | Enter opens the chat |
 | Service activation fails | `Update failed: the Quip daemon could not switch to 0.1.2: <error>` (the runtime's error says whether the previous generation was restored) | Exit 1 |
 | The service reports another generation, or a pending one | `Update failed: the Quip service did not activate 0.1.2. Run quip daemon status to check it.` | Exit 1 |
 | Installing over the launcher fails, or Ctrl-C during it | `The Quip daemon now runs 0.1.2, but installing the quip command failed: <reason>. Run cargo install --locked quip-cli@0.1.2 to finish.` (without a service: `Installing Quip 0.1.2 over the quip command failed: ...`) | Exit 1 |
@@ -578,7 +583,9 @@ state, config and Cargo roots, fixture trackers and index bodies, and derive
   flag, and the offline second pass; the `CARGO_HOME` rule; a Cargo killed by
   SIGINT, or failing with a Ctrl-C pending, is a cancel; the service follows
   only when its current or previous generation is the launcher's digest; the
-  JSON result of `quip update`; the busy retry loop, Ctrl-C while waiting,
+  JSON result of `quip update`; the `--version` line with and without a
+  build detail, and another release, a malformed detail or extra lines
+  refused; the busy retry loop, Ctrl-C while waiting,
   and a non-busy failure, with the runtime's `ServiceStatus` and
   `ServiceError`; and a service manager built from the candidate after the
   launcher was renamed over and removed.
@@ -607,7 +614,8 @@ state, config and Cargo roots, fixture trackers and index bodies, and derive
   group, as a terminal sends it, while Cargo stalls and while the new
   binary's `--version` stalls, prints "Update cancelled", exits 130, and
   leaves the tracker, the launcher and no build directory; a fake `cargo`
-  that installs a script answering `--version` as "next" runs twice with the
+  that installs a script answering `--version` as "next (unknown)", as a
+  build from crates.io does, runs twice with the
   expected argv, the second offline with the same target directory, updates
   the tracker and launcher, and the chat opens on the script, which receives
   `--updated-from <version>` before the original arguments. The **Update

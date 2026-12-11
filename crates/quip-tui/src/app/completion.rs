@@ -85,6 +85,10 @@ pub(super) const COMMANDS: &[(&str, &str)] = &[
         "[tool-id] succeeded|failed — Record what a tool call with an unknown outcome did",
     ),
     (
+        "probe",
+        "Measure how much context and how many instances fit",
+    ),
+    (
         "effort",
         "<level> — Set reasoning effort (opens the /model panel)",
     ),
@@ -873,7 +877,7 @@ mod tests {
                 "  tree           Navigate session tree (switch branches)",
                 "  thinking       <level> — Set thinking level",
                 "  scoped-models  Enable/disable models for Ctrl+P cycling",
-                "  (1/34)",
+                "  (1/35)",
             ]
         );
         // Up wraps to the last entry, the built-in MCP extension's command.

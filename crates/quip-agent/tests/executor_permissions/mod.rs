@@ -366,6 +366,7 @@ async fn a_widening_during_threshold_compaction_reaches_the_request_after_it() {
     fixture.executor.inference_router = Some(Arc::new(CeilingRouter {
         provider: fixture.executor.provider.clone(),
         ceiling: Some(65_536),
+        limit: None,
         estimator: None,
     }));
     let ceiling = Ceiling::install(&mut fixture, AgentPermissions::RESEARCH);
@@ -721,6 +722,7 @@ impl InferenceRouter for SmallContext {
                 gate: None,
                 reasoning: None,
                 context_tokens: Some(65_536),
+                context_limit: None,
                 model: None,
                 policy: None,
                 larger_policies: Vec::new(),

@@ -6,6 +6,7 @@
 mod config;
 mod http;
 mod managed;
+mod probe;
 pub mod provision;
 mod verified_model;
 
@@ -13,9 +14,11 @@ mod verified_model;
 pub(crate) mod tests;
 
 pub(crate) use config::validate_preferences;
-pub use config::{OmlxConfig, PreparedOmlx};
+pub use config::{OmlxConfig, PreparedOmlx, maximum_instances_for_memory};
+pub(crate) use config::{capacity_preset_digest, output_tokens};
 pub(crate) use managed::ManagedInference;
 pub use managed::{ManagedOmlxPlan, maximum_instances};
+pub use probe::{OmlxLoad, OmlxOracle};
 pub use verified_model::{record_verified_model, verified_model_path, verify_model_for_setup};
 
 pub(crate) use http::Control as LocalOmlxControl;
@@ -174,6 +177,9 @@ pub struct OmlxEngine {
     pid: u32,
     control: Control,
     admission: OmlxAdmission,
+    /// A capacity probe engine's claim on its probe, kept until the server
+    /// has exited.
+    probe: Option<crate::engine::ProbeEngineClaim>,
 }
 
 pub(crate) struct OmlxShutdownPermit(OwnedRwLockWriteGuard<()>);
@@ -263,6 +269,7 @@ impl OmlxEngine {
                 api_key: prepared.api_key.clone(),
                 aliases: prepared.aliases.clone(),
             })),
+            probe: None,
         };
         let readiness = timeout(startup_timeout, engine.wait_until_ready())
             .await
@@ -304,11 +311,23 @@ impl OmlxEngine {
         self.admission.clone()
     }
 
+    /// The server's process ID.
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+
     pub(crate) async fn wait_for_exit(&mut self) -> Result<(), OmlxError> {
         let result = self.child.wait().await;
-        self.admission.0.open.store(false, Ordering::Release);
+        self.exited();
         result?;
         Ok(())
+    }
+
+    /// The server has exited and been reaped: close admission, and give a
+    /// probe engine's claim back so the probe may start the next engine.
+    fn exited(&mut self) {
+        self.admission.0.open.store(false, Ordering::Release);
+        self.probe = None;
     }
 
     /// Read status without issuing a model request or affecting idle unload.
@@ -363,6 +382,7 @@ impl OmlxEngine {
         match timeout(SHUTDOWN_TIMEOUT, self.child.wait()).await {
             Ok(result) => {
                 result?;
+                self.exited();
                 Ok(())
             }
             Err(_) if force => {
@@ -370,6 +390,7 @@ impl OmlxEngine {
                 timeout(SHUTDOWN_TIMEOUT, self.child.wait())
                     .await
                     .map_err(|_| OmlxError::ShutdownTimeout)??;
+                self.exited();
                 Ok(())
             }
             Err(_) => Err(OmlxError::ShutdownTimeout),
@@ -379,7 +400,7 @@ impl OmlxEngine {
     fn check_live(&mut self) -> Result<bool, OmlxError> {
         let running = self.child.try_wait()?.is_none();
         if !running {
-            self.admission.0.open.store(false, Ordering::Release);
+            self.exited();
         }
         Ok(running)
     }

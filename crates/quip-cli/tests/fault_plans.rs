@@ -83,6 +83,8 @@ fn private_root() -> tempfile::TempDir {
     root
 }
 
+/// The suffix follows the build's version and commit, which the doctor
+/// test checks on their own.
 #[test]
 fn version_names_fault_injection_only_in_a_build_that_has_it() {
     let output = run(Command::new(QUIP).arg("--version").env_clear());
@@ -94,7 +96,7 @@ fn version_names_fault_injection_only_in_a_build_that_has_it() {
     };
     assert_eq!(
         String::from_utf8(output.stdout).unwrap(),
-        format!("quip {}{suffix}\n", env!("CARGO_PKG_VERSION"))
+        format!("{}{suffix}\n", quip_runtime::build_identity())
     );
 }
 

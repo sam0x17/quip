@@ -115,6 +115,12 @@ impl MessagesRequest {
 
 /// Builds the Messages request for `request`.
 pub fn build(request: &CompletionRequest, plan: &RequestPlan<'_>) -> Result<MessagesRequest> {
+    if request.ignore_eos {
+        return Err(ModelError::new(
+            ErrorKind::InvalidRequest,
+            "only llama.cpp can generate past the end-of-sequence token",
+        ));
+    }
     let cache_control = plan.cache.map(cache_control);
     let mut betas: Vec<String> = Vec::new();
     let mut body = Map::new();

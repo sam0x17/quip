@@ -76,6 +76,9 @@ impl Source for Host {
             draft,
             models: Vec::new(),
             max_instances: None,
+            instance_report: None,
+            memory: None,
+            hardware_probe: None,
             session: self.session.clone(),
             preferences: self.preferences.clone(),
             overview: Default::default(),
@@ -204,7 +207,8 @@ fn choose(app: &mut App, index: usize, actions: &mpsc::Sender<Action>) {
 /// Opens a page of the main page, from the main page.
 fn open(app: &mut App, row: MainRow, actions: &mpsc::Sender<Action>) {
     assert!(matches!(modal(app).mode, Mode::Main));
-    choose(app, row.index(), actions);
+    let index = modal(app).main_index(row);
+    choose(app, index, actions);
 }
 
 /// Changes `setting` on the Terminal interface page, which is open.
@@ -278,7 +282,10 @@ async fn the_terminal_interface_page_lists_its_rows() {
     // The way back has neither a description nor the change hint.
     choose(&mut app, Setting::INTERFACE.len(), &actions);
     assert!(matches!(modal(&app).mode, Mode::Main));
-    assert_eq!(modal(&app).selected, MainRow::Interface.index());
+    assert_eq!(
+        modal(&app).selected,
+        modal(&app).main_index(MainRow::Interface)
+    );
 }
 
 /// The rows show the saved values, Show thinking what the transcript shows,
@@ -303,11 +310,11 @@ async fn the_rows_show_saved_values_and_the_live_layout() {
     app.command("/settings", &actions);
     let main = modal(&app).main_options();
     assert_eq!(
-        main[MainRow::Context.index()],
+        main[modal(&app).main_index(MainRow::Context)],
         "Context policy: compaction off"
     );
     assert_eq!(
-        main[MainRow::ModelThinking.index()],
+        main[modal(&app).main_index(MainRow::ModelThinking)],
         "Thinking per model: 2 configured"
     );
     open(&mut app, MainRow::Interface, &actions);
@@ -537,7 +544,7 @@ async fn automatic_compaction_changes_the_footer_at_once() {
     press(&mut app, KeyCode::Char(' '), &actions);
     assert!(!app.effective_profile().unwrap().automatic_compaction);
     assert_eq!(
-        modal(&app).main_options()[MainRow::Context.index()],
+        modal(&app).main_options()[modal(&app).main_index(MainRow::Context)],
         "Context policy: compaction off"
     );
     finish_writes(&mut app, &actions).await;
@@ -721,9 +728,12 @@ async fn the_level_pages_save_a_level_per_model_and_return() {
     // Escape on the first page returns to the main page on its row.
     press(&mut app, KeyCode::Esc, &actions);
     assert!(matches!(modal(&app).mode, Mode::Main));
-    assert_eq!(modal(&app).selected, MainRow::ModelThinking.index());
     assert_eq!(
-        modal(&app).main_options()[MainRow::ModelThinking.index()],
+        modal(&app).selected,
+        modal(&app).main_index(MainRow::ModelThinking)
+    );
+    assert_eq!(
+        modal(&app).main_options()[modal(&app).main_index(MainRow::ModelThinking)],
         "Thinking per model: none"
     );
     assert!(modal(&app).original == modal(&app).draft);
@@ -1211,7 +1221,8 @@ async fn the_preset_saves_thinking_at_once_and_the_switches_with_the_draft() {
     // The save carries the switches with the thinking choice the terminal
     // shows, which the host leaves out.
     press(&mut app, KeyCode::Esc, &actions);
-    choose(&mut app, MainRow::Save.index(), &actions);
+    let index = modal(&app).main_index(MainRow::Save);
+    choose(&mut app, index, &actions);
     for _ in 0..200 {
         if app.settings.is_none() {
             break;
@@ -1242,7 +1253,8 @@ async fn a_draft_save_waits_for_the_writes_not_finished() {
         choose(&mut app, 1, &actions);
         app.settings.as_mut().unwrap().draft.context.reserve_tokens = Some(4096);
         press(&mut app, KeyCode::Esc, &actions);
-        choose(&mut app, MainRow::Save.index(), &actions);
+        let index = modal(&app).main_index(MainRow::Save);
+        choose(&mut app, index, &actions);
         assert!(modal(&app).pending());
         for _ in 0..20 {
             app.poll_settings(&actions);

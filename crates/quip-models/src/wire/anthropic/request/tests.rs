@@ -80,6 +80,7 @@ fn request(messages: Vec<RequestMessage>) -> CompletionRequest {
         reasoning: None,
         sampling: None,
         max_output_tokens: None,
+        ignore_eos: false,
     }
 }
 

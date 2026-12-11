@@ -5,18 +5,19 @@ mod info;
 mod levels;
 mod thinking;
 
+use super::models::grouped;
 use crate::{
     editor::Editor,
     settings::{
-        Draft, ModelSummary, Overview, ProfileFuture, SaveControl, SaveStatus, Session, Snapshot,
-        Source,
+        Draft, InstanceReport, InstanceRow, MemoryChoices, ModelSummary, Overview, ProfileFuture,
+        SaveControl, SaveStatus, Session, Snapshot, Source,
     },
     transcript::safe_text,
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use immediate::{Setting, Shown};
 use quip_runtime::RuntimePaths;
-use quip_types::{ChatModelState, DisplayProfile, ThinkingLevel, TranscriptPreset};
+use quip_types::{ChatModelState, DisplayProfile, MemoryMode, ThinkingLevel, TranscriptPreset};
 use ratatui::{
     style::{Modifier, Style},
     text::{Line, Span},
@@ -39,12 +40,16 @@ const EDIT_HINT: &[(&str, &str)] = &[
 const INPUT_HINT: &[(&str, &str)] = &[("enter", "submit"), ("escape/ctrl+c", "cancel")];
 const MODEL_TITLE: &str = "Model for all Quip agents";
 const INSTANCE_TITLE: &str = "Separate model copies in RAM";
+const INSTANCE_CHANGE_CHOICES: [&str; 3] = ["Apply and probe", "Apply", "Cancel"];
 const IDLE_TITLE: &str = "Idle seconds before unloading (0 keeps models loaded)";
+const MEMORY_TITLE: &str = "Model memory";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Effect {
     Stay,
     Close,
+    /// Open the hardware probe's plan, as `/probe` does.
+    Probe,
     /// A setting that saves at once took its next value, which the panel
     /// shows; `previous` is the value it showed before.
     Change {
@@ -63,11 +68,15 @@ pub(super) enum Effect {
 }
 
 /// The rows of the main page, in order. Code finds a row by what it is,
-/// never by its position, so adding a row moves no other row's behavior.
+/// never by its position, so adding a row moves no other row's behavior. A
+/// managed engine adds the model memory and hardware probe rows after the
+/// instance count.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MainRow {
     Model,
     Instances,
+    Memory,
+    Probe,
     IdleUnload,
     Backend,
     Lightpanda,
@@ -92,9 +101,11 @@ enum MainRow {
     Close,
 }
 
-const MAIN_ROWS: [MainRow; 24] = [
+const MAIN_ROWS: [MainRow; 26] = [
     MainRow::Model,
     MainRow::Instances,
+    MainRow::Memory,
+    MainRow::Probe,
     MainRow::IdleUnload,
     MainRow::Backend,
     MainRow::Lightpanda,
@@ -118,12 +129,6 @@ const MAIN_ROWS: [MainRow; 24] = [
     MainRow::Save,
     MainRow::Close,
 ];
-
-impl MainRow {
-    fn index(self) -> usize {
-        MAIN_ROWS.iter().position(|row| *row == self).unwrap()
-    }
-}
 
 /// What the daemon reported, for the read-only rows and the context page.
 #[derive(Default)]
@@ -165,6 +170,9 @@ pub(super) struct Modal {
     session: Arc<dyn Session>,
     models: Vec<ModelSummary>,
     max_instances: Option<u32>,
+    instance_report: Option<InstanceReport>,
+    memory: Option<MemoryChoices>,
+    hardware_probe: Option<String>,
     overview: Overview,
     live: Live,
     original: Draft,
@@ -206,7 +214,15 @@ enum Mode {
     Main,
     Model,
     Instances,
+    /// Confirm a count that differs from the one measured, or automatic
+    /// while it runs another count than the measurement recommends.
+    InstanceChange(Box<Draft>),
+    Memory,
+    /// Confirm a memory mode without a measurement at the draft's count.
+    MemoryChange(Box<Draft>),
     Unavailable(&'static str, &'static str),
+    /// A read-only explanation the host wrote.
+    Note(&'static str, String),
     Appearance,
     Interface,
     Agents(agents::Page),
@@ -269,6 +285,9 @@ impl Modal {
             draft,
             models,
             max_instances,
+            instance_report,
+            memory,
+            hardware_probe,
             session,
             preferences,
             overview,
@@ -281,6 +300,9 @@ impl Modal {
             draft,
             models,
             max_instances,
+            instance_report,
+            memory,
+            hardware_probe,
             session,
             overview,
             live: Live {
@@ -343,14 +365,36 @@ impl Modal {
     }
 
     pub(super) fn open_appearance(&mut self) {
-        self.selected = MainRow::Appearance.index();
+        self.selected = self.main_index(MainRow::Appearance);
         self.show(Mode::Appearance);
+    }
+
+    /// The main page's rows in order: every row, but the model memory and
+    /// hardware probe rows only with a managed engine that reports them.
+    fn main_rows(&self) -> Vec<MainRow> {
+        let managed = self.draft.managed_omlx.is_some();
+        MAIN_ROWS
+            .into_iter()
+            .filter(|row| match row {
+                MainRow::Memory => managed && self.memory.is_some(),
+                MainRow::Probe => managed && self.hardware_probe.is_some(),
+                _ => true,
+            })
+            .collect()
+    }
+
+    /// Where `row` is on the main page.
+    fn main_index(&self, row: MainRow) -> usize {
+        self.main_rows()
+            .iter()
+            .position(|candidate| *candidate == row)
+            .unwrap_or(0)
     }
 
     /// Opens the default thinking level list on `level`, for Ctrl+S in
     /// `/thinking`. Enter there chooses it for the draft.
     pub(super) fn open_thinking(&mut self, level: ThinkingLevel) {
-        self.selected = MainRow::Thinking.index();
+        self.selected = self.main_index(MainRow::Thinking);
         self.show(Mode::Thinking);
         if let Some(index) = self
             .thinking_choices()
@@ -539,10 +583,15 @@ impl Modal {
             _ => 0,
         };
         let size = match self.mode {
-            Mode::Main => MAIN_ROWS.len(),
+            Mode::Main => self.main_rows().len(),
             Mode::Agents(page) => page.len(),
             Mode::Model => self.model_choice_count(),
-            Mode::Instances => self.max_instances.unwrap_or_default() as usize,
+            Mode::Instances => self.instance_options().len(),
+            Mode::InstanceChange(_) | Mode::MemoryChange(_) => INSTANCE_CHANGE_CHOICES.len(),
+            Mode::Memory => self
+                .memory
+                .as_ref()
+                .map_or(0, |memory| memory.options.len()),
             Mode::Appearance => 9,
             Mode::Interface => Setting::INTERFACE.len() + 1,
             Mode::Context => context::ROWS,
@@ -550,7 +599,7 @@ impl Modal {
             Mode::Models => self.levels.as_ref().map_or(1, levels::Models::rows),
             Mode::ModelLevel(model) => self.level_rows(model),
             Mode::Info(page) => self.info_entries(page).len() + 1,
-            Mode::Unavailable(..) => 1,
+            Mode::Unavailable(..) | Mode::Note(..) => 1,
             Mode::Edit(_) => unreachable!(),
         };
         self.selected = self
@@ -568,7 +617,7 @@ impl Modal {
                 return Effect::Change { setting, previous };
             }
             let toggle = match (&self.mode, self.selected) {
-                (Mode::Main, row) => match MAIN_ROWS[row] {
+                (Mode::Main, row) => match self.main_rows()[row] {
                     MainRow::Lightpanda => self.draft.lightpanda.as_mut(),
                     MainRow::SkillDiscovery => Some(&mut self.draft.skills_enabled),
                     MainRow::CodexSkills => Some(&mut self.draft.codex_skills),
@@ -597,13 +646,24 @@ impl Modal {
         }
 
         match self.mode {
-            Mode::Main => match MAIN_ROWS[self.selected] {
+            Mode::Main => match self.main_rows()[self.selected] {
                 MainRow::Model if self.model_choice_count() == 0 => self.show(Mode::Unavailable(
                     MODEL_TITLE,
                     "No inference model is available.",
                 )),
                 MainRow::Model => self.show(Mode::Model),
                 MainRow::Instances => self.open_instance_picker(),
+                MainRow::Memory => self.open_memory_picker(),
+                // The probe measures the saved settings, and opening its
+                // plan closes this panel, so unsaved changes come first.
+                MainRow::Probe if self.draft != self.original => {
+                    self.error = Some(
+                        "Save or discard the changes first: the probe measures the saved \
+                         settings."
+                            .into(),
+                    );
+                }
+                MainRow::Probe => return Effect::Probe,
                 MainRow::IdleUnload if self.draft.managed_omlx.is_some() => {
                     self.edit(Field::IdleTimeout)
                 }
@@ -653,12 +713,10 @@ impl Modal {
                     "On Apple Silicon, run `quip setup --model {model}` to activate managed oMLX."
                 ));
             }
-            Mode::Instances => {
-                let mut candidate = self.draft.clone();
-                candidate.managed_omlx.as_mut().unwrap().instances =
-                    NonZeroU32::new(self.selected as u32 + 1).unwrap();
-                self.accept_edit(candidate);
-            }
+            Mode::Instances => self.select_instances(),
+            Mode::InstanceChange(_) => self.confirm_instances(),
+            Mode::Memory => self.select_memory(),
+            Mode::MemoryChange(_) => self.confirm_memory(),
             // The preset row goes from compact to full and back; custom
             // switches go to compact. The switches change in the draft, and
             // whether thinking shows saves at once, as Show thinking does.
@@ -684,7 +742,7 @@ impl Modal {
             Mode::Thinking => self.select_thinking_default(),
             Mode::Models => self.select_model(),
             Mode::ModelLevel(model) => return self.select_level(model),
-            Mode::Info(_) | Mode::Unavailable(..) => self.show(Mode::Main),
+            Mode::Info(_) | Mode::Unavailable(..) | Mode::Note(..) => self.show(Mode::Main),
             Mode::Edit(_) => unreachable!(),
         }
         Effect::Stay
@@ -715,6 +773,8 @@ impl Modal {
             Mode::Edit(edit) if matches!(edit.field, Field::AgentLimit(_)) => {
                 Mode::Agents(agents::Page::Permissions)
             }
+            Mode::InstanceChange(_) => Mode::Instances,
+            Mode::MemoryChange(_) => Mode::Memory,
             Mode::Edit(edit) if matches!(edit.field, Field::Budget(_)) => Mode::Context,
             Mode::ModelLevel(_) => Mode::Models,
             _ => Mode::Main,
@@ -747,11 +807,8 @@ impl Modal {
                 .iter()
                 .position(|model| Some(model.id) == self.model_alias())
                 .unwrap_or(0),
-            Mode::Instances => self
-                .draft
-                .managed_omlx
-                .map_or(0, |m| m.instances.get() as usize - 1)
-                .min(self.max_instances.unwrap_or(1).saturating_sub(1) as usize),
+            Mode::Instances => self.saved_instance_choice(),
+            Mode::Memory => self.saved_memory_choice(),
             _ => 0,
         };
         self.mode = mode;
@@ -777,6 +834,250 @@ impl Modal {
             (true, Some(_)) => Mode::Instances,
         };
         self.show(mode);
+    }
+
+    /// The instance picker's choices: with a measurement, automatic and then
+    /// each count with what the report says of it; otherwise the counts the
+    /// RAM limit allows.
+    fn instance_options(&self) -> Vec<String> {
+        match &self.instance_report {
+            Some(report) if !self.instance_rows().is_empty() => {
+                std::iter::once(automatic_label(report))
+                    .chain(
+                        self.instance_rows()
+                            .iter()
+                            .map(|row| format!("{}: {}", row.count, row.detail)),
+                    )
+                    .collect()
+            }
+            Some(_) => (1..=self.max_instances.unwrap_or_default())
+                .map(|count| count.to_string())
+                .collect(),
+            None => (1..=self.max_instances.unwrap_or_default())
+                .map(|count| count.to_string())
+                .collect(),
+        }
+    }
+
+    /// The choice the draft holds.
+    fn saved_instance_choice(&self) -> usize {
+        let Some(managed) = self.draft.managed_omlx else {
+            return 0;
+        };
+        match &self.instance_report {
+            Some(_) if self.instance_rows().is_empty() => (managed.instances.get() as usize - 1)
+                .min(self.max_instances.unwrap_or(1).saturating_sub(1) as usize),
+            Some(_) if managed.automatic => 0,
+            Some(_) => self
+                .instance_rows()
+                .iter()
+                .position(|row| row.count == managed.instances.get())
+                .map_or(0, |index| index + 1),
+            None => (managed.instances.get() as usize - 1)
+                .min(self.max_instances.unwrap_or(1).saturating_sub(1) as usize),
+        }
+    }
+
+    /// The instance editor's rows for the draft's memory mode: the same
+    /// resolved configuration the Model memory row shows.
+    fn instance_rows(&self) -> Vec<&InstanceRow> {
+        let memory = self
+            .draft
+            .managed_omlx
+            .map_or(MemoryMode::Resident, |managed| managed.memory);
+        self.instance_report
+            .as_ref()
+            .map_or_else(Vec::new, |report| {
+                report
+                    .rows
+                    .iter()
+                    .filter(|row| row.memory == memory)
+                    .collect()
+            })
+    }
+
+    fn select_instances(&mut self) {
+        let mut candidate = self.draft.clone();
+        let managed = candidate.managed_omlx.as_mut().unwrap();
+        let rows: Vec<InstanceRow> = self.instance_rows().into_iter().cloned().collect();
+        let Some(report) = self.instance_report.as_ref().filter(|_| !rows.is_empty()) else {
+            // An unchanged count keeps an automatic count automatic.
+            let count = NonZeroU32::new(self.selected as u32 + 1).unwrap();
+            if count != managed.instances {
+                managed.instances = count;
+                managed.automatic = false;
+            }
+            self.accept_edit(candidate);
+            return;
+        };
+        if self.selected == 0 {
+            // Automatic runs the measured count until a probe measures the
+            // recommended one, so the switch asks first when they differ.
+            let changed = !managed.automatic;
+            managed.automatic = true;
+            managed.instances = NonZeroU32::new(report.measured).unwrap_or(NonZeroU32::MIN);
+            if !changed || report.measured == report.recommended {
+                self.accept_edit(candidate);
+            } else if let Err(error) = self.session.validate(&candidate) {
+                self.error = Some(error);
+            } else {
+                self.show(Mode::InstanceChange(Box::new(candidate)));
+            }
+            return;
+        }
+        let row = &rows[self.selected - 1];
+        if !row.available {
+            self.error = Some(format!("{} instances: {}.", row.count, row.detail));
+            return;
+        }
+        let measured = if row.memory == report.memory {
+            report.measured
+        } else {
+            self.memory_measured_counts(row.memory)
+                .first()
+                .copied()
+                .unwrap_or_default()
+        };
+        let count = NonZeroU32::new(row.count).unwrap_or(NonZeroU32::MIN);
+        let changed = managed.automatic || managed.instances != count;
+        managed.automatic = false;
+        managed.instances = count;
+        if !changed || row.count == measured {
+            self.accept_edit(candidate);
+        } else if let Err(error) = self.session.validate(&candidate) {
+            self.error = Some(error);
+        } else {
+            self.show(Mode::InstanceChange(Box::new(candidate)));
+        }
+    }
+
+    /// Apply and probe, apply, or go back to the counts.
+    fn confirm_instances(&mut self) {
+        let Mode::InstanceChange(candidate) = &self.mode else {
+            return;
+        };
+        let candidate = (**candidate).clone();
+        match self.selected {
+            choice @ (0 | 1) => {
+                self.draft = candidate;
+                self.show(Mode::Main);
+                self.start_save(choice == 0);
+            }
+            _ => self.show(Mode::Instances),
+        }
+    }
+
+    fn open_memory_picker(&mut self) {
+        let Some(memory) = &self.memory else {
+            return;
+        };
+        match &memory.fixed {
+            Some(reason) => {
+                let reason = reason.clone();
+                self.show(Mode::Note(MEMORY_TITLE, reason));
+            }
+            None => self.show(Mode::Memory),
+        }
+    }
+
+    /// `Resident: 58.4 GiB, 589,824 tokens measured` and `SSD-backed: …`.
+    fn memory_options(&self) -> Vec<String> {
+        let Some(memory) = &self.memory else {
+            return Vec::new();
+        };
+        let saved = self.original.managed_omlx.map(|managed| managed.memory);
+        memory
+            .options
+            .iter()
+            .map(|option| {
+                let name = match option.mode {
+                    MemoryMode::SsdPle => "SSD-backed",
+                    mode => mode.label(),
+                };
+                let suffix = if saved == Some(option.mode) {
+                    " (saved)"
+                } else {
+                    ""
+                };
+                format!("{name}{suffix}: {}", option.detail)
+            })
+            .collect()
+    }
+
+    fn saved_memory_choice(&self) -> usize {
+        let mode = self.draft.managed_omlx.map(|managed| managed.memory);
+        self.memory
+            .as_ref()
+            .and_then(|memory| {
+                memory
+                    .options
+                    .iter()
+                    .position(|option| Some(option.mode) == mode)
+            })
+            .unwrap_or(0)
+    }
+
+    fn memory_measured_counts(&self, mode: MemoryMode) -> Vec<u32> {
+        self.memory
+            .as_ref()
+            .and_then(|memory| memory.options.iter().find(|option| option.mode == mode))
+            .map_or_else(Vec::new, |option| option.measured_counts.clone())
+    }
+
+    /// A mode measured at the draft's count applies with the save, its
+    /// measured ceiling switched in without a probe; any other mode asks
+    /// to apply and probe, or apply at the fallback.
+    fn select_memory(&mut self) {
+        let Some(option) = self
+            .memory
+            .as_ref()
+            .and_then(|memory| memory.options.get(self.selected))
+            .cloned()
+        else {
+            return;
+        };
+        let mut candidate = self.draft.clone();
+        let Some(managed) = candidate.managed_omlx.as_mut() else {
+            return;
+        };
+        if managed.memory == option.mode {
+            self.back();
+            return;
+        }
+        managed.memory = option.mode;
+        let measured = if managed.automatic {
+            !option.measured_counts.is_empty()
+        } else {
+            option.measured_counts.contains(&managed.instances.get())
+        };
+        if measured {
+            if managed.automatic
+                && let Some(count) = option.measured_counts.first().copied()
+            {
+                managed.instances = NonZeroU32::new(count).unwrap_or(NonZeroU32::MIN);
+            }
+            self.accept_edit(candidate);
+        } else if let Err(error) = self.session.validate(&candidate) {
+            self.error = Some(error);
+        } else {
+            self.show(Mode::MemoryChange(Box::new(candidate)));
+        }
+    }
+
+    /// Apply and probe, apply, or go back to the modes.
+    fn confirm_memory(&mut self) {
+        let Mode::MemoryChange(candidate) = &self.mode else {
+            return;
+        };
+        let candidate = (**candidate).clone();
+        match self.selected {
+            choice @ (0 | 1) => {
+                self.draft = candidate;
+                self.show(Mode::Main);
+                self.start_save(choice == 0);
+            }
+            _ => self.show(Mode::Memory),
+        }
     }
 
     fn edit(&mut self, field: Field) {
@@ -921,7 +1222,10 @@ impl Modal {
     }
 
     fn main_options(&self) -> Vec<String> {
-        MAIN_ROWS.iter().map(|row| self.main_label(*row)).collect()
+        self.main_rows()
+            .into_iter()
+            .map(|row| self.main_label(row))
+            .collect()
     }
 
     fn main_label(&self, row: MainRow) -> String {
@@ -955,13 +1259,32 @@ impl Modal {
                     let limit = self
                         .max_instances
                         .map_or_else(|| "unknown".into(), |count| count.to_string());
-                    format!(
-                        "Separate model instances: {} (RAM limit {limit})",
-                        managed.instances
-                    )
+                    let instances = match &self.instance_report {
+                        Some(report) if managed.automatic => automatic_label(report),
+                        Some(report) => format!(
+                            "{} (saved; recommended {})",
+                            managed.instances, report.recommended
+                        ),
+                        None => format!("{} (RAM limit {limit})", managed.instances),
+                    };
+                    format!("Separate model instances: {instances}")
                 }
                 None => format!("Separate model instances: {unmanaged}"),
             },
+            MainRow::Memory => {
+                let memory = match (&self.memory, self.draft.managed_omlx) {
+                    (Some(MemoryChoices { fixed: Some(_), .. }), _) => {
+                        "SSD-backed embeddings (always on with llama.cpp)".to_owned()
+                    }
+                    (_, Some(managed)) => managed.memory.label().to_owned(),
+                    _ => String::new(),
+                };
+                format!("Model memory: {memory}")
+            }
+            MainRow::Probe => format!(
+                "Hardware probe: {} · Re-run",
+                self.hardware_probe.as_deref().unwrap_or("not measured")
+            ),
             MainRow::IdleUnload => match self.draft.managed_omlx {
                 Some(managed) if managed.idle_timeout_seconds == 0 => {
                     "Unload after idle: never".into()
@@ -1054,12 +1377,61 @@ impl Modal {
                 },
                 self.model_options(),
             ),
-            Mode::Instances => page(
-                INSTANCE_TITLE,
-                (1..=self.max_instances.unwrap_or_default())
-                    .map(|count| count.to_string())
+            Mode::Instances => page(INSTANCE_TITLE, self.instance_options()),
+            Mode::InstanceChange(candidate) => ListPage {
+                title: INSTANCE_TITLE.into(),
+                context: self
+                    .instance_report
+                    .as_ref()
+                    .map(|report| {
+                        let automatic = candidate
+                            .managed_omlx
+                            .is_some_and(|managed| managed.automatic);
+                        if automatic {
+                            format!(
+                                "Automatic runs {}, the measured count, until a probe \
+                                 measures the recommended {} ({}).",
+                                instance_count(report.measured),
+                                report.recommended,
+                                report.probe_duration
+                            )
+                        } else {
+                            format!(
+                                "Changing instances invalidates the capacity measurement. \
+                                 Quip uses {} until it is measured again ({}).",
+                                grouped(report.fallback_tokens),
+                                report.probe_duration
+                            )
+                        }
+                    })
+                    .into_iter()
                     .collect(),
-            ),
+                options: change_choices(),
+                note: None,
+            },
+            Mode::Memory => page(MEMORY_TITLE, self.memory_options()),
+            Mode::MemoryChange(candidate) => ListPage {
+                title: MEMORY_TITLE.into(),
+                context: self
+                    .memory
+                    .as_ref()
+                    .map(|memory| {
+                        let mode = candidate
+                            .managed_omlx
+                            .map_or(MemoryMode::Resident, |managed| managed.memory);
+                        format!(
+                            "{} has no measurement at this instance count. Quip uses {} \
+                             until it is measured ({}).",
+                            mode.label(),
+                            grouped(memory.fallback_tokens),
+                            memory.probe_duration
+                        )
+                    })
+                    .into_iter()
+                    .collect(),
+                options: change_choices(),
+                note: None,
+            },
             Mode::Agents(agent_page) => {
                 page(agent_page.title(), agent_page.options(self.draft.agents))
             }
@@ -1115,7 +1487,7 @@ impl Modal {
             Mode::Models => self.models_page(),
             Mode::ModelLevel(model) => self.level_page(*model),
             Mode::Info(info_page) => self.info_page(*info_page),
-            Mode::Unavailable(..) | Mode::Edit(_) => return None,
+            Mode::Unavailable(..) | Mode::Note(..) | Mode::Edit(_) => return None,
         })
     }
 
@@ -1199,6 +1571,9 @@ impl Modal {
                 Mode::Main
                 | Mode::Model
                 | Mode::Instances
+                | Mode::InstanceChange(_)
+                | Mode::Memory
+                | Mode::MemoryChange(_)
                 | Mode::Appearance
                 | Mode::Interface
                 | Mode::Agents(_)
@@ -1290,6 +1665,13 @@ impl Modal {
                     rows.push(Line::raw(""));
                     rows.push(hint(&[("escape/ctrl+c", "cancel")], muted));
                 }
+                Mode::Note(title, explanation) => {
+                    push_text(&mut rows, title, " ", width, accent);
+                    rows.push(Line::raw(""));
+                    push_text(&mut rows, explanation, " ", width, muted);
+                    rows.push(Line::raw(""));
+                    rows.push(hint(&[("escape/ctrl+c", "cancel")], muted));
+                }
                 Mode::Edit(edit) => {
                     push_text(&mut rows, &edit.field.title(), " ", width, accent);
                     rows.push(Line::raw(""));
@@ -1334,6 +1716,12 @@ impl Modal {
     /// would find the terminal's own write in the file and refuse it as
     /// another client's change.
     fn save(&mut self) {
+        self.start_save(false);
+    }
+
+    /// Save and apply the draft; with `probe`, then measure the context of
+    /// the daemon that applied it.
+    fn start_save(&mut self, probe: bool) {
         let session = Arc::clone(&self.session);
         let draft = (self.draft != self.original).then(|| self.draft.clone());
         let (sender, receiver) = oneshot::channel();
@@ -1362,7 +1750,12 @@ impl Modal {
                     }
                 }
             }
-            let outcome = match session.save_with_progress(draft, control).await {
+            let saved = if probe {
+                session.save_and_probe(draft, control)
+            } else {
+                session.save_with_progress(draft, control)
+            };
+            let outcome = match saved.await {
                 Ok(applied) => Outcome {
                     message: applied.message,
                     close: applied.retry.is_none(),
@@ -1383,11 +1776,38 @@ impl Modal {
     }
 }
 
+/// Automatic with the count it runs now, the measured one, and the count a
+/// probe would measure when that differs: `Automatic (2)` or `Automatic (1
+/// until a probe; recommended 2)`.
+fn automatic_label(report: &InstanceReport) -> String {
+    if report.measured == report.recommended {
+        format!("Automatic ({})", report.measured)
+    } else {
+        format!(
+            "Automatic ({} until a probe; recommended {})",
+            report.measured, report.recommended
+        )
+    }
+}
+
+/// The choices of a change that invalidates the capacity measurement.
+fn change_choices() -> Vec<String> {
+    INSTANCE_CHANGE_CHOICES
+        .iter()
+        .map(|choice| (*choice).to_owned())
+        .collect()
+}
+
+/// `1 instance` or `2 instances`.
+fn instance_count(count: u32) -> String {
+    format!("{count} instance{}", if count == 1 { "" } else { "s" })
+}
+
 pub(super) fn input_hint(muted: Style) -> Line<'static> {
     hint(INPUT_HINT, muted)
 }
 
-fn hint(entries: &[(&'static str, &'static str)], muted: Style) -> Line<'static> {
+pub(super) fn hint(entries: &[(&'static str, &'static str)], muted: Style) -> Line<'static> {
     let mut spans = vec![Span::raw(" ")];
     for (index, &(key, action)) in entries.iter().enumerate() {
         if index > 0 {
@@ -1399,7 +1819,13 @@ fn hint(entries: &[(&'static str, &'static str)], muted: Style) -> Line<'static>
     Line::from(spans)
 }
 
-fn push_text(rows: &mut Vec<Line<'static>>, text: &str, prefix: &str, width: u16, style: Style) {
+pub(super) fn push_text(
+    rows: &mut Vec<Line<'static>>,
+    text: &str,
+    prefix: &str,
+    width: u16,
+    style: Style,
+) {
     let body_width = usize::from(width).saturating_sub(prefix.width() + 1).max(1);
     let text = safe_text(text);
     for line in text.lines() {
@@ -1506,15 +1932,15 @@ fn push_words(rows: &mut Vec<Line<'static>>, text: &str, prefix: &str, width: u1
     }
 }
 
-const CHECKED: &str = "[✔]";
-const UNCHECKED: &str = "[ ]";
+pub(super) const CHECKED: &str = "[✔]";
+pub(super) const UNCHECKED: &str = "[ ]";
 
-fn checkbox(label: &str, checked: bool) -> String {
+pub(super) fn checkbox(label: &str, checked: bool) -> String {
     let marker = if checked { CHECKED } else { UNCHECKED };
     format!("{marker}  {label}")
 }
 
-fn push_choices(
+pub(super) fn push_choices(
     rows: &mut Vec<Line<'static>>,
     options: &[String],
     selected: usize,
@@ -1623,6 +2049,10 @@ impl super::App {
         match effect {
             Effect::Stay => {}
             Effect::Close => self.settings = None,
+            Effect::Probe => {
+                self.settings = None;
+                self.open_probe_plan(actions);
+            }
             Effect::Change { setting, previous } => self.change_preference(setting, previous),
             Effect::OpenLevels => {
                 let state = self.models.state();
@@ -1676,6 +2106,36 @@ pub(super) fn test_modal() -> Modal {
     tests::fixture(false).1
 }
 
+/// A modal whose save has finished, closing it, for other tests of the
+/// app.
+#[cfg(test)]
+pub(super) fn saved_modal() -> Modal {
+    let mut modal = test_modal();
+    let (sender, result) = oneshot::channel();
+    let (control, progress) = SaveControl::new();
+    let _ = sender.send(Outcome {
+        message: "Settings saved.".into(),
+        close: true,
+        profile: None,
+        saved: None,
+        appearance: None,
+    });
+    modal.result = Some(PendingSave {
+        result,
+        control,
+        progress,
+    });
+    modal
+}
+
+/// A managed oMLX modal with its hardware probe row focused.
+#[cfg(test)]
+pub(super) fn probe_row_modal() -> Modal {
+    let (_, mut modal) = tests::memory_modal(&[2], &[2]);
+    modal.selected = modal.main_index(MainRow::Probe);
+    modal
+}
+
 /// The fixture settings file as a source, for other tests of the app.
 #[cfg(test)]
 pub(super) fn test_source() -> Arc<dyn Source> {
@@ -1686,20 +2146,28 @@ pub(super) fn test_source() -> Arc<dyn Source> {
 mod tests {
     use super::*;
     use crate::settings::{
-        Applied, Backend, BackendMode, Configured, ManagedOmlxDraft, SaveFuture,
+        Applied, Backend, BackendMode, Configured, InstanceRow, ManagedOmlxDraft, SaveFuture,
     };
     use quip_types::{ContextBudget, ContextClamp, ContextPolicyView};
     use std::sync::Mutex;
 
+    /// How long the CLI says a Mac probe takes.
+    const MAC_PROBE: &str = "about 8 minutes, usually under 20, at most 45";
+
     pub(super) struct Host {
         initial: Draft,
         max_instances: Option<u32>,
+        instance_report: Option<InstanceReport>,
+        memory: Option<MemoryChoices>,
+        hardware_probe: Option<String>,
         overview: Overview,
         session: Arc<HostSession>,
     }
 
     struct HostSession {
         saved: Mutex<Vec<Option<Draft>>>,
+        /// Saves that then started a context probe.
+        probed: Mutex<Vec<Option<Draft>>>,
         fail: bool,
     }
 
@@ -1718,6 +2186,9 @@ mod tests {
                     },
                 ],
                 max_instances: self.max_instances,
+                instance_report: self.instance_report.clone(),
+                memory: self.memory.clone(),
+                hardware_probe: self.hardware_probe.clone(),
                 session: self.session.clone(),
                 preferences: Default::default(),
                 overview: self.overview.clone(),
@@ -1750,6 +2221,17 @@ mod tests {
                 })
             })
         }
+
+        fn save_and_probe(self: Arc<Self>, draft: Option<Draft>, _: SaveControl) -> SaveFuture {
+            Box::pin(async move {
+                self.probed.lock().unwrap().push(draft);
+                Ok(Applied {
+                    message: "Shared settings applied. Measuring the context.".into(),
+                    profile: None,
+                    retry: None,
+                })
+            })
+        }
     }
 
     pub(super) fn fixture(fail: bool) -> (Host, Modal) {
@@ -1766,9 +2248,13 @@ mod tests {
                 ..Draft::default()
             },
             max_instances: None,
+            instance_report: None,
+            memory: None,
+            hardware_probe: None,
             overview: Overview::default(),
             session: Arc::new(HostSession {
                 saved: Mutex::new(Vec::new()),
+                probed: Mutex::new(Vec::new()),
                 fail,
             }),
         };
@@ -1795,11 +2281,12 @@ mod tests {
     /// Moves to a row of the main page by what it is and presses Enter.
     fn select_row(modal: &mut Modal, row: MainRow) {
         assert!(matches!(modal.mode, Mode::Main));
-        select(modal, row.index());
+        let index = modal.main_index(row);
+        select(modal, index);
     }
 
     fn option(modal: &Modal, row: MainRow) -> String {
-        modal.main_options()[row.index()].clone()
+        modal.main_options()[modal.main_index(row)].clone()
     }
 
     fn screen(modal: &mut Modal, width: u16, height: u16) -> Vec<String> {
@@ -1857,7 +2344,9 @@ mod tests {
         host.initial.model_alias = Some("qwen4-abliterated".into());
         host.initial.managed_omlx = Some(ManagedOmlxDraft {
             instances: NonZeroU32::MIN,
+            automatic: true,
             idle_timeout_seconds: 900,
+            memory: MemoryMode::Resident,
         });
         host.max_instances = Some(3);
         let paths = RuntimePaths::new("/quip-test-state", "/quip-test-config").unwrap();
@@ -1944,7 +2433,7 @@ mod tests {
         modal.draft.lightpanda = Some(true);
         select_row(&mut modal, MainRow::Lightpanda);
         assert!(matches!(modal.mode, Mode::Main));
-        assert_eq!(modal.selected, MainRow::Lightpanda.index());
+        assert_eq!(modal.selected, modal.main_index(MainRow::Lightpanda));
         assert_eq!(modal.draft.lightpanda, Some(false));
         assert_eq!(
             option(&modal, MainRow::Lightpanda),
@@ -2004,7 +2493,7 @@ mod tests {
         modal.key(key(KeyCode::Char(' ')));
         assert_eq!(modal.draft.agents.mail.paused_root, PausedRootMail::Hold);
         modal.key(key(KeyCode::Esc));
-        assert_eq!(modal.selected, MainRow::Agents.index());
+        assert_eq!(modal.selected, modal.main_index(MainRow::Agents));
         assert_eq!(modal.key(key(KeyCode::Esc)), Effect::Close);
         assert!(host.session.saved.lock().unwrap().is_empty());
     }
@@ -2048,7 +2537,7 @@ mod tests {
             "[✔]  Automatic Quip updates"
         );
 
-        let auto_update = MainRow::AutoUpdate.index();
+        let auto_update = modal.main_index(MainRow::AutoUpdate);
         modal.rows(40, 18, Style::default(), Style::default());
         let &(row, _) = modal
             .hit_rows
@@ -2415,6 +2904,285 @@ mod tests {
         }
     }
 
+    /// A modal over a managed Mac profile with automatic instances and a
+    /// measurement of one instance that recommends two of three.
+    fn measured_modal() -> (Host, Modal) {
+        let (mut host, _) = fixture(false);
+        host.initial.model_alias = Some("qwen4-abliterated".into());
+        host.initial.managed_omlx = Some(ManagedOmlxDraft {
+            instances: NonZeroU32::new(2).unwrap(),
+            automatic: true,
+            idle_timeout_seconds: 900,
+            memory: MemoryMode::Resident,
+        });
+        host.max_instances = Some(3);
+        let row = |count, detail: &str, available| InstanceRow {
+            count,
+            detail: detail.into(),
+            available,
+            memory: MemoryMode::Resident,
+        };
+        host.instance_report = Some(InstanceReport {
+            recommended: 2,
+            measured: 2,
+            rows: vec![
+                row(1, "1,048,576 predicted", true),
+                row(2, "1,048,576 measured", true),
+                row(
+                    3,
+                    "unavailable, 3 resident copies need 175.5 GiB of the 172.8 GiB budget",
+                    false,
+                ),
+            ],
+            fallback_tokens: 262_144,
+            probe_duration: MAC_PROBE.into(),
+            memory: MemoryMode::Resident,
+        });
+        let paths = RuntimePaths::new("/quip-test-state", "/quip-test-config").unwrap();
+        let modal = Modal::open(&host, &paths, None).unwrap();
+        (host, modal)
+    }
+
+    fn text(modal: &mut Modal) -> Vec<String> {
+        let (rows, _) = modal.rows(200, 40, Style::default(), Style::default());
+        rows.into_iter().map(|line| line.to_string()).collect()
+    }
+
+    #[test]
+    fn the_instance_editor_lists_the_measurement_and_refuses_unavailable_counts() {
+        let (host, mut modal) = measured_modal();
+        assert_eq!(
+            modal.main_options()[1],
+            "Separate model instances: Automatic (2)"
+        );
+        select(&mut modal, 1);
+        assert!(matches!(modal.mode, Mode::Instances));
+        assert_eq!(modal.selected, 0);
+        let text = text(&mut modal);
+        let rows: Vec<&str> = text.iter().map(|row| row.trim_end()).collect();
+        assert!(rows.contains(&" ▸ Automatic (2)"), "{rows:?}");
+        assert!(rows.contains(&"   1   1,048,576 predicted"), "{rows:?}");
+        assert!(rows.contains(&"   2   1,048,576 measured"), "{rows:?}");
+        assert!(
+            rows.iter()
+                .any(|row| row.starts_with("   3   unavailable, 3 resident")),
+            "{rows:?}"
+        );
+
+        // An unavailable count is refused with its reason.
+        select(&mut modal, 3);
+        assert!(matches!(modal.mode, Mode::Instances));
+        assert_eq!(
+            modal.error.as_deref(),
+            Some(
+                "3 instances: unavailable, 3 resident copies need 175.5 GiB of the 172.8 GiB \
+                 budget."
+            )
+        );
+        // The measured count applies without a new measurement.
+        select(&mut modal, 2);
+        assert!(matches!(modal.mode, Mode::Main));
+        let managed = modal.draft.managed_omlx.unwrap();
+        assert_eq!((managed.instances.get(), managed.automatic), (2, false));
+        assert_eq!(
+            modal.main_options()[1],
+            "Separate model instances: 2 (saved; recommended 2)"
+        );
+        // Automatic again removes the saved count.
+        select(&mut modal, 1);
+        assert_eq!(modal.selected, 2);
+        select(&mut modal, 0);
+        assert!(modal.draft.managed_omlx.unwrap().automatic);
+        assert!(modal.draft == host.initial);
+        assert!(host.session.saved.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn another_count_asks_to_apply_and_probe_or_apply() {
+        for choice in INSTANCE_CHANGE_CHOICES {
+            let (host, mut modal) = measured_modal();
+            select(&mut modal, 1);
+            select(&mut modal, 1);
+            assert!(matches!(modal.mode, Mode::InstanceChange(_)));
+            // Nothing changes until a choice is made.
+            assert!(modal.draft == host.initial);
+            let text = text(&mut modal).join("\n");
+            assert!(
+                text.contains(
+                    "Changing instances invalidates the capacity measurement. Quip uses 262,144 \
+                     until it is measured again (about 8 minutes, usually under 20, at most \
+                     45)."
+                ),
+                "{text}"
+            );
+            for option in INSTANCE_CHANGE_CHOICES {
+                assert!(text.contains(option), "{text}");
+            }
+            let index = INSTANCE_CHANGE_CHOICES
+                .iter()
+                .position(|option| *option == choice)
+                .unwrap();
+            select(&mut modal, index);
+            if choice == "Cancel" {
+                assert!(matches!(modal.mode, Mode::Instances));
+                assert!(modal.draft == host.initial);
+                assert!(!modal.pending());
+                continue;
+            }
+            assert!(modal.pending());
+            let outcome = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+                loop {
+                    if let Some(outcome) = modal.take_outcome() {
+                        break outcome;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            assert!(outcome.close);
+            let managed = modal.draft.managed_omlx.unwrap();
+            assert_eq!((managed.instances.get(), managed.automatic), (1, false));
+            let (saved, probed) = (
+                host.session.saved.lock().unwrap().clone(),
+                host.session.probed.lock().unwrap().clone(),
+            );
+            let expected = vec![Some(modal.draft.clone())];
+            if choice == "Apply and probe" {
+                assert!(saved.is_empty());
+                assert!(probed == expected);
+                assert!(outcome.message.contains("Measuring the context"));
+            } else {
+                assert!(saved == expected);
+                assert!(probed.is_empty());
+            }
+        }
+    }
+
+    /// After a measurement under the historical pin of one, automatic runs
+    /// the measured count, not the recommended one, until a probe measures
+    /// that: the label says both, and switching to it from the pin asks to
+    /// apply and probe.
+    #[tokio::test]
+    async fn automatic_shows_the_measured_count_until_a_probe_measures_the_recommended_one() {
+        let (mut host, _) = measured_modal();
+        let report = host.instance_report.as_mut().unwrap();
+        report.measured = 1;
+        report.rows[0].detail = "1,048,576 measured".into();
+        report.rows[1].detail = "1,048,576 predicted".into();
+        let paths = RuntimePaths::new("/quip-test-state", "/quip-test-config").unwrap();
+
+        // An automatic draft holds the count it runs now.
+        host.initial.managed_omlx = Some(ManagedOmlxDraft {
+            instances: NonZeroU32::MIN,
+            automatic: true,
+            idle_timeout_seconds: 900,
+            memory: MemoryMode::Resident,
+        });
+        let modal = Modal::open(&host, &paths, None).unwrap();
+        assert_eq!(
+            modal.main_options()[1],
+            "Separate model instances: Automatic (1 until a probe; recommended 2)"
+        );
+
+        // The historical pin of one.
+        host.initial.managed_omlx = Some(ManagedOmlxDraft {
+            instances: NonZeroU32::MIN,
+            automatic: false,
+            idle_timeout_seconds: 900,
+            memory: MemoryMode::Resident,
+        });
+        for choice in INSTANCE_CHANGE_CHOICES {
+            host.session.saved.lock().unwrap().clear();
+            host.session.probed.lock().unwrap().clear();
+            let mut modal = Modal::open(&host, &paths, None).unwrap();
+            assert_eq!(
+                modal.main_options()[1],
+                "Separate model instances: 1 (saved; recommended 2)"
+            );
+            select(&mut modal, 1);
+            assert_eq!(
+                modal.instance_options()[0],
+                "Automatic (1 until a probe; recommended 2)"
+            );
+            select(&mut modal, 0);
+            assert!(matches!(modal.mode, Mode::InstanceChange(_)));
+            assert!(modal.draft == host.initial);
+            let text = text(&mut modal).join("\n");
+            assert!(
+                text.contains(
+                    "Automatic runs 1 instance, the measured count, until a probe measures the \
+                     recommended 2 (about 8 minutes, usually under 20, at most 45)."
+                ),
+                "{text}"
+            );
+            let index = INSTANCE_CHANGE_CHOICES
+                .iter()
+                .position(|option| *option == choice)
+                .unwrap();
+            select(&mut modal, index);
+            if choice == "Cancel" {
+                assert!(matches!(modal.mode, Mode::Instances));
+                assert!(modal.draft == host.initial);
+                continue;
+            }
+            let outcome = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+                loop {
+                    if let Some(outcome) = modal.take_outcome() {
+                        break outcome;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            assert!(outcome.close);
+            let managed = modal.draft.managed_omlx.unwrap();
+            assert_eq!((managed.instances.get(), managed.automatic), (1, true));
+            let (saved, probed) = (
+                host.session.saved.lock().unwrap().len(),
+                host.session.probed.lock().unwrap().len(),
+            );
+            if choice == "Apply and probe" {
+                assert_eq!((saved, probed), (0, 1));
+            } else {
+                assert_eq!((saved, probed), (1, 0));
+            }
+        }
+
+        // With the recommended count measured, automatic needs no probe.
+        host.instance_report.as_mut().unwrap().measured = 2;
+        let mut modal = Modal::open(&host, &paths, None).unwrap();
+        select(&mut modal, 1);
+        select(&mut modal, 0);
+        assert!(matches!(modal.mode, Mode::Main));
+        let managed = modal.draft.managed_omlx.unwrap();
+        assert_eq!((managed.instances.get(), managed.automatic), (2, true));
+    }
+
+    #[test]
+    fn without_a_measurement_the_editor_keeps_the_ram_limit_counts() {
+        let (mut host, _) = measured_modal();
+        host.instance_report = None;
+        let paths = RuntimePaths::new("/quip-test-state", "/quip-test-config").unwrap();
+        let mut modal = Modal::open(&host, &paths, None).unwrap();
+        assert_eq!(
+            modal.main_options()[1],
+            "Separate model instances: 2 (RAM limit 3)"
+        );
+        select(&mut modal, 1);
+        assert_eq!(modal.instance_options(), ["1", "2", "3"]);
+        assert_eq!(modal.selected, 1);
+        // The unchanged count keeps automatic, and another count saves it.
+        select(&mut modal, 1);
+        assert!(modal.draft == host.initial);
+        select(&mut modal, 1);
+        select(&mut modal, 2);
+        let managed = modal.draft.managed_omlx.unwrap();
+        assert_eq!((managed.instances.get(), managed.automatic), (3, false));
+        assert!(matches!(modal.mode, Mode::Main));
+    }
+
     /// A save that wrote only its live part, such as the agent permissions
     /// while a busy daemon defers a model change, keeps the modal open on
     /// its message and the draft, and no longer counts that part as unsaved.
@@ -2508,6 +3276,205 @@ mod tests {
             assert_eq!(saved.len(), 1);
             assert!(saved[0].as_ref() == Some(&modal.draft));
         }
+    }
+
+    /// A managed oMLX host whose Model memory row annotates both modes;
+    /// each mode is measured at the counts given.
+    pub(super) fn memory_modal(resident: &[u32], ssd: &[u32]) -> (Host, Modal) {
+        let (mut host, _) = measured_modal();
+        host.initial.managed_omlx.as_mut().unwrap().automatic = false;
+        host.memory = Some(MemoryChoices {
+            fixed: None,
+            options: vec![
+                crate::settings::MemoryOption {
+                    mode: MemoryMode::Resident,
+                    detail: "58.4 GiB, 589,824 tokens measured".into(),
+                    measured_counts: resident.to_vec(),
+                },
+                crate::settings::MemoryOption {
+                    mode: MemoryMode::SsdPle,
+                    detail: "36.9 GiB, 1,048,576 measured, ~10% slower".into(),
+                    measured_counts: ssd.to_vec(),
+                },
+            ],
+            fallback_tokens: 262_144,
+            probe_duration: MAC_PROBE.into(),
+        });
+        host.hardware_probe = Some("measured 2026-12-09, 589,824 tokens".into());
+        let paths = RuntimePaths::new("/quip-test-state", "/quip-test-config").unwrap();
+        let modal = Modal::open(&host, &paths, None).unwrap();
+        (host, modal)
+    }
+
+    /// The Model memory row lists both modes with what the report says of
+    /// each, in the select list every settings page uses; a mode measured
+    /// at the saved count applies with the save, its ceiling switched in by
+    /// the host without a probe.
+    #[tokio::test]
+    async fn the_model_memory_row_annotates_each_mode_and_applies_a_measured_one() {
+        let (host, mut modal) = memory_modal(&[2], &[2]);
+        let main = modal.main_options();
+        assert_eq!(
+            main[1],
+            "Separate model instances: 2 (saved; recommended 2)"
+        );
+        assert_eq!(main[2], "Model memory: Resident");
+        assert_eq!(
+            main[3],
+            "Hardware probe: measured 2026-12-09, 589,824 tokens · Re-run"
+        );
+        assert_eq!(main[4], "Unload after idle: 900 seconds");
+        select(&mut modal, 2);
+        assert!(matches!(modal.mode, Mode::Memory));
+        let rows = text(&mut modal);
+        let rows: Vec<&str> = rows.iter().map(|row| row.trim_end()).collect();
+        assert!(rows.contains(&" Model memory"), "{rows:?}");
+        assert!(
+            rows.contains(&" ▸ Resident (saved)   58.4 GiB, 589,824 tokens measured"),
+            "{rows:?}"
+        );
+        assert!(
+            rows.contains(&"   SSD-backed         36.9 GiB, 1,048,576 measured, ~10% slower"),
+            "{rows:?}"
+        );
+        assert!(
+            rows.contains(&" ↑↓ navigate  enter select  escape/ctrl+c cancel"),
+            "{rows:?}"
+        );
+        select(&mut modal, 1);
+        assert!(matches!(modal.mode, Mode::Main));
+        assert_eq!(
+            modal.main_options()[2],
+            "Model memory: SSD-backed embeddings"
+        );
+        assert_eq!(modal.draft.managed_omlx.unwrap().memory, MemoryMode::SsdPle);
+        // The instance editor is a view over the same configuration.
+        assert_eq!(modal.draft.managed_omlx.unwrap().instances.get(), 2);
+        modal.save();
+        let outcome = loop {
+            if let Some(outcome) = modal.take_outcome() {
+                break outcome;
+            }
+            tokio::task::yield_now().await;
+        };
+        assert!(outcome.close);
+        let saved = host.session.saved.lock().unwrap();
+        assert_eq!(
+            saved[0].as_ref().unwrap().managed_omlx.unwrap().memory,
+            MemoryMode::SsdPle
+        );
+        assert!(host.session.probed.lock().unwrap().is_empty());
+    }
+
+    /// A mode with no measurement at the saved count asks, as the instance
+    /// editor does, to apply and probe, apply at the stated fallback, or
+    /// cancel.
+    #[tokio::test]
+    async fn an_unmeasured_memory_mode_asks_to_apply_and_probe() {
+        for choice in INSTANCE_CHANGE_CHOICES {
+            let (host, mut modal) = memory_modal(&[2], &[]);
+            select(&mut modal, 2);
+            select(&mut modal, 1);
+            assert!(matches!(modal.mode, Mode::MemoryChange(_)));
+            assert!(modal.draft == host.initial);
+            let shown = text(&mut modal).join("\n");
+            assert!(
+                shown.contains(
+                    "SSD-backed embeddings has no measurement at this instance count. Quip uses \
+                     262,144 until it is measured (about 8 minutes, usually under 20, at most \
+                     45)."
+                ),
+                "{shown}"
+            );
+            for option in INSTANCE_CHANGE_CHOICES {
+                assert!(shown.contains(option), "{shown}");
+            }
+            let index = INSTANCE_CHANGE_CHOICES
+                .iter()
+                .position(|option| *option == choice)
+                .unwrap();
+            select(&mut modal, index);
+            if choice == "Cancel" {
+                assert!(matches!(modal.mode, Mode::Memory));
+                assert!(modal.draft == host.initial);
+                continue;
+            }
+            let outcome = loop {
+                if let Some(outcome) = modal.take_outcome() {
+                    break outcome;
+                }
+                tokio::task::yield_now().await;
+            };
+            assert!(outcome.close);
+            let (probed, saved) = (
+                host.session.probed.lock().unwrap(),
+                host.session.saved.lock().unwrap(),
+            );
+            let sent = if choice == "Apply and probe" {
+                assert!(saved.is_empty());
+                &probed[0]
+            } else {
+                assert!(probed.is_empty());
+                &saved[0]
+            };
+            assert_eq!(
+                sent.as_ref().unwrap().managed_omlx.unwrap().memory,
+                MemoryMode::SsdPle
+            );
+        }
+    }
+
+    /// Managed llama.cpp always maps the embeddings from the GGUF file: the
+    /// row is read-only and says why.
+    #[test]
+    fn the_linux_memory_row_is_read_only() {
+        let (mut host, _) = memory_modal(&[], &[]);
+        host.initial.managed_omlx.as_mut().unwrap().memory = MemoryMode::SsdPle;
+        host.memory = Some(MemoryChoices {
+            fixed: Some(
+                "SSD-backed embeddings (always on with llama.cpp): llama.cpp maps the \
+                 embeddings from the GGUF file."
+                    .into(),
+            ),
+            options: Vec::new(),
+            fallback_tokens: 0,
+            probe_duration: "about 2 minutes".into(),
+        });
+        let paths = RuntimePaths::new("/quip-test-state", "/quip-test-config").unwrap();
+        let mut modal = Modal::open(&host, &paths, None).unwrap();
+        assert_eq!(
+            modal.main_options()[2],
+            "Model memory: SSD-backed embeddings (always on with llama.cpp)"
+        );
+        select(&mut modal, 2);
+        assert!(matches!(modal.mode, Mode::Note(..)));
+        let shown = text(&mut modal).join("\n");
+        assert!(
+            shown.contains("llama.cpp maps the embeddings from the GGUF file."),
+            "{shown}"
+        );
+        assert_eq!(modal.key(key(KeyCode::Enter)), Effect::Stay);
+        assert!(matches!(modal.mode, Mode::Main));
+        assert!(modal.draft == host.initial);
+    }
+
+    /// The hardware probe row asks the app for the probe's plan, as `/probe`
+    /// opens it; it changes no setting. With unsaved changes it asks for
+    /// them to be saved or discarded first, since the probe measures the
+    /// saved settings and the plan closes the panel.
+    #[test]
+    fn the_hardware_probe_row_opens_the_plan_once_nothing_is_unsaved() {
+        let mut modal = super::probe_row_modal();
+        assert_eq!(modal.key(key(KeyCode::Enter)), Effect::Probe);
+        assert!(modal.draft == modal.original);
+
+        modal.draft.system_prompt = "unsaved".into();
+        assert_eq!(modal.key(key(KeyCode::Enter)), Effect::Stay);
+        assert_eq!(
+            modal.error.as_deref(),
+            Some("Save or discard the changes first: the probe measures the saved settings.")
+        );
+        assert_eq!(modal.draft.system_prompt, "unsaved");
     }
 
     /// A daemon on a 32,768-token window with a configured 65,536-token
@@ -2692,7 +3659,7 @@ mod tests {
 
         modal.key(key(KeyCode::Esc));
         assert!(matches!(modal.mode, Mode::Main));
-        assert_eq!(modal.selected, MainRow::Context.index());
+        assert_eq!(modal.selected, modal.main_index(MainRow::Context));
         assert_eq!(
             option(&modal, MainRow::Context),
             "Context policy: compaction off"
@@ -2761,7 +3728,7 @@ mod tests {
         assert_eq!(modal.selected, 4);
         select(&mut modal, 3);
         assert!(matches!(modal.mode, Mode::Main));
-        assert_eq!(modal.selected, MainRow::Thinking.index());
+        assert_eq!(modal.selected, modal.main_index(MainRow::Thinking));
         assert_eq!(modal.draft.thinking_default, Some(ThinkingLevel::Xhigh));
         assert_eq!(option(&modal, MainRow::Thinking), "Default thinking: xhigh");
 
@@ -2931,7 +3898,7 @@ mod tests {
         );
         assert_eq!(modal.key(key(KeyCode::Enter)), Effect::Stay);
         assert!(matches!(modal.mode, Mode::Main));
-        assert_eq!(modal.selected, MainRow::Backend.index());
+        assert_eq!(modal.selected, modal.main_index(MainRow::Backend));
 
         select_row(&mut modal, MainRow::McpServers);
         let text = screen(&mut modal, 100, 40);
@@ -2946,7 +3913,7 @@ mod tests {
         );
         // Enter on any row returns, since nothing here changes.
         assert_eq!(modal.key(key(KeyCode::Enter)), Effect::Stay);
-        assert_eq!(modal.selected, MainRow::McpServers.index());
+        assert_eq!(modal.selected, modal.main_index(MainRow::McpServers));
 
         select_row(&mut modal, MainRow::Extensions);
         let text = screen(&mut modal, 100, 40);
@@ -2965,7 +3932,7 @@ mod tests {
             " Change extensions in [extensions] (quip settings edit)."
         );
         modal.key(key(KeyCode::Esc));
-        assert_eq!(modal.selected, MainRow::Extensions.index());
+        assert_eq!(modal.selected, modal.main_index(MainRow::Extensions));
         assert!(modal.draft == host.initial);
     }
 
@@ -2988,7 +3955,7 @@ mod tests {
     #[test]
     fn the_rows_that_save_at_once_open_their_pages() {
         let (host, mut modal) = fixture(false);
-        for _ in 0..MainRow::ModelThinking.index() {
+        for _ in 0..modal.main_index(MainRow::ModelThinking) {
             modal.key(key(KeyCode::Down));
         }
         assert_eq!(modal.key(key(KeyCode::Enter)), Effect::OpenLevels);

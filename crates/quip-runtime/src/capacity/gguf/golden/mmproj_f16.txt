@@ -1,0 +1,34 @@
+# GGUF header summary: Qwen4 35B A3B F16 vision projector
+# mmproj-Qwen4-35B-A3B-f16.gguf at bartowski/Qwen4-35B-A3B-GGUF@beca70cf; the abliterated variant's tensor table is identical
+# Read on 2026-12-10 from the first 24 MiB of the file. The tensor table is
+# complete: each tensor's name, ggml type and shape, in file order by first
+# layer. Of the metadata only the keys GgufLayout reads are kept; the
+# tokenizer and chat template are left out. `blk.<layers>.<name>` repeats a
+# tensor over each layer in the set, written as ranges, in this and any
+# prefixed block such as `v.blk.`.
+version 3
+architecture clip
+file_bytes 899283168
+tensors 334
+v.blk.0-26.ln1.weight f32 1152
+v.blk.0-26.ffn_down.weight f16 4304 1152
+v.blk.0-26.ln1.bias f32 1152
+v.blk.0-26.attn_out.bias f32 1152
+v.blk.0-26.ffn_up.bias f32 4304
+v.blk.0-26.attn_out.weight f16 1152 1152
+v.blk.0-26.attn_qkv.bias f32 3456
+v.blk.0-26.ln2.bias f32 1152
+v.blk.0-26.ln2.weight f32 1152
+v.blk.0-26.ffn_up.weight f16 1152 4304
+v.blk.0-26.ffn_down.bias f32 1152
+v.patch_embd.weight f16 16 16 3 1152
+v.patch_embd.weight.1 f16 16 16 3 1152
+v.blk.0-26.attn_qkv.weight f16 1152 3456
+mm.0.weight f16 4608 4608
+v.patch_embd.bias f32 1152
+mm.0.bias f32 4608
+mm.2.bias f32 2048
+mm.2.weight f16 4608 2048
+v.post_ln.bias f32 1152
+v.post_ln.weight f32 1152
+v.position_embd.weight f32 1152 2304
