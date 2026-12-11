@@ -4,7 +4,8 @@
 //!
 //! The rule reads the resolver's reason code, the first credential,
 //! endpoint or transport variable that comes from the env block of the
-//! user's Claude settings, and Quip's own settings. It runs nothing;
+//! user's Claude settings (or their `apiKeyHelper`, when it fills a slot),
+//! and Quip's own settings. It runs nothing;
 //! [`TransportChoice::Refine`] asks the caller for an explicit
 //! `claude auth status --json` check first.
 
@@ -194,7 +195,8 @@ pub struct SessionPlan {
     pub notice: bool,
     /// Set when the session loads user settings, with the user-config
     /// profile, because this variable comes from the env block of user
-    /// settings and the user's `setting_sources` would leave it out:
+    /// settings, or `apiKeyHelper` from user settings fills a slot, and
+    /// the user's `setting_sources` would leave it out:
     /// [`crate::guidance::CLAUDE_SESSION_USER_SETTINGS`].
     pub user_settings: Option<&'static str>,
 }
@@ -236,7 +238,8 @@ impl SessionHint {
 
 /// Chooses the transport. `user_settings` is the first credential, endpoint
 /// or transport variable whose value comes from the env block of user
-/// settings (`ClaudeCredentials::session_user_settings`): a session without
+/// settings, or `apiKeyHelper` when the helper of user settings fills a
+/// slot (`ClaudeCredentials::session_user_settings`): a session without
 /// user setting sources wouldn't see it, and would use another credential or
 /// endpoint than the user's `claude`.
 pub fn choose(
@@ -289,9 +292,10 @@ fn plan(
         _ => (SessionProfile::UserConfig, policy.setting_sources),
     };
     // So does a credential, endpoint or transport value that comes from
-    // them, or the session would send another credential, or send it
-    // elsewhere, than the user's `claude` does. Only the user's own config
-    // dir has those settings.
+    // them, and a usable credential from their helper (forced), or the
+    // session would send another credential, or send it elsewhere, than the
+    // user's `claude` does. Only the user's own config dir has those
+    // settings.
     let (profile, setting_sources, user_settings) = match user_settings {
         Some(variable) if setting_sources == SettingSources::None => (
             SessionProfile::UserConfig,

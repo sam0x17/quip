@@ -708,6 +708,41 @@ fn provider_show_check_session_and_doctor_describe_the_claude_session_transport(
     assert_eq!(usage.status.code(), Some(2), "{usage:?}");
 }
 
+/// A forced session for the `apiKeyHelper` of user settings loads user
+/// settings, where Claude Code finds the helper, and says so; without them
+/// Claude Code would use another login (CT §3.1).
+#[test]
+fn a_forced_session_loads_user_settings_for_their_api_key_helper() {
+    let fixture = Providers::new(ProviderEnabled::Auto);
+    std::fs::write(
+        fixture.home.join(".claude/settings.json"),
+        json!({"apiKeyHelper": "/opt/bin/user-key"}).to_string(),
+    )
+    .unwrap();
+    fixture.set_providers(ProvidersSettings {
+        claude: ClaudeProviderSettings {
+            enabled: ProviderEnabled::Auto,
+            transport: quip_runtime::settings::ClaudeTransportSetting::ClaudeSession,
+            ..ClaudeProviderSettings::default()
+        },
+        ..ProvidersSettings::default()
+    });
+    let show = fixture.run(&["provider", "show", "claude", "--json"], &[]);
+    assert_eq!(show.status.code(), Some(0), "{show:?}");
+    let value: Value = serde_json::from_slice(&show.stdout).unwrap();
+    assert_eq!(value["session"]["kind"], "forced");
+    assert_eq!(value["session"]["profile"], "user-config");
+    assert_eq!(value["session"]["setting_sources"], "user");
+    assert_eq!(value["session"]["user_settings"], "apiKeyHelper");
+    let session = fixture.run(&["provider", "session", "claude"], &[]);
+    let text = stdout(&session);
+    assert!(
+        text.lines().any(|line| line
+            == "  profile     your Claude Code config dir, user settings with hooks and plugins off"),
+        "{text}"
+    );
+}
+
 /// A credential command runs before the reachability check's deadline
 /// starts, so a slow helper is no timeout, and after 10 seconds the check
 /// says on stderr what it is waiting for (EP §4.2.5).

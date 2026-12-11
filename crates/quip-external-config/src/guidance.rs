@@ -357,7 +357,7 @@ pub const CLAUDE_SESSION_OFF: Guidance = Guidance {
 
 /// A Claude-session transport that loads user settings, which it doesn't by
 /// default, because a credential, endpoint or transport variable comes from
-/// their env block (CT §3.1, §3.4).
+/// their env block, or their `apiKeyHelper` fills a slot (CT §3.1, §3.4).
 pub const CLAUDE_SESSION_USER_SETTINGS: Guidance = Guidance {
     code: "claude.session_user_settings",
     text: "<variable> comes from your Claude Code user settings, so the Claude-session transport loads them, with hooks and plugins turned off.",
