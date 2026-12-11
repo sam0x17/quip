@@ -70,6 +70,7 @@ async fn disconnected_client_does_not_release_an_accepted_journal_jobs_admission
         admission: admission.clone(),
         lifecycle,
         engine: mpsc::channel(1).0,
+        idle_limit: None,
         transfer: TransferServices {
             database: guard.paths.database(),
             staging: guard.paths.state.clone(),
@@ -117,6 +118,52 @@ async fn disconnected_client_does_not_release_an_accepted_journal_jobs_admission
 }
 
 #[tokio::test]
+async fn a_test_idle_limit_closes_a_silent_client_sooner() {
+    let directory = tempfile::tempdir().unwrap();
+    let paths = RuntimePaths::new(
+        directory.path().join("state"),
+        directory.path().join("config"),
+    )
+    .unwrap();
+    let guard = StateGuard::acquire(&paths).unwrap();
+    let (lifecycle, _lifecycle_requests) = mpsc::channel(4);
+    let services = ConnectionServices {
+        resources: crate::resources::SessionResources::new(&paths),
+        ephemeral_chats: EphemeralChats::default(),
+        journal: JournalHandle::new(mpsc::channel(1).0),
+        display_profile: None,
+        control: None,
+        mail_views: None,
+        previews: None,
+        blobs: Arc::new(BlobStore::open(guard.paths.state.join("blobs")).unwrap()),
+        blob_admission: Arc::new(tokio::sync::Semaphore::new(1)),
+        admission: Admission::new(),
+        lifecycle,
+        engine: mpsc::channel(1).0,
+        idle_limit: Some(Duration::from_millis(200)),
+        transfer: TransferServices {
+            database: guard.paths.database(),
+            staging: guard.paths.state.clone(),
+            journal: JournalHandle::new(mpsc::channel(1).0),
+            blobs: Arc::new(BlobStore::open(guard.paths.state.join("blobs")).unwrap()),
+            ephemeral: EphemeralChats::default(),
+            permits: Arc::new(tokio::sync::Semaphore::new(1)),
+            foreign: crate::interchange::ForeignServices::new(None, None),
+        },
+    };
+    let (_client, server) = UnixStream::pair().unwrap();
+    let started = std::time::Instant::now();
+    let closed = tokio::time::timeout(Duration::from_secs(5), connection(server, services))
+        .await
+        .expect("the connection must close at the idle limit, not after 60 s");
+    assert!(
+        matches!(&closed, Err(RuntimeError::State(message)) if message == "idle local client timed out"),
+        "{closed:?}"
+    );
+    assert!(started.elapsed() >= Duration::from_millis(200));
+}
+
+#[tokio::test]
 async fn queued_turn_holds_admission_until_control_dispatch_or_rejection() {
     let directory = tempfile::tempdir().unwrap();
     let paths = RuntimePaths::new(
@@ -142,6 +189,7 @@ async fn queued_turn_holds_admission_until_control_dispatch_or_rejection() {
         admission: admission.clone(),
         lifecycle,
         engine: mpsc::channel(1).0,
+        idle_limit: None,
         transfer: TransferServices {
             database: guard.paths.database(),
             staging: guard.paths.state.clone(),
