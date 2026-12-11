@@ -170,7 +170,12 @@ journal format or the library APIs.
   `high`, clamped to the levels the model offers, and `[thinking].default`
   takes any of seven levels, from `off` to `max`. Ctrl+S in `/thinking` sets
   the chat's level, as Enter does, and opens the default thinking level in
-  `/settings` on that level, and `/thinking` marks the default level. Each
+  `/settings` on that level, and `/thinking` marks the default level. A
+  Claude or Codex model takes its effort the same way: the chat's own, else
+  the one `[thinking.models]` saves under the model's full ID, else the
+  model's default. Thinking per model lists those models by their `/model`
+  labels with their efforts, and Ctrl+S on an effort in `/thinking` opens
+  the model's own page. Each
   chat's model state reports the default level it would take and the
   context policy at its own ceiling: whether compaction is automatic,
   the trigger, and the reserve and recent tail in effect and as configured.
