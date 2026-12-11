@@ -249,6 +249,8 @@ async fn allow(
     let evaluated = evaluate(paths, folder).await?;
     evaluated.report();
     let current = evaluated.scan.manifest_digest.clone();
+    // The folder the user reviewed, which the prompt names with its parent.
+    let reviewed = evaluated.evaluation.root.clone();
     let scan = match digest {
         Some(digest) if digest != current => {
             return Err(trust_error(TrustError::Conflict));
@@ -260,7 +262,9 @@ async fn allow(
                 return Err(CliExit::new(ExitCode::Error, "nothing was saved").into());
             }
             // The decision binds to what the user reviewed: the folder is
-            // scanned again, and a change since is a conflict.
+            // scanned again by the path the prompt named, and a change to
+            // its resources since, or to the folder that path names, is a
+            // conflict.
             evaluated.rescan().await?
         }
         None => {
@@ -277,6 +281,7 @@ async fn allow(
             FolderChoice::Allow {
                 scan: &scan,
                 parent,
+                expected_root: &reviewed,
                 expected_manifest_digest: &current,
             },
         )
@@ -407,12 +412,18 @@ impl Evaluated {
         Ok(view)
     }
 
-    /// The folder scanned again with the same environment.
+    /// The folder scanned again with the same environment, by the
+    /// canonical path the first scan found rather than the path given,
+    /// which a symbolic link may since have pointed at another folder.
     async fn rescan(&self) -> Result<ProjectScan> {
-        let input = self.input.clone();
+        let input = Input {
+            cwd: PathBuf::from(&self.evaluation.root),
+            ..self.input.clone()
+        };
+        let cwd = input.cwd.clone();
         let (scan, _) = tokio::task::spawn_blocking(move || scan_and_evaluate(&input))
             .await?
-            .map_err(|error| scan_error(&self.input.cwd, error))?;
+            .map_err(|error| scan_error(&cwd, error))?;
         Ok(scan)
     }
 }

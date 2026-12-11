@@ -1403,6 +1403,7 @@ impl Fixture {
         self.save(FolderChoice::Allow {
             scan,
             parent,
+            expected_root: scan.discovery_root.to_str().unwrap(),
             expected_manifest_digest: &scan.manifest_digest,
         })
     }
@@ -1415,13 +1416,24 @@ fn quip_trust_saves_and_removes_folder_decisions_without_a_chat() {
     let top = fixture.top.to_str().unwrap().to_owned();
     let scan = fixture.scan();
 
-    // A stale review writes nothing, and neither does a crowded folder.
+    // A stale review writes nothing, and neither does a review of another
+    // folder with the same resources, or a crowded folder.
     let stale = fixture.save(FolderChoice::Allow {
         scan: &scan,
         parent: false,
+        expected_root: &root,
         expected_manifest_digest: "sha256:stale",
     });
     assert_eq!(stale, Err(TrustError::Conflict));
+    for parent in [false, true] {
+        let elsewhere = fixture.save(FolderChoice::Allow {
+            scan: &scan,
+            parent,
+            expected_root: &top,
+            expected_manifest_digest: &scan.manifest_digest,
+        });
+        assert_eq!(elsewhere, Err(TrustError::Conflict));
+    }
     let crowded = crowded(&scan);
     assert_eq!(fixture.allow(&crowded, false), Err(TrustError::TooMany));
     assert_eq!(fixture.store_bytes(), None);

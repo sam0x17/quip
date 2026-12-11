@@ -1202,12 +1202,15 @@ with `quip trust`, and running chats apply it at their next check.
   state.
 - `quip trust allow [DIR]` trusts the folder's current resources. On a
   terminal it lists them on stderr and asks `Trust these project resources for
-  <root>? [y/N]`, then scans again, so a change made while it asked is
-  refused. Otherwise it needs `--yes`, or `--digest` with the
-  `manifest_digest` that `status` printed; a folder that changed since exits 1
-  with `project resources changed; review them again`, and neither flag exits
-  6. `--parent` trusts the parent folder too, and the folder's decision then
-  follows it.
+  <root>? [y/N]`, then scans `<root>` again, so the decision is saved for the
+  folder it named, even when `DIR` is a link pointed elsewhere meanwhile, and
+  a change to its resources, or to the folder `<root>` names, is refused.
+  Otherwise it needs `--yes`, or `--digest` with the `manifest_digest` that
+  `status` printed; a folder that changed since exits 1 with `project
+  resources changed; review them again`, and neither flag exits 6. The digest
+  names the resources, not the folder, so a script that must save the folder
+  it reviewed gives `allow` the `root` that `status` printed. `--parent`
+  trusts the parent folder too, and the folder's decision then follows it.
 - `quip trust deny [DIR]` saves the folder as not trusted, or with `--parent`
   its parent.
 - `quip trust revoke [DIR]` removes the folder's decision, with `--parent` the

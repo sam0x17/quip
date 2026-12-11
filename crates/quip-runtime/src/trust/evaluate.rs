@@ -716,11 +716,14 @@ fn trust_parent(
 pub enum FolderChoice<'a> {
     /// Trust the folder `scan` found with its current resources, or with
     /// `parent` choose Trust parent folder for it. The choice is a
-    /// `Conflict` when the folder's manifest is not
-    /// `expected_manifest_digest`, the one the user reviewed.
+    /// `Conflict` unless the scan found the folder `expected_root` with the
+    /// manifest `expected_manifest_digest`, the folder and resources the
+    /// user reviewed: another folder with the same resources has the same
+    /// digest, and the parent trusted is always `expected_root`'s.
     Allow {
         scan: &'a ProjectScan,
         parent: bool,
+        expected_root: &'a str,
         expected_manifest_digest: &'a str,
     },
     /// Save the discovery root `root`, or with `parent` its parent folder,
@@ -765,15 +768,16 @@ pub fn save_folder_choice(
             FolderChoice::Allow {
                 scan,
                 parent,
+                expected_root,
                 expected_manifest_digest,
             } => {
-                if expected_manifest_digest != scan.manifest_digest {
+                let root = root_text(scan);
+                if root != expected_root || expected_manifest_digest != scan.manifest_digest {
                     return Err(TrustError::Conflict);
                 }
                 if scan.truncated {
                     return Err(TrustError::TooMany);
                 }
-                let root = root_text(scan);
                 let manifest = ApprovedManifest::of(scan);
                 if parent {
                     saved.push(trust_parent(change, &root, decider, manifest)?);

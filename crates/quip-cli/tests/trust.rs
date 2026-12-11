@@ -330,6 +330,118 @@ fn quip_trust_asks_on_a_terminal_before_it_saves() {
     assert_eq!(allowed["saved"][0]["approved_resources"], 1);
 }
 
+/// Runs `quip trust allow` with `arguments` on a pseudo-terminal, calls
+/// `meanwhile` once it asks, then answers yes. Returns its output and what
+/// it showed on the terminal.
+fn allow_on_terminal(
+    fixture: &Fixture,
+    arguments: &[&str],
+    meanwhile: impl FnOnce(),
+) -> (Output, String) {
+    use rustix::fs::{OFlags, fcntl_setfl};
+    let (controller, terminal) = pty::terminal();
+    fcntl_setfl(&controller, OFlags::RDWR | OFlags::NONBLOCK).unwrap();
+    let mut child = fixture
+        .command()
+        .args(["trust", "allow"])
+        .args(arguments)
+        .stdin(Stdio::from(terminal.try_clone().unwrap()))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::from(terminal.try_clone().unwrap()))
+        .spawn()
+        .unwrap();
+    let mut shown = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !String::from_utf8_lossy(&shown).contains("[y/N] ") {
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "it exited before asking: {}",
+            String::from_utf8_lossy(&shown)
+        );
+        assert!(Instant::now() < deadline, "it did not ask");
+        let mut buffer = [0; 4096];
+        match rustix::io::read(&controller, &mut buffer) {
+            Ok(count) => shown.extend_from_slice(&buffer[..count]),
+            Err(_) => thread::sleep(Duration::from_millis(20)),
+        }
+    }
+    meanwhile();
+    rustix::io::write(&controller, b"y\n").unwrap();
+    let output = child.wait_with_output().unwrap();
+    shown.extend(pty::drain(&controller));
+    drop(terminal);
+    (output, String::from_utf8_lossy(&shown).into_owned())
+}
+
+#[test]
+fn quip_trust_allow_on_a_terminal_saves_only_the_folder_and_resources_it_showed() {
+    let fixture = Fixture::new();
+    let changed = "quip: project resources changed; review them again";
+
+    // Resources edited while it asks are not saved.
+    write_project(&fixture.path("work"));
+    let (output, shown) = allow_on_terminal(&fixture, &[], || {
+        std::fs::write(
+            fixture.path("work").join("server.sh"),
+            format!("{PROJECT_SERVER}# edited\n"),
+        )
+        .unwrap();
+    });
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(shown.contains(changed), "{shown}");
+    assert_eq!(fixture.json(&["trust", "list"])["records"], json!([]));
+
+    // Two folders with the same resources have the same digest. A link
+    // given as the folder and pointed at the other one while it asks
+    // changes nothing: the folder it showed, and its parent, are saved.
+    for name in ["a/proj1", "b/proj2", "c/proj3"] {
+        std::fs::create_dir_all(fixture.root.path().join(name)).unwrap();
+        write_project(&fixture.path(name));
+    }
+    let link = fixture.root.path().join("link");
+    std::os::unix::fs::symlink(fixture.path("a/proj1"), &link).unwrap();
+    let (output, shown) =
+        allow_on_terminal(&fixture, &[link.to_str().unwrap(), "--parent"], || {
+            std::fs::remove_file(&link).unwrap();
+            std::os::unix::fs::symlink(fixture.path("b/proj2"), &link).unwrap();
+        });
+    assert!(output.status.success(), "{output:?}: {shown}");
+    assert!(
+        shown.contains(&format!(
+            "The parent folder {} will be trusted as well.",
+            fixture.text("a")
+        )),
+        "{shown}"
+    );
+    assert!(
+        shown.contains(&format!(
+            "Trust these project resources for {}? [y/N] ",
+            fixture.text("a/proj1")
+        )),
+        "{shown}"
+    );
+    let allowed: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let saved: Vec<&str> = allowed["saved"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|record| record["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(saved, [fixture.text("a"), fixture.text("a/proj1")]);
+
+    // When the folder it showed is replaced by a link to another folder,
+    // nothing is saved.
+    let records = fixture.json(&["trust", "list"])["records"].clone();
+    let shown_folder = fixture.text("c/proj3");
+    let (output, shown) = allow_on_terminal(&fixture, &[&shown_folder, "--parent"], || {
+        std::fs::rename(&shown_folder, fixture.root.path().join("c/old")).unwrap();
+        std::os::unix::fs::symlink(fixture.path("b/proj2"), &shown_folder).unwrap();
+    });
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(shown.contains(changed), "{shown}");
+    assert_eq!(fixture.json(&["trust", "list"])["records"], records);
+}
+
 #[test]
 fn quip_trust_parent_decisions_report_the_folders_that_stop_following_them() {
     let fixture = Fixture::new();
