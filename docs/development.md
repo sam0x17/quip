@@ -1194,38 +1194,47 @@ writes to it; keep such a file outside the project.
 
 A project `mcp.json` holds an `mcpServers` object, the format Claude and
 Cursor read as well, with at most 16 servers in at most 256 KiB; a file that
-cannot be read or parsed gives one note and no servers. A server in
-`.quip/mcp.json` hides one of the same name in the legacy project directory's
-file, with a note. A stdio server gives `command`, one executable rather than
+cannot be read or parsed gives one note and no servers, and a server whose
+name is over 128 bytes is left out with a note. A server in `.quip/mcp.json`
+hides one of the same name in the legacy project directory's file, with a
+note. A stdio server gives `command`, one executable rather than
 a shell line, and may give `args`, `env`, which maps names to values in which
 `$NAME` and `${NAME}` read the chat's environment, `cwd`, relative to the
-chat's folder, and `type = "stdio"`. A leading `~/` in the command, an
+chat's folder, and `"type": "stdio"`. A leading `~/` in the command, an
 argument or `cwd` names the chat environment's `HOME`. A command with a `/`
 is found from the server's working directory. A bare name is looked up in the
 chat environment's `PATH`, never the daemon's, and only in its absolute
 directories, so an empty, `.` or relative entry cannot let a project shadow a
 system command. Either way it must lead to an executable file. An HTTP server
 gives `url`, which must use HTTPS unless it names a loopback address, and may
-give `type = "http"` or `"streamable-http"`; Quip sends it no credentials.
-`"enabled": false` leaves a server out. `exposure`, `toolExposure` and
-`protocol` are accepted with a note that Quip offers MCP tools to the model
-directly, and a `timeout` other than 60 with a note that Quip uses 60
-seconds. An entry without `command`, `url` or `type` would change a global
-server of the same name; Quip notes that this is not supported and leaves the
-global server as it is.
+give `"type": "http"` or `"streamable-http"`; Quip sends it no credentials.
+`"enabled": false` leaves a server out. `exposure` and `toolExposure` are
+accepted with a note that Quip offers MCP tools to the model directly, and so
+is `protocol`, which must be `"auto"` or `"2026-07-28"`, the second with the
+note. `timeout` must be a positive number of seconds, and one other than 60
+gets a note that Quip uses 60 seconds. An entry without `command`, `url` or
+`type` would change a global server of the same name; Quip notes that this is
+not supported and leaves the global server as it is.
 
 A server is invalid, so that no decision can start it, and its line gives the
 reason, when it has `headers`, `auth` or `oauth` (`define authenticated
 servers in ~/.quip/settings.toml`); uses the SSE transport or an unknown
-`type`; has an `env` value that starts with `!`, which would run a command;
-reads a variable the chat's environment does not set, or needs a `HOME` or
-`PATH` that it lacks, for a `~/` or a bare command; has a name other than up
-to 32 letters, digits, `_` and `-` without `__` or a trailing `_`, or a
-reserved one; names a command that cannot be found or is not executable, or an
-executable over 256 MiB; or names more than 8 project files in its arguments,
-or one over 64 MiB. An extension's file name must be 1 to 32 lowercase
-letters, digits or hyphens starting with a letter or digit, because it becomes
-the `ext__<name>__` prefix of its tools. Hidden files and files without an
+`type`, or lacks the `command` or `url` its `type` needs; has a field of the
+wrong type, such as an `enabled` that is not a boolean, a `description` that
+is not a string or `args` that are not all strings, or a `protocol` or
+`timeout` outside the values above; has an empty `command`, more than 128
+`args` or `env` entries, a value over 4096 bytes, a NUL in a value, or an
+`env` name that is empty or holds `=`; has an `env` value that starts with
+`!`, which would run a command; has a `url` that is not HTTP or HTTPS, or over
+4096 bytes; reads a variable the chat's environment does not set, or needs a
+`HOME` or `PATH` that it lacks, for a `~/` or a bare command; has a name other
+than up to 32 letters, digits, `_` and `-` without `__` or a trailing `_`, or
+a reserved one; has a `cwd` that is not a directory; names a command that
+cannot be found or is not executable, or an executable over 256 MiB; or names
+more than 8 project files in its arguments, or one over 64 MiB. An
+extension's file name must be 1 to 32 lowercase letters, digits or hyphens
+starting with a letter or digit, because it becomes the `ext__<name>__`
+prefix of its tools. Hidden files and files without an
 execute bit are not extensions, and a `.quip/extensions/` with more than 32
 executables gives none. A folder with more than 64 valid resources can never
 be approved: those after the 64th by id are invalid with `too many project
