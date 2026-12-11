@@ -398,14 +398,28 @@ pub fn wrap(
     datamark: bool,
     text: &str,
 ) -> String {
+    wrap_after(id, source, note, datamark, "", text)
+}
+
+/// [`wrap`] with `lead`, text Quip wrote, first inside the wrapper and
+/// never datamarked: a failed tool's error label reads as Quip wrote it, to
+/// the model and to the Messages builder that sets `is_error` from it.
+pub fn wrap_after(
+    id: &str,
+    source: &DataSource,
+    note: Option<&str>,
+    datamark: bool,
+    lead: &str,
+    text: &str,
+) -> String {
     let marked = datamark && source.datamarkable();
-    let body = if marked {
-        datamark_text(text)
-    } else {
-        text.to_owned()
-    };
     let mut wrapped = header(id, source, note, marked);
-    wrapped.push_str(&body);
+    wrapped.push_str(lead);
+    if marked {
+        wrapped.push_str(&datamark_text(text));
+    } else {
+        wrapped.push_str(text);
+    }
     wrapped.push_str(&footer(id));
     wrapped
 }

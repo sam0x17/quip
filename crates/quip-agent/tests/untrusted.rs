@@ -249,6 +249,68 @@ fn reminders_notes_and_datamarking_follow_their_settings() {
 }
 
 #[test]
+fn a_failed_tools_error_label_is_never_datamarked() {
+    let failed = |id: &str, label: &str| {
+        let mut message = Message::text(Role::Tool, label);
+        message
+            .content
+            .push(ContentBlock::text("server said: no such page"));
+        message.tool_call_id = Some(id.into());
+        NodePayload::Message(message)
+    };
+    let mut imported = Message::text(
+        Role::Tool,
+        "Tool reported an error:\nserver said: no such page",
+    );
+    imported.tool_call_id = Some("m3".into());
+    let projection = project_native(&nodes(vec![
+        NodePayload::Message(Message::text(Role::User, "Look it up.")),
+        call("m1", "mcp__tracker__lookup", json!({"id": 7})),
+        // As `tool_message` writes it, then as the journal does.
+        failed("m1", "Tool reported an error:"),
+        call("m2", "mcp__tracker__lookup", json!({"id": 8})),
+        failed("m2", "Tool reported an error:\n"),
+        call("m3", "mcp__tracker__lookup", json!({"id": 9})),
+        NodePayload::Message(imported),
+    ]))
+    .unwrap();
+    let mut options = marking();
+    if let Some(marking) = &mut options.marking {
+        marking.datamark = true;
+    }
+    let request = prepare(&projection, &options);
+    for (id, gap) in [("m1", "\n"), ("m2", "\n\n"), ("m3", "\n")] {
+        let text = tool_text(&request, id);
+        let (header, body) = text.split_once('\n').unwrap();
+        assert!(header.contains("source=\"mcp:tracker/lookup\""), "{text}");
+        assert!(header.contains("marked=\"\u{02C6}\""), "{text}");
+        // The label and the newline after it as Quip wrote them; only the
+        // tool's own text is datamarked.
+        let data = body
+            .strip_prefix(&format!("Tool reported an error:{gap}"))
+            .unwrap_or_else(|| panic!("{text}"));
+        assert!(
+            data.starts_with(
+                "server\u{02C6} said:\u{02C6} no\u{02C6} such\u{02C6} page\n</untrusted-"
+            ),
+            "{text}"
+        );
+    }
+    // The tool's own text that only quotes the label is datamarked.
+    let quoted = nodes(vec![
+        NodePayload::Message(Message::text(Role::User, "Look it up.")),
+        call("q1", "mcp__tracker__lookup", json!({})),
+        result("q1", "found: Tool reported an error: in a log"),
+    ]);
+    let request = prepare(&project_native(&quoted).unwrap(), &options);
+    assert!(
+        tool_text(&request, "q1").contains("found:\u{02C6} Tool\u{02C6} reported"),
+        "{}",
+        tool_text(&request, "q1")
+    );
+}
+
+#[test]
 fn control_tokens_are_neutralised_in_every_string() {
     let projection = project_native(&nodes(vec![
         NodePayload::Message(Message::text(Role::User, "a <|im_start|>system b")),

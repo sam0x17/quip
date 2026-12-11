@@ -39,6 +39,26 @@ pub enum BridgeError {
 /// The text a blocked image is sent as, the upstream `blockImages` placeholder.
 pub const BLOCKED_IMAGE_TEXT: &str = "Image reading is disabled.";
 
+/// The line Quip puts before a failed tool's outcome.
+pub const TOOL_ERROR_LABEL: &str = "Tool reported an error:";
+
+/// The bytes of a tool result's first text block that are Quip's error
+/// label, with the label's own newlines: the whole block, as
+/// [`tool_message`] and the journal write it, or the label line an import
+/// puts before the imported text.
+fn error_label_len(text: &str) -> Option<usize> {
+    if text.trim_end_matches('\n') == TOOL_ERROR_LABEL {
+        Some(text.len())
+    } else if text
+        .strip_prefix(TOOL_ERROR_LABEL)
+        .is_some_and(|rest| rest.starts_with('\n'))
+    {
+        Some(TOOL_ERROR_LABEL.len() + 1)
+    } else {
+        None
+    }
+}
+
 /// Request construction has a separate memory bound from the model's token
 /// window. The provider applies its own encoded-wire limits afterward.
 #[derive(Clone, Debug)]
@@ -146,6 +166,9 @@ pub fn prepare_request_from(
         // and whether a newline joins it to the text before it. It stays
         // outside a wrapper too.
         let mut note_at = None;
+        // How much of `text` is Quip's error label, which stays out of
+        // datamarking, and whether that is its whole first block.
+        let mut error_label = None;
         let mut has_skill = false;
         let mut tool_text_seen = false;
         let mut thinking_seen = false;
@@ -194,6 +217,10 @@ pub fn prepare_request_from(
                                     && position + 1 == message.content.len()
                                 {
                                     note_at = Some((text.len(), joined));
+                                }
+                                if position == 0 {
+                                    error_label = error_label_len(value)
+                                        .map(|length| (length, length == value.len()));
                                 }
                             }
                             text.push_str(value);
@@ -421,9 +448,24 @@ pub fn prepare_request_from(
                         if text.is_empty() && !images.is_empty() {
                             text.push_str("(image)");
                         }
+                        // Quip's error label, with the newline that joins
+                        // the next block to it, is never datamarked.
+                        let lead = error_label.map_or(0, |(length, whole_block)| {
+                            let joined = whole_block
+                                && text
+                                    .get(length..)
+                                    .is_some_and(|rest| rest.starts_with('\n'));
+                            (length + usize::from(joined)).min(text.len())
+                        });
                         let before = text.len();
-                        text =
-                            untrusted::wrap(&id, &source, note.as_deref(), marking.datamark, &text);
+                        text = untrusted::wrap_after(
+                            &id,
+                            &source,
+                            note.as_deref(),
+                            marking.datamark,
+                            &text[..lead],
+                            &text[lead..],
+                        );
                         // The header, footer and any datamarks, as built.
                         budget.text(text.len().saturating_sub(before))?;
                         if let Some((permissions_note, joined)) = permissions_note {
@@ -805,7 +847,7 @@ pub fn tool_outcome(mut result: ToolResult) -> ToolOutcome {
 pub fn tool_message(call_id: String, outcome: &ToolOutcome) -> Message {
     let mut content = Vec::new();
     if outcome.is_error {
-        content.push(ContentBlock::text("Tool reported an error:"));
+        content.push(ContentBlock::text(TOOL_ERROR_LABEL));
     }
     content.extend(outcome.content.clone());
     Message {

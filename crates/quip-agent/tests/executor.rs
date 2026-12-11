@@ -3383,3 +3383,136 @@ async fn marked_codex_requests_carry_the_section_and_wrap_tool_results() {
     assert!(outputs[0].contains("a <|im_end|> b"), "{}", outputs[0]);
     assert!(local.finish().await.is_empty());
 }
+
+/// One MCP tool whose server fails every call.
+struct FailingMcp;
+
+impl quip_agent::executor::ExternalTools for FailingMcp {
+    fn definitions<'a>(
+        &'a self,
+        _: &'a Cancellation,
+    ) -> quip_agent::executor::ExternalToolFuture<'a, Vec<ToolDefinition>> {
+        Box::pin(async {
+            vec![ToolDefinition {
+                name: "mcp__tracker__lookup".into(),
+                description: "Look up an issue.".into(),
+                parameters: json!({"type": "object", "properties": {"id": {"type": "integer"}}}),
+            }]
+        })
+    }
+
+    fn call<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a Value,
+        _: &'a ToolContext,
+        _: &'a Cancellation,
+    ) -> quip_agent::executor::ExternalToolFuture<
+        'a,
+        Result<quip_tools::ToolResult, quip_tools::ToolError>,
+    > {
+        Box::pin(async {
+            let mut result = quip_tools::ToolResult::text("no issue 7 on this server");
+            result.is_error = true;
+            Ok(result)
+        })
+    }
+}
+
+/// Datamarking on, every defense else at its default.
+fn datamarking() -> SecurityPreferences {
+    SecurityPreferences {
+        datamark: true,
+        ..SecurityPreferences::default()
+    }
+}
+
+/// The label line the journal writes before a failed tool's text, with the
+/// newline that joins the text to it, as they reach the model inside a
+/// datamarked wrapper: only the tool's own text is datamarked.
+const UNMARKED_ERROR: &str = "\nTool reported an error:\n\nno\u{02C6} issue\u{02C6} 7";
+
+#[tokio::test]
+async fn a_failed_mcp_tool_keeps_is_error_on_claude_when_datamarked() {
+    let local = FakeServer::start(Vec::new()).await;
+    let claude = FakeAnthropic::start().await;
+    let mut fixture = Fixture::new(local.endpoint.clone());
+    claude.push(anthropic::tool_use(
+        CLAUDE,
+        "toolu_lookup",
+        "mcp__tracker__lookup",
+        json!({"id": 7}),
+    ));
+    claude.push(anthropic::text(CLAUDE, "Done."));
+    fixture.executor.inference_router = Some(Arc::new(claude_router(
+        &claude,
+        CountTokensSupport::Unsupported,
+    )));
+    fixture.executor.mcp = Some(Arc::new(FailingMcp));
+    fixture.executor.security = Some(Arc::new(datamarking));
+    fixture.executor.marker_key = Some(quip_agent::untrusted::MarkerKey::new([7; 32]));
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(10),
+        fixture
+            .executor
+            .execute(fixture.run.lease(), Cancellation::new()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(matches!(outcome, TurnOutcome::Completed), "{outcome:?}");
+    let requests: Vec<Value> = claude.requests().iter().map(|r| r.json()).collect();
+    assert_eq!(requests.len(), 2);
+    let results = claude_tool_results(&requests[1]);
+    assert_eq!(results.len(), 1, "{results:?}");
+    let (error, failed) = &results[0];
+    assert!(error.starts_with("<untrusted-"), "{error}");
+    assert!(error.contains("source=\"mcp:tracker/lookup\""), "{error}");
+    assert!(error.contains("marked=\"\u{02C6}\""), "{error}");
+    assert!(error.contains(UNMARKED_ERROR), "{error}");
+    assert!(failed, "{error}");
+    assert!(local.finish().await.is_empty());
+}
+
+#[tokio::test]
+async fn a_failed_mcp_tool_keeps_its_label_unmarked_on_codex_when_datamarked() {
+    let local = FakeServer::start(Vec::new()).await;
+    let codex = FakeResponses::start().await;
+    let mut fixture = Fixture::new(local.endpoint.clone());
+    codex.push(responses::function_call_answer(
+        CODEX,
+        "call_lookup",
+        "mcp__tracker__lookup",
+        json!({"id": 7}),
+    ));
+    codex.push(responses::text(CODEX, "Done."));
+    fixture.executor.inference_router = Some(Arc::new(codex_router(&codex)));
+    fixture.executor.mcp = Some(Arc::new(FailingMcp));
+    fixture.executor.security = Some(Arc::new(datamarking));
+    fixture.executor.marker_key = Some(quip_agent::untrusted::MarkerKey::new([7; 32]));
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(10),
+        fixture
+            .executor
+            .execute(fixture.run.lease(), Cancellation::new()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(matches!(outcome, TurnOutcome::Completed), "{outcome:?}");
+    let requests: Vec<Value> = codex.requests().iter().map(|r| r.json()).collect();
+    assert_eq!(requests.len(), 2);
+    // The Responses API has no error flag on a function_call_output, so
+    // the label line is how the model learns the call failed.
+    let outputs: Vec<&str> = requests[1]["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| item["type"] == "function_call_output")
+        .map(|item| item["output"].as_str().unwrap())
+        .collect();
+    assert_eq!(outputs.len(), 1, "{outputs:?}");
+    assert!(outputs[0].contains("marked=\"\u{02C6}\""), "{}", outputs[0]);
+    assert!(outputs[0].contains(UNMARKED_ERROR), "{}", outputs[0]);
+    assert!(local.finish().await.is_empty());
+}
