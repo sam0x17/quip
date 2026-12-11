@@ -509,3 +509,25 @@ async fn a_calibration_that_fails_for_its_surroundings_runs_again_later() {
     let record = fake.released(1).await;
     no_violations(&record);
 }
+
+/// `recalibrate` forgets a failed version's records and verdict: the next
+/// step calibrates it again.
+#[tokio::test(flavor = "multi_thread")]
+async fn recalibrate_makes_a_blocked_version_calibrate_again() {
+    let fake = Fake::start_versioned("text", UNTESTED);
+    let codex = fake.codex(UNTESTED, "notify_canary");
+    let pipe = pipe_with_codex(&fake, &codex);
+    let provider = CodexPipeProvider::new(Arc::clone(&pipe), fake.settings(PROVIDER));
+    let error = refused(&provider).await;
+    assert_eq!(error.provider_code.as_deref(), Some(CALIBRATION_FAILED));
+    assert_eq!(records(&fake).len(), 1);
+    refused(&provider).await;
+    assert_eq!(app_servers(&fake), 1);
+
+    pipe.recalibrate().await;
+    assert!(records(&fake).is_empty());
+    let error = refused(&provider).await;
+    assert_eq!(error.provider_code.as_deref(), Some(CALIBRATION_FAILED));
+    assert_eq!(app_servers(&fake), 2);
+    assert_eq!(records(&fake).len(), 1);
+}

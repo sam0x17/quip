@@ -181,6 +181,17 @@ impl CodexPipe {
         lease::has_leftovers(&self.inner.state_dir, &self.inner.codex_home)
     }
 
+    /// Forgets the calibration records of the daemon's last seen Codex
+    /// version and its verdict, so the next step calibrates it again: for a
+    /// version blocked by a failed calibration that the user wants checked
+    /// once more. Nothing else is touched.
+    pub async fn recalibrate(&self) {
+        let mut gate = self.inner.gate.lock().await;
+        if let Some(gate) = gate.take() {
+            CalibrationStore::new(&self.inner.state_dir).forget(&gate.version.to_string());
+        }
+    }
+
     /// Releases the threads Quip left in the daemon (CP §14.2): connects if
     /// needed, which sweeps, and sweeps once more. Doctor's `--release` and
     /// the daemon's start run it. It counts as a step, so a connection it
