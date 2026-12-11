@@ -771,7 +771,7 @@ impl Executor {
                 }
                 options.max_output_tokens =
                     Some(u32::try_from(policy.output_tokens).unwrap_or(u32::MAX));
-                let prepare_span = perf::span(perf::Kind::PrepareRequest);
+                let mut prepare_span = perf::span(perf::Kind::PrepareRequest);
                 let request =
                     match bridge::prepare_request(&loaded.projection, &self.blobs, &options) {
                         Ok(request) => request,
@@ -814,13 +814,14 @@ impl Executor {
                             return self.block(lease, error.to_string()).await;
                         }
                     };
-                prepare_span.finish();
                 let fallback = compaction::estimate_messages_for_context(
                     &loaded.projection.messages,
                     policy.replay_thinking,
                 )
                 .tokens
                 .saturating_add(costs.total());
+                prepare_span.items(usize::try_from(fallback).unwrap_or(usize::MAX));
+                prepare_span.finish();
                 let mut input_tokens = fallback;
                 if provider.supports_token_counting() {
                     progress.phase(TurnPhase::CountingTokens);
@@ -828,7 +829,7 @@ impl Executor {
                         biased;
                         _ = cancellation.cancelled() => { drop(permit); return self.pause(lease, "turn cancelled during token counting").await; }
                         _ = wait_for_engine_revoke(revoked) => return self.block(lease, ENGINE_DISABLED_RUN_REASON).await,
-                        count = perf::timed(perf::Kind::CountTokens, || provider.count_tokens(&request)) => count,
+                        count = perf::timed_with(perf::Kind::CountTokens, || provider.count_tokens(&request), |count| count.input_tokens) => count,
                     };
                     match count {
                         Ok(count) => {

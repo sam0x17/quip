@@ -225,6 +225,21 @@ async fn recorded_spans() {
     let loads = of(&spans, Kind::LoadContext);
     assert!(loads[2].items > loads[0].items, "{loads:?}");
     assert!(spans.iter().all(|span| !span.incomplete), "{spans:#?}");
+    // Each count span holds the tokenizer's count, and each request span the
+    // estimate the executor falls back on, which grows with the context.
+    let counts: Vec<u64> = of(&spans, Kind::CountTokens)
+        .iter()
+        .map(|span| span.items)
+        .collect();
+    assert_eq!(counts, [3, 3]);
+    let estimates: Vec<u64> = of(&spans, Kind::PrepareRequest)
+        .iter()
+        .map(|span| span.items)
+        .collect();
+    assert!(
+        estimates.len() == 2 && 0 < estimates[0] && estimates[0] < estimates[1],
+        "{estimates:?}"
+    );
 
     // A transient failure waits out a retry backoff; the failed request's
     // span is incomplete.

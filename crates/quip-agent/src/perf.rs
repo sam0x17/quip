@@ -15,8 +15,8 @@
 //! finished, as when the executor returns early from a failure. Spans carry
 //! kinds, times, counts and sizes, never content, names or IDs.
 //!
-//! The wrappers that await work ([`timed`], [`run`], [`Handoff::scope`],
-//! [`Timer::send`] and [`Timer::poll`]) take a closure that starts the work and await the future
+//! The wrappers that await work ([`timed`], [`timed_with`], [`run`],
+//! [`Handoff::scope`], [`Timer::send`] and [`Timer::poll`]) take a closure that starts the work and await the future
 //! it returns in place. A wrapper that took the future itself would hold it
 //! twice, once as its argument and once as the future it awaits, and every
 //! task future around it would grow by that much whether or not a sink is
@@ -73,9 +73,12 @@ pub enum Kind {
     LoadContext,
     /// Charging the context's fixed prompt and images.
     ContextCosts,
-    /// Building the model request from the projection.
+    /// Building the model request from the projection. `items` is the
+    /// request's conservative token estimate, which the executor compares
+    /// with the compaction trigger when it cannot count tokens.
     PrepareRequest,
-    /// The tokenizer's count of a request.
+    /// The tokenizer's count of a request. `items` is the count when it
+    /// succeeded.
     CountTokens,
     /// Waiting for the model: the engine route, the inference gate, the
     /// admission permit and the dispatch check.
@@ -230,6 +233,25 @@ where
 {
     let timer = span(kind);
     let output = start().await;
+    timer.end(output.is_ok());
+    output
+}
+
+/// [`timed`], whose span counts what `items` reads from the work's output
+/// when the work succeeds, such as the tokens a tokenizer counted.
+pub async fn timed_with<F, T, E>(
+    kind: Kind,
+    start: impl FnOnce() -> F,
+    items: impl FnOnce(&T) -> u64,
+) -> Result<T, E>
+where
+    F: Future<Output = Result<T, E>>,
+{
+    let mut timer = span(kind);
+    let output = start().await;
+    if let (Some(open), Ok(value)) = (&mut timer.0, &output) {
+        open.span.items = items(value);
+    }
     timer.end(output.is_ok());
     output
 }
@@ -523,6 +545,10 @@ mod tests {
         let (mut sending, mut polling) = (span(Kind::Generate), span(Kind::Generate));
         let wrapped = [
             ("timed", size_of_val(&timed(Kind::Commit, large))),
+            (
+                "timed_with",
+                size_of_val(&timed_with(Kind::CountTokens, large, |sum| *sum as u64)),
+            ),
             ("run", size_of_val(&run(Kind::Run, large))),
             ("scope", size_of_val(&Handoff::default().scope(large))),
             ("send", size_of_val(&sending.send(large))),
