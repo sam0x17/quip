@@ -296,9 +296,32 @@ pub async fn claude_checks(
 
 /// The Claude-session transport's lines (CT §3, §12, §14): the transport,
 /// then while it serves the login the calibration record of the binary,
-/// an untested or blocked version, managed hooks, leftovers of an ended
-/// daemon, and in doctor the one-time notice again.
+/// an untested or blocked version, managed hooks, and in doctor the
+/// one-time notice again; and leftovers of an ended daemon, whatever the
+/// settings say, since the next daemon start removes them whatever they
+/// say.
 fn session_lines(
+    report: &ClaudeReport,
+    cli: Option<&super::report::ClaudeCli>,
+    mode: Mode,
+) -> Vec<(&'static str, Level, String)> {
+    let mut lines = served_lines(report, cli, mode);
+    if report
+        .session_state()
+        .is_some_and(quip_models::wire::claude_session::has_leftovers)
+    {
+        lines.push((
+            "providers.claude.leftovers",
+            Level::Notice,
+            "an ended Quip daemon left `claude -p` steps; the next daemon start removes them"
+                .into(),
+        ));
+    }
+    lines
+}
+
+/// [`session_lines`] but the leftovers.
+fn served_lines(
     report: &ClaudeReport,
     cli: Option<&super::report::ClaudeCli>,
     mode: Mode,
@@ -411,14 +434,6 @@ fn session_lines(
                  loopback server, with no tokens"
                     .into(),
             )),
-        }
-        if wire::has_leftovers(state) {
-            lines.push((
-                "providers.claude.leftovers",
-                Level::Notice,
-                "an ended Quip daemon left `claude -p` steps; the next daemon start removes them"
-                    .into(),
-            ));
         }
     }
     if report

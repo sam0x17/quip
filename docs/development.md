@@ -2428,8 +2428,12 @@ audit = "records"             # records | debug-log
   (`claude.session_token_refused`) or forced credential
   (`claude.session_credential_refused`) says how to fix that instead and
   marks nothing, since `auth status` can't tell (`ClaudeSessionSettings::login_kind`). A failed `auth status`
-  leaves the verdict and its guidance. `off` never spawns anything for a
-  chat; direct kinds never spawn `claude -p`. The CLI's reports apply the
+  leaves the verdict and its guidance. `off` never spawns `claude -p` and
+  refines nothing, so `claude auth status` runs for a chat only to settle an
+  Anthropic profile on disk (EP §4.2.4 step 3), as with the transport on;
+  the off sentence (`claude.session_off`) joins the reason once an explicit
+  check or Recheck has named the login. Direct kinds never spawn `claude
+  -p`. The CLI's reports apply the
   same rule and refinement (`report.rs`), and, as the daemon, neither while
   `[providers.claude] enabled = "off"`.
 - **Routes.** `ReadyClaude` holds either the direct `AnthropicProvider` or a
@@ -2492,14 +2496,15 @@ quip provider doctor claude|codex [--cwd DIR] [--release]
 
 For Claude, `show` adds the Claude-session transport (`session` in
 `--json`: the rule's choice, the login kind and label, the profile, the
-binary and whether the one-time notice is due) and repeats the notice.
+binary and the one-time notice's text) and repeats the notice.
 `check` and `doctor` add `providers.claude.transport`, `.session_version`
 (older than 2.1.299 fails, untested is a notice), `.calibration` (the
-binary's record), `.leftovers` (an ended daemon's step directories) and
-`.hooks` (managed hooks run in every step); `doctor` adds
-`.session_notice`. `session claude` gathers the status, the reason, the
-settings, the login, profile, binary, permits and audit, these lines, the
-notice, and how to turn the transport off or on; it sends nothing.
+binary's record), `.hooks` (managed hooks run in every step), and
+`.leftovers` (an ended daemon's step directories, whatever the settings);
+`doctor` adds `.session_notice`. `session claude` gathers the status (in
+use, blocked, off, or why not used), the reason, the settings, the login,
+profile, binary, permits and audit, these lines, the notice, and how to
+turn the transport off, or on when it is off; it sends nothing.
 
 For Codex, `show` adds the transport, the daemon socket's state, the login
 the pipe read, the global AGENTS.md block (path, size, SHA-256 prefix) and

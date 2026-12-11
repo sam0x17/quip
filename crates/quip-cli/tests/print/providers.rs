@@ -698,12 +698,30 @@ fn provider_show_check_session_and_doctor_describe_the_claude_session_transport(
     });
     let session = fixture.run(&["provider", "session", "claude"], &env);
     let text = stdout(&session);
+    for line in [
+        "  status      off ([providers.claude.session] enabled = \"off\")",
+        "  enabled     off  ([providers.claude.session] enabled)",
+    ] {
+        assert!(
+            text.lines().any(|candidate| candidate == line),
+            "{line}\n{text}"
+        );
+    }
+    assert!(!text.contains("in use"), "{text}");
+    // Already off: only how to turn it on again.
+    assert!(!text.contains("turn off"), "{text}");
     assert!(
-        text.lines()
-            .any(|line| line == "  enabled     off  ([providers.claude.session] enabled)"),
+        text.contains("  turn on     set [providers.claude.session] enabled = \"auto\""),
         "{text}"
     );
-    assert!(!text.contains("in use"), "{text}");
+    // An ended daemon's steps are named whatever the settings say: the next
+    // daemon start removes them, the off switch included.
+    std::fs::create_dir_all(fixture.paths.state.join("claude-session/run/ended-daemon")).unwrap();
+    let check = stdout(&fixture.run(&["provider", "check", "claude"], &env));
+    assert!(
+        check.contains("[notice] providers.claude.leftovers  an ended Quip daemon left"),
+        "{check}"
+    );
     let usage = fixture.run(&["provider", "session", "codex"], &env);
     assert_eq!(usage.status.code(), Some(2), "{usage:?}");
 }

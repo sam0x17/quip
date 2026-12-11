@@ -68,9 +68,13 @@ audit           = "records"   # records | debug-log
 - These keys are read from Quip's user settings only (`quip settings edit`). A change applies at the chat's next
   model request, even inside a running turn, and never cuts off a request in flight. An older Quip refuses the
   `[providers.claude.session]` table as it refuses any unknown key.
-- `[providers.claude.session] enabled = "off"` is the off switch. Quip then never runs `claude -p` or `claude
-  auth status` for a chat, and a subscription login shows Claude's reason with the sentence "The
-  Claude-session transport, which can use your Claude Code login, is off".
+- `[providers.claude.session] enabled = "off"` is the off switch. Quip then never runs `claude -p` for a chat,
+  and asks `claude auth status` only to tell whether an Anthropic profile on disk or a claude.ai login is the
+  one Claude Code uses, as it does with the switch on. Since it doesn't ask which login Claude Code has, a
+  chat shows Claude's plain reason (`claude.no_usable_credential`) until an explicit check, `quip provider
+  check claude` or `/login`'s Recheck, names a subscription login and adds the sentence "The Claude-session
+  transport, which can use your Claude Code login, is off". `quip provider session claude` says the
+  transport is off and how to turn it on.
 - `enabled = "on"` also serves an API key Claude Code keeps in its credential store, which `auto` leaves to
   guidance until a release records its live check.
 - `transport = "direct"` never uses the transport. `transport = "claude-session"` forces it, even for a

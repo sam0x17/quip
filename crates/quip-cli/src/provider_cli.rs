@@ -924,6 +924,11 @@ fn session(paths: &RuntimePaths, cwd: Option<PathBuf>, json: bool) -> Result<()>
         _ if report.enabled == ProviderEnabled::Off => {
             "not used: Claude models are off ([providers.claude] enabled = \"off\")".to_owned()
         }
+        // The kill switch, whatever login Claude Code has: with it, Quip
+        // doesn't ask Claude Code which login that is.
+        _ if settings.session.enabled == ClaudeSessionEnabled::Off => {
+            "off ([providers.claude.session] enabled = \"off\")".to_owned()
+        }
         Some(session) if report.session_blocked() => format!(
             "blocked for {}: every request is refused ({})",
             session.kind.label(),
@@ -992,17 +997,28 @@ fn session(paths: &RuntimePaths, cwd: Option<PathBuf>, json: bool) -> Result<()>
             text.push_str(&check_line(line));
         }
     }
-    text.push_str(&field(
-        "turn off",
-        "set [providers.claude.session] enabled = \"off\" (for example with `quip settings \
-         edit`); it applies from the chat's next model request",
-    ));
-    if settings.session.enabled != ClaudeSessionEnabled::On {
-        text.push_str(&field(
+    match settings.session.enabled {
+        ClaudeSessionEnabled::Off => text.push_str(&field(
             "turn on",
-            "[providers.claude.session] enabled = \"on\" also serves an API key Claude Code \
-             keeps in its credential store",
-        ));
+            "set [providers.claude.session] enabled = \"auto\" to use subscription logins \
+             again, or \"on\" to also serve an API key Claude Code keeps in its credential \
+             store (for example with `quip settings edit`); it applies from the chat's next \
+             model request",
+        )),
+        enabled => {
+            text.push_str(&field(
+                "turn off",
+                "set [providers.claude.session] enabled = \"off\" (for example with `quip \
+                 settings edit`); it applies from the chat's next model request",
+            ));
+            if enabled != ClaudeSessionEnabled::On {
+                text.push_str(&field(
+                    "turn on",
+                    "[providers.claude.session] enabled = \"on\" also serves an API key Claude \
+                     Code keeps in its credential store",
+                ));
+            }
+        }
     }
     write_text(&text)
 }
