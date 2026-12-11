@@ -1,24 +1,43 @@
 //! Choose the quantization tier to install before anything is downloaded.
 
 use super::{
-    MINIMUM_CONTEXT, QUALITY_FLOOR, mib_ceil, mib_floor, mib_round,
+    GRANULARITY, MINIMUM_CONTEXT, QUALITY_FLOOR, largest_context, mib_ceil, mib_floor, mib_round,
+    split::{
+        LayerLayout, PipelineMode, SPLIT_DRIVER_ALLOWANCE_BYTES, SplitDevice, SplitPlan, plan_split,
+    },
     vram::{
-        GPU_CREEP_BYTES, GPU_RESERVE_BYTES, OverheadEstimate, ProjectorPlacement, VramModel,
-        available_vram, required_free_bytes,
+        DeviceLoad, GPU_CREEP_BYTES, GPU_RESERVE_BYTES, OverheadEstimate, ProjectorPlacement,
+        VramModel, available_vram, required_free_bytes,
     },
 };
 use crate::capacity::{QuantizationCandidate, grouped};
-use quip_models::catalog::{QuantTier, sort_ladder};
+use quip_models::catalog::{QuantTier, TierFileRole, sort_ladder};
+
+/// One GPU the plan may put the model on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeviceFree {
+    pub uuid: String,
+    /// Such as `GPU 1 (GPU-f3a81c52…)`, for texts that name the GPU.
+    pub label: String,
+    /// `memory.total`, which a split across several GPUs is planned from.
+    /// A plan for one GPU does not read it.
+    pub memory_total_mib: u64,
+    /// `memory.free` with no Quip worker on it.
+    pub free_bytes: u64,
+}
 
 /// What the quantization plan needs besides the ladder.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QuantizationInputs {
-    /// `memory.free` of the selected GPU with no Quip worker on it.
-    pub free_bytes: u64,
+    /// The GPUs the model would use, in CUDA order. With more than one the
+    /// model is split by layers across them.
+    pub devices: Vec<DeviceFree>,
     /// The model's own context limit.
     pub model_limit: u64,
     pub projector: ProjectorPlacement,
     pub overhead: OverheadEstimate,
+    /// The pipeline mode of a split across several GPUs.
+    pub pipeline: PipelineMode,
 }
 
 /// The tier the plan installs and its predicted ceiling.
@@ -26,17 +45,45 @@ pub struct QuantizationInputs {
 pub struct TierChoice {
     pub tier: String,
     pub context_tokens: u64,
-    /// Predicted worker VRAM at that context.
+    /// Predicted worker VRAM at that context; across several GPUs, the sum
+    /// of their shares.
     pub predicted_bytes: u64,
     pub model: VramModel,
+    /// How the tier splits across several GPUs; `None` on one.
+    pub split: Option<TierSplit>,
+}
+
+/// A chosen tier's layer split across several GPUs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TierSplit {
+    /// The static split, planned from the GPUs' total memory.
+    pub plan: SplitPlan,
+    /// Each GPU's memory at the chosen context, in CUDA order.
+    pub devices: Vec<DevicePrediction>,
+    /// The CUDA index of the GPU whose memory stops the context from
+    /// growing by another 4,096 tokens; `None` when the model limit does.
+    pub limited_by: Option<usize>,
+}
+
+/// One GPU's memory at a split's chosen context.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DevicePrediction {
+    pub uuid: String,
+    pub label: String,
+    pub free_bytes: u64,
+    /// The free memory less the reserve and the creep allowance.
+    pub available_bytes: u64,
+    /// The GPU's predicted share.
+    pub predicted_bytes: u64,
 }
 
 /// Every tier's verdict and the choice.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QuantizationPlan {
+    /// The GPUs' free memory, summed over them.
     pub free_bytes: u64,
     /// The VRAM a worker may use: free memory less the 1,024 MiB reserve
-    /// and the 32 MiB creep allowance.
+    /// and the 32 MiB creep allowance, summed over the GPUs.
     pub available_bytes: u64,
     /// Best quality first.
     pub candidates: Vec<QuantizationCandidate>,
@@ -45,9 +92,18 @@ pub struct QuantizationPlan {
     pub chosen: Result<TierChoice, String>,
 }
 
+/// A tier's split across several GPUs, once its layout is known.
+struct Split {
+    layout: &'static LayerLayout,
+    plan: SplitPlan,
+}
+
 struct Evaluated<'a> {
     tier: &'a QuantTier,
     model: Option<VramModel>,
+    /// Across several GPUs: the tier's split, `None` without a layer
+    /// layout.
+    split: Option<Split>,
     /// Predicted ceiling, when the tier fits its minimum context.
     ceiling: Option<u64>,
     /// The ceiling after a 10% margin on the bytes left for context.
@@ -60,23 +116,43 @@ impl Evaluated<'_> {
     }
 }
 
-/// Walk `ladder` from the best quality down and choose the tier to install.
-///
-/// For each tier the predicted ceiling is the largest 4,096-token multiple,
-/// capped at the model limit, whose predicted VRAM fits. A tier is eligible
-/// when it fits 32,768 tokens. The plan chooses the best pinned eligible
-/// tier that keeps 131,072 tokens and half the ceiling of the smallest
-/// eligible tier after a 10% margin; when none does, the pinned eligible
-/// tier with the largest ceiling. A tier that would win but has no download
-/// pins is reported, never chosen.
-pub fn plan_quantization(ladder: &[QuantTier], inputs: &QuantizationInputs) -> QuantizationPlan {
-    let mut tiers = ladder.to_vec();
-    sort_ladder(&mut tiers);
-    let available = available_vram(inputs.free_bytes);
-    let evaluated: Vec<Evaluated<'_>> = tiers
-        .iter()
-        .map(|tier| {
-            let model = VramModel::for_tier(tier, inputs.projector, inputs.overhead);
+/// The GPUs of one plan and the memory each leaves a worker.
+struct Gpus<'a> {
+    inputs: &'a QuantizationInputs,
+    available: Vec<u64>,
+}
+
+impl Gpus<'_> {
+    fn split(&self) -> bool {
+        self.inputs.devices.len() > 1
+    }
+
+    /// The one GPU's free memory, or nothing without one.
+    fn single_free(&self) -> u64 {
+        self.inputs
+            .devices
+            .first()
+            .map_or(0, |device| device.free_bytes)
+    }
+
+    /// `{n} tokens`, with the GPU count across several.
+    fn tokens(&self, tokens: u64) -> String {
+        if self.split() {
+            format!(
+                "{} tokens on {} GPUs",
+                grouped(tokens),
+                self.inputs.devices.len()
+            )
+        } else {
+            format!("{} tokens", grouped(tokens))
+        }
+    }
+
+    fn evaluate<'t>(&self, tier: &'t QuantTier) -> Evaluated<'t> {
+        let inputs = self.inputs;
+        let model = VramModel::for_tier(tier, inputs.projector, inputs.overhead);
+        if !self.split() {
+            let available = self.available.first().copied().unwrap_or(0);
             let fits = |model: &VramModel| {
                 inputs.model_limit >= MINIMUM_CONTEXT && model.predict(MINIMUM_CONTEXT) <= available
             };
@@ -87,14 +163,264 @@ pub fn plan_quantization(ladder: &[QuantTier], inputs: &QuantizationInputs) -> Q
                 .filter(|_| ceiling.is_some())
                 .and_then(|model| model.ceiling_with_margin(available, inputs.model_limit))
                 .unwrap_or(0);
-            Evaluated {
+            return Evaluated {
                 tier,
                 model,
+                split: None,
                 ceiling,
                 margin_ceiling,
-            }
+            };
+        }
+        let split = model.and_then(|model| {
+            let layout = tier.file(TierFileRole::Weights)?.layer_layout?;
+            let devices: Vec<SplitDevice> = inputs
+                .devices
+                .iter()
+                .map(|device| SplitDevice {
+                    uuid: device.uuid.clone(),
+                    memory_total_mib: device.memory_total_mib,
+                })
+                .collect();
+            let plan = plan_split(
+                &devices,
+                layout,
+                model.projector_bytes,
+                &inputs.overhead,
+                inputs.pipeline,
+                inputs.model_limit,
+            );
+            Some(Split { layout, plan })
+        });
+        let ceiling = model.zip(split.as_ref()).and_then(|(model, split)| {
+            split.plan.static_ceiling?;
+            largest_context(inputs.model_limit, |context| {
+                self.headroom(&model, split, context)
+                    .all(|slack| slack >= 0)
+            })
+            .filter(|context| *context >= MINIMUM_CONTEXT)
+        });
+        let margin_ceiling = model
+            .zip(split.as_ref())
+            .filter(|_| ceiling.is_some())
+            .and_then(|(model, split)| self.margin_ceiling(&model, split))
+            .unwrap_or(0);
+        Evaluated {
+            tier,
+            model,
+            split,
+            ceiling,
+            margin_ceiling,
+        }
+    }
+
+    /// Each GPU's available memory less its predicted share at `context`.
+    fn headroom(
+        &self,
+        model: &VramModel,
+        split: &Split,
+        context: u64,
+    ) -> impl Iterator<Item = i128> {
+        split
+            .plan
+            .devices
+            .iter()
+            .zip(&self.available)
+            .map(move |(share, &available)| {
+                i128::from(available)
+                    - i128::from(model.predict_device(split.layout, &share.load, context))
+            })
+    }
+
+    /// The split's ceiling with a 10% margin on the bytes each GPU has left
+    /// for context after its weights and projector.
+    fn margin_ceiling(&self, model: &VramModel, split: &Split) -> Option<u64> {
+        let budgets = split
+            .plan
+            .devices
+            .iter()
+            .zip(&self.available)
+            .map(|(share, &available)| {
+                let fixed = fixed_bytes(model, split.layout, &share.load);
+                let room = available.checked_sub(fixed)?;
+                Some((share.load, fixed, room - room / 10))
+            })
+            .collect::<Option<Vec<_>>>()?;
+        largest_context(self.inputs.model_limit, |context| {
+            budgets.iter().all(|(load, fixed, budget)| {
+                model.predict_device(split.layout, load, context) - fixed <= *budget
+            })
         })
-        .collect();
+    }
+
+    fn choice(&self, tier: &Evaluated<'_>) -> TierChoice {
+        let model = tier.model.expect("an eligible tier has a model");
+        let context_tokens = tier.ceiling.expect("an eligible tier has a ceiling");
+        let split = tier.split.as_ref().map(|split| {
+            let devices: Vec<DevicePrediction> = split
+                .plan
+                .devices
+                .iter()
+                .zip(&self.inputs.devices)
+                .zip(&self.available)
+                .map(|((share, device), &available)| DevicePrediction {
+                    uuid: device.uuid.clone(),
+                    label: device.label.clone(),
+                    free_bytes: device.free_bytes,
+                    available_bytes: available,
+                    predicted_bytes: model.predict_device(
+                        split.layout,
+                        &share.load,
+                        context_tokens,
+                    ),
+                })
+                .collect();
+            let next = context_tokens + GRANULARITY;
+            let limited_by = (next <= self.inputs.model_limit)
+                .then(|| {
+                    self.headroom(&model, split, next)
+                        .enumerate()
+                        .filter(|(_, slack)| *slack < 0)
+                        .min_by_key(|(_, slack)| *slack)
+                        .map(|(index, _)| index)
+                })
+                .flatten();
+            TierSplit {
+                plan: split.plan.clone(),
+                devices,
+                limited_by,
+            }
+        });
+        TierChoice {
+            tier: tier.tier.id.into(),
+            context_tokens,
+            predicted_bytes: split.as_ref().map_or_else(
+                || model.predict(context_tokens),
+                |split| {
+                    split
+                        .devices
+                        .iter()
+                        .map(|device| device.predicted_bytes)
+                        .sum()
+                },
+            ),
+            model,
+            split,
+        }
+    }
+
+    /// The exact requirement of a tier that does not fit the minimum
+    /// context.
+    fn requirement(&self, tier: &Evaluated<'_>, model: &VramModel) -> String {
+        match &tier.split {
+            None if self.split() => no_layout(tier.tier),
+            None => requirement(tier.tier, model, self.single_free()),
+            Some(split) => self.split_requirement(tier.tier, model, split),
+        }
+    }
+
+    /// Why a split does not hold the minimum context: the share of the GPU
+    /// that misses it by the most, against its total memory when no split
+    /// fits the GPUs' sizes, and against its free memory otherwise.
+    fn split_requirement(&self, tier: &QuantTier, model: &VramModel, split: &Split) -> String {
+        let fits_sizes = split.plan.static_ceiling.is_some();
+        let (device, need, have) = split
+            .plan
+            .devices
+            .iter()
+            .zip(&self.inputs.devices)
+            .map(|(share, device)| {
+                let share = model.predict_device(split.layout, &share.load, MINIMUM_CONTEXT);
+                if fits_sizes {
+                    (
+                        device,
+                        share + GPU_RESERVE_BYTES + GPU_CREEP_BYTES,
+                        device.free_bytes,
+                    )
+                } else {
+                    (
+                        device,
+                        share + SPLIT_DRIVER_ALLOWANCE_BYTES + GPU_RESERVE_BYTES + GPU_CREEP_BYTES,
+                        device.memory_total_mib.saturating_mul(super::MIB),
+                    )
+                }
+            })
+            .reduce(|worst, next| {
+                if i128::from(next.1) - i128::from(next.2)
+                    > i128::from(worst.1) - i128::from(worst.2)
+                {
+                    next
+                } else {
+                    worst
+                }
+            })
+            .expect("a split has GPUs");
+        if fits_sizes {
+            format!(
+                "needs {} MiB of free memory on {} for its share of a {}-token context with {}; \
+                 it has {} MiB free",
+                grouped(mib_ceil(need)),
+                device.label,
+                grouped(MINIMUM_CONTEXT),
+                tier.id,
+                grouped(mib_floor(have)),
+            )
+        } else {
+            format!(
+                "needs {} MiB of memory on {} for its share of a {}-token context with {}, more \
+                 than its {} MiB in total",
+                grouped(mib_ceil(need)),
+                device.label,
+                grouped(MINIMUM_CONTEXT),
+                tier.id,
+                grouped(device.memory_total_mib),
+            )
+        }
+    }
+}
+
+/// A GPU's bytes that do not grow with the context: its blocks, and the
+/// projector or output layer it holds.
+fn fixed_bytes(model: &VramModel, layout: &LayerLayout, load: &DeviceLoad) -> u64 {
+    load.block_bytes
+        + if load.projector {
+            model.projector_bytes
+        } else {
+            0
+        }
+        + if load.output { layout.output_bytes } else { 0 }
+}
+
+fn no_layout(tier: &QuantTier) -> String {
+    format!("{} has no per-layer sizes for a split", tier.id)
+}
+
+/// Walk `ladder` from the best quality down and choose the tier to install.
+///
+/// For each tier the predicted ceiling is the largest 4,096-token multiple,
+/// capped at the model limit, whose predicted VRAM fits. A tier is eligible
+/// when it fits 32,768 tokens. The plan chooses the best pinned eligible
+/// tier that keeps 131,072 tokens and half the ceiling of the smallest
+/// eligible tier after a 10% margin; when none does, the pinned eligible
+/// tier with the largest ceiling. A tier that would win but has no download
+/// pins is reported, never chosen.
+///
+/// Across several GPUs each tier is split by layers ([`plan_split`]): the
+/// split comes from the GPUs' total memory, and the ceiling is the largest
+/// context at which every GPU's share fits the memory it has free. A tier
+/// whose split holds no 32,768-token context, or that has no layer layout,
+/// is not eligible.
+pub fn plan_quantization(ladder: &[QuantTier], inputs: &QuantizationInputs) -> QuantizationPlan {
+    let mut tiers = ladder.to_vec();
+    sort_ladder(&mut tiers);
+    let gpus = Gpus {
+        inputs,
+        available: inputs
+            .devices
+            .iter()
+            .map(|device| available_vram(device.free_bytes))
+            .collect(),
+    };
+    let evaluated: Vec<Evaluated<'_>> = tiers.iter().map(|tier| gpus.evaluate(tier)).collect();
 
     let eligible = |pinned_only: bool| -> Vec<usize> {
         (0..evaluated.len())
@@ -116,27 +442,17 @@ pub fn plan_quantization(ladder: &[QuantTier], inputs: &QuantizationInputs) -> Q
             downloadable: tier.tier.downloadable(),
             eligible: tier.eligible(),
             predicted_context_tokens: tier.ceiling,
-            reason: reason(&evaluated, index, pinned, open, inputs.free_bytes),
+            reason: reason(&gpus, &evaluated, index, pinned, open),
         })
         .collect();
 
     let chosen = match pinned {
-        Some(selection) => {
-            let tier = &evaluated[selection.index];
-            let model = tier.model.expect("an eligible tier has a model");
-            let context_tokens = tier.ceiling.expect("an eligible tier has a ceiling");
-            Ok(TierChoice {
-                tier: tier.tier.id.into(),
-                context_tokens,
-                predicted_bytes: model.predict(context_tokens),
-                model,
-            })
-        }
-        None => Err(no_pinned_tier(&evaluated, inputs.free_bytes)),
+        Some(selection) => Ok(gpus.choice(&evaluated[selection.index])),
+        None => Err(no_pinned_tier(&gpus, &evaluated)),
     };
     QuantizationPlan {
-        free_bytes: inputs.free_bytes,
-        available_bytes: available,
+        free_bytes: inputs.devices.iter().map(|device| device.free_bytes).sum(),
+        available_bytes: gpus.available.iter().sum(),
         candidates,
         chosen,
     }
@@ -186,11 +502,11 @@ fn select(evaluated: &[Evaluated<'_>], indices: &[usize]) -> Option<Selection> {
 }
 
 fn reason(
+    gpus: &Gpus<'_>,
     evaluated: &[Evaluated<'_>],
     index: usize,
     pinned: Option<Selection>,
     open: Option<Selection>,
-    free_bytes: u64,
 ) -> Option<String> {
     let tier = &evaluated[index];
     let Some(model) = tier.model else {
@@ -200,7 +516,7 @@ fn reason(
         ));
     };
     let Some(ceiling) = tier.ceiling else {
-        return Some(requirement(tier.tier, &model, free_bytes));
+        return Some(gpus.requirement(tier, &model));
     };
     if !tier.tier.downloadable() {
         let verb = if open.is_some_and(|open| open.index == index) {
@@ -209,9 +525,9 @@ fn reason(
             "fits"
         };
         return Some(format!(
-            "{} {verb} {} tokens but is not available for download in this release",
+            "{} {verb} {} but is not available for download in this release",
             tier.tier.id,
-            grouped(ceiling)
+            gpus.tokens(ceiling)
         ));
     }
     let chosen = pinned.expect("a pinned eligible tier makes a selection");
@@ -225,9 +541,9 @@ fn reason(
             "the largest predicted ceiling"
         };
         return Some(format!(
-            "{} fits {} tokens; {} has {better}",
+            "{} fits {}; {} has {better}",
             tier.tier.id,
-            grouped(ceiling),
+            gpus.tokens(ceiling),
             evaluated[chosen.index].tier.id
         ));
     }
@@ -241,9 +557,9 @@ fn reason(
         )
     };
     Some(format!(
-        "{} fits {} tokens, {} after a 10% margin, {floor}",
+        "{} fits {}, {} after a 10% margin, {floor}",
         tier.tier.id,
-        grouped(ceiling),
+        gpus.tokens(ceiling),
         grouped(margin)
     ))
 }
@@ -270,14 +586,14 @@ pub fn requirement(tier: &QuantTier, model: &VramModel, free_bytes: u64) -> Stri
 
 /// Why nothing can be installed: the requirement of the pinned tier with
 /// the smallest footprint, the one most likely to fit.
-fn no_pinned_tier(evaluated: &[Evaluated<'_>], free_bytes: u64) -> String {
+fn no_pinned_tier(gpus: &Gpus<'_>, evaluated: &[Evaluated<'_>]) -> String {
     evaluated
         .iter()
         .filter(|tier| tier.tier.downloadable())
-        .filter_map(|tier| tier.model.map(|model| (tier.tier, model)))
+        .filter_map(|tier| tier.model.map(|model| (tier, model)))
         .min_by_key(|(_, model)| model.resident_bytes())
         .map_or_else(
             || "no quantization tier of this model has download pins for llama.cpp".into(),
-            |(tier, model)| requirement(tier, &model, free_bytes),
+            |(tier, model)| gpus.requirement(tier, &model),
         )
 }

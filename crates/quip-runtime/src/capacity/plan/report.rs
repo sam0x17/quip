@@ -2,9 +2,9 @@
 //! without a daemon or an engine.
 
 use super::{
-    FallbackHost, InstanceCost, MacInstanceInputs, ProjectorPlacement, QWEN4_MAC_INSTANCE_ESTIMATE,
-    QuantizationInputs, conservative_fallback, instance_context, mib_floor, plan_linux_instances,
-    plan_mac_instances, plan_quantization,
+    DeviceFree, FallbackHost, InstanceCost, MacInstanceInputs, PIPELINE_MODE, ProjectorPlacement,
+    QWEN4_MAC_INSTANCE_ESTIMATE, QuantizationInputs, conservative_fallback, instance_context,
+    mib_floor, plan_linux_instances, plan_mac_instances, plan_quantization,
     vram::{OverheadEstimate, available_vram},
 };
 use crate::{
@@ -13,7 +13,7 @@ use crate::{
         ReceiptLookup, VramFit, fingerprint, grouped,
         host::{
             DetectedGpus, Eligibility, EligibilityOptions, GpuChoice, GpuFacts, GpuInventory,
-            GpuSetFacts, HostFacts, gpu::GpuComputeApp,
+            GpuSetFacts, HostFacts, SelectedGpu, gpu::GpuComputeApp,
         },
         join_labels, read_report,
         stale::{short, staleness_with_facts},
@@ -979,13 +979,22 @@ fn llama_plan(context: &PlanContext<'_>, managed: &ManagedLlamaSettings) -> Opti
     match (plan_free_mib, overhead) {
         (Some(free_mib), Some(overhead)) => {
             let free_bytes = free_mib.saturating_mul(super::MIB);
+            let gpu = eligibility.gpu.as_ref();
             let plan = plan_quantization(
                 linux_ladder(entry),
                 &QuantizationInputs {
-                    free_bytes,
+                    devices: vec![DeviceFree {
+                        uuid: uuid.clone().unwrap_or_default(),
+                        label: gpu.map(SelectedGpu::label).unwrap_or_default(),
+                        memory_total_mib: gpu
+                            .and_then(|gpu| gpu.device.memory_total_mib)
+                            .unwrap_or_default(),
+                        free_bytes,
+                    }],
                     model_limit,
                     projector: ProjectorPlacement::Pinned,
                     overhead,
+                    pipeline: PIPELINE_MODE,
                 },
             );
             prediction.quantizations = plan.candidates;

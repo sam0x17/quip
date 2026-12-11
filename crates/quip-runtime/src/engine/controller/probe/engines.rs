@@ -11,11 +11,11 @@ use super::process_identity;
 use crate::{
     RuntimePaths,
     capacity::{
-        CapacityTarget, InstancePolicy, ProbeEngine,
-        host::{DetectedGpus, GpuInventory, NvidiaSmi, linux::Fincore},
+        CapacityTarget, HostFact, InstancePolicy, ProbeEngine,
+        host::{DetectedGpus, GpuInventory, NvidiaSmi, SelectedGpu, linux::Fincore},
         plan::{
-            InstanceCost, OverheadEstimate, ProjectorPlacement, QWEN4_MAC_INSTANCE_ESTIMATE,
-            QuantizationInputs, VramModel, plan_quantization,
+            DeviceFree, InstanceCost, OverheadEstimate, PIPELINE_MODE, ProjectorPlacement,
+            QWEN4_MAC_INSTANCE_ESTIMATE, QuantizationInputs, VramModel, plan_quantization,
         },
         probe::{
             EngineSpec, LinuxMeasurement, LinuxProbeInputs, LinuxSampler, LoadPrediction,
@@ -160,14 +160,32 @@ impl DaemonMeasurement {
                 .ok()
                 .flatten()
                 .map(|mib| mib.saturating_mul(1 << 20));
+                let selected = gpus.as_deref().and_then(|reading| {
+                    reading
+                        .selection
+                        .used
+                        .iter()
+                        .find(|used| used.device.uuid == gpu)
+                });
                 let quantizations = free_bytes.map_or_else(Vec::new, |free_bytes| {
                     plan_quantization(
                         ladder,
                         &QuantizationInputs {
-                            free_bytes,
+                            devices: vec![DeviceFree {
+                                uuid: gpu.clone(),
+                                label: selected.map_or_else(
+                                    || HostFact::gpu_label(None, &gpu),
+                                    SelectedGpu::label,
+                                ),
+                                memory_total_mib: selected
+                                    .and_then(|used| used.device.memory_total_mib)
+                                    .unwrap_or_default(),
+                                free_bytes,
+                            }],
                             model_limit,
                             projector: ProjectorPlacement::Pinned,
                             overhead,
+                            pipeline: PIPELINE_MODE,
                         },
                     )
                     .candidates

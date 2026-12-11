@@ -22,7 +22,10 @@ use quip_runtime::{
     capacity::{
         grouped,
         host::{Eligibility, EligibilityOptions, GpuChoice, GpuInventory, HostFacts, NvidiaSmi},
-        plan::{OverheadEstimate, ProjectorPlacement, QuantizationInputs, plan_quantization},
+        plan::{
+            DeviceFree, OverheadEstimate, PIPELINE_MODE, ProjectorPlacement, QuantizationInputs,
+            plan_quantization,
+        },
     },
     engine::{EngineIntent, read_engine_intent, runs_managed_llama},
     migration::{
@@ -295,10 +298,16 @@ fn plan_linux_setup(
                 let plan = plan_quantization(
                     ladder,
                     &QuantizationInputs {
-                        free_bytes,
+                        devices: vec![DeviceFree {
+                            uuid: gpu.device.uuid.clone(),
+                            label: gpu.label(),
+                            memory_total_mib: gpu.device.memory_total_mib.unwrap_or_default(),
+                            free_bytes,
+                        }],
                         model_limit: u64::from(model.mac_profile.context_tokens),
                         projector: ProjectorPlacement::Pinned,
                         overhead,
+                        pipeline: PIPELINE_MODE,
                     },
                 );
                 match &plan.chosen {

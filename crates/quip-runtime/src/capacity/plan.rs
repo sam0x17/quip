@@ -37,7 +37,10 @@ pub use memory::{
     MemoryModeCost, QWEN4_SSD_PLE_ESTIMATE, SSD_PLE_SLOWDOWN_PERCENT, memory_mode_costs,
     ssd_ple_suggestion,
 };
-pub use quantization::{QuantizationInputs, QuantizationPlan, TierChoice, plan_quantization};
+pub use quantization::{
+    DeviceFree, DevicePrediction, QuantizationInputs, QuantizationPlan, TierChoice, TierSplit,
+    plan_quantization,
+};
 pub use report::{PROBE_PLAN_SCHEMA, PlanContext, PlanGpus, ProbePlan, probe_duration};
 pub use split::{
     DeviceShare, LayerLayout, PIPELINE_MODE, PipelineMode, SPLIT_DRIVER_ALLOWANCE_BYTES,
