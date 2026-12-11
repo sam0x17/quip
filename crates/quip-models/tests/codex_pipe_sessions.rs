@@ -933,6 +933,25 @@ async fn an_idle_session_is_released_after_its_ttl() {
     assert_eq!(fake.record()["connections"], 2);
 }
 
+/// A connection opened only to sweep closes after the connection's idle
+/// time like any other (CP §4.1), so a sweep at the daemon's start or from
+/// doctor doesn't hold on to the user's daemon.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_connection_opened_only_to_sweep_closes_when_idle() {
+    let mut fake = Fake::start("text");
+    let options = PipeOptions {
+        connection_idle: Duration::from_millis(200),
+        ..PipeOptions::default()
+    };
+    let pipe = fake.pipe_with(options);
+    let report = pipe.sweep().await.unwrap();
+    assert_eq!(report, SweepReport::default());
+    let record = fake.record_when(|record| record["disconnects"] == 1).await;
+    no_violations(&record);
+    assert_eq!(record["connections"], 1);
+    drop(pipe);
+}
+
 /// Over the live-thread cap, the least recently used idle session goes
 /// first, then the oldest held one, whose turn is interrupted (CP §5.4).
 /// When every live thread is busy, a step runs on a thread released when it

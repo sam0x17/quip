@@ -4,7 +4,7 @@
 //! - **Connection.** One per pipe, opened on first use. Each new connection
 //!   gets the next epoch; sessions from an earlier one are dropped, and the
 //!   sweep runs on the new one before any step uses it. Once no session
-//!   lives and no step runs, the connection closes after
+//!   lives and no step or sweep runs, the connection closes after
 //!   [`PipeOptions::connection_idle`].
 //! - **Sessions.** At most [`PipeOptions::max_live_threads`] live session
 //!   threads; a parked one unused for [`PipeOptions::idle_ttl`] is released.
@@ -167,8 +167,11 @@ impl CodexPipe {
 
     /// Releases the threads Quip left in the daemon (CP §14.2): connects if
     /// needed, which sweeps, and sweeps once more. Doctor's `--release` and
-    /// the daemon's start run it.
+    /// the daemon's start run it. It counts as a step, so a connection it
+    /// opened closes once nothing has used it for
+    /// [`PipeOptions::connection_idle`].
     pub async fn sweep(&self) -> Result<SweepReport, PipeError> {
+        let _step = self.inner.begin_step();
         let (live, swept) = self.inner.connection().await?;
         let again = self.inner.sweep_on(&live).await;
         let swept = swept.unwrap_or_default();
