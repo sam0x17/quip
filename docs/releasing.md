@@ -15,9 +15,9 @@ follows `main` and is not affected by releases.
 
 ## What is published
 
-Every crate in the workspace shares one version, and a release publishes all
-of them together, dependencies first. `cargo publish --workspace` works out
-this order itself:
+Every crate in the workspace shares one version, and a release publishes the
+eleven crates below together, dependencies first. `cargo publish --workspace`
+works out this order itself:
 
 | Order | Crate | Workspace dependencies |
 | --- | --- | --- |
@@ -61,6 +61,13 @@ package's tests from its archive.
 `examples/hello-extension` (`quip-hello-extension`) is not published. It is an
 example for extension authors to copy, no published crate depends on it, and
 it builds against the published `quip-tools` SDK like any other extension.
+
+The workspace's test harnesses, `quip-test-support` and `quip-bench`, are not
+published either. They take the workspace version but set `publish = false`,
+so `cargo publish --workspace` skips them, and the package rehearsal in step 3
+never packages them. A published crate may name a harness only as a
+development dependency with a path and no version, which Cargo strips when it
+packages the crate; CI refuses any other dependency on one.
 
 ## Before a release
 
@@ -109,13 +116,13 @@ it builds against the published `quip-tools` SDK like any other extension.
    cargo publish --workspace --dry-run --locked
    ```
 
-   The rehearsal packages every crate, runs each package's tests from its
-   archive and installs `quip-cli` from a temporary local registry. The dry run
-   packages each crate, builds its library and binaries (not its tests) against
-   the packages before it, and stops short of uploading. Fix any warning, such
-   as a yanked dependency in `Cargo.lock`, before going on. The exception is
-   Cargo's "ignoring test ... is not included in the published package" for
-   each test that a crate's `include` list leaves out.
+   The rehearsal packages every published crate, runs each package's tests from
+   its archive and installs `quip-cli` from a temporary local registry. The dry
+   run packages each crate, builds its library and binaries (not its tests)
+   against the packages before it, and stops short of uploading. Fix any
+   warning, such as a yanked dependency in `Cargo.lock`, before going on. The
+   exception is Cargo's "ignoring test ... is not included in the published
+   package" for each test that a crate's `include` list leaves out.
 
 4. **Publish.**
 

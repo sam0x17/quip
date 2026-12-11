@@ -4392,9 +4392,10 @@ against the protocol codec, do not reach crates that use it.
   behaviors in turn, including exits, hangs that keep reading, stalls that
   stop reading, truncated, non-JSON and oversized lines, and, for the
   extension, a reply to the wrong request. The fakes can keep an effect
-  ledger tagged with an environment variable, record their process IDs and `env -0`
-  environment (read them with `script::pids` and `script::environment`), and
-  refuse to start unless their arguments and variables arrive as given.
+  ledger tagged with an environment variable, record their process IDs and
+  `env -0` environment (read them with `script::pids` and
+  `script::environment`), and refuse to start unless their arguments and
+  variables arrive as given.
   `FakeMcpHttp` is a Streamable HTTP server for protocol 2026-07-28, or
   2025-11-25 with sessions, that checks each request's protocol headers,
   pages tool lists, answers with JSON or an event stream, expires a session

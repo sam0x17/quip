@@ -294,8 +294,8 @@ they attach, start the same turn and detach, and add no frames or attach
 figures. From the traces it reports:
 
 - B2f, `frame.build` over every frame of the pass and `frame.build.<cause>`
-  per cause, with the share of frames over the 16 ms parity target and the median build
-  and draw times;
+  per cause, with the share of frames over the 16 ms parity target and the
+  median build and draw times;
 - B4i, `ipc.attach_requests` and `ipc.attach_response_bytes` before
   `attach_done`, and for each later fixture against the first: how much the
   largest response of each action grew during the attach and 2 s after
