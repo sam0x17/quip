@@ -548,11 +548,13 @@ async fn unsupported_protocol_is_correlated_and_does_not_execute_the_command() {
 /// environment bindings and protocol 8 per-chat tool flags. A client of any
 /// protocol from 3 up to the current one is refused with a mismatch, even
 /// for a request every version knows, and a current client reads the
-/// catalog, which is empty without an inference backend. The range follows
-/// `PROTOCOL_VERSION`, so a renumbering at merge changes only the constant.
+/// catalog, which is empty without an inference backend. The range and the
+/// message follow `PROTOCOL_VERSION`; the one exact assertion below is the
+/// test's only number to renumber at merge, and it fails if a second bump
+/// lands before the push that carries this one.
 #[tokio::test]
 async fn the_current_protocol_serves_the_catalog_and_refuses_older_clients() {
-    const { assert!(PROTOCOL_VERSION >= 8) };
+    assert_eq!(PROTOCOL_VERSION, 8);
     let fixture = Fixture::new();
     let (daemon, mut client) = fixture.start().await;
     for version in 3..PROTOCOL_VERSION {
