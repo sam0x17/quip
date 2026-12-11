@@ -286,15 +286,18 @@ mod tests {
 
     #[test]
     fn load_errors_are_recognized_for_their_skill_only() {
-        let message = skill_load_error("edit", "skill body is not UTF-8");
+        let message = skill_load_error("edit", "skill body exceeds its byte limit");
         assert_eq!(
             message,
-            "Skill \"edit\" could not be loaded: skill body is not UTF-8"
+            "Skill \"edit\" could not be loaded: skill body exceeds its byte limit"
         );
         assert!(is_skill_load_error("edit", &message));
         assert!(!is_skill_load_error("edi", &message));
         assert!(!is_skill_load_error("edit2", &message));
-        assert!(!is_skill_load_error("edit", "skill body is not UTF-8"));
+        assert!(!is_skill_load_error(
+            "edit",
+            "skill body exceeds its byte limit"
+        ));
         assert!(!is_skill_load_error(
             "edit",
             "Skill \"edit\" could not be found"

@@ -238,9 +238,14 @@ pub struct SkillCatalog {
     limits: DiscoveryLimits,
 }
 
+/// Who asks [`SkillCatalog::load`] for a skill.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Invocation {
+    /// The user's `/skill:` command. It may load a skill marked
+    /// `disable-model-invocation`, and reads a body that is not UTF-8 as Pi
+    /// does, with U+FFFD in place of each invalid sequence.
     User,
+    /// The model's `load_skill`, which needs a UTF-8 body.
     Model,
 }
 
@@ -316,6 +321,6 @@ impl SkillCatalog {
                 return Err(SkillError::Changed);
             }
         }
-        files::load(skill, &self.limits)
+        files::load(skill, &self.limits, invocation)
     }
 }

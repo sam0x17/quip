@@ -959,13 +959,20 @@ async fn skill_commands_expand_to_pis_block_before_templates() {
 async fn a_skill_that_cannot_be_read_answers_with_the_reason() {
     let f = Fixture::new();
     let home = f.paths.config.parent().unwrap().join("home");
-    // Discovery reads only the frontmatter, so the file is offered, and
-    // loading it fails.
-    let broken = home.join(".codex/skills/broken/SKILL.md");
-    fs::create_dir_all(broken.parent().unwrap()).unwrap();
+    // Discovery reads only the frontmatter, so both files are offered. One
+    // is over the skill byte limit, so loading it fails.
+    let header = "---\nname: broken\ndescription: Broken\n---\n";
+    write(
+        &home.join(".codex/skills/broken/SKILL.md"),
+        &format!("{header}{}", "x".repeat(2 * 1024 * 1024)),
+    );
+    // Pi reads a body that is not UTF-8 with U+FFFD in place of each
+    // invalid byte here, and sends the block.
+    let bytes = home.join(".codex/skills/bytes/SKILL.md");
+    fs::create_dir_all(bytes.parent().unwrap()).unwrap();
     fs::write(
-        &broken,
-        b"---\nname: broken\ndescription: Broken\n---\n\xff\xfe body\n",
+        &bytes,
+        b"---\nname: bytes\ndescription: Bytes\n---\n\xff\xfe body\n",
     )
     .unwrap();
     let (daemon, mut client, _listener) = inference_daemon(&f).await;
@@ -976,8 +983,18 @@ async fn a_skill_that_cannot_be_read_answers_with_the_reason() {
         expand(&mut client, session.id, "/skill:broken now").await,
         Err(ProtocolError {
             code: ErrorCode::InvalidRequest,
-            message: "Skill \"broken\" could not be loaded: skill body is not UTF-8".into(),
+            message: "Skill \"broken\" could not be loaded: skill body exceeds its byte limit"
+                .into(),
         })
+    );
+    assert_eq!(
+        expand(&mut client, session.id, "/skill:bytes now").await,
+        Ok(Some(pi_block(
+            "bytes",
+            &bytes.to_string_lossy(),
+            "\u{fffd}\u{fffd} body",
+            "now"
+        )))
     );
     assert!(skill_block::is_skill_load_error(
         "broken",

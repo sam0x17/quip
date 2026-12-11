@@ -3749,7 +3749,7 @@ async fn skill_commands_send_the_daemons_block_or_the_typed_text() {
         assert!(load_failures(&updates).is_empty());
 
         // A skill the daemon could not read is reported, then sent as typed.
-        let message = skill_block::skill_load_error("broken", "skill body is not UTF-8");
+        let message = skill_block::skill_load_error("broken", "skill body exceeds its byte limit");
         let (sent, updates) = expand_then_send(
             submit("/skill:broken go"),
             "/skill:broken go",

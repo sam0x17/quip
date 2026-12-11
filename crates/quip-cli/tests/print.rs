@@ -1268,7 +1268,7 @@ fn reply_result(
 #[test]
 fn skill_commands_send_the_block_or_the_typed_text_after_a_skill_that_cannot_be_read() {
     let block = "<skill name=\"fixture\" location=\"/s/SKILL.md\">\nReferences are relative to /s.\n\nBody\n</skill>\n\nx";
-    let unreadable = skill_block::skill_load_error("broken", "skill body is not UTF-8");
+    let unreadable = skill_block::skill_load_error("broken", "skill body exceeds its byte limit");
     let refused = |message: &str| ProtocolError {
         code: ErrorCode::InvalidRequest,
         message: message.into(),

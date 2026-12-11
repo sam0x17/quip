@@ -86,6 +86,50 @@ fn metadata_only_discovery_and_explicit_body_load() {
     assert_eq!(loaded.skill, catalog.skills[0]);
 }
 
+// Pi reads the skill a `/skill:` command names with Node's UTF-8 decoder.
+// Each expectation is what Node 26's `readFileSync(path, "utf-8")` returns
+// for the same bytes. The model's `load_skill` still needs UTF-8.
+#[test]
+fn a_user_reads_a_body_that_is_not_utf8_as_pi_does() {
+    let fixture = Fixture::new();
+    let header = "---\nname: bytes\ndescription: Bytes\n---\n";
+    let path = fixture.raw(".codex/skills/bytes", header);
+    let cases: [(&[u8], &str); 10] = [
+        (&[0xff], "\u{fffd}"),
+        (&[0xff, 0xfe, 0x20, 0x62], "\u{fffd}\u{fffd} b"),
+        (&[0xe2, 0x82], "\u{fffd}"),
+        (&[0xe2, 0x82, 0x41], "\u{fffd}A"),
+        (
+            &[0xf0, 0x80, 0x80, 0x80],
+            "\u{fffd}\u{fffd}\u{fffd}\u{fffd}",
+        ),
+        (&[0xed, 0xa0, 0x80], "\u{fffd}\u{fffd}\u{fffd}"),
+        (&[0xc0, 0xaf], "\u{fffd}\u{fffd}"),
+        (
+            &[0xf4, 0x90, 0x80, 0x80],
+            "\u{fffd}\u{fffd}\u{fffd}\u{fffd}",
+        ),
+        (&[0xf0, 0x9f, 0x98], "\u{fffd}"),
+        (
+            &[0x61, 0xf0, 0x9f, 0x98, 0x80, 0x80, 0x62],
+            "a\u{1f600}\u{fffd}b",
+        ),
+    ];
+    for (bytes, decoded) in cases {
+        fs::write(&path, [header.as_bytes(), bytes].concat()).unwrap();
+        let catalog = fixture.catalog();
+        let loaded = catalog.load("bytes", Invocation::User).unwrap();
+        assert_eq!(loaded.markdown, format!("{header}{decoded}"), "{bytes:x?}");
+        assert!(
+            matches!(
+                catalog.load("bytes", Invocation::Model),
+                Err(SkillError::Invalid("skill body is not UTF-8"))
+            ),
+            "{bytes:x?}"
+        );
+    }
+}
+
 #[test]
 fn discovery_does_not_decode_or_require_a_bounded_body() {
     let fixture = Fixture::new();
@@ -95,7 +139,7 @@ fn discovery_does_not_decode_or_require_a_bounded_body() {
     let catalog = fixture.catalog();
     assert_eq!(catalog.skills.len(), 1);
     assert!(matches!(
-        catalog.load("large", Invocation::User),
+        catalog.load("large", Invocation::Model),
         Err(SkillError::Invalid(_))
     ));
     file.set_len(32 * 1024 * 1024).unwrap();

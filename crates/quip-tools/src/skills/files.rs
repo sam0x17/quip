@@ -1,4 +1,4 @@
-use super::{DiscoveryLimits, LoadedSkill, SkillDescriptor, SkillError, metadata};
+use super::{DiscoveryLimits, Invocation, LoadedSkill, SkillDescriptor, SkillError, metadata};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, Metadata, OpenOptions},
@@ -85,6 +85,7 @@ pub(super) fn inspect(
 pub(super) fn load(
     skill: &SkillDescriptor,
     limits: &DiscoveryLimits,
+    invocation: Invocation,
 ) -> Result<LoadedSkill, SkillError> {
     if fs::canonicalize(&skill.origin).map_err(|_| SkillError::Changed)? != skill.path {
         return Err(SkillError::Changed);
@@ -114,8 +115,15 @@ pub(super) fn load(
         return Err(SkillError::Changed);
     }
     let sha256 = digest(&bytes);
-    let markdown =
-        String::from_utf8(bytes).map_err(|_| SkillError::Invalid("skill body is not UTF-8"))?;
+    let markdown = match String::from_utf8(bytes) {
+        Ok(markdown) => markdown,
+        // Pi reads the file with Node's UTF-8 decoder, which writes U+FFFD
+        // for each invalid sequence where `from_utf8_lossy` does.
+        Err(error) if invocation == Invocation::User => {
+            String::from_utf8_lossy(error.as_bytes()).into_owned()
+        }
+        Err(_) => return Err(SkillError::Invalid("skill body is not UTF-8")),
+    };
     Ok(LoadedSkill {
         skill: skill.clone(),
         markdown,

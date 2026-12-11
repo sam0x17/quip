@@ -3047,7 +3047,7 @@ mod tests {
         );
         // Pi's error line for a skill that could not be read stays in the
         // transcript after the command is accepted.
-        let message = "Skill \"fixture\" could not be loaded: skill body is not UTF-8";
+        let message = "Skill \"fixture\" could not be loaded: skill body exceeds its byte limit";
         app.update(Update::SkillLoadFailed(message.into()));
         app.update(Update::Accepted);
         assert!(app.status.is_empty());
