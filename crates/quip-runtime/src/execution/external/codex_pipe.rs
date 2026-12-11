@@ -456,6 +456,7 @@ fn policy(settings: &CodexProviderSettings) -> PipePolicy {
     PipePolicy {
         transport: settings.transport,
         enabled: settings.pipe.enabled,
+        profile: settings.profile.is_some(),
     }
 }
 

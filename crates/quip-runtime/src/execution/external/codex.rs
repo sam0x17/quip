@@ -1586,6 +1586,51 @@ mod tests {
         );
     }
 
+    /// Quip's `[providers.codex] profile` names a Codex profile layer the
+    /// daemon's threads can't take, so the pipe isn't used for it: EP's
+    /// guidance with the profile's sentence, or `codex.pipe_profile` when
+    /// forced, and nothing reads the login.
+    #[test]
+    fn a_quip_profile_keeps_the_codex_login_off_the_pipe() {
+        use crate::settings::CodexTransportSetting as Transport;
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("state");
+        let environment = configured(root.path(), "model = \"gpt-5.5\"\n", &chatgpt_catalog());
+        std::fs::write(
+            root.path().join("codex/work.config.toml"),
+            "model_provider = \"corp\"\n[model_providers.corp]\nname = \"Corp\"\n\
+             base_url = \"https://corp.example.com/v1\"\nrequires_openai_auth = true\n",
+        )
+        .unwrap();
+        // A login the pipe would read as ChatGPT if it were asked.
+        let providers = piped(&state, Some(DaemonPresence::Running), Some(chatgpt("plus")));
+        let mut settings = enabled(ProviderEnabled::On);
+        settings.codex.profile = Some("work".into());
+        let status = providers.codex(&environment, &settings, 0).status();
+        assert_eq!(status.state, ProviderState::Unavailable, "{status:?}");
+        assert_eq!(status.code, "codex.needs_codex_login");
+        assert!(
+            status
+                .guidance
+                .ends_with("remove profile to let Quip use your Codex login through the pipe."),
+            "{}",
+            status.guidance
+        );
+        assert!(status.transport.is_none());
+        settings.codex.transport = Transport::CodexPipe;
+        let status = providers.codex(&environment, &settings, 1).status();
+        assert_eq!(
+            (status.state, status.code.as_str()),
+            (ProviderState::Unavailable, "codex.pipe_profile")
+        );
+        // Without the profile the same login takes the pipe.
+        settings.codex.transport = Transport::Auto;
+        settings.codex.profile = None;
+        let status = providers.codex(&environment, &settings, 2).status();
+        assert_eq!(status.state, ProviderState::Ready, "{status:?}");
+        assert_eq!(status.transport.unwrap().kind, "chatgpt");
+    }
+
     /// Chats whose `PATH`s differ share their home's pipe, so its session
     /// threads and its thread cap, however often they resolve again; each
     /// route carries its own chat's `PATH` for calibration.

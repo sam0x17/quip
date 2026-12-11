@@ -62,6 +62,9 @@ service_tier     = "default"  # default | inherit | fast | flex
   the Codex pipe; set `[providers.codex.pipe] enabled = true` to allow it."
 - `transport = "direct"` never uses the pipe. `transport = "codex-pipe"` forces it for any Codex provider, for
   testing; with the pipe off that is `codex.pipe_off`.
+- `[providers.codex] profile` keeps the pipe off: Codex's daemon takes no profile per thread, so its threads
+  would ignore the profile's provider and base URLs. A login only the pipe could use shows Codex's reason with
+  a sentence saying so; forced, it is `codex.pipe_profile`.
 - The default of 2 concurrent requests for ChatGPT logins keeps agents and goals from draining a plan's limits
   quickly.
 
@@ -121,6 +124,7 @@ reports it.
 | `codex.pipe_socket_untrusted` | The daemon socket fails a check Codex's own clients make (a link copied from another home, a directory not owned by you or not mode 0700). Restart the daemon yourself. |
 | `codex.pipe_home_mismatch` | The daemon serves another `CODEX_HOME`. |
 | `codex.pipe_off` | `transport = "codex-pipe"` with `[providers.codex.pipe] enabled = false`. |
+| `codex.pipe_profile` | `transport = "codex-pipe"` with `[providers.codex] profile` set, which the pipe can't apply. Remove `profile`. |
 | `codex.pipe_version` | Codex is older than 0.175.0. Update Codex. |
 | `codex.pipe_calibration_failed` | Calibration of this Codex version failed; the message names the check. |
 | `codex.pipe_calibration_unfinished` | Calibration couldn't run; it is retried after a minute, doubling up to an hour. |

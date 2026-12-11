@@ -327,6 +327,20 @@ pub const CODEX_PIPE_OFF: Guidance = Guidance {
     text: "[providers.codex] transport = \"codex-pipe\" asks for the Codex pipe, but [providers.codex.pipe] enabled = false turns it off.",
 };
 
+/// The sentence after the guidance of a login the Codex pipe could serve
+/// while Quip's `[providers.codex] profile` is set: Codex 0.175's
+/// `thread/start` takes no profile, so the daemon's threads would ignore it.
+pub const CODEX_PIPE_PROFILE_HINT: Guidance = Guidance {
+    code: "codex.pipe_profile",
+    text: "The Codex pipe can't apply [providers.codex] profile, since Codex's daemon takes no profile per thread; remove profile to let Quip use your Codex login through the pipe.",
+};
+
+/// `transport = "codex-pipe"` with Quip's `[providers.codex] profile` set.
+pub const CODEX_PIPE_PROFILE: Guidance = Guidance {
+    code: "codex.pipe_profile",
+    text: "[providers.codex] transport = \"codex-pipe\" asks for the Codex pipe, but the pipe can't apply [providers.codex] profile, since Codex's daemon takes no profile per thread. Remove profile to use the pipe.",
+};
+
 /// The sentence after an opt-in kind's guidance when the Claude-session
 /// transport could serve it but isn't turned on for it (CT §3.2).
 pub const CLAUDE_SESSION_AVAILABLE: Guidance = Guidance {

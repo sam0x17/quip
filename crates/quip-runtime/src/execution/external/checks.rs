@@ -446,15 +446,21 @@ fn pipe_lines(report: &CodexReport, mode: Mode) -> Vec<(&'static str, Level, Str
             "direct to the provider's endpoint".into(),
         )),
         TransportChoice::Direct | TransportChoice::Blocked { .. } => {}
-        TransportChoice::Guidance { hint } => {
-            if hint == Some(PipeHint::Available) && mode == Mode::Check {
-                lines.push((
-                    "providers.codex.transport",
-                    Level::Notice,
-                    "the Codex pipe is off ([providers.codex.pipe] enabled = false)".into(),
-                ));
+        TransportChoice::Guidance { hint } if mode == Mode::Check => {
+            let detail = match hint {
+                Some(PipeHint::Available) => {
+                    Some("the Codex pipe is off ([providers.codex.pipe] enabled = false)")
+                }
+                Some(PipeHint::Profile) => {
+                    Some("the Codex pipe can't apply [providers.codex] profile")
+                }
+                None => None,
+            };
+            if let Some(detail) = detail {
+                lines.push(("providers.codex.transport", Level::Notice, detail.into()));
             }
         }
+        TransportChoice::Guidance { .. } => {}
     }
     if let Some(server) = &pipe.server {
         let version = server.version.as_deref().unwrap_or("of an unknown version");
@@ -674,6 +680,9 @@ impl CodexReport {
                 TransportChoice::Guidance {
                     hint: Some(PipeHint::Available),
                 } => Some("none  (the Codex pipe is off: [providers.codex.pipe] enabled = false)"),
+                TransportChoice::Guidance {
+                    hint: Some(PipeHint::Profile),
+                } => Some("none  (the Codex pipe can't apply [providers.codex] profile)"),
                 TransportChoice::Guidance { hint: None } => None,
             };
             if let Some(transport) = transport {
