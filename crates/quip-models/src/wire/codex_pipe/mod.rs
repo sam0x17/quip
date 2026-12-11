@@ -40,6 +40,7 @@ mod lease;
 mod pipe;
 mod project;
 mod provider;
+mod replay;
 mod session;
 mod stream;
 

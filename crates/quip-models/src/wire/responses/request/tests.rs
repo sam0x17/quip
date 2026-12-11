@@ -344,6 +344,7 @@ fn tagged_text(text: &str, id: &str, phase: Option<&str>) -> AssistantPart {
         item: ItemTag {
             id: Some(id.into()),
             phase: phase.map(str::to_owned),
+            replay: None,
         }
         .boxed(),
     }
@@ -355,6 +356,7 @@ fn tagged_call(call: ToolCall, id: &str) -> AssistantPart {
         item: ItemTag {
             id: Some(id.into()),
             phase: None,
+            replay: None,
         }
         .boxed(),
     }

@@ -298,6 +298,7 @@ mod tests {
         let item = ItemTag {
             id: Some("msg_1".into()),
             phase: Some("final_answer".into()),
+            replay: None,
         }
         .boxed();
         let short = ContentBlock::Text {

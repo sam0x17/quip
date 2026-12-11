@@ -528,6 +528,8 @@ impl CodexPipeProvider {
         );
         CodexPipeStream::new(StepSetup {
             thread,
+            endpoint: self.endpoint.clone(),
+            model: self.settings.model.clone(),
             turn_id,
             mapper,
             limits: self.settings.limits.clone(),

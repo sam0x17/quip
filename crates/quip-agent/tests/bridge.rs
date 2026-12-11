@@ -604,6 +604,7 @@ fn tag(id: &str, phase: Option<&str>) -> Option<Box<ItemTag>> {
     ItemTag {
         id: Some(id.into()),
         phase: phase.map(str::to_owned),
+        replay: None,
     }
     .boxed()
 }

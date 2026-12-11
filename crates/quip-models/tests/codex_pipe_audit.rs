@@ -6,7 +6,10 @@
 mod codex_fake;
 
 use codex_fake::*;
-use quip_models::{ErrorKind, TransientCause, wire::codex_pipe::RATE_LIMIT_FLOOR_MS};
+use quip_models::{
+    ErrorKind, RequestMessage, TransientCause,
+    wire::codex_pipe::{CodexPipeSettings, RATE_LIMIT_FLOOR_MS},
+};
 
 /// A usage limit stops the run with Codex's message, which names the reset
 /// time; nothing retries it.
@@ -70,5 +73,77 @@ async fn the_first_visible_retry_interrupts_the_turn() {
             .any(|interrupt| interrupt["turn"] == turn.as_str()),
         "{}",
         summary(&record)
+    );
+}
+
+/// What Codex reported that the parsed blocks don't hold, a call's spacing
+/// and a message's annotations, goes back on a fresh thread for the same
+/// pipe endpoint and model (CP §6.3), and not for another model.
+#[tokio::test(flavor = "multi_thread")]
+async fn raw_items_replay_on_a_fresh_thread_for_the_same_endpoint_and_model() {
+    let mut fake = Fake::start("raw_items");
+    let provider = fake.provider(fake.settings(PROVIDER));
+    let mut stream = provider.stream(hello()).await.unwrap();
+    let (_, error) = drain(&mut stream).await;
+    assert_eq!(error, None);
+    let response = stream.into_result().unwrap();
+    let call = response.tool_calls[0].clone();
+    let follow_up = |parts| {
+        request(
+            vec![
+                RequestMessage::system("You are Quip."),
+                RequestMessage::user("hi"),
+                RequestMessage::Assistant { parts },
+                RequestMessage::tool(call.id.clone(), "contents"),
+            ],
+            &["read"],
+        )
+    };
+    fake.released(1).await;
+    let mut stream = provider
+        .stream(follow_up(response.parts.clone()))
+        .await
+        .unwrap();
+    let (_, error) = drain(&mut stream).await;
+    assert_eq!(error, None);
+    let record = fake.released(2).await;
+    no_violations(&record);
+    let input = record["requests"][1]["input"].as_array().unwrap().clone();
+    let message = input
+        .iter()
+        .find(|item| item["role"] == "assistant")
+        .unwrap();
+    assert_eq!(
+        message["content"][0]["annotations"][0]["url"],
+        "https://docs.invalid/"
+    );
+    let replayed = input
+        .iter()
+        .find(|item| item["type"] == "function_call")
+        .unwrap();
+    assert_eq!(replayed["arguments"], "{\"path\": \"a.txt\",  \"n\": 1}");
+
+    // The same parts for another model on the same pipe: Quip's own
+    // projection, with no record.
+    let parts = response.parts.clone();
+    let renamed = provider.with_settings(CodexPipeSettings {
+        model: "gpt-other".into(),
+        ..fake.settings(PROVIDER)
+    });
+    let projected = renamed.project(&follow_up(parts)).unwrap();
+    let call_item = projected
+        .items
+        .iter()
+        .find(|item| item["type"] == "function_call")
+        .unwrap();
+    assert_eq!(call_item["arguments"], "{\"path\":\"a.txt\",\"n\":1}");
+    let message = projected
+        .items
+        .iter()
+        .find(|item| item["role"] == "assistant")
+        .unwrap();
+    assert_eq!(
+        message["content"],
+        serde_json::json!([{"type": "output_text", "text": "See the docs."}])
     );
 }

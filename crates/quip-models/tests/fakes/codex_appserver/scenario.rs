@@ -33,6 +33,10 @@ pub enum Scenario {
     /// unexpected-status error, which carries the body and the request URL,
     /// here with fake credentials in both ([`FAKE_SECRETS`]).
     UpstreamUnauthorized,
+    /// A message whose text part carries an annotation, then a call to the
+    /// first declared tool whose arguments keep the model's spacing; after
+    /// its answer, a text answer.
+    RawItems,
     /// The upstream refuses the request for the plan's usage limit: the
     /// turn fails with `usageLimitExceeded` and a message naming the reset.
     UsageLimit,
@@ -104,6 +108,7 @@ impl Scenario {
             "follow_up_retry" => Self::FollowUpRetry,
             "upstream_unauthorized" => Self::UpstreamUnauthorized,
             "config_error" => Self::ConfigError,
+            "raw_items" => Self::RawItems,
             "usage_limit" => Self::UsageLimit,
             "rate_limited" => Self::RateLimited,
             "stream_retry" => Self::StreamRetry,
@@ -177,7 +182,27 @@ impl Scenario {
                     response.outputs.push(Output::Item(call));
                 }
             }
-            (Self::ToolCalls, _) => {
+            (Self::RawItems, 0) => {
+                let id = format!("msg_fake_{tag}");
+                response.outputs.push(Output::AgentDelta {
+                    item: id.clone(),
+                    delta: "See the docs.".into(),
+                });
+                response.outputs.push(Output::Item(json!({
+                    "type": "message", "id": id, "role": "assistant", "phase": "commentary",
+                    "content": [{"type": "output_text", "text": "See the docs.", "annotations": [
+                        {"type": "url_citation", "start_index": 8, "end_index": 12,
+                         "url": "https://docs.invalid/", "title": "Docs"}]}],
+                })));
+                if let Some((namespace, name)) = declared.first() {
+                    response.outputs.push(Output::Item(json!({
+                        "type": "function_call", "id": format!("fc_fake_{tag}_1"),
+                        "call_id": format!("call_{tag}_1"), "name": name, "namespace": namespace,
+                        "arguments": "{\"path\": \"a.txt\",  \"n\": 1}",
+                    })));
+                }
+            }
+            (Self::ToolCalls | Self::RawItems, _) => {
                 response.text(&format!("msg_fake_{tag}_{number}"), &["All done."]);
             }
             (Self::CodexTool, 0) => {

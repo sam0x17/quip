@@ -66,11 +66,13 @@ use super::{
     pipe::{Busy, StepGuard},
     project,
     provider::CodexPipeProvider,
+    replay,
     session::{Controls, EchoKey, LiveThread, Session, TurnState, echo_key, model_view},
 };
 use crate::{
     AssistantResponse, ErrorKind, ModelError, ModelEvent, PartialResponse, Result, StreamLimits,
     TransientCause,
+    external::http::EndpointKey,
     wire::{ids::wire_tool_name, responses::sse::EventMapper},
 };
 use quip_codex_pipe::{
@@ -374,6 +376,9 @@ pub(crate) struct Park {
 /// What a step's stream starts from.
 pub(crate) struct StepSetup {
     pub(crate) thread: LiveThread,
+    /// The pipe's endpoint key and the model, for the replay records.
+    pub(crate) endpoint: EndpointKey,
+    pub(crate) model: String,
     pub(crate) turn_id: TurnId,
     pub(crate) mapper: EventMapper,
     pub(crate) limits: StreamLimits,
@@ -401,6 +406,8 @@ pub(crate) struct StepSetup {
 /// without sampling again.
 pub struct CodexPipeStream {
     thread: Option<LiveThread>,
+    endpoint: EndpointKey,
+    model: String,
     thread_id: ThreadId,
     turn_id: TurnId,
     adapter: Adapter,
@@ -446,6 +453,8 @@ impl CodexPipeStream {
     pub(crate) fn new(setup: StepSetup) -> Self {
         let StepSetup {
             thread,
+            endpoint,
+            model,
             turn_id,
             mapper,
             limits,
@@ -461,6 +470,8 @@ impl CodexPipeStream {
         Self {
             thread_id: thread.thread_id().clone(),
             thread: Some(thread),
+            endpoint,
+            model,
             turn_id,
             adapter: Adapter::new(declared),
             mapper,
@@ -609,7 +620,13 @@ impl CodexPipeStream {
     /// Ends the step with `response`: parks the thread when the step is a
     /// session step and the thread can be kept, else releases it. Only the
     /// handles of the response's own calls stay held.
-    fn finish(&mut self, response: AssistantResponse) {
+    fn finish(&mut self, mut response: AssistantResponse) {
+        replay::attach(
+            &mut response.parts,
+            &self.adapter.outputs,
+            &self.endpoint,
+            &self.model,
+        );
         self.queued.clear();
         self.state = State::Done;
         let calls = &self.adapter.calls;
