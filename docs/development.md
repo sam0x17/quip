@@ -2025,6 +2025,54 @@ QUIP_CODEX_PIPE_REAL_CODEX="$(command -v codex)" \
     cargo test -p quip-models --all-features --test codex_pipe_real -- --nocapture
 ```
 
+### The Codex pipe
+
+A login only Codex can use, a ChatGPT sign-in, an API key in Codex's
+credential store or an access-token login, goes through the Codex pipe
+while the user's Codex daemon runs (`codex app-server daemon start`); a
+credential Quip can send itself stays direct. `docs/providers/codex-pipe.md`
+is the user's page; the design is `codex-pipe-transport.md` (CP).
+
+```toml
+[providers.codex]
+transport = "auto"            # auto | direct | codex-pipe (forced, for testing)
+
+[providers.codex.pipe]
+enabled = true                # false: never connect to the daemon
+max_concurrent = 0            # 0: 2 for ChatGPT logins, 4 otherwise
+max_live_threads = 4
+idle_ttl = "10m"              # 10s to 24h
+session_threads = true
+service_tier = "default"      # default | inherit | fast | flex
+```
+
+- **Selection.** `quip_external_config::codex::transport::choose` is the
+  rule, over the resolver's code, the two settings and the daemon socket's
+  presence, which the runtime probes by files only, at most once every 10 s
+  per home (`codex_pipe::Pipes::presence`). Codex's default provider with
+  no visible credential is refined first: the chat's next model listing or
+  request reads `account/read {refreshToken: false}` through the pipe
+  (`ExternalProviders::prepare_codex`, at most 5 s; a failure stands 10 s),
+  then resolves again.
+- **Routes.** `ReadyCodex` holds either the direct `ResponsesProvider` or a
+  `PipeRoute`: the home's shared `CodexPipe`, the login kind, the provider
+  id, the pure catalog written under `$QUIP_STATE/codex-pipe/catalog` for
+  exactly the listed models, and the MCP servers to disable. A route builds
+  `CodexPipeSettings` with the chat's effort, summary, verbosity, tier,
+  seals and session key, and `report_notices` on.
+- **Notice.** The first route per `CODEX_HOME` realpath, kind and notice
+  version carries the one-time notice in `InferenceRoute.notices`; the
+  executor puts it, with the pipe's own notices, on `TurnPreview.notices`.
+  `$QUIP_STATE/provider-notices.json` holds only digests of what was shown
+  (`notices::NoticeStore`).
+- **Tests.** Selection, permits, the notice and refinement are unit tests
+  in `quip-runtime` with a fake presence and login (the test-only
+  `Pipes.fake`); a failed read is exercised against a temporary
+  `CODEX_HOME` with no socket. The account cache is tested against
+  `quip-fake-codex-appserver` (`crates/quip-models/tests/codex_pipe_login.rs`).
+  The CLI's lines are tested with a temporary HOME and state; nothing
+  connects to a real daemon.
+
 ### Provider commands
 
 `quip provider` reports what a chat started in the current directory would
@@ -2037,7 +2085,16 @@ query, never a credential value.
 quip provider list [--json]
 quip provider show claude|codex [--cwd DIR | --session ID] [--json]
 quip provider check [claude|codex] [--cwd DIR]
+quip provider doctor claude|codex [--cwd DIR] [--release]
 ```
+
+For Codex, `show` adds the transport, the daemon socket's state, the login
+the pipe read, the global AGENTS.md block (path, size, SHA-256 prefix) and
+any `[otel]` table, without connecting. `check` and `doctor` connect when
+the socket is there: `providers.codex.daemon` (version, tested or not),
+`.originator` (a notice when Quip set it), `.agents`, `.otel` and
+`.leftovers`; `doctor codex --release` releases the threads an ended Quip
+left (`providers.codex.release`).
 
 - `list` prints one row per provider: `enabled`, a status (`ready`,
   `disabled` or `unavailable`) and a detail, which is the credential and
