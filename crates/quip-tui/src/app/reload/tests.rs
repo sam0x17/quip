@@ -105,7 +105,11 @@ async fn finished(app: &mut App, actions: &mpsc::Sender<Action>) {
 }
 
 fn reloaded(inventory: ResourceInventory, mcp: McpReload) -> Result<ResourceReload, String> {
-    Ok(ResourceReload { inventory, mcp })
+    Ok(ResourceReload {
+        inventory,
+        mcp,
+        settings: Default::default(),
+    })
 }
 
 #[test]

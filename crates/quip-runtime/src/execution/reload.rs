@@ -47,6 +47,7 @@ impl Supervisor {
         Ok(ServerResult::ResourcesReloaded(Box::new(ResourceReload {
             inventory: ResourceInventory::default(),
             mcp,
+            settings: None,
         })))
     }
 }

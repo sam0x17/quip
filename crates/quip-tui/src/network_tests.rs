@@ -1819,6 +1819,7 @@ fn serve_answers(
                                     Ok(ServerResult::ResourcesReloaded(Box::new(ResourceReload {
                                         inventory: inventory.clone(),
                                         mcp: McpReload::Restarted,
+                                        settings: Default::default(),
                                     })))
                                 }
                             }
@@ -2039,7 +2040,8 @@ async fn a_reload_runs_on_its_own_connection_while_the_worker_keeps_answering() 
             reload,
             ResourceReload {
                 inventory: inventory.clone(),
-                mcp: McpReload::Restarted
+                mcp: McpReload::Restarted,
+                settings: Default::default(),
             }
         );
         assert!(started.elapsed() >= Duration::from_secs(2));

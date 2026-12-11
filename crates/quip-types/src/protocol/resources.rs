@@ -114,11 +114,18 @@ pub struct ExtensionInfo {
 }
 
 /// A chat's resources after `/reload`: its inventory, read after the
-/// reload, and what the reload did with the chat's MCP connections.
+/// reload, what the reload did with the chat's MCP connections, and the
+/// daemon's live settings.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResourceReload {
     pub inventory: ResourceInventory,
     pub mcp: McpReload,
+    /// The saved settings the daemon applies, read just before the
+    /// inventory: which settings wait for a restart and why the file
+    /// cannot be read. `None` from a daemon without inference, which runs
+    /// no turns, and from a daemon that predates the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings: Option<crate::LiveSettingsStatus>,
 }
 
 /// What a reload did with one chat's MCP connections. Lightpanda is never

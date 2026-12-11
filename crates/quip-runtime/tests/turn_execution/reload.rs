@@ -444,3 +444,186 @@ async fn a_side_connection_reaches_an_ephemeral_chat_only_while_it_runs_a_turn()
     drop(owner);
     daemon.stop().await;
 }
+
+/// A daemon with inference started from saved settings, and the store they
+/// came from, with `startup` saved first.
+async fn live_daemon(
+    fixture: &Fixture,
+    endpoint: &str,
+    startup: quip_runtime::Settings,
+) -> (
+    Daemon,
+    Client,
+    quip_runtime::SettingsStore,
+    quip_runtime::SettingsSnapshot,
+) {
+    use quip_runtime::{ServeOptions, SettingsBaseline, SettingsStore};
+    let store = SettingsStore::open(&fixture.paths.config).unwrap();
+    let startup = store.initialize(startup).unwrap();
+    let mut config = ExecutionConfig::qwen(
+        endpoint,
+        "fixture-qwen",
+        std::env::current_exe().unwrap(),
+        65_536,
+        4096,
+    )
+    .unwrap();
+    config.custom_system_prompt = startup.settings.system_prompt.clone();
+    config.skill_settings = startup.settings.skills.skill_settings();
+    let (daemon, client) = fixture
+        .start_options(ServeOptions {
+            execution: Some(config),
+            settings: Some(SettingsBaseline::new(
+                store.clone(),
+                Some(startup.clone()),
+                startup.settings.clone(),
+            )),
+            ..ServeOptions::default()
+        })
+        .await;
+    (daemon, client, store, startup)
+}
+
+/// A chat whose captured HOME is empty, so only configured skill roots add
+/// skills.
+async fn empty_home_chat(fixture: &Fixture, client: &mut Client) -> Session {
+    let home = fixture.paths.state.parent().unwrap().join("empty home");
+    fs::create_dir_all(&home).unwrap();
+    fixture
+        .session_with_environment(
+            client,
+            vec![
+                (OsString::from("HOME"), home.into_os_string()),
+                (OsString::from("SHELL"), OsString::from("/bin/sh")),
+            ],
+        )
+        .await
+}
+
+/// A reload reports the daemon's live settings with the inventory. A saved
+/// prompt and skill directory need no restart, so nothing is pending, the
+/// inventory lists the skill, and the next turn carries both.
+#[tokio::test]
+async fn a_reload_reports_live_settings_and_lists_what_the_next_turn_reads() {
+    use super::settings::{stop, system, turn};
+    let (listener, endpoint) = listener().await;
+    let fixture = Fixture::new();
+    let (daemon, mut client, store, startup) =
+        live_daemon(&fixture, &endpoint, quip_runtime::Settings::default()).await;
+    let session = empty_home_chat(&fixture, &mut client).await;
+    let extra = fixture.paths.state.parent().unwrap().join("extra skills");
+    write(
+        &extra.join("reloaded/SKILL.md"),
+        "---\nname: reloaded-skill\ndescription: Saved before the reload.\n---\nBody.\n",
+    );
+    let mut saved = startup.settings.clone();
+    saved.system_prompt = "prompt-saved-before-reload".into();
+    saved.skills.additional_dirs = vec![extra];
+    let changed = store.update(&startup.stamp, saved).unwrap();
+
+    let reloaded = reload(&mut client, session.id).await;
+    let settings = reloaded
+        .settings
+        .expect("a daemon with inference reports them");
+    assert_eq!(settings.hot, Some(changed.stamp.to_revision()));
+    assert!(settings.restart_pending.is_empty(), "{settings:?}");
+    assert_eq!(settings.error, None);
+    assert!(
+        reloaded
+            .inventory
+            .skills
+            .iter()
+            .any(|skill| skill.name == "reloaded-skill"),
+        "{:?}",
+        reloaded.inventory.skills
+    );
+
+    let run = turn(&mut client, &session, "after the reload").await;
+    let (mut stream, body) = request(&listener).await;
+    assert!(system(&body).contains("prompt-saved-before-reload"));
+    assert!(system(&body).contains("\"name\":\"reloaded-skill\""));
+    reply(&mut stream, &stop()).await;
+    assert_eq!(
+        finished_run(&mut client, run.id).await.state,
+        RunState::Completed
+    );
+    drop(client);
+    daemon.stop().await;
+}
+
+/// A saved setting the daemon reads only at startup is named as waiting for
+/// a restart. A reload applies nothing and writes no applied record.
+#[tokio::test]
+async fn a_reload_names_settings_that_wait_for_a_restart_and_applies_nothing() {
+    use quip_runtime::{ExecutionSettings, ExternalQwenSettings};
+    let fixture = Fixture::new();
+    let startup = quip_runtime::Settings {
+        execution: ExecutionSettings::ExternalQwen(ExternalQwenSettings::default()),
+        ..quip_runtime::Settings::default()
+    };
+    let (daemon, mut client, store, startup) =
+        live_daemon(&fixture, "http://127.0.0.1:1/v1/chat/completions", startup).await;
+    let session = empty_home_chat(&fixture, &mut client).await;
+    let applied =
+        |directory: &std::path::Path| fs::read(directory.join("applied-settings.json")).ok();
+    let before = (
+        applied(&fixture.paths.state),
+        applied(&fixture.paths.config),
+    );
+    let mut saved = startup.settings.clone();
+    let ExecutionSettings::ExternalQwen(external) = &mut saved.execution else {
+        unreachable!("the daemon started from external settings");
+    };
+    external.context_tokens = 262_144;
+    store.update(&startup.stamp, saved).unwrap();
+
+    let reloaded = reload(&mut client, session.id).await;
+    let settings = reloaded.settings.unwrap();
+    assert_eq!(settings.restart_pending.len(), 1, "{settings:?}");
+    assert!(
+        settings.restart_pending[0].ends_with("context_tokens"),
+        "{settings:?}"
+    );
+    assert_eq!(settings.error, None);
+    assert_eq!(
+        (
+            applied(&fixture.paths.state),
+            applied(&fixture.paths.config)
+        ),
+        before
+    );
+    drop(client);
+    daemon.stop().await;
+}
+
+/// A settings file that cannot be read is reported with the inventory,
+/// which the reload still returns.
+#[tokio::test]
+async fn a_reload_reports_an_unreadable_settings_file_and_still_returns_the_inventory() {
+    let fixture = Fixture::new();
+    let (daemon, mut client, _store, _startup) = live_daemon(
+        &fixture,
+        "http://127.0.0.1:1/v1/chat/completions",
+        quip_runtime::Settings::default(),
+    )
+    .await;
+    let session = empty_home_chat(&fixture, &mut client).await;
+    write(
+        &fixture.paths.config.join("settings.toml"),
+        "schema_version = [",
+    );
+
+    let reloaded = reload(&mut client, session.id).await;
+    assert!(reloaded.settings.unwrap().error.is_some());
+    assert!(
+        reloaded
+            .inventory
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.starts_with("settings.toml error: ")),
+        "{:?}",
+        reloaded.inventory.diagnostics
+    );
+    drop(client);
+    daemon.stop().await;
+}

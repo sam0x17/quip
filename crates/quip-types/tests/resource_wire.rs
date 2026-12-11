@@ -213,6 +213,7 @@ fn reload_requests_and_outcomes_keep_their_wire_tags() {
             ..ResourceInventory::default()
         },
         mcp: McpReload::Restarted,
+        settings: Default::default(),
     };
     let wire =
         serde_json::to_value(ServerResult::ResourcesReloaded(Box::new(reload.clone()))).unwrap();
@@ -252,6 +253,7 @@ fn a_reload_at_the_inventory_budget_fits_one_frame() {
             mcp: McpReload::NotRestarted {
                 reason: escaped(4096),
             },
+            settings: Default::default(),
         }))),
     };
     // The frame limit includes the terminating newline.

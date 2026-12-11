@@ -3607,6 +3607,7 @@ mod tests {
             result: Ok(ResourceReload {
                 inventory: Default::default(),
                 mcp: McpReload::Restarted,
+                settings: Default::default(),
             }),
         });
         assert!(app.poll_reload(&tx));

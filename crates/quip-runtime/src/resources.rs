@@ -380,9 +380,18 @@ impl SessionResources {
                             .map_err(|e| e.to_string())
                     }
                     Request::Inventory => inventory(settings).map(ServerResult::SessionResources),
-                    Request::Reload(mcp) => inventory(settings).map(|inventory| {
-                        ServerResult::ResourcesReloaded(Box::new(ResourceReload { inventory, mcp }))
-                    }),
+                    Request::Reload(mcp) => {
+                        // Read first, so the inventory lists at least the
+                        // saved settings the status names.
+                        let live = turns.as_deref().and_then(TurnResources::settings_status);
+                        inventory(settings).map(|inventory| {
+                            ServerResult::ResourcesReloaded(Box::new(ResourceReload {
+                                inventory,
+                                mcp,
+                                settings: live,
+                            }))
+                        })
+                    }
                 }
             },
         )
