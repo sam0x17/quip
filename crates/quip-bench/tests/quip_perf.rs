@@ -1123,9 +1123,13 @@ fn a_live_run_sizes_active_n_from_the_daemons_count_of_its_context() {
     else {
         panic!("{live:?}");
     };
-    // The tokenizer counts the request 10% more densely, but the fixed
-    // costs on the nominal side are the admission check's estimate.
-    assert!((1.05..=1.11).contains(&ratio), "{live:?}");
+    // The tokenizer counts the request 10% more densely. The nominal side
+    // is the fixture's nominal active tokens, the prompt and the admission
+    // check's estimate of the system prompt and tool schemas (two tokens
+    // per five bytes), which together come to a few percent less than the
+    // request's own nominal tokens, so the ratio lands a little above 1.10
+    // (1.137 at seed 1).
+    assert!((1.10..=1.17).contains(&ratio), "{live:?}");
     // The trigger of a 65,536-token window is 49,152; the measured turn
     // adds at most a prompt and a 1,024-token answer.
     assert!(counted + 1_024 + 64 <= 49_152, "{live:?}");
