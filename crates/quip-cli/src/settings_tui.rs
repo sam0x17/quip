@@ -2557,8 +2557,10 @@ url = "https://example.invalid/mcp"
                 mode: BackendMode::ManagedLlamaCpp,
                 model: Some(quip_models::catalog::DEFAULT_MODEL_ID.into()),
                 endpoint: None,
+                // Without pins: the shipped default context and an eighth
+                // of it for output.
                 context_tokens: Some(32_768),
-                output_tokens: Some(1_024),
+                output_tokens: Some(4_096),
             }
         );
         assert_eq!(overview(&Settings::default()), Overview::default());
