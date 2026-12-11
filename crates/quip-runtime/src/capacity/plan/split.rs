@@ -1,0 +1,385 @@
+//! One model copy split by layers across several GPUs: which of llama.cpp's
+//! layer slots each GPU holds, and the context the GPUs' memory sizes hold
+//! with that split.
+//!
+//! With every layer on the GPUs, llama.cpp has one slot per block and one
+//! for the output layer, and gives each GPU a contiguous run of slots in
+//! the order of its `tensor-split` counts. The projector goes on the first
+//! GPU, the output layer on the last, and each attention block's KV cache
+//! with its block. The rest of the context overhead is replicated on every
+//! GPU, and with pipeline parallelism every GPU also keeps copies of the
+//! inputs passed between GPUs.
+//!
+//! The split is static: it depends only on each GPU's total memory, the
+//! tier's pinned [`LayerLayout`] and the planning coefficients, never on
+//! free memory, so a GPU set always gets the same counts and a preset that
+//! carries them digests the same. Like the coefficients, the result is a
+//! planning estimate that a probe measures.
+
+use super::{
+    MIB, MINIMUM_CONTEXT, largest_context,
+    vram::{DeviceLoad, GPU_CREEP_BYTES, GPU_RESERVE_BYTES, OverheadEstimate, VramModel},
+};
+pub use quip_models::catalog::LayerLayout;
+use std::ops::Range;
+
+#[cfg(test)]
+mod tests;
+
+/// Memory each GPU of a split keeps for the driver and a display, besides
+/// the reserve and the creep allowance. The RTX 4090 that drives a display
+/// in the qualification had 498 of its 24,564 MiB in use with nothing
+/// loaded.
+pub const SPLIT_DRIVER_ALLOWANCE_BYTES: u64 = 512 * MIB;
+
+/// Copies of each input passed between GPUs that llama.cpp's scheduler
+/// keeps with pipeline parallelism on (`GGML_SCHED_MAX_COPIES`).
+pub const PIPELINE_COPIES: u64 = 4;
+/// The F16 KQ mask per context token at the 512-token micro-batch, the
+/// largest such input: `2 × n_ubatch` bytes.
+pub const MASK_BYTES_PER_TOKEN: u64 = 1_024;
+/// The fixed part of each GPU's pipeline copies: four copies of the 16 MiB
+/// hyper-connection residual a 512-token micro-batch passes to the next GPU.
+pub const PIPELINE_FIXED_BYTES: u64 = 64 * MIB;
+
+/// Whether llama.cpp runs a split with pipeline parallelism, which overlaps
+/// micro-batches across the GPUs during prefill at the cost of keeping
+/// copies of the inputs passed between them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PipelineMode {
+    /// llama.cpp's default for a full-offload layer split.
+    On,
+    /// Turned off by a tensor override that matches no tensor.
+    Off,
+}
+
+/// The pipeline mode Quip splits with. Provisional: the two-GPU hardware
+/// qualification keeps it on only if it makes a 120K-token prefill at least
+/// 15% faster.
+pub const PIPELINE_MODE: PipelineMode = PipelineMode::On;
+
+impl PipelineMode {
+    /// `on` or `off`, as reports print it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::On => "on",
+            Self::Off => "off",
+        }
+    }
+
+    /// `E(C)`: what pipeline parallelism adds to each GPU of a split at
+    /// `context` tokens, the extra copies of the KQ mask and the residual.
+    pub fn device_bytes(self, context: u64) -> u64 {
+        match self {
+            Self::On => ((PIPELINE_COPIES - 1) * MASK_BYTES_PER_TOKEN)
+                .saturating_mul(context)
+                .saturating_add(PIPELINE_FIXED_BYTES),
+            Self::Off => 0,
+        }
+    }
+
+    /// `H(C)`: the pinned host memory of a split's graph inputs at
+    /// `context` tokens, whose KQ mask llama.cpp keeps in one copy, or in
+    /// one per pipeline copy. On one GPU this is part of the measured host
+    /// use.
+    pub fn host_bytes(self, context: u64) -> u64 {
+        let copies = match self {
+            Self::On => PIPELINE_COPIES,
+            Self::Off => 1,
+        };
+        (copies * MASK_BYTES_PER_TOKEN).saturating_mul(context)
+    }
+}
+
+/// A GPU of a split, in CUDA order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SplitDevice {
+    pub uuid: String,
+    pub memory_total_mib: u64,
+}
+
+impl SplitDevice {
+    /// `U`: the memory a split may plan on the GPU, its total less the
+    /// driver allowance, the reserve and the creep allowance.
+    pub fn usable_bytes(&self) -> u64 {
+        self.memory_total_mib
+            .saturating_mul(MIB)
+            .saturating_sub(SPLIT_DRIVER_ALLOWANCE_BYTES + GPU_RESERVE_BYTES + GPU_CREEP_BYTES)
+    }
+}
+
+/// What one GPU holds of a planned split.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeviceShare {
+    pub uuid: String,
+    /// llama.cpp's layer slots on the GPU, a contiguous run.
+    pub slots: Range<u32>,
+    /// The allocated blocks among those slots, such as `20..40` for layers
+    /// 20 to 39; a prediction block and the output slot are not blocks the
+    /// GPU allocates.
+    pub blocks: Range<u32>,
+    pub load: DeviceLoad,
+    /// [`SplitDevice::usable_bytes`].
+    pub usable_bytes: u64,
+    /// The GPU's predicted share at the static ceiling, when there is one.
+    pub predicted_bytes: Option<u64>,
+}
+
+/// A layer split and the context it holds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SplitPlan {
+    /// The `tensor-split` counts in CUDA order, which sum to the layout's
+    /// slots; empty for one GPU, which needs no split.
+    pub counts: Vec<u32>,
+    /// The largest context, a multiple of 4,096 from 32,768 up to the
+    /// model limit, at which some split fits every GPU's usable memory;
+    /// `None` when none does.
+    pub static_ceiling: Option<u64>,
+    /// Each GPU's share, in CUDA order.
+    pub devices: Vec<DeviceShare>,
+}
+
+/// Plan the split of one model copy across `devices`, in CUDA order.
+///
+/// A split is feasible at context `C` when every GPU holds at least one
+/// allocated block and its predicted share
+/// ([`VramModel::predict_device`]) fits its usable memory. The static
+/// ceiling is the largest such `C`, found by a binary search that assumes
+/// shares grow with the context. Among the splits feasible there, the plan
+/// takes the one whose smallest headroom over the GPUs is largest, and on a
+/// tie the lexicographically smallest counts. A dynamic program over (GPU,
+/// first slot) finds it in `O(n · S²)` per context, for `n` GPUs and `S`
+/// slots, which also decides feasibility exactly.
+///
+/// When no context of at least 32,768 tokens fits, the counts are
+/// proportional to the usable memory, rounded by largest remainder, with
+/// at least one allocated block on each GPU while the layout has enough,
+/// and there is no static ceiling: the GPUs cannot hold the model.
+pub fn plan_split(
+    devices: &[SplitDevice],
+    layout: &LayerLayout,
+    projector_bytes: u64,
+    overhead: &OverheadEstimate,
+    pipeline: PipelineMode,
+    model_limit: u64,
+) -> SplitPlan {
+    if devices.is_empty() {
+        return SplitPlan {
+            counts: Vec::new(),
+            static_ceiling: None,
+            devices: Vec::new(),
+        };
+    }
+    let planner = Planner::new(devices, layout, projector_bytes, overhead, pipeline);
+    let static_ceiling = largest_context(model_limit, |context| planner.fits(context))
+        .filter(|context| *context >= MINIMUM_CONTEXT);
+    let counts = static_ceiling
+        .and_then(|context| planner.counts(context))
+        .unwrap_or_else(|| planner.proportional());
+    let shares = planner.shares(&counts, static_ceiling);
+    SplitPlan {
+        counts: if devices.len() > 1 {
+            counts
+        } else {
+            Vec::new()
+        },
+        static_ceiling,
+        devices: shares,
+    }
+}
+
+/// The inputs of one plan, with prefix sums over the layout's slots.
+struct Planner<'a> {
+    devices: &'a [SplitDevice],
+    layout: &'a LayerLayout,
+    model: VramModel,
+    split: Option<PipelineMode>,
+    /// `block_bytes[k]`: bytes of the allocated blocks in slots `0..k`.
+    block_bytes: Vec<u64>,
+    /// `attention[k]`: the blocks among slots `0..k` that hold KV cache.
+    attention: Vec<u32>,
+}
+
+impl<'a> Planner<'a> {
+    fn new(
+        devices: &'a [SplitDevice],
+        layout: &'a LayerLayout,
+        projector_bytes: u64,
+        overhead: &OverheadEstimate,
+        pipeline: PipelineMode,
+    ) -> Self {
+        let slots = layout.slots();
+        let mut block_bytes = vec![0];
+        let mut attention = vec![0];
+        for slot in 0..slots {
+            let block = if slot + 1 < slots {
+                layout.slot_bytes(slot)
+            } else {
+                0
+            };
+            block_bytes.push(block_bytes[slot as usize] + block);
+            attention.push(attention[slot as usize] + u32::from(layout.holds_kv(slot)));
+        }
+        Self {
+            devices,
+            layout,
+            model: VramModel {
+                weights_bytes: layout.allocated_bytes(),
+                projector_bytes,
+                overhead: *overhead,
+            },
+            split: (devices.len() > 1).then_some(pipeline),
+            block_bytes,
+            attention,
+        }
+    }
+
+    fn slots(&self) -> usize {
+        self.layout.slots() as usize
+    }
+
+    /// Whether a run starting at `start` holds an allocated block.
+    fn holds_block(&self, start: usize) -> bool {
+        start < self.layout.allocated_blocks as usize
+    }
+
+    fn load(&self, device: usize, slots: Range<usize>) -> DeviceLoad {
+        DeviceLoad {
+            block_bytes: self.block_bytes[slots.end] - self.block_bytes[slots.start],
+            attention_blocks: self.attention[slots.end] - self.attention[slots.start],
+            projector: device == 0,
+            output: slots.end == self.slots(),
+            split: self.split,
+        }
+    }
+
+    /// The headroom of `device` holding `slots` at `context` tokens.
+    fn slack(&self, device: usize, slots: Range<usize>, context: u64) -> i128 {
+        let load = self.load(device, slots);
+        i128::from(self.devices[device].usable_bytes())
+            - i128::from(self.model.predict_device(self.layout, &load, context))
+    }
+
+    /// `best[g][start]`: over the splits of slots `start..` among GPUs `g..`
+    /// that give each an allocated block, the largest smallest headroom.
+    fn table(&self, context: u64) -> Vec<Vec<Option<i128>>> {
+        let (n, slots) = (self.devices.len(), self.slots());
+        let mut best = vec![vec![None; slots + 1]; n];
+        for start in (0..slots).filter(|start| self.holds_block(*start)) {
+            best[n - 1][start] = Some(self.slack(n - 1, start..slots, context));
+        }
+        for device in (0..n - 1).rev() {
+            let last_end = slots.saturating_sub(n - 1 - device);
+            for start in (0..slots).filter(|start| self.holds_block(*start)) {
+                best[device][start] = (start + 1..=last_end)
+                    .filter_map(|end| {
+                        let rest = best[device + 1][end]?;
+                        Some(self.slack(device, start..end, context).min(rest))
+                    })
+                    .max();
+            }
+        }
+        best
+    }
+
+    fn fits(&self, context: u64) -> bool {
+        self.table(context)[0][0].is_some_and(|slack| slack >= 0)
+    }
+
+    /// The counts of the split with the largest smallest headroom at
+    /// `context`, lexicographically smallest among equals.
+    fn counts(&self, context: u64) -> Option<Vec<u32>> {
+        let (n, slots) = (self.devices.len(), self.slots());
+        let best = self.table(context);
+        let target = best[0][0]?;
+        let mut counts = Vec::with_capacity(n);
+        let mut start = 0;
+        for device in 0..n - 1 {
+            let last_end = slots.saturating_sub(n - 1 - device);
+            let end = (start + 1..=last_end).find(|&end| {
+                best[device + 1][end]
+                    .is_some_and(|rest| self.slack(device, start..end, context).min(rest) >= target)
+            })?;
+            counts.push((end - start) as u32);
+            start = end;
+        }
+        counts.push((slots - start) as u32);
+        Some(counts)
+    }
+
+    /// Counts proportional to each GPU's usable memory, by largest
+    /// remainder, then moved so each GPU starts before the last allocated
+    /// block it needs.
+    fn proportional(&self) -> Vec<u32> {
+        let (n, slots) = (self.devices.len(), self.slots());
+        let mut weights: Vec<u128> = self
+            .devices
+            .iter()
+            .map(|device| u128::from(device.usable_bytes()))
+            .collect();
+        if weights.iter().all(|weight| *weight == 0) {
+            weights.fill(1);
+        }
+        let total: u128 = weights.iter().sum();
+        let quotas: Vec<u128> = weights
+            .iter()
+            .map(|weight| weight * slots as u128)
+            .collect();
+        let mut counts: Vec<usize> = quotas
+            .iter()
+            .map(|quota| (quota / total) as usize)
+            .collect();
+        let mut order: Vec<usize> = (0..n).collect();
+        order.sort_by_key(|&device| std::cmp::Reverse(quotas[device] % total));
+        let assigned: usize = counts.iter().sum();
+        for &device in order.iter().cycle().take(slots - assigned) {
+            counts[device] += 1;
+        }
+
+        // Starts: device `g` starts after `g` slots and early enough that
+        // it and every later GPU can still take an allocated block.
+        let allocated = self.layout.allocated_blocks as usize;
+        let mut starts: Vec<usize> = counts
+            .iter()
+            .scan(0, |start, count| {
+                let this = *start;
+                *start += count;
+                Some(this)
+            })
+            .collect();
+        for device in 1..n {
+            let earliest = starts[device - 1] + 1;
+            let latest = allocated.checked_sub(n - device).unwrap_or(earliest);
+            starts[device] = starts[device].max(earliest).min(latest.max(earliest));
+        }
+        starts.push(slots);
+        starts
+            .windows(2)
+            .map(|pair| pair[1].saturating_sub(pair[0]) as u32)
+            .collect()
+    }
+
+    fn shares(&self, counts: &[u32], ceiling: Option<u64>) -> Vec<DeviceShare> {
+        let allocated = self.layout.allocated_blocks;
+        let mut start = 0;
+        self.devices
+            .iter()
+            .zip(counts)
+            .enumerate()
+            .map(|(index, (device, &count))| {
+                let slots = start..start + count;
+                start += count;
+                let load = self.load(index, slots.start as usize..slots.end as usize);
+                DeviceShare {
+                    uuid: device.uuid.clone(),
+                    blocks: slots.start.min(allocated)..slots.end.min(allocated),
+                    slots,
+                    load,
+                    usable_bytes: device.usable_bytes(),
+                    predicted_bytes: ceiling
+                        .map(|context| self.model.predict_device(self.layout, &load, context)),
+                }
+            })
+            .collect()
+    }
+}
