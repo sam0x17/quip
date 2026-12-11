@@ -178,9 +178,10 @@ prompt and tools take about N tokens (estimated), leaving no room for a summary
 below this chat's compaction trigger of M tokens. Shorten the custom prompt in
 /settings, raise the context ceiling in /model, or use a backend that counts
 tokens." A counted prompt says `(counted)` and leaves out the last suggestion.
-On the 32,768-token llama.cpp default, a chat whose system prompt and tools
-take more than 20,324 of the 24,576 tokens below the trigger, for example
-through project instructions or MCP tools, stops before its first request.
+On the 32,768-token llama.cpp default, whose 1,024-token output limit makes
+the summary room 1,180 tokens, a chat whose system prompt and tools take more
+than 23,396 of the 24,576 tokens below the trigger, for example through
+project instructions or MCP tools, stops before its first request.
 With automatic compaction off, a request that would need compaction stops with
 this message instead of the auto-compaction one when compaction could not
 make room. The ceilings `/model` offers and the turn's ceiling check use the

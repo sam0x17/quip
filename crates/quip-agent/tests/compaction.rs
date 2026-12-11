@@ -747,6 +747,16 @@ fn fixed_costs_must_leave_summary_room_below_the_trigger() {
          a summary below this chat's compaction trigger of 24,576 tokens. Shorten the custom \
          prompt in /settings or raise the context ceiling in /model."
     );
+    // The 32,768-token llama.cpp default has a 1,024-token output limit, so
+    // its initial summary is 1,024 tokens and its fixed costs may take
+    // 24,576 - 1,180 tokens.
+    let llama = CompactionPolicy::for_capacity(32_768, 1_024).unwrap();
+    assert_eq!(
+        (llama.trigger_tokens(), llama.summary_room()),
+        (24_576, 1_180)
+    );
+    assert!(llama.holds_fixed(23_396));
+    assert!(!llama.holds_fixed(23_397));
     // Image and other fixed costs count too.
     let mut with_images = costs(10_324, true);
     with_images.fixed.images = 1;
