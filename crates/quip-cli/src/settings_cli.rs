@@ -470,7 +470,28 @@ async fn edit_document(document: &str, editor: Option<String>) -> Result<String>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
+
+    /// Writes an executable script through a child `sh`, so this process
+    /// never holds it open for writing. A descriptor opened here would be
+    /// copied into any process another test thread is starting at that
+    /// moment, and Linux refuses to execute a file that is open for writing
+    /// anywhere ("Text file busy").
+    fn write_executable(path: &std::path::Path, script: &str) {
+        use std::io::Write;
+        let mut writer = std::process::Command::new("/bin/sh")
+            .args(["-c", "cat > \"$1\" && chmod 700 \"$1\"", "sh"])
+            .arg(path)
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        writer
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(script.as_bytes())
+            .unwrap();
+        assert!(writer.wait().unwrap().success());
+    }
 
     #[tokio::test]
     async fn a_prompt_receipt_waits_for_a_restart_with_a_daemon_from_before_live_settings() {
@@ -689,11 +710,10 @@ mod tests {
     async fn editor_arguments_keep_spaced_paths_and_failed_exit_rejects_edits() {
         let directory = tempfile::tempdir().unwrap();
         let executable = directory.path().join("fake editor");
-        std::fs::write(
+        write_executable(
             &executable,
             "#!/bin/sh\n[ \"$1\" = --sentinel ] || exit 3\n[ \"$#\" = 2 ] || exit 4\nprintf '# edited\\n' > \"$2\"\n",
-        ).unwrap();
-        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        );
         let command = format!(
             "{} --sentinel",
             shell_words::quote(executable.to_str().unwrap())
@@ -704,11 +724,10 @@ mod tests {
                 .unwrap(),
             "# edited\n"
         );
-        std::fs::write(
+        write_executable(
             &executable,
             "#!/bin/sh\nprintf '# partial\\n' > \"$2\"\nexit 7\n",
-        )
-        .unwrap();
+        );
         assert!(edit_document("# original\n", Some(command)).await.is_err());
     }
 }
