@@ -106,6 +106,8 @@ struct Found {
     unread: usize,
     /// The snapshots of root chats there are to read.
     roots: usize,
+    /// Why the snapshots of root chats could not be read at all.
+    load_error: Option<String>,
 }
 
 /// Read every snapshot in one pass, then load each snapshot of a root chat
@@ -128,8 +130,18 @@ fn read(
         roots: roots.len(),
         ..Found::default()
     };
-    if !roots.is_empty() {
-        let store = EnvironmentStore::open(&paths.state).map_err(|error| error.to_string())?;
+    let store = if roots.is_empty() {
+        None
+    } else {
+        match EnvironmentStore::open(&paths.state) {
+            Ok(store) => Some(store),
+            Err(error) => {
+                found.load_error = Some(error.to_string());
+                None
+            }
+        }
+    };
+    if let Some(store) = store {
         for (index, (id, chats)) in roots.iter().enumerate() {
             if Instant::now() >= deadline {
                 found.unread = roots.len() - index;
@@ -207,6 +219,16 @@ fn report_snapshots(report: &mut Report, found: &Found, now: TimestampMs) {
                  the chats whose snapshot file is missing or unreadable."
             ),
         ),
+    }
+    if let Some(error) = &found.load_error {
+        report.record(
+            SNAPSHOTS,
+            Status::Notice,
+            format!(
+                "Could not read the environment snapshots of root chats, so they were not \
+                 checked for problems or MCP credentials: {error}."
+            ),
+        );
     }
     if found.unread > 0 {
         report.record(
@@ -368,9 +390,10 @@ fn named_chats(chats: &[SessionId]) -> String {
         named.push(format!("{rest} more"));
     }
     let last = named.pop().unwrap_or_default();
-    let list = match named.is_empty() {
-        true => last,
-        false => format!("{} and {last}", named.join(", ")),
+    let list = if named.is_empty() {
+        last
+    } else {
+        format!("{} and {last}", named.join(", "))
     };
     format!("{} chats ({list})", chats.len())
 }
@@ -586,6 +609,38 @@ mod tests {
                 .map(|(_, _, detail)| detail.to_owned())
                 .collect::<Vec<_>>(),
             expected
+        );
+
+        // A store that cannot be opened leaves the listing's lines.
+        let mut report = empty();
+        report_snapshots(
+            &mut report,
+            &Found {
+                page: EnvironmentPage {
+                    items: vec![item(1, 0, NOW)],
+                    ..EnvironmentPage::default()
+                },
+                load_error: Some("permission denied".into()),
+                roots: 1,
+                ..Found::default()
+            },
+            NOW,
+        );
+        assert_eq!(
+            lines(&report),
+            [
+                (
+                    SNAPSHOTS,
+                    "notice",
+                    "Could not read the environment snapshots of root chats, so they were not \
+                     checked for problems or MCP credentials: permission denied."
+                ),
+                (
+                    SNAPSHOTS,
+                    "ok",
+                    "1 environment snapshot file; none that no chat names is over an hour old."
+                ),
+            ]
         );
     }
 
