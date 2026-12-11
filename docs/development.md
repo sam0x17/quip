@@ -2411,8 +2411,8 @@ and only then writes one `rpc_ready` record; a failed start writes nothing to
 stdout and returns the reason. Unlike Pi's `--continue`, which starts a new
 session in a directory without one, continuing there fails as not found, as
 print mode's does. Each input line runs in its own task and gets
-one response with its `id` when it finishes, in any order. `hello`, `ping` and
-`cancel` answer at once. The read commands share at most two general daemon
+one response with its `id` when it finishes, in any order. `hello`, `ping`,
+`cancel` and `subscribe` answer at once. The read commands share at most two general daemon
 connections, closed after 45 s unused, before the daemon's 60 s idle limit,
 and at most two of `get_messages`, `get_entries`, `get_tree`,
 `get_fork_messages`, `get_last_assistant_text` and `read_blob` run at a time:
@@ -2423,7 +2423,7 @@ follow-up modes, which accept only `one-at-a-time`. As in Pi 1.8,
 were written, and `get_last_assistant_text` passes over replies that only
 call tools and stopped or failed replies without text. Other commands answer Pi's
 `Unknown command` until they are served. At most 32 requests are in flight
-beside `hello`, `ping` and `cancel`; `cancel` drops a read's daemon request,
+beside `hello`, `ping`, `cancel` and `subscribe`; `cancel` drops a read's daemon request,
 which closes that connection. Results have Pi's shapes: `AgentMessage` values,
 session entries with ISO times, and models with zero costs and no `baseUrl`.
 Stored text and images are inline unless a read asks for `blobs: "ref"`, and a
@@ -2441,6 +2441,52 @@ One task writes stdout from bounded queues: responses wait within 128 MiB, so
 a host that stops reading in time stops the reading of stdin. The daemon's
 `ServeOptions::client_idle_limit` shortens its 60 s idle limit for tests of
 the keepalive.
+The process streams the bound chat as event records over a daemon connection
+of its own, bound to an ephemeral chat as the others are, whose `WaitEvents`
+long poll of 15 s is never idle. It asks only for as many events as the event
+queue, 1,024 records and 16 MiB, has room for, so a host that stops reading
+holds the stream back without losing an event, and the daemon keeps nothing
+for it. Each journal event becomes records in the session events' shapes:
+`agent_start` and `turn_start` when a run starts, starts again at a higher
+epoch or begins a scheduled retry; `message_start` and `message_end` for user
+messages and tool results; `tool_execution_start` and `tool_execution_end`,
+with `durationMs` from the events' times and `outcome: "unknown"` for a call
+whose outcome is unknown; `queue_update`, `session_info_changed`,
+`thinking_level_changed` and the compaction records; and, when a run stops
+working, the open reply ended `aborted`, `turn_end` with the results so far,
+`agent_end` with at most 8 MiB of messages (`messagesOmitted` counts the
+rest) and `agent_settled`, unless a scheduled retry or an active goal goes on,
+which `agent_end` says with `willRetry` or `goalContinues`. A reply streams
+from the live run's previews: `message_start` when its stream begins, then
+deltas taken exactly from the previews' byte offsets, with `resync {reason:
+"stream_gap"}` where bytes fell between two previews. Its journal node ends
+each block with the stored content, giving a block no preview streamed its
+start there, and later previews of that stream are ignored. Records from the
+journal carry its `seq`. Quip's own records are `run_state` for a run waiting
+without a retry, `session_archived`, `session_unarchived`, `model_changed`,
+`branch_changed`, followed by `resync {reason: "branch_changed"}` when a reply
+was streaming, `goal_changed` and, under `subscribe {journal: true}`,
+`journal_event` with each event in its native form. Images in events are blob
+references unless `subscribe {images: "inline"}`. A record over the 64 MiB
+limit is written with each content field replaced by `{"type": "omitted",
+"bytes": N}`, then `resync {reason: "record_omitted", seq}`. `subscribe` turns
+session events (`sessionEvents`), journal events, previews and inline images on
+or off, keeping what it leaves out, and answers the cursor the stream continues
+from and the chat's head; with `after`, a cursor no later than that head, it
+rewinds the stream there and writes `resync {reason: "replay"}`, and session
+events resume at the next run that starts. `get_events` pages the chat's
+journal events in their native form, at most 256 at a time, with the chat's
+head. A lost daemon connection writes `connection_state {state: "lost"}`; the
+stream connects again after 100 ms, doubling to 2 s, writes
+`connection_state {state: "restored", daemonPid}`, and `resync {reason:
+"reconnected"}` when a reply was streaming, and continues from its cursor. An
+ephemeral chat gone with its daemon writes `resync {reason: "session_lost"}`,
+after which chat commands fail `session_unavailable`, and a daemon that comes
+back speaking another protocol ends the process with `RpcExit::DaemonIncompatible`,
+exit code 3. After each page the writer publishes the cursor it has written
+through, so a response can wait, for at most 10 s, until the event records
+its command caused are written, and is otherwise written with
+`eventsPending`; the commands that change the chat will use it.
 The daemon already serves that RPC's long-poll as the local action
 `WaitEvents`: one chat's journal events after a cursor, with the newest preview
 of a watched run, answered as soon as either has something new and otherwise
