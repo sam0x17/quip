@@ -907,6 +907,7 @@ async fn launch_flags_without_a_level_keep_the_chat_level() {
             thinking: None,
         },
         name: None,
+        approve: None,
     };
     let shown = |state: &ChatModelState| {
         (

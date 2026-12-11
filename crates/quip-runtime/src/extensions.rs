@@ -17,10 +17,23 @@
 //! placement too, so it never replaces the process the turn is using. A
 //! refresh or directory override therefore reaches the chat's processes at the
 //! first request after the turn ends.
+//!
+//! A chat's folder can hold extensions too, executables in
+//! `.quip/extensions/`. One starts only while a trust decision admits that
+//! exact file, and then takes the place of a global extension of the same
+//! name in that chat. Each model request, listing and command scans the
+//! folder again, and each start, call and check before dispatch evaluates
+//! that scan against the saved decisions as they are then, so a revocation
+//! or an edited executable reaches the chat's next request. A start also
+//! checks the executable against the decision once more.
 
 use crate::{
     Result, RuntimeError, Settings, SettingsError, SettingsStore,
     settings::{AgentsRead, ExtensionSettings, ExtensionsSettings},
+    trust::{
+        Evaluation, GrantCell, ProjectLaunch, ProjectScan, ProjectTrust, ResourceKind,
+        TrustContext, TurnScan,
+    },
 };
 use quip_agent::executor::{
     Cause, ExternalToolFuture, ExternalTools, permission_refusal, settings_unreadable,
@@ -31,11 +44,13 @@ use quip_tools::{
     native::{
         Cancellation, ToolContext,
         extension::{Description, ExtensionHostError, ExtensionLaunch, ExtensionSession},
+        launch_check::LaunchFile,
     },
 };
 use quip_types::{
     AgentCapability, ExtensionCommandInfo, ExtensionCommandList, ExtensionCommandOutcome,
-    ExtensionPanel, ExtensionStatus, ResourceSource, RunLease, SessionId, ToolDefinition,
+    ExtensionPanel, ExtensionStatus, ProjectResourceKind, ResourceSource, ResourceTrustState,
+    RunLease, SessionId, ToolDefinition,
 };
 use serde_json::Value;
 use std::{
@@ -59,24 +74,66 @@ const MAX_OPEN_PROCESSES: usize = 64;
 const MAX_TRACKED_CHATS: usize = 128;
 const MAX_COMMAND_TASKS: usize = 32;
 const STARTUP_BACKOFF: Duration = Duration::from_secs(30);
-pub(crate) const TOO_MANY_CHATS: &str = "too many chats are using extensions; retry shortly";
+const TOO_MANY_CHATS: &str = "too many chats are using extensions; retry shortly";
+/// Why a command of a project extension that no decision admits fails.
+const NOT_TRUSTED: &str = "project extension is ignored until trusted (/trust)";
 
 /// Where an extension definition came from.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum ExtensionSource {
     /// `[extensions.NAME]` in the user's global settings file.
     GlobalSettings,
+    /// An executable in a chat folder's `.quip/extensions/` that a trust
+    /// decision admits.
+    Project(Box<ProjectSource>),
+}
+
+/// A project extension as a decision admitted it. Two are the same while
+/// their folder, entry digest and executable path are: the digest binds the
+/// executable's size and content, which a touch, a new link or a rewrite
+/// with the same bytes leave as they were, so such a change keeps the
+/// running process and its tools.
+#[derive(Clone, Debug)]
+pub(crate) struct ProjectSource {
+    /// The canonical folder that defines it.
+    pub root: String,
+    pub entry_digest: String,
+    /// The executable at its canonical path, as the chat's scan found it,
+    /// which each start checks the file against. A file whose status
+    /// changed since is read again, and starts while it holds the same bytes.
+    pub executable: LaunchFile,
+}
+
+impl ProjectSource {
+    fn key(&self) -> (&str, &str, &Path) {
+        (&self.root, &self.entry_digest, &self.executable.path)
+    }
+}
+
+impl PartialEq for ProjectSource {
+    fn eq(&self, other: &Self) -> bool {
+        self.key() == other.key()
+    }
+}
+
+impl Eq for ProjectSource {}
+
+impl Hash for ProjectSource {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.key().hash(state);
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) struct DiscoveredExtension {
     pub name: String,
     pub source: ExtensionSource,
+    /// A project extension's are its executable with no arguments and the
+    /// default timeout.
     pub settings: ExtensionSettings,
 }
 
-/// Every extension definition visible to chats, in name order. Only global
-/// settings are read; project-scoped definitions are not discovered yet.
+/// Every extension definition in the global settings, in name order.
 pub(crate) fn discover(extensions: &ExtensionsSettings) -> Vec<DiscoveredExtension> {
     extensions
         .iter()
@@ -88,12 +145,65 @@ pub(crate) fn discover(extensions: &ExtensionsSettings) -> Vec<DiscoveredExtensi
         .collect()
 }
 
+/// The project extensions that `evaluation` of `scan` admits, in name order.
+pub(crate) fn admitted(scan: &ProjectScan, evaluation: &Evaluation) -> Vec<DiscoveredExtension> {
+    evaluation
+        .entries
+        .iter()
+        .filter(|entry| entry.info.admitted)
+        .filter_map(|entry| {
+            let found = scan.entry(&entry.info.id)?;
+            let resolved = found.resolved()?;
+            let ProjectLaunch::Extension(named) = &resolved.launch else {
+                return None;
+            };
+            // The process starts from the file's canonical path, so a
+            // symlink in `.quip/extensions/` cannot be pointed at another
+            // file between the check and the start.
+            let executable = LaunchFile {
+                path: named.identity.path.clone(),
+                identity: named.identity.clone(),
+            };
+            Some(DiscoveredExtension {
+                name: found.name.clone(),
+                settings: ExtensionSettings::new(executable.path.clone()),
+                source: ExtensionSource::Project(Box::new(ProjectSource {
+                    root: evaluation.root.clone(),
+                    entry_digest: resolved.entry_digest.clone(),
+                    executable,
+                })),
+            })
+        })
+        .collect()
+}
+
+/// The extensions a chat sees, at most one of each name, in name order: the
+/// global ones, and the admitted project ones, each in place of a global
+/// extension of the same name.
+pub(crate) fn visible(
+    global: Vec<DiscoveredExtension>,
+    project: Vec<DiscoveredExtension>,
+) -> Vec<DiscoveredExtension> {
+    let mut by_name: BTreeMap<_, _> = global
+        .into_iter()
+        .map(|extension| (extension.name.clone(), extension))
+        .collect();
+    by_name.extend(
+        project
+            .into_iter()
+            .map(|extension| (extension.name.clone(), extension)),
+    );
+    by_name.into_values().collect()
+}
+
 /// The single decision whether a discovered extension may start a process.
 /// A global definition is explicit user configuration, so its `enabled` flag
-/// decides. A project-scoped source must add its trust check here.
+/// decides. A project extension is discovered only while a trust decision
+/// admits it, and every start, call and listing discovers it again.
 pub(crate) fn may_launch(extension: &DiscoveredExtension) -> bool {
     match extension.source {
         ExtensionSource::GlobalSettings => extension.settings.enabled,
+        ExtensionSource::Project(_) => true,
     }
 }
 
@@ -143,6 +253,8 @@ type Chats = Arc<SyncMutex<HashMap<SessionId, Arc<Chat>>>>;
 pub(crate) struct Extensions {
     settings: SettingsStore,
     agents_from_settings: bool,
+    /// Decides which project extensions chats may start.
+    trust: Arc<ProjectTrust>,
     chats: Chats,
     /// Notified when a turn adds a chat, so the daemon starts its reap tick.
     added: Arc<Notify>,
@@ -160,8 +272,49 @@ struct Chat {
     /// process, so a slow command never delays another extension.
     slots: SyncMutex<BTreeMap<String, Arc<Slot>>>,
     health: SyncMutex<BTreeMap<String, Health>>,
+    /// The latest scan of the chat's folder, which status and reaping
+    /// evaluate against the saved decisions.
+    scanned: SyncMutex<Option<Arc<Scanned>>>,
     /// Turns holding this chat's tool adapter. Their processes stay open.
     turns: AtomicUsize,
+}
+
+impl Chat {
+    fn scanned(&self) -> Option<Arc<Scanned>> {
+        self.scanned.lock().expect("extension scan lock").clone()
+    }
+
+    /// The project extensions a decision admits now, from the chat's latest
+    /// scan; none without one.
+    fn admitted(&self, trust: &ProjectTrust) -> Vec<DiscoveredExtension> {
+        self.scanned()
+            .map(|scanned| scanned.admitted(trust))
+            .unwrap_or_default()
+    }
+}
+
+/// A scan of the folder a chat's processes start in, with what it was
+/// scanned with.
+struct Scanned {
+    context: TrustContext,
+    scan: Arc<ProjectScan>,
+}
+
+impl Scanned {
+    /// The project extensions a decision admits from this scan now. It reads
+    /// the saved decisions only when their file changed, and never hashes.
+    fn admitted(&self, trust: &ProjectTrust) -> Vec<DiscoveredExtension> {
+        admitted(&self.scan, &trust.evaluate_scan(&self.context, &self.scan))
+    }
+
+    /// Whether the scan found a project extension named `name`, admitted or
+    /// not.
+    fn defines(&self, name: &str) -> bool {
+        self.scan
+            .entries
+            .iter()
+            .any(|entry| entry.kind == ResourceKind::Extension && entry.name == name)
+    }
 }
 
 /// The placements of each chat's running turns, oldest first. Requests from
@@ -214,7 +367,8 @@ impl Placement {
     }
 
     /// A process's launch with this placement; `PWD` names the directory.
-    fn launch(&self, settings: &ExtensionSettings) -> ExtensionLaunch {
+    fn launch(&self, extension: &DiscoveredExtension) -> ExtensionLaunch {
+        let settings = &extension.settings;
         let mut environment: Vec<_> = without_pwd(&self.environment).cloned().collect();
         environment.push((OsString::from("PWD"), self.cwd.clone().into_os_string()));
         ExtensionLaunch {
@@ -223,9 +377,14 @@ impl Placement {
             cwd: self.cwd.clone(),
             environment,
             call_timeout: settings.timeout(),
-            // Enabling a global definition approves it, whatever the
-            // executable holds.
-            verify: Vec::new(),
+            verify: match &extension.source {
+                // Enabling a global definition approves it, whatever the
+                // executable holds.
+                ExtensionSource::GlobalSettings => Vec::new(),
+                // A project executable starts only while it is the file the
+                // decision covers.
+                ExtensionSource::Project(project) => vec![project.executable.clone()],
+            },
         }
     }
 
@@ -310,6 +469,16 @@ impl Slot {
         let shared = self.shared();
         shared.lease == Some(lease) && shared.extension.as_ref() == Some(extension)
     }
+
+    /// Whether the run saw the tools of a project extension here.
+    fn advertised_project_to(&self, lease: RunLease) -> bool {
+        let shared = self.shared();
+        shared.lease == Some(lease)
+            && shared
+                .extension
+                .as_ref()
+                .is_some_and(|extension| matches!(extension.source, ExtensionSource::Project(_)))
+    }
 }
 
 struct Open {
@@ -323,7 +492,8 @@ struct Open {
 
 #[derive(Clone)]
 struct Health {
-    settings: ExtensionSettings,
+    /// The definition the status describes.
+    extension: DiscoveredExtension,
     running: bool,
     error: Option<String>,
     description: Option<Summary>,
@@ -372,6 +542,14 @@ pub(crate) struct ChatScope {
     ephemeral: bool,
     settings: SettingsStore,
     agents_from_settings: bool,
+    trust: Arc<ProjectTrust>,
+    /// An ephemeral chat's trust grant, which lives with the chat.
+    grant: Option<GrantCell>,
+    /// This scope's latest scan of the folder its processes start in, which
+    /// decides the project extensions it sees. `None` before its first scan
+    /// and after one that failed: a folder that cannot be scanned admits
+    /// nothing.
+    scanned: Arc<SyncMutex<Option<Arc<Scanned>>>>,
     chats: Chats,
     session: SessionId,
     /// This chat's entry, added the first time it needs a process.
@@ -398,6 +576,19 @@ enum Access {
 const RESTRICTED: &str = "extensions require full agent permissions in settings";
 const NOT_ADVERTISED: &str = "Extension tool was not advertised for this run.";
 const ACCESS_CHANGED: &str = "Extension configuration changed or access was disabled.";
+/// Why a command fails whose extension changed while it waited for the
+/// process, such as one a global extension of its name replaced.
+const COMMAND_CHANGED: &str = "extension configuration changed while the command waited";
+
+/// Why a request got no started process.
+enum StartError {
+    /// The chat may no longer use the extension the request was admitted
+    /// for: a decision was revoked, its settings or executable changed, or
+    /// the agent permissions narrowed while the request waited.
+    Changed,
+    /// The process could not start, for this reason.
+    Failed(String),
+}
 
 struct TurnExtensions {
     scope: ChatScope,
@@ -446,15 +637,18 @@ impl Drop for TurnExtensions {
 
 impl Extensions {
     /// `settings` are the daemon's settings readers. `added` is notified
-    /// each time a turn adds a chat to the table.
+    /// each time a turn adds a chat to the table. `trust` decides which
+    /// project extensions chats may start.
     pub(crate) fn new(
         settings: SettingsStore,
         agents_from_settings: bool,
         added: Arc<Notify>,
+        trust: Arc<ProjectTrust>,
     ) -> Self {
         Self {
             settings,
             agents_from_settings,
+            trust,
             chats: Chats::default(),
             added,
             pins: Pins::default(),
@@ -465,72 +659,69 @@ impl Extensions {
         }
     }
 
-    /// Whether any configured extension may start a process.
+    /// Whether an extension in the global settings may start a process.
     pub(crate) fn any_launchable(&self) -> bool {
         load(&self.settings).is_ok_and(|extensions| extensions.iter().any(may_launch))
     }
 
-    /// A scope for the chat's commands, with its entry in the chat table.
-    /// Returns `None` when no extension may launch or the chat table is full.
-    /// Processes start in `cwd` with `environment`, the chat's snapshot,
-    /// unless a turn of the chat is running when they start: then they start
-    /// with that turn's.
+    /// A scope for the chat's commands. Processes start in `cwd` with
+    /// `environment`, the chat's snapshot, unless a turn of the chat is
+    /// running when they start: then they start with that turn's. `grant` is
+    /// an ephemeral chat's trust grant, and `None` for a persistent chat. The
+    /// scope adds the chat to the table once it needs a process, which fails
+    /// while the table is full.
     pub(crate) fn scope(
         &mut self,
         session: SessionId,
         cwd: &Path,
         environment: &[(OsString, OsString)],
-        ephemeral: bool,
-    ) -> Option<ChatScope> {
-        self.scope_at(session, Placement::new(cwd, environment), ephemeral)
+        grant: Option<GrantCell>,
+    ) -> ChatScope {
+        self.scope_at(session, Placement::new(cwd, environment), grant)
     }
 
     /// A scope with the placement of the chat's newest running turn, which
     /// needs no read of the chat's current binding. `None` when no turn of
-    /// the chat is running, no extension may launch or the chat table is full.
+    /// the chat is running.
     pub(crate) fn running_turn_scope(
         &mut self,
         session: SessionId,
-        ephemeral: bool,
+        grant: Option<GrantCell>,
     ) -> Option<ChatScope> {
         let placement = self.pins.newest(session)?;
-        self.scope_at(session, placement, ephemeral)
+        Some(self.scope_at(session, placement, grant))
     }
 
     fn scope_at(
         &mut self,
         session: SessionId,
         placement: Arc<Placement>,
-        ephemeral: bool,
-    ) -> Option<ChatScope> {
-        if !self.any_launchable() {
-            return None;
-        }
-        let full = |chats: &HashMap<_, _>| {
+        grant: Option<GrantCell>,
+    ) -> ChatScope {
+        // A full table first frees the entries of idle chats, so the scope
+        // can add its chat if it needs a process.
+        let full = {
+            let chats = self.chats();
             chats.len() >= MAX_TRACKED_CHATS && !chats.contains_key(&session)
         };
-        if full(&self.chats()) {
+        if full {
             self.reap();
-            if full(&self.chats()) {
-                return None;
-            }
         }
-        let scope = self.chat_scope(session, placement, ephemeral);
-        scope.chat()?;
-        Some(scope)
+        self.chat_scope(session, placement, grant)
     }
 
     /// A root chat's adapter for one turn. It has no tools while no extension
-    /// may launch, and adds the chat to the table only when one may.
+    /// may launch, and adds the chat to the table only when one may. `grant`
+    /// is an ephemeral chat's trust grant.
     pub(crate) fn for_turn(
         &self,
         session: SessionId,
         lease: RunLease,
         cwd: &Path,
         environment: &[(OsString, OsString)],
-        ephemeral: bool,
+        grant: Option<GrantCell>,
     ) -> Arc<dyn ExternalTools> {
-        let scope = self.chat_scope(session, Placement::new(cwd, environment), ephemeral);
+        let scope = self.chat_scope(session, Placement::new(cwd, environment), grant);
         Arc::new(TurnExtensions::new(scope, lease))
     }
 
@@ -538,12 +729,15 @@ impl Extensions {
         &self,
         session: SessionId,
         placement: Arc<Placement>,
-        ephemeral: bool,
+        grant: Option<GrantCell>,
     ) -> ChatScope {
         ChatScope {
-            ephemeral,
+            ephemeral: grant.is_some(),
             settings: self.settings.clone(),
             agents_from_settings: self.agents_from_settings,
+            trust: self.trust.clone(),
+            grant,
+            scanned: Arc::default(),
             chats: self.chats.clone(),
             session,
             chat: Arc::default(),
@@ -602,6 +796,8 @@ impl Extensions {
 
     /// Each extension as the file has it now: one that cannot be read is an
     /// error that names its key, though turns keep the extensions last read.
+    /// A row for each project extension that the latest scan of a chat in
+    /// the table found follows the global ones.
     pub(crate) fn status(&self) -> Result<Vec<ExtensionStatus>> {
         let extensions = self
             .settings
@@ -627,7 +823,7 @@ impl Extensions {
                 let health = chat.health.lock().expect("extension health lock");
                 let Some(health) = health
                     .get(&extension.name)
-                    .filter(|health| health.settings == extension.settings)
+                    .filter(|health| health.extension == extension)
                 else {
                     continue;
                 };
@@ -637,21 +833,77 @@ impl Extensions {
                 }
             }
             if let Some((_, health)) = latest {
-                status.last_error = health.error;
-                if let Some(summary) = health.description {
-                    status.identity = Some(summary.identity);
-                    status.tools = summary.tools;
-                    status.commands = summary.commands;
-                    status.panels = summary.panels;
-                }
+                apply_health(&mut status, health);
             }
             statuses.push(status);
         }
+        statuses.extend(self.project_status());
         Ok(statuses)
     }
 
-    /// Stops idle, changed, disabled, or exited processes. Processes in a chat
-    /// with a running turn stay open until the turn ends, and a process that is
+    /// A row for each project extension that the latest scan of a chat in
+    /// the table found, by folder and name: enabled while a decision admits
+    /// it for one of those chats, and with the reason an invalid one never
+    /// starts as its error until a process reports one.
+    fn project_status(&self) -> Vec<ExtensionStatus> {
+        let chats: Vec<_> = self.chats().values().cloned().collect();
+        let mut rows = BTreeMap::<(String, String), (ExtensionStatus, Option<Instant>)>::new();
+        for chat in chats {
+            let Some(scanned) = chat.scanned() else {
+                continue;
+            };
+            let evaluation = self.trust.evaluate_scan(&scanned.context, &scanned.scan);
+            let health = chat.health.lock().expect("extension health lock");
+            for entry in &evaluation.entries {
+                let info = &entry.info;
+                if info.kind != ProjectResourceKind::Extension {
+                    continue;
+                }
+                let (row, latest) = rows
+                    .entry((evaluation.root.clone(), info.name.clone()))
+                    .or_insert_with(|| {
+                        (
+                            ExtensionStatus {
+                                name: info.name.clone(),
+                                enabled: false,
+                                running_sessions: 0,
+                                identity: None,
+                                tools: Vec::new(),
+                                commands: Vec::new(),
+                                panels: Vec::new(),
+                                last_error: None,
+                                source: ResourceSource::Project,
+                                project_root: Some(evaluation.root.clone()),
+                            },
+                            None,
+                        )
+                    });
+                row.enabled |= info.admitted;
+                if let ResourceTrustState::Invalid { reason } = &info.state
+                    && latest.is_none()
+                {
+                    row.last_error = Some(reason.clone());
+                }
+                let Some(status) = health.get(&info.name).filter(|status| {
+                    matches!(&status.extension.source,
+                        ExtensionSource::Project(project) if project.root == evaluation.root)
+                }) else {
+                    continue;
+                };
+                row.running_sessions += u32::from(status.running && info.admitted);
+                if latest.is_none_or(|at| at < status.observed) {
+                    *latest = Some(status.observed);
+                    apply_health(row, status.clone());
+                }
+            }
+        }
+        rows.into_values().map(|(row, _)| row).collect()
+    }
+
+    /// Stops idle, changed, disabled, or exited processes, and project
+    /// processes that the chat's latest scan and the saved decisions no
+    /// longer admit. Processes in a chat with a running turn stay open until
+    /// the turn ends unless their extension changed, and a process that is
     /// answering a request is checked again later.
     pub(crate) fn reap(&mut self) {
         if self
@@ -662,15 +914,32 @@ impl Extensions {
             return;
         }
         // Processes stay as they are while `[extensions]` cannot be read.
-        let Ok(current) = load(&self.settings) else {
+        let Ok(global) = load(&self.settings) else {
             return;
         };
-        let current: BTreeMap<_, _> = current
+        // Each chat's extensions now, evaluated before the table is locked.
+        let tracked: Vec<_> = self
+            .chats()
+            .iter()
+            .map(|(session, chat)| (*session, chat.clone()))
+            .collect();
+        let visible: HashMap<SessionId, BTreeMap<String, DiscoveredExtension>> = tracked
             .into_iter()
-            .map(|extension| (extension.name.clone(), extension))
+            .map(|(session, chat)| {
+                let visible = visible(global.clone(), chat.admitted(&self.trust));
+                let by_name = visible
+                    .into_iter()
+                    .map(|extension| (extension.name.clone(), extension))
+                    .collect();
+                (session, by_name)
+            })
             .collect();
         let mut closed = Vec::new();
-        self.chats().retain(|_, chat| {
+        self.chats().retain(|session, chat| {
+            // A chat added since is checked at the next tick.
+            let Some(current) = visible.get(session) else {
+                return true;
+            };
             let turn_running = chat.turns.load(Ordering::Acquire) > 0;
             let mut slots = chat.slots.lock().expect("extension slots lock");
             let mut health = chat.health.lock().expect("extension health lock");
@@ -696,9 +965,7 @@ impl Extensions {
             // Status stays visible while a process is open, however long
             // since its last request.
             health.retain(|name, status| {
-                current
-                    .get(name)
-                    .is_some_and(|live| live.settings == status.settings)
+                current.get(name) == Some(&status.extension)
                     && (slots.contains_key(name) || status.observed.elapsed() < IDLE_TIMEOUT)
             });
             !health.is_empty() || !slots.is_empty() || Arc::strong_count(chat) > 1
@@ -726,6 +993,17 @@ impl Extensions {
         shutdown_all(closed).await;
         Ok(())
     }
+}
+
+/// Gives a status row a chat's latest status for its extension: the last
+/// error and what the last handshake reported.
+fn apply_health(status: &mut ExtensionStatus, health: Health) {
+    status.last_error = health.error;
+    let summary = health.description;
+    status.identity = summary.as_ref().map(|summary| summary.identity.clone());
+    (status.tools, status.commands, status.panels) = summary
+        .map(|summary| (summary.tools, summary.commands, summary.panels))
+        .unwrap_or_default();
 }
 
 async fn shutdown_all(closed: Vec<Open>) {
@@ -776,17 +1054,70 @@ impl ChatScope {
         }
     }
 
+    /// Scans the folder this scope's processes start in, after the chat's
+    /// baseline, and keeps the scan as this scope's. It also becomes the
+    /// chat's, for status and reaping, while the chat has an entry or once
+    /// the scan admits a project extension, which adds the chat. False when
+    /// the request was cancelled first, which keeps the last scan.
+    async fn rescan(&self, cancellation: &Cancellation) -> bool {
+        let placement = self.placement();
+        let context = TrustContext {
+            session_id: self.session,
+            cwd: placement.cwd.clone(),
+            environment: placement.environment.clone(),
+            ephemeral: self.grant.clone(),
+        };
+        let scanned = match self.trust.scan_for_turn(&context, cancellation).await {
+            TurnScan::Scanned(scan) => Some(Arc::new(Scanned { context, scan })),
+            // A folder that cannot be scanned admits nothing.
+            TurnScan::Failed => None,
+            TurnScan::Cancelled => return false,
+        };
+        let admits = scanned
+            .as_ref()
+            .is_some_and(|scanned| !scanned.admitted(&self.trust).is_empty());
+        let chat = if admits {
+            self.chat().cloned()
+        } else {
+            self.existing_chat()
+        };
+        if let Some(chat) = chat {
+            *chat.scanned.lock().expect("extension scan lock") = scanned.clone();
+        }
+        *self.scanned.lock().expect("extension scan lock") = scanned;
+        true
+    }
+
+    fn scanned(&self) -> Option<Arc<Scanned>> {
+        self.scanned.lock().expect("extension scan lock").clone()
+    }
+
+    /// The extensions this chat sees now: the global ones, and the project
+    /// ones a decision admits from this scope's latest scan, each in place of
+    /// a global extension of the same name. The decisions are read again
+    /// each time, so a revocation saved elsewhere applies at the next check.
+    fn extensions(&self) -> Vec<DiscoveredExtension> {
+        let global = load(&self.settings).unwrap_or_default();
+        let project = self
+            .scanned()
+            .map(|scanned| scanned.admitted(&self.trust))
+            .unwrap_or_default();
+        visible(global, project)
+    }
+
+    /// Whether this scope's latest scan found a project extension named
+    /// `name`, admitted or not.
+    fn project_defines(&self, name: &str) -> bool {
+        self.scanned().is_some_and(|scanned| scanned.defines(name))
+    }
+
     /// The tools' revision for [`ExternalTools::revision`]: the extensions
     /// that may launch, while this chat may use them.
     fn revision(&self) -> Option<u64> {
         if self.agents_from_settings && !allowed_in_force(&self.settings) {
             return None;
         }
-        let launchable: Vec<_> = load(&self.settings)
-            .ok()?
-            .into_iter()
-            .filter(may_launch)
-            .collect();
+        let launchable: Vec<_> = self.extensions().into_iter().filter(may_launch).collect();
         if launchable.is_empty() {
             return None;
         }
@@ -797,8 +1128,7 @@ impl ChatScope {
 
     /// The extension `name` while it may launch.
     fn launchable(&self, name: &str) -> Option<DiscoveredExtension> {
-        load(&self.settings)
-            .ok()?
+        self.extensions()
             .into_iter()
             .find(|extension| extension.name == name)
             .filter(may_launch)
@@ -816,6 +1146,31 @@ impl ChatScope {
             }
         }
         Access::Allowed(extension)
+    }
+
+    /// The extension a command of `name` reaches now, or why the command
+    /// fails.
+    fn command_access(&self, name: &str) -> std::result::Result<DiscoveredExtension, String> {
+        match self.access(name) {
+            Access::Allowed(extension) => Ok(extension),
+            Access::Restricted => Err(RESTRICTED.into()),
+            Access::Held(keys) => Err(settings_unreadable(&keys)),
+            Access::Unavailable => Err(if self.project_defines(name) {
+                NOT_TRUSTED.into()
+            } else {
+                "extension is disabled or not configured".into()
+            }),
+        }
+    }
+
+    /// Whether a command admitted for `extension` may still be sent to it,
+    /// or why a command sent now would fail.
+    fn still_admits(&self, extension: &DiscoveredExtension) -> std::result::Result<(), String> {
+        match self.command_access(&extension.name) {
+            Ok(current) if current == *extension => Ok(()),
+            Ok(_) => Err(COMMAND_CHANGED.into()),
+            Err(failure) => Err(failure),
+        }
     }
 
     /// The extension `name` as its tools are offered and checked during a
@@ -878,12 +1233,12 @@ impl ChatScope {
         let mut health = chat.health.lock().expect("extension health lock");
         let previous = health
             .get(&extension.name)
-            .filter(|health| health.settings == extension.settings)
+            .filter(|health| health.extension == *extension)
             .and_then(|health| health.description.clone());
         health.insert(
             extension.name.clone(),
             Health {
-                settings: extension.settings.clone(),
+                extension: extension.clone(),
                 running,
                 error: error.map(|error| {
                     if self.ephemeral {
@@ -911,7 +1266,7 @@ impl ChatScope {
             .expect("extension health lock")
             .get(&extension.name)
             .is_some_and(|health| {
-                health.settings == extension.settings
+                health.extension == *extension
                     && !health.running
                     && health.error.is_some()
                     && health.observed.elapsed() < STARTUP_BACKOFF
@@ -924,23 +1279,31 @@ impl ChatScope {
         slot: &'a Slot,
         extension: &DiscoveredExtension,
         cancellation: &Cancellation,
-    ) -> std::result::Result<Guard<'a>, String> {
+    ) -> std::result::Result<Guard<'a>, StartError> {
         let open = tokio::select! {
             biased;
-            _ = cancellation.cancelled() => return Err("extension startup was cancelled".into()),
+            _ = cancellation.cancelled() => {
+                return Err(StartError::Failed("extension startup was cancelled".into()));
+            }
             open = slot.open.lock() => open,
         };
         self.start(slot, open, extension, cancellation).await
     }
 
     /// Opens or replaces the session in a locked slot and starts its process.
+    /// The chat's access to `extension` is checked first, and again once a
+    /// replaced process has stopped, so a request that waited for the slot
+    /// neither starts nor reaches a process the chat may no longer use.
     async fn start<'a>(
         &self,
         slot: &'a Slot,
         mut open: Guard<'a>,
         extension: &DiscoveredExtension,
         cancellation: &Cancellation,
-    ) -> std::result::Result<Guard<'a>, String> {
+    ) -> std::result::Result<Guard<'a>, StartError> {
+        if !self.permitted(extension) {
+            return Err(StartError::Changed);
+        }
         let placement = self.placement();
         let replace = open.as_ref().is_some_and(|entry| {
             entry.extension != *extension || !entry.placement.launches_like(&placement)
@@ -948,16 +1311,19 @@ impl ChatScope {
         if replace && let Some(mut previous) = open.take() {
             slot.clear();
             previous.session.shutdown().await;
+            if !self.permitted(extension) {
+                return Err(StartError::Changed);
+            }
         }
         if open.is_none() {
             let admission = self
                 .admission
                 .clone()
                 .try_acquire_owned()
-                .map_err(|_| "extension process limit reached".to_owned())?;
-            let launch = placement.launch(&extension.settings);
+                .map_err(|_| StartError::Failed("extension process limit reached".into()))?;
+            let launch = placement.launch(extension);
             let session = ExtensionSession::new(extension.name.clone(), launch)
-                .map_err(|error| error.to_string())?;
+                .map_err(|error| StartError::Failed(error.to_string()))?;
             slot.clear();
             *open = Some(Open {
                 extension: extension.clone(),
@@ -980,21 +1346,24 @@ impl ChatScope {
                 let message = error.to_string();
                 slot.clear();
                 self.record(extension, false, Some(message.clone()), None);
-                Err(message)
+                Err(StartError::Failed(message))
             }
         }
     }
 
-    /// Advertises each launchable extension's tools. A process that is busy
-    /// with a command keeps the tools its last start negotiated; the request
-    /// does not wait for it.
+    /// Advertises each launchable extension's tools, after scanning the
+    /// chat's folder again. A process that is busy with a command keeps the
+    /// tools its last start negotiated; the request does not wait for it.
     async fn definitions(
         &self,
         lease: RunLease,
         cancellation: &Cancellation,
     ) -> Vec<ToolDefinition> {
         let mut definitions = Vec::new();
-        for extension in load(&self.settings).unwrap_or_default() {
+        if !self.rescan(cancellation).await {
+            return definitions;
+        }
+        for extension in self.extensions() {
             if cancellation.is_cancelled() {
                 break;
             }
@@ -1046,7 +1415,13 @@ impl ChatScope {
                     &Cause::Settings,
                 ));
             }
-            Access::Unavailable => return refusal("Extension is disabled in global settings."),
+            Access::Unavailable => {
+                return refusal(if self.project_defines(extension_name) {
+                    ACCESS_CHANGED
+                } else {
+                    "Extension is disabled in global settings."
+                });
+            }
         };
         let Some(slot) = self.existing_slot(extension_name) else {
             return refusal(NOT_ADVERTISED);
@@ -1060,20 +1435,25 @@ impl ChatScope {
             .as_ref()
             .filter(|entry| entry.extension == extension && slot.advertised_to(lease, &extension))
         else {
-            return refusal(NOT_ADVERTISED);
+            // The run was offered a project extension that no longer serves,
+            // such as one a global extension of its name replaced once its
+            // decision was revoked.
+            return refusal(if slot.advertised_project_to(lease) {
+                ACCESS_CHANGED
+            } else {
+                NOT_ADVERTISED
+            });
         };
         // A process started with another placement, such as one a command
         // held while this turn listed its tools, starts again with this
-        // turn's before the call reaches it. The settings may have changed
-        // while the call waited for the slot, so access is checked again
-        // before anything starts.
+        // turn's before the call reaches it. The start checks access again,
+        // since the settings or decisions may have changed while the call
+        // waited for the slot.
         if !entry.placement.launches_like(&self.placement()) {
-            if !self.permitted(&extension) {
-                return refusal(ACCESS_CHANGED);
-            }
             open = match self.start(&slot, open, &extension, cancellation).await {
                 Ok(open) => open,
-                Err(error) => return refusal(error),
+                Err(StartError::Changed) => return refusal(ACCESS_CHANGED),
+                Err(StartError::Failed(error)) => return refusal(error),
             };
             if !slot
                 .advertise(&extension, lease)
@@ -1103,11 +1483,12 @@ impl ChatScope {
         }
     }
 
-    /// Lists each launchable extension's commands, starting processes as
-    /// needed. A process that is busy answers from its last start. `reload`
-    /// first restarts idle processes, unless a turn is running in this chat.
-    /// Names that collide with an earlier extension (in name order) are
-    /// skipped.
+    /// Lists each launchable extension's commands, after scanning the chat's
+    /// folder again, and starts processes as needed. A process that is busy
+    /// answers from its last start. `reload` first restarts idle processes,
+    /// unless a turn is running in this chat. Names that collide with an
+    /// earlier extension (in name order) are skipped. A project extension no
+    /// decision admits starts nothing and lists no command.
     pub(crate) async fn list_commands(
         &self,
         reload: bool,
@@ -1115,21 +1496,22 @@ impl ChatScope {
     ) -> ExtensionCommandList {
         let mut list = ExtensionCommandList::default();
         let mut taken = BTreeSet::new();
-        let extensions = match load(&self.settings) {
-            Ok(extensions) => extensions,
-            Err(error) => {
-                list.diagnostics.push(error.to_string());
-                return list;
+        match load(&self.settings) {
+            Err(error) => list.diagnostics.push(error.to_string()),
+            Ok(_) => {
+                if let Err(error) = self.settings.read_extensions() {
+                    list.diagnostics.push(format!(
+                        "{error}. Until it is fixed, the extensions last read stay in force."
+                    ));
+                }
             }
-        };
-        if let Err(error) = self.settings.read_extensions() {
-            list.diagnostics.push(format!(
-                "{error}. Until it is fixed, the extensions last read stay in force."
-            ));
         }
+        if !self.rescan(cancellation).await {
+            return list;
+        }
+        let extensions = self.extensions();
         let turn_running = self
-            .chat
-            .get()
+            .existing_chat()
             .is_some_and(|chat| chat.turns.load(Ordering::Acquire) > 0);
         let mut restart = reload;
         if reload && turn_running && extensions.iter().any(may_launch) {
@@ -1187,10 +1569,16 @@ impl ChatScope {
                     }
                 }
             };
-            if let Err(error) = started {
-                list.diagnostics
-                    .push(format!("Extension {}: {error}", extension.name));
-                continue;
+            match started {
+                Ok(()) => {}
+                // Access changed while the listing waited for the process,
+                // so it lists what a listing started now would.
+                Err(StartError::Changed) => continue,
+                Err(StartError::Failed(error)) => {
+                    list.diagnostics
+                        .push(format!("Extension {}: {error}", extension.name));
+                    continue;
+                }
             }
             let Some(description) = slot.cached(&extension) else {
                 continue;
@@ -1229,18 +1617,14 @@ impl ChatScope {
             panel: None,
             failure: None,
         };
-        let extension = match self.access(extension_name) {
-            Access::Allowed(extension) => extension,
-            Access::Restricted => {
-                outcome.failure = Some(RESTRICTED.into());
-                return outcome;
-            }
-            Access::Held(keys) => {
-                outcome.failure = Some(settings_unreadable(&keys));
-                return outcome;
-            }
-            Access::Unavailable => {
-                outcome.failure = Some("extension is disabled or not configured".into());
+        if !self.rescan(cancellation).await {
+            outcome.failure = Some("extension command was cancelled".into());
+            return outcome;
+        }
+        let extension = match self.command_access(extension_name) {
+            Ok(extension) => extension,
+            Err(failure) => {
+                outcome.failure = Some(failure);
                 return outcome;
             }
         };
@@ -1248,24 +1632,51 @@ impl ChatScope {
             outcome.failure = Some(TOO_MANY_CHATS.into());
             return outcome;
         };
-        let mut open = match self.open(&slot, &extension, cancellation).await {
-            Ok(open) => open,
-            Err(error) => {
+        // The command may have waited for a busy process or for a start, so
+        // access is checked again right before it is sent: a revocation, a
+        // disabled or redefined extension or narrower permissions saved
+        // meanwhile refuse it as they would a command sent now.
+        let started = self.open(&slot, &extension, cancellation).await;
+        let mut open = match (started, self.still_admits(&extension)) {
+            (Ok(open), Ok(())) => open,
+            (Err(StartError::Failed(error)), _) | (_, Err(error)) => {
                 outcome.failure = Some(error);
+                return outcome;
+            }
+            (Err(StartError::Changed), Ok(())) => {
+                outcome.failure = Some(COMMAND_CHANGED.into());
                 return outcome;
             }
         };
         let entry = open.as_mut().expect("started extension");
         entry.last_used = Instant::now();
+        // A process that exited since it started is started again inside
+        // the session, which checks access once more before the command is
+        // written, so a decision revoked during that start refuses it.
         let result = entry
             .session
-            .run_command(command, arguments, cancellation)
+            .run_command(command, arguments, cancellation, || {
+                self.still_admits(&extension).is_ok()
+            })
             .await;
         entry.last_used = Instant::now();
         let running = entry.session.is_running();
         let description = entry.session.description().cloned();
         drop(open);
         match result {
+            Err(ExtensionHostError::Disabled) => {
+                let message = self
+                    .still_admits(&extension)
+                    .err()
+                    .unwrap_or_else(|| COMMAND_CHANGED.into());
+                self.record(
+                    &extension,
+                    running,
+                    Some(message.clone()),
+                    description.as_ref(),
+                );
+                outcome.failure = Some(message);
+            }
             Ok(reply) => {
                 self.record(&extension, running, None, description.as_ref());
                 outcome.output = reply.output;

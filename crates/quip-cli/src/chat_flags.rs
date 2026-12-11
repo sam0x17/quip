@@ -57,6 +57,18 @@ pub struct ChatFlags {
         overrides_with = "list_models"
     )]
     pub list_models: Option<Option<String>>,
+    /// Start the folder's current project MCP servers and extensions in each
+    /// chat this command opens; the chat keeps this decision
+    // Approves them as "this session only" does, for each chat the process
+    // opens, the terminal client's included.
+    // Prompts, context files and skills load whatever the decision. The
+    // later of the two flags wins.
+    #[arg(short = 'a', long, overrides_with_all = ["approve", "no_approve"])]
+    pub approve: bool,
+    /// Start none of the folder's project MCP servers and extensions in each
+    /// chat this command opens; the chat keeps this decision
+    #[arg(long, overrides_with_all = ["approve", "no_approve"])]
+    pub no_approve: bool,
     /// Load a theme file or directory (can be used multiple times)
     ///
     /// These load after the theme_paths setting and the themes directories
@@ -106,12 +118,18 @@ impl ChatFlags {
     /// top-level ones: each value `later` gives wins, and `--theme` paths
     /// add up.
     pub fn then(self, later: Self) -> Self {
+        let (approve, no_approve) = match later.trust() {
+            Some(_) => (later.approve, later.no_approve),
+            None => (self.approve, self.no_approve),
+        };
         Self {
             order: DiagnosticOrder(self.order.0.into_iter().chain(later.order.0).collect()),
             provider: later.provider.or(self.provider),
             model: later.model.or(self.model),
             thinking: self.thinking.into_iter().chain(later.thinking).collect(),
             list_models: later.list_models.or(self.list_models),
+            approve,
+            no_approve,
             theme_paths: self
                 .theme_paths
                 .into_iter()
@@ -119,6 +137,17 @@ impl ChatFlags {
                 .collect(),
             use_theme: self.use_theme.into_iter().chain(later.use_theme).collect(),
             no_themes: self.no_themes || later.no_themes,
+        }
+    }
+
+    /// `--approve` as `Some(true)`, `--no-approve` as `Some(false)`.
+    fn trust(&self) -> Option<bool> {
+        if self.approve {
+            Some(true)
+        } else if self.no_approve {
+            Some(false)
+        } else {
+            None
         }
     }
 
@@ -163,6 +192,7 @@ impl ChatFlags {
                 thinking,
             },
             name: None,
+            approve: self.trust(),
         };
         (setup, diagnostics)
     }
@@ -316,6 +346,24 @@ mod tests {
         let (setup, diagnostics) = parse(&["--thinking", ""]).setup();
         assert_eq!(setup.models.thinking, None);
         assert_eq!(diagnostics.len(), 1);
+    }
+
+    #[test]
+    fn the_later_of_approve_and_no_approve_wins() {
+        let approve = |argv: &[&str]| parse(argv).setup().0.approve;
+        assert_eq!(approve(&[]), None);
+        assert_eq!(approve(&["-a"]), Some(true));
+        assert_eq!(approve(&["--approve", "--approve"]), Some(true));
+        assert_eq!(approve(&["--no-approve"]), Some(false));
+        assert_eq!(approve(&["-a", "--no-approve"]), Some(false));
+        assert_eq!(approve(&["--no-approve", "--approve"]), Some(true));
+        assert_eq!(approve(&["--no-approve", "--no-approve"]), Some(false));
+        let merged = |top: &[&str], later: &[&str]| parse(top).then(parse(later)).setup().0.approve;
+        assert_eq!(merged(&["-a"], &[]), Some(true));
+        assert_eq!(merged(&["-a"], &["--no-approve"]), Some(false));
+        assert_eq!(merged(&["--no-approve"], &["-a"]), Some(true));
+        assert_eq!(merged(&[], &["--no-approve"]), Some(false));
+        assert!(!parse(&["--no-approve"]).is_empty());
     }
 
     #[test]

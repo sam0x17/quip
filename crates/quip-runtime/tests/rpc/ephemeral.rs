@@ -13,6 +13,7 @@ fn setup() -> PreparedSetup {
             thinking: Some(ThinkingLevel::High),
         },
         name: Some("rpc ephemeral".into()),
+        approve: None,
     }
 }
 

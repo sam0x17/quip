@@ -102,7 +102,10 @@ pub mod update_queue;
 pub use browser::LightpandaConfig;
 pub use build_identity::{BuildIdentity, build_identity};
 #[cfg(feature = "client")]
-pub use client::{Client, proxy_rpc, reconciliation, refused_unread};
+pub use client::{
+    Client, TOOL_PROCESS_TRUST_REFUSAL, TOOL_PROCESS_VARIABLE, proxy_rpc, reconciliation,
+    refused_unread,
+};
 pub use environment::{EnvironmentStore, NameDiff, SessionCreation};
 #[cfg(feature = "server")]
 pub use environment_purge::{SnapshotSurvey, list_offline, purge_offline, survey_offline};

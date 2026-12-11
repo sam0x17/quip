@@ -24,7 +24,8 @@ use crate::{
     journal::JournalHandle,
     live::LivePreviews,
     mcp::McpServers,
-    resources::{BuiltinSkills, TurnResources},
+    resources::{BuiltinSkills, ChatSkillPaths, SkillOrder, TurnResources},
+    trust::{ProjectTrust, TrustContext},
 };
 use quip_agent::{
     bridge::{RequestOptions, StoredArtifacts},
@@ -36,7 +37,7 @@ use quip_models::{
 };
 pub use quip_store::MailLimits;
 use quip_store::{BlobStore, CommandDisposition};
-use quip_tools::skills::{self, DiscoveryLimits, SkillPaths, SkillSettings};
+use quip_tools::skills::{DiscoveryLimits, SkillPaths, SkillSettings};
 use quip_tools::{ToolError, native::*};
 use quip_types::*;
 use std::{
@@ -358,7 +359,7 @@ struct PreparedExecution {
     session_id: SessionId,
     ephemeral: Option<Arc<EphemeralChat>>,
     tool_context: ToolContext,
-    skill_paths: Option<SkillPaths>,
+    skill_paths: Option<ChatSkillPaths>,
     turn: TurnSettings,
     root_session: bool,
     child: Option<AgentRecord>,
@@ -418,6 +419,8 @@ pub(crate) struct Supervisor {
     browsers: Option<Browsers>,
     mcp: McpServers,
     extensions: Extensions,
+    /// Project trust, which the daemon's connections share.
+    trust: Arc<ProjectTrust>,
     /// Notified when a turn adds a chat to the MCP or extension table.
     tool_signal: Arc<tokio::sync::Notify>,
     coordination: Arc<agents::Coordination>,
@@ -484,6 +487,7 @@ impl Supervisor {
             &config,
             &settings,
         ));
+        let trust = Arc::new(ProjectTrust::new(paths));
         Ok(Self {
             resource_config_dir: paths.config.clone(),
             protected_paths: quip_agent::executor::QuipPaths {
@@ -535,8 +539,15 @@ impl Supervisor {
                 crate::mcp::view::settings_path(paths),
                 config.agents_from_settings,
                 tool_signal.clone(),
+                trust.clone(),
             ),
-            extensions: Extensions::new(settings, config.agents_from_settings, tool_signal.clone()),
+            extensions: Extensions::new(
+                settings,
+                config.agents_from_settings,
+                tool_signal.clone(),
+                trust.clone(),
+            ),
+            trust,
             tool_signal,
             config,
             journal,
@@ -1210,6 +1221,7 @@ impl Supervisor {
             &self.config,
             self.live_settings.clone(),
             self.builtin_skills.clone(),
+            self.trust.clone(),
         )
     }
 
@@ -1250,7 +1262,14 @@ impl Supervisor {
                 &self.resource_config_dir,
             )
             .map_err(|error| protocol(ErrorCode::InvalidRequest, error.to_string()))?
-            .map(|paths| self.builtin_skills.add(paths, &turn.skill_settings))
+            .map(|paths| {
+                // The chat folder's trust orders the roots when the turn starts.
+                let grant = ephemeral.as_ref().map(|chat| chat.trust_grant.clone());
+                ChatSkillPaths::new(
+                    self.builtin_skills.add(paths, &turn.skill_settings),
+                    SkillOrder::new(&self.trust, &self.journal, &session, grant),
+                )
+            })
         } else {
             None
         };
@@ -1387,13 +1406,19 @@ impl Supervisor {
                     lease,
                     &tool_context.environment,
                     ephemeral.is_some(),
+                    TrustContext {
+                        session_id: run.session_id,
+                        cwd: tool_context.cwd.clone(),
+                        environment: tool_context.environment.clone(),
+                        ephemeral: ephemeral.as_ref().map(|chat| chat.trust_grant.clone()),
+                    },
                 )),
                 Some(self.extensions.for_turn(
                     run.session_id,
                     lease,
                     &tool_context.cwd,
                     &tool_context.environment,
-                    ephemeral.is_some(),
+                    ephemeral.as_ref().map(|chat| chat.trust_grant.clone()),
                 )),
             )
         } else {
@@ -1499,11 +1524,7 @@ impl Supervisor {
                         let resources =
                             resource_roots.prompt_resources(&resource_cwd, &resource_config)?;
                         let catalog = skill_paths
-                            .map(|paths| {
-                                skills::discover_with_cancellation(
-                                    &paths, &settings, &limits, cancelled,
-                                )
-                            })
+                            .map(|paths| paths.discover(&settings, &limits, cancelled))
                             .transpose()
                             .map_err(|error| error.to_string())?;
                         Ok((resources, catalog))

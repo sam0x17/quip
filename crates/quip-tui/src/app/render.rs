@@ -214,6 +214,15 @@ impl App {
     }
 
     fn surface(&mut self, width: u16, height: u16) -> Surface {
+        // Before any chat is shown, the trust question is the whole screen.
+        if self.trust_startup() {
+            return Surface {
+                document: Vec::new(),
+                prompts: Vec::new(),
+                dock: self.trust_startup_rows(width),
+                cursor: None,
+            };
+        }
         if self.startup_surface() {
             return Surface {
                 document: Vec::new(),
@@ -233,6 +242,18 @@ impl App {
             };
         }
 
+        // The trust dialogs take the editor's place before any other dock.
+        if let Some(rows) = self.trust_rows(width) {
+            let mut dock = vec![Line::raw("")];
+            dock.extend(rows);
+            dock.extend(self.footer(width));
+            return Surface {
+                document,
+                prompts,
+                dock,
+                cursor: None,
+            };
+        }
         if let Some(target) = &self.delete_dialog {
             let mut dock = vec![Line::raw(""), rule(width, role("border")), Line::raw("")];
             dock.extend(
@@ -666,6 +687,7 @@ impl App {
             && !self.mcp.is_open()
             && self.login.dialog.is_none()
             && self.directory_prompt.is_none()
+            && !self.trust_open()
             && width >= 7
             && first_visible < limit
     }
@@ -704,10 +726,13 @@ impl App {
         compose(self.dock_only(), surface)
     }
 
-    /// Whether the surface is its dock alone: the standalone picker, or the
-    /// startup surface of a missing directory's question.
+    /// Whether the surface is its dock alone: the standalone picker, the
+    /// startup surface of a missing directory's question, or the trust
+    /// question before any chat is shown.
     fn dock_only(&self) -> bool {
-        (self.screen == Screen::Picker && self.session.is_none()) || self.startup_surface()
+        (self.screen == Screen::Picker && self.session.is_none())
+            || self.startup_surface()
+            || self.trust_startup()
     }
 
     /// Record that the terminal shows the regular-mode document from row

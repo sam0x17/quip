@@ -479,10 +479,15 @@ async fn a_reload_applies_in_order_once_both_halves_arrive_and_keeps_ctrl_o() {
     assert!(warning < status);
     // The box is gone and the editor is back.
     assert!(!rows.iter().any(|row| row.contains("Reloading keybindings")));
-    // The daemon's models are read again, and the chat's MCP servers
-    // connect again for the attention report.
+    // The daemon's models are read again, the chat's MCP servers connect
+    // again for the attention report, and the folder's trust is read for
+    // resources waiting for review.
     assert!(matches!(rx.try_recv(), Ok(Action::ReadChatModels(session_id)) if session_id == id));
     assert!(matches!(rx.try_recv(), Ok(Action::McpReloaded(session_id)) if session_id == id));
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(Action::ReadTrust { session_id, read: crate::network::trust::Read::Reloaded }) if session_id == id
+    ));
     assert!(rx.try_recv().is_err());
 }
 
@@ -503,6 +508,7 @@ async fn reload_succeeds(
     finished(app, tx).await;
     assert!(matches!(rx.try_recv(), Ok(Action::ReadChatModels(_))));
     assert!(matches!(rx.try_recv(), Ok(Action::McpReloaded(_))));
+    assert!(matches!(rx.try_recv(), Ok(Action::ReadTrust { .. })));
 }
 
 /// The daemon's live settings add their warnings after a successful reload:
@@ -803,6 +809,12 @@ async fn apply_saved_settings_reloads_as_reload_does() {
     );
     assert!(matches!(rx.try_recv(), Ok(Action::ReadChatModels(session_id)) if session_id == id));
     assert!(matches!(rx.try_recv(), Ok(Action::McpReloaded(session_id)) if session_id == id));
+    // As after /reload, the folder's trust is read for resources waiting
+    // for review.
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(Action::ReadTrust { session_id, read: crate::network::trust::Read::Reloaded }) if session_id == id
+    ));
     assert!(rx.try_recv().is_err());
 
     // While a response streams, the panel's message is followed by the

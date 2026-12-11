@@ -137,11 +137,48 @@ journal format or the library APIs.
   group off; the settings schema stays at version 1. The built-in
   `conversation-transfer` skill now appears in the startup listing.
   [Skills and captured environments](https://github.com/sam0x17/quip/blob/main/docs/development.md#skills-and-captured-environments)
-- The `default_project_trust` setting (`"ask"`, the default, `"always"` or
-  `"never"`) and the private `<state>/trust/projects.json` store, at format
-  version 1, prepare per-folder trust for the MCP servers and extensions a
-  project defines. The daemon does not start project resources yet: it
-  refuses the new trust requests and reads neither.
+- Project MCP servers in `.quip/mcp.json` or the legacy project directory's
+  `mcp.json` start once a trust decision admits them, and then take the place
+  of a global server of the same name in that chat. The daemon serves the new
+  requests that read a chat folder's trust and save a choice, keeps decisions
+  in the private `<state>/trust/projects.json` store, at format version 1, and
+  reads the `default_project_trust` setting (`"ask"`, the default, `"always"`
+  or `"never"`) for folders no decision covers. A server whose definition or
+  files change, or whose folder loses its trust, stops offering tools at the
+  next model request and refuses the next call. A new chat under a trusted
+  parent folder admits the resources its folder has when it is made.
+  [Project trust](https://github.com/sam0x17/quip/blob/main/docs/development.md#project-trust)
+- Project extensions, the executable files in a chat folder's
+  `.quip/extensions/`, start once a trust decision admits them, and then take
+  the place of a global extension of the same name in that chat. A pending
+  one lists no commands and starts no process, and an executable that changes
+  after the decision stops offering tools at the next model request and is
+  not started again until a new decision covers it. The startup listing
+  names admitted project extensions under `project`, the `/` menu tags their
+  commands `[p]`, and `quip extension status` lists those found in the
+  folders of chats that use extensions.
+  [Native extensions](https://github.com/sam0x17/quip/blob/main/docs/development.md#native-extensions)
+- `quip trust status|allow|deny|revoke|list` reviews and saves which folders
+  may start their project MCP servers and extensions, with or without a
+  daemon. `status` and `allow` resolve a folder's commands with the
+  environment of its latest chat, and `allow` asks on a terminal or takes the
+  reviewed `--digest` or `--yes`, and with `--root` saves only the folder
+  `status` printed.
+  [Project trust](https://github.com/sam0x17/quip/blob/main/docs/development.md#project-trust)
+- The terminal asks whether to trust a chat folder's project MCP servers and
+  extensions before it shows the chat, listing the new, changed and invalid
+  ones, and asks again after `/reload` finds new ones. `/trust` reviews and
+  saves the folder's decision. A chat whose project resources do not start
+  shows a warning line, and the startup listing names them under
+  `[Resource diagnostics]`.
+  [Project trust](https://github.com/sam0x17/quip/blob/main/docs/development.md#project-trust)
+- `-a`/`--approve` and `--no-approve` (`-na`) start or ignore a folder's
+  project MCP servers and extensions in each chat a command opens, and the
+  chat keeps that decision. The terminal client applies them once to each
+  chat it opens, so a chat shown again keeps a decision saved since with
+  `/trust`. Without them, print mode says on stderr when a folder's
+  resources are ignored because it is not trusted or because they changed.
+  [Project trust](https://github.com/sam0x17/quip/blob/main/docs/development.md#project-trust)
 - Typing `/env ` offers `refresh`, and Tab completes it.
 - Claude and Codex models in chats, both off by default. With
   `[providers.claude] enabled`, a chat lists the Claude models that Claude
@@ -284,6 +321,15 @@ journal format or the library APIs.
 
 ### Changed
 
+- `quip-tools`: `ExtensionSession::run_command` takes a `dispatch` check, as
+  `call_tool` does, which it runs before starting a process and again just
+  before it writes the command, so a process started again for the command
+  never receives it once the caller's access check fails. Callers pass
+  `|| true` to keep the old behaviour.
+- `quip mcp status NAME` prints a list of every server of that name, the
+  global one and each project folder's, in place of a single server.
+- `quip extension status NAME` prints a list of every extension of that name,
+  the global one and each project folder's, in place of a single extension.
 - `/reload` asks the daemon to reload the chat: it restarts the chat's MCP
   connections, unless a turn runs, and its extension processes, then lists
   its context files, templates, skills and extensions again and rebuilds the

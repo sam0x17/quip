@@ -27,7 +27,7 @@ fn notes_server(fixture: &Fixture) -> StdioScript {
 }
 
 /// The notes server's calls, as `write_note <chat label>`.
-fn notes_calls(fixture: &Fixture) -> Vec<String> {
+pub(super) fn notes_calls(fixture: &Fixture) -> Vec<String> {
     EffectLedger::new(fixture.cwd.join("notes-calls")).entries()
 }
 

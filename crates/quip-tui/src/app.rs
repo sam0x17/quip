@@ -39,6 +39,7 @@ mod shell;
 mod steps;
 mod transfer;
 mod tree;
+mod trust;
 
 use crate::{
     Launch, LaunchMode, TerminalMode, TuiError, agents,
@@ -536,6 +537,8 @@ struct App {
     /// A command refused for a missing directory, sent again once the
     /// chat chosen for it is shown.
     directory_resend: Option<directory::Resend>,
+    /// Project trust: the question, `/trust` and the chat's latest view.
+    trust: trust::Trust,
     editor: Editor,
     transcript: Transcript,
     /// The history page the transcript was built from, oldest first. `/debug` writes it.
@@ -696,6 +699,7 @@ impl Default for App {
             directory_startup: false,
             launch_end: None,
             directory_resend: None,
+            trust: trust::Trust::default(),
             editor: Editor::new(),
             transcript: {
                 let mut transcript = Transcript::new();
@@ -1142,7 +1146,7 @@ impl App {
                 if self.restoring_inputs {
                     return (false, had_hint);
                 }
-                if self.directory_prompt.is_some() {
+                if self.directory_prompt.is_some() || self.trust_open() {
                     // The selector ignores pasted text.
                     return (false, had_hint);
                 }
@@ -1602,6 +1606,11 @@ impl App {
                 }
             }
             Update::Reloaded { session_id, result } => self.reload_answered(session_id, result),
+            update @ (Update::TrustQuestion { .. }
+            | Update::TrustAnswered(_)
+            | Update::TrustDialog { .. }
+            | Update::TrustSaved { .. }
+            | Update::Trust { .. }) => self.trust_update(update),
             Update::McpSession { session_id, update } => self.mcp_update(session_id, update),
             Update::ExtensionCommands { session_id, result } => {
                 if self
@@ -2390,6 +2399,11 @@ impl App {
                 }
             }
             "/settings" => self.open_settings(),
+            "/trust" => {
+                if !self.open_trust(actions) {
+                    return false;
+                }
+            }
             "/probe" => {
                 self.settings = None;
                 self.models.modal = None;

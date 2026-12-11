@@ -6,7 +6,9 @@
 //! the lock, applies its change, removes the grants of chats that no longer
 //! exist, evicts what it must to stay within the limits, and replaces the
 //! file atomically with the next store revision. Reads are cached by the
-//! file's status, so an unchanged file is never parsed twice.
+//! status of the file and of `<state>/trust/`, so an unchanged file is never
+//! parsed twice, and a directory made readable by others, or private again,
+//! is noticed at the next read.
 //!
 //! Grants and records are ordered by revision, and an ephemeral chat's grant
 //! is never written, so revisions must keep rising when the file is moved
@@ -39,7 +41,8 @@ pub const MAX_STORE_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_EXPLICIT_RECORDS: usize = 2048;
 /// Most records that follow a trusted parent folder.
 pub const MAX_DERIVED_RECORDS: usize = 2048;
-/// Most chat grants.
+/// Most chat grants. Past it, the oldest grants that admit nothing are
+/// evicted; trusted grants never are.
 pub const MAX_GRANTS: usize = 512;
 /// Largest approved entry, as compact JSON.
 pub const MAX_ENTRY_BYTES: usize = 640;
@@ -154,7 +157,8 @@ pub struct Grant {
     /// grant, which is never written, the revision it was made at.
     pub revision: u64,
     pub decided_at_ms: u64,
-    /// When it was last set. Eviction removes the least recently used first.
+    /// When it was last set. Eviction removes the oldest untrusted grants
+    /// first.
     pub last_used_ms: u64,
     /// The resources a trusted grant approved.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -254,6 +258,10 @@ pub enum TrustError {
     Unsavable(String),
     #[error("trust store is full; remove decisions with quip trust revoke (see quip trust list)")]
     StoreFull,
+    /// Nothing is saved for what a revocation names: a folder, `a folder
+    /// above` one, or a chat.
+    #[error("no trust decision is saved for {0}")]
+    NoDecision(String),
     #[error("cannot write the trust store: {0}")]
     Io(String),
 }
@@ -268,6 +276,7 @@ impl From<TrustError> for quip_types::ProtocolError {
             | TrustError::NoParent(_)
             | TrustError::OtherChat
             | TrustError::Unsavable(_) => ErrorCode::InvalidRequest,
+            TrustError::NoDecision(_) => ErrorCode::NotFound,
             TrustError::StoreInvalid(_) | TrustError::StoreFull | TrustError::Io(_) => {
                 ErrorCode::Internal
             }
@@ -312,7 +321,8 @@ pub struct TrustStore {
 }
 
 struct Cache {
-    /// The file status the snapshot was read at; `None` re-reads.
+    /// The status of the file and its directory the snapshot was read at;
+    /// `None` re-reads.
     seen: Option<Seen>,
     snapshot: Arc<Snapshot>,
     last_good: Option<Arc<StoreFile>>,
@@ -322,16 +332,46 @@ struct Cache {
     high_water: u64,
 }
 
+/// What a read depends on: `projects.json`, and `<state>/trust/`, whose
+/// owner and mode decide whether the file may be used at all.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Seen {
+struct Seen {
+    directory: Status,
+    file: Status,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Status {
     Missing,
-    File {
+    Present {
         dev: u64,
         ino: u64,
         size: u64,
+        mode: u32,
+        uid: u32,
         mtime_ns: i128,
         ctime_ns: i128,
     },
+}
+
+impl Status {
+    /// The status of `path` itself, not of what a symbolic link leads to;
+    /// `None` when it cannot be read.
+    fn of(path: &Path) -> Option<Self> {
+        match fs::symlink_metadata(path) {
+            Ok(metadata) => Some(Self::Present {
+                dev: metadata.dev(),
+                ino: metadata.ino(),
+                size: metadata.len(),
+                mode: metadata.mode(),
+                uid: metadata.uid(),
+                mtime_ns: nanoseconds(metadata.mtime(), metadata.mtime_nsec()),
+                ctime_ns: nanoseconds(metadata.ctime(), metadata.ctime_nsec()),
+            }),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Some(Self::Missing),
+            Err(_) => None,
+        }
+    }
 }
 
 impl fmt::Debug for TrustStore {
@@ -363,8 +403,9 @@ impl TrustStore {
         self.directory.join(FILE)
     }
 
-    /// The saved decisions. The file's status is read at every call, and the
-    /// file only when its status changed.
+    /// The saved decisions. The status of the file and of its directory is
+    /// read at every call, and the file only when either changed, so a
+    /// change of the directory's mode applies without a restart.
     pub fn snapshot(&self) -> Arc<Snapshot> {
         let seen = self.stat();
         let mut cache = self.lock_cache();
@@ -409,9 +450,10 @@ impl TrustStore {
     /// the next revision, unless nothing changed. Grants of chats that
     /// `chats` reports missing, or whose folder changed, are removed in the
     /// same write. Before the write would pass a limit it evicts, in order,
-    /// trusted grants of archived chats, trusted grants of live chats and
-    /// derived records, never what `change` wrote; when that is not enough
-    /// the write is refused.
+    /// the untrusted grants that keep off nothing a trusted decision for
+    /// their folder approved (see `grant_victims` for the `"always"` policy)
+    /// and derived records, each oldest first, never what `change` wrote;
+    /// when that is not enough the write is refused.
     pub fn update<T>(
         &self,
         chats: &dyn Fn(SessionId) -> ChatPresence,
@@ -453,7 +495,7 @@ impl TrustStore {
             return Ok(value);
         }
         file.revision = revision;
-        let bytes = fit(&mut file, &presence, &kept, MAX_STORE_BYTES)?;
+        let bytes = fit(&mut file, &kept, MAX_STORE_BYTES)?;
         // A file the readers would refuse is never written.
         validate(&file).map_err(TrustError::Unsavable)?;
         directory.write(FILE, &bytes, || Ok(())).map_err(io_error)?;
@@ -495,17 +537,10 @@ impl TrustStore {
     }
 
     fn stat(&self) -> Option<Seen> {
-        match fs::symlink_metadata(self.path()) {
-            Ok(metadata) => Some(Seen::File {
-                dev: metadata.dev(),
-                ino: metadata.ino(),
-                size: metadata.len(),
-                mtime_ns: nanoseconds(metadata.mtime(), metadata.mtime_nsec()),
-                ctime_ns: nanoseconds(metadata.ctime(), metadata.ctime_nsec()),
-            }),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Some(Seen::Missing),
-            Err(_) => None,
-        }
+        Some(Seen {
+            directory: Status::of(&self.directory)?,
+            file: Status::of(&self.path())?,
+        })
     }
 
     fn read(&self) -> Result<StoreFile, String> {
@@ -722,6 +757,26 @@ impl StoreFile {
             .filter_map(|ancestor| self.records.get(ancestor.to_str()?))
             .any(|record| record.is_explicit() && !record.trusted)
     }
+
+    /// Whether `grant`, an untrusted grant, keeps off in its chat what a
+    /// trusted decision saved for its own folder approves: that decision
+    /// applies and was made before the grant, which therefore governs (the
+    /// resolution's `supersedes`). A baseline carries the decision of the
+    /// folder it follows.
+    fn holds_off_trusted_folder(&self, grant: &Grant) -> bool {
+        let Some(record) = self.records.get(&grant.root) else {
+            return false;
+        };
+        if !record.trusted || !self.applies(&grant.root, record) {
+            return false;
+        }
+        let decided = if record.is_baseline() {
+            self.decision_revision(&grant.root, record)
+        } else {
+            record.revision
+        };
+        decided <= grant.revision
+    }
 }
 
 /// Removes grants that `stale` finds, except those this write set.
@@ -752,7 +807,6 @@ fn stale(grant: &Grant, presence: &ChatPresence) -> bool {
 /// returns its bytes.
 fn fit(
     file: &mut StoreFile,
-    presence: &BTreeMap<SessionId, ChatPresence>,
     kept: &BTreeSet<Key>,
     max_bytes: usize,
 ) -> Result<Vec<u8>, TrustError> {
@@ -767,7 +821,7 @@ fn fit(
         file.records.remove(&victim);
     }
     while file.sessions.len() > MAX_GRANTS {
-        let victim = grant_victims(file, presence, kept)
+        let victim = grant_victims(file, kept)
             .next()
             .ok_or(TrustError::StoreFull)?;
         file.sessions.remove(&victim);
@@ -779,7 +833,7 @@ fn fit(
         }
         // Free at least the excess, item by item, then measure again.
         let mut excess = bytes.len() - max_bytes;
-        let grants: Vec<SessionId> = grant_victims(file, presence, kept).collect();
+        let grants: Vec<SessionId> = grant_victims(file, kept).collect();
         let records: Vec<String> = derived_victims(file, kept).collect();
         let mut freed_any = false;
         for victim in grants
@@ -827,29 +881,26 @@ fn derived_victims<'a>(
     victims.into_iter().map(|(_, path)| path.clone())
 }
 
-/// Grants that may be evicted, in order: trusted grants of archived chats,
-/// then trusted grants of live chats, each least recently used first. An
-/// untrusted grant is never evicted, archived or not: the record or folder
-/// decision under it could admit what it disables, and unarchiving the chat
-/// would start those resources.
+/// Grants that may be evicted, oldest first: untrusted grants ("Do not
+/// trust (this session only)" and `--no-approve`), which admit nothing.
+/// Losing one returns its chat to the decision below it, usually none,
+/// which starts nothing the grant kept off unless `default_project_trust`
+/// is `"always"`: that policy then admits the chat's pending resources. The
+/// store does not read the policy, so it evicts such a grant under every
+/// policy. The exception is a grant made after a trusted decision saved for
+/// its own folder, which it keeps off in that chat: removing it would start
+/// what that decision approved, so it stays. A trusted grant is never
+/// evicted, since its chat would lose resources it runs.
 fn grant_victims<'a>(
     file: &'a StoreFile,
-    presence: &'a BTreeMap<SessionId, ChatPresence>,
     kept: &'a BTreeSet<Key>,
 ) -> impl Iterator<Item = SessionId> + use<'a> {
-    let mut victims: Vec<(u8, u64, u64, SessionId)> = file
+    let mut victims: Vec<(u64, u64, SessionId)> = file
         .sessions
         .iter()
         .filter(|(id, _)| !kept.contains(&Key::Grant(**id)))
-        .filter(|(_, grant)| grant.trusted)
-        .map(|(id, grant)| {
-            let archived = matches!(
-                presence.get(id),
-                Some(ChatPresence::Present { archived: true, .. })
-            );
-            let class = if archived { 0 } else { 1 };
-            (class, grant.last_used_ms, grant.revision, *id)
-        })
+        .filter(|(_, grant)| !grant.trusted && !file.holds_off_trusted_folder(grant))
+        .map(|(id, grant)| (grant.last_used_ms, grant.revision, *id))
         .collect();
     victims.sort();
     victims.into_iter().map(|(.., id)| id)

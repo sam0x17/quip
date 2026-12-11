@@ -878,56 +878,121 @@ async fn a_journal_only_daemon_lists_no_mcp_servers_and_says_why() {
     daemon.stop().await;
 }
 
-/// Until the daemon evaluates project trust, it refuses both trust requests,
-/// for a known chat or not, writes nothing and keeps serving the connection.
+/// Checks that `result` is the daemon's refusal with `code` and `text`.
+fn refused_with(result: Result<ServerResult, RuntimeError>, code: ErrorCode, text: &str) {
+    assert!(
+        matches!(
+            &result,
+            Err(RuntimeError::Remote(ProtocolError { code: actual, message, .. }))
+                if *actual == code && message == text
+        ),
+        "{result:?}"
+    );
+}
+
 #[tokio::test]
-async fn project_trust_requests_are_refused_until_the_daemon_evaluates_trust() {
+async fn a_journal_only_daemon_serves_project_trust_and_saves_choices() {
     let fixture = Fixture::new();
     let (daemon, mut client) = fixture.start().await;
     let chat = session(&execute(&mut client, &fixture.create(None)).await);
+    let child = session(
+        &execute(
+            &mut client,
+            &CommandRequest::new(Command::CreateSession {
+                id: SessionId::new(),
+                branch_id: BranchId::new(),
+                parent_id: Some(chat.id),
+                cwd: chat.cwd.clone(),
+                name: "child".into(),
+                environment: None,
+            }),
+        )
+        .await,
+    );
     let before = last_event(&mut client).await;
-    let choice = |session_id, choice| {
+    let read = |session_id| ClientAction::GetProjectTrust { session_id };
+    let choose = |view: &ProjectTrustView, choice| {
         ClientAction::SetProjectTrust(Box::new(ProjectTrustUpdate {
-            session_id,
+            session_id: view.session_id,
             choice,
-            root: chat.cwd.clone(),
-            expected_manifest_digest: format!("sha256:{}", "0".repeat(64)),
+            root: view.root.clone(),
+            expected_manifest_digest: view.manifest_digest.clone(),
         }))
     };
+    let view = |result| match result {
+        ServerResult::ProjectTrust(view) => *view,
+        other => panic!("expected project trust, got {other:?}"),
+    };
+
+    // Reading a chat's trust writes nothing.
+    let first = view(ask(&mut client, read(chat.id)).await);
+    let root = fs::canonicalize(fixture.directory.path()).unwrap();
+    assert_eq!(first.root, root.to_str().unwrap());
+    assert!(first.resources.is_empty());
+    assert_eq!(first.prompt, None);
+    assert_eq!(first.saved, None);
+    assert!(!fixture.paths.state.join("trust").exists());
+
+    // A choice for a folder other than the chat's is stale; a current one
+    // is saved.
+    let mut elsewhere = first.clone();
+    elsewhere.root = "/".into();
+    refused_with(
+        bounded(client.request(choose(&elsewhere, ProjectTrustChoice::Trust))).await,
+        ErrorCode::Conflict,
+        "project resources changed; review them again",
+    );
+    assert!(!fixture.paths.state.join("trust/projects.json").exists());
+    let saved = |view: &ProjectTrustView| {
+        view.saved
+            .as_ref()
+            .is_some_and(|saved| saved.trusted && saved.path == view.root)
+    };
+    let trusted = view(ask(&mut client, choose(&first, ProjectTrustChoice::Trust)).await);
+    assert!(saved(&trusted));
+    assert!(fixture.paths.state.join("trust/projects.json").exists());
+
+    // A child agent's chat follows its root chat and cannot choose.
+    let follows = view(ask(&mut client, read(child.id)).await);
+    assert_eq!(follows.child_of, Some(chat.id));
+    assert!(saved(&follows));
+    refused_with(
+        bounded(client.request(choose(&follows, ProjectTrustChoice::Untrust))).await,
+        ErrorCode::InvalidRequest,
+        "Child agents use the root chat's project trust.",
+    );
+
+    // Unknown chats are not found.
+    let unknown = SessionId::new();
     for action in [
-        ClientAction::GetProjectTrust {
-            session_id: chat.id,
-        },
-        choice(chat.id, ProjectTrustChoice::Trust),
-        choice(chat.id, ProjectTrustChoice::Untrust),
-        ClientAction::GetProjectTrust {
-            session_id: SessionId::new(),
-        },
+        read(unknown),
+        choose(
+            &ProjectTrustView {
+                session_id: unknown,
+                ..first.clone()
+            },
+            ProjectTrustChoice::Untrust,
+        ),
     ] {
         let error = bounded(client.request(action)).await.unwrap_err();
         assert!(
             matches!(
                 &error,
                 RuntimeError::Remote(ProtocolError {
-                    code: ErrorCode::InvalidRequest,
-                    message, .. }) if message == "project trust is not available in this daemon yet"
+                    code: ErrorCode::NotFound,
+                    ..
+                })
             ),
             "{error:?}"
         );
     }
-    let ServerResult::BoundSession { session, .. } = ask(
-        &mut client,
-        ClientAction::BindSession {
-            session_id: chat.id,
-        },
-    )
-    .await
-    else {
-        panic!("expected the bound chat");
-    };
-    assert_eq!(session.id, chat.id);
+    // Trust is not journaled.
     assert_eq!(last_event(&mut client).await, before);
-    assert!(!fixture.paths.state.join("trust").exists());
+
+    drop(client);
+    daemon.stop().await;
+    let (daemon, mut client) = fixture.start().await;
+    assert!(saved(&view(ask(&mut client, read(chat.id)).await)));
     drop(client);
     daemon.stop().await;
 }

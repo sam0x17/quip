@@ -440,6 +440,10 @@ async fn serve_inner(
         let (lifecycle_sender, mut lifecycle_controls) = mpsc::channel::<LifecycleControl>(16);
         let (engine_sender, mut engine_controls) = mpsc::channel::<EngineControl>(16);
         let admission = lifecycle.admission.clone();
+        // Stale project trust grants go before the socket accepts anyone, so
+        // the serve loop starts as soon as it does.
+        let resources = crate::resources::SessionResources::new(&paths, turns);
+        resources.trust().collect_garbage(&journal).await;
         let listener = UnixListener::bind(&socket_path)?;
         std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600))?;
         let meta = std::fs::symlink_metadata(&socket_path)?;
@@ -450,7 +454,6 @@ async fn serve_inner(
         };
         if let Some(on_ready) = options.on_ready.take() { on_ready(&lifecycle.status().identity)?; }
         let ephemeral_chats = EphemeralChats::default();
-        let resources = crate::resources::SessionResources::new(&paths, turns);
         let mut clients = JoinSet::new();
         let mut tool_reap = tokio::time::interval(Duration::from_secs(1));
         tool_reap.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -918,6 +921,7 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
             .map(|chat| &chat.previews)
             .or(durable_previews.as_ref());
         let mut written = None;
+        let creates_chat = crate::trust::creates_chat(&request.action, bound.is_some());
         let mut activity = if matches!(
             &request.action,
             ClientAction::OpenEphemeral { .. }
@@ -978,6 +982,7 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
         {
             match ephemeral_chats.open(*request, environment, &durable).await {
                 Ok((chat, receipt)) => {
+                    resources.trust().begin_opened(&chat, &receipt, &durable);
                     bound = Some(chat);
                     Ok(receipt)
                 }
@@ -1070,11 +1075,16 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                 session_id,
             )
             .await?
-        } else if matches!(
-            request.action,
-            ClientAction::GetProjectTrust { .. } | ClientAction::SetProjectTrust(_)
-        ) {
-            Err(crate::trust::not_available())
+        } else if let ClientAction::GetProjectTrust { session_id } = request.action {
+            resources
+                .trust()
+                .view(journal, bound.as_ref(), session_id)
+                .await
+        } else if let ClientAction::SetProjectTrust(update) = request.action {
+            resources
+                .trust()
+                .choose(&durable, journal, bound.as_ref(), *update)
+                .await
         } else if matches!(request.action, ClientAction::GetDisplayProfile) {
             Ok(ServerResult::DisplayProfile(
                 crate::execution::DaemonDisplay::answer(display_profile.as_ref()).await,
@@ -1398,6 +1408,9 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                 }
             }
         };
+        if creates_chat {
+            resources.trust().begin_created(&result, &durable);
+        }
         let result = match (result, &settings_hold) {
             (Ok(ServerResult::Goal(Some(mut view))), Some(hold)) => {
                 goals::add_settings_reason(&mut view, hold);

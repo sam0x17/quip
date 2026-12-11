@@ -225,22 +225,27 @@ as six bytes, so a result within the output limit can still exceed a frame;
 
 With `native`, `native::extension::ExtensionSession` hosts one process.
 `start` spawns it in its own process group with a cleared environment plus the
-supplied variables and negotiates the session. Calls have the configured
-deadline. A call that times out, loses its process, or receives a malformed,
-mismatched, or undeclared reply stops and reaps the process group and returns
-an error for which `effect_uncertain` is true. A call cancelled while its
-request is still being written is not dispatched, but the process is stopped
-too, because part of the frame may already be in the pipe. The next request
-starts a new process. Startup has a 10-second deadline, a cancelled call gets 2 seconds to
-answer, and shutdown waits 1 second before stopping the group. Dropping a
-running session blocks while it reaps; async owners call `shutdown` or move
-`detach_process` to a blocking thread. Extension standard error is discarded. An
-`ExtensionLaunch` can list [launch check](#launch-checks) files in `verify`:
-the executable by the same path as `executable`, then arguments joined to
-`cwd`. `ExtensionSession::new` refuses any other list. Each start, including the replacement for a process
+supplied variables and negotiates the session. `call_tool` and `run_command`
+take a `dispatch` check, which they run before starting a process and again
+just before writing the request, and refuse with
+`ExtensionHostError::Disabled` when it returns false, so a process started
+again for a request never receives it once the caller's access is withdrawn.
+Calls have the configured deadline. A call that times out, loses its process,
+or receives a malformed, mismatched, or undeclared reply stops and reaps the
+process group and returns an error for which `effect_uncertain` is true. A
+call cancelled while its request is still being written is not dispatched, but
+the process is stopped too, because part of the frame may already be in the
+pipe. The next request starts a new process. Startup has a 10-second deadline,
+a cancelled call gets 2 seconds to answer, and shutdown waits 1 second before
+stopping the group. Dropping a running session blocks while it reaps; async
+owners call `shutdown` or move `detach_process` to a blocking thread.
+Extension standard error is discarded. An `ExtensionLaunch` can list
+[launch check](#launch-checks) files in `verify`: the executable by the same
+path as `executable`, then arguments joined to `cwd`. `ExtensionSession::new`
+refuses any other list. Each start, including the replacement for a process
 that exited, checks them first on a blocking thread and fails with
-`ExtensionHostError::LaunchCheck`, starting nothing, when one differs; an empty
-list skips the check.
+`ExtensionHostError::LaunchCheck`, starting nothing, when one differs; an
+empty list skips the check.
 
 The extension process is not a sandbox. It runs with the user's permissions,
 so only configure executables you trust.

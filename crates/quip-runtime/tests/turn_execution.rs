@@ -56,6 +56,8 @@ mod permission_goals;
 mod permission_notes;
 #[path = "turn_execution/permissions_live.rs"]
 mod permissions_live;
+#[path = "turn_execution/project_trust.rs"]
+mod project_trust;
 #[path = "turn_execution/provider_checks.rs"]
 mod provider_checks;
 #[path = "turn_execution/quip_paths.rs"]

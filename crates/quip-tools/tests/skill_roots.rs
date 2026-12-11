@@ -204,6 +204,118 @@ fn user_roots_come_before_codex_and_claude_and_project_roots_come_last() {
     );
 }
 
+/// Each skill's name and source kind.
+fn listed(catalog: &SkillCatalog) -> Vec<(&str, &'static str)> {
+    catalog
+        .skills
+        .iter()
+        .map(|skill| (skill.name.as_str(), kind(&skill.source)))
+        .collect()
+}
+
+/// Each collision's skipped copy and the copy that kept the name.
+fn collisions(catalog: &SkillCatalog) -> Vec<(PathBuf, PathBuf)> {
+    catalog
+        .diagnostics
+        .iter()
+        .map(|diagnostic| {
+            let collision = diagnostic.collision.as_ref().unwrap_or_else(|| {
+                panic!("expected only collisions, got {:?}", catalog.diagnostics)
+            });
+            (diagnostic.path.clone(), collision.winner.clone())
+        })
+        .collect()
+}
+
+#[test]
+fn a_trusted_folders_project_roots_come_before_every_other_root() {
+    let roots = Roots::new();
+    let additional = roots.base.join("additional");
+    let builtin = roots.base.join("builtin");
+    roots.skill(additional.join("extra/SKILL.md"), "extra");
+    let extra_far = roots.skill(additional.join("far/SKILL.md"), "far");
+    let user_edit = roots.skill(roots.home.join(".agents/skills/edit/SKILL.md"), "edit");
+    let codex_review = roots.skill(roots.home.join(".codex/skills/review/SKILL.md"), "review");
+    roots.skill(roots.home.join(".claude/skills/claude/SKILL.md"), "claude");
+    let project_review = roots.skill(roots.cwd.join(".quip/skills/review/SKILL.md"), "review");
+    let project_edit = roots.skill(roots.cwd.join(".agents/skills/edit/SKILL.md"), "edit");
+    let project_far = roots.skill(roots.repo.join(".agents/skills/far/SKILL.md"), "far");
+    roots.skill(builtin.join("shipped/SKILL.md"), "shipped");
+    roots.skill(builtin.join("edit/SKILL.md"), "edit");
+    let settings = SkillSettings {
+        additional_dirs: vec![additional],
+        ..SkillSettings::default()
+    };
+    let catalog = |paths: SkillPaths, settings: &SkillSettings| {
+        discover(
+            &paths.with_builtin(&builtin),
+            settings,
+            &DiscoveryLimits::default(),
+        )
+        .unwrap()
+    };
+
+    // Until the folder is trusted its project skills come after the user's,
+    // and each copy a project holds of a name taken earlier is skipped.
+    let untrusted = catalog(roots.paths(), &settings);
+    assert_eq!(
+        listed(&untrusted),
+        [
+            ("extra", "additional"),
+            ("far", "additional"),
+            ("edit", "user"),
+            ("review", "codex"),
+            ("claude", "claude"),
+            ("shipped", "builtin"),
+        ]
+    );
+    assert_eq!(
+        collisions(&untrusted),
+        [
+            (project_review.clone(), codex_review.clone()),
+            (project_edit.clone(), user_edit.clone()),
+            (project_far.clone(), extra_far.clone()),
+        ]
+    );
+
+    // A trusted folder's project roots come first, in their own order, and
+    // every other root keeps its place behind them. A built-in skill of a
+    // project skill's name is still replaced without a warning.
+    let trusted = catalog(roots.paths().with_project_first(true), &settings);
+    assert_eq!(
+        listed(&trusted),
+        [
+            ("review", "project"),
+            ("edit", "project"),
+            ("far", "project"),
+            ("extra", "additional"),
+            ("claude", "claude"),
+            ("shipped", "builtin"),
+        ]
+    );
+    assert_eq!(
+        collisions(&trusted),
+        [
+            (extra_far, project_far),
+            (user_edit, project_edit),
+            (codex_review, project_review),
+        ]
+    );
+
+    // With the project roots off the order is the same either way.
+    let no_project = SkillSettings {
+        project: false,
+        ..settings.clone()
+    };
+    assert_eq!(
+        names(&catalog(
+            roots.paths().with_project_first(true),
+            &no_project
+        )),
+        names(&catalog(roots.paths(), &no_project)),
+    );
+}
+
 #[test]
 fn the_ancestor_walk_stops_at_the_git_root_and_otherwise_reaches_the_filesystem_root() {
     let roots = Roots::new();
@@ -641,6 +753,342 @@ fn project_roots_stop_at_a_quarter_of_the_limits_and_leave_global_skills_loaded(
             < 10
     );
     assert_eq!(catalog.diagnostics.last().unwrap().message, PROJECT_LIMIT);
+}
+
+#[test]
+fn a_trusted_folders_project_roots_keep_to_their_quarter_of_the_limits() {
+    let roots = Roots::new();
+    for index in 0..3 {
+        roots.skill(
+            roots
+                .home
+                .join(format!(".codex/skills/global-{index}/SKILL.md")),
+            &format!("global-{index}"),
+        );
+    }
+    let project = roots.cwd.join(".agents/skills");
+    for index in 0..300 {
+        roots.skill(
+            project.join(format!("skill-{index:03}/SKILL.md")),
+            &format!("project-{index:03}"),
+        );
+    }
+    let paths = roots.paths().with_project_first(true);
+    let catalog = discover(
+        &paths,
+        &SkillSettings::default(),
+        &DiscoveryLimits::default(),
+    )
+    .unwrap();
+    // The project skills come first, stop at their quarter, and the global
+    // skills searched after them still load.
+    let names = names(&catalog);
+    assert_eq!(names.len(), 131);
+    assert_eq!(names[0], "project-000");
+    assert_eq!(names[127], "project-127");
+    assert_eq!(names[128..], ["global-0", "global-1", "global-2"]);
+    assert_eq!(catalog.diagnostics.len(), 1);
+    assert_eq!(
+        catalog.diagnostics[0].path,
+        project.join("skill-128/SKILL.md")
+    );
+    assert_eq!(catalog.diagnostics[0].message, PROJECT_LIMIT);
+
+    // A project tree of more directories than its quarter stops only the
+    // project roots there too.
+    let limits = DiscoveryLimits {
+        max_directories: 40,
+        ..DiscoveryLimits::default()
+    };
+    let catalog = discover(&paths, &SkillSettings::default(), &limits).unwrap();
+    assert_eq!(
+        catalog
+            .skills
+            .iter()
+            .filter(|skill| skill.source == SkillSource::Codex)
+            .count(),
+        3
+    );
+    assert!(matches!(
+        catalog.skills[0].source,
+        SkillSource::Project { .. }
+    ));
+    assert_eq!(catalog.diagnostics.last().unwrap().message, PROJECT_LIMIT);
+}
+
+/// The limits a turn discovers with: the model's skill index takes at most
+/// 64 KiB.
+fn turn_limits() -> DiscoveryLimits {
+    DiscoveryLimits {
+        max_index_bytes: 64 * 1024,
+        ..DiscoveryLimits::default()
+    }
+}
+
+/// Each diagnostic's path and message.
+fn warnings(catalog: &SkillCatalog) -> Vec<(PathBuf, &str)> {
+    catalog
+        .diagnostics
+        .iter()
+        .map(|diagnostic| (diagnostic.path.clone(), diagnostic.message.as_str()))
+        .collect()
+}
+
+#[test]
+fn a_project_skill_too_large_for_the_index_stops_only_the_project_roots() {
+    let roots = Roots::new();
+    let builtin = roots.base.join("builtin");
+    roots.skill(roots.home.join(".agents/skills/edit/SKILL.md"), "edit");
+    roots.skill(roots.home.join(".codex/skills/review/SKILL.md"), "review");
+    roots.skill(builtin.join("shipped/SKILL.md"), "shipped");
+    let big = roots.cwd.join(".agents/skills/big/SKILL.md");
+    write(
+        &big,
+        &format!(
+            "---\nname: big\ndescription: {}\n---\n# big\n",
+            "x".repeat(70 * 1024)
+        ),
+    );
+    roots.skill(roots.cwd.join(".agents/skills/later/SKILL.md"), "later");
+    let paths = roots.paths().with_builtin(&builtin);
+    let global = [
+        ("edit", "user"),
+        ("review", "codex"),
+        ("shipped", "builtin"),
+    ];
+
+    // An unreviewed project's skill that the index has no room for stops
+    // the project roots, and the built-in skills after them still load.
+    let untrusted = discover(&paths, &SkillSettings::default(), &turn_limits()).unwrap();
+    assert_eq!(listed(&untrusted), global);
+    assert_eq!(
+        warnings(&untrusted),
+        [(big.clone(), "skill metadata index byte limit reached")]
+    );
+
+    // A trusted folder's project skills may take a quarter of the index, so
+    // the skill finds no room in that quarter, and every root after them
+    // still loads.
+    let trusted = discover(
+        &paths.with_project_first(true),
+        &SkillSettings::default(),
+        &turn_limits(),
+    )
+    .unwrap();
+    assert_eq!(listed(&trusted), global);
+    assert_eq!(warnings(&trusted), [(big, PROJECT_LIMIT)]);
+}
+
+#[test]
+fn a_trusted_folders_project_skills_take_at_most_a_quarter_of_the_index() {
+    let roots = Roots::new();
+    let builtin = roots.base.join("builtin");
+    roots.skill(roots.home.join(".codex/skills/review/SKILL.md"), "review");
+    roots.skill(builtin.join("shipped/SKILL.md"), "shipped");
+    let project = roots.cwd.join(".agents/skills");
+    let description = "d".repeat(500);
+    for index in 0..128 {
+        write(
+            &project.join(format!("s{index:03}/SKILL.md")),
+            &format!("---\nname: p{index:03}\ndescription: {description}\n---\n"),
+        );
+    }
+    let catalog = discover(
+        &roots
+            .paths()
+            .with_builtin(&builtin)
+            .with_project_first(true),
+        &SkillSettings::default(),
+        &turn_limits(),
+    )
+    .unwrap();
+    let loaded = catalog
+        .skills
+        .iter()
+        .take_while(|skill| matches!(skill.source, SkillSource::Project { .. }))
+        .count();
+    assert!(loaded > 1, "{loaded} project skills loaded");
+    // Every project skill's entry has the same size here.
+    let entry = serde_json::to_vec(&catalog.skills[0]).unwrap().len();
+    // Each entry and the comma before every entry but the first.
+    let index_bytes = loaded * (entry + 1) - 1;
+    assert!(index_bytes <= 16 * 1024, "{index_bytes} index bytes");
+    // The next project skill would not have fitted in the quarter.
+    assert!(
+        index_bytes + 1 + entry > 16 * 1024,
+        "{index_bytes} index bytes"
+    );
+    assert_eq!(
+        listed(&catalog)[loaded..],
+        [("review", "codex"), ("shipped", "builtin")]
+    );
+    assert_eq!(
+        warnings(&catalog),
+        [(
+            project.join(format!("s{loaded:03}/SKILL.md")),
+            PROJECT_LIMIT
+        )]
+    );
+}
+
+#[test]
+fn other_skills_filling_the_index_never_crowd_out_the_built_in_skills() {
+    let roots = Roots::new();
+    let builtin = roots.base.join("builtin");
+    roots.skill(roots.home.join(".codex/skills/review/SKILL.md"), "review");
+    // Larger than a project skill's entry, so the room a project skill
+    // leaves short of the limit cannot hold it.
+    write(
+        &builtin.join("shipped/SKILL.md"),
+        &format!(
+            "---\nname: shipped\ndescription: {}\n---\n",
+            "b".repeat(1000)
+        ),
+    );
+    let project = roots.cwd.join(".agents/skills");
+    let description = "d".repeat(500);
+    for index in 0..200 {
+        write(
+            &project.join(format!("s{index:03}/SKILL.md")),
+            &format!("---\nname: p{index:03}\ndescription: {description}\n---\n"),
+        );
+    }
+    let index_bytes = |catalog: &SkillCatalog| serde_json::to_vec(&catalog.skills).unwrap().len();
+    let paths = roots.paths().with_builtin(&builtin);
+
+    // An unreviewed folder's project skills, about twice what the index
+    // holds, take what is left of it after the global skills, short of the
+    // built-in skill's entry, which still loads.
+    let untrusted = discover(&paths, &SkillSettings::default(), &turn_limits()).unwrap();
+    let listed_untrusted = listed(&untrusted);
+    assert_eq!(listed_untrusted[0], ("review", "codex"));
+    assert_eq!(listed_untrusted.last(), Some(&("shipped", "builtin")));
+    let loaded = listed_untrusted.len() - 2;
+    assert!(
+        (50..200).contains(&loaded),
+        "{loaded} project skills loaded"
+    );
+    assert!(index_bytes(&untrusted) <= 64 * 1024);
+    assert_eq!(
+        warnings(&untrusted),
+        [(
+            project.join(format!("s{loaded:03}/SKILL.md")),
+            "skill metadata index byte limit reached"
+        )]
+    );
+
+    // Extra paths searched first that fill the index do not either.
+    let settings = SkillSettings {
+        additional_dirs: vec![project.clone()],
+        project: false,
+        ..SkillSettings::default()
+    };
+    let extra = discover(&paths, &settings, &turn_limits()).unwrap();
+    let listed_extra = listed(&extra);
+    assert_eq!(listed_extra.last(), Some(&("shipped", "builtin")));
+    assert!(!listed_extra.contains(&("review", "codex")));
+    assert!(index_bytes(&extra) <= 64 * 1024);
+
+    // Nor do they take the built-in skills' place in the skill count.
+    let limits = DiscoveryLimits {
+        max_skills: 10,
+        ..turn_limits()
+    };
+    let counted = discover(&paths, &settings, &limits).unwrap();
+    let listed_counted = listed(&counted);
+    assert_eq!(listed_counted.len(), 10);
+    assert_eq!(listed_counted.last(), Some(&("shipped", "builtin")));
+}
+
+#[test]
+fn a_root_after_a_trusted_folders_project_roots_loads_what_they_left_out() {
+    let roots = Roots::new();
+    let project = roots.cwd.join(".agents/skills");
+    for index in 0..200 {
+        roots.skill(
+            project.join(format!("s{index:03}/SKILL.md")),
+            &format!("p{index:03}"),
+        );
+    }
+    // An extra path that is also a project root loads every skill in it,
+    // whichever comes first.
+    let settings = SkillSettings {
+        additional_dirs: vec![project.clone()],
+        ..SkillSettings::default()
+    };
+    let untrusted = roots.catalog(&settings);
+    assert_eq!(untrusted.skills.len(), 200);
+    assert!(
+        untrusted.diagnostics.is_empty(),
+        "{:?}",
+        untrusted.diagnostics
+    );
+    let trusted = discover(
+        &roots.paths().with_project_first(true),
+        &settings,
+        &DiscoveryLimits::default(),
+    )
+    .unwrap();
+    assert_eq!(names(&trusted), names(&untrusted));
+    assert!(
+        trusted.skills[..128]
+            .iter()
+            .all(|skill| matches!(skill.source, SkillSource::Project { .. }))
+    );
+    assert!(
+        trusted.skills[128..]
+            .iter()
+            .all(|skill| skill.source == SkillSource::Additional)
+    );
+    assert_eq!(
+        warnings(&trusted),
+        [(project.join("s128/SKILL.md"), PROJECT_LIMIT)]
+    );
+}
+
+#[test]
+fn a_global_skill_linked_from_past_a_trusted_folders_quarter_still_loads() {
+    // The first project skill past the quarter is a Codex skill's file, or
+    // its directory, through a symbolic link. The project roots leave it
+    // out, and the Codex root still loads it.
+    for linked_directory in [false, true] {
+        let roots = Roots::new();
+        let project = roots.cwd.join(".agents/skills");
+        for index in 0..128 {
+            roots.skill(
+                project.join(format!("s{index:03}/SKILL.md")),
+                &format!("p{index:03}"),
+            );
+        }
+        let review = roots.skill(
+            roots.home.join(".codex/skills/zz-review/SKILL.md"),
+            "zz-review",
+        );
+        let link = project.join("zz-link/SKILL.md");
+        if linked_directory {
+            symlink(review.parent().unwrap(), link.parent().unwrap()).unwrap();
+        } else {
+            fs::create_dir_all(link.parent().unwrap()).unwrap();
+            symlink(&review, &link).unwrap();
+        }
+        let untrusted = roots.catalog(&SkillSettings::default());
+        assert_eq!(untrusted.skills[0].name, "zz-review");
+        assert_eq!(untrusted.skills.len(), 129);
+        let trusted = discover(
+            &roots.paths().with_project_first(true),
+            &SkillSettings::default(),
+            &DiscoveryLimits::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            trusted.skills.len(),
+            129,
+            "linked directory: {linked_directory}"
+        );
+        assert_eq!(trusted.skills[128].name, "zz-review");
+        assert_eq!(trusted.skills[128].source, SkillSource::Codex);
+        assert_eq!(warnings(&trusted), [(link, PROJECT_LIMIT)]);
+    }
 }
 
 #[test]

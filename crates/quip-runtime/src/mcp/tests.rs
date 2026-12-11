@@ -145,7 +145,7 @@ impl Fixture {
             run_id: RunId::new(),
             epoch: 1,
         };
-        self.servers.turn(session, lease, &environment, false)
+        self.servers.turn(session, lease, &environment, false, None)
     }
 
     fn status(&self, name: &str) -> McpServerStatus {
@@ -644,7 +644,7 @@ impl Fixture {
 
 #[test]
 fn an_unchanged_rediscovery_keeps_the_tools_a_run_received() {
-    let slot = Slot::default();
+    let slot = Slot::<McpServerSettings>::default();
     let lease = RunLease {
         run_id: RunId::new(),
         epoch: 1,
