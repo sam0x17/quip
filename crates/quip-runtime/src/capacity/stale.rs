@@ -659,7 +659,8 @@ mod tests {
               GeForce RTX 4090) and GPU-f3a81c52… (NVIDIA GeForce GTX 1080)"
             ]
         );
-        // The same GPUs in another order are no change.
+        // The same GPUs in another order are no change: only the memory
+        // fact added beside them is.
         let receipt = CapacityReceipt::new(
             linux_profile(&both, REVISION, "Q3_K_M"),
             184_320,
@@ -667,7 +668,8 @@ mod tests {
             "probe",
         );
         let report = report_for(&receipt, both.clone());
-        let mut reordered = both.clone();
+        let mut reordered = gpu_facts(&[(RTX_4090, F3A), (RTX_4090, E97)]);
+        assert_ne!(reordered, both);
         reordered.push(HostFact::new("memory_gib", "63"));
         let target = target_on(&reordered, REVISION, GpuFacts::default());
         assert_eq!(

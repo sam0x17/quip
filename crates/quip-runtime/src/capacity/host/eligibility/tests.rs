@@ -1027,6 +1027,36 @@ fn eligibility_lists_every_gpu_and_keeps_its_one_gpu_check_and_notices() {
     assert_eq!(used(&gpus), [FIRST, SECOND]);
 }
 
+/// A choice none of whose GPUs can run gives one reason per chosen GPU,
+/// in the driver's order, then each chosen GPU the driver does not list:
+/// the engine's refusal and the check's unmet requirement say the same.
+/// Every GPU, or no listed GPU, gives no such reason.
+#[test]
+fn an_unusable_choice_names_each_chosen_gpu_and_why() {
+    const GONE: &str = "GPU-0b3c56a1-0000-4000-8000-000000000000";
+    let (devices, details) = mixed_host();
+    let choice = GpuChoice::listed([THIRD.to_owned(), GONE.to_owned()]);
+    let selection = LLAMA_GPU.select_all(&devices, Some(&details), ALLOWED, &choice);
+    const TEXT: &str = "none of the GPUs in capacity.gpus can run managed llama.cpp: GPU 2 \
+                        (GPU-00000003…): MIG enabled; GPU-0b3c56a1… is not listed by the NVIDIA \
+                        driver";
+    assert_eq!(selection.unusable_choice(&choice).as_deref(), Some(TEXT));
+    let inventory = FakeGpus {
+        devices,
+        details: Some(details),
+        ..FakeGpus::default()
+    };
+    let eligibility = Eligibility::llama(&qualification_host(), &inventory, ALLOWED, &choice);
+    assert_eq!(
+        eligibility.unmet,
+        [Requirement::ChosenGpus(TEXT.to_owned())]
+    );
+    assert_eq!(eligibility.unmet[0].line(), format!("NVIDIA GPU: {TEXT}"));
+    assert_eq!(selection.unusable_choice(&GpuChoice::All), None);
+    let none = LLAMA_GPU.select_all(&[], None, ALLOWED, &choice);
+    assert_eq!(none.unusable_choice(&choice), None);
+}
+
 fn gpus_with_details(devices: Vec<GpuDevice>) -> FakeGpus {
     let details = devices
         .iter()
