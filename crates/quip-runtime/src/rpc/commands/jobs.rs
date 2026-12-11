@@ -19,9 +19,9 @@
 //! records, taken exactly from the running output's byte offsets. Output
 //! that fell between two polls is skipped, and the next record says
 //! `"gap": true`. When the command ends, the records finish its output:
-//! from the final output, or from the full captured output when the final
-//! one is shortened, or with a last `gap` record when neither can continue
-//! them exactly.
+//! from the final output up to the notes Quip adds about how the command
+//! ended, or from the full captured output when the final one is shortened,
+//! or with a last `gap` record when neither can continue them exactly.
 
 use super::{Answer, Data, Outcome, Request, fields};
 use crate::rpc::{
@@ -653,11 +653,22 @@ impl Streamed {
     }
 
     /// What finishes the records of a command that ended. A final output
-    /// that is not shortened is the whole decoded output; a shortened one
-    /// is not, but the full captured output is kept beside it.
+    /// that is not shortened starts with the whole decoded output, which
+    /// the notes about how the command ended follow; a shortened one does
+    /// not, but the full captured output is kept beside it.
     fn finished(&mut self, shell: &UserShellRecord) -> Rest {
         if !shell.truncated {
-            let Delta { text, .. } = delta(&mut self.end, 0, &shell.output);
+            // An older daemon does not say where its notes start.
+            let printed = match shell.printed_bytes {
+                None => Some(shell.output.as_str()),
+                Some(bytes) => usize::try_from(bytes)
+                    .ok()
+                    .and_then(|bytes| shell.output.get(..bytes)),
+            };
+            let Some(printed) = printed else {
+                return Rest::Lost;
+            };
+            let Delta { text, .. } = delta(&mut self.end, 0, printed);
             return Rest::Text((!text.is_empty()).then(|| Update {
                 delta: text.to_owned(),
                 gap: false,
@@ -834,12 +845,14 @@ mod tests {
             truncated: output_offset > 0,
             artifact: None,
             output_offset,
+            printed_bytes: None,
         }
     }
 
     fn finished(output: &str, artifact: Option<u64>) -> UserShellRecord {
         UserShellRecord {
             status: UserShellStatus::Completed { exit_code: 0 },
+            printed_bytes: Some(output.len() as u64),
             truncated: artifact.is_some(),
             artifact: artifact.map(|byte_length| BlobRef {
                 sha256: "0".repeat(64),
@@ -870,6 +883,36 @@ mod tests {
             Rest::Text(text("end\n"))
         });
         assert!(streamed.exact);
+    }
+
+    #[test]
+    fn notes_about_how_a_command_ended_are_not_written_as_its_output() {
+        let note = "Command cancelled; partial external effects may require reconciliation.";
+        let cancelled = |printed_bytes| UserShellRecord {
+            status: UserShellStatus::Cancelled,
+            printed_bytes,
+            ..finished(&format!("started\nmore\n\n{note}"), None)
+        };
+        let mut streamed = Streamed::new();
+        streamed.running(&running("started\n", 0));
+        assert_eq!(
+            streamed.finished(&cancelled(Some(13))),
+            Rest::Text(text("more\n"))
+        );
+        // Everything the command printed was already written.
+        let mut complete = Streamed::new();
+        complete.running(&running("started\nmore\n", 0));
+        assert_eq!(complete.finished(&cancelled(Some(13))), Rest::Text(None));
+        // A length past the output.
+        let mut invalid = Streamed::new();
+        assert_eq!(invalid.finished(&cancelled(Some(500))), Rest::Lost);
+        // An older daemon's notes cannot be told from the output.
+        let mut older = Streamed::new();
+        older.running(&running("started\nmore\n", 0));
+        assert_eq!(
+            older.finished(&cancelled(None)),
+            Rest::Text(text(&format!("\n{note}")))
+        );
     }
 
     #[test]

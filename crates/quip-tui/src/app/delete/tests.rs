@@ -271,6 +271,7 @@ fn delete_refuses_arguments_missing_chats_and_owned_work() {
         truncated: false,
         artifact: None,
         output_offset: 0,
+        printed_bytes: None,
     });
     app.command("/delete", &tx);
     assert_eq!(app.status, SHELL_RUNNING);

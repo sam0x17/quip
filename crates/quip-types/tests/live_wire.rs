@@ -144,6 +144,7 @@ fn shell(output_offset: u64) -> UserShellRecord {
         truncated: output_offset != 0,
         artifact: None,
         output_offset,
+        printed_bytes: None,
     }
 }
 
@@ -162,4 +163,24 @@ fn a_shell_records_output_offset_is_written_only_once_its_tail_drops_bytes() {
     older["truncated"] = json!(true);
     let read: UserShellRecord = serde_json::from_value(older).unwrap();
     assert_eq!((read.output_offset, read.truncated), (0, true));
+}
+
+#[test]
+fn a_finished_shell_record_says_where_its_notes_start_and_older_ones_do_not() {
+    let running = serde_json::to_value(shell(0)).unwrap();
+    assert!(running.get("printed_bytes").is_none(), "{running}");
+    let finished = UserShellRecord {
+        status: UserShellStatus::Cancelled,
+        output: "caf\u{e9}\n\nCommand cancelled.".into(),
+        printed_bytes: Some(6),
+        ..shell(0)
+    };
+    let written = serde_json::to_value(&finished).unwrap();
+    assert_eq!(written["printed_bytes"], 6);
+    assert_eq!(
+        serde_json::from_value::<UserShellRecord>(written).unwrap(),
+        finished
+    );
+    let read: UserShellRecord = serde_json::from_value(running).unwrap();
+    assert_eq!(read.printed_bytes, None);
 }

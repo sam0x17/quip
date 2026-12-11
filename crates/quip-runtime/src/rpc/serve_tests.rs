@@ -357,6 +357,7 @@ fn shell(status: UserShellStatus, output: &str, output_offset: u64) -> UserShell
         truncated: output_offset > 0,
         artifact: None,
         output_offset,
+        printed_bytes: None,
     }
 }
 

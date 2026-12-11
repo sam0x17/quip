@@ -497,14 +497,26 @@ impl Host {
 
     /// The next `count` responses, by `id`.
     async fn responses(&mut self, count: usize) -> std::collections::HashMap<String, Value> {
-        let mut responses = std::collections::HashMap::new();
+        self.responses_and_deltas(count).await.0
+    }
+
+    /// The next `count` responses, by `id`, and the deltas of the
+    /// `bash_execution_update` records written before them.
+    async fn responses_and_deltas(
+        &mut self,
+        count: usize,
+    ) -> (std::collections::HashMap<String, Value>, String) {
+        let (mut responses, mut deltas) = (std::collections::HashMap::new(), String::new());
         while responses.len() < count {
             let record = self.next().await;
             if record["type"] == "response" {
                 responses.insert(record["id"].as_str().unwrap().to_owned(), record);
+            } else if record["type"] == "bash_execution_update" {
+                assert!(record.get("gap").is_none(), "{record}");
+                deltas.push_str(record["delta"].as_str().unwrap());
             }
         }
-        responses
+        (responses, deltas)
     }
 }
 
@@ -549,12 +561,30 @@ async fn rpc_bash_streams_its_output_and_cancel_or_abort_bash_stops_it() {
     host.printed("slow", "started").await;
     host.send(json!({"id": "stop", "type": "cancel", "targetId": "slow"}))
         .await;
-    let answers = host.responses(2).await;
+    let (answers, deltas) = host.responses_and_deltas(2).await;
     assert_eq!(answers["stop"]["data"], json!({"state": "cancelled"}));
     let slow = &answers["slow"];
     assert_eq!(slow["success"], true, "{slow}");
     assert_eq!(slow["data"]["cancelled"], true, "{slow}");
     assert!(slow["data"].get("exitCode").is_none(), "{slow}");
+    // The answer's output ends with the note about the cancel, which no
+    // record writes as if the command had printed it.
+    let output = slow["data"]["output"].as_str().unwrap();
+    assert!(
+        output.starts_with("started\n") && output.contains("Command cancelled"),
+        "{slow}"
+    );
+    assert_eq!(deltas, "", "{slow}");
+
+    // Work left in the background gets a note too.
+    host.send(
+        json!({"id": "left", "type": "bash", "command": "echo left; sleep 100 >/dev/null 2>&1 &"}),
+    )
+    .await;
+    let (streamed, answer) = host.bash("left").await;
+    assert_eq!(streamed, "left\n", "{answer}");
+    let output = answer["data"]["output"].as_str().unwrap();
+    assert!(output.contains("Background work remained"), "{answer}");
 
     host.send(json!({"id": "again", "type": "bash", "command": "echo again; sleep 30"}))
         .await;
