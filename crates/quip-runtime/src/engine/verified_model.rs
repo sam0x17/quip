@@ -369,6 +369,7 @@ impl<'a> ModelDirectory<'a> {
             verified_files: 0,
             bytes_per_second: 0.0,
             eta: None,
+            swarm: None,
         };
         let mut buffer = if verify_contents {
             vec![0; HASH_BUFFER_BYTES]

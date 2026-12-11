@@ -1,0 +1,329 @@
+//! The name map (design 3.10): the worker names the agents a window refers
+//! to before the update that paints it, asks the daemon only about agents
+//! no spawn in the window names, remembers the answers for the chat, and
+//! stays quiet when the daemon cannot answer.
+
+use super::summaries::{
+    Reply, Step, active_run, answer, attached_worker, drain, finished, get_branch, get_session,
+    mailbox, queued_inputs, read_branch, refused, serve, step, summaries,
+};
+use super::*;
+use crate::transcript::AgentNames;
+use serde_json::json;
+
+/// A child chat, its root parent, and a child of its own.
+struct Family {
+    main: Session,
+    chat: Session,
+    branch: Branch,
+    grandchild: SessionId,
+    helper: SessionId,
+    stranger: SessionId,
+}
+
+fn family() -> Family {
+    let (main, _) = session();
+    let (chat, branch) = session();
+    let chat = Session {
+        parent_id: Some(main.id),
+        root_id: main.id,
+        name: "Reviewer".into(),
+        ..chat
+    };
+    Family {
+        main,
+        chat,
+        branch,
+        grandchild: SessionId::new(),
+        helper: SessionId::new(),
+        stranger: SessionId::new(),
+    }
+}
+
+fn node(branch: &Branch, payload: NodePayload) -> ConversationNode {
+    ConversationNode {
+        id: NodeId::new(),
+        parent: None,
+        session_id: branch.session_id,
+        branch_id: branch.id,
+        created_at: 1,
+        payload,
+    }
+}
+
+fn mail(from: SessionId) -> NodePayload {
+    let id = MailId::new();
+    NodePayload::AgentMail {
+        items: vec![AgentInboxItem::new(
+            MailItem {
+                sequence: 1,
+                mail: AgentMail {
+                    id,
+                    from,
+                    to: SessionId::new(),
+                    reply_to: None,
+                    kind: MailKind::Update,
+                    body: "Hello.".into(),
+                    attachments: Vec::new(),
+                },
+            },
+            Some(AgentMailContext::new(id, id, AgentMailOrigin::Agent)),
+        )],
+        framing: None,
+        envelope: None,
+    }
+}
+
+/// A window that reports to the parent, hears from it and from a child
+/// spawned before the window, writes to an agent that is neither, and
+/// spawns a child it names itself.
+fn window(family: &Family) -> Vec<ConversationNode> {
+    let calls = vec![
+        ContentBlock::ToolCall {
+            call_id: "report".into(),
+            name: "agent_send".into(),
+            arguments: json!({ "recipient": family.main.id, "kind": "result", "body": "Done." }),
+        },
+        ContentBlock::ToolCall {
+            call_id: "spawn".into(),
+            name: "agent_spawn".into(),
+            arguments: json!({ "name": "Helper", "objective": "Help." }),
+        },
+        ContentBlock::ToolCall {
+            call_id: "stray".into(),
+            name: "agent_send".into(),
+            arguments: json!({ "recipient": family.stranger, "kind": "update", "body": "Hi." }),
+        },
+    ];
+    let result = |call_id: &str, text: String| {
+        node(
+            &family.branch,
+            NodePayload::Message(Message {
+                tool_call_id: Some(call_id.into()),
+                ..Message::text(Role::Tool, text)
+            }),
+        )
+    };
+    let delivered = || {
+        let id = MailId::new();
+        json!([{ "id": id, "correlation_id": id, "origin": "agent" }, 1]).to_string()
+    };
+    vec![
+        node(
+            &family.branch,
+            NodePayload::Message(Message::text(Role::User, "Go.")),
+        ),
+        node(
+            &family.branch,
+            NodePayload::Message(Message {
+                content: calls,
+                ..Message::text(Role::Assistant, "")
+            }),
+        ),
+        result("report", delivered()),
+        result(
+            "spawn",
+            json!({ "command_id": CommandId::new(), "first_event": 1, "last_event": 2,
+                "result": { "kind": "agent", "data": { "id": family.helper } } })
+            .to_string(),
+        ),
+        result("stray", delivered()),
+        node(&family.branch, mail(family.main.id)),
+        node(&family.branch, mail(family.grandchild)),
+    ]
+}
+
+fn record(id: SessionId, parent: SessionId) -> AgentRecord {
+    AgentRecord {
+        id,
+        parent_id: parent,
+        root_id: parent,
+        branch_id: BranchId::new(),
+        parent_goal: None,
+        depth: 2,
+        objective: "Grep.".into(),
+        model: "model".into(),
+        permissions: AgentPermissions::FULL,
+        workspace: AgentWorkspace::Research,
+        state: AgentState::Running,
+        reason: None,
+        result: None,
+        revision: 1,
+        created_at: 1,
+        updated_at: 1,
+        assignment_event: 0,
+        pause_cause: None,
+    }
+}
+
+/// Expect a lookup of `id`, answered by `reply`.
+fn get_named(id: SessionId, reply: Reply) -> Step {
+    step(move |action| {
+        assert!(
+            matches!(action, ClientAction::GetSession { session_id } if *session_id == id),
+            "{action:?}"
+        );
+        reply
+    })
+}
+
+/// Expect the first page of `parent`'s children, answered by `reply`.
+fn list_children(parent: SessionId, reply: Reply) -> Step {
+    step(move |action| {
+        assert!(
+            matches!(
+                action,
+                ClientAction::ListAgents { parent_id, after: None, limit: 256 } if *parent_id == parent
+            ),
+            "{action:?}"
+        );
+        reply
+    })
+}
+
+fn history_names(updates: &[Update]) -> AgentNames {
+    assert!(
+        !updates
+            .iter()
+            .any(|update| matches!(update, Update::Error { .. })),
+        "name failures are not errors"
+    );
+    let mut histories = updates.iter().filter_map(|update| match update {
+        Update::History { names, .. } => Some(names.clone()),
+        _ => None,
+    });
+    let names = histories.next().expect("a history update");
+    assert!(histories.next().is_none(), "one history update");
+    names
+}
+
+#[tokio::test]
+async fn a_window_carries_the_names_of_the_agents_it_refers_to() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_directory, paths, listener) = fixture();
+        let family = family();
+        let nodes = window(&family);
+        let mut longer = nodes.clone();
+        longer.push(node(&family.branch, mail(family.grandchild)));
+        let grandchild = Session {
+            id: family.grandchild,
+            parent_id: Some(family.chat.id),
+            name: "Grepper".into(),
+            ..family.chat.clone()
+        };
+        let steps = vec![
+            get_session(&family.chat),
+            get_branch(&family.branch, 2),
+            read_branch(&nodes),
+            summaries(&["stray", "spawn", "report"], answer(Vec::new(), &[])),
+            // The parent is the root chat: `main`.
+            get_named(
+                family.main.id,
+                Ok(ServerResult::Session(family.main.clone())),
+            ),
+            list_children(
+                family.chat.id,
+                Ok(ServerResult::Agents(vec![
+                    record(family.helper, family.chat.id),
+                    record(family.grandchild, family.chat.id),
+                ])),
+            ),
+            get_named(family.grandchild, Ok(ServerResult::Session(grandchild))),
+            active_run(None),
+            queued_inputs(),
+            mailbox(),
+            // The next window asks about no agent again.
+            get_session(&family.chat),
+            get_branch(&family.branch, 3),
+            read_branch(&longer),
+            active_run(None),
+            mailbox(),
+        ];
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            serve(&mut stream, steps).await;
+            finished(stream).await;
+        });
+
+        let (mut worker, mut rx) = attached_worker(paths, &family.chat, &family.branch);
+        worker.refresh().await.unwrap();
+        let expected: AgentNames = [
+            (family.main.id, "main".to_owned()),
+            (family.grandchild, "Grepper".to_owned()),
+            (family.helper, "Helper".to_owned()),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(history_names(&drain(&mut rx)), expected);
+        worker.refresh().await.unwrap();
+        assert_eq!(history_names(&drain(&mut rx)), expected);
+        drop(worker);
+        server.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn names_the_daemon_cannot_give_are_quiet_and_asked_for_again() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_directory, paths, listener) = fixture();
+        let family = family();
+        let nodes = window(&family);
+        let mut longer = nodes.clone();
+        longer.push(node(&family.branch, mail(family.grandchild)));
+        let middle = Session {
+            parent_id: Some(SessionId::new()),
+            name: "Planner".into(),
+            ..family.main.clone()
+        };
+        let steps = vec![
+            get_session(&family.chat),
+            get_branch(&family.branch, 2),
+            read_branch(&nodes),
+            summaries(&["stray", "spawn", "report"], answer(Vec::new(), &[])),
+            get_named(family.main.id, refused(ErrorCode::Busy)),
+            list_children(family.chat.id, refused(ErrorCode::Busy)),
+            active_run(None),
+            queued_inputs(),
+            mailbox(),
+            // The next window asks again. A parent that is itself a child
+            // goes by its name, and an agent that is no child goes unnamed.
+            get_session(&family.chat),
+            get_branch(&family.branch, 3),
+            read_branch(&longer),
+            get_named(family.main.id, Ok(ServerResult::Session(middle))),
+            list_children(
+                family.chat.id,
+                Ok(ServerResult::Agents(vec![record(
+                    family.grandchild,
+                    family.chat.id,
+                )])),
+            ),
+            get_named(family.grandchild, refused(ErrorCode::NotFound)),
+            active_run(None),
+            mailbox(),
+        ];
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            serve(&mut stream, steps).await;
+            finished(stream).await;
+        });
+
+        let (mut worker, mut rx) = attached_worker(paths, &family.chat, &family.branch);
+        worker.refresh().await.unwrap();
+        let spawned: AgentNames = [(family.helper, "Helper".to_owned())].into_iter().collect();
+        assert_eq!(history_names(&drain(&mut rx)), spawned);
+        worker.refresh().await.unwrap();
+        let mut expected = spawned;
+        expected.insert(family.main.id, "Planner".into());
+        assert_eq!(history_names(&drain(&mut rx)), expected);
+        assert_eq!(worker.agent_names.known(family.stranger), Some(None));
+        drop(worker);
+        server.await.unwrap();
+    })
+    .await
+    .unwrap();
+}

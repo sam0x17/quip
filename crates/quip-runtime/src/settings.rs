@@ -124,6 +124,11 @@ pub struct Settings {
         skip_serializing_if = "lightpanda_default_timeout"
     )]
     pub lightpanda_idle_timeout_seconds: u64,
+    /// Continue a model download from the Pirate Face BitTorrent swarm when
+    /// Hugging Face is unreachable or refuses it. Each model download reads
+    /// it when it starts.
+    #[serde(default = "enabled_by_default", skip_serializing_if = "is_enabled")]
+    pub pirate_face_fallback: bool,
     #[serde(default, skip_serializing_if = "CapacitySettings::is_default")]
     pub capacity: CapacitySettings,
 }
@@ -152,6 +157,7 @@ impl Default for Settings {
             lightpanda: enabled_by_default(),
             lightpanda_executable: None,
             lightpanda_idle_timeout_seconds: lightpanda_idle_seconds(),
+            pirate_face_fallback: enabled_by_default(),
             capacity: CapacitySettings::default(),
         }
     }

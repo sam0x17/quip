@@ -3,13 +3,12 @@ use super::{
     SettingsResult, SettingsSnapshot, SettingsStamp,
     apply::{SettingsChange, changes},
     digest,
-    filesystem::{Directory, FileKey},
+    filesystem::{Directory, FileKey, Lock},
     valid_digest,
 };
 use quip_types::DaemonIdentity;
 use serde::{Deserialize, Serialize};
 use std::{
-    fs::File,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, PoisonError},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -20,14 +19,6 @@ pub(super) const SETTINGS_FILE: &str = "settings.toml";
 pub(super) const SETTINGS_LOCK: &str = "settings.lock";
 const APPLIED_FILE: &str = "applied-settings.json";
 const APPLIED_LOCK: &str = "applied-settings.lock";
-
-struct SettingsLock(File);
-
-impl Drop for SettingsLock {
-    fn drop(&mut self) {
-        let _ = fs2::FileExt::unlock(&self.0);
-    }
-}
 
 /// A private configuration directory, pinned once it exists. Opening and
 /// reading a store never create files or directories.
@@ -195,19 +186,16 @@ impl SettingsStore {
         }
         self.directory(true)?
             .try_lock(&format!("model-{model}.lock"))
-            .map(SettingsLock)
     }
 
     /// Serialize setup commands while they prepare model and backend assets.
     pub fn lock_setup(&self) -> SettingsResult<impl Drop> {
-        self.directory(true)?
-            .try_lock("setup.lock")
-            .map(SettingsLock)
+        self.directory(true)?.try_lock("setup.lock")
     }
 
     pub(crate) fn lock_activation(&self) -> SettingsResult<SettingsActivation> {
         let directory = self.directory(false)?;
-        let lock = SettingsLock(directory.try_lock(SETTINGS_LOCK)?);
+        let lock = directory.try_lock(SETTINGS_LOCK)?;
         Ok(SettingsActivation {
             directory,
             _lock: lock,
@@ -421,7 +409,7 @@ impl SettingsStore {
 
 pub(crate) struct SettingsActivation {
     directory: Arc<Directory>,
-    _lock: SettingsLock,
+    _lock: Lock,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1116,7 +1104,7 @@ mod setup_tests {
             store.update(&current.stamp, settings).unwrap();
         };
         elsewhere(|settings| {
-            settings.appearance.hide_thinking = true;
+            settings.appearance.hide_thinking = false;
             settings.system_prompt = "Saved elsewhere.".into();
         });
 
@@ -1124,7 +1112,7 @@ mod setup_tests {
         edited.agents.permissions.files = AgentFileAccess::ReadWrite;
         let saved = store.update_live(&opened, &edited).unwrap().settings;
         assert_eq!(saved.agents.permissions.files, AgentFileAccess::ReadWrite);
-        assert!(saved.appearance.hide_thinking);
+        assert!(!saved.appearance.hide_thinking);
         assert_eq!(saved.system_prompt, "Saved elsewhere.");
 
         // `[agents]`, changed elsewhere since the edit began.
@@ -1230,6 +1218,7 @@ mod setup_tests {
 #[cfg(test)]
 mod cache_tests {
     use super::*;
+    use std::fs::File;
 
     fn key(ino: u64, size: u64, mtime: i64) -> FileKey {
         FileKey {

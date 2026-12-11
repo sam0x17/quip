@@ -1,0 +1,24 @@
+
+ ▟▀▀▙  v<version>
+ ▜▄▄▚▖ escape interrupt · ctrl+c/ctrl+d clear/exit · / commands · ! bash · ctrl+
+ Press ctrl+o to show full startup help and loaded resources.
+
+ Quip can explain its own features and look up its docs. Ask it how to use or ex
+ tend Quip.
+
+
+ Starting the survey.
+
+ ⏺ Sent main an update: Started: reading notes.txt now.
+ Read notes.txt
+
+ The fixture value is 42.
+
+
+
+
+────────────────────────────────────────────────────────────────────────────────
+
+────────────────────────────────────────────────────────────────────────────────
+/work/fixture/project (main) • Surveyor • agent complete
+↑6.1k ↓192 0.2%/1.0M (auto)                                   local-qwen4 • high

@@ -470,6 +470,8 @@ fn a_new_transcript_or_a_suspend_drops_the_selection_while_a_resize_keeps_it() {
         branch: branch.clone(),
         nodes: nodes.clone(),
         older: false,
+        summaries: Vec::new(),
+        names: Default::default(),
     });
     assert!(app.selection.bounds().is_some());
     branch.id = BranchId::new();
@@ -477,6 +479,8 @@ fn a_new_transcript_or_a_suspend_drops_the_selection_while_a_resize_keeps_it() {
         branch,
         nodes,
         older: false,
+        summaries: Vec::new(),
+        names: Default::default(),
     });
     assert_eq!(app.selection.bounds(), None);
 }

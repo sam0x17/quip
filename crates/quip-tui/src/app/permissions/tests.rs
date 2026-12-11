@@ -77,6 +77,8 @@ pub(in crate::app) fn reattach(app: &mut App) {
         branch: app.branch.clone().unwrap(),
         nodes: Vec::new(),
         run: None,
+        summaries: Vec::new(),
+        names: Default::default(),
     });
 }
 

@@ -6,8 +6,12 @@ pub(crate) mod completion;
 mod debug;
 mod delete;
 mod extensions;
+mod focus;
+#[cfg(test)]
+mod golden;
 mod input;
 mod models;
+mod patches;
 mod permissions;
 mod picker;
 mod probe;
@@ -18,6 +22,7 @@ mod selection;
 mod service;
 mod settings;
 mod shell;
+mod thinking;
 mod transfer;
 mod tree;
 
@@ -234,12 +239,14 @@ pub(crate) async fn run(
                     app.update(update);
                     app.apply_requested_chat_model(&actions);
                     app.send_probe_requests(&actions);
+                    app.poll_prefetch();
+                    app.sync_patches(&actions);
                     app.read_image_dimensions(&actions);
                     dirty = true;
                 },
                 None => return Err(TuiError::Message("terminal client worker stopped".into())),
             },
-            _ = draw.tick(), if dirty || app.is_working() || app.running_shell().is_some() || app.branch_summary_working() || app.compaction.is_some() || probe.needs_tick() || app.settings_pending() || app.picker_flash.is_some() || app.probe_animating() => {
+            _ = draw.tick(), if dirty || app.is_working() || app.running_shell().is_some() || app.branch_summary_working() || app.compaction.is_some() || probe.needs_tick() || app.settings_pending() || app.picker_flash.is_some() || app.prefetch.is_some() || app.probe_animating() => {
                 let mut exit = false;
                 probe.tick(|event| {
                     let (quit, redraw) = app.event(event, &actions);
@@ -250,13 +257,19 @@ pub(crate) async fn run(
                 dirty |= app.take_palette(&mut probe);
                 dirty |= app.poll_settings(&actions);
                 dirty |= app.poll_flash();
+                dirty |= app.poll_prefetch();
                 if dirty || app.is_working() || app.running_shell().is_some() || app.branch_summary_working() || app.compaction.is_some() {
                     if layout == TerminalMode::Regular {
                         let size = terminal.terminal.size()?;
-                        terminal.draw_inline(size.width, size.height, app.inline_document(size.width, size.height))?;
+                        let lines = app.inline_document(size.width, size.height);
+                        let length = lines.len();
+                        let on_screen = terminal.draw_inline(size.width, size.height, lines)?;
+                        app.inline_drawn(size.width, length - on_screen);
                     } else {
                         terminal.terminal.draw(|frame| app.draw(frame))?;
                     }
+                    // What is on screen decides which patches come first.
+                    app.sync_patches(&actions);
                     dirty = false;
                 }
             },
@@ -318,13 +331,14 @@ pub(crate) async fn run(
             dirty = true;
         }
     }
-    app.logo_frame = 0;
     let size = terminal.terminal.size()?;
-    terminal.finish(
+    let finished = terminal.finish(
         size.width,
         size.height,
         app.exit_document(size.width, size.height),
-    )
+    );
+    app.thinking_save.finish().await;
+    finished
 }
 
 /// Sleep until `deadline`, or forever without one.
@@ -411,6 +425,7 @@ struct App {
     input: input::Input,
     paths: Option<RuntimePaths>,
     settings_source: Option<Arc<dyn crate::settings::Source>>,
+    thinking_save: thinking::ThinkingSave,
     settings: Option<settings::Modal>,
     models: models::Controls,
     permissions: permissions::Permissions,
@@ -481,6 +496,14 @@ struct App {
     /// A picker delete's outcome, shown for a moment in the picker header.
     picker_flash: Option<delete::Flash>,
     started: Instant,
+    clock: render::Clock,
+    /// When the call the run is executing was first seen executing, as
+    /// `clock.since(started)`.
+    live_seen: HashMap<String, Duration>,
+    /// Each call last drawn live, with its first document row and the time
+    /// it was drawn at, which regular mode keeps while the row is in
+    /// scrollback, where a change would take a reprint.
+    live_drawn: HashMap<String, (usize, Duration)>,
     logo_frame: usize,
     logo_visible: bool,
     /// The live layout: the standalone picker stays on the main screen
@@ -491,6 +514,17 @@ struct App {
     screen_size: Option<(u16, u16)>,
     search: Option<search::Search>,
     view: render::TranscriptView,
+    /// Display facts for the window's tool calls, by call ID. They arrive
+    /// with the history they describe.
+    tool_summaries: HashMap<String, ToolSummary>,
+    /// The window's edit patches.
+    patches: patches::Patches,
+    /// A change waiting for the patches of the edits it shows.
+    prefetch: Option<patches::Prefetch>,
+    /// The transcript item Alt+O focused.
+    focus: Option<focus::Focus>,
+    /// The rows regular mode's last draw highlighted for that focus.
+    printed: focus::Printed,
     /// The fullscreen mouse selection over the transcript.
     selection: selection::Selection,
     /// Fullscreen flashes at the top right, oldest first.
@@ -523,6 +557,7 @@ impl Default for App {
             input: input::Input::default(),
             paths: None,
             settings_source: None,
+            thinking_save: Default::default(),
             settings: None,
             models: models::Controls::default(),
             permissions: permissions::Permissions::default(),
@@ -533,7 +568,13 @@ impl Default for App {
             delete_dialog: None,
             import_prompt: None,
             editor: Editor::new(),
-            transcript: Transcript::new(),
+            transcript: {
+                let mut transcript = Transcript::new();
+                let appearance = quip_types::Appearance::default();
+                transcript.set_visibility(!appearance.hide_thinking, appearance.expand_tool_output);
+                transcript.set_collapse(appearance.collapse);
+                transcript
+            },
             nodes: Vec::new(),
             session: None,
             branch: None,
@@ -553,8 +594,8 @@ impl Default for App {
             input_queue: None,
             restoring_inputs: false,
             scroll: scroll::Scroll::default(),
-            thinking: true,
-            tools: false,
+            thinking: !quip_types::Appearance::default().hide_thinking,
+            tools: quip_types::Appearance::default().expand_tool_output,
             older: false,
             drafts: HashMap::new(),
             switching: false,
@@ -581,12 +622,20 @@ impl Default for App {
             picker_notice: None,
             picker_flash: None,
             started: Instant::now(),
+            clock: render::Clock::System,
+            live_seen: HashMap::new(),
+            live_drawn: HashMap::new(),
             logo_frame: 0,
             logo_visible: false,
             fullscreen: false,
             screen_size: None,
             search: None,
             view: render::TranscriptView::default(),
+            tool_summaries: HashMap::new(),
+            patches: Default::default(),
+            prefetch: None,
+            focus: None,
+            printed: Default::default(),
             selection: selection::Selection::default(),
             flashes: Vec::new(),
             copy_flash: false,
@@ -637,6 +686,7 @@ impl App {
         self.thinking = !appearance.hide_thinking;
         self.tools = appearance.expand_tool_output;
         self.transcript.set_visibility(self.thinking, self.tools);
+        self.transcript.set_collapse(appearance.collapse);
     }
 
     /// Send the capacity requests the probe state queued, read the open
@@ -723,7 +773,7 @@ impl App {
         // The save may have changed the agent permissions.
         self.check_permissions();
         if let Some(appearance) = appearance {
-            self.apply_appearance(appearance);
+            self.change_display(patches::Change::Appearance(appearance));
         }
         if outcome.close {
             self.notice(safe_text(&outcome.message));
@@ -850,6 +900,9 @@ impl App {
                 (quit, true)
             }
             Event::Paste(text) => {
+                // A paste is input other than a focus key, so it leaves
+                // Alt+O's item focus, as a typed character does.
+                self.focus = None;
                 let had_hint = self.input.close_hint_until.take().is_some();
                 if self.restoring_inputs {
                     return (false, had_hint);
@@ -983,6 +1036,23 @@ impl App {
         true
     }
 
+    /// Show one more level of the transcript item at a fullscreen cell: a
+    /// row opens into its boxes, and a settled tool box, thinking run, or
+    /// skill, compaction or branch-summary card toggles as Pi's click does.
+    /// Returns whether one was there.
+    fn click(&mut self, column: u16, row: u16) -> bool {
+        let clickable = self.view.width - u16::from(self.view.scrollbar);
+        if self.screen != Screen::Chat || !self.fullscreen || column >= clickable {
+            return false;
+        }
+        let row = self.view.shown.start + usize::from(row);
+        if row >= self.view.shown.end || !self.view.transcript.contains(&row) {
+            return false;
+        }
+        self.transcript
+            .click(row - self.view.transcript.start, column, self.view.width)
+    }
+
     fn is_working(&self) -> bool {
         self.run
             .as_ref()
@@ -997,6 +1067,8 @@ impl App {
                 branch,
                 nodes,
                 run,
+                summaries,
+                names,
             } => {
                 if (self.ephemeral || ephemeral)
                     && self
@@ -1017,6 +1089,7 @@ impl App {
                     self.extension_running = None;
                 }
                 self.ephemeral = ephemeral;
+                self.transcript.set_ephemeral(ephemeral);
                 self.shells.clear();
                 self.resources = ResourceInventory::default();
                 self.input.menu.set_templates(&[]);
@@ -1035,6 +1108,7 @@ impl App {
                 self.picker_delete = None;
                 self.picker_notice = None;
                 self.picker_flash = None;
+                self.focus = None;
                 if self.session.is_some() || self.screen == Screen::Picker {
                     self.transcript.clear_notices();
                     if !keep_summary_draft {
@@ -1056,7 +1130,9 @@ impl App {
                 self.goal = None;
                 self.agent = None;
                 self.mailbox = None;
+                self.transcript.set_agent_names(&names);
                 self.transcript.replace(&nodes);
+                self.replace_tool_summaries(summaries);
                 self.reset_selection();
                 self.nodes = nodes;
                 self.preview = None;
@@ -1072,6 +1148,8 @@ impl App {
                 branch,
                 nodes,
                 older,
+                summaries,
+                names,
             } => {
                 // New nodes on the live branch leave a scrolled or held view
                 // where it is, as in Pi. Another branch or history page
@@ -1100,7 +1178,9 @@ impl App {
                         && !nodes.iter().any(|node| node.id.0 == record.request.id.0)
                 });
                 self.branch = Some(branch);
+                self.transcript.set_agent_names(&names);
                 self.transcript.replace(&nodes);
+                self.replace_tool_summaries(summaries);
                 self.nodes = nodes;
                 self.older = older;
                 if !live {
@@ -1167,6 +1247,25 @@ impl App {
                 self.forget_deleted_chat(&session, &notice);
             }
             Update::Branch(branch) => self.branch = Some(branch),
+            Update::ToolSummaries(summaries) => {
+                for summary in summaries {
+                    self.tool_summaries.insert(summary.call_id.clone(), summary);
+                }
+                self.transcript.set_summaries(&self.tool_summaries);
+            }
+            Update::ToolPatch {
+                tool_id,
+                view,
+                serial,
+            } => self.patches.insert(tool_id, view, serial),
+            Update::ToolPatchFailed(tool_id) => self.patches.failed(tool_id),
+            Update::ToolPatchSupport(supported) => {
+                self.patches.unsupported = !supported;
+                if supported {
+                    self.patches.retry();
+                }
+                self.patches.resend();
+            }
             Update::Run(run) => {
                 self.permissions_after_run(run.as_ref());
                 if run
@@ -1608,6 +1707,7 @@ impl App {
             self.transcript.clear_notices();
             self.editor = Editor::new();
             self.ephemeral = false;
+            self.transcript.set_ephemeral(false);
             self.git_branch = None;
             self.older = false;
             self.scroll.scroll_to_end();
@@ -1659,6 +1759,15 @@ impl App {
         {
             self.session = Some(session);
         }
+    }
+
+    /// The facts sent with a history window replace those of the last one.
+    fn replace_tool_summaries(&mut self, summaries: Vec<ToolSummary>) {
+        self.tool_summaries = summaries
+            .into_iter()
+            .map(|summary| (summary.call_id.clone(), summary))
+            .collect();
+        self.transcript.set_summaries(&self.tool_summaries);
     }
 
     fn observe_messages(&mut self, nodes: &[ConversationNode]) {
@@ -2330,6 +2439,8 @@ mod tests {
             },
             nodes: Vec::new(),
             run: None,
+            summaries: Vec::new(),
+            names: Default::default(),
         });
         app
     }
@@ -3171,6 +3282,8 @@ mod tests {
             branch,
             nodes: vec![node],
             older: false,
+            summaries: Vec::new(),
+            names: Default::default(),
         });
         assert!(app.shells.is_empty());
         app.update(Update::Shell(Box::new(record.clone())));
@@ -3181,8 +3294,121 @@ mod tests {
     }
 
     #[test]
+    fn tool_facts_follow_the_history_window_and_merge_later_changes() {
+        let mut app = attached();
+        let branch = app.branch.clone().unwrap();
+        let summary = |call_id: &str, state| ToolSummary {
+            call_id: call_id.into(),
+            tool_id: ToolInvocationId::new(),
+            run_id: None,
+            name: "bash".into(),
+            state,
+            is_error: None,
+            uncertain: false,
+            exit_code: None,
+            wall_ms: None,
+            lines: None,
+            diff: None,
+            created: None,
+            has_patch: false,
+            job: None,
+        };
+        let history = |summaries| Update::History {
+            branch: branch.clone(),
+            nodes: Vec::new(),
+            older: false,
+            summaries,
+            names: Default::default(),
+        };
+        app.update(history(vec![
+            summary("a", ToolState::Settled),
+            summary("b", ToolState::Started),
+        ]));
+        app.update(Update::ToolSummaries(vec![summary(
+            "b",
+            ToolState::Settled,
+        )]));
+        let mut states = app
+            .tool_summaries
+            .values()
+            .map(|summary| (summary.call_id.as_str(), summary.state))
+            .collect::<Vec<_>>();
+        states.sort_unstable_by_key(|(call_id, _)| *call_id);
+        assert_eq!(
+            states,
+            [("a", ToolState::Settled), ("b", ToolState::Settled)]
+        );
+        app.update(history(vec![summary("c", ToolState::Prepared)]));
+        assert_eq!(
+            app.tool_summaries.keys().collect::<Vec<_>>(),
+            [&"c".to_owned()]
+        );
+    }
+
+    /// Only an ephemeral chat's unknown outcome names `quip run
+    /// reconcile-effect`, which reads ephemeral effects only.
+    #[test]
+    fn an_unknown_outcome_names_the_reconcile_command_only_in_an_ephemeral_chat() {
+        let existing = attached();
+        let session = existing.session.unwrap();
+        let branch = existing.branch.unwrap();
+        let mut message = Message::text(Role::Assistant, "");
+        message.content = vec![ContentBlock::ToolCall {
+            call_id: "u1".into(),
+            name: "bash".into(),
+            arguments: serde_json::json!({"command": "make migrate"}),
+        }];
+        let node = ConversationNode {
+            id: NodeId::new(),
+            session_id: session.id,
+            branch_id: branch.id,
+            parent: None,
+            payload: NodePayload::Message(message),
+            created_at: 1,
+        };
+        let summary = ToolSummary {
+            call_id: "u1".into(),
+            tool_id: ToolInvocationId::new(),
+            run_id: Some(RunId::new()),
+            name: "bash".into(),
+            state: ToolState::OutcomeUnknown,
+            is_error: None,
+            uncertain: true,
+            exit_code: None,
+            wall_ms: None,
+            lines: None,
+            diff: None,
+            created: None,
+            has_patch: false,
+            job: None,
+        };
+        let mut app = App::default();
+        for ephemeral in [true, false, true] {
+            app.update(Update::Attached {
+                ephemeral,
+                session: Box::new(session.clone()),
+                branch: branch.clone(),
+                nodes: vec![node.clone()],
+                run: None,
+                summaries: vec![summary.clone()],
+                names: Default::default(),
+            });
+            let shown = drawn_screen(&mut app, 200, 24);
+            assert!(shown.contains("Outcome unknown."), "{shown}");
+            assert_eq!(
+                shown.contains("quip run reconcile-effect"),
+                ephemeral,
+                "{shown}"
+            );
+        }
+    }
+
+    #[test]
     fn tool_result_images_are_sized_through_the_worker_one_batch_at_a_time() {
         let mut app = attached();
+        // Pi's boxes, which Ctrl+O expands to the image line; with `reads`
+        // on, a read keeps Pi's collapsed header.
+        app.apply_appearance(quip_types::Appearance::pi());
         let (tx, mut rx) = mpsc::channel(16);
         let branch = app.branch.clone().unwrap();
         let source = BlobRef {
@@ -3216,6 +3442,8 @@ mod tests {
             branch,
             nodes,
             older: false,
+            summaries: Vec::new(),
+            names: Default::default(),
         });
         app.read_image_dimensions(&tx);
         assert!(
@@ -3251,6 +3479,8 @@ mod tests {
             branch: existing.branch.unwrap(),
             nodes: Vec::new(),
             run: None,
+            summaries: Vec::new(),
+            names: Default::default(),
         });
         assert_eq!(app.editor.text(), "edited draft");
     }
@@ -3703,7 +3933,8 @@ mod tests {
 
     #[test]
     fn hotkeys_are_local_and_copy_shortcut_preserves_the_composer() {
-        // Regular mode lists only Pi's tables; its keys are the ones that work.
+        // Regular mode lists only Pi's tables, plus Alt+O (D21), its one
+        // per-item key; its keys are the ones that work.
         let mut app = attached();
         let (tx, _rx) = mpsc::channel(4);
         app.fullscreen = false;
@@ -3718,6 +3949,12 @@ mod tests {
             .join("\n");
         assert!(table.contains("Keyboard Shortcuts") && table.contains("Slash commands"));
         assert!(!table.contains("Fullscreen") && !table.contains("Search transcript"));
+        let alt_o = if cfg!(target_os = "macos") {
+            "Option+O"
+        } else {
+            "Alt+O"
+        };
+        assert!(table.contains(alt_o) && table.contains("Inspect items"));
 
         let mut app = attached();
         let (tx, mut rx) = mpsc::channel(4);
@@ -3735,6 +3972,7 @@ mod tests {
             assert!(table.contains("Keyboard Shortcuts") && table.contains("Navigation"));
             assert!(table.contains("Ctrl+X") && table.contains("Ctrl+G"));
             if width == 140 {
+                assert!(table.contains("Inspect items"));
                 assert!(table.contains("Fullscreen") && table.contains("Search transcript"));
                 assert!(table.contains("Ctrl+Home") && table.contains("Jump to previous"));
             }
@@ -3950,6 +4188,8 @@ mod tests {
             branch,
             nodes,
             older: false,
+            summaries: Vec::new(),
+            names: Default::default(),
         });
         let mut probe = fixtures::probe(app.reports.clone());
         app.truecolor = probe.truecolor();
@@ -4025,6 +4265,8 @@ mod tests {
             branch: branch.clone(),
             nodes,
             older: false,
+            summaries: Vec::new(),
+            names: Default::default(),
         });
         let check = |app: &mut App| {
             let bold = |name| role(name).add_modifier(Modifier::BOLD);
@@ -4335,6 +4577,8 @@ mod tests {
             branch,
             nodes,
             older: false,
+            summaries: Vec::new(),
+            names: Default::default(),
         });
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal.draw(|frame| app.draw(frame)).unwrap();
@@ -4845,6 +5089,8 @@ mod tests {
             branch: branch.clone(),
             nodes: nodes.clone(),
             older: false,
+            summaries: Vec::new(),
+            names: Default::default(),
         });
         redraw(&mut app, &mut terminal);
         assert_eq!((app.scroll.top(), app.scroll.following()), (80, false));
@@ -4853,6 +5099,8 @@ mod tests {
             branch: branch.clone(),
             nodes: nodes[..4].to_vec(),
             older: true,
+            summaries: Vec::new(),
+            names: Default::default(),
         });
         assert!(app.scroll.following());
         app.scroll.scroll_by(-1);
@@ -4860,6 +5108,8 @@ mod tests {
             branch,
             nodes,
             older: false,
+            summaries: Vec::new(),
+            names: Default::default(),
         });
         assert!(app.scroll.following());
     }
@@ -4939,6 +5189,196 @@ mod tests {
             settings_keys: None,
         }));
         assert!(app.preview.is_none());
+    }
+
+    #[test]
+    fn a_click_on_a_settled_box_toggles_it_in_fullscreen() {
+        let (mut app, mut terminal) = fullscreen_chat(1, 60, 30);
+        // Pi's boxes, which a successful read is only with `reads` off.
+        app.apply_appearance(quip_types::Appearance::pi());
+        let (tx, _rx) = mpsc::channel(4);
+        let mut request = message(&app, Role::Assistant, "");
+        let NodePayload::Message(call) = &mut request.payload else {
+            unreachable!()
+        };
+        call.content = vec![ContentBlock::ToolCall {
+            call_id: "call_read".into(),
+            name: "read".into(),
+            arguments: serde_json::json!({"path": "a.txt"}),
+        }];
+        let mut result = message(
+            &app,
+            Role::Tool,
+            &(1..=12).map(|n| format!("line {n}\n")).collect::<String>(),
+        );
+        let NodePayload::Message(output) = &mut result.payload else {
+            unreachable!()
+        };
+        output.tool_call_id = Some("call_read".into());
+        app.transcript.append(&request);
+        app.transcript.append(&result);
+        redraw(&mut app, &mut terminal);
+        let title = screen(&terminal)
+            .iter()
+            .position(|row| row.starts_with(" read a.txt"))
+            .unwrap() as u16;
+        let left = crossterm::event::MouseButton::Left;
+        // A click goes through the mouse selection, which redraws on every
+        // press and release, so what a click toggled is read from the rows.
+        let click = |app: &mut App, column, row, drag: bool| {
+            app.event(wheel(MouseEventKind::Down(left), column, row), &tx);
+            if drag {
+                app.event(wheel(MouseEventKind::Drag(left), column + 1, row), &tx);
+            }
+            app.event(wheel(MouseEventKind::Up(left), column, row), &tx);
+        };
+        let expanded = |app: &mut App, terminal: &mut Terminal<TestBackend>| {
+            redraw(app, terminal);
+            screen(terminal).iter().any(|row| row.contains("line 12"))
+        };
+        assert!(!expanded(&mut app, &mut terminal));
+        // A release elsewhere, a padding column and a drag are not clicks. The
+        // drag comes last because it forgets the press count, so the click
+        // after it is a single click, not Pi's double-click word selection.
+        app.event(wheel(MouseEventKind::Down(left), 5, title), &tx);
+        app.event(wheel(MouseEventKind::Up(left), 6, title), &tx);
+        assert!(!expanded(&mut app, &mut terminal));
+        click(&mut app, 0, title, false);
+        assert!(!expanded(&mut app, &mut terminal));
+        click(&mut app, 5, title, true);
+        assert!(!expanded(&mut app, &mut terminal));
+        click(&mut app, 5, title, false);
+        assert!(expanded(&mut app, &mut terminal));
+        // A click's one-cell selection is dropped, so nothing is copied.
+        assert_eq!(app.selection.bounds(), None);
+        // Ctrl+O resets it.
+        app.key(key(KeyCode::Char('o'), KeyModifiers::CONTROL), &tx);
+        app.key(key(KeyCode::Char('o'), KeyModifiers::CONTROL), &tx);
+        assert!(!expanded(&mut app, &mut terminal));
+        // Regular mode has no mouse capture, so no click.
+        app.fullscreen = false;
+        click(&mut app, 5, title, false);
+        assert!(
+            !app.transcript
+                .rows(60)
+                .iter()
+                .any(|row| row.to_string().contains("line 12"))
+        );
+    }
+
+    #[test]
+    fn a_preview_draws_nothing_its_committed_message_already_shows() {
+        let (mut app, mut terminal) = fullscreen_chat(1, 60, 20);
+        // Pi's visible thinking and boxes, which count each copy.
+        app.apply_appearance(quip_types::Appearance::pi());
+        let run = running(&app);
+        app.run = Some(run.clone());
+        let mut node = message(&app, Role::Assistant, "");
+        let NodePayload::Message(request) = &mut node.payload else {
+            unreachable!()
+        };
+        request.content = vec![
+            ContentBlock::Thinking {
+                text: "Plan the build.".into(),
+            },
+            ContentBlock::ToolCall {
+                call_id: "call_build".into(),
+                name: "bash".into(),
+                arguments: serde_json::json!({"command": "make build"}),
+            },
+        ];
+        app.transcript.append(&node);
+        let call = |call_id: &str, command: &str| PreviewToolCall {
+            index: 0,
+            call_id: call_id.into(),
+            name: "bash".into(),
+            arguments: serde_json::json!({ "command": command }).to_string(),
+            arguments_offset: 0,
+        };
+        let mut preview = TurnPreview {
+            lease: run.lease(),
+            stream_id: "live".into(),
+            revision: 1,
+            phase: TurnPhase::Generating,
+            text: "Streaming reply".into(),
+            thinking: "Plan the build.".into(),
+            tools: vec![call("backend-1", "make build")],
+            usage: TokenUsage::default(),
+            truncated: false,
+            text_offset: 0,
+            thinking_offset: 0,
+            settings_keys: None,
+        };
+        let count = |app: &mut App, terminal: &mut Terminal<TestBackend>, text: &str| {
+            redraw(app, terminal);
+            screen(terminal)
+                .iter()
+                .filter(|row| row.contains(text))
+                .count()
+        };
+        // While the model streams, the preview is the only copy of its text
+        // and its calls.
+        app.preview = Some(preview.clone());
+        assert_eq!(count(&mut app, &mut terminal, "Streaming reply"), 1);
+        assert_eq!(count(&mut app, &mut terminal, "$ make build"), 2);
+        // Once the generation ends, the committed message holds them: while
+        // the call runs, and after it settles while the executor waits for
+        // the model, counts tokens or compacts before the next generation
+        // clears the preview.
+        for phase in [
+            TurnPhase::ExecutingTool,
+            TurnPhase::WaitingForModel,
+            TurnPhase::CountingTokens,
+            TurnPhase::Compacting,
+            TurnPhase::Completed,
+            TurnPhase::Paused,
+            TurnPhase::Blocked,
+        ] {
+            preview.phase = phase;
+            preview.tools = vec![
+                call("call_build", "make build"),
+                call("call_next", "make next"),
+            ];
+            app.preview = Some(preview.clone());
+            assert_eq!(count(&mut app, &mut terminal, "Streaming reply"), 0);
+            assert_eq!(count(&mut app, &mut terminal, "Thinking"), 0);
+            assert_eq!(count(&mut app, &mut terminal, "$ make build"), 1);
+            assert_eq!(count(&mut app, &mut terminal, "$ make next"), 0);
+            // A running call the window lacks is drawn from the preview.
+            preview.tools = vec![call("call_paged", "make paged")];
+            app.preview = Some(preview.clone());
+            assert_eq!(count(&mut app, &mut terminal, "$ make paged"), 1);
+        }
+        // After the call settles, the executor loops back with the committed
+        // message's text, thinking and settled call still in the preview
+        // until the next generation clears it. None of it is drawn again.
+        let mut result = message(&app, Role::Tool, "built");
+        let NodePayload::Message(output) = &mut result.payload else {
+            unreachable!()
+        };
+        output.tool_call_id = Some("call_build".into());
+        app.transcript.append(&result);
+        for phase in [
+            TurnPhase::WaitingForModel,
+            TurnPhase::CountingTokens,
+            TurnPhase::Compacting,
+        ] {
+            preview.phase = phase;
+            preview.tools = vec![call("call_build", "make build")];
+            app.preview = Some(preview.clone());
+            assert_eq!(count(&mut app, &mut terminal, "Streaming reply"), 0);
+            assert_eq!(count(&mut app, &mut terminal, "Thinking"), 0);
+            assert_eq!(count(&mut app, &mut terminal, "$ make build"), 1);
+            assert_eq!(count(&mut app, &mut terminal, "built"), 1);
+        }
+        // The next generation starts from an empty preview and streams anew.
+        preview.phase = TurnPhase::Generating;
+        preview.text = "Next reply".into();
+        preview.thinking.clear();
+        preview.tools.clear();
+        app.preview = Some(preview);
+        assert_eq!(count(&mut app, &mut terminal, "Next reply"), 1);
+        assert_eq!(count(&mut app, &mut terminal, "$ make build"), 1);
     }
 
     #[test]

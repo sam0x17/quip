@@ -1,6 +1,6 @@
 //! Pi 1.8.0 keyboard actions and editor dispatch.
 
-use super::{Action, App, QueuedInputKind, Screen, completion::Menu, search};
+use super::{Action, App, QueuedInputKind, Screen, completion::Menu, patches::Change, search};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{style::Style, text::Line};
 use std::time::{Duration, Instant};
@@ -68,6 +68,10 @@ impl App {
             if self.session.is_some() {
                 self.write_debug_log();
             }
+            return false;
+        }
+        // Alt+O's item focus takes its keys first, and gives up any other.
+        if self.focus.is_some() && self.focus_key(key) {
             return false;
         }
         if search::toggle_key(key) {
@@ -290,6 +294,10 @@ impl App {
             KeyCode::Char('t') if control && !alt => {
                 self.thinking = !self.thinking;
                 self.transcript.set_visibility(self.thinking, self.tools);
+                if let (Some(source), Some(paths)) = (&self.settings_source, &self.paths) {
+                    self.thinking_save
+                        .save(source.clone(), paths.clone(), !self.thinking);
+                }
                 self.transcript.add_notice(
                     if self.thinking {
                         "Thinking blocks: visible".into()
@@ -299,12 +307,17 @@ impl App {
                     true,
                 );
             }
+            KeyCode::Char('o') if alt && !control => {
+                self.start_focus();
+                return false;
+            }
             KeyCode::Char('o') if control && !alt => {
-                self.tools = !self.tools;
-                self.transcript.set_visibility(self.thinking, self.tools);
-                let state = if self.tools { "expanded" } else { "collapsed" };
-                self.transcript
-                    .add_notice(format!("Tool output: {state}"), true);
+                // A second Ctrl+O while the first waits for patches leaves
+                // the transcript as it is.
+                match self.prefetch.as_ref().map(|prefetch| &prefetch.change) {
+                    Some(Change::Tools(_)) => self.prefetch = None,
+                    _ => self.change_display(Change::Tools(!self.tools)),
+                }
             }
             KeyCode::PageUp if !control => self.scroll.scroll_by(-REGULAR_PAGE),
             KeyCode::PageDown if !control => self.scroll.scroll_by(REGULAR_PAGE),

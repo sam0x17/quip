@@ -19,13 +19,15 @@ mod message;
 mod preferences;
 mod protocol;
 mod retry;
+mod tool_display;
+mod tool_target;
 mod transfer;
 
 pub mod image;
 pub mod rpc;
 
 pub use agent::*;
-pub use appearance::Appearance;
+pub use appearance::{Appearance, Collapse, TranscriptPreset};
 pub use capacity::*;
 pub use chat_models::*;
 pub use command::*;
@@ -39,6 +41,8 @@ pub use message::*;
 pub use preferences::*;
 pub use protocol::*;
 pub use retry::*;
+pub use tool_display::*;
+pub use tool_target::*;
 pub use transfer::*;
 
 pub const JOURNAL_VERSION: u32 = 1;

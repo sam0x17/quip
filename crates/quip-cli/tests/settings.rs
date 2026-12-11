@@ -72,6 +72,7 @@ fn init_show_and_long_prompt_update_preserve_private_state_and_cas() {
         ("agents", "next_use"),
         ("agents.permissions", "immediate"),
         ("lightpanda", "immediate"),
+        ("pirate_face_fallback", "next_use"),
         ("appearance", "client"),
         ("ui", "unused"),
     ] {
@@ -296,8 +297,38 @@ fn set_changes_one_leaf_with_a_per_class_receipt_and_keeps_comments() {
         browser["changes"],
         serde_json::json!([{"path": "lightpanda", "class": "immediate"}])
     );
+    // The command the Pirate Face notice gives turns the fallback off for
+    // the next model download, and setting it on again removes the key.
+    let fallback = receipt(&cli(
+        root.path(),
+        &["set", "pirate_face_fallback", "false"],
+        None,
+    ));
+    assert_eq!(fallback["activation"], "next_use");
+    assert_eq!(
+        fallback["changes"],
+        serde_json::json!([{"path": "pirate_face_fallback", "class": "next_use"}])
+    );
+    let off = store.load().unwrap();
+    assert!(!off.settings.pirate_face_fallback);
+    assert!(off.toml.contains("pirate_face_fallback = false\n"));
+    success(&cli(
+        root.path(),
+        &["set", "pirate_face_fallback", "true"],
+        None,
+    ));
+    let on = store.load().unwrap();
+    assert!(on.settings.pirate_face_fallback);
+    assert!(!on.toml.contains("pirate_face_fallback"));
+    success(&cli(
+        root.path(),
+        &["set", "pirate_face_fallback", "false"],
+        None,
+    ));
+
     let saved = store.load().unwrap();
     assert!(saved.toml.starts_with("# keep this note\n"));
+    assert!(!saved.settings.pirate_face_fallback);
     assert_eq!(saved.settings.ui.tui_mode, quip_types::TuiMode::Regular);
     assert_eq!(saved.settings.thinking.models["qwen3.5"], "low");
     assert_eq!(saved.settings.system_prompt, "true");

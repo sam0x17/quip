@@ -24,7 +24,7 @@ use std::{
     path::PathBuf,
     pin::Pin,
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
@@ -114,6 +114,35 @@ type EngineControlReply = (
     EngineControl,
     std::result::Result<EngineStatus, ProtocolError>,
 );
+
+/// Tool summary requests one connection may make in a second, on average
+/// and at once. More are answered `Busy`, and the client asks again on a
+/// later refresh.
+const TOOL_SUMMARY_REQUESTS_PER_SECOND: u32 = 4;
+
+/// Paces a connection's requests of one kind with a token bucket that holds
+/// `rate` requests and refills at `rate` a second. A client that asks once
+/// per tick of a `rate` Hz timer is always admitted, however late in each
+/// tick it asks. A count of the last second refused such a client whenever
+/// one request came sooner after its tick than the request four before it.
+#[derive(Default)]
+struct RequestPace {
+    /// When the bucket is next full, if it is not now.
+    full_at: Option<Instant>,
+}
+
+impl RequestPace {
+    /// Admit a request unless the bucket is empty at `now`.
+    fn admit(&mut self, now: Instant, rate: u32) -> bool {
+        let interval = Duration::from_secs(1) / rate;
+        let full_at = self.full_at.map_or(now, |at| at.max(now));
+        if full_at.saturating_duration_since(now) > interval * (rate - 1) {
+            return false;
+        }
+        self.full_at = Some(full_at + interval);
+        true
+    }
+}
 
 struct SocketFile {
     path: PathBuf,
@@ -844,6 +873,7 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
     }
     let mut bound: Option<Arc<EphemeralChat>> = None;
     let mut transfer = Transfer::default();
+    let mut tool_summaries = RequestPace::default();
     let mut stream = BufReader::new(stream);
     loop {
         let frame = tokio::time::timeout(transfer.idle_timeout(), framing::read_frame(&mut stream))
@@ -908,6 +938,13 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
             Err(version_mismatch(request.version))
         } else if let Err(error) = &activity {
             Err(error.clone())
+        } else if matches!(request.action, ClientAction::GetToolSummaries { .. })
+            && !tool_summaries.admit(Instant::now(), TOOL_SUMMARY_REQUESTS_PER_SECOND)
+        {
+            Err(protocol(
+                ErrorCode::Busy,
+                "tool summaries are limited to 4 requests a second on one connection",
+            ))
         } else if let ClientAction::SessionTransfer(action) = request.action {
             // Transfers always address the persistent journal, even from a
             // connection bound to an ephemeral chat.
@@ -1098,6 +1135,45 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                 .await
                 .map_err(|_| RuntimeError::WorkerStopped)?
             }
+        } else if let ClientAction::GetToolPatch { tool_id, max_bytes } = &request.action {
+            if *max_bytes == 0 || *max_bytes > MAX_TOOL_PATCH_BYTES {
+                Err(protocol(
+                    ErrorCode::InvalidRequest,
+                    "tool patches require max_bytes between 1 and 1048576",
+                ))
+            } else {
+                let (tool_id, max_bytes) = (*tool_id, *max_bytes as usize);
+                match journal.call(move |store| store.tool_patch(tool_id)).await {
+                    Err(error) => Err(store_error(error)),
+                    Ok(record) => {
+                        let blobs = blobs.clone();
+                        let owner = journal.clone();
+                        // Only a moved patch reads a blob, off the connection task.
+                        let permit = match record.source {
+                            quip_store::PatchSource::Moved(_) => Some(
+                                blob_admission
+                                    .clone()
+                                    .acquire_owned()
+                                    .await
+                                    .map_err(|_| RuntimeError::WorkerStopped)?,
+                            ),
+                            _ => None,
+                        };
+                        tokio::task::spawn_blocking(move || {
+                            let (_permit, _owner) = (permit, owner);
+                            let text = record.read(&blobs, max_bytes).map_err(patch_error)?;
+                            Ok(ServerResult::ToolPatch {
+                                patch: text.patch,
+                                truncated: text.truncated,
+                                blob: text.blob,
+                                display: text.display,
+                            })
+                        })
+                        .await
+                        .map_err(|_| RuntimeError::WorkerStopped)?
+                    }
+                }
+            }
         } else if let ClientAction::StoreTextBlob { base64 }
         | ClientAction::StoreImageBlob { base64 } = &request.action
         {
@@ -1282,6 +1358,18 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
             let _ = written.send(());
         }
     }
+}
+
+/// A patch the daemon cannot read, such as one in a blob file that lost its
+/// private permissions, is the daemon's failure, never the request's: a
+/// client takes `InvalidRequest` to mean the daemon is too old to send
+/// patches at all.
+fn patch_error(error: quip_store::StoreError) -> ProtocolError {
+    let code = match error.code() {
+        ErrorCode::Busy => ErrorCode::Busy,
+        _ => ErrorCode::Internal,
+    };
+    protocol(code, format!("the edit's patch could not be read: {error}"))
 }
 
 fn version_mismatch(version: u32) -> ProtocolError {
@@ -1623,6 +1711,13 @@ fn dispatch(
             after,
             limit,
         } => ServerResult::Tools(store.list_run_tools(run_id, after, limit)?),
+        ClientAction::GetToolSummaries {
+            session_id,
+            call_ids,
+        } => {
+            let (summaries, more) = store.tool_summaries(session_id, &call_ids)?;
+            ServerResult::ToolSummaries { summaries, more }
+        }
         ClientAction::ListSessions { limit } => ServerResult::Sessions(store.list_sessions(limit)?),
         ClientAction::ListSessionPage { before, limit } => {
             ServerResult::Sessions(store.list_sessions_page(before, limit)?)
@@ -1634,6 +1729,7 @@ fn dispatch(
         | ClientAction::WaitEvents { .. }
         | ClientAction::ReadContext { .. }
         | ClientAction::ReadBlob { .. }
+        | ClientAction::GetToolPatch { .. }
         | ClientAction::StoreImageBlob { .. }
         | ClientAction::StoreTextBlob { .. } => {
             return Err(quip_store::StoreError::Invalid(

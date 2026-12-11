@@ -33,6 +33,16 @@ journal format or the library APIs.
 - A goal whose work needs a permission that the settings turned off blocks on
   it instead of using up its attempts, and resumes by itself once the
   permission is turned on.
+- When Hugging Face cannot be reached or refuses a model download,
+  `quip model download`, `quip setup` and `/settings` continue from the
+  Pirate Face BitTorrent swarm, after a privacy notice and, on a terminal, a
+  five-second countdown that Ctrl-C ends before any swarm contact. Files are
+  matched to Quip's own pinned SHA-256 values and verified before they are
+  installed, nothing is seeded afterwards, and no Hugging Face token or user
+  identifier is sent to Pirate Face. The new `pirate_face_fallback` setting
+  (default `true`) turns it off. A model Pirate Face does not mirror exits 7,
+  a licence-gated listing 3, and no reachable source or no peers 8.
+  [Model downloads and the Pirate Face fallback](https://github.com/sam0x17/quip/blob/main/docs/development.md#model-downloads-and-the-pirate-face-fallback)
 - `quip probe`, and `/probe` in chat, measure the largest context the managed
   engine holds on this host, with recall checked at each size, and save it as
   a capacity receipt. `--dry-run` keeps the result as a candidate that
@@ -65,6 +75,10 @@ journal format or the library APIs.
 
 ### Changed
 
+- Verified downloads (models, Lightpanda and backend files) retry DNS
+  failures once and connection failures, timeouts, cut transfers and HTTP 5xx
+  up to three times, and a transport error names its cause and host. Download
+  progress shows sizes in decimal units (GB, MB/s).
 - A change to the agent permissions, from `/permissions`,
   `quip settings permissions`, `/settings` or an editor, reaches running
   chats, goals and sub-agents without a restart: the next tool call is checked
@@ -84,6 +98,14 @@ journal format or the library APIs.
   [Problems in settings.toml](https://github.com/sam0x17/quip/blob/main/docs/development.md#problems-in-settingstoml)
 - Your own `!` and `!!` commands no longer check the agent permissions, as in
   Pi: you are the one running them.
+- The transcript is decluttered. A successful tool call is one collapsed row,
+  such as `Edited src/x.py (+3 -1)` or `Ran <cmd> (13 lines) · exit 1`, and
+  consecutive calls share a row that counts them, such as `Read 3 files, ran
+  2 commands`. Agent tools and agent mail have rows in words instead of JSON.
+  Ctrl+O shows or hides every call's box, and in fullscreen a click shows or
+  hides one item; Alt+O does the same from the keyboard. Thinking is hidden by
+  default, and Ctrl+T shows or hides it. The `Pi 1.8` transcript preset in
+  `/settings` and the `[appearance.collapse]` switches bring back Pi's boxes.
 - On Linux, Quip asks llama.cpp for every layer on the GPU with its fit logic
   off, so a model and context that do not fit fail to load instead of
   quietly moving tensors to the CPU and running slower.
@@ -111,6 +133,14 @@ journal format or the library APIs.
 - `quip session import` into a 32,768-token chat now has about 12,500 usable
   tokens. It had about 5,300, below the 8,192 an import needs, so every import
   was refused.
+
+### Fixed
+
+- A settings save, or a step of a Quip update, could keep its lock for a
+  moment after it finished if Quip was starting another process at the time.
+  A `quip setup` or update right after it could then fail, saying that another
+  operation held the settings lock or that another process was staging or
+  applying a Quip update. Quip now unlocks these files before closing them.
 
 ## [0.1.0] - 2026-12-10
 

@@ -11,7 +11,10 @@ mod tests;
 
 use crate::{
     capacity::host::{Eligibility, HostFacts, HostIneligible},
-    settings::{SettingsError, filesystem::Directory},
+    settings::{
+        SettingsError,
+        filesystem::{Directory, Lock},
+    },
 };
 use pins::Pins;
 use quip_models::download::{
@@ -233,36 +236,14 @@ fn open_root(path: &Path) -> Result<Directory, ProvisionError> {
     ))
 }
 
-/// A provisioning operation's flock, released when dropped. The Linux CUDA
-/// provisioner holds its own operation lock with it too.
-pub(crate) struct OperationLock(File);
-
-impl OperationLock {
-    pub(crate) fn held(file: File) -> Self {
-        Self(file)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn file(&self) -> &File {
-        &self.0
-    }
-}
-
-impl Drop for OperationLock {
-    fn drop(&mut self) {
-        let _ = fs2::FileExt::unlock(&self.0);
-    }
-}
-
-fn operation_lock(root: &Directory) -> Result<OperationLock, ProvisionError> {
-    root.try_lock(LOCK)
-        .map(OperationLock)
-        .map_err(|error| match error {
-            SettingsError::Io(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                ProvisionError::Busy
-            }
-            other => other.into(),
-        })
+/// Take the provisioning operation's lock, released when dropped.
+fn operation_lock(root: &Directory) -> Result<Lock, ProvisionError> {
+    root.try_lock(LOCK).map_err(|error| match error {
+        SettingsError::Io(error) if error.kind() == io::ErrorKind::WouldBlock => {
+            ProvisionError::Busy
+        }
+        other => other.into(),
+    })
 }
 
 fn generation_path(root: &Directory, generation: CommandId) -> PathBuf {
