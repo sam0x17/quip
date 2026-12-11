@@ -34,7 +34,9 @@
 //!   §11.1) and adds the audit.
 //!
 //! Dropping the stream cancels the step: the group is killed with `SIGKILL`
-//! and the step directory removed.
+//! and the step directory removed. [`ClaudeSessionStream::next_event`] is
+//! cancel safe, so a caller may race it in a `select!`: a dropped call
+//! loses no line, tears no stdin write and abandons no exit.
 
 use super::{
     MCP_SERVER,
@@ -54,7 +56,7 @@ use crate::{
 };
 use quip_external_config::{EnvView, scrub::Scrubber};
 use serde_json::{Value, json};
-use std::{collections::VecDeque, fmt, sync::Arc, time::Duration};
+use std::{collections::VecDeque, fmt, future::Future, pin::Pin, sync::Arc, time::Duration};
 
 /// How long Claude Code has to print `result` after `message_stop` and the
 /// denials before its group is killed (CT §8.2).
@@ -100,7 +102,8 @@ pub struct StepReport {
     pub init: Option<InitLabels>,
     /// `can_use_tool` requests.
     pub asks: usize,
-    /// Asks answered with the denial, every one after `message_stop`.
+    /// Asks answered with the denial, every one after `message_stop`:
+    /// denials queued for stdin, which the next read writes first.
     pub denied: usize,
     /// `tools/call` requests held unanswered.
     pub held_calls: usize,
@@ -128,10 +131,16 @@ enum Phase {
     Done,
 }
 
+/// A process's exit in progress ([`StepProcess::finish`]).
+type Exiting = Pin<Box<dyn Future<Output = StepExit> + Send>>;
+
 /// A running step's response. Partial output stays readable after a
 /// failure; only [`Self::result`] is executable.
 pub struct ClaudeSessionStream {
     process: Option<StepProcess>,
+    /// The process's exit once the step ends, kept here so that a dropped
+    /// [`Self::next_event`] resumes it; dropping it kills the group.
+    exiting: Option<Exiting>,
     mapper: EventMapper,
     server: McpServer,
     events: VecDeque<ModelEvent>,
@@ -159,6 +168,7 @@ impl fmt::Debug for ClaudeSessionStream {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ClaudeSessionStream")
             .field("process", &self.process)
+            .field("exiting", &self.exiting.is_some())
             .field("phase", &self.phase)
             .field("report", &self.report)
             .field("complete", &self.result.is_some())
@@ -185,6 +195,7 @@ impl ClaudeSessionStream {
     ) -> Self {
         Self {
             process: Some(process),
+            exiting: None,
             mapper,
             server,
             events: VecDeque::new(),
@@ -259,6 +270,17 @@ impl ClaudeSessionStream {
 
     /// The next event, `None` once the step has ended and its result is
     /// known.
+    ///
+    /// # Cancel safety
+    ///
+    /// Cancel safe: the executor races it with its progress flush in a
+    /// `select!`, so a call is dropped routinely. Nothing a call has done is
+    /// lost with it. A partial stdout line stays in the step, the lines a
+    /// frame queued for stdin stay queued until written whole, and an exit
+    /// in progress stays in the stream: the next call writes the rest, reads
+    /// on, or waits for the same exit. Frames are handled without waiting,
+    /// so a dropped call never leaves one half handled. Only
+    /// [`Self::cancel`], or dropping the stream, kills the step.
     pub async fn next_event(&mut self) -> Result<Option<ModelEvent>> {
         loop {
             if let Some(error) = &self.failure {
@@ -278,10 +300,14 @@ impl ClaudeSessionStream {
                 self.end().await;
                 continue;
             };
+            // The answers the frames before queued. A write that fails or
+            // misses the watchdog means claude has stopped reading, and
+            // the reads that follow show it.
+            let _ = process.flush().await;
             match process.next_line().await {
-                Ok(Some(line)) => self.on_line(&line).await,
-                Ok(None) => self.end().await,
-                Err(error) => self.on_step_error(error).await,
+                Ok(Some(line)) => self.on_line(&line),
+                Ok(None) => self.exit(),
+                Err(error) => self.on_step_error(error),
             }
         }
     }
@@ -305,13 +331,14 @@ impl ClaudeSessionStream {
             .provider_code
             .and_then(|code| provider_code(&scrubber.scrub(&code)));
         self.process = None;
+        self.exiting = None;
         self.events.clear();
         self.held_asks.clear();
         self.failure = Some(error);
         self.phase = Phase::Done;
     }
 
-    async fn on_step_error(&mut self, error: StepError) {
+    fn on_step_error(&mut self, error: StepError) {
         if self.phase == Phase::Stopped {
             // The response is complete: whatever happens to stdout now, it
             // stands.
@@ -319,25 +346,28 @@ impl ClaudeSessionStream {
                 StepError::IdleTimeout(_) => Drift::PostStopTimeout,
                 _ => Drift::OutputAfterStop,
             });
-            self.end().await;
+            self.exit();
         } else {
             let started = self.started();
             self.fail(step_error(error, started));
         }
     }
 
-    async fn on_line(&mut self, line: &[u8]) {
+    /// Handles one stdout frame. It never waits: what it writes is queued
+    /// for the next [`Self::next_event`] round, and an ending step's exit
+    /// is started for [`Self::end`] to wait for.
+    fn on_line(&mut self, line: &[u8]) {
         match Frame::parse(line) {
-            Frame::StreamEvent(event) => self.on_event(&event).await,
+            Frame::StreamEvent(event) => self.on_event(&event),
             Frame::ControlRequest {
                 request_id,
                 request,
-            } => self.on_control(request_id, request).await,
+            } => self.on_control(request_id, request),
             Frame::Assistant(frame) => self.on_assistant(frame),
             Frame::Result(result) => {
                 self.report.terminal_reason = result.terminal_reason.clone();
                 self.outcome = Some(result);
-                self.end().await;
+                self.exit();
             }
             Frame::Init(labels) => self.report.init = Some(labels),
             Frame::ApiRetry => self.drift(Drift::ApiRetry),
@@ -345,7 +375,7 @@ impl ClaudeSessionStream {
         }
     }
 
-    async fn on_event(&mut self, event: &Value) {
+    fn on_event(&mut self, event: &Value) {
         self.report.stream_events = self.report.stream_events.saturating_add(1);
         if self.report.stream_events > self.limits.max_events {
             self.fail(ModelError::new(
@@ -360,7 +390,7 @@ impl ClaudeSessionStream {
             if event["type"] == "message_start" {
                 self.drift(Drift::SecondRequest);
                 self.kill();
-                self.end().await;
+                self.exit();
             }
             return;
         }
@@ -372,7 +402,7 @@ impl ClaudeSessionStream {
             }
         }
         if self.mapper.is_complete() {
-            self.on_message_stop().await;
+            self.on_message_stop();
         }
     }
 
@@ -382,7 +412,7 @@ impl ClaudeSessionStream {
         }
     }
 
-    async fn on_message_stop(&mut self) {
+    fn on_message_stop(&mut self) {
         let hard = matches!(
             self.mapper.stop_reason(),
             Some(
@@ -397,12 +427,12 @@ impl ClaudeSessionStream {
             // limit, and retry a refusal: nothing after this is Quip's.
             self.report.hard_stop = true;
             self.kill();
-            self.end().await;
+            self.exit();
             return;
         }
         self.stop();
         for ask in std::mem::take(&mut self.held_asks) {
-            self.deny(&ask).await;
+            self.deny(&ask);
         }
         self.close_when_answered();
     }
@@ -428,14 +458,15 @@ impl ClaudeSessionStream {
         }
     }
 
-    async fn deny(&mut self, request_id: &str) {
-        if self.write(&protocol::deny(request_id)).await {
+    fn deny(&mut self, request_id: &str) {
+        if self.queue(&protocol::deny(request_id)) {
             self.report.denied += 1;
         }
     }
 
     /// Closes stdin once every tool call of the response is denied or held,
-    /// so Claude Code finishes; until then it may still ask.
+    /// so Claude Code finishes; until then it may still ask. Stdin closes
+    /// after the queued denials are written.
     fn close_when_answered(&mut self) {
         let calls = self.tool_calls();
         if self.phase == Phase::Stopped
@@ -446,17 +477,15 @@ impl ClaudeSessionStream {
         }
     }
 
-    /// Writes one stdin line. A write the watchdog ended killed the group,
-    /// and the reads that follow see the end of stdout; any other failure
-    /// means `claude` has stopped reading, which the reads show too.
-    async fn write(&mut self, line: &[u8]) -> bool {
-        let Some(process) = self.process.as_mut() else {
-            return false;
-        };
-        process.send(line).await.is_ok()
+    /// Queues one stdin line, which the next round of [`Self::next_event`]
+    /// writes; `false` once stdin is closed or the process gone.
+    fn queue(&mut self, line: &[u8]) -> bool {
+        self.process
+            .as_mut()
+            .is_some_and(|process| process.queue(line))
     }
 
-    async fn on_control(&mut self, request_id: String, request: Control) {
+    fn on_control(&mut self, request_id: String, request: Control) {
         match request {
             Control::CanUseTool { .. } => {
                 self.report.asks += 1;
@@ -466,7 +495,7 @@ impl ClaudeSessionStream {
                     self.stop();
                 }
                 if self.phase == Phase::Stopped {
-                    self.deny(&request_id).await;
+                    self.deny(&request_id);
                     self.close_when_answered();
                 } else {
                     self.held_asks.push(request_id);
@@ -474,14 +503,12 @@ impl ClaudeSessionStream {
             }
             Control::Mcp { server, message } => {
                 if server != MCP_SERVER {
-                    self.write(&protocol::refuse(&request_id, "no such MCP server"))
-                        .await;
+                    self.queue(&protocol::refuse(&request_id, "no such MCP server"));
                     return;
                 }
                 match self.server.answer(&message) {
                     McpReply::Answer(reply) => {
-                        self.write(&protocol::mcp_response(&request_id, &reply))
-                            .await;
+                        self.queue(&protocol::mcp_response(&request_id, &reply));
                     }
                     McpReply::Held => {
                         self.report.held_calls += 1;
@@ -491,11 +518,10 @@ impl ClaudeSessionStream {
                 }
             }
             Control::Other(_) => {
-                self.write(&protocol::refuse(
+                self.queue(&protocol::refuse(
                     &request_id,
                     "Quip doesn't serve this request",
-                ))
-                .await;
+                ));
             }
         }
     }
@@ -513,13 +539,23 @@ impl ClaudeSessionStream {
         });
     }
 
-    /// Ends the step: closes stdin, waits for the process and decides the
-    /// outcome.
+    /// Starts the end of the step: the process closes stdin and exits, and
+    /// [`Self::end`] waits for it.
+    fn exit(&mut self) {
+        if let Some(process) = self.process.take() {
+            self.exiting = Some(Box::pin(process.finish()));
+        }
+    }
+
+    /// Ends the step: waits for the process to exit and decides the
+    /// outcome. Cancel safe: the exit in progress stays in
+    /// [`Self::exiting`], so the next call goes on waiting for it.
     async fn end(&mut self) {
-        let exit = match self.process.take() {
-            Some(mut process) => {
-                process.close_stdin();
-                let exit = process.finish().await;
+        self.exit();
+        let exit = match self.exiting.as_mut() {
+            Some(exiting) => {
+                let exit = exiting.await;
+                self.exiting = None;
                 self.report.exit = Some(ExitReport {
                     code: exit.status.and_then(|status| status.code()),
                     killed: exit.killed,
@@ -780,7 +816,7 @@ pub fn step_error(error: StepError, started: bool) -> ModelError {
             ErrorKind::LimitExceeded,
             format!("Claude Code printed more than {limit} bytes for one request"),
         ),
-        StepError::Io(_) | StepError::TornWrite => ModelError::transient(
+        StepError::Io(_) => ModelError::transient(
             kind,
             "reading from or writing to Claude Code failed",
             if started {

@@ -73,7 +73,9 @@
 //! | `exit_mid_stream` | exits 1 after the first content delta, with a line on stderr |
 //!
 //! `FAKE_CLAUDE_GRANDCHILD=1` starts a long `sleep` in its process group
-//! first, as a child Claude Code might leave behind.
+//! first, as a child Claude Code might leave behind, and
+//! `FAKE_CLAUDE_EXIT_DELAY_MS` delays a normal exit, as Claude Code takes a
+//! moment to exit after `result`.
 
 use serde_json::{Map, Value, json};
 use std::{
@@ -136,8 +138,16 @@ fn fail(code: i32, message: &str) -> ! {
     exit(code)
 }
 
-/// Exits as Claude Code does when it ends normally, removing its socket.
+/// Exits as Claude Code does when it ends normally, removing its socket,
+/// after `FAKE_CLAUDE_EXIT_DELAY_MS` (none by default): Claude Code 2.1.341
+/// takes 15 to 100 ms to exit after `result`.
 fn finish(code: i32) -> ! {
+    if let Some(delay) = env::var("FAKE_CLAUDE_EXIT_DELAY_MS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+    {
+        thread::sleep(Duration::from_millis(delay));
+    }
     if let Some((path, _)) = SOCKET.get() {
         let _ = std::fs::remove_file(path);
     }

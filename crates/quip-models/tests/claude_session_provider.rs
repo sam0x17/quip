@@ -248,11 +248,31 @@ struct Step {
     text: String,
 }
 
-async fn drain(mut stream: ClaudeSessionStream) -> Step {
+async fn drain(stream: ClaudeSessionStream) -> Step {
+    drain_with(stream, None).await.0
+}
+
+/// Drains `stream`; with a `tick`, as the executor does, racing each
+/// `next_event` with a timer in a biased `select!`, so that a call is
+/// dropped whenever the timer fires first. The step, and how many calls
+/// were dropped.
+async fn drain_with(mut stream: ClaudeSessionStream, tick: Option<Duration>) -> (Step, usize) {
     let mut events = Vec::new();
     let mut failed = None;
+    let mut dropped = 0;
     loop {
-        match stream.next_event().await {
+        let event = match tick {
+            None => stream.next_event().await,
+            Some(tick) => tokio::select! {
+                biased;
+                () = tokio::time::sleep(tick) => {
+                    dropped += 1;
+                    continue;
+                }
+                event = stream.next_event() => event,
+            },
+        };
+        match event {
             Ok(Some(event)) => events.push(event),
             Ok(None) => break,
             Err(error) => {
@@ -272,12 +292,13 @@ async fn drain(mut stream: ClaudeSessionStream) -> Step {
     if let Some(error) = failed {
         assert_eq!(result.as_ref().unwrap_err(), &error);
     }
-    Step {
+    let step = Step {
         events,
         result,
         report,
         text,
-    }
+    };
+    (step, dropped)
 }
 
 async fn run_step(provider: &ClaudeSessionProvider, request: CompletionRequest) -> Step {
@@ -1112,6 +1133,81 @@ async fn a_cancel_leaves_no_process_and_no_step() {
         until("the step's claude is gone", || !running(pid)).await;
         rig.no_steps_left().await;
     }
+}
+
+/// The executor races `next_event` with its progress flush in a biased
+/// `select!`, so calls are dropped mid-step, also while Claude Code takes
+/// its time to exit after `result`. A dropped call loses nothing: the exit
+/// is waited for, not abandoned, so the step knows how the process ended
+/// and nothing was killed; the held ask's denial is written whole after
+/// `message_stop`; and an early exit still says why.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_step_drained_beside_a_timer_loses_nothing() {
+    let rig = Rig::new().await;
+    let slow_exit = |settings: &mut ClaudeSessionSettings| {
+        let snapshot = (*settings.snapshot)
+            .clone()
+            .with("FAKE_CLAUDE_EXIT_DELAY_MS", "100");
+        settings.snapshot = Arc::new(snapshot);
+    };
+    let provider = rig.provider_with("text", slow_exit);
+    let tick = Some(Duration::from_millis(2));
+
+    rig.fake.push(anthropic::text(MODEL, "Nine at night."));
+    let stream = provider.stream(conversation()).await.unwrap();
+    let (step, dropped) = drain_with(stream, tick).await;
+    assert!(dropped > 10, "only {dropped} calls were dropped");
+    assert_eq!(step.result.as_ref().unwrap().text, "Nine at night.");
+    let exit = step.report.exit.expect("the exit was waited for");
+    assert_eq!((exit.code, exit.killed), (Some(0), None));
+    assert!(exit.peak_rss.is_some());
+    rig.take_protocol();
+    rig.no_steps_left().await;
+
+    rig.fake.push(parallel_calls(Duration::from_millis(300)));
+    let stream = provider.stream(conversation()).await.unwrap();
+    let (step, dropped) = drain_with(stream, tick).await;
+    assert!(dropped > 10, "only {dropped} calls were dropped");
+    assert_eq!(step.result.as_ref().unwrap().tool_calls.len(), 2);
+    let report = &step.report;
+    assert_eq!((report.asks, report.denied), (1, 1));
+    assert_eq!(report.terminal_reason.as_deref(), Some("aborted_tools"));
+    assert!(report.drift.is_empty(), "{:?}", report.drift);
+    let exit = report.exit.expect("the exit was waited for");
+    assert_eq!((exit.code, exit.killed), (Some(0), None));
+    let log = rig.take_protocol();
+    let denies = events_of(&log, "deny");
+    assert_eq!(denies.len(), 1);
+    assert_eq!(denies[0]["after_stop"], true);
+    let denied = position(&log, |entry| entry["event"] == "deny");
+    let closed = position(&log, |entry| entry["event"] == "stdin_closed");
+    assert!(denied < closed, "{log:?}");
+    rig.no_steps_left().await;
+
+    rig.fake.push(stopped_by("max_tokens"));
+    let stream = provider.stream(conversation()).await.unwrap();
+    let (step, _) = drain_with(stream, tick).await;
+    assert_eq!(step.result.unwrap_err().kind, ErrorKind::Truncated);
+    let exit = step.report.exit.expect("the exit was waited for");
+    assert_eq!(exit.killed, Some(KillReason::Stopped));
+    rig.no_steps_left().await;
+
+    let provider = rig.provider("crash_before_init");
+    let stream = provider.stream(conversation()).await.unwrap();
+    let (step, _) = drain_with(stream, Some(Duration::from_millis(1))).await;
+    let error = step.result.unwrap_err();
+    assert!(
+        error
+            .message
+            .starts_with("Claude Code exited before it started: fake claude: crashed"),
+        "{}",
+        error.message
+    );
+    assert_eq!(
+        step.report.exit.expect("the exit was waited for").code,
+        Some(1)
+    );
+    rig.no_steps_left().await;
 }
 
 /// A first message with no context lines has nothing to resume at.

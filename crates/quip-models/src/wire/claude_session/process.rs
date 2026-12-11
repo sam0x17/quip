@@ -12,7 +12,10 @@
 //!   step for the next call, and the watchdogs count from the spawn or the
 //!   last line, not from the call.
 //! - **Writing.** [`StepProcess::send`] writes one stdin line under the
-//!   same watchdog, so a `claude` that stops reading is killed too.
+//!   same watchdog, so a `claude` that stops reading is killed too. Lines
+//!   wait in the step until they are written whole ([`StepProcess::queue`],
+//!   [`StepProcess::flush`]), so a dropped write tears no line: the next
+//!   write finishes it first.
 //! - **Cancel.** Dropping a [`StepProcess`] that hasn't finished kills its
 //!   group with `SIGKILL`, removes the step directory, and reaps the child in
 //!   the background, removing the directory again once it is gone. No
@@ -160,10 +163,6 @@ pub enum StepError {
     OutputTooLarge(usize),
     #[error("reading from or writing to claude failed ({0})")]
     Io(io::ErrorKind),
-    /// An earlier [`StepProcess::send`] was dropped or failed partway, so
-    /// stdin may end in part of a line; the step can't go on.
-    #[error("an earlier write to claude's stdin stopped partway")]
-    TornWrite,
 }
 
 /// Everything one step runs: the program, its arguments, its whole
@@ -332,8 +331,13 @@ pub struct StepProcess {
     partial: Vec<u8>,
     /// When the current watchdog period began: the spawn, then each line.
     last_line: Instant,
-    /// A [`Self::send`] began and didn't finish.
-    torn_write: bool,
+    /// Lines queued for stdin, kept here so that a dropped [`Self::flush`]
+    /// loses and repeats none of them.
+    outbox: Vec<u8>,
+    /// How many of the outbox's bytes are written.
+    written: usize,
+    /// [`Self::close_stdin`] waits for the outbox.
+    closing: bool,
     stderr: Option<JoinHandle<(Vec<u8>, bool)>>,
     sampler: JoinHandle<()>,
     peak_rss: Arc<AtomicU64>,
@@ -357,6 +361,7 @@ impl fmt::Debug for StepProcess {
             .field("lines", &self.lines)
             .field("output", &self.output)
             .field("partial_bytes", &self.partial.len())
+            .field("queued_bytes", &(self.outbox.len() - self.written))
             .field("step", &self.step)
             .finish()
     }
@@ -462,7 +467,9 @@ impl StepProcess {
             stdout,
             partial: Vec::new(),
             last_line: Instant::now(),
-            torn_write: false,
+            outbox: Vec::new(),
+            written: 0,
+            closing: false,
             stderr,
             sampler,
             peak_rss,
@@ -542,49 +549,102 @@ impl StepProcess {
         }
     }
 
-    /// Writes one stdin line; `line` must not hold a newline. The write
-    /// must finish under the watchdog [`Self::next_line`] uses, the startup
-    /// limit before the first stdout line and the idle limit after it: a
-    /// `claude` that stops reading its stdin while Quip writes a large frame
-    /// is killed as one that stops printing is.
+    /// Writes one stdin line, after any line queued before it; `line` must
+    /// not hold a newline. The write must finish under the watchdog
+    /// [`Self::next_line`] uses, the startup limit before the first stdout
+    /// line and the idle limit after it: a `claude` that stops reading its
+    /// stdin while Quip writes a large frame is killed as one that stops
+    /// printing is.
     ///
     /// # Cancel safety
     ///
-    /// Not cancel safe. A dropped call can leave part of the line written,
-    /// so every later call fails with [`StepError::TornWrite`]; drop the
-    /// step instead.
+    /// Cancel safe. Once first polled, the call has queued the whole line,
+    /// and a call dropped before the line is written leaves the rest of it
+    /// queued: the next [`Self::send`] or [`Self::flush`] writes it first,
+    /// so no line is torn or written twice. A call dropped before its first
+    /// poll queued nothing.
     pub async fn send(&mut self, line: &[u8]) -> Result<(), StepError> {
-        if self.torn_write {
-            return Err(StepError::TornWrite);
+        if !self.queue(line) {
+            return Err(StepError::Io(io::ErrorKind::BrokenPipe));
         }
-        let (deadline, timed_out, reason) = self.watchdog();
-        let stdin = self
-            .stdin
-            .as_mut()
-            .ok_or(StepError::Io(io::ErrorKind::BrokenPipe))?;
-        self.torn_write = true;
-        let write = async {
-            stdin.write_all(line).await?;
-            stdin.write_all(b"\n").await?;
-            stdin.flush().await
-        };
-        match tokio::time::timeout_at(deadline, write).await {
-            Err(_) => {
-                self.kill(reason);
-                Err(timed_out)
-            }
-            Ok(Err(error)) => Err(StepError::Io(error.kind())),
-            Ok(Ok(())) => {
-                self.torn_write = false;
-                Ok(())
-            }
-        }
+        self.flush().await
     }
 
-    /// Closes stdin. Claude Code exits once it has finished what it is
-    /// doing.
-    pub fn close_stdin(&mut self) {
+    /// Queues one stdin line for [`Self::flush`]; `line` must not hold a
+    /// newline. `false` once stdin is closed or closing, or a write failed:
+    /// the line is dropped.
+    pub fn queue(&mut self, line: &[u8]) -> bool {
+        if self.stdin.is_none() || self.closing {
+            return false;
+        }
+        self.outbox.extend_from_slice(line);
+        self.outbox.push(b'\n');
+        true
+    }
+
+    /// Writes the queued lines under the watchdog [`Self::send`] uses, then
+    /// closes stdin if [`Self::close_stdin`] asked for it. A missed
+    /// watchdog kills the group; it and a failed write drop what is still
+    /// queued and close stdin, so later lines are refused.
+    ///
+    /// # Cancel safety
+    ///
+    /// Cancel safe. Bytes leave the queue only once written, so a dropped
+    /// call loses and repeats none; the next call goes on where it stopped.
+    pub async fn flush(&mut self) -> Result<(), StepError> {
+        if self.written < self.outbox.len() {
+            let (deadline, timed_out, reason) = self.watchdog();
+            let Some(stdin) = self.stdin.as_mut() else {
+                self.drop_stdin();
+                return Err(StepError::Io(io::ErrorKind::BrokenPipe));
+            };
+            let (outbox, written) = (&self.outbox, &mut self.written);
+            let write = async {
+                while *written < outbox.len() {
+                    // `write` is cancel safe: a dropped call wrote nothing.
+                    match stdin.write(&outbox[*written..]).await? {
+                        0 => return Err(io::Error::from(io::ErrorKind::WriteZero)),
+                        bytes => *written += bytes,
+                    }
+                }
+                stdin.flush().await
+            };
+            let failed = match tokio::time::timeout_at(deadline, write).await {
+                Ok(Ok(())) => None,
+                Ok(Err(error)) => Some(StepError::Io(error.kind())),
+                Err(_) => {
+                    self.kill(reason);
+                    Some(timed_out)
+                }
+            };
+            if let Some(error) = failed {
+                self.drop_stdin();
+                return Err(error);
+            }
+            self.outbox.clear();
+            self.written = 0;
+        }
+        if self.closing {
+            self.stdin = None;
+        }
+        Ok(())
+    }
+
+    /// Closes stdin and drops whatever is still queued for it.
+    fn drop_stdin(&mut self) {
         self.stdin = None;
+        self.outbox = Vec::new();
+        self.written = 0;
+    }
+
+    /// Closes stdin once the queued lines are written, at once when none
+    /// are; [`Self::flush`] writes them. Claude Code exits once it has
+    /// finished what it is doing. No line is queued after this.
+    pub fn close_stdin(&mut self) {
+        self.closing = true;
+        if self.written >= self.outbox.len() {
+            self.drop_stdin();
+        }
     }
 
     /// Kills the group with `SIGKILL`, keeping the first reason. Does
@@ -641,15 +701,23 @@ impl StepProcess {
         Ok(Some(line))
     }
 
-    /// Closes stdin and waits for the leader to exit, killing the group if
-    /// it takes longer than [`Limits::exit_grace`]; then kills whatever is
-    /// left of the group and reaps the leader. The step directory comes
-    /// back in the result, for the audit to read before it goes.
+    /// Closes stdin, dropping any line still queued, and waits for the
+    /// leader to exit, killing the group if it takes longer than
+    /// [`Limits::exit_grace`]; then kills whatever is left of the group and
+    /// reaps the leader. The step directory comes back in the result, for
+    /// the audit to read before it goes.
+    ///
+    /// # Cancel safety
+    ///
+    /// Not cancel safe: the process moves into the call, and a dropped call
+    /// kills the group and removes the step directory, as dropping a
+    /// [`StepProcess`] does. Keep the future to resume it.
     pub async fn finish(mut self) -> StepExit {
         // A high-water mark taken now, while the leader is still alive, sees
         // the whole request, however short it was next to the interval.
         self.sample_rss();
-        self.close_stdin();
+        // Lines still queued are dropped: the step is over.
+        self.drop_stdin();
         // Unread output must not hold the leader up on a full pipe.
         let drain = self.stdout.take().map(|mut stdout| {
             tokio::spawn(async move {
@@ -1372,12 +1440,14 @@ mod tests {
         );
     }
 
-    /// Lines are written whole; a send dropped partway leaves stdin inside a
-    /// line, so the sends after it are refused rather than appended to it.
+    /// Lines are written whole and once: a send dropped partway leaves the
+    /// rest of its line queued, and the next write finishes it before its
+    /// own. Closing stdin waits for the queued lines, and nothing is queued
+    /// after it.
     #[tokio::test]
-    async fn a_dropped_write_refuses_the_writes_after_it() {
+    async fn a_dropped_write_is_finished_by_the_next() {
         let (_dir, mut process) = shell(
-            r#"read -r line; echo "got $line"; sleep 30"#,
+            r#"read -r line; echo "got $line"; sleep 1; wc -l -c"#,
             Limits::default(),
         )
         .await;
@@ -1388,9 +1458,31 @@ mod tests {
         );
         let line = vec![b'x'; 1024 * 1024];
         let dropped = tokio::time::timeout(Duration::from_millis(200), process.send(&line)).await;
-        assert!(dropped.is_err(), "nobody reads the rest");
-        assert_eq!(process.send(b"{}").await.unwrap_err(), StepError::TornWrite);
-        assert_eq!(process.killed(), None);
+        assert!(dropped.is_err(), "nobody reads yet");
+        process.send(b"{}").await.unwrap();
+        assert!(process.queue(b"last"));
+        process.close_stdin();
+        assert!(!process.queue(b"late"), "stdin is closing");
+        process.flush().await.unwrap();
+        assert_eq!(
+            process.send(b"later").await.unwrap_err(),
+            StepError::Io(io::ErrorKind::BrokenPipe)
+        );
+        let counts = process.next_line().await.unwrap().unwrap();
+        let counts: Vec<usize> = String::from_utf8(counts)
+            .unwrap()
+            .split_whitespace()
+            .map(|count| count.parse().unwrap())
+            .collect();
+        assert_eq!(
+            counts,
+            [3, line.len() + 1 + "{}\n".len() + "last\n".len()],
+            "three whole lines, each written once"
+        );
+        assert_eq!(process.next_line().await.unwrap(), None);
+        let exit = process.finish().await;
+        assert!(exit.status.unwrap().success());
+        assert_eq!(exit.killed, None);
     }
 
     fn scratch_step() -> (Layout, StepDir) {
