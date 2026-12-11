@@ -247,7 +247,9 @@ fn a_trusted_folders_project_roots_come_before_every_other_root() {
     roots.skill(additional.join("extra/SKILL.md"), "extra");
     let extra_far = roots.skill(additional.join("far/SKILL.md"), "far");
     let user_edit = roots.skill(roots.home.join(".agents/skills/edit/SKILL.md"), "edit");
-    let codex_review = roots.skill(roots.home.join(".codex/skills/review/SKILL.md"), "review");
+    // The other copies of `edit` and `far` are the same skill; `review`'s
+    // differ.
+    let codex_review = roots.rival(roots.home.join(".codex/skills/review/SKILL.md"), "review");
     roots.skill(roots.home.join(".claude/skills/claude/SKILL.md"), "claude");
     let project_review = roots.skill(roots.cwd.join(".quip/skills/review/SKILL.md"), "review");
     let project_edit = roots.skill(roots.cwd.join(".agents/skills/edit/SKILL.md"), "edit");
@@ -268,7 +270,8 @@ fn a_trusted_folders_project_roots_come_before_every_other_root() {
     };
 
     // Until the folder is trusted its project skills come after the user's,
-    // and each copy a project holds of a name taken earlier is skipped.
+    // and each copy a project holds of a name taken earlier is skipped and
+    // reported, even when it is the same skill.
     let untrusted = catalog(roots.paths(), &settings);
     assert_eq!(
         listed(&untrusted),
@@ -285,14 +288,16 @@ fn a_trusted_folders_project_roots_come_before_every_other_root() {
         collisions(&untrusted),
         [
             (project_review.clone(), codex_review.clone()),
-            (project_edit.clone(), user_edit.clone()),
-            (project_far.clone(), extra_far.clone()),
+            (project_edit.clone(), user_edit),
+            (project_far.clone(), extra_far),
         ]
     );
 
     // A trusted folder's project roots come first, in their own order, and
-    // every other root keeps its place behind them. A built-in skill of a
-    // project skill's name is still replaced without a warning.
+    // every other root keeps its place behind them. A copy they replace is
+    // reported when it differs, and passed over when it is the same skill;
+    // a built-in skill of a project skill's name is still replaced without
+    // a warning.
     let trusted = catalog(roots.paths().with_project_first(true), &settings);
     assert_eq!(
         listed(&trusted),
@@ -305,14 +310,17 @@ fn a_trusted_folders_project_roots_come_before_every_other_root() {
             ("shipped", "builtin"),
         ]
     );
-    assert_eq!(
-        collisions(&trusted),
-        [
-            (extra_far, project_far),
-            (user_edit, project_edit),
-            (codex_review, project_review),
-        ]
-    );
+    assert_eq!(collisions(&trusted), [(codex_review, project_review)]);
+    // Which copy loads never depends on the comparison: each name keeps the
+    // first copy found, the project's.
+    for (name, path) in [("edit", &project_edit), ("far", &project_far)] {
+        let skill = trusted.skills.iter().find(|skill| skill.name == name);
+        assert_eq!(
+            skill.map(|skill| skill.origin()),
+            Some(path.as_path()),
+            "{name}"
+        );
+    }
 
     // With the project roots off the order is the same either way.
     let no_project = SkillSettings {
