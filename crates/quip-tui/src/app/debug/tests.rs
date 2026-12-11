@@ -515,7 +515,6 @@ fn debug_with_arguments_stays_with_a_template_named_debug() {
             }],
             ..ResourceInventory::default()
         },
-        reloaded: false,
     });
     let (tx, mut rx) = mpsc::channel(4);
     app.editor.set_text(" \u{feff}/debug\t\n").unwrap();

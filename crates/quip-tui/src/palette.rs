@@ -331,13 +331,22 @@ impl Probe {
         Self::send(Reports::default())
     }
 
-    /// Ask again, keeping the previous foreground or background when the terminal does not report
-    /// it this time, and the previous palette unless it reports all 16 colors, as Pi's
-    /// `applyTerminalColors` does. With no reply the reports stay as they were.
-    // `/reload` re-queries the terminal once it reloads themes.
-    #[allow(dead_code)]
-    pub(crate) fn requery(previous: Reports) -> Self {
-        Self::send(previous)
+    /// Ask again, as `/reload` does, keeping the previous foreground or background when the
+    /// terminal does not report it this time, and the previous palette unless it reports all 16
+    /// colors, as Pi's `applyTerminalColors` does. With no reply the reports stay as they were.
+    /// A reply this probe is part way through carries over, so its remaining keys complete it
+    /// rather than reaching the editor.
+    pub(crate) fn requery(&mut self, previous: Reports) {
+        let next = Self::send(previous);
+        self.continue_with(next);
+    }
+
+    /// Become `next`, keeping the reply in progress.
+    fn continue_with(&mut self, mut next: Self) {
+        next.pending = std::mem::take(&mut self.pending);
+        next.payload = std::mem::take(&mut self.payload);
+        next.deadline = self.deadline;
+        *self = next;
     }
 
     fn send(reports: Reports) -> Self {
@@ -829,6 +838,27 @@ mod tests {
         assert_eq!(
             probe.take_changed().map(|reports| reports.foreground),
             Some(Some([32; 3]))
+        );
+    }
+
+    #[test]
+    fn a_requery_completes_a_reply_already_arriving() {
+        let previous = fixtures::dark();
+        let background = fixtures::reports(None, Some([243; 3]));
+        let replies = fixtures::replies(&background);
+        let (first, rest) = replies.split_at(5);
+        let mut probe = fixtures::probe(previous.clone());
+        feed(&mut probe, first.to_vec());
+        assert_eq!(probe.take_changed(), None);
+        probe.continue_with(fixtures::probe(previous.clone()));
+        // The rest of the reply completes it in the new probe, and none of its keys leak.
+        feed(&mut probe, rest.to_vec());
+        assert_eq!(
+            probe.take_changed(),
+            Some(Reports {
+                background: Some([243; 3]),
+                ..previous
+            })
         );
     }
 

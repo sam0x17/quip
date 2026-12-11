@@ -199,6 +199,8 @@ enum NoticeContent {
     Session(session::SessionInfo),
     Text(String),
     Status(String),
+    /// Pi's `showWarning` line. The message excludes the `Warning: ` prefix.
+    Warning(String),
     Error(String),
     Panel(Panel),
     /// Whether the fullscreen keys apply.
@@ -489,6 +491,13 @@ impl Transcript {
         self.push_notice(NoticeContent::Error(safe_text(&message)));
     }
 
+    /// Pi's `showWarning`: `Warning: <message>` in the warning color, with
+    /// every line of a multi-line message padded. Unlike status lines,
+    /// warnings never replace each other.
+    pub(crate) fn add_warning(&mut self, message: String) {
+        self.push_notice(NoticeContent::Warning(safe_text(&message)));
+    }
+
     /// An error shown ahead of the chat's history, as Pi shows a startup error before the
     /// messages it renders after it.
     pub(crate) fn add_error_before_history(&mut self, message: String) {
@@ -539,6 +548,15 @@ impl Transcript {
             match &notice.content {
                 NoticeContent::Status(message) | NoticeContent::Text(message) => {
                     rows.padded(message, width, rows.theme.dim, Style::default(), true);
+                }
+                NoticeContent::Warning(message) => {
+                    rows.padded(
+                        &format!("Warning: {message}"),
+                        width,
+                        rows.theme.warning,
+                        Style::default(),
+                        true,
+                    );
                 }
                 NoticeContent::Error(message) => {
                     rows.padded(message, width, rows.theme.error, Style::default(), true);
@@ -1966,6 +1984,58 @@ mod tests {
             assert!(rows.contains(&expected), "{expected:?} in {text}");
         }
         assert_eq!(rows.iter().filter(|row| row.contains(url)).count(), 2);
+    }
+
+    #[test]
+    fn warnings_are_padded_warning_lines_that_never_coalesce() {
+        let warning = Style::new().fg(Color::Indexed(3));
+        let mut transcript = Transcript::new();
+        transcript.set_theme(TranscriptTheme {
+            warning,
+            ..TranscriptTheme::default()
+        });
+        transcript.add_notice("Reloading".into(), true);
+        transcript.add_warning(
+            "MCP servers need attention:\n  notes: failed: \u{1b}[31mspawn ENOENT\nRun /mcp to fix."
+                .into(),
+        );
+        transcript.add_warning("Wait for the current response to finish before reloading.".into());
+        transcript.add_notice("Reloaded".into(), true);
+        let rows = transcript.rows(40).to_vec();
+        let text: Vec<String> = rows
+            .iter()
+            .map(|row| row.to_string().trim_end().to_owned())
+            .collect();
+        assert_eq!(
+            text,
+            [
+                "",
+                " Reloading",
+                "",
+                " Warning: MCP servers need attention:",
+                "   notes: failed: spawn ENOENT",
+                " Run /mcp to fix.",
+                "",
+                " Warning: Wait for the current response",
+                " to finish before reloading.",
+                "",
+                " Reloaded",
+            ]
+        );
+        for row in [3, 4, 5, 7, 8].map(|index| &rows[index]) {
+            let styled: Vec<_> = row
+                .spans
+                .iter()
+                .filter(|span| !span.content.trim().is_empty())
+                .collect();
+            assert!(!styled.is_empty());
+            assert!(
+                styled.iter().all(|span| span.style.fg == warning.fg),
+                "{row:?}"
+            );
+        }
+        transcript.clear_notices();
+        assert!(transcript.rows(40).is_empty());
     }
 
     #[test]

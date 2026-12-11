@@ -37,6 +37,8 @@ pub(crate) enum Action {
     Attach(SessionId),
     Picker,
     CheckEphemeral,
+    /// `/reload` for the attached chat: reads its resources again and restarts its extensions.
+    /// The answer arrives as [`Update::Reloaded`].
     ReloadResources(SessionId),
     /// Runs on a separate connection; the outcome arrives as an update.
     RunExtensionCommand(ExtensionCommandRequest),
@@ -187,7 +189,11 @@ pub(crate) enum Update {
     Resources {
         session_id: SessionId,
         inventory: ResourceInventory,
-        reloaded: bool,
+    },
+    /// The daemon's answer to `/reload`, or why it could not be had.
+    Reloaded {
+        session_id: SessionId,
+        result: Result<ResourceInventory, String>,
     },
     ActiveEphemeral(Vec<SessionId>),
     ExtensionCommands {
@@ -646,29 +652,57 @@ impl Worker {
         .await;
     }
 
-    async fn resources(&mut self, session_id: SessionId, reloaded: bool) {
-        let inventory = match self
+    async fn read_resources(
+        &mut self,
+        session_id: SessionId,
+    ) -> Result<ResourceInventory, TuiError> {
+        match self
             .ask(ClientAction::GetSessionResources { session_id })
-            .await
+            .await?
         {
-            Ok(ServerResult::SessionResources(resources)) => resources,
-            result => {
-                let diagnostic = match result {
-                    Ok(_) => "unexpected resource inventory response".into(),
-                    Err(error) => error.to_string(),
-                };
-                ResourceInventory {
-                    diagnostics: vec![diagnostic],
-                    ..Default::default()
-                }
-            }
-        };
+            ServerResult::SessionResources(resources) => Ok(resources),
+            _ => Err(TuiError::Message(
+                "unexpected resource inventory response".into(),
+            )),
+        }
+    }
+
+    async fn resources(&mut self, session_id: SessionId) {
+        let inventory = self
+            .read_resources(session_id)
+            .await
+            .unwrap_or_else(|error| ResourceInventory {
+                diagnostics: vec![error.to_string()],
+                ..Default::default()
+            });
         self.emit(Update::Resources {
             session_id,
             inventory,
-            reloaded,
         })
         .await;
+    }
+
+    /// `/reload`'s daemon half: the chat's resources read again, then its extensions
+    /// restarted. "Apply saved settings / reload resources" may have restarted the daemon,
+    /// which closed this connection, so a read that lost its connection is made once more on a
+    /// new one. A failed read restarts nothing.
+    async fn reload_resources(&mut self, session_id: SessionId) {
+        let mut result = self.read_resources(session_id).await;
+        if result
+            .as_ref()
+            .is_err_and(|error| !matches!(error, TuiError::Runtime(RuntimeError::Remote(_))))
+        {
+            result = self.read_resources(session_id).await;
+        }
+        let reloaded = result.is_ok();
+        self.emit(Update::Reloaded {
+            session_id,
+            result: result.map_err(|error| error.to_string()),
+        })
+        .await;
+        if reloaded {
+            self.list_extension_commands(session_id, true);
+        }
     }
 
     fn editor_prompt(
@@ -861,6 +895,14 @@ impl Worker {
             return Ok(());
         }
         if self.pending.is_some() || self.pending_attach.is_some() || self.summary.is_some() {
+            if let Action::ReloadResources(session_id) = action {
+                self.emit(Update::Reloaded {
+                    session_id,
+                    result: Err("a previous command is waiting for its receipt".into()),
+                })
+                .await;
+                return Ok(());
+            }
             let draft = match action {
                 Action::CheckEphemeral => return Ok(()),
                 Action::Submit { text, .. } | Action::QueueInput { text, .. } => Some(text),
@@ -997,8 +1039,13 @@ impl Worker {
                     .as_ref()
                     .is_some_and(|session| session.id == id)
                 {
-                    self.resources(id, true).await;
-                    self.list_extension_commands(id, true);
+                    self.reload_resources(id).await;
+                } else {
+                    self.emit(Update::Reloaded {
+                        session_id: id,
+                        result: Err("the chat is no longer open".into()),
+                    })
+                    .await;
                 }
             }
             Action::CheckEphemeral => {
@@ -1687,7 +1734,7 @@ impl Worker {
         }
         self.chat_model_state = None;
         self.chat_models(id, None, false).await;
-        self.resources(id, false).await;
+        self.resources(id).await;
         self.list_extension_commands(id, false);
         self.input_queue = None;
         self.refresh_input_queue(session.id, session.active_branch)

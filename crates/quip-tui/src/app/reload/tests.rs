@@ -1,0 +1,438 @@
+use super::super::tests::{attached, key, running};
+use super::*;
+use crate::{
+    keymap::Action as KeyAction,
+    network::Update,
+    palette::role,
+    settings::{Draft, Session, Snapshot},
+    theme::{BUILTINS, controller::ThemeController, registry::SYSTEM},
+};
+use crossterm::event::{KeyCode, KeyModifiers};
+use quip_types::{PromptTemplateInfo, RunLease, TokenUsage, TurnPreview};
+use ratatui::style::Color;
+use std::{ffi::OsString, path::Path};
+
+/// A theme file copying Pi's dark theme, named `name`, with its own accent.
+fn theme_file(dir: &Path, name: &str, accent: &str) {
+    let mut document: serde_json::Value = serde_json::from_str(BUILTINS[0].1).unwrap();
+    document["name"] = name.into();
+    document["colors"]["accent"] = accent.into();
+    std::fs::create_dir_all(dir).unwrap();
+    std::fs::write(dir.join(format!("{name}.json")), document.to_string()).unwrap();
+}
+
+/// A settings host whose saved appearance is `appearance`.
+struct Saved(Appearance);
+
+struct Unsaved;
+
+impl Session for Unsaved {
+    fn validate(&self, _draft: &Draft) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn save(self: Arc<Self>, _draft: Option<Draft>) -> crate::settings::SaveFuture {
+        Box::pin(async { Err("unused".into()) })
+    }
+}
+
+impl Source for Saved {
+    fn open(&self, _paths: &RuntimePaths) -> Result<Snapshot, String> {
+        Ok(Snapshot {
+            draft: Draft {
+                appearance: self.0.clone(),
+                ..Draft::default()
+            },
+            models: Vec::new(),
+            max_instances: None,
+            session: Arc::new(Unsaved),
+            theme_paths: Vec::new(),
+        })
+    }
+}
+
+/// The terminal's files under a temporary config directory, read with an empty environment so
+/// nothing outside it is read.
+fn client_load(config: &Path, source: Option<&dyn Source>) -> ClientLoad {
+    let paths = RuntimePaths::new(config.join("state"), config).unwrap();
+    ClientLoad::from(presentation::load_in(
+        &paths,
+        source,
+        &Presentation::default(),
+        Platform::default(),
+        |_: &str| None::<OsString>,
+        config,
+    ))
+}
+
+/// The terminal's half, read.
+fn read(load: ClientLoad) -> Client {
+    Client::Read(Some(Box::new(load)))
+}
+
+/// The transcript's lines, without blank ones.
+fn lines(app: &mut App) -> Vec<String> {
+    app.transcript
+        .rows(100)
+        .iter()
+        .map(|row| row.to_string().trim().to_owned())
+        .filter(|row| !row.is_empty())
+        .collect()
+}
+
+fn exit_keys(app: &App) -> Vec<String> {
+    app.keymap
+        .keys(KeyAction::AppExit)
+        .iter()
+        .map(|key| key.raw().to_owned())
+        .collect()
+}
+
+/// An attached chat whose theme setting names `mint`, a theme in its config directory, and
+/// whose terminal shows it.
+fn themed_chat(config: &Path) -> App {
+    theme_file(&config.join("themes"), "mint", "#00ff88");
+    let mut app = attached();
+    let load = client_load(config, None);
+    app.theme = ThemeController::new(load.themes, Some("mint".into()), None, None);
+    app.theme.set_truecolor(true);
+    app.apply_theme();
+    app
+}
+
+/// Submit `/reload` from the editor.
+fn reload(app: &mut App, actions: &mpsc::Sender<Action>) {
+    app.editor.set_text("/reload").unwrap();
+    app.key(key(KeyCode::Enter, KeyModifiers::NONE), actions);
+}
+
+#[test]
+fn pi_refuses_while_a_response_streams_or_compaction_runs() {
+    let (tx, mut rx) = mpsc::channel(4);
+    let mut app = attached();
+    app.run = Some(running(&app));
+    reload(&mut app, &tx);
+    assert!(rx.try_recv().is_err());
+    assert!(!app.reloading());
+    assert_eq!(app.editor.text(), "");
+    assert_eq!(
+        lines(&mut app),
+        ["Warning: Wait for the current response to finish before reloading."]
+    );
+    assert_eq!(
+        app.transcript.rows(100)[1].spans[1].style.fg,
+        role("warning").fg
+    );
+
+    // Automatic compaction during the response.
+    let run = app.run.clone().unwrap();
+    app.update(Update::Preview(TurnPreview {
+        lease: RunLease {
+            run_id: run.id,
+            epoch: run.epoch,
+        },
+        stream_id: "compaction".into(),
+        revision: 1,
+        phase: TurnPhase::Compacting,
+        text: String::new(),
+        thinking: String::new(),
+        tools: Vec::new(),
+        usage: TokenUsage::default(),
+        truncated: false,
+        text_offset: 0,
+        thinking_offset: 0,
+    }));
+    reload(&mut app, &tx);
+    assert!(rx.try_recv().is_err());
+    assert_eq!(
+        lines(&mut app).last().unwrap(),
+        "Warning: Wait for compaction to finish before reloading."
+    );
+
+    // `/compact` waits for its receipt, yet the refusal answers at once.
+    let mut app = attached();
+    app.editor.set_text("/compact").unwrap();
+    app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+    assert!(rx.try_recv().is_ok());
+    assert!(app.pending);
+    reload(&mut app, &tx);
+    assert!(rx.try_recv().is_err());
+    assert!(!app.reloading());
+    assert_eq!(app.editor.text(), "");
+    assert_eq!(
+        lines(&mut app).last().unwrap(),
+        "Warning: Wait for compaction to finish before reloading."
+    );
+    // Any other `/reload` while a receipt is pending keeps its draft.
+    let mut app = attached();
+    app.pending = true;
+    reload(&mut app, &tx);
+    assert_eq!(app.editor.text(), "/reload");
+    assert!(!app.reloading());
+}
+
+#[test]
+fn a_failed_daemon_half_changes_nothing_in_the_terminal() {
+    let config = tempfile::tempdir().unwrap();
+    let (tx, mut rx) = mpsc::channel(4);
+    let mut app = themed_chat(config.path());
+    let accent = role("accent");
+    app.transcript.add_notice("Earlier notice".into(), false);
+    std::fs::write(
+        config.path().join("keybindings.toml"),
+        "\"app.exit\" = \"ctrl+q\"\n",
+    )
+    .unwrap();
+    theme_file(&config.path().join("themes"), "mint", "#123456");
+
+    reload(&mut app, &tx);
+    let id = app.session.as_ref().unwrap().id;
+    assert!(matches!(rx.try_recv().unwrap(), Action::ReloadResources(s) if s == id));
+    assert_eq!(app.status, RELOADING);
+    app.reload.as_mut().unwrap().client = read(client_load(
+        config.path(),
+        Some(&Saved(Appearance {
+            theme: Some("dark".into()),
+            ..Appearance::default()
+        })),
+    ));
+    assert!(!app.poll_reload(), "the daemon has not answered");
+    app.update(Update::Reloaded {
+        session_id: id,
+        result: Err("daemon response timed out; reconnecting".into()),
+    });
+    assert!(app.poll_reload());
+    assert!(!app.reloading());
+    assert_eq!(app.status, "");
+    assert_eq!(
+        lines(&mut app),
+        [
+            "Earlier notice",
+            "Error: Reload failed: daemon response timed out; reconnecting",
+        ]
+    );
+    assert_eq!(exit_keys(&app), ["ctrl+d"]);
+    assert_eq!(app.theme.setting(), Some("mint"));
+    assert_eq!(role("accent"), accent);
+    assert!(!app.query_colors);
+}
+
+#[test]
+fn a_reload_applies_both_halves_in_pi_s_order_with_one_status() {
+    let config = tempfile::tempdir().unwrap();
+    let (tx, mut rx) = mpsc::channel(4);
+    let mut app = themed_chat(config.path());
+    assert_eq!(role("accent").fg, Some(Color::Rgb(0x00, 0xff, 0x88)));
+    // Ctrl+T shows thinking, which the saved choice hides; Ctrl+O expands tools.
+    app.apply_appearance(Appearance {
+        hide_thinking: true,
+        ..Appearance::default()
+    });
+    app.thinking = true;
+    app.tools = true;
+    app.transcript.add_error("Error: an earlier error".into());
+    std::fs::write(
+        config.path().join("keybindings.toml"),
+        "\"app.exit\" = \"ctrl+q\"\n",
+    )
+    .unwrap();
+    // The file and the setting change, and a new theme appears.
+    theme_file(&config.path().join("themes"), "mint", "#123456");
+    theme_file(&config.path().join("themes"), "rose", "#ff0088");
+
+    reload(&mut app, &tx);
+    let id = app.session.as_ref().unwrap().id;
+    assert!(matches!(rx.try_recv().unwrap(), Action::ReloadResources(s) if s == id));
+    // A second `/reload` while the first runs adds nothing.
+    reload(&mut app, &tx);
+    assert!(rx.try_recv().is_err());
+    app.reload.as_mut().unwrap().client = read(client_load(
+        config.path(),
+        Some(&Saved(Appearance {
+            hide_thinking: true,
+            theme: Some("rose".into()),
+            ..Appearance::default()
+        })),
+    ));
+    app.update(Update::Reloaded {
+        session_id: id,
+        result: Ok(ResourceInventory {
+            templates: vec![PromptTemplateInfo {
+                name: "review".into(),
+                description: "Review changes".into(),
+                argument_hint: None,
+                path: "/project/.pi/prompts/review.md".into(),
+            }],
+            ..ResourceInventory::default()
+        }),
+    });
+    assert!(app.poll_reload());
+    assert_eq!(app.status, "");
+    // Pi's rebuild drops the earlier error, and one status follows.
+    assert_eq!(lines(&mut app), [RELOADED]);
+    assert_eq!(exit_keys(&app), ["ctrl+q"]);
+    assert_eq!(app.theme.setting(), Some("rose"));
+    assert_eq!(role("accent").fg, Some(Color::Rgb(0xff, 0x00, 0x88)));
+    assert_eq!(
+        app.theme.registry().names(),
+        [SYSTEM, "dark", "light", "mint", "rose"]
+    );
+    assert!(
+        app.query_colors,
+        "the terminal is asked for its colors again"
+    );
+    assert_eq!(app.resources.templates[0].name, "review");
+    // The saved Show thinking choice did not change, so Ctrl+T's stays, and Ctrl+O's too.
+    assert!(app.thinking);
+    assert!(app.tools);
+
+    // A saved choice that changed applies, and a theme that cannot load reports after the
+    // rebuild and before the status.
+    reload(&mut app, &tx);
+    rx.try_recv().unwrap();
+    app.reload.as_mut().unwrap().client = read(client_load(
+        config.path(),
+        Some(&Saved(Appearance {
+            hide_thinking: false,
+            theme: Some("absent".into()),
+            ..Appearance::default()
+        })),
+    ));
+    app.update(Update::Reloaded {
+        session_id: id,
+        result: Ok(ResourceInventory::default()),
+    });
+    assert!(app.poll_reload());
+    assert_eq!(
+        lines(&mut app),
+        [
+            "Error: Failed to load theme \"absent\": Theme not found: absent",
+            "Fell back to the system theme.",
+            RELOADED,
+        ]
+    );
+    assert!(app.thinking);
+    assert_eq!(app.saved_hide_thinking, Some(false));
+}
+
+#[test]
+fn a_reload_keeps_use_theme_and_the_setting_when_settings_cannot_be_read() {
+    let config = tempfile::tempdir().unwrap();
+    let (tx, mut rx) = mpsc::channel(4);
+    theme_file(&config.path().join("themes"), "mint", "#00ff88");
+    let mut app = attached();
+    let load = client_load(config.path(), None);
+    app.theme = ThemeController::new(load.themes, Some("dark".into()), Some("mint".into()), None);
+    app.theme.set_truecolor(true);
+    app.apply_theme();
+    theme_file(&config.path().join("themes"), "mint", "#123456");
+    reload(&mut app, &tx);
+    let id = app.session.as_ref().unwrap().id;
+    rx.try_recv().unwrap();
+    // No settings host: the saved setting stays as it was.
+    app.reload.as_mut().unwrap().client = read(client_load(config.path(), None));
+    app.update(Update::Reloaded {
+        session_id: id,
+        result: Ok(ResourceInventory::default()),
+    });
+    assert!(app.poll_reload());
+    assert_eq!(app.theme.setting(), Some("dark"));
+    assert_eq!(app.theme.run_override(), Some("mint"));
+    assert_eq!(role("accent").fg, Some(Color::Rgb(0x12, 0x34, 0x56)));
+}
+
+#[test]
+fn without_a_chat_only_the_terminal_s_files_reload() {
+    let config = tempfile::tempdir().unwrap();
+    let (tx, mut rx) = mpsc::channel(4);
+    let mut app = App::default();
+    app.transcript.add_notice("Earlier notice".into(), false);
+    reload(&mut app, &tx);
+    assert!(rx.try_recv().is_err(), "nothing goes to the daemon");
+    assert!(app.reloading());
+    assert_eq!(app.editor.text(), "");
+    std::fs::write(
+        config.path().join("keybindings.json"),
+        r#"{"app.exit": "ctrl+q"}"#,
+    )
+    .unwrap();
+    app.reload.as_mut().unwrap().client = read(client_load(config.path(), None));
+    assert!(app.poll_reload());
+    assert_eq!(lines(&mut app), [RELOADED_CLIENT]);
+    assert_eq!(exit_keys(&app), ["ctrl+q"]);
+
+    // Without paths, as here, the terminal reads nothing and still answers.
+    reload(&mut app, &tx);
+    assert!(app.poll_reload());
+    assert_eq!(lines(&mut app), [RELOADED_CLIENT]);
+}
+
+#[test]
+fn each_half_waits_for_the_other() {
+    let (tx, mut rx) = mpsc::channel(4);
+    let mut app = attached();
+    let id = app.session.as_ref().unwrap().id;
+    reload(&mut app, &tx);
+    rx.try_recv().unwrap();
+    let (sender, receiver) = oneshot::channel();
+    app.reload.as_mut().unwrap().client = Client::Reading(receiver);
+    app.update(Update::Reloaded {
+        session_id: id,
+        result: Ok(ResourceInventory::default()),
+    });
+    assert!(
+        !app.poll_reload(),
+        "the terminal's files are still being read"
+    );
+    assert_eq!(app.status, RELOADING);
+    let config = tempfile::tempdir().unwrap();
+    assert!(sender.send(client_load(config.path(), None)).is_ok());
+    assert!(app.poll_reload());
+    assert_eq!(lines(&mut app), [RELOADED]);
+    assert!(std::mem::take(&mut app.query_colors));
+
+    // A read that stopped changes nothing of the terminal's, and the reload still ends.
+    reload(&mut app, &tx);
+    rx.try_recv().unwrap();
+    let (sender, receiver) = oneshot::channel::<ClientLoad>();
+    app.reload.as_mut().unwrap().client = Client::Reading(receiver);
+    drop(sender);
+    app.update(Update::Reloaded {
+        session_id: id,
+        result: Ok(ResourceInventory::default()),
+    });
+    assert!(app.poll_reload());
+    assert_eq!(lines(&mut app), [RELOADED]);
+    assert!(!app.query_colors);
+}
+
+#[test]
+fn a_reload_of_a_chat_left_meanwhile_ends_without_a_message() {
+    let (tx, mut rx) = mpsc::channel(4);
+    let mut app = attached();
+    let id = app.session.as_ref().unwrap().id;
+    reload(&mut app, &tx);
+    rx.try_recv().unwrap();
+    let other = attached();
+    app.session = other.session.clone();
+    // The left chat's answer is dropped.
+    app.update(Update::Reloaded {
+        session_id: id,
+        result: Ok(ResourceInventory::default()),
+    });
+    assert!(app.poll_reload());
+    assert!(!app.reloading());
+    assert_eq!(app.status, "");
+    assert!(lines(&mut app).is_empty());
+}
+
+#[test]
+fn a_failed_request_keeps_the_draft_and_starts_no_reload() {
+    let (tx, _rx) = mpsc::channel(1);
+    let mut app = attached();
+    tx.try_send(Action::Latest).unwrap();
+    reload(&mut app, &tx);
+    assert_eq!(app.editor.text(), "/reload");
+    assert!(!app.reloading());
+    assert_eq!(app.status, "Client queue is busy; try again shortly.");
+}

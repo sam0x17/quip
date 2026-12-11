@@ -58,7 +58,7 @@ pub(crate) fn load(
 }
 
 /// [`load`] with the environment and working directory given.
-fn load_in(
+pub(crate) fn load_in(
     paths: &RuntimePaths,
     source: Option<&dyn Source>,
     options: &Presentation,

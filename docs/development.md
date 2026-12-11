@@ -174,7 +174,7 @@ to an apply class:
 
 | Class | Settings | Takes effect |
 |---|---|---|
-| `client` | `auto_update`, `external_editor`, `[appearance]`, `theme_paths` | In the terminal that saved it; other terminals when they start |
+| `client` | `auto_update`, `external_editor`, `[appearance]`, `theme_paths` | In the terminal that saved it; other terminals when they start, and for the theme, `theme_paths` and Show thinking also at `/reload` |
 | `next_use` | `lightpanda`, `[agents]` (with its own row for `[agents.mail]`), `[mcp]`, `[extensions]`, `prompt_paths` | The next time the daemon uses it, such as before a tool call or the next mail decision |
 | `next_turn` | `system_prompt`, `[skills]` | When the next turn starts; a running turn keeps its prompt and skills |
 | `next_daemon_start` | `[execution]`, `[model_storage]`, `lightpanda_executable`, `lightpanda_idle_timeout_seconds` | When the daemon next starts |
@@ -235,8 +235,9 @@ goes into the draft, and choosing `system` removes the setting. **Save and
 apply changes** applies it at once in this terminal; other terminals use it
 when they start. Discarding the draft returns to the theme shown before. While
 this terminal shows another theme than the file names, because the coming
-`--use-theme` flag selects one for the run or the file was edited after the
-terminal started, the row reads, for example, `Theme: dark (this run: light)`.
+`--use-theme` flag selects one for the run or the file was edited since the
+terminal started or last ran `/reload`, the row reads, for example,
+`Theme: dark (this run: light)`.
 Opening the panel keeps the theme shown rather than previewing the file's, so
 it never undoes `--use-theme` or applies a hand edit by itself. Saving a theme chosen in the submenu, even the saved one, applies it
 and ends `--use-theme`, as in Pi.
@@ -331,10 +332,11 @@ as written, so a list copied from Pi never makes the settings unreadable. A
 relative entry starts at the config directory, not at the chat's working
 directory as `prompt_paths` does, and a leading `~` names the home directory.
 It takes at most 128 nonempty UTF-8 paths of at most 4096 bytes each, without
-NUL. The terminal reads both keys when it starts. A theme chosen in the
-settings panel and saved also applies at once in the terminal that saved it; a
-hand edit, or a change to `theme_paths`, takes effect in the next terminal, even
-when the panel saves other settings in the meantime. Neither is
+NUL. The terminal reads both keys when it starts and at `/reload`. A theme
+chosen in the settings panel and saved also applies at once in the terminal
+that saved it; a hand edit, or a change to `theme_paths`, takes effect at the
+next `/reload` or in the next terminal, even when the panel saves other
+settings in the meantime. Neither is
 written at its default, but a `theme_paths = []` written by hand stays in the
 file, and saving it reports no change. A build from before these keys refuses a
 file that contains either key, even `theme_paths = []`, so remove them before
@@ -1975,16 +1977,18 @@ message text. The terminal does not draw images inline yet.
 Colors follow the theme that `[appearance] theme` names, or Pi's generated
 `system` theme without one. A theme file, or Pi's built-in `dark` or `light`,
 colors the first frame. For the `system` theme, the client asks the terminal at
-startup for its foreground, background and 16 palette colors. It draws with
-Pi's ANSI fallbacks until they arrive, then repaints everything, including
-saved Markdown, with colors solved from them. Transcript notices and labels
-use the theme tokens of their Pi counterparts: status and history notices,
-truncation notes and imported-entry notes use `dim`, interrupted output `error`,
-unexecuted tool fragments `warning`, and the labels of custom messages, skills,
-panels and agent activity a bold `customMessageLabel`. As in Pi, the text of
-those cards uses `customMessageText`, but their labels and the headings, quotes
-and code in their Markdown do not. The Q logo keeps its own colors under every
-theme, and picks them from the background the terminal reports.
+startup, and again at `/reload`, for its foreground, background and 16 palette
+colors. It draws with Pi's ANSI fallbacks until they first arrive, then
+repaints everything, including saved Markdown, with colors solved from them. A
+color the terminal does not report again at `/reload` keeps its earlier value.
+Transcript notices and labels use the theme tokens of their Pi counterparts:
+status and history notices, truncation notes and imported-entry notes use `dim`,
+interrupted output `error`, unexecuted tool fragments `warning`, and the labels
+of custom messages, skills, panels and agent activity a bold
+`customMessageLabel`. As in Pi, the text of those cards uses
+`customMessageText`, but their labels and the headings, quotes and code in their
+Markdown do not. The Q logo keeps its own colors under every theme, and picks
+them from the background the terminal reports.
 
 | Control | Behavior |
 | --- | --- |
@@ -2114,6 +2118,28 @@ installed version and source revision with a link to the commit history.
 fullscreen mode a Fullscreen table follows Pi's tables. It is a Quip
 addition, since Pi has no fullscreen mode, and regular mode leaves it out
 because its keys work only in fullscreen.
+
+`/reload` reads the keybinding file, the saved settings and the theme files
+again and asks the terminal for its colors again. In a chat, the daemon reads
+the chat's context files and prompt templates again at the same time, and then
+restarts its extensions. While the two halves run, the status line reads Pi's
+`Reloading keybindings, extensions, skills, prompts, themes, and context
+files...`, which Pi shows in a box in the editor's place. Nothing changes until
+both have finished. If the daemon's half fails, the transcript shows Pi's
+`Error: Reload failed: <message>` and the terminal keeps its keymap, theme and
+settings. Otherwise, as in Pi, earlier status, warning and error lines leave
+the transcript, the keymap and theme files are replaced, and the saved theme
+applies, with `--use-theme` kept and Pi's fallback notice for a theme that
+cannot load. The saved **Show thinking** choice applies only when it changed,
+so a Ctrl-T choice stays, as it does in Pi, whose Ctrl-T saves it; the Ctrl-O
+choice stays too. One line then reads `Reloaded keybindings, extensions,
+skills, prompts, themes, and context files`. With no chat open, only the
+terminal's files reload and the line reads `Reloaded keybindings and themes`;
+Pi always has a session, so this case is Quip's. While a response streams,
+`/reload` answers `Warning: Wait for the current response to finish before
+reloading.`, and while compaction or a branch summary runs, `Warning: Wait for
+compaction to finish before reloading.`, and nothing reloads.
+
 Available commands also include `/settings`, `/model`, `/effort`, `/goal`, `/tree`,
 `/fork`, `/clone`, `/new`, `/delete`,
 `/resume [ID]`, `/pause`, `/run-resume`, `/reconcile`, `/agents`, `/session`,
@@ -2287,7 +2313,8 @@ a change has held for one look it reads the file again away from the screen's
 work and repaints with it. A file that is missing or does not load keeps the
 last theme that did, without a note. `system`, the built-in `dark` and `light`,
 a custom theme of either name and a theme with no file in either directory are
-not watched.
+not watched. `/reload` reads every theme file again and lists the problems it
+finds under `[Theme conflicts]`.
 
 ### Print, piped input, and JSONL
 
@@ -2778,16 +2805,17 @@ Alt+Up and Alt+Down. In addition, a key such as `!` that a terminal types with
 Shift also matches when the terminal reports the Shift, which Pi's CSI-u
 reading does not.
 
-At startup the terminal reads `keybindings.toml` or `keybindings.json` from the
-config directory, or else Pi's `keybindings.json` from its agent directory
-(`PI_CODING_AGENT_DIR`, else `~/.pi/agent`). It notes each entry Pi would
-ignore, and each key that two actions on the same screen both claim when the
-file set one of them. A file that cannot be read or parsed leaves Pi's
-defaults in place, and a parse error gives the parser's line and column. The
-notes leave out the file's path, which is kept beside them to head the list, as
-Pi lists a theme file's diagnostics under its path. Key handling does not read
-this keymap yet, so the file has no effect, and the Keybindings row of
-`/settings` → Appearance reads `defaults`.
+At startup and at `/reload` the terminal reads `keybindings.toml` or
+`keybindings.json` from the config directory, or else Pi's `keybindings.json`
+from its agent directory (`PI_CODING_AGENT_DIR`, else `~/.pi/agent`). It notes
+each entry Pi would ignore, and each key that two actions on the same screen
+both claim when the file set one of them. A file that cannot be read or parsed
+leaves Pi's defaults in place at startup and the keymap in use at `/reload`, and
+a parse error gives the parser's line and column. The notes leave out the file's
+path, which is kept beside them to head the list, as Pi lists a theme file's
+diagnostics under its path. Key handling does not read this keymap yet, so the
+file has no effect, and the Keybindings row of `/settings` → Appearance reads
+`defaults`.
 
 Model downloads, backend installation, live browser checks, long-context tests,
 memory measurements, and NVIDIA qualification run separately from this workflow.

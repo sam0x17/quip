@@ -146,8 +146,6 @@ impl ThemeController {
     }
 
     /// The terminal's color reports so far, from which a re-query starts.
-    // `/reload` re-queries the terminal from these.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn reports(&self) -> &Reports {
         &self.reports
     }
@@ -209,6 +207,23 @@ impl ThemeController {
         self.run_override = None;
         self.setting = setting;
         self.preview = None;
+        self.apply()
+    }
+
+    /// Pi's `/reload`: the theme files loaded again and, when the settings could be read, the
+    /// saved setting read again (`Some(None)` for none). `--use-theme` stays, a preview ends,
+    /// and the watch starts over on the reloaded files. Then [`Self::apply`], with its notice.
+    pub(crate) fn reload(
+        &mut self,
+        registry: Registry,
+        setting: Option<Option<String>>,
+    ) -> Option<String> {
+        self.registry = registry;
+        if let Some(setting) = setting {
+            self.setting = setting;
+        }
+        self.preview = None;
+        self.watch = None;
         self.apply()
     }
 
@@ -571,6 +586,30 @@ mod tests {
             cli: &[] as &[PathBuf],
             no_themes: false,
         })
+    }
+
+    #[test]
+    fn a_reload_takes_new_files_and_the_saved_setting_but_keeps_use_theme() {
+        let (root, mut controller) = make(Some("mint"), Some("rose"));
+        controller.apply();
+        controller.preview(Some("light".into()));
+        write_theme(&root, "rose", "#123456");
+        assert_eq!(
+            controller.reload(rebuild(&root), Some(Some("dark".into()))),
+            None
+        );
+        assert_eq!(controller.setting(), Some("dark"));
+        assert_eq!(controller.run_override(), Some("rose"));
+        assert_eq!(controller.previewing(), None);
+        assert_eq!(controller.active(), "rose");
+        assert_eq!(accent(), Some(Color::Rgb(0x12, 0x34, 0x56)));
+        // Settings that could not be read keep the setting; a saved theme that cannot load
+        // reports once `--use-theme` has ended.
+        controller.save(Some("absent".into()));
+        assert!(controller.reload(rebuild(&root), None).is_some());
+        assert_eq!(controller.setting(), Some("absent"));
+        assert_eq!(controller.reload(rebuild(&root), Some(None)), None);
+        assert_eq!(controller.active(), "system");
     }
 
     fn stamp(len: u64, second: u64, inode: u64) -> Option<Stamp> {

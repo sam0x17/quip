@@ -10,6 +10,7 @@ mod extensions;
 mod input;
 mod models;
 mod picker;
+mod reload;
 pub(crate) mod render;
 mod scroll;
 mod search;
@@ -163,9 +164,11 @@ pub(crate) async fn run(
     app.theme = ThemeController::new(
         registry,
         setting,
-        presentation.use_theme,
+        presentation.use_theme.clone(),
         std::env::var("COLORFGBG").ok(),
     );
+    // `/reload` reads the theme files again with the same flags.
+    app.presentation = presentation;
     let mut probe = Probe::query();
     app.truecolor = probe.truecolor();
     app.theme.set_truecolor(app.truecolor);
@@ -275,7 +278,7 @@ pub(crate) async fn run(
                 },
                 None => return Err(TuiError::Message("terminal client worker stopped".into())),
             },
-            _ = draw.tick(), if dirty || app.is_working() || app.running_shell().is_some() || app.branch_summary_working() || app.compaction.is_some() || probe.needs_tick() || app.settings_pending() || app.picker_flash.is_some() => {
+            _ = draw.tick(), if dirty || app.is_working() || app.running_shell().is_some() || app.branch_summary_working() || app.compaction.is_some() || probe.needs_tick() || app.settings_pending() || app.reloading() || app.picker_flash.is_some() => {
                 let mut exit = false;
                 probe.tick(|event| {
                     let (quit, redraw) = app.event(event, &actions);
@@ -285,6 +288,7 @@ pub(crate) async fn run(
                 if exit { break; }
                 dirty |= app.take_palette(&mut probe);
                 dirty |= app.poll_settings(&actions);
+                dirty |= app.poll_reload();
                 dirty |= app.poll_flash();
                 if dirty || app.is_working() || app.running_shell().is_some() || app.branch_summary_working() || app.compaction.is_some() {
                     if layout == TerminalMode::Regular {
@@ -298,6 +302,10 @@ pub(crate) async fn run(
             },
         }
         dirty |= app.sync_theme_preview();
+        // `/reload` asks the terminal for its colors again, keeping those it reported before.
+        if std::mem::take(&mut app.query_colors) {
+            probe.requery(app.theme.reports().clone());
+        }
         if !app.attachments.reading {
             paste_read = None;
             while app.attachments.paste.is_none()
@@ -536,6 +544,16 @@ struct App {
     held_errors: Vec<String>,
     /// Whether the terminal renders 24-bit color.
     truecolor: bool,
+    /// This run's theme flags, which `/reload` reads the theme files with again.
+    presentation: crate::Presentation,
+    /// Set when the terminal's colors should be asked for again, as `/reload` does.
+    query_colors: bool,
+    /// The `/reload` waiting for the daemon and the terminal's own files.
+    reload: Option<reload::Reload>,
+    /// The saved Show thinking choice last applied, at startup or by a `/settings` save.
+    /// Ctrl+T, which Pi saves, changes only `thinking`, so `/reload` applies the saved choice
+    /// only when the file changed it.
+    saved_hide_thinking: Option<bool>,
     /// Pi's keybinding actions and their keys. Key handling and the header's
     /// `[Keybinding issues]` read these next; until then the app only holds them.
     #[allow(dead_code)]
@@ -623,6 +641,10 @@ impl Default for App {
             theme: ThemeController::default(),
             held_errors: Vec::new(),
             truecolor: false,
+            presentation: crate::Presentation::default(),
+            query_colors: false,
+            reload: None,
+            saved_hide_thinking: None,
             // `run` replaces this with the detected platform's keymap before the first frame.
             keymap: Keymap::defaults(Platform::default()),
             keybinding_file: None,
@@ -657,7 +679,13 @@ impl App {
     /// Install the theme the setting names, or the system theme with Pi's notice when it cannot
     /// load, and redraw the transcript with it.
     fn apply_theme(&mut self) {
-        if let Some(notice) = self.theme.apply() {
+        let notice = self.theme.apply();
+        self.theme_applied(notice);
+    }
+
+    /// Show the theme just installed, and Pi's notice when the setting's theme could not load.
+    fn theme_applied(&mut self, notice: Option<String>) {
+        if let Some(notice) = notice {
             let error = format!("Error: {notice}");
             if self.screen == Screen::Picker {
                 self.held_errors.push(error);
@@ -682,6 +710,7 @@ impl App {
     }
 
     fn apply_appearance(&mut self, appearance: quip_types::Appearance) {
+        self.saved_hide_thinking = Some(appearance.hide_thinking);
         self.thinking = !appearance.hide_thinking;
         self.tools = appearance.expand_tool_output;
         self.transcript.set_visibility(self.thinking, self.tools);
@@ -1209,7 +1238,6 @@ impl App {
             Update::Resources {
                 session_id,
                 inventory,
-                reloaded,
             } => {
                 if self
                     .session
@@ -1221,21 +1249,11 @@ impl App {
                     if menu_open {
                         self.refresh_completion();
                     }
-                    if reloaded {
-                        self.pending = false;
-                        self.status = if let Some(diagnostic) = inventory.diagnostics.first() {
-                            format!("Resource reload: {}", safe_text(diagnostic))
-                        } else {
-                            format!(
-                                "Reloaded {} context files and {} prompt templates.",
-                                inventory.instructions.len(),
-                                inventory.templates.len()
-                            )
-                        };
-                    }
                     self.resources = inventory;
                 }
             }
+            // `/reload` writes one status once the terminal's own files are read too.
+            Update::Reloaded { session_id, result } => self.reload_answered(session_id, result),
             Update::ExtensionCommands { session_id, result } => {
                 if self
                     .session
@@ -1780,6 +1798,9 @@ impl App {
             return false;
         }
         if self.pending {
+            if let Some(quit) = self.reload_while_pending(actions) {
+                return quit;
+            }
             if self.compaction.is_some() && self.editor.text().trim() == "/quit" {
                 return true;
             }
@@ -1894,15 +1915,9 @@ impl App {
         match command {
             "/quit" => return true,
             "/reload" => {
-                let Some(session) = &self.session else {
-                    self.status = "Open a chat before reloading its resources.".into();
-                    return false;
-                };
-                if !self.send(actions, Action::ReloadResources(session.id)) {
+                if !self.start_reload(actions) {
                     return false;
                 }
-                self.pending = true;
-                self.status = "Reloading resources...".into();
             }
             "/agents" | "/reconcile" | "/jobs" => {
                 let parsed = match command {
@@ -3343,7 +3358,6 @@ mod tests {
         app.update(Update::Resources {
             session_id: id,
             inventory,
-            reloaded: false,
         });
         app.run = Some(running(&app));
         let (tx, mut rx) = mpsc::channel(2);
@@ -3353,14 +3367,20 @@ mod tests {
             matches!(rx.try_recv().unwrap(), Action::QueueInput {kind: QueuedInputKind::FollowUp, text, ..} if text == "/review feature")
         );
         app.update(Update::Accepted);
+        // Pi refuses to reload while the response streams.
+        app.editor.set_text("/reload").unwrap();
+        app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+        assert!(rx.try_recv().is_err());
+        assert!(!app.reloading());
+        app.run = None;
         app.editor.set_text("/reload").unwrap();
         app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
         assert!(matches!(rx.try_recv().unwrap(), Action::ReloadResources(s) if s == id));
-        app.update(Update::Resources {
+        app.update(Update::Reloaded {
             session_id: id,
-            inventory: Default::default(),
-            reloaded: true,
+            result: Ok(Default::default()),
         });
+        assert!(app.poll_reload());
         app.editor.set_text("/review now").unwrap();
         app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
         assert!(app.status.contains("Unknown command"));

@@ -3749,3 +3749,119 @@ async fn copies_reach_the_clipboard_one_at_a_time_in_the_order_they_were_asked_f
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn reload_reads_again_on_a_new_connection_and_then_restarts_extensions() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_directory, paths, listener) = fixture();
+        let (session, _branch) = session();
+        let id = session.id;
+        let server = tokio::spawn(async move {
+            // A daemon restarted by "Apply saved settings / reload resources" closed the
+            // connection the worker held.
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            let request = read_request(&mut stream).await;
+            assert!(matches!(
+                request.action,
+                ClientAction::GetSessionResources { .. }
+            ));
+            drop(stream);
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            let request = read_request(&mut stream).await;
+            assert!(matches!(
+                request.action,
+                ClientAction::GetSessionResources { .. }
+            ));
+            reply(
+                &mut stream,
+                &request,
+                ServerResult::SessionResources(ResourceInventory {
+                    instructions: vec!["/project/AGENTS.md".into()],
+                    ..Default::default()
+                }),
+            )
+            .await;
+            // The extension listing restarts the chat's extensions on its own connection.
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut extensions = BufReader::new(socket);
+            let request = read_request(&mut extensions).await;
+            assert!(matches!(
+                request.action,
+                ClientAction::ListExtensionCommands { reload: true, .. }
+            ));
+            reply(
+                &mut extensions,
+                &request,
+                ServerResult::ExtensionCommands(Default::default()),
+            )
+            .await;
+        });
+        let mut worker = worker(paths);
+        let (updates, mut rx) = mpsc::channel(8);
+        worker.updates = updates;
+        worker.attached = Some(session);
+        worker.handle(Action::ReloadResources(id)).await.unwrap();
+        assert!(matches!(
+            rx.recv().await,
+            Some(Update::Reloaded { session_id, result: Ok(inventory) })
+                if session_id == id && inventory.instructions.len() == 1
+        ));
+        assert!(matches!(
+            rx.recv().await,
+            Some(Update::ExtensionCommands { session_id, result: Ok(_) }) if session_id == id
+        ));
+        server.await.unwrap();
+    })
+    .await
+    .expect("the reload must finish");
+}
+
+#[tokio::test]
+async fn a_refused_reload_fails_without_a_retry_or_an_extension_restart() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_directory, paths, listener) = fixture();
+        let (session, _branch) = session();
+        let id = session.id;
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            let request = read_request(&mut stream).await;
+            reply_result(
+                &mut stream,
+                &request,
+                Err(ProtocolError {
+                    code: ErrorCode::InvalidRequest,
+                    message: "fixture refusal".into(),
+                }),
+            )
+            .await;
+            // Nothing else is asked.
+            let mut line = String::new();
+            assert_eq!(stream.read_line(&mut line).await.unwrap(), 0, "{line}");
+        });
+        let mut worker = worker(paths);
+        let (updates, mut rx) = mpsc::channel(8);
+        worker.updates = updates;
+        worker.attached = Some(session);
+        worker.handle(Action::ReloadResources(id)).await.unwrap();
+        assert!(matches!(
+            rx.recv().await,
+            Some(Update::Reloaded { session_id, result: Err(message) })
+                if session_id == id && message.contains("fixture refusal")
+        ));
+        // A reload for a chat that is not attached answers at once.
+        let other = SessionId::new();
+        worker.handle(Action::ReloadResources(other)).await.unwrap();
+        assert!(matches!(
+            rx.recv().await,
+            Some(Update::Reloaded { session_id, result: Err(_) }) if session_id == other
+        ));
+        drop(worker);
+        server.await.unwrap();
+        assert!(rx.try_recv().is_err());
+    })
+    .await
+    .expect("the reload must finish");
+}
