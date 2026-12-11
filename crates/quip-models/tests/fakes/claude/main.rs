@@ -61,7 +61,10 @@
 //!   user message before it and adding nothing when left empty; each typed
 //!   image on stdin gets a `[Image: source: …]` text block. The context
 //!   lines' texts become one system message after the first user message
-//!   (for Opus and Sonnet 4.6, folded into the first message); an
+//!   (for Opus and Sonnet 4.6, folded into the first message). For Haiku
+//!   5.5 a `<total_tokens>` budget line joins them before the date's, and
+//!   for the 4.6 models it follows the final message, unless
+//!   `CLAUDE_CODE_TOTAL_TOKENS_REMINDER` is `off`. An
 //!   `environment`, `model` or `date` object it computes differently, or
 //!   misses, adds its own line and a notice after the final message. The
 //!   billing block with `cc_version=<version>`, the SDK identity line,
@@ -1278,7 +1281,18 @@ impl WireModel {
     fn folds_context(&self) -> bool {
         self.id.starts_with("claude-opus-4-6") || self.id.starts_with("claude-sonnet-4-6")
     }
+
+    /// Haiku 5.5 and the 4.6 models, for which 2.1.341 adds a
+    /// `<total_tokens>` budget line unless `CLAUDE_CODE_TOTAL_TOKENS_REMINDER`
+    /// is `off`.
+    fn reminds_total_tokens(&self) -> bool {
+        (self.id.starts_with("claude-haiku-5-5") || self.folds_context())
+            && env::var("CLAUDE_CODE_TOTAL_TOKENS_REMINDER").as_deref() != Ok("off")
+    }
 }
+
+/// The budget line 2.1.341 adds with its default budget.
+const TOTAL_TOKENS: &str = "<total_tokens>15000000 tokens left</total_tokens>";
 
 /// The UTC date, as Claude Code computes it under `TZ=UTC`.
 fn today() -> String {
@@ -1358,7 +1372,8 @@ const BETAS: [&str; 3] = [
 /// blocks; the context lines' texts as one system message after the first
 /// user message (the last message, a block list, on a one-message
 /// request), or for Opus and Sonnet 4.6 folded into the first user
-/// message; for a context line it computes differently or misses, its own
+/// message; the budget line for a model that gets one, unless turned off;
+/// for a context line it computes differently or misses, its own
 /// line and a notice after the final message; the billing block, the SDK
 /// line and Quip's prompt; the listed tools and `CLAUDE_CODE_EXTRA_BODY`.
 fn build_request(
@@ -1386,11 +1401,15 @@ fn build_request(
             own_lines.push(json!({"type": "attachment", "attachment": object}));
         }
     }
-    let texts: Vec<&str> = pinned
+    let mut texts: Vec<&str> = pinned
         .iter()
         .filter_map(|line| line["rendered"][0]["content"].as_str())
         .map(unwrapped)
         .collect();
+    if model.reminds_total_tokens() && !model.folds_context() && !texts.is_empty() {
+        // Its budget line joins the context lines, before the date's.
+        texts.insert(texts.len() - 1, TOTAL_TOKENS);
+    }
     let resumed = session
         .iter()
         .rposition(|line| line["uuid"] == invocation.resume_at.as_str())
@@ -1457,9 +1476,10 @@ fn build_request(
             if let Some(last) = messages
                 .last_mut()
                 .and_then(|last| last["content"].as_array_mut())
+                .filter(|_| model.reminds_total_tokens())
             {
                 last.push(json!({"type": "text",
-                    "text": "<system-reminder>\n<total_tokens>15000000 tokens left</total_tokens>\n</system-reminder>\n"}));
+                    "text": format!("<system-reminder>\n{TOTAL_TOKENS}\n</system-reminder>\n")}));
             }
         } else {
             let joined = texts.join("\n\n");

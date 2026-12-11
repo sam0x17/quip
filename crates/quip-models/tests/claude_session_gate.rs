@@ -406,6 +406,36 @@ async fn the_1m_window_is_calibrated_per_model() {
     );
 }
 
+/// Claude Code 2.1.341 adds a `<total_tokens>` budget line among the
+/// context lines for Haiku 5.5 unless `CLAUDE_CODE_TOTAL_TOKENS_REMINDER`
+/// is `off`, which would change message 1 of every request; steps turn it
+/// off, so Haiku calibrates and its step carries only Quip's conversation.
+#[tokio::test(flavor = "multi_thread")]
+async fn haiku_calibrates_without_claude_codes_budget_line() {
+    const HAIKU: &str = "claude-haiku-5-5";
+    let rig = Rig::new().await;
+    let haiku = rig.provider_with("text", |settings| {
+        settings.model = HAIKU.into();
+        settings.traits = traits(HAIKU);
+    });
+    rig.fake.push(anthropic::text(HAIKU, "Nine."));
+    let step = run(&haiku).await;
+    assert_eq!(step.result.unwrap().text, "Nine.");
+    assert!(step.report.audit.as_ref().unwrap().findings.is_empty());
+    let body = rig.fake.requests()[0].json();
+    assert_eq!(body["model"], HAIKU);
+    assert!(!body["messages"].to_string().contains("total_tokens"));
+    let record = &rig.records()[0].1;
+    assert!(record.passed, "{:?}", record.failures);
+    let env = rig.runs()[0]["env"].clone();
+    assert!(
+        env.as_array()
+            .unwrap()
+            .contains(&json!("CLAUDE_CODE_TOTAL_TOKENS_REMINDER")),
+        "{env}"
+    );
+}
+
 /// An untested version that passes calibration runs, with one notice; one
 /// older than the minimum is blocked, whether detected before or reported
 /// by its first step.
