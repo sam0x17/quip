@@ -52,7 +52,8 @@
 //! `thread/inject_items`, builds each model request as scaffold plus
 //! history, records it in place of sending it upstream, and plays the
 //! scenario's response. Tool calls become `item/tool/call` requests that it
-//! holds until answered or interrupted; it counts the answers, and counts as
+//! holds until answered or interrupted, and records their outputs in the
+//! calls' order whatever order the answers come in; it counts the answers, and counts as
 //! executed by Codex every call that names no declared dynamic tool, which
 //! it answers itself, as Codex does. Like Codex, it samples again within the
 //! turn once every call has an output and none is held, or after a response
@@ -497,6 +498,9 @@ struct Turn {
     /// Calls to tools of Codex's own in the streaming response, which it
     /// answers itself once the response completes.
     own: Vec<Value>,
+    /// `item/tool/call` requests [`Scenario::HeldCallsReversed`] holds
+    /// back until the response completes.
+    deferred: Vec<Value>,
 }
 
 struct Thread {
@@ -1343,6 +1347,7 @@ fn turn_start(state: &mut State, client: usize, id: &Value, params: &Value) {
             queued: Vec::new(),
             streaming: false,
             own: Vec::new(),
+            deferred: Vec::new(),
         });
     }
     let turn = json!({"id": turn_id, "items": [], "status": "inProgress", "error": null});
@@ -1641,19 +1646,29 @@ fn emit(state: &mut State, thread_id: &str, turn_id: &str, output: Output) {
         json!({"id": request, "thread": thread_id, "turn": turn_id, "callId": call_id,
                "namespace": namespace, "tool": name}),
     );
+    let reversed = state.scenario == Scenario::HeldCallsReversed;
     let Some(thread) = state.threads.get_mut(thread_id) else {
         return;
     };
+    let frame = json!({"id": request, "method": "item/tool/call", "params": params});
     if let Some(turn) = thread.turn.as_mut() {
         turn.pending.push((request, call_id));
+        if reversed {
+            turn.deferred.push(frame);
+            return;
+        }
     }
+    send_to_subscribers(state, thread_id, &frame);
+}
+
+fn send_to_subscribers(state: &State, thread_id: &str, frame: &Value) {
+    let Some(thread) = state.threads.get(thread_id) else {
+        return;
+    };
     let mut subscribers: Vec<usize> = thread.subscribers.iter().copied().collect();
     subscribers.sort_unstable();
     for client in subscribers {
-        state.send(
-            client,
-            json!({"id": request, "method": "item/tool/call", "params": params}),
-        );
+        state.send(client, frame.clone());
     }
 }
 
@@ -1688,6 +1703,10 @@ fn finish(
     };
     turn.streaming = false;
     let own = std::mem::take(&mut turn.own);
+    let deferred = std::mem::take(&mut turn.deferred);
+    for frame in deferred.iter().rev() {
+        send_to_subscribers(state, thread_id, frame);
+    }
     let mut answered = Vec::new();
     for call in own {
         // Not a dynamic tool: Codex handles the call itself, running a
@@ -1751,6 +1770,21 @@ fn resume(state: &mut State, thread_id: &str) {
             (turn.id.clone(), records)
         })
         .unwrap_or_default();
+    // Codex records the outputs in their calls' order, whatever order the
+    // answers came in.
+    let mut records = records;
+    if let Some(thread) = state.threads.get(thread_id) {
+        let position = |record: &Value| {
+            thread.history.iter().rposition(|item| {
+                item["type"] == "function_call" && item["call_id"] == record["call_id"]
+            })
+        };
+        let outputs = records
+            .iter()
+            .take_while(|record| record["type"] == "function_call_output")
+            .count();
+        records[..outputs].sort_by_key(position);
+    }
     for record in records {
         let record = normalize(state, record);
         if let Some(thread) = state.threads.get_mut(thread_id) {

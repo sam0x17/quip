@@ -117,6 +117,10 @@ pub enum Scenario {
     /// `config.toml` in each upstream request, ignoring the thread's
     /// override.
     LeakDeveloperInstructions,
+    /// Codex asks for a response's calls to declared tools once the
+    /// response completes, in the reverse of their order, as the real one,
+    /// which dispatches them at once, may.
+    HeldCallsReversed,
 }
 
 /// How many `turn/interrupt` requests [`Scenario::OverloadedInterrupt`]
@@ -164,6 +168,7 @@ impl Scenario {
             "raw_events_refused" => Self::RawEventsRefused,
             "notify_canary" => Self::NotifyCanary,
             "leak_developer_instructions" => Self::LeakDeveloperInstructions,
+            "held_calls_reversed" => Self::HeldCallsReversed,
             _ => return None,
         })
     }

@@ -726,16 +726,23 @@ impl Run<'_> {
         if self.upstream.request_count() != 1 {
             return Err("a request before the calls were answered");
         }
-        let mut outputs = Vec::new();
-        for (call, text) in held.iter().zip(["two", "three"]) {
+        // Codex asks for held calls in no fixed order, and records their
+        // outputs in the calls' order: each answer is the call's own.
+        let text = |call_id: &str| {
+            if call_id == "call_cal_2" {
+                "two"
+            } else {
+                "three"
+            }
+        };
+        for call in &held {
             let answer = ToolCallAnswer {
-                output: vec![ToolOutput::Text(text.into())],
+                output: vec![ToolOutput::Text(text(&call.call_id).into())],
                 success: true,
             };
             self.connection
                 .answer_tool_call(&call.request_id, &answer)
                 .map_err(|_| "an answer didn't send")?;
-            outputs.push((call.call_id.clone(), text));
         }
         self.wait_turn(&mut events, &turn, TurnStatus::Completed)
             .await?;
@@ -751,10 +758,11 @@ impl Run<'_> {
         if without_ids(&second[first.len()..first.len() + 2]) != without_ids(&calls) {
             return Err("the answered calls' request changed the calls");
         }
-        for (item, (call_id, text)) in second[first.len() + 2..].iter().zip(&outputs) {
+        for (item, call) in second[first.len() + 2..].iter().zip(&calls) {
+            let call_id = call["call_id"].as_str().unwrap_or_default();
             let key = super::session::echo_key(item);
             let expected = super::session::echo_key(&json!({
-                "type": "function_call_output", "call_id": call_id, "output": text}));
+                "type": "function_call_output", "call_id": call_id, "output": text(call_id)}));
             if key != expected {
                 return Err("the answered calls' request changed an output");
             }

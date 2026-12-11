@@ -378,8 +378,9 @@ fn target<'a>(catalog: &'a Path, client_version: &'a str) -> CalibrationTarget<'
 }
 
 /// Calibration on its own: a faithful Codex passes with raw events on, one
-/// that refuses them passes with them off, and one that rewrites what it
-/// is given fails on the echoes. `codex` is found on a `PATH` by version.
+/// that refuses them passes with them off, one that asks for held calls
+/// out of order passes, and one that rewrites what it is given fails on
+/// the echoes. `codex` is found on a `PATH` by version.
 #[tokio::test(flavor = "multi_thread")]
 async fn calibration_checks_what_codex_does_with_what_the_pipe_sends() {
     let fake = Fake::start("text");
@@ -399,6 +400,12 @@ async fn calibration_checks_what_codex_does_with_what_the_pipe_sends() {
     let record = calibrate(&refusing, target(&catalog, VERSION), &scratch).await;
     assert!(record.passed, "{:?}", record.failures);
     assert!(!record.raw_events);
+
+    // Codex may ask for held calls in any order; it records their outputs
+    // in the calls' order.
+    let reversed = binary(&fake, UNTESTED, "held_calls_reversed").await;
+    let record = calibrate(&reversed, target(&catalog, VERSION), &scratch).await;
+    assert!(record.passed, "{:?}", record.failures);
 
     let rewriting = binary(&fake, UNTESTED, "echo_changed").await;
     let record = calibrate(&rewriting, target(&catalog, VERSION), &scratch).await;
