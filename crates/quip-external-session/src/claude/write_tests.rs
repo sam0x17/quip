@@ -400,6 +400,109 @@ fn every_entry_has_its_line_uuid_and_attachments_open_the_chain() {
     );
 }
 
+/// Set in the child process of the purity test: where it writes its render.
+const PURITY_CHILD: &str = "QUIP_TEST_RENDER_PURITY_OUT";
+
+#[test]
+fn render_reads_no_environment_clock_or_files() {
+    let header = SessionHeader {
+        ids: LineIds::Derived {
+            namespace: Uuid::nil(),
+            seed: [5; 32],
+        },
+        ..step_header()
+    };
+    if let Some(out) = std::env::var_os(PURITY_CHILD) {
+        std::fs::write(out, render(&header, &step_session()).unwrap().bytes).unwrap();
+        return;
+    }
+    let here = render(&header, &step_session()).unwrap().bytes;
+    // The step's folder is not on this machine; nothing looked for it.
+    assert!(!std::path::Path::new(STEP_CWD).exists());
+    // Later, on another thread: the same bytes.
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let later = std::thread::spawn({
+        let header = header.clone();
+        move || render(&header, &step_session()).unwrap().bytes
+    });
+    assert_eq!(later.join().unwrap(), here);
+    // Another process with an empty environment but for a time zone, a
+    // locale, a home and a Claude Code folder of its own, run from an
+    // empty folder: the same bytes.
+    let scratch = tempfile::tempdir().unwrap();
+    let out = scratch.path().join("child.jsonl");
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "claude::write::tests::render_reads_no_environment_clock_or_files",
+            "--test-threads=1",
+            "--quiet",
+        ])
+        .env_clear()
+        .env(PURITY_CHILD, &out)
+        .env("TZ", "Pacific/Kiritimati")
+        .env("LANG", "tr_TR.UTF-8")
+        .env("LC_ALL", "tr_TR.UTF-8")
+        .env("HOME", scratch.path())
+        .env("CLAUDE_CONFIG_DIR", scratch.path().join("claude"))
+        .current_dir(scratch.path())
+        .stdout(std::process::Stdio::null())
+        .status()
+        .unwrap();
+    assert!(status.success());
+    assert_eq!(std::fs::read(&out).unwrap(), here);
+    // The render made no file and read none: the empty folder holds only
+    // the child's output.
+    let names: Vec<_> = std::fs::read_dir(scratch.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(names, vec![std::ffi::OsString::from("child.jsonl")]);
+}
+
+/// Claude Code accepted a 28 MB line; the API's limit is 32 MB a request.
+#[test]
+fn a_28_mb_line_is_written_and_read_back_whole() {
+    const SIZE: usize = 28 * 1024 * 1024;
+    let output = "0123456789abcdef".repeat(SIZE / 16);
+    let mut entries = Vec::from(pinned());
+    entries.extend([
+        user("Print the log."),
+        assistant(vec![tool_use("toolu_01", "Bash")]),
+        Entry::User(vec![result("toolu_01", &output)]),
+    ]);
+    let rendered = render(&step_header(), &entries).unwrap();
+    let longest = rendered
+        .bytes
+        .split(|byte| *byte == b'\n')
+        .map(<[u8]>::len)
+        .max()
+        .unwrap();
+    assert!(longest > SIZE, "{longest}");
+    let dir = tempfile::tempdir().unwrap();
+    let created = crate::fs::create_new(dir.path(), &rendered.file_name, &rendered.bytes).unwrap();
+    let path = dir.path().join(&rendered.file_name);
+    assert_eq!(created, crate::fs::Created::Written { path: path.clone() });
+    let written = std::fs::read(&path).unwrap();
+    assert_eq!(written, rendered.bytes);
+    let options = ReadOptions {
+        lines: crate::lines::LineLimits {
+            max_line_bytes: 32 * 1024 * 1024,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let transcript = read::read(&written, &options).unwrap();
+    assert_eq!(transcript.stats.oversized_lines, 0);
+    let Some(Body::User { blocks, .. }) = transcript.entries.last().map(|entry| &entry.body) else {
+        panic!("the last entry is the tool result");
+    };
+    let [read::UserBlock::ToolResult { content, .. }] = blocks.as_slice() else {
+        panic!("one tool result");
+    };
+    assert_eq!(content, &[ResultBlock::Text(output)]);
+}
+
 #[test]
 fn attachments_open_the_session_and_must_say_something() {
     const SECRET: &str = "SENTINEL-CONTENT-7f3a";
