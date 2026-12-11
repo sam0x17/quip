@@ -1769,6 +1769,29 @@ any other method or endpoint, such as `getAuthStatus`, `config/read`, a
 login, logout, resume, fork or compaction, or the daemon's shutdown path.
 No test touches a real `CODEX_HOME` or `/tmp/codex-daemon-<uid>`.
 
+`quip-models`' `wire::codex_pipe` is the transport's model provider
+(`ModelProvider::CodexPipe`), which nothing routes to yet. It runs one model
+step on a fresh ephemeral thread: `thread/start` with Quip's system prompt,
+its tools in the `quip` namespace, the per-thread overrides, the pure catalog
+and an empty working directory under `$QUIP_STATE/codex-pipe/neutral`; the
+checks on the answer; the history injected in frames of at most 8 MiB, with
+items over 12 MiB refused before anything is sent; and `turn/start` with
+empty input. Tool calls return to Quip's loop with their `item/tool/call`
+requests held, never answered, and the end of the step releases the thread,
+which interrupts the held turn. Its tests (`crates/quip-models/tests/codex_pipe.rs`)
+drive `quip-fake-codex-appserver`, a binary of the crate that only the
+test-only `fake-codex-appserver` feature builds, so they run under
+`--all-features`. The fake binds its socket as a 0.175 daemon does, under a
+temporary stand-in for `/tmp`, and records as violations whatever Codex would
+refuse or the pipe must never send: a method outside the allowlist, a
+`jsonrpc` field, a refreshing `account/read`, a missing or changed override, a
+custom provider with its retries on, an impure catalog, input on
+`turn/start`. It counts the answers to held calls and the calls Codex would
+execute itself, and plays scripted responses (`text`, `reasoning`,
+`tool_calls`, `codex_tool`, `thread_start_drift`, `mcp_startup_status`)
+instead of calling an upstream. `QUIP_UPDATE_GOLDENS=1` rewrites the
+`thread/start` golden in `tests/fixtures/external/codex_pipe/`.
+
 ### Provider commands
 
 `quip provider` reports what a chat started in the current directory would
