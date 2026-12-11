@@ -16,7 +16,7 @@ const NO_SHELL: AgentPermissions = AgentPermissions {
     ..AgentPermissions::FULL
 };
 
-/// Tool flags as Pi's argument parser reads them.
+/// Tool flags as the command line parses them.
 fn cli(args: &[&str]) -> ToolFlags {
     let mut flags = ToolFlags::default();
     let mut args = args.iter();

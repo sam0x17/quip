@@ -775,9 +775,9 @@ Goals that stopped on `NoProgress` before this Quip still need `/goal resume`.
 
 #### Saved tool selections
 
-The journal keeps each chat's tool selection: Pi's `--tools`,
-`--exclude-tools`, `--no-tools`, `--no-builtin-tools` and `--no-mcp` intent,
-with its own revision. A chat can be created with one, and a fork or clone
+The journal keeps each chat's tool selection: the intent of `--tools`,
+`--exclude-tools`, `--no-tools`, `--no-builtin-tools` and `--no-mcp`, with
+its own revision. A chat can be created with one, and a fork or clone
 keeps the source chat's own selection but not its ancestors'. No command-line
 flag sets a selection yet; a client can send `SetChatTools`. So that reading a
 chat's ancestry stays one bounded query, a chat may sit at most 17 levels
@@ -793,10 +793,10 @@ before each model request and before each tool call, so a change applies at
 the next one without a restart. The tools a selection turns off leave the
 chat's tool list in one patch at that point, and a relaxed selection puts
 them back the same way; history already written keeps the tools it had.
-Without a selection every tool is selected, as before. As in Pi, `read`,
-`bash`, `edit`, `write`, `grep`, `find` and `ls` are the built-in tools;
-`--no-builtin-tools` turns them off, and it keeps Quip's agent, Git, MCP,
-Lightpanda and extension tools, which Pi would count as extension tools.
+Without a selection every tool is selected, as before. The built-in tools are
+`read`, `bash`, `edit`, `write`, `grep`, `find` and `ls`; `--no-builtin-tools`
+turns them off and keeps every other tool: Quip's agent, Git, MCP, Lightpanda
+and extension tools.
 `load_skill` and the list of skills in the system prompt stay while `read` or
 `bash` does, unless the selection names `load_skill` or excludes it; skills
 the chat already loaded stay loaded. A sub-agent always keeps `agent_send`,
