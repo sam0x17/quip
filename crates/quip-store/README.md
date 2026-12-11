@@ -152,6 +152,59 @@ The first such intent activates schema 5. Settlement adds a success or failure
 flag. On restart, `recover_interrupted` marks outstanding intents unknown.
 `uncertain_ephemeral_effects` lists these IDs for manual reconciliation.
 
+`RefreshSessionEnvironment` binds a chat to a new environment snapshot.
+`SetSessionCwdOverride` records a directory for execution to use while the
+stored one is missing: turns, `!` commands, goals and extension processes run
+in the override, and clients clear it once the stored directory exists again.
+Both refuse deleted chats and stale metadata revisions. With `descendants`, a
+refresh also rebinds the agent chats that still share the previous snapshot.
+With a new directory it moves the agent chats that work in the chat's own
+directory, and an override reaches the same chats. A research or shared agent
+spawned while its parent runs under an override gets the same override.
+Worktree children keep their directory.
+
+The first such change takes the environment-binding schema step, 17, after a
+backup, with any earlier step the journal lacks, so older builds refuse the
+journal instead of dropping the binding.
+The change takes the step itself, after its checks, so a refused change writes
+no backup and a change applied in a goal operation takes the step too. Once
+the step is taken, `bind_imported_environment` records an offline binding as a
+refresh into the new directory.
+
+`ForkSession` can name the copy's directory and snapshot. Without them the copy
+takes the source's effective directory, override included, and its snapshot.
+Naming a snapshot lets an imported chat that was never bound be copied. A fork
+writes no binding and takes no schema step.
+
+`environment_references` counts the live and deleted chats that name each
+snapshot, and the root chats among the live ones. Runs, tools and goals hold no
+snapshot ID, so a snapshot that no chat names is referenced by nothing the
+journal keeps. The query is read-only. `read_environment_references` runs it on
+a journal file opened read-only, for an offline purge, and returns `None` for a
+missing or empty file rather than claiming that no chat names a snapshot.
+
+`environment_holders` names, for each of some snapshots, the live chats to
+refresh so that every live chat naming it is bound again: those with no live
+ancestor that names it too, since a refresh with descendants rebinds the agent
+chats below that ancestor. A snapshot listing uses it for snapshots whose file
+is gone. `read_environment_holders` runs it on a journal file opened read-only.
+`read_environment_roots` lists, from a journal file opened read-only, the live
+root chats that name each snapshot, which `quip doctor` names when their
+snapshots lack an MCP server's credential.
+
+`sessions_under` lists the chats whose stored directory, override or agent
+worktree lies in a directory, and whether each has a live run or an unfinished
+agent. It opens the journal file read-only, so an offline rebind can find agent
+worktrees under a moved state directory without taking a schema step.
+
+`rewrite_cwd_prefix` moves the chats that `sessions_under` lists to the same
+place under another directory, with their agents' worktree assignments, in one
+transaction, so a rebind plans exactly what it moves. An offline rebind uses it
+for finished agents in a moved state directory's worktrees. It refuses while
+any of those chats has a live run or an unfinished agent, and it backs up the
+journal first, taking the environment-binding step if needed, because each
+chat whose directory moved gets a `SessionDirectoryChanged` event.
+
 Importing existing chats, projecting model context, and managing goal state remain
 outside this crate's current scope.
 

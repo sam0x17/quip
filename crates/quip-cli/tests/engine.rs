@@ -39,10 +39,10 @@ async fn engine_commands_forward_force_and_report_daemon_results() {
         gpu_wait: None,
         probe: None,
     };
-    let refuses_external_control = ProtocolError {
-        code: ErrorCode::InvalidRequest,
-        message: "the inference backend is externally managed".into(),
-    };
+    let refuses_external_control = ProtocolError::new(
+        ErrorCode::InvalidRequest,
+        "the inference backend is externally managed",
+    );
 
     // `quip engine status` prints the wait; the comparison below reads it
     // back from the output.
@@ -148,6 +148,7 @@ async fn status_shows_why_a_model_dispatch_waits_for_the_gpu() {
     let external = ProtocolError {
         code: ErrorCode::InvalidRequest,
         message: "no daemon-owned inference engine is configured".into(),
+        detail: None,
     };
     for (engine, expected) in [
         (Ok(waiting.clone()), Some(message)),

@@ -1020,6 +1020,7 @@ async fn begin_turn(client: &mut Client, paths: &RuntimePaths, root: &Path, text
             expected_revision: 0,
             user_node_id: NodeId::new(),
             message: Message::text(Role::User, text),
+            supersede: None,
         }))),
     )
     .await;

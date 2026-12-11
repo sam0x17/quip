@@ -1,7 +1,8 @@
 #![cfg(feature = "client")]
 //! The requests the shared turn preparation makes, against a scripted
 //! daemon: which slash commands it expands as templates, what it freezes in
-//! the turn, how it finds the chat to continue, and how it reads a text blob.
+//! the turn, how it finds the chat to continue, how it checks the chat's
+//! stored directory, and how it reads a text blob.
 
 use quip_runtime::{
     Client, RuntimeError, RuntimePaths,
@@ -71,6 +72,7 @@ fn session(cwd: &Path, updated_at: TimestampMs) -> Session {
         cwd: cwd.to_str().unwrap().to_owned(),
         name: String::new(),
         environment: None,
+        binding: None,
         active_branch: BranchId::new(),
         metadata_revision: 1,
         created_at: updated_at,
@@ -360,6 +362,7 @@ async fn the_flags_leave_a_chat_alone_when_it_cannot_be_found() {
     let refused = Err(ProtocolError {
         code: ErrorCode::NotFound,
         message: "This chat was deleted.".into(),
+        detail: None,
     });
     let mut error = None;
     let seen = scripted(vec![refused], async |client| {
@@ -388,6 +391,177 @@ async fn the_flags_leave_a_chat_alone_when_it_cannot_be_found() {
     assert!(matches!(
         &seen[..],
         [ClientAction::BindSession { session_id }] if *session_id == missing
+    ));
+}
+
+fn with_override(mut chat: Session, cwd_override: &Path) -> Session {
+    chat.binding = Some(SessionBinding {
+        environment_revision: 1,
+        environment_bound_at: 0,
+        environment_source: EnvironmentSource::Created,
+        cwd_override: Some(cwd_override.to_str().unwrap().into()),
+    });
+    chat
+}
+
+/// Pi refuses a chat whose stored directory is gone before the flags change
+/// it. A directory override that exists stands in for it, and an ephemeral
+/// chat has no stored directory to check.
+#[tokio::test]
+async fn a_chat_whose_stored_directory_is_missing_is_refused_before_the_flags() {
+    let root = tempfile::tempdir().unwrap();
+    let gone = root.path().join("gone");
+    let elsewhere = root.path().join("elsewhere");
+    std::fs::create_dir(&elsewhere).unwrap();
+    let setup = PreparedSetup {
+        name: Some("Foo".into()),
+        ..PreparedSetup::default()
+    };
+    let paths = RuntimePaths::new(root.path(), root.path().join("config")).unwrap();
+    let missing = session(&gone, 1);
+    for chat in [
+        missing.clone(),
+        with_override(missing.clone(), &root.path().join("also-gone")),
+    ] {
+        let mut error = None;
+        let seen = scripted(
+            vec![Ok(ServerResult::BoundSession {
+                session: chat.clone(),
+                ephemeral: false,
+            })],
+            async |client| {
+                error = turn::select_session(
+                    client,
+                    &paths,
+                    SessionSelection::Existing(chat.id),
+                    &setup,
+                    true,
+                )
+                .await
+                .err();
+            },
+        )
+        .await;
+        assert!(
+            matches!(
+                &error,
+                Some(RuntimeError::MissingStoredDirectory { session_id, cwd })
+                    if *session_id == chat.id && Path::new(cwd) == gone
+            ),
+            "{error:?}"
+        );
+        assert_eq!(seen.len(), 1, "nothing follows the bind: {seen:?}");
+    }
+
+    let continued = with_override(missing.clone(), &elsewhere);
+    assert_eq!(
+        turn::directory(&continued),
+        turn::Directory::Override(elsewhere.to_str().unwrap())
+    );
+    for (chat, ephemeral) in [(continued, false), (missing, true)] {
+        let seen = scripted(
+            vec![Ok(ServerResult::BoundSession {
+                session: chat.clone(),
+                ephemeral,
+            })],
+            async |client| {
+                let selected = turn::select_session(
+                    client,
+                    &paths,
+                    SessionSelection::Existing(chat.id),
+                    &PreparedSetup::default(),
+                    true,
+                )
+                .await
+                .unwrap();
+                assert_eq!(selected, (chat.clone(), ephemeral));
+            },
+        )
+        .await;
+        assert_eq!(seen.len(), 1, "{seen:?}");
+    }
+}
+
+/// Once the stored directory exists again, the override an earlier
+/// "Continue in" left is cleared, with those of the agent chats that share
+/// it, before the flags change the chat, which is returned as the clear
+/// left it.
+#[tokio::test]
+async fn an_override_the_stored_directory_no_longer_needs_is_cleared_first() {
+    let root = tempfile::tempdir().unwrap();
+    let paths = RuntimePaths::new(root.path(), root.path().join("config")).unwrap();
+    let chat = with_override(session(root.path(), 1), &root.path().join("elsewhere"));
+    assert_eq!(
+        turn::directory(&chat),
+        turn::Directory::Stored {
+            stale_override: true
+        }
+    );
+    let mut cleared = chat.clone();
+    cleared.metadata_revision = 2;
+    cleared.binding.as_mut().unwrap().cwd_override = None;
+    let mut renamed = cleared.clone();
+    renamed.name = "Foo".into();
+    renamed.metadata_revision = 3;
+    let receipt = |result| {
+        Ok(ServerResult::Command(Box::new(CommandOutcome {
+            command_id: CommandId::new(),
+            first_event: 1,
+            last_event: 1,
+            result,
+        })))
+    };
+    let replies = vec![
+        Ok(ServerResult::BoundSession {
+            session: chat.clone(),
+            ephemeral: false,
+        }),
+        receipt(CommandResult::EnvironmentBound {
+            session: cleared.clone(),
+            descendants: Vec::new(),
+            live_run: false,
+        }),
+        Ok(ServerResult::Session(cleared.clone())),
+        receipt(CommandResult::Session(renamed)),
+    ];
+    let setup = PreparedSetup {
+        name: Some("Foo".into()),
+        ..PreparedSetup::default()
+    };
+    let seen = scripted(replies, async |client| {
+        let selected = turn::select_session(
+            client,
+            &paths,
+            SessionSelection::Existing(chat.id),
+            &setup,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(selected, (cleared.clone(), false));
+    })
+    .await;
+    let [
+        ClientAction::BindSession { .. },
+        ClientAction::SessionEnvironment(clear),
+        ClientAction::GetSession { .. },
+        ClientAction::Execute(rename),
+    ] = &seen[..]
+    else {
+        panic!("expected a bind, a clear, a read and a rename, got {seen:?}");
+    };
+    assert_eq!(
+        clear.command,
+        Command::SetSessionCwdOverride {
+            session_id: chat.id,
+            expected_revision: 1,
+            cwd: None,
+            descendants: true,
+        }
+    );
+    assert!(matches!(
+        &rename.command,
+        Command::RenameSession { expected_revision: 2, name, .. } if name == "Foo"
     ));
 }
 

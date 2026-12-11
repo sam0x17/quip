@@ -30,10 +30,10 @@ fn rejected_ephemeral_session_never_uploads_a_large_prompt_or_saves_its_environm
             &ServerResponse {
                 version: PROTOCOL_VERSION,
                 request_id: request.request_id,
-                result: Err(ProtocolError {
-                    code: ErrorCode::Busy,
-                    message: "ephemeral session capacity reached".into(),
-                }),
+                result: Err(ProtocolError::new(
+                    ErrorCode::Busy,
+                    "ephemeral session capacity reached",
+                )),
             },
         )
         .unwrap();

@@ -2,9 +2,9 @@
 
 use crate::{
     RuntimePaths, SettingsError,
+    binding::InstallationName,
     service::{ServiceError, ServiceResult},
     settings::filesystem::{Directory, Lock},
-    state::InstallationName,
 };
 use quip_types::CommandId;
 use serde::{Deserialize, Serialize};

@@ -87,6 +87,45 @@ generators under `tests/fixtures` record the source files and hashes they ran.
 session queries use update time and ID as their cursor; paginated run queries
 order opaque IDs and do not establish creation chronology.
 
+`ToolFlags` holds Pi's `--tools`, `--exclude-tools`, `--no-tools`,
+`--no-builtin-tools` and `--no-mcp` choices for one chat, and `ToolSettings`
+the global `[tools]` settings table. `ToolFilter` resolves them for a chat and
+its ancestors. Each ancestor's selection is a ceiling for its descendants, and
+settings exclusions apply to every chat. A child always keeps the agent tools
+that reach its parent, and `load_skill` follows `read` and `bash`. Names match
+as in Pi: an entry is an exact name, or a pattern in which `*` matches any run
+of characters.
+
+`Session::binding` records the revision, time and source of a chat's
+environment snapshot. After Pi's "Continue in", it also holds a `cwd_override`
+for execution to use while the stored `cwd` stays the chat's identity. A chat
+without a binding is at revision 1, with a source derived from its parent.
+`RefreshSessionEnvironment` and `SetSessionCwdOverride` change the binding, and
+`SessionEnvironmentBound` and `SessionDirectoryChanged` record each change.
+Clients send the two commands inside `ClientAction::SessionEnvironment`, which
+the daemon checks before they commit. None of these types holds environment
+names or values.
+
+A `ProtocolError` can carry an `ErrorDetail` that a client acts on beyond the
+message: `MissingWorkingDirectory` names the chat and the stored directory and
+override, and `EnvironmentUnavailable` names the chat, its snapshot ID and an
+`EnvironmentProblem`. Details hold IDs, paths and kinds only. The field is
+omitted when absent, so older clients ignore it, and a kind or problem from a
+newer daemon decodes as `Unknown`. Build errors with `ProtocolError::new` and
+`with_detail`.
+
+`ClientAction::Environments` addresses the snapshot files as a whole.
+`EnvironmentAction::Purge` deletes those that no chat names once they are
+older than a grace period of at least `MIN_PURGE_GRACE_MS`, and its
+`PurgeReport` lists the deleted snapshot IDs and counts what was kept,
+skipped or could not be deleted, never a file's contents or an unexpected
+file's name. `EnvironmentAction::List` pages the snapshots by ID, at most
+`MAX_ENVIRONMENT_PAGE` at a time. Its `EnvironmentPage` gives each snapshot
+file's size and modification time and how many live, root and deleted chats
+name it, and, for each snapshot that chats name but whose file is gone
+(`missing`) or is not a private regular file of this user (`unreadable`), the
+chats to refresh as `SnapshotHolder` pairs.
+
 Part of the [Quip workspace](https://github.com/sam0x17/quip). The protocol
 and product are under development; see the
 [implementation plan](https://github.com/sam0x17/quip/blob/main/docs/implementation-plan.md)

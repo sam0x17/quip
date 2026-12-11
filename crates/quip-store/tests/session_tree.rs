@@ -55,6 +55,8 @@ fn copy_request(session: &Session, branch: &Branch, target: SessionForkTarget) -
         target,
         id: SessionId::new(),
         branch_id: BranchId::new(),
+        cwd: None,
+        environment: None,
     })
 }
 

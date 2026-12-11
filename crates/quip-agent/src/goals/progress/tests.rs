@@ -275,3 +275,15 @@ fn repeated_dependency_edges_and_unchanged_status_do_not_reset() {
         Err(ProgressError::UnchangedDependency(ready.dependency))
     );
 }
+
+#[test]
+fn controller_dependencies_lie_below_every_child_dependency() {
+    for constant in [DependencyId::WORKING_DIRECTORY, DependencyId::ENVIRONMENT] {
+        assert!(constant.0 < 1 << 62);
+    }
+    // A child's dependency is the low 64 bits of its UUIDv7 ID.
+    for _ in 0..64 {
+        let child = DependencyId(quip_types::SessionId::new().0.as_u128() as u64);
+        assert!((1 << 63..(1 << 63) + (1 << 62)).contains(&child.0));
+    }
+}

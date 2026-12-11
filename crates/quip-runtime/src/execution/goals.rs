@@ -46,6 +46,7 @@ impl Supervisor {
                 self.settle_goal(goal.id, attempt.lease, None).await?;
             }
         }
+        self.recheck_binding_blocks().await;
         self.wake_engine_goals().await?;
         // The settings may have changed while the daemon was stopped.
         self.wake_permission_goals().await
@@ -58,14 +59,24 @@ impl Supervisor {
         }
         if !self.engine_available() || !self.at_active_work_limit() {
             self.goal_wake_at
+                .into_iter()
+                .chain(self.binding_recheck_at)
+                .min()
         } else {
             None
         }
     }
 
     pub async fn schedule_goals(&mut self) -> Result<()> {
+        // A probe's end wakes goals again, and the binding recheck with them.
         if self.dispatch_closed() {
             return Ok(());
+        }
+        if self
+            .binding_recheck_at
+            .is_some_and(|at| at <= crate::now_ms())
+        {
+            self.recheck_binding_blocks().await;
         }
         let page = self
             .journal
@@ -100,7 +111,11 @@ impl Supervisor {
         let prepared = match self.prepare_execution(session) {
             Ok(prepared) => prepared,
             Err(error) => {
-                self.block_before_claim(record, error.message)
+                let reason = preparation_block(error);
+                if binding_dependency(&reason) {
+                    self.arm_binding_recheck();
+                }
+                self.block_before_claim(record, reason)
                     .await
                     .map_err(runtime_error)?;
                 return self.refresh_goal_wake().await.map_err(runtime_error);
@@ -135,7 +150,7 @@ impl Supervisor {
                 | StoreError::Busy(reason)
                 | StoreError::Invalid(reason),
             ) => {
-                self.block_before_claim(record, reason)
+                self.block_before_claim(record, dependency(reason))
                     .await
                     .map_err(runtime_error)?;
             }
@@ -144,14 +159,13 @@ impl Supervisor {
         self.refresh_goal_wake().await.map_err(runtime_error)
     }
 
-    async fn block_before_claim(&self, previous: GoalRecord, reason: String) -> StoreResult<()> {
-        self.observe_before_claim(
-            previous,
-            WorkAvailability::Blocked {
-                reason: dependency(reason),
-            },
-        )
-        .await
+    async fn block_before_claim(
+        &self,
+        previous: GoalRecord,
+        reason: BlockReason,
+    ) -> StoreResult<()> {
+        self.observe_before_claim(previous, WorkAvailability::Blocked { reason })
+            .await
     }
 
     async fn observe_before_claim(
@@ -374,6 +388,51 @@ impl Supervisor {
             self.coordination.settings_key() != Some(watch.key)
                 || self.settings_permissions() != watch.permissions
         })
+    }
+
+    /// Make work items of `sessions`' goals that a missing directory or an
+    /// unusable snapshot blocked ready again, with the controller's
+    /// authority, after the chats' binding changed. An item that still
+    /// cannot run blocks again at its next admission. This never undoes the
+    /// change that led here: a goal that cannot be re-evaluated is logged by
+    /// its chat and the error's kind, and keeps its block.
+    pub(super) async fn reevaluate_binding_blocks(&mut self, sessions: Vec<SessionId>) {
+        let blobs = self.blobs.clone();
+        let lookup = sessions.clone();
+        let result = self
+            .journal
+            .call(move |store| {
+                let mut changed = false;
+                let mut failed = Vec::new();
+                for session in lookup {
+                    match release_binding_blocks(store, &blobs, session) {
+                        Ok(released) => changed |= released,
+                        Err(error) => failed.push((session, error.code())),
+                    }
+                }
+                Ok((changed, failed))
+            })
+            .await;
+        let changed = match result {
+            Ok((changed, failed)) => {
+                for (session, code) in failed {
+                    binding_reevaluation_failed(session, code);
+                }
+                changed
+            }
+            Err(error) => {
+                for session in sessions {
+                    binding_reevaluation_failed(session, error.code());
+                }
+                return;
+            }
+        };
+        if changed && let Err(error) = self.refresh_goal_wake().await {
+            eprintln!(
+                "quip: the next goal wake was not read after a binding change ({:?})",
+                error.code()
+            );
+        }
     }
 
     pub(super) async fn refresh_goal_wake(&mut self) -> StoreResult<()> {
@@ -666,6 +725,7 @@ fn claim(
                     expected_revision: branch.context_revision,
                     user_node_id: NodeId::new(),
                     message: Message::text(Role::User, goal.objective()),
+                    supersede: None,
                 }
             };
             let result = tx.execute_command(&CommandRequest::new(command))?;
@@ -913,6 +973,140 @@ fn wake_engine_goal(store: &mut Store, blobs: &BlobStore, record: &GoalRecord) -
     Ok(())
 }
 
+/// Makes the work items of `session`'s goal that its directory or snapshot
+/// blocked ready again. A goal that changed meanwhile is admitted afresh.
+/// Returns whether anything changed.
+fn release_binding_blocks(
+    store: &mut Store,
+    blobs: &BlobStore,
+    session: SessionId,
+) -> StoreResult<bool> {
+    let Some(record) = store.active_goal(session)? else {
+        return Ok(false);
+    };
+    if record.checkpoint.attempt.is_some() {
+        return Ok(false);
+    }
+    let mut goal = read_goal(blobs, &record)?;
+    let blocked: Vec<_> = goal
+        .work()
+        .values()
+        .filter(|item| blocked_by_binding(&item.availability))
+        .map(|item| (item.id, item.progress.clone()))
+        .collect();
+    if blocked.is_empty() {
+        return Ok(false);
+    }
+    let now = crate::now_ms();
+    let result = store.execute_goal_operation(
+        blobs,
+        CommandId::new(),
+        &(record.id, record.revision, "binding_changed"),
+        now,
+        |tx| {
+            let mut current = tx.get_goal(record.id)?;
+            if current.revision != record.revision {
+                return Err(StoreError::Conflict(
+                    "goal changed before re-evaluation".into(),
+                ));
+            }
+            for (item, progress) in blocked {
+                current = mutate(
+                    tx,
+                    blobs,
+                    &current,
+                    &mut goal,
+                    Authority::Controller,
+                    GoalCommand::Observe {
+                        item,
+                        progress,
+                        availability: WorkAvailability::Ready,
+                    },
+                    now,
+                )?;
+            }
+            Ok(())
+        },
+    );
+    match result {
+        Ok(_) => Ok(true),
+        Err(StoreError::Conflict(_)) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// Active goals with work blocked on their chat's directory or snapshot.
+#[derive(Default)]
+pub(super) struct BindingBlocked {
+    /// The chats whose goal is blocked this way.
+    pub(super) sessions: Vec<SessionId>,
+    /// The chats whose goal could not be read, with the error's kind.
+    pub(super) unreadable: Vec<(SessionId, ErrorCode)>,
+}
+
+/// Finds the active goals with work blocked on their chat's directory or
+/// snapshot. A running goal or one with an attempt is skipped: its next
+/// admission checks the chat anyway.
+pub(super) fn binding_blocked(store: &Store, blobs: &BlobStore) -> StoreResult<BindingBlocked> {
+    let mut found = BindingBlocked::default();
+    let mut cursor = None;
+    loop {
+        let page = store.active_goals(cursor, 64)?;
+        let Some(last) = page.last() else {
+            break;
+        };
+        cursor = Some(last.id);
+        for record in page {
+            let status = record.checkpoint.status;
+            if status.is_terminal()
+                || status == GoalStatusKind::Running
+                || record.checkpoint.attempt.is_some()
+            {
+                continue;
+            }
+            match read_goal(blobs, &record) {
+                Ok(goal)
+                    if goal
+                        .work()
+                        .values()
+                        .any(|item| blocked_by_binding(&item.availability)) =>
+                {
+                    found.sessions.push(record.session_id);
+                }
+                Ok(_) => {}
+                Err(error) => found.unreadable.push((record.session_id, error.code())),
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// Whether a work item waits for its chat's directory or snapshot.
+fn blocked_by_binding(availability: &WorkAvailability) -> bool {
+    matches!(
+        availability,
+        WorkAvailability::Blocked { reason } if binding_dependency(reason)
+    )
+}
+
+/// Whether a block names the chat's directory or snapshot.
+fn binding_dependency(reason: &BlockReason) -> bool {
+    matches!(
+        reason,
+        BlockReason::Dependency { dependency, .. }
+            if *dependency == DependencyId::WORKING_DIRECTORY
+                || *dependency == DependencyId::ENVIRONMENT
+    )
+}
+
+/// Logs a goal that a binding change could not re-evaluate, by its chat and
+/// the error's kind only.
+fn binding_reevaluation_failed(session: SessionId, code: ErrorCode) {
+    eprintln!(
+        "quip: the goal of chat {session} was not re-evaluated after its binding changed ({code:?})"
+    );
+}
+
 fn waits_for_engine(availability: &WorkAvailability) -> bool {
     matches!(
         availability,
@@ -956,7 +1150,41 @@ fn release_engine_waiters(
     Ok(())
 }
 
-fn dependency(mut detail: String) -> BlockReason {
+fn dependency(detail: String) -> BlockReason {
+    BlockReason::Dependency {
+        dependency: DependencyId(1),
+        detail: bounded_detail(detail),
+        next_action: "Resolve the run dependency and re-evaluate the goal.".into(),
+    }
+}
+
+/// The block for a goal whose turn could not be prepared. A missing
+/// directory or an unusable snapshot gets a dependency of its own, which a
+/// fix to the chat's binding re-evaluates without the user.
+fn preparation_block(error: ProtocolError) -> BlockReason {
+    let (dependency, next_action) = match &error.detail {
+        Some(ErrorDetail::MissingWorkingDirectory { session_id, .. }) => (
+            DependencyId::WORKING_DIRECTORY,
+            format!(
+                "Resume the chat in the TUI to choose a directory, or run `quip session refresh-env {session_id} --cwd DIR`; the goal re-evaluates automatically."
+            ),
+        ),
+        Some(ErrorDetail::EnvironmentUnavailable { session_id, .. }) => (
+            DependencyId::ENVIRONMENT,
+            format!(
+                "Run /env refresh or `quip session refresh-env {session_id}`; the goal re-evaluates automatically."
+            ),
+        ),
+        _ => return dependency(error.message),
+    };
+    BlockReason::Dependency {
+        dependency,
+        detail: bounded_detail(error.message),
+        next_action,
+    }
+}
+
+fn bounded_detail(mut detail: String) -> String {
     if detail.len() > 1_024 {
         let end = detail
             .char_indices()
@@ -966,11 +1194,7 @@ fn dependency(mut detail: String) -> BlockReason {
             .unwrap_or(0);
         detail.truncate(end);
     }
-    BlockReason::Dependency {
-        dependency: DependencyId(1),
-        detail,
-        next_action: "Resolve the run dependency and re-evaluate the goal.".into(),
-    }
+    detail
 }
 
 fn mutate(

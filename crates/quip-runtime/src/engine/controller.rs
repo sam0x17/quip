@@ -966,6 +966,7 @@ mod tests {
             assert!(quip_types::is_probe_hold(&quip_types::ProtocolError {
                 code: quip_types::ErrorCode::Busy,
                 message: at(phase, measuring(None)),
+                detail: None,
             }));
         }
     }

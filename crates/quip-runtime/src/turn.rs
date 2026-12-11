@@ -1,7 +1,8 @@
 //! Turn preparation that clients without a terminal share: choosing the chat
-//! a turn runs in and giving it the process's model flags, freezing a prompt
-//! template's expansion against the branch revision it was read at,
-//! uploading large text and images, and reading stored text blobs back.
+//! a turn runs in, checking its stored directory as Pi does and giving it the
+//! process's model flags, freezing a prompt template's expansion against the
+//! branch revision it was read at, uploading large text and images, and
+//! reading stored text blobs back.
 //!
 //! Print mode builds its turns here; the session RPC will too.
 
@@ -9,7 +10,10 @@ use crate::chat_setup::{self, PreparedSetup};
 use crate::prompt::UserPrompt;
 use crate::{Client, EnvironmentStore, Result, RuntimeError, RuntimePaths};
 use quip_types::*;
-use std::{path::PathBuf, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 const PAGE_SIZE: u32 = 128;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -49,6 +53,17 @@ pub async fn request(client: &mut Client, action: ClientAction) -> Result<Server
 /// The flags write to the chat only after it is found. A chat that cannot be
 /// found is left as it was, and so is one a check refuses between the two
 /// steps.
+///
+/// That check is Pi's for a persistent chat's stored working directory, made
+/// here so that every client that selects a chat makes it before the flags
+/// change the chat's model or name. A chat whose stored directory is gone,
+/// with no directory override that exists, is refused with
+/// [`RuntimeError::MissingStoredDirectory`] for each client to word as Pi
+/// does. One whose stored directory exists again has the override an earlier
+/// "Continue in" left cleared, with those of the agent chats that share it,
+/// because Pi runs a chat in its stored directory whenever that exists. Pi
+/// has no stored directory for an in-memory chat, so an ephemeral chat is
+/// not checked.
 pub async fn select_session(
     client: &mut Client,
     paths: &RuntimePaths,
@@ -56,12 +71,24 @@ pub async fn select_session(
     setup: &PreparedSetup,
     first: bool,
 ) -> Result<(Session, bool)> {
-    let (session, ephemeral) = find_session(client, paths, selection).await?;
-    // A check that refuses the chat itself, as Pi refuses a chat whose
-    // stored working directory is gone, goes here: before the flags change
-    // the chat's model or name, and in the one place every client that
-    // selects a chat shares. It returns a typed error for each client to
-    // word as Pi does.
+    let (mut session, ephemeral) = find_session(client, paths, selection).await?;
+    if !ephemeral {
+        match directory(&session) {
+            Directory::Stored {
+                stale_override: false,
+            }
+            | Directory::Override(_) => {}
+            Directory::Stored {
+                stale_override: true,
+            } => session = clear_override(client, session).await?,
+            Directory::Missing => {
+                return Err(RuntimeError::MissingStoredDirectory {
+                    session_id: session.id,
+                    cwd: session.cwd,
+                });
+            }
+        }
+    }
     tokio::time::timeout(
         REQUEST_TIMEOUT,
         chat_setup::apply(client, session.id, setup, first),
@@ -139,6 +166,102 @@ pub async fn bind_session(client: &mut Client, session_id: SessionId) -> Result<
             Ok((session, ephemeral))
         }
         _ => Err(state("daemon returned the wrong session binding")),
+    }
+}
+
+/// Where a persistent chat runs. Pi runs a chat in its stored directory and
+/// refuses one whose stored directory no longer exists. A chat that the
+/// terminal client continued in another directory runs in that override
+/// while the stored directory is missing.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Directory<'a> {
+    /// The stored directory exists. `stale_override` says an override is
+    /// left from a time when it did not.
+    Stored { stale_override: bool },
+    /// The stored directory is missing and this override exists.
+    Override(&'a str),
+    /// Neither the stored directory nor an override exists.
+    Missing,
+}
+
+/// Where `session` runs, by Pi's `existsSync` test of its stored directory.
+pub fn directory(session: &Session) -> Directory<'_> {
+    let cwd_override = session
+        .binding
+        .as_ref()
+        .and_then(|binding| binding.cwd_override.as_deref());
+    if Path::new(&session.cwd).exists() {
+        return Directory::Stored {
+            stale_override: cwd_override.is_some(),
+        };
+    }
+    match cwd_override.filter(|cwd_override| Path::new(cwd_override).exists()) {
+        Some(cwd_override) => Directory::Override(cwd_override),
+        None => Directory::Missing,
+    }
+}
+
+/// Clears the directory override of `session` and of the agent chats that
+/// share it, and returns the chat as the daemon left it. When another client
+/// changed the chat first, the chat is read again and the override cleared
+/// once more if it is still set.
+async fn clear_override(client: &mut Client, session: Session) -> Result<Session> {
+    let mut expected_revision = session.metadata_revision;
+    let mut retried = false;
+    loop {
+        let command = CommandRequest::new(Command::SetSessionCwdOverride {
+            session_id: session.id,
+            expected_revision,
+            cwd: None,
+            descendants: true,
+        });
+        let action = ClientAction::SessionEnvironment(Box::new(command));
+        match tokio::time::timeout(REQUEST_TIMEOUT, client.request(action)).await {
+            Ok(Ok(ServerResult::Command(receipt))) => {
+                return match receipt.result {
+                    CommandResult::EnvironmentBound { session, .. } => Ok(session),
+                    _ => Err(state("daemon returned the wrong directory override result")),
+                };
+            }
+            Ok(Ok(_)) => {
+                return Err(state(
+                    "daemon returned the wrong directory override receipt",
+                ));
+            }
+            Ok(Err(RuntimeError::Remote(error)))
+                if error.code == ErrorCode::Conflict && !retried =>
+            {
+                retried = true;
+                let ServerResult::Session(current) = request(
+                    client,
+                    ClientAction::GetSession {
+                        session_id: session.id,
+                    },
+                )
+                .await?
+                else {
+                    return Err(state("daemon returned the wrong session response"));
+                };
+                match directory(&current) {
+                    Directory::Stored {
+                        stale_override: false,
+                    } => return Ok(current),
+                    Directory::Stored {
+                        stale_override: true,
+                    } => expected_revision = current.metadata_revision,
+                    // The stored directory went away meanwhile.
+                    Directory::Override(_) | Directory::Missing => {
+                        return Err(RuntimeError::Remote(error));
+                    }
+                }
+            }
+            Ok(Err(error)) => return Err(error),
+            Err(_) => {
+                return Err(state(
+                    "daemon request timed out while clearing the directory override",
+                ));
+            }
+        }
     }
 }
 
@@ -224,6 +347,7 @@ pub async fn prepare_turn(
         expected_revision: branch.context_revision,
         user_node_id: NodeId::new(),
         message,
+        supersede: None,
     }))
 }
 

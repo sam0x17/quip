@@ -73,6 +73,7 @@ async fn disconnected_client_does_not_release_an_accepted_journal_jobs_admission
         engine: mpsc::channel(1).0,
         transfer: TransferServices {
             database: guard.paths.database(),
+            state: guard.paths.state.clone(),
             staging: guard.paths.state.clone(),
             journal: JournalHandle::new(mpsc::channel(1).0),
             blobs: Arc::new(BlobStore::open(guard.paths.state.join("blobs")).unwrap()),
@@ -80,6 +81,7 @@ async fn disconnected_client_does_not_release_an_accepted_journal_jobs_admission
             permits: Arc::new(tokio::sync::Semaphore::new(1)),
             foreign: crate::interchange::ForeignServices::new(None, None),
         },
+        state: guard.paths.state.clone(),
     };
     let (mut client, server) = UnixStream::pair().unwrap();
     let connection = tokio::spawn(connection(server, services));
@@ -146,6 +148,7 @@ async fn queued_turn_holds_admission_until_control_dispatch_or_rejection() {
         engine: mpsc::channel(1).0,
         transfer: TransferServices {
             database: guard.paths.database(),
+            state: guard.paths.state.clone(),
             staging: guard.paths.state.clone(),
             journal: JournalHandle::new(mpsc::channel(1).0),
             blobs: Arc::new(BlobStore::open(guard.paths.state.join("blobs")).unwrap()),
@@ -153,6 +156,7 @@ async fn queued_turn_holds_admission_until_control_dispatch_or_rejection() {
             permits: Arc::new(tokio::sync::Semaphore::new(1)),
             foreign: crate::interchange::ForeignServices::new(None, None),
         },
+        state: guard.paths.state.clone(),
     };
     let (mut client, server) = UnixStream::pair().unwrap();
     let connection = tokio::spawn(connection(server, services));

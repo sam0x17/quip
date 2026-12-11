@@ -179,6 +179,7 @@ pub(super) fn refused(code: ErrorCode) -> Reply {
     Err(ProtocolError {
         code,
         message: "refused".into(),
+        detail: None,
     })
 }
 

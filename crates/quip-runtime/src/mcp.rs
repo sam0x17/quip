@@ -318,7 +318,7 @@ impl TurnTools {
         cancellation: &Cancellation,
     ) -> std::result::Result<Vec<ToolDefinition>, String> {
         let endpoint = settings
-            .endpoint(&self.environment)
+            .chat_endpoint(name, &self.environment)
             .map_err(|error| error.to_string())?;
         let mut connections = tokio::select! {
             biased;

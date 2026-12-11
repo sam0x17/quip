@@ -305,6 +305,7 @@ async fn a_daemon_too_old_for_patches_is_asked_once_until_the_worker_reconnects(
                     Err(ProtocolError {
                         code: ErrorCode::InvalidRequest,
                         message: "unknown variant `get_tool_patch`".into(),
+                        detail: None,
                     })
                 } else {
                     patch(tool_id)
@@ -372,11 +373,13 @@ async fn a_patch_the_daemon_cannot_send_is_given_up_until_the_worker_reconnects(
                         message: "the edit's patch could not be read: blob storage requires \
                                   private files"
                             .into(),
+                        detail: None,
                     })
                 } else {
                     Err(ProtocolError {
                         code: ErrorCode::Busy,
                         message: "journal is busy".into(),
+                        detail: None,
                     })
                 }
             })

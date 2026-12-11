@@ -38,7 +38,9 @@ pub enum MigrationAction {
     /// Retry a read-only import with a newer converter using Quip's saved source.
     /// Stop the daemon first. The original import revision remains available.
     ReconvertSession { id: SessionId },
-    /// Bind a directory and this client's environment to an imported session.
+    /// Bind a directory and this client's environment to an imported session
+    /// while the daemon is stopped. With the daemon running, use
+    /// `quip session refresh-env ID --cwd DIR`.
     BindSession {
         id: SessionId,
         /// The session's current metadata revision.

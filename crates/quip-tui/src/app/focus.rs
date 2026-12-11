@@ -112,6 +112,7 @@ impl App {
             && self.rename_dialog.is_none()
             && self.delete_dialog.is_none()
             && self.import_prompt.is_none()
+            && self.directory_prompt.is_none()
     }
 
     /// Whether changing the rows `covers` of the transcript takes no full
