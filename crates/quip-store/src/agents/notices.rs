@@ -423,9 +423,14 @@ pub(in crate::agents) fn transition(
 
 /// Tell `agent`'s parent that Quip paused it because its chat cannot run:
 /// `problem`, how to fix it, and that it resumes on its own after the fix.
-/// The notice takes the agent's revision as its key, so a pause repeated for
-/// the same problem sends nothing new and each change of problem sends one.
-/// It names a path or a problem kind, never a variable or value.
+/// The fix in the root chat is named only when it reaches the agent: a
+/// directory chosen there moves descendants that share the root's stored
+/// directory, and the root asks for one only when its own directory is the
+/// missing one; `/env refresh` there rebinds descendants that share the
+/// root's snapshot. The notice takes the agent's revision as its key, so a
+/// pause repeated for the same problem sends nothing new and each change of
+/// problem sends one. It names a path or a problem kind, never a variable or
+/// value.
 pub(in crate::agents) fn environment_paused(
     c: &Connection,
     limits: &MailLimits,
@@ -436,20 +441,35 @@ pub(in crate::agents) fn environment_paused(
 ) -> Result<()> {
     let name = session_label(c, agent.id)?;
     let id = agent.id;
+    let chat = session(c, id)?;
+    let root = session(c, chat.root_id)?;
     let body = match problem {
-        BindingProblem::MissingDirectory { path } => format!(
-            "{name} is paused: its working directory {path} does not exist. Run `quip session refresh-env {id} --cwd DIR`, or resume the root chat in the TUI and choose a directory; it resumes on its own after the fix."
-        ),
+        BindingProblem::MissingDirectory { path } => {
+            let root_fix = if chat.cwd == root.cwd && root.effective_cwd() == path {
+                ", or resume the root chat in the TUI and choose a directory"
+            } else {
+                ""
+            };
+            format!(
+                "{name} is paused: its working directory {path} does not exist. Run `quip session refresh-env {id} --cwd DIR`{root_fix}; it resumes on its own after the fix."
+            )
+        }
         BindingProblem::Environment(problem) => {
             let terminal = if *problem == EnvironmentProblem::InvalidShell {
                 " from a terminal with a valid SHELL"
             } else {
                 ""
             };
-            format!(
-                "{name} is paused: {}. Run /env refresh in the root chat in the TUI, or `quip session refresh-env {id}`{terminal}; it resumes on its own after the fix.",
-                problem_phrase(*problem)
-            )
+            let phrase = problem_phrase(*problem);
+            if chat.environment == root.environment {
+                format!(
+                    "{name} is paused: {phrase}. Run /env refresh in the root chat in the TUI, or `quip session refresh-env {id}`{terminal}; it resumes on its own after the fix."
+                )
+            } else {
+                format!(
+                    "{name} is paused: {phrase}. Run `quip session refresh-env {id}`{terminal}; it resumes on its own after the fix."
+                )
+            }
         }
     };
     send_notice(

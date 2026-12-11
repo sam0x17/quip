@@ -205,6 +205,8 @@ async fn a_worktree_child_whose_directory_returns_resumes_within_one_check() {
         let sent = notices(&fixture, child, root.id).await;
         assert_eq!(sent.len(), 1, "{sent:?}");
         assert!(sent[0].contains("does not exist"), "{}", sent[0]);
+        // A directory chosen in the root chat would not move the worktree.
+        assert!(!sent[0].contains("root chat"), "{}", sent[0]);
         let due = fixture.supervisor.binding_recheck_at.unwrap();
         let now = crate::now_ms();
         assert!(due > now && due <= now + BINDING_RECHECK_MS, "{due} {now}");

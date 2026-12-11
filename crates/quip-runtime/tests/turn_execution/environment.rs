@@ -1192,6 +1192,13 @@ async fn a_shared_child_whose_directory_went_away_pauses_and_resumes_after_its_r
     let sent = notices(&mut client, child, root.id).await;
     assert_eq!(sent.len(), 1, "{sent:?}");
     assert!(sent[0].contains("does not exist"), "{}", sent[0]);
+    // The child shares the root's missing directory, so a directory chosen
+    // in the root chat fixes it too.
+    assert!(
+        sent[0].contains("or resume the root chat in the TUI and choose a directory"),
+        "{}",
+        sent[0]
+    );
     // The notice wakes the root, which cannot run in the missing directory
     // either, and the child stays paused rather than failing.
     no_request(&listener).await;
@@ -1270,7 +1277,16 @@ async fn a_child_whose_snapshot_is_gone_pauses_while_its_root_runs_and_resumes_a
     reply(&mut call, &done()).await;
     no_request(&listener).await;
     assert_eq!(agent(&mut client, child).await.reason, paused.reason);
-    assert_eq!(notices(&mut client, child, root.id).await.len(), 1);
+    // A refresh of the root would not rebind the child's own snapshot, so
+    // the notice names only the child's refresh.
+    let sent = notices(&mut client, child, root.id).await;
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert!(
+        sent[0].contains(&format!("Run `quip session refresh-env {child}`;")),
+        "{}",
+        sent[0]
+    );
+    assert!(!sent[0].contains("/env refresh"), "{}", sent[0]);
 
     // A refresh of the child resumes it.
     let chat = current_chat(&mut client, child).await;

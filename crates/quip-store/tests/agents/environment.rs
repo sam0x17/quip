@@ -74,12 +74,12 @@ fn a_pending_agent_whose_directory_is_gone_pauses_and_its_parent_hears_the_fix_o
     let mut fixture = Fixture::new();
     let root = fixture.root;
     let child = fixture.spawn(root);
-    let paused = pause(&mut fixture, &child, &missing("/gone/work")).expect("a pause");
+    let paused = pause(&mut fixture, &child, &missing("/tmp")).expect("a pause");
     assert_eq!(paused.state, AgentState::Paused);
     assert_eq!(paused.paused_by(), Some(PauseCause::Environment));
     assert_eq!(
         paused.reason.as_deref(),
-        Some("working directory missing: /gone/work")
+        Some("working directory missing: /tmp")
     );
     assert_eq!(fixture.store.get_agent(child.id).unwrap(), paused);
     assert_eq!(
@@ -94,7 +94,7 @@ fn a_pending_agent_whose_directory_is_gone_pauses_and_its_parent_hears_the_fix_o
     assert_eq!(
         body,
         &format!(
-            "Research child is paused: its working directory /gone/work does not exist. Run `quip session refresh-env {} --cwd DIR`, or resume the root chat in the TUI and choose a directory; it resumes on its own after the fix.",
+            "Research child is paused: its working directory /tmp does not exist. Run `quip session refresh-env {} --cwd DIR`, or resume the root chat in the TUI and choose a directory; it resumes on its own after the fix.",
             child.id
         )
     );
@@ -109,10 +109,107 @@ fn a_pending_agent_whose_directory_is_gone_pauses_and_its_parent_hears_the_fix_o
 
     // The scheduler finding the same problem again, or reading a stale
     // record, changes nothing and sends nothing.
-    assert_eq!(pause(&mut fixture, &paused, &missing("/gone/work")), None);
+    assert_eq!(pause(&mut fixture, &paused, &missing("/tmp")), None);
     assert_eq!(pause(&mut fixture, &child, &missing("/elsewhere")), None);
     assert_eq!(fixture.store.get_agent(child.id).unwrap(), paused);
     assert_eq!(notices(&fixture, child.id, root).len(), 1);
+}
+
+/// A child of the fixture's root that works in a worktree at `directory`.
+fn worktree_child(fixture: &mut Fixture, directory: &str) -> AgentRecord {
+    let mut request = child_request(fixture.root);
+    let AgentCommand::Spawn(spawn) = &mut request.command else {
+        unreachable!("a spawn request")
+    };
+    spawn.name = "Worktree child".into();
+    spawn.workspace = AgentWorkspace::Worktree {
+        directory: directory.into(),
+        branch: "quip/worktree-child".into(),
+        base_commit: "a".repeat(40),
+    };
+    let AgentCommandResult::Agent(agent) = fixture
+        .operation(AgentActor::User, &request)
+        .unwrap()
+        .outcome
+        .result
+    else {
+        panic!("expected the agent");
+    };
+    *agent
+}
+
+#[test]
+fn a_notice_names_the_root_chats_fix_only_when_it_reaches_the_agent() {
+    let mut fixture = Fixture::new();
+    let root = fixture.root;
+
+    // A directory chosen in the root chat moves only descendants that share
+    // its stored directory, so a worktree child hears only its own fix.
+    let worktree = worktree_child(&mut fixture, "/tmp/worktree");
+    pause(&mut fixture, &worktree, &missing("/tmp/worktree")).unwrap();
+    assert_eq!(
+        notices(&fixture, worktree.id, root)[0].1,
+        format!(
+            "Worktree child is paused: its working directory /tmp/worktree does not exist. Run `quip session refresh-env {} --cwd DIR`; it resumes on its own after the fix.",
+            worktree.id
+        )
+    );
+
+    // The root asks for a directory only when its own is missing, so a
+    // shared child whose override alone is gone hears only its own fix too.
+    let shared = fixture.spawn(root);
+    pause(&mut fixture, &shared, &missing("/gone")).unwrap();
+    assert_eq!(
+        notices(&fixture, shared.id, root)[0].1,
+        format!(
+            "Research child is paused: its working directory /gone does not exist. Run `quip session refresh-env {} --cwd DIR`; it resumes on its own after the fix.",
+            shared.id
+        )
+    );
+
+    // A refresh of the root rebinds only descendants that share its
+    // snapshot, so a child with a snapshot of its own hears only its own fix.
+    let own = fixture.spawn(root);
+    let expected_revision = fixture.store.get_session(own.id).unwrap().metadata_revision;
+    fixture
+        .store
+        .execute(
+            &CommandRequest::new(Command::RefreshSessionEnvironment {
+                session_id: own.id,
+                expected_revision,
+                environment: EnvironmentId::new(),
+                cwd: None,
+                descendants: false,
+            }),
+            3,
+        )
+        .unwrap();
+    let own = fixture.store.get_agent(own.id).unwrap();
+    let snapshot = BindingProblem::Environment(EnvironmentProblem::InvalidShell);
+    pause(&mut fixture, &own, &snapshot).unwrap();
+    assert_eq!(
+        notices(&fixture, own.id, root)[0].1,
+        format!(
+            "Research child is paused: its environment snapshot's SHELL is not an existing absolute file. Run `quip session refresh-env {}` from a terminal with a valid SHELL; it resumes on its own after the fix.",
+            own.id
+        )
+    );
+
+    // A child that shares the root's snapshot hears the root chat's fix
+    // first.
+    let inherited = fixture.spawn(root);
+    assert_eq!(
+        fixture.store.get_session(inherited.id).unwrap().environment,
+        Some(fixture.environment)
+    );
+    pause(&mut fixture, &inherited, &snapshot).unwrap();
+    assert_eq!(
+        notices(&fixture, inherited.id, root)[0].1,
+        format!(
+            "Research child is paused: its environment snapshot's SHELL is not an existing absolute file. Run /env refresh in the root chat in the TUI, or `quip session refresh-env {}` from a terminal with a valid SHELL; it resumes on its own after the fix.",
+            inherited.id
+        )
+    );
 }
 
 #[test]
