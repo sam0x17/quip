@@ -264,7 +264,12 @@ Full-mode attach cases start with three untimed warm-ups; the narrow case and
 smoke's attach cases start with one. Cases run in the order listed. A case
 that runs turns (the streaming keystroke cases and `rss.idle_after_activity`)
 is the last on its copy of the fixture: the next case gets a new copy and
-daemon. Each `rss.*` case also reports `cpu.idle`. Both commands write
+daemon. Each `rss.*` case also reports `cpu.idle`. Every run also reports
+`pty.exec_calibration`, informational: the time from spawning
+`quip-perf __pty-exec /usr/bin/true` on a pseudo-terminal to its exit (5
+spawns after one untimed). Every attach's t0 includes the trampoline's
+session setup and exec, which this shows; nothing subtracts it (expected at
+most 2 ms). Both commands write
 `<OUT>/<report id>/` (default `.local/perf/` in the checkout) with
 `report.json`, `report.md`, `samples/<case>.jsonl`, the screen of every
 failed sample (all of them with `--keep-screens`) and a redacted tail of each

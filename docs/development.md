@@ -2730,7 +2730,9 @@ Each case runs `quip` on a new 120x40 pseudo-terminal with
 - the progress row.
 
 A latency runs from just before the harness spawns or writes to the arrival
-of the chunk after which the predicate held. A predicate that takes more
+of the chunk after which the predicate held. An attach's latency includes the
+trampoline, so every run also times `quip-perf __pty-exec /usr/bin/true` from
+spawn to exit and reports it as `pty.exec_calibration`. A predicate that takes more
 than 10 s counts as a timeout (+inf). Setup that is not measured, such as
 loading a large picker before typing into it, may take 60 s. After each
 attach the harness detaches with Ctrl-D, or Esc in the picker. It then checks

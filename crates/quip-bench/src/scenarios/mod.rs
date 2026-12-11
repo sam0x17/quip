@@ -32,7 +32,7 @@ use crate::{
     },
     synth::Profile,
 };
-use quip_test_support::pty::{Replies, Size};
+use quip_test_support::pty::{Replies, Size, Spawn, Terminal};
 use serde_json::json;
 use std::{
     collections::BTreeMap,
@@ -497,6 +497,12 @@ pub fn run(options: &RunOptions) -> Result<Outcome, Error> {
         seed: options.seed,
     };
     let mut notes = Vec::new();
+    report.results.push(calibrate(
+        &options.quip_perf,
+        &["__pty-exec"],
+        options.replies,
+        &mut notes,
+    ));
     for group in &options.plan.groups {
         eprintln!("quip-perf: {} ({} cases)", group.profile, group.cases.len());
         let benches = group.benches();
@@ -568,6 +574,58 @@ pub fn run(options: &RunOptions) -> Result<Outcome, Error> {
     let report = recorder.redactor.report(&report);
     report.write_run(&directory)?;
     Ok(Outcome { report, directory })
+}
+
+/// Timed spawns of the trampoline, after one untimed.
+const CALIBRATION_SPAWNS: usize = 5;
+/// The trampoline's calibration program; it exits at once.
+const CALIBRATION_PROGRAM: &str = "/usr/bin/true";
+
+/// `pty.exec_calibration`: milliseconds from spawning `quip-perf __pty-exec
+/// /usr/bin/true` on a pseudo-terminal to its exit (design 4.6.1). Every
+/// attach's t0 includes the trampoline's session setup and exec, so the run
+/// reports it; nothing subtracts it. A spawn that fails is a timeout and a
+/// note.
+fn calibrate(
+    trampoline: &Path,
+    trampoline_args: &[&str],
+    replies: Replies,
+    notes: &mut Vec<String>,
+) -> Measurement {
+    let mut samples = Vec::with_capacity(CALIBRATION_SPAWNS);
+    for index in 0..=CALIBRATION_SPAWNS {
+        let spawn = Spawn::new(trampoline, CALIBRATION_PROGRAM)
+            .exec_args(trampoline_args)
+            .size(SIZE)
+            .replies(replies);
+        let sample = Terminal::spawn(spawn).and_then(|mut terminal| {
+            let finish = terminal.finish(attach::EXIT_LIMIT)?;
+            match (finish.status, finish.exited_at) {
+                (Some(status), Some(exited)) if status.success() => {
+                    Ok(millis(terminal.spawned_at(), exited))
+                }
+                (status, _) => Err(std::io::Error::other(match status {
+                    Some(status) => format!("it exited with {status}"),
+                    None => format!("it did not exit within {:?}", attach::EXIT_LIMIT),
+                })),
+            }
+        });
+        match sample {
+            Ok(ms) if index > 0 => samples.push(ms),
+            Ok(_) => {}
+            Err(error) => {
+                let message = format!(
+                    "pty.exec_calibration: __pty-exec {CALIBRATION_PROGRAM} failed: {error}"
+                );
+                eprintln!("quip-perf: {message}");
+                notes.push(message);
+                if index > 0 {
+                    samples.push(f64::INFINITY);
+                }
+            }
+        }
+    }
+    Measurement::from_samples("pty.exec_calibration", "ms", &samples, None)
 }
 
 /// The report's environment section.
@@ -820,6 +878,28 @@ mod tests {
         ] {
             assert_eq!(kind.runs_turns(), turns, "{kind:?}");
         }
+    }
+
+    #[test]
+    fn the_trampoline_is_timed_from_spawn_to_exit() {
+        let trampoline =
+            quip_test_support::fixture_bin::fixture_bin("quip-test-support", "quip-pty-exec");
+        let mut notes = Vec::new();
+        let calibration = calibrate(&trampoline, &[], Replies::Dark, &mut notes);
+        assert!(notes.is_empty(), "{notes:?}");
+        assert_eq!(calibration.id, "pty.exec_calibration");
+        assert_eq!(calibration.unit, "ms");
+        assert_eq!(calibration.n, CALIBRATION_SPAWNS as u64);
+        assert_eq!(calibration.timeouts, 0);
+        assert_eq!(MetricClass::of(&calibration.id), MetricClass::Informational);
+        let missing = calibrate(
+            Path::new("/no/such/trampoline"),
+            &[],
+            Replies::Dark,
+            &mut notes,
+        );
+        assert_eq!(missing.timeouts, CALIBRATION_SPAWNS as u64);
+        assert_eq!(notes.len(), CALIBRATION_SPAWNS + 1, "{notes:?}");
     }
 
     #[test]
