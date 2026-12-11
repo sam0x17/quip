@@ -36,7 +36,7 @@ use rustix::process::{Pid, Signal, WaitId, WaitIdOptions, kill_process_group, wa
 use serde::{Deserialize, Serialize};
 use std::{
     ffi::OsString,
-    io,
+    fmt, io,
     path::{Path, PathBuf},
     process::{ExitStatus, Stdio},
     sync::{
@@ -155,7 +155,11 @@ pub enum StepError {
 
 /// Everything one step runs: the program, its arguments, its whole
 /// environment and its working directory.
-#[derive(Clone, Debug, PartialEq, Eq)]
+///
+/// The environment's values can be credentials, so its `Debug` names the
+/// variables only, as [`EnvView`]'s does, and it has no `PartialEq`, whose
+/// failed assertions would print them.
+#[derive(Clone)]
 pub struct StepCommand {
     /// `claude`'s realpath.
     pub program: PathBuf,
@@ -165,8 +169,21 @@ pub struct StepCommand {
     pub cwd: PathBuf,
 }
 
-/// The inputs of one step.
-#[derive(Clone, Debug)]
+impl fmt::Debug for StepCommand {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let names: Vec<&OsString> = self.env.iter().map(|(name, _)| name).collect();
+        f.debug_struct("StepCommand")
+            .field("program", &self.program)
+            .field("args", &self.args)
+            .field("env", &names)
+            .field("cwd", &self.cwd)
+            .finish()
+    }
+}
+
+/// The inputs of one step. Its `Debug` shows the session's file name and
+/// sizes, not the conversation or the system prompt.
+#[derive(Clone)]
 pub struct Launch<'a> {
     /// `claude`'s realpath ([`find_claude`]).
     pub program: &'a Path,
@@ -186,6 +203,25 @@ pub struct Launch<'a> {
     pub enabled_plugins: &'a [String],
     /// The chat's environment snapshot.
     pub snapshot: &'a EnvView,
+}
+
+impl fmt::Debug for Launch<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Launch")
+            .field("program", &self.program)
+            .field("session", &self.session.file_name)
+            .field("session_bytes", &self.session.bytes.len())
+            .field("system_prompt_bytes", &self.system_prompt.len())
+            .field("model", &self.model)
+            .field("controls", &self.controls)
+            .field("profile", &self.profile)
+            .field("setting_sources", &self.setting_sources)
+            .field("audit", &self.audit)
+            .field("cleanup_period_days", &self.cleanup_period_days)
+            .field("enabled_plugins", &self.enabled_plugins)
+            .field("snapshot", &self.snapshot)
+            .finish()
+    }
 }
 
 /// `claude`'s realpath on the snapshot's `PATH`.
@@ -284,8 +320,8 @@ pub struct StepProcess {
     step: Option<StepDir>,
 }
 
-/// How a step's process ended.
-#[derive(Debug)]
+/// How a step's process ended. Its `Debug` gives standard error's size,
+/// never its bytes, which are unscrubbed.
 pub struct StepExit {
     /// The leader's exit status; `None` only if waiting for it failed.
     pub status: Option<ExitStatus>,
@@ -304,6 +340,20 @@ pub struct StepExit {
     pub step: StepDir,
     stderr: Vec<u8>,
     stderr_cut: bool,
+}
+
+impl fmt::Debug for StepExit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StepExit")
+            .field("status", &self.status)
+            .field("killed", &self.killed)
+            .field("peak_rss", &self.peak_rss)
+            .field("pid", &self.pid)
+            .field("step", &self.step)
+            .field("stderr_bytes", &self.stderr.len())
+            .field("stderr_cut", &self.stderr_cut)
+            .finish()
+    }
 }
 
 impl StepExit {
@@ -797,6 +847,105 @@ mod tests {
         let shown = exit.stderr(&scrubber);
         assert!(shown.len() <= MAX_STDERR);
         assert!(!shown.contains("sk-ant-api03-SENT"), "{shown}");
+    }
+
+    /// A two-entry session whose text is `PRIVATE-CONVERSATION`.
+    fn private_session(host: &ClaudeSessionHost) -> RenderedSession {
+        use quip_external_session::claude::write::{
+            AssistantBlock, Entry, Entrypoint, LineIds, SessionHeader, SingleText, StopReason,
+            UserBlock, render,
+        };
+        let header = SessionHeader {
+            session_id: uuid::Uuid::new_v4(),
+            cwd: host.neutral_cwd().display().to_string(),
+            version: Some("2.1.341".into()),
+            git_branch: Some(String::new()),
+            entrypoint: Entrypoint::SdkCli,
+            single_text: SingleText::Block,
+            title: None,
+            started_at_ms: 1_765_000_000_000,
+            ids: LineIds::Random,
+        };
+        render(
+            &header,
+            &[
+                Entry::User(vec![UserBlock::Text("PRIVATE-CONVERSATION".into())]),
+                Entry::Assistant {
+                    message_id: None,
+                    model: Some("claude-opus-5-5".into()),
+                    content: vec![AssistantBlock::Text("PRIVATE-CONVERSATION".into())],
+                    stop_reason: StopReason::EndTurn,
+                    usage: None,
+                },
+                Entry::User(vec![UserBlock::Text("PRIVATE-CONVERSATION".into())]),
+            ],
+        )
+        .unwrap()
+    }
+
+    /// The `Debug` of a launch, its command and its exit names variables
+    /// and gives sizes, never a credential, standard error's bytes, the
+    /// conversation or the system prompt.
+    #[test]
+    fn debug_output_never_shows_a_credential_or_the_conversation() {
+        let key = "SENTINEL-api-key-0123456789abcdef";
+        let token = "SENTINEL-oauth-token-0123456789abcdef";
+        let snapshot = EnvView::from_vars([
+            ("PATH", "/usr/bin:/bin"),
+            ("ANTHROPIC_API_KEY", key),
+            ("CLAUDE_CODE_OAUTH_TOKEN", token),
+        ]);
+        let state = tempfile::tempdir().unwrap();
+        let (host, _) = ClaudeSessionHost::open(state.path().join("cs")).unwrap();
+        let session = private_session(&host);
+        let controls = Controls::default();
+        let launch = Launch {
+            program: Path::new("/usr/bin/true"),
+            session: &session,
+            system_prompt: "PRIVATE-SYSTEM-PROMPT",
+            model: "claude-opus-5-5",
+            controls: &controls,
+            profile: Profile::UserConfig,
+            setting_sources: SettingSources::None,
+            audit: Audit::Records,
+            cleanup_period_days: None,
+            enabled_plugins: &[],
+            snapshot: &snapshot,
+        };
+        let private = |shown: &str| {
+            [key, token, "SENTINEL", "PRIVATE-"]
+                .iter()
+                .find(|value| shown.contains(*value))
+                .map(|value| (*value).to_owned())
+        };
+        let shown = format!("{launch:?}");
+        assert_eq!(private(&shown), None, "{shown}");
+        assert!(shown.contains(&session.file_name));
+
+        let (step, command) = host.prepare(&launch).unwrap();
+        assert!(
+            command.env.iter().any(|(_, value)| value == key),
+            "the child gets the credential"
+        );
+        let shown = format!("{command:?}");
+        assert_eq!(private(&shown), None, "{shown}");
+        assert!(shown.contains("ANTHROPIC_API_KEY") && shown.contains("CLAUDE_CODE_OAUTH_TOKEN"));
+
+        let stderr = format!("auth failed for {key}").into_bytes();
+        let list = format!("{:?}", &stderr[..16]);
+        let exit = StepExit {
+            status: None,
+            killed: None,
+            peak_rss: None,
+            pid: 1,
+            step,
+            stderr,
+            stderr_cut: false,
+        };
+        let shown = format!("{exit:?}");
+        assert_eq!(private(&shown), None, "{shown}");
+        assert!(!shown.contains(&list[1..list.len() - 1]), "{shown}");
+        assert!(shown.contains("stderr_bytes"));
     }
 
     fn scratch_step() -> (tempfile::TempDir, StepDir) {
