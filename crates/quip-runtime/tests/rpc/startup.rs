@@ -39,6 +39,9 @@ async fn startup_binds_the_chat_it_selects_and_a_failed_start_writes_nothing() {
     let (error, written) = start_failure(&fixture, RpcSelection::Existing(SessionId::new())).await;
     assert!(matches!(error, RpcStartError::NotFound(_)), "{error:?}");
     assert!(written.is_empty());
+    let (error, written) = start_failure(&fixture, RpcSelection::Continue).await;
+    assert!(matches!(error, RpcStartError::NotFound(_)), "{error:?}");
+    assert!(written.is_empty());
     let mut options = fixture.options(
         RpcSelection::New { ephemeral: true },
         PreparedSetup::default(),
@@ -89,58 +92,6 @@ async fn startup_binds_the_chat_it_selects_and_a_failed_start_writes_nothing() {
     let (host, _) = fixture.rpc(options, 64 * 1024).await;
     let exit = host.signal(RpcSignal::Interrupt).await;
     assert_eq!((exit, exit.code()), (RpcExit::Interrupted, 130));
-    drop(client);
-    daemon.stop().await;
-}
-
-#[tokio::test]
-async fn continuing_where_no_saved_chat_exists_starts_a_saved_chat_there() {
-    let fixture = Fixture::new();
-    let (_listener, endpoint) = listener().await;
-    let (daemon, mut client) = fixture.start(&endpoint, None).await;
-    // An ephemeral chat in the directory is not one to continue.
-    let options = fixture.options(
-        RpcSelection::New { ephemeral: true },
-        PreparedSetup::default(),
-        RpcTuning::default(),
-    );
-    let (host, ready) = fixture.rpc(options, 64 * 1024).await;
-    let ephemeral = ready["session"]["id"].clone();
-    assert_eq!(host.close().await, RpcExit::InputClosed);
-
-    let setup = PreparedSetup {
-        name: Some("continued".into()),
-        ..PreparedSetup::default()
-    };
-    let options = fixture.options(RpcSelection::Continue, setup, RpcTuning::default());
-    let (host, ready) = fixture.rpc(options, 64 * 1024).await;
-    let started = ready["session"]["id"].clone();
-    assert_ne!(started, ephemeral);
-    assert_eq!(ready["session"]["ephemeral"], false, "{ready}");
-    assert_eq!(ready["session"]["name"], "continued");
-    assert_eq!(host.close().await, RpcExit::InputClosed);
-
-    // The chat it started is saved, so the next continue binds it.
-    let options = fixture.options(
-        RpcSelection::Continue,
-        PreparedSetup::default(),
-        RpcTuning::default(),
-    );
-    let (host, ready) = fixture.rpc(options, 64 * 1024).await;
-    assert_eq!(ready["session"]["id"], started);
-    assert_eq!(host.close().await, RpcExit::InputClosed);
-    let session_id: SessionId = started.as_str().unwrap().parse().unwrap();
-    let ServerResult::Session(session) = client
-        .request(ClientAction::GetSession { session_id })
-        .await
-        .unwrap()
-    else {
-        panic!("expected the chat");
-    };
-    assert_eq!(
-        std::fs::canonicalize(&session.cwd).unwrap(),
-        std::fs::canonicalize(&fixture.cwd).unwrap()
-    );
     drop(client);
     daemon.stop().await;
 }
