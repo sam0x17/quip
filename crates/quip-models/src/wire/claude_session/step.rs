@@ -429,6 +429,13 @@ impl StepDir {
         self.create("", OVERLAY_FILE, bytes)
     }
 
+    /// Makes `debug.log` empty and owner-only for `--debug-file`. Claude
+    /// Code 2.1.341 appends to a debug file that exists and keeps its mode;
+    /// one it makes itself gets its own mode, 0644 under the usual umask.
+    pub fn create_debug_file(&self) -> io::Result<PathBuf> {
+        self.create("", DEBUG_FILE, &[])
+    }
+
     /// Writes `pid`, for the start-up sweep. `create_new` never follows a
     /// link or replaces a file.
     pub(crate) fn write_pid(&self, bytes: &[u8]) -> io::Result<()> {

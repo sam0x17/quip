@@ -17,7 +17,8 @@
 //! - **Files.** An owner-only step directory and files, an empty working
 //!   directory, and a session whose lines form one chain, whose file stem is
 //!   its session id and whose line before the last is the
-//!   `--resume-session-at` uuid, or exit 99.
+//!   `--resume-session-at` uuid, or exit 99. With `--debug-file`, an empty
+//!   owner-only `debug.log`, which it appends to as Claude Code does.
 //! - **Record.** One JSON line per run, appended to `$FAKE_CLAUDE_LOG`, or
 //!   to `$CLAUDE_CONFIG_DIR/fake-claude.jsonl` when only that is set (a
 //!   calibration step passes no other variable): the arguments, the
@@ -98,6 +99,8 @@ struct Invocation {
     resume_at: String,
     overlay: PathBuf,
     system: PathBuf,
+    /// `--debug-file`, with `audit = "debug-log"`.
+    debug_file: Option<PathBuf>,
     model: String,
 }
 
@@ -268,7 +271,7 @@ fn parse(args: Vec<String>) -> Result<Invocation, String> {
     if resume_at.len() != 36 {
         return Err("--resume-session-at".into());
     }
-    if debug {
+    let debug_file = if debug {
         let tail = &args[FIXED.len()..];
         let debug_file = step.join("debug.log");
         if tail[0] != "--no-session-persistence"
@@ -277,8 +280,12 @@ fn parse(args: Vec<String>) -> Result<Invocation, String> {
         {
             return Err("the debug-log flags".into());
         }
-    }
+        Some(debug_file)
+    } else {
+        None
+    };
     Ok(Invocation {
+        debug_file,
         model: values["<model>"].clone(),
         args,
         step,
@@ -350,6 +357,19 @@ fn check_files(invocation: &Invocation) -> Result<Vec<Value>, String> {
         if mode(&path) != Some(expected) {
             return Err(format!("the mode of {}", path.display()));
         }
+    }
+    // Quip makes the debug log, empty and owner-only; Claude Code 2.1.341
+    // appends to it and keeps its mode.
+    if let Some(debug_file) = &invocation.debug_file {
+        let empty = std::fs::symlink_metadata(debug_file).is_ok_and(|metadata| metadata.len() == 0);
+        if mode(debug_file) != Some(0o600) || !empty {
+            return Err("the debug log".into());
+        }
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(debug_file)
+            .map_err(|_| "the debug log")?;
+        let _ = file.write_all(b"[DEBUG] fake claude started\n");
     }
     let cwd = env::current_dir().map_err(|_| "the working directory")?;
     if std::fs::read_dir(&cwd).map_or(true, |mut entries| entries.next().is_some()) {

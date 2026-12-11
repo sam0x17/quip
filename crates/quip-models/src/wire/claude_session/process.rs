@@ -281,7 +281,10 @@ impl ClaudeSessionHost {
             env: control.clone(),
         };
         let overlay_file = step.write_overlay(&overlay.to_bytes()).map_err(failed)?;
-        let debug_file = step.debug_file();
+        let debug_file = match launch.audit {
+            Audit::DebugLog => step.create_debug_file().map_err(failed)?,
+            Audit::Records => step.debug_file(),
+        };
         let args = args(&StepArgs {
             session_file: &session_file,
             resume_at,

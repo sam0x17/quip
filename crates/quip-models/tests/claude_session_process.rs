@@ -563,6 +563,57 @@ async fn a_step_runs_the_designs_command_and_leaves_nothing() {
     assert_eq!(body["max_tokens"], 4096);
 }
 
+/// With `audit = "debug-log"`, Quip makes the step's `debug.log` empty and
+/// owner-only before the start, the fake appends to it as Claude Code does,
+/// and it goes with the step.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_debug_log_step_gets_an_owner_only_log() {
+    let rig = Rig::new().await;
+    rig.fake.push(slow_text(Duration::from_millis(300)));
+    let program = rig.program();
+    let session = rig.session();
+    let snapshot = rig.snapshot("text");
+    let controls = controls();
+    let mut process = rig
+        .host
+        .launch(
+            Launch {
+                program: &program,
+                session: &session,
+                system_prompt: SYSTEM,
+                model: MODEL,
+                controls: &controls,
+                profile: Profile::UserConfig,
+                setting_sources: SettingSources::None,
+                audit: Audit::DebugLog,
+                cleanup_period_days: Some(30),
+                enabled_plugins: &[],
+                snapshot: &snapshot,
+            },
+            Limits::default(),
+        )
+        .await
+        .unwrap();
+    let debug_file = process.step().join("debug.log");
+    begin(&mut process).await;
+    assert_eq!(mode(&debug_file), 0o600);
+    assert!(std::fs::read(&debug_file).is_ok_and(|log| !log.is_empty()));
+    rig.key.assert_absent_in_dir(process.step());
+    until_frame(&mut process, |frame| frame["type"] == "result").await;
+    process.close_stdin();
+    let exit = process.finish().await;
+    assert!(exit.status.unwrap().success(), "{exit:?}");
+    let args = rig.records()[0]["args"].clone();
+    assert!(args.as_array().unwrap().ends_with(&[
+        json!("--no-session-persistence"),
+        json!("--debug-file"),
+        json!(debug_file)
+    ]));
+    drop(exit);
+    assert!(!debug_file.exists());
+    rig.no_steps_left().await;
+}
+
 /// Each profile gives `claude` its own config dir and environment: the
 /// user's config dir unchanged, Quip's isolated dir, or a calibration's
 /// fresh one with only `PATH`, `SHELL` and `LANG` of the snapshot, a dummy
@@ -1242,13 +1293,19 @@ async fn the_real_claude_finishes_its_request_after_stdin_closes() {
                 controls: &controls,
                 profile: profile.clone(),
                 setting_sources: SettingSources::None,
-                audit: Audit::Records,
+                audit: if held_request {
+                    Audit::DebugLog
+                } else {
+                    Audit::Records
+                },
                 cleanup_period_days: None,
                 enabled_plugins: &[],
                 snapshot: &snapshot,
             })
             .unwrap();
         let cc_tmp = step.cc_tmp();
+        let step_dir = step.path().to_owned();
+        let debug_file = step.debug_file();
         // A session's runtime directory, first, as a snapshot's variable
         // would be: the step's own value comes after it and wins.
         command.env.insert(
@@ -1298,6 +1355,13 @@ async fn the_real_claude_finishes_its_request_after_stdin_closes() {
                         .is_ok_and(|metadata| metadata.file_type().is_socket()),
                     "no socket in the step's scratch"
                 );
+                if held_request {
+                    // Claude Code appends to the owner-only debug log Quip
+                    // made, and keeps its mode.
+                    assert_eq!(mode(&step_dir), 0o700);
+                    assert_eq!(mode(&debug_file), 0o600);
+                    assert!(std::fs::metadata(&debug_file).unwrap().len() > 0);
+                }
             }
             if held_request && closed_at.is_none() && rig.fake.requests().len() == 2 {
                 process.close_stdin();
