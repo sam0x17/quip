@@ -478,6 +478,18 @@ pub struct LlamaOracle {
     timing: ProbeTiming,
     /// A load off the GPU is the measurement, not a failure.
     partial_offload: bool,
+    /// The load [`Oracle::ready_to_count`] started, which the next
+    /// [`Oracle::load`] continues instead of requesting another.
+    started: Option<StartedLoad>,
+}
+
+/// A load the router reported loaded, not yet checked or warmed up.
+#[derive(Clone, Copy)]
+struct StartedLoad {
+    /// The event stream's position before the load request.
+    mark: Mark,
+    /// From the load request until the router reported the model loaded.
+    load_time: Duration,
 }
 
 impl LlamaOracle {
@@ -507,6 +519,7 @@ impl LlamaOracle {
             provider,
             timing,
             partial_offload: false,
+            started: None,
         })
     }
 
@@ -555,6 +568,16 @@ impl LlamaOracle {
             Err(LlamaError::Starting | LlamaError::Unreachable) => Err(OracleError::Disconnected),
             Err(error) => Err(OracleError::Backend(error.to_string())),
         }
+    }
+
+    /// Request a load and wait until the router reports the model loaded.
+    async fn start_load(&self) -> Result<StartedLoad, OracleError> {
+        let (mark, started) = self.request_load().await?;
+        self.wait_loaded(started).await?;
+        Ok(StartedLoad {
+            mark,
+            load_time: started.elapsed(),
+        })
     }
 
     async fn wait_loaded(&self, started: Instant) -> Result<(), OracleError> {
@@ -682,15 +705,26 @@ impl Oracle for LlamaOracle {
         &self.provider
     }
 
-    /// Load the model explicitly, check its placement, read the router's
-    /// memory figures and answer `warmup`. The GPU is checked first, and a
-    /// load it refuses fails with [`OracleError::Gpu`] without a load
-    /// request. A load that is not on the GPU in full is unloaded and fails,
-    /// unless the router measures partial offload.
+    /// The router refuses to count tokens for a model that is not loaded,
+    /// and starts no worker for the request, so the model loads first. The
+    /// GPU is checked before the load request, as in [`Oracle::load`].
+    async fn ready_to_count(&mut self) -> Result<(), OracleError> {
+        self.started = None;
+        self.started = Some(self.start_load().await?);
+        Ok(())
+    }
+
+    /// Load the model explicitly, unless [`Oracle::ready_to_count`] already
+    /// did, check its placement, read the router's memory figures and answer
+    /// `warmup`. The GPU is checked first, and a load it refuses fails with
+    /// [`OracleError::Gpu`] without a load request. A load that is not on the
+    /// GPU in full is unloaded and fails, unless the router measures partial
+    /// offload.
     async fn load(&mut self, warmup: &RecallPrompt) -> Result<LlamaLoad, OracleError> {
-        let (mark, started) = self.request_load().await?;
-        self.wait_loaded(started).await?;
-        let load_time = started.elapsed();
+        let StartedLoad { mark, load_time } = match self.started.take() {
+            Some(started) => started,
+            None => self.start_load().await?,
+        };
         let worker = self.placement.worker(self.router_pid).await;
         let report = self.placement.report_after(mark).await;
         let rss_file = match worker {

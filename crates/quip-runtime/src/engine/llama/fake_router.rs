@@ -503,6 +503,21 @@ impl FakeRouter {
             return;
         }
         if method == "POST" && path == "/v1/chat/completions/input_tokens" {
+            // Like chat requests, b13085 without autoload refuses a count for
+            // a model that is not loaded, with HTTP 400 "model is not loaded",
+            // and starts no worker (checked on the RTX 4090 host).
+            match self.with(|state| state.status) {
+                "unloaded" => {
+                    let refusal = json!({"error": {
+                        "code": 400,
+                        "message": "model is not loaded",
+                        "type": "invalid_request_error",
+                    }});
+                    return reply(stream, "400 Bad Request", &refusal.to_string()).await;
+                }
+                "loading" => return reply(stream, "503 Service Unavailable", "{}").await,
+                _ => {}
+            }
             let request: Value = serde_json::from_slice(&body).unwrap();
             let count =
                 json!({"object": "response.input_tokens", "input_tokens": prompt_tokens(&request)});

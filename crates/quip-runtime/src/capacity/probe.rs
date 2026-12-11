@@ -82,6 +82,16 @@ pub trait Oracle {
     /// The provider that sizes and sends this engine's prompts.
     fn provider(&self) -> &OpenAiProvider;
 
+    /// Make the backend able to count the warmup's tokens before [`load`]
+    /// gets it. llama.cpp's router counts only for a loaded model, so its
+    /// oracle loads the model here and `load` continues with that load;
+    /// oMLX counts without a loaded model and loads with the warmup.
+    ///
+    /// [`load`]: Oracle::load
+    fn ready_to_count(&mut self) -> impl Future<Output = Result<(), OracleError>> + Send {
+        async { Ok(()) }
+    }
+
     /// Load the model and answer `warmup`, a short prompt of production
     /// shape, which also absorbs the one-time memory growth of a new request
     /// shape.

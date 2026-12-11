@@ -141,6 +141,9 @@ where
     O::Load: Into<Loaded>,
 {
     async fn load(&mut self) -> Result<Loaded, OracleError> {
+        // Sizing the warmup counts tokens, which llama.cpp's router does
+        // only for a loaded model.
+        self.oracle.ready_to_count().await?;
         let warmup = self.prompt(0).await?;
         Ok(self.oracle.load(&warmup).await?.into())
     }

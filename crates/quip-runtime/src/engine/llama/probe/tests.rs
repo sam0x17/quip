@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    capacity::probe::{Calibration, Markers, ProbeImage, RecallSpec},
+    capacity::probe::{Calibration, Markers, ProbeImage, ProbeSession, RecallSession, RecallSpec},
     engine::llama::{
         engine_lease,
         fake_router::{
@@ -521,17 +521,10 @@ impl Harness {
         }
     }
 
+    /// A recall prompt of `tokens`. The router counts only for a loaded
+    /// model, so the model must be loaded first.
     async fn prompt(&self, tokens: u64) -> RecallPrompt {
-        let spec = RecallSpec {
-            system: "You are Quip, a coding agent.".into(),
-            tools: vec![ToolDefinition {
-                name: "read".into(),
-                description: "Read a file.".into(),
-                parameters: serde_json::json!({"type": "object", "properties": {"path": {"type": "string"}}}),
-            }],
-            seed: 7,
-            image: Some(ProbeImage::largest(ImageTokenProfile::Qwen4LlamaCpp)),
-        };
+        let spec = spec();
         let provider = self.oracle.provider();
         let calibration = Calibration::measure(provider, &spec).await.unwrap();
         RecallPrompt::build(
@@ -543,6 +536,21 @@ impl Harness {
         )
         .await
         .unwrap()
+    }
+}
+
+/// The recall spec of these tests: a short system prompt, one tool and the
+/// probe image.
+fn spec() -> RecallSpec {
+    RecallSpec {
+        system: "You are Quip, a coding agent.".into(),
+        tools: vec![ToolDefinition {
+            name: "read".into(),
+            description: "Read a file.".into(),
+            parameters: serde_json::json!({"type": "object", "properties": {"path": {"type": "string"}}}),
+        }],
+        seed: 7,
+        image: Some(ProbeImage::largest(ImageTokenProfile::Qwen4LlamaCpp)),
     }
 }
 
@@ -564,9 +572,11 @@ fn measured(compute: u64, free: u64, host_compute: u64) -> serde_json::Value {
 #[tokio::test]
 async fn a_probe_load_reads_the_memory_report_and_figures_and_recall_is_checked() {
     let mut harness = Harness::new(FULL_RSS_KIB).await;
+    harness.oracle.ready_to_count().await.unwrap();
     let warmup = harness.prompt(4_096).await;
     let load = harness.oracle.load(&warmup).await.unwrap();
 
+    // The load that made the router count is the load that was checked.
     assert_eq!(harness.fake.load_requests(), 1);
     assert_eq!(load.placement.verdict, PlacementVerdict::Full);
     assert_eq!(
@@ -626,7 +636,9 @@ async fn a_probe_load_reads_the_memory_report_and_figures_and_recall_is_checked(
 #[tokio::test]
 async fn a_probe_load_is_refused_on_a_gpu_another_job_uses() {
     let mut harness = Harness::new(FULL_RSS_KIB).await;
+    harness.oracle.ready_to_count().await.unwrap();
     let warmup = harness.prompt(4_096).await;
+    harness.oracle.unload().await;
     let foreign = ComputeApp {
         pid: 48_213,
         name: Some("python3".into()),
@@ -667,25 +679,36 @@ async fn a_probe_load_is_refused_on_a_gpu_another_job_uses() {
             change(&mut state.gpu);
         });
         assert_eq!(
+            harness.oracle.ready_to_count().await.unwrap_err(),
+            OracleError::Gpu(refusal)
+        );
+        assert_eq!(
             harness.oracle.load(&warmup).await.unwrap_err(),
             OracleError::Gpu(refusal)
         );
-        assert_eq!(harness.fake.load_requests(), 0);
+        assert_eq!(harness.fake.load_requests(), 1);
     }
     // Memory a display holds is fine while the model still fits.
     harness.fake.with(|state| {
         state.gpu = FakeGpu::default();
         state.gpu.non_compute_mib = 24_066 - need;
     });
+    harness.oracle.ready_to_count().await.unwrap();
     harness.oracle.load(&warmup).await.unwrap();
-    assert_eq!(harness.fake.load_requests(), 1);
+    assert_eq!(harness.fake.load_requests(), 2);
 }
 
 #[tokio::test]
 async fn a_failed_probe_load_reports_the_worker_s_exit_code() {
     let mut harness = Harness::new(FULL_RSS_KIB).await;
+    harness.oracle.ready_to_count().await.unwrap();
     let warmup = harness.prompt(4_096).await;
+    harness.oracle.unload().await;
     harness.fake.with(|state| state.load = LoadScript::Fail(1));
+    assert_eq!(
+        harness.oracle.ready_to_count().await.unwrap_err(),
+        OracleError::LoadFailed { exit_code: 1 }
+    );
     assert_eq!(
         harness.oracle.load(&warmup).await.unwrap_err(),
         OracleError::LoadFailed { exit_code: 1 }
@@ -702,6 +725,7 @@ async fn a_failed_probe_load_reports_the_worker_s_exit_code() {
 #[tokio::test]
 async fn a_spilled_probe_load_is_unloaded_and_fails_with_its_placement() {
     let mut harness = Harness::new(SPILLED_RSS_KIB).await;
+    harness.oracle.ready_to_count().await.unwrap();
     let warmup = harness.prompt(4_096).await;
     let OracleError::Placement { facts, message } = harness.oracle.load(&warmup).await.unwrap_err()
     else {
@@ -711,6 +735,7 @@ async fn a_spilled_probe_load_is_unloaded_and_fails_with_its_placement() {
     assert_eq!(facts.signals, [PlacementSignal::RssFile]);
     assert_eq!(facts.rss_file_bytes, Some(SPILLED_RSS_KIB * 1024));
     assert!(message.contains("part of it on the CPU"), "{message}");
+    assert_eq!(harness.fake.load_requests(), 1);
     assert_eq!(harness.fake.unload_requests(), 1);
     harness.fake.wait_for("unloaded").await;
     assert!(harness.fake.with(|state| state.chats.is_empty()));
@@ -721,12 +746,44 @@ async fn a_spilled_probe_load_is_unloaded_and_fails_with_its_placement() {
 #[tokio::test]
 async fn a_partial_offload_probe_keeps_a_spilled_load_with_its_placement() {
     let mut harness = Harness::new(SPILLED_RSS_KIB).await;
-    let warmup = harness.prompt(4_096).await;
     harness.oracle = harness.oracle.with_partial_offload(true);
+    harness.oracle.ready_to_count().await.unwrap();
+    let warmup = harness.prompt(4_096).await;
     let load = harness.oracle.load(&warmup).await.unwrap();
     assert_eq!(load.placement.verdict, PlacementVerdict::Spilled);
     assert_eq!(load.placement.signals, [PlacementSignal::RssFile]);
     assert_eq!(harness.fake.unload_requests(), 0);
+}
+
+/// The router counts tokens only for a loaded model and starts no worker
+/// for a count, so a probe session loads before it sizes its warmup. Sizing
+/// first failed every probe on the RTX 4090 with HTTP 400 before any load.
+#[tokio::test]
+async fn a_probe_session_loads_the_model_before_it_sizes_the_warmup() {
+    let Harness {
+        fake,
+        _proc,
+        oracle,
+    } = Harness::new(FULL_RSS_KIB).await;
+    // The router refuses to count for the unloaded model.
+    assert!(
+        Calibration::measure(oracle.provider(), &spec())
+            .await
+            .is_err()
+    );
+    assert_eq!(fake.load_requests(), 0);
+
+    let mut session = RecallSession::new(oracle, spec());
+    let loaded = session.load().await.unwrap();
+    assert!(loaded.warmup.passed(), "{:?}", loaded.warmup);
+    assert_eq!(
+        loaded.placement.map(|placement| placement.verdict),
+        Some(PlacementVerdict::Full)
+    );
+    assert_eq!(fake.load_requests(), 1);
+    let answer = session.ask(40_000).await.unwrap();
+    assert!(answer.passed(), "{answer:?}");
+    assert_eq!(fake.load_requests(), 1);
 }
 
 #[test]
