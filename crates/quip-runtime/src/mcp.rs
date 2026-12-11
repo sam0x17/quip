@@ -818,7 +818,7 @@ impl McpServers {
         ephemeral: bool,
         kind: Kind,
     ) {
-        let endpoint = match settings.endpoint(environment) {
+        let endpoint = match settings.chat_endpoint(name, environment) {
             Ok(endpoint) => endpoint,
             Err(error) => {
                 let now = self.clock.now();
@@ -828,7 +828,7 @@ impl McpServers {
                     name,
                     settings,
                     false,
-                    Outcome::Failed(error.to_string()),
+                    Outcome::Failed(error),
                 );
                 return;
             }

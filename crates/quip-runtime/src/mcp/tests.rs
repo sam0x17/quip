@@ -395,11 +395,14 @@ async fn a_connect_refused_before_a_session_opens_stays_while_a_turn_holds_the_c
     assert!(turn.definitions(&cancellation).await.is_empty());
     let limit = Some("MCP server connection limit reached".to_owned());
     assert_eq!(fixture.status("notes").last_error, limit);
+    // It names the variable the snapshot lacks and the recovery.
     let credential = fixture.status("remote").last_error;
-    assert!(
-        credential
-            .as_ref()
-            .is_some_and(|error| error.contains("credential"))
+    assert_eq!(
+        credential.as_deref(),
+        Some(
+            "MCP server remote: QUIP_TEST_MISSING_TOKEN is not set in this chat's environment \
+             snapshot. Run /env refresh from a terminal that sets it."
+        )
     );
 
     // Time does not clear either failure while the turn holds the chat.
