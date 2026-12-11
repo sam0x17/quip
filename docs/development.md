@@ -814,7 +814,7 @@ selection in between, it reads it again and sends the change once more, and a
 second such change exits 3 with `quip: conflict: chat tool settings changed`.
 A `--tools` list that mixes names with `+name` or `-name` entries, or puts a
 `*` in one, exits 2 before the daemon is asked, as `quip: --tools: tool names
-cannot be mixed with +name or -name entries`. An unknown chat exits 7, and so
+cannot be mixed with +name or -name entries`, or `quip: -t: ...` after `-t`. An unknown chat exits 7, and so
 does a deleted one, with `quip: This chat was deleted. Restore it with quip
 session unarchive CHAT_ID.` Another client reaches an ephemeral chat only
 while a turn, `!` command or branch summary of it runs, and so does this

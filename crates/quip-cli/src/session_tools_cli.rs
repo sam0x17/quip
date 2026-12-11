@@ -34,16 +34,26 @@ A sub-agent always keeps the agent tools that reach its parent.";
 pub struct ToolsArgs {
     /// The chat whose tool selection to show or replace.
     pub id: SessionId,
-    /// Comma-separated allowlist of tool names or patterns (*) to enable. Only
-    /// +name/-name entries add to or remove from the defaults.
+    /// Comma-separated allowlist of tool names or patterns (*) to enable
+    /// (-t). Only +name/-name entries add to or remove from the defaults.
     #[arg(
-        short = 't',
         long,
         value_name = "TOOLS",
         allow_hyphen_values = true,
-        overrides_with = "tools"
+        overrides_with_all = ["tools", "short_tools"]
     )]
     pub tools: Option<String>,
+    /// `--tools` as `-t`, a separate argument so that a refused list is
+    /// named by the flag as typed. Each overrides the other, so only the
+    /// last one given is set.
+    #[arg(
+        short = 't',
+        value_name = "TOOLS",
+        allow_hyphen_values = true,
+        hide = true,
+        overrides_with_all = ["tools", "short_tools"]
+    )]
+    pub short_tools: Option<String>,
     /// Comma-separated denylist of tool names or patterns (*) to disable.
     #[arg(
         long = "exclude-tools",
@@ -66,7 +76,14 @@ pub struct ToolsArgs {
     #[arg(
         long,
         overrides_with = "reset",
-        conflicts_with_all = ["tools", "exclude_tools", "no_tools", "no_builtin_tools", "no_mcp"]
+        conflicts_with_all = [
+            "tools",
+            "short_tools",
+            "exclude_tools",
+            "no_tools",
+            "no_builtin_tools",
+            "no_mcp",
+        ]
     )]
     pub reset: bool,
 }
@@ -78,7 +95,11 @@ impl ToolsArgs {
         if self.reset {
             return Ok(Some(ToolFlags::default()));
         }
-        if self.tools.is_none()
+        let (tools_flag, tools) = match (&self.tools, &self.short_tools) {
+            (None, Some(tools)) => ("-t", Some(tools)),
+            (tools, _) => ("--tools", tools.as_ref()),
+        };
+        if tools.is_none()
             && self.exclude_tools.is_none()
             && !self.no_tools
             && !self.no_builtin_tools
@@ -87,7 +108,7 @@ impl ToolsArgs {
             return Ok(None);
         }
         let flags = ToolFlags {
-            tools: self.tools.as_deref().map(parse_tool_list),
+            tools: tools.map(|tools| parse_tool_list(tools)),
             no_tools: if self.no_tools {
                 Some(NoTools::All)
             } else if self.no_builtin_tools {
@@ -103,7 +124,7 @@ impl ToolsArgs {
             no_mcp: self.no_mcp,
         };
         flags
-            .validate_flags()
+            .validate_flags(tools_flag, "--exclude-tools")
             .map_err(|problem| CliExit::new(ExitCode::Usage, problem))?;
         Ok(Some(flags))
     }
@@ -252,18 +273,41 @@ mod tests {
                 no_mcp: false,
             })
         );
+        // -t and --tools are one list.
+        for arguments in [
+            &["--tools", "read", "-t", "-bash"][..],
+            &["-t", "read", "--tools", "grep", "-t-bash"],
+            &["--tools=read", "-t=-bash"],
+        ] {
+            assert_eq!(
+                flags(arguments),
+                Some(ToolFlags {
+                    tools: Some(vec!["-bash".into()]),
+                    ..ToolFlags::default()
+                }),
+                "{arguments:?}"
+            );
+        }
     }
 
     #[test]
-    fn a_list_the_selection_refuses_is_a_usage_error_naming_its_flag() {
+    fn a_list_the_selection_refuses_is_a_usage_error_naming_its_flag_as_typed() {
         for (arguments, problem) in [
             (
                 &["-t", "read,+grep"][..],
-                "--tools: tool names cannot be mixed with +name or -name entries",
+                "-t: tool names cannot be mixed with +name or -name entries",
             ),
             (
                 &["--tools", "+gr*p"][..],
                 "--tools: +name and -name entries take exact tool names, not patterns: +gr*p",
+            ),
+            (
+                &["--tools", "read", "-t+gr*p"][..],
+                "-t: +name and -name entries take exact tool names, not patterns: +gr*p",
+            ),
+            (
+                &["-t", "read", "--tools=read,-bash"][..],
+                "--tools: tool names cannot be mixed with +name or -name entries",
             ),
             (
                 &["--exclude-tools", "a\u{7}"][..],
@@ -302,6 +346,7 @@ mod tests {
     fn reset_takes_no_other_option_and_short_forms_other_than_t_are_refused() {
         for option in [
             &["--tools", "read"][..],
+            &["-t", "read"],
             &["--exclude-tools", "bash"],
             &["--no-tools"],
             &["--no-builtin-tools"],

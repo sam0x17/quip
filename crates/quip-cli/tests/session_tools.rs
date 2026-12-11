@@ -232,7 +232,7 @@ fn a_chats_tool_selection_is_shown_replaced_and_reset() {
     refused(
         &fixture.tools(root.id, &["-t", "+gr*p"]),
         2,
-        "quip: --tools: +name and -name entries take exact tool names, not patterns: +gr*p\n",
+        "quip: -t: +name and -name entries take exact tool names, not patterns: +gr*p\n",
     );
     let output = fixture.tools(root.id, &["--reset", "--no-mcp"]);
     assert_eq!(output.status.code(), Some(2), "{output:?}");

@@ -334,11 +334,14 @@ impl ToolFlags {
     }
 
     /// [`Self::validate`] with each problem named by the command-line flag
-    /// that gives the list, such as `--tools: tool names cannot be mixed
-    /// with +name or -name entries` or `--exclude-tools holds more than 256
-    /// entries`.
-    pub fn validate_flags(&self) -> Result<(), String> {
-        self.validate_as("--tools", "--exclude-tools")
+    /// that gave the list, as the user typed it: `tools_flag` is `--tools`
+    /// or `-t`, and `exclude_flag` is `--exclude-tools` or `-xt`. A `--tools`
+    /// problem starts with the flag as typed, so `-t read,+grep` is refused
+    /// as `-t: tool names cannot be mixed with +name or -name entries`; a
+    /// malformed `--exclude-tools` list is refused as, for example,
+    /// `--exclude-tools holds more than 256 entries`.
+    pub fn validate_flags(&self, tools_flag: &str, exclude_flag: &str) -> Result<(), String> {
+        self.validate_as(tools_flag, exclude_flag)
     }
 
     fn validate_as(&self, tools_name: &str, exclude_name: &str) -> Result<(), String> {
@@ -1586,13 +1589,31 @@ mod tests {
         assert!(!cli(&["--no-mcp"]).is_default());
     }
 
-    /// The command line names each problem by the flag that gave the list.
+    /// The command line names each problem by the flag that gave the list,
+    /// as typed.
     #[test]
-    fn flag_problems_name_the_flag() {
+    fn flag_problems_name_the_flag_as_typed() {
         let problem = |flags: ToolFlags| {
             assert!(flags.validate().is_err());
-            flags.validate_flags().unwrap_err()
+            let short = flags.validate_flags("-t", "-xt").unwrap_err();
+            let long = flags
+                .validate_flags("--tools", "--exclude-tools")
+                .unwrap_err();
+            assert_eq!(
+                short,
+                long.replace("--tools", "-t")
+                    .replace("--exclude-tools", "-xt")
+            );
+            long
         };
+        assert_eq!(
+            ToolFlags {
+                tools: Some(strings(&["+gr*p"])),
+                ..ToolFlags::default()
+            }
+            .validate_flags("-t", "-xt"),
+            Err("-t: +name and -name entries take exact tool names, not patterns: +gr*p".into())
+        );
         assert_eq!(
             problem(ToolFlags {
                 tools: Some(strings(&["read", "-bash"])),
@@ -1629,7 +1650,7 @@ mod tests {
             "--exclude-tools entries must be nonempty single lines of at most 256 bytes"
         );
         assert_eq!(
-            cli(&["-t", "+grep", "-xt", "mcp__*", "-nt", "--no-mcp"]).validate_flags(),
+            cli(&["-t", "+grep", "-xt", "mcp__*", "-nt", "--no-mcp"]).validate_flags("-t", "-xt"),
             Ok(())
         );
     }
