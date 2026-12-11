@@ -1,0 +1,156 @@
+//! A fake daemon for the RPC's unit tests. It answers `Status`, the replay
+//! of an ephemeral chat's creation and `WaitEvents` heads, refuses anything
+//! else as not found, and counts connections and requests.
+
+use crate::{RuntimePaths, framing};
+use quip_types::{
+    BranchId, ClientAction, ClientRequest, Command, CommandOutcome, CommandResult, ErrorCode,
+    EventWait, PROTOCOL_VERSION, ProtocolError, ServerResponse, ServerResult, Session, SessionId,
+};
+use std::{
+    collections::VecDeque,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    },
+};
+use tokio::{io::BufReader, net::UnixListener};
+
+#[derive(Clone, Default)]
+pub(crate) struct FakeDaemon {
+    pub connections: Arc<AtomicUsize>,
+    /// Connections the client closed.
+    pub closed: Arc<AtomicUsize>,
+    pub statuses: Arc<AtomicUsize>,
+    /// While set, requests are read and never answered, as at the daemon's
+    /// connection cap.
+    pub silent: Arc<AtomicBool>,
+    /// The chat's journal head that `WaitEvents` reports.
+    pub head: Arc<AtomicU64>,
+    pub pid: Arc<AtomicU64>,
+    /// When the chat a creation replay reports was created.
+    pub created_at: Arc<AtomicU64>,
+    /// The errors the next creation replays answer, one each.
+    pub refusals: Arc<Mutex<VecDeque<ErrorCode>>>,
+}
+
+pub(crate) fn session(id: SessionId, created_at: u64) -> Session {
+    Session {
+        id,
+        root_id: id,
+        parent_id: None,
+        copied_from: None,
+        cwd: "/".into(),
+        name: String::new(),
+        environment: None,
+        active_branch: BranchId::new(),
+        metadata_revision: 0,
+        created_at,
+        updated_at: created_at,
+        archived: false,
+    }
+}
+
+impl FakeDaemon {
+    fn answer(&self, action: ClientAction) -> Result<ServerResult, ProtocolError> {
+        match action {
+            ClientAction::Status => {
+                self.statuses.fetch_add(1, Ordering::SeqCst);
+                Ok(ServerResult::Status {
+                    journal_version: 1,
+                    last_event: 0,
+                    daemon_pid: self.pid.load(Ordering::SeqCst) as u32,
+                })
+            }
+            ClientAction::OpenEphemeral { request, .. } => {
+                if let Some(code) = self.refusals.lock().unwrap().pop_front() {
+                    return Err(ProtocolError {
+                        code,
+                        message: "refused by the fake daemon".into(),
+                    });
+                }
+                let Command::CreateSession { id, .. } = request.command else {
+                    panic!("expected a creation");
+                };
+                Ok(ServerResult::Command(Box::new(CommandOutcome {
+                    command_id: request.id,
+                    first_event: 1,
+                    last_event: 1,
+                    result: CommandResult::Session(session(
+                        id,
+                        self.created_at.load(Ordering::SeqCst),
+                    )),
+                })))
+            }
+            ClientAction::WaitEvents { .. } => Ok(ServerResult::EventWait(Box::new(EventWait {
+                events: Vec::new(),
+                head: 9,
+                session_head: self.head.load(Ordering::SeqCst),
+                preview: None,
+                timed_out: false,
+            }))),
+            _ => Err(ProtocolError {
+                code: ErrorCode::NotFound,
+                message: "nothing here".into(),
+            }),
+        }
+    }
+
+    fn start(&self, paths: &RuntimePaths) {
+        std::fs::create_dir_all(&paths.state).unwrap();
+        let listener = UnixListener::bind(paths.socket()).unwrap();
+        let daemon = self.clone();
+        tokio::spawn(async move {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                daemon.connections.fetch_add(1, Ordering::SeqCst);
+                let daemon = daemon.clone();
+                tokio::spawn(async move {
+                    let mut stream = BufReader::new(stream);
+                    while let Ok(Some(frame)) = framing::read_frame(&mut stream).await {
+                        if daemon.silent.load(Ordering::SeqCst) {
+                            std::future::pending::<()>().await;
+                        }
+                        let request: ClientRequest = serde_json::from_slice(&frame).unwrap();
+                        let response = ServerResponse {
+                            version: PROTOCOL_VERSION,
+                            request_id: request.request_id,
+                            result: daemon.answer(request.action),
+                        };
+                        if framing::write_frame(stream.get_mut(), &response)
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    daemon.closed.fetch_add(1, Ordering::SeqCst);
+                });
+            }
+        });
+    }
+}
+
+pub(crate) struct Fixture {
+    _root: tempfile::TempDir,
+    pub paths: RuntimePaths,
+    pub daemon: FakeDaemon,
+}
+
+/// A fake daemon with process ID 77 on a socket of its own.
+pub(crate) fn fixture() -> Fixture {
+    // A short root under /tmp fits macOS's Unix socket path limit.
+    let root = tempfile::Builder::new()
+        .prefix("quip-pool-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let paths = RuntimePaths::new(root.path().join("state"), root.path().join("config")).unwrap();
+    let daemon = FakeDaemon::default();
+    daemon.pid.store(77, Ordering::SeqCst);
+    daemon.start(&paths);
+    Fixture {
+        _root: root,
+        paths,
+        daemon,
+    }
+}

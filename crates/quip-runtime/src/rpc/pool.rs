@@ -408,108 +408,8 @@ impl Drop for Lease {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::framing;
-    use quip_types::{
-        BranchId, ClientRequest, Command, CommandOutcome, CommandRequest, ErrorCode, EventWait,
-        InlineEnvironment, PROTOCOL_VERSION, ProtocolError, ServerResponse, Session,
-    };
-    use std::sync::atomic::AtomicUsize;
-    use tokio::{io::BufReader, net::UnixListener};
-
-    /// A daemon that answers `Status` and the binding requests, counting
-    /// connections and requests. `silent` connections are accepted and
-    /// never answered, as at the daemon's connection cap.
-    #[derive(Clone, Default)]
-    struct FakeDaemon {
-        connections: Arc<AtomicUsize>,
-        statuses: Arc<AtomicUsize>,
-        silent: Arc<AtomicBool>,
-        head: Arc<AtomicU64>,
-        pid: Arc<AtomicU64>,
-    }
-
-    fn session(id: SessionId) -> Session {
-        Session {
-            id,
-            root_id: id,
-            parent_id: None,
-            copied_from: None,
-            cwd: "/".into(),
-            name: String::new(),
-            environment: None,
-            active_branch: BranchId::new(),
-            metadata_revision: 0,
-            created_at: 0,
-            updated_at: 0,
-            archived: false,
-        }
-    }
-
-    impl FakeDaemon {
-        fn start(&self, paths: &RuntimePaths) {
-            std::fs::create_dir_all(&paths.state).unwrap();
-            let listener = UnixListener::bind(paths.socket()).unwrap();
-            let daemon = self.clone();
-            tokio::spawn(async move {
-                loop {
-                    let (stream, _) = listener.accept().await.unwrap();
-                    daemon.connections.fetch_add(1, Ordering::SeqCst);
-                    let daemon = daemon.clone();
-                    tokio::spawn(async move {
-                        let mut stream = BufReader::new(stream);
-                        while let Ok(Some(frame)) = framing::read_frame(&mut stream).await {
-                            if daemon.silent.load(Ordering::SeqCst) {
-                                std::future::pending::<()>().await;
-                            }
-                            let request: ClientRequest = serde_json::from_slice(&frame).unwrap();
-                            let result = match request.action {
-                                ClientAction::Status => {
-                                    daemon.statuses.fetch_add(1, Ordering::SeqCst);
-                                    Ok(ServerResult::Status {
-                                        journal_version: 1,
-                                        last_event: 0,
-                                        daemon_pid: daemon.pid.load(Ordering::SeqCst) as u32,
-                                    })
-                                }
-                                ClientAction::OpenEphemeral { request, .. } => {
-                                    let Command::CreateSession { id, .. } = request.command else {
-                                        panic!("expected a creation");
-                                    };
-                                    Ok(ServerResult::Command(Box::new(CommandOutcome {
-                                        command_id: request.id,
-                                        first_event: 1,
-                                        last_event: 1,
-                                        result: CommandResult::Session(session(id)),
-                                    })))
-                                }
-                                ClientAction::WaitEvents { .. } => {
-                                    Ok(ServerResult::EventWait(Box::new(EventWait {
-                                        events: Vec::new(),
-                                        head: 9,
-                                        session_head: daemon.head.load(Ordering::SeqCst),
-                                        preview: None,
-                                        timed_out: false,
-                                    })))
-                                }
-                                _ => Err(ProtocolError {
-                                    code: ErrorCode::NotFound,
-                                    message: "nothing here".into(),
-                                }),
-                            };
-                            let response = ServerResponse {
-                                version: PROTOCOL_VERSION,
-                                request_id: request.request_id,
-                                result,
-                            };
-                            framing::write_frame(stream.get_mut(), &response)
-                                .await
-                                .unwrap();
-                        }
-                    });
-                }
-            });
-        }
-    }
+    use crate::rpc::test_daemon::{Fixture, fixture};
+    use quip_types::{BranchId, Command, CommandRequest, InlineEnvironment};
 
     fn tuning() -> RpcTuning {
         RpcTuning {
@@ -518,29 +418,6 @@ mod tests {
             keepalive: Duration::from_millis(100),
             general_idle: Duration::from_millis(300),
             ..RpcTuning::default()
-        }
-    }
-
-    struct Fixture {
-        _root: tempfile::TempDir,
-        paths: RuntimePaths,
-        daemon: FakeDaemon,
-    }
-
-    fn fixture() -> Fixture {
-        let root = tempfile::Builder::new()
-            .prefix("quip-pool-")
-            .tempdir_in("/tmp")
-            .unwrap();
-        let paths =
-            RuntimePaths::new(root.path().join("state"), root.path().join("config")).unwrap();
-        let daemon = FakeDaemon::default();
-        daemon.pid.store(77, Ordering::SeqCst);
-        daemon.start(&paths);
-        Fixture {
-            _root: root,
-            paths,
-            daemon,
         }
     }
 

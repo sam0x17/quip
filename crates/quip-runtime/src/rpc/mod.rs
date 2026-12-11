@@ -25,6 +25,8 @@ mod output;
 mod pi_shape;
 mod pool;
 mod requests;
+#[cfg(test)]
+mod test_daemon;
 
 use crate::{
     Client, EnvironmentStore, RuntimeError, RuntimePaths, SessionCreation,
@@ -52,7 +54,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncRead, AsyncWrite, BufReader},
+    io::{AsyncBufRead, AsyncRead, AsyncWrite, BufReader},
     sync::{Semaphore, mpsc},
     task::JoinSet,
 };
@@ -295,7 +297,8 @@ pub async fn serve_rpc(
         capabilities: Mutex::new(Vec::new()),
         tuning,
     });
-    let (exit, flush) = serve(&shared, stdin, &mut signals).await;
+    let input = Input::new(BufReader::new(stdin));
+    let (exit, flush) = serve(&shared, input, &mut signals).await;
     keepalive.abort();
     // Requests still running were stopped with their tasks; dropping the
     // last handle closes the daemon connections, which ends an ephemeral
@@ -448,10 +451,9 @@ async fn session_head(
 /// answer. Returns why it stopped and whether to flush what is queued.
 async fn serve(
     shared: &Arc<Shared>,
-    stdin: impl AsyncRead + Unpin + Send,
+    mut input: Input<impl AsyncBufRead + Unpin + Send>,
     signals: &mut mpsc::Receiver<RpcSignal>,
 ) -> (RpcExit, bool) {
-    let mut input = Input::new(BufReader::new(stdin));
     let mut tasks = JoinSet::new();
     let mut signalled = true;
     let stop = loop {
@@ -556,9 +558,7 @@ async fn accept(
                 ),
                 Lane::Control | Lane::Read => None,
             };
-            let outcome = commands::run(&shared, &command, record).await;
-            drop(permit);
-            outcome
+            commands::run(&shared, &command, record).await
         };
         let outcome = tokio::select! {
             biased;
@@ -577,8 +577,15 @@ async fn accept(
             Err(error) => (RpcResponse::failure(id, Some(command), error), None),
         };
         shared.output.respond(response, raw).await;
-        // The ID stays in flight until its response is queued, so a reused
-        // ID cannot overtake it.
+        // The record keeps its share of the stdin budget until its response
+        // is queued, so a host that stops reading stops the reading of stdin
+        // whatever it sends, and the ID stays in flight until then, so a
+        // reused ID cannot overtake it.
+        drop(permit);
         drop(ticket);
     })
 }
+
+#[cfg(test)]
+#[path = "serve_tests.rs"]
+mod tests;
