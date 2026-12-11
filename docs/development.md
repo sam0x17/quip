@@ -818,8 +818,9 @@ before the daemon is asked, as `quip: --tools: tool names cannot be mixed with
 exits 7. A deleted chat's selection is shown, but a change exits 3 with `quip:
 invalid operation: chat is archived` until the chat is restored. Another
 client reaches an ephemeral chat only while a turn, `!` command or branch
-summary of it runs, and so does this command. Clients read the selection with `GetChatTools`, which a daemon
-without a model answers too, and change it with `SetChatTools`.
+summary of it runs, and so does this command. Clients read the selection with
+`GetChatTools`, which a daemon without a model answers too, and change it with
+`SetChatTools`.
 
 So that reading a chat's ancestry stays one bounded query, a chat may sit at
 most 17 levels deep, root included, as deep as the deepest agent tree: `quip
