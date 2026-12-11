@@ -1230,13 +1230,14 @@ is not a string or `args` that are not all strings, or a `protocol` or
 `HOME` or `PATH` that it lacks, for a `~/` or a bare command; has a name other
 than up to 32 letters, digits, `_` and `-` without `__` or a trailing `_`, or
 a reserved one; has a `cwd` that is not a directory; names a command that
-cannot be found or is not executable, or an executable over 256 MiB; or names
-more than 8 project files in its arguments, or one over 64 MiB. An
-extension's file name must be 1 to 32 lowercase letters, digits or hyphens
-starting with a letter or digit, because it becomes the `ext__<name>__`
-prefix of its tools. Hidden files and files without an
-execute bit are not extensions, and a `.quip/extensions/` with more than 32
-executables gives none. A folder with more than 64 valid resources can never
+cannot be found, read or executed, or an executable over 256 MiB; names more
+than 8 project files in its arguments, or one that cannot be read or is over
+64 MiB; or leads to an executable or project file whose path is not valid
+UTF-8, which a decision cannot record. An extension's file name must be 1 to
+32 lowercase letters, digits or hyphens starting with a letter or digit,
+because it becomes the `ext__<name>__` prefix of its tools. Hidden files and
+files without an execute bit are not extensions, and a `.quip/extensions/`
+with more than 32 executables gives none. A folder with more than 64 valid resources can never
 be approved: those after the 64th by id are invalid with `too many project
 resources (limit 64)`, and every choice that would approve resources,
 `--approve` and `quip trust allow` included, is refused with the same text.
