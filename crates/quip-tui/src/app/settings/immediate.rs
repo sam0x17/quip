@@ -113,10 +113,10 @@ impl Setting {
             Self::AutoCompact | Self::BlockImages | Self::HideThinking => &["true", "false"],
             Self::EditorPadding => &["0", "1", "2", "3"],
             Self::AutocompleteMaxVisible => &["3", "5", "7", "10", "15", "20"],
-            Self::QuietStartup => &["false", "header", "true"],
+            Self::QuietStartup => &["true", "header", "false"],
             Self::DoubleEscapeAction => &["tree", "fork", "none"],
             Self::TreeFilterMode => &["default", "no-tools", "user-only", "labeled-only", "all"],
-            Self::TuiMode => &["fullscreen", "regular"],
+            Self::TuiMode => &["regular", "fullscreen"],
         }
     }
 

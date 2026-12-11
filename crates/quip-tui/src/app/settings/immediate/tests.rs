@@ -343,10 +343,11 @@ async fn a_change_applies_here_and_saves_at_once() {
     assert_eq!(app.preferences.ui.editor_padding_x, 2);
     change(&mut app, Setting::AutocompleteMaxVisible, &actions);
     assert_eq!(app.input.menu.max_visible.rows(), 7);
-    change(&mut app, Setting::QuietStartup, &actions);
-    assert_eq!(app.preferences.ui.quiet_startup, QuietStartup::Header);
+    // Quiet startup goes from off to on, then to header only.
     change(&mut app, Setting::QuietStartup, &actions);
     assert_eq!(app.preferences.ui.quiet_startup, QuietStartup::On);
+    change(&mut app, Setting::QuietStartup, &actions);
+    assert_eq!(app.preferences.ui.quiet_startup, QuietStartup::Header);
     // The header keeps what the terminal started with.
     assert_eq!(app.preferences.quiet_startup, QuietStartup::Off);
     change(&mut app, Setting::DoubleEscapeAction, &actions);
@@ -378,7 +379,7 @@ async fn a_change_applies_here_and_saves_at_once() {
             recorded("ui.editor_padding_x", "1", "2"),
             recorded("ui.autocomplete_max_visible", "5", "7"),
             // The second change replaced the first one's queued write.
-            recorded("ui.quiet_startup", "false", "true"),
+            recorded("ui.quiet_startup", "false", "header"),
             recorded("ui.double_escape_action", "tree", "fork"),
             // So did Space's change of the tree filter.
             recorded("ui.tree_filter_mode", "default", "user-only"),
@@ -482,7 +483,7 @@ async fn quitting_waits_for_the_writes_not_finished() {
         host.writes(),
         [
             recorded("ui.autocomplete_max_visible", "5", "7"),
-            recorded("ui.quiet_startup", "false", "header"),
+            recorded("ui.quiet_startup", "false", "true"),
             recorded("appearance.hide_thinking", "false", "true"),
         ]
     );
