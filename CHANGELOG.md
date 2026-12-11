@@ -161,6 +161,8 @@ journal format or the library APIs.
 
 ### Changed
 
+- `quip mcp status NAME` prints a list of every server of that name, the
+  global one and each project folder's, in place of a single server.
 - `/reload` asks the daemon to reload the chat: it restarts the chat's MCP
   connections, unless a turn runs, and its extension processes, then lists
   its context files, templates, skills and extensions again and rebuilds the

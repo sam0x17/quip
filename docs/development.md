@@ -1099,7 +1099,9 @@ executable and the referenced files against the decision once more. The
 `/mcp` manager still lists global servers only. `quip mcp status` also lists
 the project servers found in the folders of chats with MCP servers in use,
 each with `"source": "project"` and its `project_root`, enabled while a
-decision admits it for one of those chats.
+decision admits it for one of those chats. `quip mcp status notes` prints a
+list of every row named `notes`: the global server's and each project
+folder's.
 
 The local protocol has a per-chat MCP request, which the `/mcp` manager sends.
 Each answer is the chat's view after the request:
