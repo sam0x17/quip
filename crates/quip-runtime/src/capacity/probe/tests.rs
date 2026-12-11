@@ -8,25 +8,33 @@ fn markers() -> Markers {
 }
 
 #[test]
-fn recall_accepts_spacing_variants_and_rejects_reordering() {
+fn recall_accepts_any_layout_of_the_codes_and_rejects_reordering() {
     let markers = markers();
     for response in [
         "1A2B-3C4D 5E6F-7081 92A3-B4C5 D6E7-F809\n1\n2\n3",
         "  1A2B-3C4D   5E6F-7081\t92A3-B4C5  D6E7-F809  \n1\n",
         "\n\n1A2B-3C4D 5E6F-7081 92A3-B4C5 D6E7-F809\r\n1\r\n",
         "1A2B-3C4D 5E6F-7081 92A3-B4C5 D6E7-F809",
+        "1A2B-3C4D, 5E6F-7081, 92A3-B4C5, D6E7-F809\n1",
+        "Markers: 1A2B-3C4D 5E6F-7081 92A3-B4C5 D6E7-F809",
+        "1A2B-3C4D\n5E6F-7081\n92A3-B4C5\nD6E7-F809",
+        "1A2B-3C4D 5E6F-7081 92A3-B4C5 D6E7-F809 D6E7-F809\n1",
+        // Layouts the model chose on the RTX 4090.
+        "Marker A: 1A2B-3C4D.\nMarker B: 5E6F-7081.\nMarker C: 92A3-B4C5.\nMarker D: D6E7-F809.\n1",
+        "<tool_call>\n{\"name\": \"read\", \"arguments\": {\"path\": \"1A2B-3C4D 5E6F-7081 \
+         92A3-B4C5 D6E7-F809\"}}\n</tool_call>",
     ] {
         assert!(markers.recalled(response), "{response:?}");
     }
     for response in [
         "5E6F-7081 1A2B-3C4D 92A3-B4C5 D6E7-F809\n1",
         "1A2B-3C4D 5E6F-7081 92A3-B4C5\n1",
-        "1A2B-3C4D 5E6F-7081 92A3-B4C5 D6E7-F809 D6E7-F809\n1",
+        "1A2B-3C4D 5E6F-7081 92A3-B4C5 0000-0000 D6E7-F809",
         "1a2b-3c4d 5e6f-7081 92a3-b4c5 d6e7-f809\n1",
-        "1A2B-3C4D, 5E6F-7081, 92A3-B4C5, D6E7-F809\n1",
-        "Markers: 1A2B-3C4D 5E6F-7081 92A3-B4C5 D6E7-F809",
-        "1\n1A2B-3C4D 5E6F-7081 92A3-B4C5 D6E7-F809",
-        "1A2B-3C4D\n5E6F-7081\n92A3-B4C5\nD6E7-F809",
+        "X1A2B-3C4D 5E6F-7081 92A3-B4C5 D6E7-F809",
+        // The labels instead of the codes, which the RTX 4090's model wrote
+        // for an instruction to "list markers A, B, C and D".
+        "A B C D\n1\n2",
         "",
     ] {
         assert!(!markers.recalled(response), "{response:?}");

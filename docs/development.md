@@ -819,9 +819,11 @@ action (below), as `quip probe` and `quip setup` do:
   with the backend's own token count: a calibration counts the request
   without filler and with a 32,768-token sample, and each prompt then takes
   one to three counts to land within 64 tokens below its target. A prompt
-  passes when the response completes, its first non-empty line lists the four
-  markers in order whatever whitespace separates them, and the backend's
-  reported prompt tokens equal the counted size. Neither the prompt nor the
+  passes when the response completes, the first four codes it writes are the
+  four markers in order whatever text surrounds them, and the backend's
+  reported prompt tokens equal the counted size. The layout is not judged:
+  on the RTX 4090 the model wrote the codes on one line, one per line after
+  their labels, or inside a tool call, at 6,000 tokens as at 179,000. Neither the prompt nor the
   response is stored or logged; a probe keeps only numbers.
 - Oracles that load a probe engine and send it the request. The oMLX oracle
   loads the model with a short request and reads oMLX's accounting of the

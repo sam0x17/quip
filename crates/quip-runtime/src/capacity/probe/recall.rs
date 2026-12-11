@@ -37,8 +37,9 @@ pub const MAX_SIZING_COUNTS: u32 = 3;
 /// Characters per filler token assumed before calibration.
 const INITIAL_CHARS_PER_TOKEN: f64 = 4.0;
 const LABELS: [char; 4] = ['A', 'B', 'C', 'D'];
-const INSTRUCTION: &str = "On the first line, list markers A, B, C and D in order separated by \
-                           single spaces. Then write the numbers from 1 upward, one per line.";
+const INSTRUCTION: &str = "On the first line, write the codes of markers A, B, C and D in that \
+                           order, separated by single spaces. Then write the numbers from 1 \
+                           upward, one per line.";
 /// Common words, mixed so the filler exercises attention on varied
 /// sequences. None can be mistaken for a marker.
 const WORDS: [&str; 64] = [
@@ -83,32 +84,36 @@ impl Markers {
 
     /// Four distinct `XXXX-XXXX` codes in uppercase hexadecimal.
     pub fn from_codes(codes: [String; 4]) -> Option<Self> {
-        let valid = |code: &str| {
-            code.len() == 9
-                && code.bytes().enumerate().all(|(index, byte)| match index {
-                    4 => byte == b'-',
-                    _ => byte.is_ascii_digit() || (b'A'..=b'F').contains(&byte),
-                })
-        };
         let distinct = (0..4).all(|left| (left + 1..4).all(|right| codes[left] != codes[right]));
-        (codes.iter().all(|code| valid(code)) && distinct).then_some(Self(codes))
+        (codes.iter().all(|code| is_code(code)) && distinct).then_some(Self(codes))
     }
 
     pub fn codes(&self) -> &[String; 4] {
         &self.0
     }
 
-    /// Whether `response`'s first non-empty line lists the markers in order,
-    /// whatever whitespace separates or surrounds them.
+    /// Whether the first four codes in `response` are the markers in order,
+    /// whatever surrounds them. The check is whether the model read the
+    /// codes back from every depth, not how it laid them out: on the RTX 4090
+    /// the model put them on one line, one per line after their labels, or
+    /// in a tool call, at 6,000 tokens as at 179,000.
     pub fn recalled(&self, response: &str) -> bool {
-        response
-            .lines()
-            .find(|line| !line.trim().is_empty())
-            .is_some_and(|line| {
-                line.split_whitespace()
-                    .eq(self.0.iter().map(String::as_str))
-            })
+        let mut codes = response
+            .split(|character: char| !(character.is_ascii_alphanumeric() || character == '-'))
+            .filter(|word| is_code(word));
+        self.0
+            .iter()
+            .all(|marker| codes.next() == Some(marker.as_str()))
     }
+}
+
+/// Whether `word` is an `XXXX-XXXX` code in uppercase hexadecimal.
+fn is_code(word: &str) -> bool {
+    word.len() == 9
+        && word.bytes().enumerate().all(|(index, byte)| match index {
+            4 => byte == b'-',
+            _ => byte.is_ascii_digit() || (b'A'..=b'F').contains(&byte),
+        })
 }
 
 /// What every prompt of a probe run shares: the production request shape
@@ -309,7 +314,8 @@ impl RecallPrompt {
         self.image
     }
 
-    /// Whether `response`'s first line lists this prompt's markers in order.
+    /// Whether the first four codes in `response` are this prompt's markers
+    /// in order.
     pub fn recalled(&self, response: &str) -> bool {
         self.markers.recalled(response)
     }

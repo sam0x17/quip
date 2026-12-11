@@ -6,8 +6,8 @@
 //! to list the markers and then count. [`RecallPrompt`] sizes that request
 //! with the backend's own token count, and an [`Oracle`] loads a probe engine
 //! and sends it: [`crate::engine::omlx::OmlxOracle`] on a Mac and
-//! [`crate::engine::llama::LlamaOracle`] on Linux. The response's first line
-//! shows whether the model still recalls the whole context, and the stream
+//! [`crate::engine::llama::LlamaOracle`] on Linux. The codes the response
+//! lists show whether the model still recalls the whole context, and the stream
 //! timing gives client-side time to first token and decode rate even when
 //! the backend reports no timings.
 //!
@@ -110,7 +110,7 @@ pub trait Oracle {
 /// What one recall request measured. It holds no prompt or response text.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Answer {
-    /// The response's first line listed the four markers in order.
+    /// The response's first four codes were the markers in order.
     pub recalled: bool,
     /// The backend finished with a stop or a length limit, not an error or a
     /// filter.
