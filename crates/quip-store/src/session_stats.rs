@@ -64,13 +64,13 @@ impl Store {
                 revisions.entry(rev).or_default().insert(line);
             }
             for (revision, lines) in revisions {
-                let source = self.get_pi_import(&identity, revision)?.source;
+                let source = self.get_legacy_import(&identity, revision)?.source;
                 sources.push((source, lines));
             }
         }
         snapshot.commit()?;
         for (source, lines) in sources {
-            read_pi_stats(blobs, &source, lines, &mut stats)?;
+            read_legacy_stats(blobs, &source, lines, &mut stats)?;
         }
         Ok(stats)
     }
@@ -80,7 +80,7 @@ impl Store {
     /// Reconverted nodes can have new native IDs for the same original record.
     fn imported_stats_lines(&self, mut session: Session) -> Result<(Option<String>, SourceLines)> {
         let c = &self.connection;
-        if !pi_import::schema_available(c)? {
+        if !legacy_import::schema_available(c)? {
             return Ok((None, HashMap::new()));
         }
         let mut copies = Vec::new();
@@ -185,7 +185,7 @@ fn add_usage(totals: &mut TokenUsage, usage: TokenUsage, pi: bool) {
     totals.cache_write = totals.cache_write.saturating_add(usage.cache_write);
 }
 
-fn read_pi_stats(
+fn read_legacy_stats(
     blobs: &BlobStore,
     source: &BlobRef,
     mut selected: HashSet<u64>,
@@ -218,7 +218,7 @@ fn read_pi_stats(
             ));
         }
         let entry: Value = serde_json::from_slice(body)?;
-        add_pi_entry(stats, &entry);
+        add_legacy_entry(stats, &entry);
         if selected.is_empty() {
             break;
         }
@@ -226,7 +226,7 @@ fn read_pi_stats(
     Ok(())
 }
 
-fn add_pi_entry(stats: &mut SessionStats, entry: &Value) {
+fn add_legacy_entry(stats: &mut SessionStats, entry: &Value) {
     let usage = match entry["type"].as_str() {
         Some("message") => {
             let message = &entry["message"];

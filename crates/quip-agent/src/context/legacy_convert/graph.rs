@@ -1,11 +1,11 @@
-use super::{ContentError, PiSession};
+use super::{ContentError, LegacySession};
 use std::collections::BTreeMap;
 
 /// Source indices are distinct from insertion order. The parser proves the
 /// graph acyclic, so iterative DFS can compute subtree intervals for reference
 /// checks without walking the same branch repeatedly.
 pub(super) struct Graph<'a> {
-    pub session: &'a PiSession,
+    pub session: &'a LegacySession,
     pub order: Vec<usize>,
     pub leaves: Vec<usize>,
     parents: Vec<Option<usize>>,
@@ -16,7 +16,7 @@ pub(super) struct Graph<'a> {
 }
 
 impl<'a> Graph<'a> {
-    pub fn new(session: &'a PiSession) -> Self {
+    pub fn new(session: &'a LegacySession) -> Self {
         let entries = session.entries();
         let by_id: BTreeMap<_, _> = entries
             .iter()

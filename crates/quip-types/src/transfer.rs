@@ -53,8 +53,10 @@ impl SessionExportFormat {
 pub enum SessionImportFormat {
     /// A native Quip export envelope.
     Quip,
-    /// A Pi v3 session file, converted by the reviewed Pi importer.
-    PiV3,
+    /// A version 3 session file, converted by the reviewed legacy importer.
+    /// The wire keeps the format's first name.
+    #[serde(rename = "pi_v3")]
+    LegacyV3,
     /// A Claude Code session, uploaded as an external bundle.
     ClaudeCode,
     /// A Codex rollout, uploaded as an external bundle.

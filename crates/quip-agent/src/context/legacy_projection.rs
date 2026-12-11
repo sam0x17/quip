@@ -1,4 +1,4 @@
-use super::{PiEntry, PiEntryKind, PiLeaf, PiSession, replay, string};
+use super::{LegacyEntry, LegacyEntryKind, LegacyLeaf, LegacySession, replay, string};
 use crate::context::{
     IssueKind, MessageGroup, ProjectionError, ProjectionIssue,
     groups::{MessageShape, group_messages},
@@ -8,14 +8,14 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PiModel {
+pub struct LegacyModel {
     pub provider: String,
     #[serde(rename = "modelId")]
     pub model_id: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PiSourceContribution {
+pub struct LegacySourceContribution {
     pub entry_id: String,
     pub count: usize,
 }
@@ -24,11 +24,11 @@ pub struct PiSourceContribution {
 /// possible, including provider metadata, signatures, images, and usage fields.
 /// They are not native `Message`s and must not be sent to a provider unchanged.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct PiContext {
+pub struct LegacyContext {
     pub selected_entry_ids: Vec<String>,
-    pub source_message_counts: Vec<PiSourceContribution>,
+    pub source_message_counts: Vec<LegacySourceContribution>,
     pub thinking_level: String,
-    pub model: Option<PiModel>,
+    pub model: Option<LegacyModel>,
     pub runtime_messages: Vec<Value>,
     pub llm_messages: Vec<Value>,
     pub collapsed_system_messages: Vec<Value>,
@@ -38,8 +38,8 @@ pub struct PiContext {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct PiProjection {
-    pub context: PiContext,
+pub struct LegacyProjection {
+    pub context: LegacyContext,
     /// These ranges index `context.collapsed_system_messages`.
     pub tool_groups: Vec<MessageGroup>,
     /// Unknown semantics anywhere in the source keep the imported session
@@ -47,23 +47,23 @@ pub struct PiProjection {
     pub issues: Vec<ProjectionIssue>,
 }
 
-impl PiProjection {
+impl LegacyProjection {
     pub fn is_read_only(&self) -> bool {
         !self.issues.is_empty()
     }
 }
 
 pub(super) fn project(
-    session: &PiSession,
-    leaf: PiLeaf<'_>,
-) -> Result<PiProjection, ProjectionError> {
+    session: &LegacySession,
+    leaf: LegacyLeaf<'_>,
+) -> Result<LegacyProjection, ProjectionError> {
     let path = session.path(leaf)?;
     let mut issues = session.issues.clone();
     let mut thinking_level = "off".to_owned();
     let mut model = None;
     for entry in &path {
         match entry.kind {
-            PiEntryKind::ThinkingLevelChange => {
+            LegacyEntryKind::ThinkingLevelChange => {
                 if let Some(value) = string(&entry.raw, "thinkingLevel") {
                     thinking_level = value.into();
                 } else {
@@ -75,10 +75,12 @@ pub(super) fn project(
                     );
                 }
             }
-            PiEntryKind::ModelChange => {
+            LegacyEntryKind::ModelChange => {
                 model = model_selection(&entry.raw, "modelId", entry, &mut issues)
             }
-            PiEntryKind::Message if string(&entry.raw["message"], "role") == Some("assistant") => {
+            LegacyEntryKind::Message
+                if string(&entry.raw["message"], "role") == Some("assistant") =>
+            {
                 model = model_selection(&entry.raw["message"], "model", entry, &mut issues);
             }
             _ => {}
@@ -89,8 +91,8 @@ pub(super) fn project(
         .iter()
         .enumerate()
         .map(|(index, entry)| {
-            let editable = entry.kind == PiEntryKind::CustomMessage
-                || entry.kind == PiEntryKind::Message
+            let editable = entry.kind == LegacyEntryKind::CustomMessage
+                || entry.kind == LegacyEntryKind::Message
                     && matches!(
                         string(&entry.raw["message"], "role"),
                         Some("user" | "assistant" | "toolResult")
@@ -100,7 +102,7 @@ pub(super) fn project(
         .collect();
     let mut edits = BTreeMap::new();
     for entry in &selected {
-        if entry.kind != PiEntryKind::ContextEdit {
+        if entry.kind != LegacyEntryKind::ContextEdit {
             continue;
         }
         let Some(target) = string(&entry.raw, "targetId") else {
@@ -143,7 +145,7 @@ pub(super) fn project(
     let mut runtime_messages = Vec::new();
     let mut source_message_counts = Vec::new();
     for (index, entry) in selected.iter().enumerate() {
-        let mut messages = if entry.kind == PiEntryKind::Compaction && index > 0 {
+        let mut messages = if entry.kind == LegacyEntryKind::Compaction && index > 0 {
             Vec::new()
         } else {
             entry_messages(entry, &mut issues)
@@ -167,7 +169,7 @@ pub(super) fn project(
                 }
             }
         }
-        source_message_counts.push(PiSourceContribution {
+        source_message_counts.push(LegacySourceContribution {
             entry_id: entry.id.clone(),
             count: messages.len(),
         });
@@ -210,8 +212,8 @@ pub(super) fn project(
     issues.retain(|issue| {
         seen_issues.insert((issue.kind, issue.source_id.clone(), issue.detail.clone()))
     });
-    Ok(PiProjection {
-        context: PiContext {
+    Ok(LegacyProjection {
+        context: LegacyContext {
             selected_entry_ids: selected.iter().map(|entry| entry.id.clone()).collect(),
             source_message_counts,
             thinking_level,
@@ -231,11 +233,11 @@ pub(super) fn project(
 fn model_selection(
     raw: &Value,
     model_key: &str,
-    entry: &PiEntry,
+    entry: &LegacyEntry,
     issues: &mut Vec<ProjectionIssue>,
-) -> Option<PiModel> {
+) -> Option<LegacyModel> {
     match (string(raw, "provider"), string(raw, model_key)) {
-        (Some(provider), Some(model)) => Some(PiModel {
+        (Some(provider), Some(model)) => Some(LegacyModel {
             provider: provider.into(),
             model_id: model.into(),
         }),
@@ -251,10 +253,10 @@ fn model_selection(
     }
 }
 
-fn select<'a>(path: &[&'a PiEntry], issues: &mut Vec<ProjectionIssue>) -> Vec<&'a PiEntry> {
+fn select<'a>(path: &[&'a LegacyEntry], issues: &mut Vec<ProjectionIssue>) -> Vec<&'a LegacyEntry> {
     let Some(index) = path
         .iter()
-        .rposition(|entry| entry.kind == PiEntryKind::Compaction)
+        .rposition(|entry| entry.kind == LegacyEntryKind::Compaction)
     else {
         return path.to_vec();
     };
@@ -268,7 +270,7 @@ fn select<'a>(path: &[&'a PiEntry], issues: &mut Vec<ProjectionIssue>) -> Vec<&'
                     path[start..index]
                         .iter()
                         .filter(|entry| {
-                            !(entry.kind == PiEntryKind::Message
+                            !(entry.kind == LegacyEntryKind::Message
                                 && string(&entry.raw["message"], "role") == Some("system"))
                         })
                         .copied(),
@@ -293,9 +295,9 @@ fn select<'a>(path: &[&'a PiEntry], issues: &mut Vec<ProjectionIssue>) -> Vec<&'
     selected
 }
 
-fn entry_messages(entry: &PiEntry, issues: &mut Vec<ProjectionIssue>) -> Vec<Value> {
+fn entry_messages(entry: &LegacyEntry, issues: &mut Vec<ProjectionIssue>) -> Vec<Value> {
     match entry.kind {
-        PiEntryKind::Message => {
+        LegacyEntryKind::Message => {
             let mut message = entry.raw["message"].clone();
             let Some(role) = string(&message, "role").map(str::to_owned) else {
                 issue(
@@ -334,7 +336,7 @@ fn entry_messages(entry: &PiEntry, issues: &mut Vec<ProjectionIssue>) -> Vec<Val
             validate_message(&message, entry, issues);
             vec![message]
         }
-        PiEntryKind::CustomMessage => {
+        LegacyEntryKind::CustomMessage => {
             let mut message = json!({"role":"custom", "content":entry.raw.get("content").filter(|value| !value.is_null()).cloned().unwrap_or_else(|| json!([])), "timestamp":entry.timestamp_ms});
             for key in ["customType", "display", "details"] {
                 copy(&entry.raw, &mut message, key);
@@ -342,7 +344,7 @@ fn entry_messages(entry: &PiEntry, issues: &mut Vec<ProjectionIssue>) -> Vec<Val
             validate_message(&message, entry, issues);
             vec![message]
         }
-        PiEntryKind::BranchSummary
+        LegacyEntryKind::BranchSummary
             if string(&entry.raw, "summary").is_some_and(|summary| !summary.is_empty()) =>
         {
             let mut message = json!({"role":"branchSummary", "timestamp":entry.timestamp_ms});
@@ -351,7 +353,7 @@ fn entry_messages(entry: &PiEntry, issues: &mut Vec<ProjectionIssue>) -> Vec<Val
             }
             vec![message]
         }
-        PiEntryKind::Compaction => {
+        LegacyEntryKind::Compaction => {
             let mut messages = Vec::new();
             if let Some(system) = entry
                 .raw
@@ -389,7 +391,7 @@ fn entry_messages(entry: &PiEntry, issues: &mut Vec<ProjectionIssue>) -> Vec<Val
     }
 }
 
-pub(super) fn validate_import(entries: &[PiEntry]) -> Vec<ProjectionIssue> {
+pub(super) fn validate_import(entries: &[LegacyEntry]) -> Vec<ProjectionIssue> {
     let mut issues = Vec::new();
     let by_id: BTreeMap<_, _> = entries
         .iter()
@@ -397,8 +399,8 @@ pub(super) fn validate_import(entries: &[PiEntry]) -> Vec<ProjectionIssue> {
         .collect();
     for entry in entries {
         match entry.kind {
-            PiEntryKind::Message => validate_message(&entry.raw["message"], entry, &mut issues),
-            PiEntryKind::CustomMessage => {
+            LegacyEntryKind::Message => validate_message(&entry.raw["message"], entry, &mut issues),
+            LegacyEntryKind::CustomMessage => {
                 let content = entry
                     .raw
                     .get("content")
@@ -411,7 +413,7 @@ pub(super) fn validate_import(entries: &[PiEntry]) -> Vec<ProjectionIssue> {
                     &mut issues,
                 );
             }
-            PiEntryKind::Compaction => {
+            LegacyEntryKind::Compaction => {
                 if string(&entry.raw, "summary").is_none_or(|summary| summary.trim().is_empty()) {
                     issue(
                         &mut issues,
@@ -436,7 +438,7 @@ pub(super) fn validate_import(entries: &[PiEntry]) -> Vec<ProjectionIssue> {
                     validate_message(system, entry, &mut issues);
                 }
             }
-            PiEntryKind::BranchSummary if string(&entry.raw, "summary").is_none() => {
+            LegacyEntryKind::BranchSummary if string(&entry.raw, "summary").is_none() => {
                 issue(
                     &mut issues,
                     entry,
@@ -444,7 +446,7 @@ pub(super) fn validate_import(entries: &[PiEntry]) -> Vec<ProjectionIssue> {
                     "branch summary requires string content",
                 );
             }
-            PiEntryKind::ContextEdit => {
+            LegacyEntryKind::ContextEdit => {
                 let target = string(&entry.raw, "targetId").and_then(|id| by_id.get(id));
                 if let Some(replacement) = entry
                     .raw
@@ -454,7 +456,7 @@ pub(super) fn validate_import(entries: &[PiEntry]) -> Vec<ProjectionIssue> {
                     if let Some(content) = replacement.get("content") {
                         let role = target
                             .and_then(|target| {
-                                if target.kind == PiEntryKind::CustomMessage {
+                                if target.kind == LegacyEntryKind::CustomMessage {
                                     Some("custom")
                                 } else {
                                     string(&target.raw["message"], "role")
@@ -488,7 +490,7 @@ pub(super) fn validate_import(entries: &[PiEntry]) -> Vec<ProjectionIssue> {
     issues
 }
 
-fn validate_message(message: &Value, entry: &PiEntry, issues: &mut Vec<ProjectionIssue>) {
+fn validate_message(message: &Value, entry: &LegacyEntry, issues: &mut Vec<ProjectionIssue>) {
     let role = string(message, "role");
     if !matches!(
         role,
@@ -621,6 +623,6 @@ fn copy(source: &Value, target: &mut Value, key: &str) {
     }
 }
 
-fn issue(issues: &mut Vec<ProjectionIssue>, entry: &PiEntry, kind: IssueKind, detail: &str) {
+fn issue(issues: &mut Vec<ProjectionIssue>, entry: &LegacyEntry, kind: IssueKind, detail: &str) {
     issues.push(ProjectionIssue::new(kind, Some(entry.id.clone()), detail));
 }

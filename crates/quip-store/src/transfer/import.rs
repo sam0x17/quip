@@ -512,8 +512,8 @@ impl Visitor for Importer<'_> {
         Ok(())
     }
 
-    fn pi_revision(&mut self, mut revision: PiImportRevision) -> Result<()> {
-        self.graph.pi_revision(&revision)?;
+    fn legacy_revision(&mut self, mut revision: LegacyImportRevision) -> Result<()> {
+        self.graph.legacy_revision(&revision)?;
         revision.source_identity = self.identity.clone();
         revision.session_id = self.session_id;
         revision.reopened_branch = self.branch_id(revision.reopened_branch);
@@ -551,8 +551,8 @@ impl Visitor for Importer<'_> {
         Ok(())
     }
 
-    fn pi_entry(&mut self, entry: PiEntryRecord) -> Result<()> {
-        self.graph.pi_entry(&entry)?;
+    fn legacy_entry(&mut self, entry: LegacyEntryRecord) -> Result<()> {
+        self.graph.legacy_entry(&entry)?;
         let node = self.node_id(entry.node);
         self.c
             .execute(
@@ -572,8 +572,8 @@ impl Visitor for Importer<'_> {
         Ok(())
     }
 
-    fn pi_branch(&mut self, record: PiBranchRecord) -> Result<()> {
-        self.graph.pi_branch(&record)?;
+    fn legacy_branch(&mut self, record: LegacyBranchRecord) -> Result<()> {
+        self.graph.legacy_branch(&record)?;
         let branch = self.branch_id(record.branch);
         let head = record.imported_head.map(|head| self.node_id(head));
         self.c

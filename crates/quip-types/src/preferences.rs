@@ -5,7 +5,7 @@
 //! empty. Validation returns static messages: a value can be a private path
 //! or prompt, so it is never quoted.
 
-use crate::PiThinkingLevel;
+use crate::ThinkingLevel;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use std::{collections::BTreeMap, fmt};
 
@@ -82,7 +82,7 @@ impl ContextPreferences {
 #[serde(default, deny_unknown_fields)]
 pub struct ThinkingPreferences {
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub default: Option<PiThinkingLevel>,
+    pub default: Option<ThinkingLevel>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub models: BTreeMap<String, String>,
 }

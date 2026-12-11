@@ -170,7 +170,7 @@ pub(super) fn render_tool(rows: &mut Rows, width: u16, view: &CallView<'_>, stat
                     .rev()
                     .find(|section| !section.body.trim_end_matches('\n').is_empty())
                     .is_some_and(|section| section.body.ends_with('\n'));
-                output = pi_shell_output(output, final_newline, view.exit_failure());
+                output = shell_output_text(output, final_newline, view.exit_failure());
             }
             if !output.is_empty() {
                 rows.blank(base);
@@ -220,7 +220,7 @@ pub(super) fn render_tool(rows: &mut Rows, width: u16, view: &CallView<'_>, stat
 /// all trimmed as Pi trims the result's text. Pi appends the status to the
 /// output as printed, so output that ends with a line break leaves two
 /// blank lines above it.
-fn pi_shell_output(output: String, final_newline: bool, exit: Option<i32>) -> String {
+fn shell_output_text(output: String, final_newline: bool, exit: Option<i32>) -> String {
     let mut text = if output.is_empty() {
         "(no output)".to_owned()
     } else {

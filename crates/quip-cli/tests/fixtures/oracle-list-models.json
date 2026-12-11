@@ -1,5 +1,5 @@
 {
-  "generator": "pi-list-models.mjs",
+  "generator": "oracle-list-models.mjs",
   "source": {
     "package": "@earendil-works/pi-coding-agent",
     "version": "1.8.0",

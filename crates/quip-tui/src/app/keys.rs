@@ -1,7 +1,7 @@
 //! The keys Pi 1.8.0's hints name, with Pi's default bindings
 //! (`dist/core/keybindings.js` and pi-tui's `keybindings.js`) and the
 //! display form of `keyDisplayText` (`components/keybinding-hints.js`).
-//! See ../PI-LICENSE for the upstream MIT notice.
+//! See ../UPSTREAM-LICENSE for the upstream MIT notice.
 //!
 //! Pi builds these hints from its keybinding registry. Quip has no
 //! configurable keys yet, so the defaults live here, one constant per Pi

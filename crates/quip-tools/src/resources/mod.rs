@@ -44,7 +44,7 @@ impl ProjectResources {
     pub fn load(
         cwd: &Path,
         config: &Path,
-        pi_agent_dir: Option<&Path>,
+        compat_agent_dir: Option<&Path>,
         extra_prompts: &[PathBuf],
     ) -> Result<Self, ResourceError> {
         if extra_prompts.len() > MAX_EXTRA_PATHS
@@ -56,8 +56,8 @@ impl ProjectResources {
                 "explicit prompt paths exceed the resource limits",
             ));
         }
-        let mut resources = Self::load_instructions(cwd, config, pi_agent_dir)?;
-        let pi = pi_agent_dir.map(|dir| cwd.join(dir));
+        let mut resources = Self::load_instructions(cwd, config, compat_agent_dir)?;
+        let pi = compat_agent_dir.map(|dir| cwd.join(dir));
         let mut budget = Budget {
             entries: MAX_ENTRIES,
             bytes: MAX_TEMPLATE_CATALOG_BYTES,
@@ -93,7 +93,7 @@ impl ProjectResources {
     pub fn load_instructions(
         cwd: &Path,
         config: &Path,
-        pi_agent_dir: Option<&Path>,
+        compat_agent_dir: Option<&Path>,
     ) -> Result<Self, ResourceError> {
         if !cwd.is_absolute() || !config.is_absolute() || !cwd.is_dir() {
             return Err(ResourceError(
@@ -102,7 +102,7 @@ impl ProjectResources {
         }
         if [cwd, config]
             .into_iter()
-            .chain(pi_agent_dir)
+            .chain(compat_agent_dir)
             .any(|path| path.as_os_str().len() > 4096)
         {
             return Err(ResourceError("resource path exceeds 4096 bytes"));
@@ -113,7 +113,7 @@ impl ProjectResources {
             return Err(ResourceError("session path has too many ancestors"));
         }
         // Pi's agent dir may be relative to the captured cwd. Never consult the daemon's HOME.
-        let pi = pi_agent_dir.map(|dir| cwd.join(dir));
+        let pi = compat_agent_dir.map(|dir| cwd.join(dir));
         let system_files = SystemPromptFiles::discover(cwd, config, pi.as_deref());
         for message in &system_files.diagnostics {
             resources.diagnostic(message.clone());

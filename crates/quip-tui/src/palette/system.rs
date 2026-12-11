@@ -1,4 +1,4 @@
-//! System theme contrast rules from Pi 1.8.0 (see crate's PI-LICENSE).
+//! System theme contrast rules from Pi 1.8.0 (see crate's UPSTREAM-LICENSE).
 
 use super::{Reports, Rgb, display_color, oklab};
 use crate::theme::Appearance;

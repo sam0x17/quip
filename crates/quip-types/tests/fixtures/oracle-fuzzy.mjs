@@ -1,5 +1,5 @@
-// Regenerates pi-fuzzy.json from an installed Pi 1.8 package:
-//   HOME="$(mktemp -d)" node pi-fuzzy.mjs <pi-coding-agent directory> > pi-fuzzy.json
+// Regenerates oracle-fuzzy.json from an installed Pi 1.8 package:
+//   HOME="$(mktemp -d)" node oracle-fuzzy.mjs <pi-coding-agent directory> > oracle-fuzzy.json
 // The cases are synthetic; nothing is read from Pi's configuration.
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
@@ -109,7 +109,7 @@ const filters = queries.map((query) => ({ query, items: catalog, expected: fuzzy
 const sha256 = (path) => createHash("sha256").update(readFileSync(path)).digest("hex");
 const version = JSON.parse(readFileSync(join(tui, "package.json"), "utf8")).version;
 console.log(JSON.stringify({
-  generator: "pi-fuzzy.mjs",
+  generator: "oracle-fuzzy.mjs",
   source: { package: "@earendil-works/pi-tui", version, file: "dist/fuzzy.js", sha256: sha256(source) },
   node: process.version,
   matches,

@@ -1,5 +1,5 @@
 //! Slash commands from native extensions, following Pi's extension command UI.
-//! See ../PI-LICENSE for the upstream MIT notice.
+//! See ../UPSTREAM-LICENSE for the upstream MIT notice.
 
 use super::{App, completion};
 use crate::{network::Action, transcript::safe_text};

@@ -1,5 +1,5 @@
 //! Pi-compatible color themes: Pi's built-in `dark` and `light` themes as data, a reader for Pi's
-//! theme JSON schema, and Pi's theme settings (see the crate's PI-LICENSE).
+//! theme JSON schema, and Pi's theme settings (see the crate's UPSTREAM-LICENSE).
 //!
 //! Themes belong to the client. Nothing here crosses IPC or reaches the daemon.
 

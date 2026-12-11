@@ -1,5 +1,5 @@
 use super::{
-    ImportInventory, InventoryError, QwenPiSource, SettingsSourceKind, SourceProblem,
+    ImportInventory, InventoryError, LegacySource, SettingsSourceKind, SourceProblem,
     canonical_future, changed_source, import_destination,
 };
 use crate::{
@@ -9,7 +9,7 @@ use crate::{
 };
 use quip_models::catalog::{MODEL_CATALOG, catalog_entry};
 use quip_types::{
-    DoubleEscapeAction, MAX_CONTEXT_OVERRIDE_TOKENS, PiThinkingLevel, QuietStartup, TreeFilterMode,
+    DoubleEscapeAction, MAX_CONTEXT_OVERRIDE_TOKENS, QuietStartup, ThinkingLevel, TreeFilterMode,
     TuiMode, UiPreferences,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -40,7 +40,7 @@ pub enum SettingsImportError {
     /// A Pi `settings.json` value of the wrong JSON type, named as the
     /// review names it, such as `pi.tuiMode`.
     #[error("Pi settings.json: {0} has the wrong JSON type")]
-    WrongPiType(String),
+    WrongJsonType(String),
     #[error("qwen-pi settings specify a model outside the Quip catalog")]
     UnknownModel,
 }
@@ -59,9 +59,9 @@ pub struct SettingsImportReview {
 
 /// Holds imported values separately from the report so serialization cannot
 /// accidentally include a system prompt or editor command.
-pub struct QwenPiPreferences {
+pub struct LegacyPreferences {
     qwen: LegacySettings,
-    pi: PiPreferences,
+    pi: AgentPreferences,
     source_config: PathBuf,
     pub review: SettingsImportReview,
 }
@@ -85,16 +85,16 @@ struct LegacySkills {
     additional_dirs: Option<Vec<PathBuf>>,
 }
 
-impl QwenPiSource {
+impl LegacySource {
     /// Parse the exact settings snapshots reported by inventory before offering
     /// the activation review. Changes during recapture fail closed.
     pub fn review_preferences(
         &self,
         inventory: ImportInventory,
-    ) -> Result<QwenPiPreferences, SettingsImportError> {
+    ) -> Result<LegacyPreferences, SettingsImportError> {
         let mut qwen = LegacySettings::default();
-        let mut pi = PiPreferences::default();
-        let mut pi_fields = Vec::new();
+        let mut pi = AgentPreferences::default();
+        let mut agent_fields = Vec::new();
         let mut unmapped_fields = Vec::new();
         for reviewed in &inventory.settings {
             let kind = reviewed.kind;
@@ -113,16 +113,16 @@ impl QwenPiSource {
                     let fields = value
                         .as_object()
                         .ok_or(SettingsImportError::InvalidSettings(kind))?;
-                    pi = PiPreferences::read(fields, &mut pi_fields, &mut unmapped_fields)?;
+                    pi = AgentPreferences::read(fields, &mut agent_fields, &mut unmapped_fields)?;
                 }
             }
         }
-        pi_fields.sort_unstable();
+        agent_fields.sort_unstable();
         let mapped_fields = qwen
             .fields()
             .into_iter()
             .map(str::to_owned)
-            .chain(pi_fields)
+            .chain(agent_fields)
             .collect();
         unmapped_fields.sort_unstable();
         unmapped_fields.dedup();
@@ -138,7 +138,7 @@ impl QwenPiSource {
                 .to_owned(),
             None => canonical_future(&self.config)?,
         };
-        let preferences = QwenPiPreferences {
+        let preferences = LegacyPreferences {
             qwen,
             pi,
             source_config,
@@ -153,7 +153,7 @@ impl QwenPiSource {
     }
 }
 
-impl QwenPiPreferences {
+impl LegacyPreferences {
     /// Establish the source exclusion before service or settings writes.
     pub fn destination(&self, paths: &RuntimePaths) -> Result<RuntimePaths, SettingsImportError> {
         let paths = import_destination(paths, &self.review.inventory.runtime, &self.source_config)?
@@ -193,7 +193,7 @@ impl QwenPiPreferences {
     }
 
     /// Recheck the reviewed preferences immediately before activation.
-    pub fn verify_sources(&self, source: &QwenPiSource) -> Result<(), SettingsImportError> {
+    pub fn verify_sources(&self, source: &LegacySource) -> Result<(), SettingsImportError> {
         let runtime = &self.review.inventory.runtime;
         if canonical_future(&source.runtime)? != *runtime {
             return Err(changed_source(runtime).into());
@@ -256,19 +256,19 @@ impl QwenPiPreferences {
 impl LegacySettings {
     fn fields(&self) -> Vec<&'static str> {
         [
-            (self.model.is_some(), "qwen_pi.model"),
-            (self.instances.is_some(), "qwen_pi.instances"),
+            (self.model.is_some(), "legacy.model"),
+            (self.instances.is_some(), "legacy.instances"),
             (
                 self.idle_timeout_seconds.is_some(),
-                "qwen_pi.idle_timeout_seconds",
+                "legacy.idle_timeout_seconds",
             ),
-            (self.lightpanda.is_some(), "qwen_pi.lightpanda"),
-            (self.system_prompt.is_some(), "qwen_pi.system_prompt"),
-            (self.skills.codex.is_some(), "qwen_pi.skills.codex"),
-            (self.skills.claude.is_some(), "qwen_pi.skills.claude"),
+            (self.lightpanda.is_some(), "legacy.lightpanda"),
+            (self.system_prompt.is_some(), "legacy.system_prompt"),
+            (self.skills.codex.is_some(), "legacy.skills.codex"),
+            (self.skills.claude.is_some(), "legacy.skills.claude"),
             (
                 self.skills.additional_dirs.is_some(),
-                "qwen_pi.skills.additional_dirs",
+                "legacy.skills.additional_dirs",
             ),
         ]
         .into_iter()
@@ -277,13 +277,13 @@ impl LegacySettings {
     }
 }
 
-/// The Pi `settings.json` values the review mapped. [`PiPreferences::apply`]
+/// The Pi `settings.json` values the review mapped. [`AgentPreferences::apply`]
 /// lays each one over Quip's settings; a value Pi's file leaves out, or
 /// one the review reported unmapped, keeps Quip's own.
 #[derive(Default)]
-struct PiPreferences {
+struct AgentPreferences {
     external_editor: Option<String>,
-    thinking_default: Option<PiThinkingLevel>,
+    thinking_default: Option<ThinkingLevel>,
     thinking_models: BTreeMap<String, String>,
     auto_compaction: Option<bool>,
     reserve_tokens: Option<u64>,
@@ -301,7 +301,7 @@ struct PiPreferences {
 
 /// A Pi value of the wrong JSON type, such as a string for
 /// `editorPaddingX`. The source is malformed, so the import stops with
-/// [`SettingsImportError::WrongPiType`] naming the key, as it stops for a
+/// [`SettingsImportError::WrongJsonType`] naming the key, as it stops for a
 /// source that is not JSON.
 struct WrongType;
 
@@ -321,23 +321,23 @@ const NOT_A_QUIP_MODEL: &str = "not a Quip model";
 const CONFLICTING_LEVEL: &str = "conflicting level";
 /// A `compaction` budget equal to qwen-pi's bundled one, for which Quip
 /// keeps its own budget.
-const QWEN_PI_DEFAULT: &str = "qwen-pi default";
+const LEGACY_DEFAULT: &str = "qwen-pi default";
 
 /// qwen-pi's bundled `compaction` budgets. They equal Quip's automatic
 /// reserve and recent tail at its 1,048,576-token context, so the import
 /// leaves the automatic budgets, or a budget saved in Quip, in place for
 /// them and a stock install keeps sizing them from the backend's capacity.
-const QWEN_PI_RESERVE_TOKENS: u64 = 65_536;
-const QWEN_PI_KEEP_RECENT_TOKENS: u64 = 16_384;
+const LEGACY_RESERVE_TOKENS: u64 = 65_536;
+const LEGACY_KEEP_RECENT_TOKENS: u64 = 16_384;
 
 /// Reads one Pi value given its key into the imported preferences.
-type PiReader = fn(&str, &Value, &mut PiPreferences) -> Result<Mapping, WrongType>;
+type AgentReader = fn(&str, &Value, &mut AgentPreferences) -> Result<Mapping, WrongType>;
 
 /// The Pi `settings.json` keys Quip imports and how each one is read. A key
 /// inside an object is `object.key`, and `object.*` reads every entry of a
 /// map. Every other key is reported unmapped. Imports of later settings add
 /// their rows here.
-const PI_SETTINGS: &[(&str, PiReader)] = &[
+const AGENT_SETTINGS: &[(&str, AgentReader)] = &[
     ("externalEditor", |_, value, pi| {
         pi.external_editor = Some(text(value)?.to_owned());
         Ok(Mapping::Mapped)
@@ -350,14 +350,10 @@ const PI_SETTINGS: &[(&str, PiReader)] = &[
         flag(value, &mut pi.auto_compaction)
     }),
     ("compaction.reserveTokens", |_, value, pi| {
-        tokens(value, QWEN_PI_RESERVE_TOKENS, &mut pi.reserve_tokens)
+        tokens(value, LEGACY_RESERVE_TOKENS, &mut pi.reserve_tokens)
     }),
     ("compaction.keepRecentTokens", |_, value, pi| {
-        tokens(
-            value,
-            QWEN_PI_KEEP_RECENT_TOKENS,
-            &mut pi.keep_recent_tokens,
-        )
+        tokens(value, LEGACY_KEEP_RECENT_TOKENS, &mut pi.keep_recent_tokens)
     }),
     ("hideThinkingBlock", |_, value, pi| {
         flag(value, &mut pi.hide_thinking)
@@ -399,8 +395,8 @@ const PI_SETTINGS: &[(&str, PiReader)] = &[
     }),
 ];
 
-impl PiPreferences {
-    /// Read Pi's settings through [`PI_SETTINGS`]. Each key Quip applies is
+impl AgentPreferences {
+    /// Read Pi's settings through [`AGENT_SETTINGS`]. Each key Quip applies is
     /// added to `mapped`, and every other key to `unmapped`, with the reason
     /// when Quip cannot take its value. A JSON `null` is an unset key. A
     /// value of the wrong type stops the read, naming the key as the review
@@ -416,17 +412,17 @@ impl PiPreferences {
             match mapping {
                 Some(Ok(Mapping::Mapped)) => mapped.push(name),
                 Some(Ok(Mapping::Unmapped(reason))) => unmapped.push(format!("{name} ({reason})")),
-                Some(Err(WrongType)) => return Err(SettingsImportError::WrongPiType(name)),
+                Some(Err(WrongType)) => return Err(SettingsImportError::WrongJsonType(name)),
                 None => unmapped.push(name),
             }
             Ok(())
         };
         for (key, value) in fields.iter().filter(|(_, value)| !value.is_null()) {
-            if let Some(read) = pi_reader(None, key) {
+            if let Some(read) = agent_reader(None, key) {
                 report(format!("pi.{key}"), Some(read(key, value, &mut pi)))?;
                 continue;
             }
-            let object = PI_SETTINGS.iter().any(|(path, _)| {
+            let object = AGENT_SETTINGS.iter().any(|(path, _)| {
                 path.split_once('.')
                     .is_some_and(|(parent, _)| parent == key)
             });
@@ -436,15 +432,15 @@ impl PiPreferences {
             }
             let section = format!("pi.{key}");
             let Some(entries) = value.as_object() else {
-                return Err(SettingsImportError::WrongPiType(section));
+                return Err(SettingsImportError::WrongJsonType(section));
             };
             for (name, value) in entries.iter().filter(|(_, value)| !value.is_null()) {
-                if let Some(read) = pi_reader(Some(key), name) {
+                if let Some(read) = agent_reader(Some(key), name) {
                     report(
                         format!("{section}.{name}"),
                         Some(read(name, value, &mut pi)),
                     )?;
-                } else if let Some(read) = pi_row(&format!("{key}.*")) {
+                } else if let Some(read) = legacy_row(&format!("{key}.*")) {
                     report(
                         report_model(&section, name),
                         Some(read(name, value, &mut pi)),
@@ -536,11 +532,11 @@ fn parse_qwen(
             "skills" => {
                 for (name, _) in item.as_table_like().ok_or_else(invalid)?.iter() {
                     if !matches!(name, "codex" | "claude" | "additional_dirs") {
-                        unmapped.push(report_name("qwen_pi.skills", name));
+                        unmapped.push(report_name("legacy.skills", name));
                     }
                 }
             }
-            _ => unmapped.push(report_name("qwen_pi", name)),
+            _ => unmapped.push(report_name("legacy", name)),
         }
     }
     Ok(values)
@@ -567,18 +563,18 @@ fn plain_name(name: &str) -> bool {
 /// key for `None`. Pi reads each key by its own name, such as
 /// `settings.compaction?.enabled`, so a name holding a dot never reaches a
 /// row inside an object, and `*` is only a map's wildcard row.
-fn pi_reader(parent: Option<&str>, name: &str) -> Option<PiReader> {
+fn agent_reader(parent: Option<&str>, name: &str) -> Option<AgentReader> {
     if name.contains('.') || name == "*" {
         return None;
     }
     match parent {
-        Some(parent) => pi_row(&format!("{parent}.{name}")),
-        None => pi_row(name),
+        Some(parent) => legacy_row(&format!("{parent}.{name}")),
+        None => legacy_row(name),
     }
 }
 
-fn pi_row(path: &str) -> Option<PiReader> {
-    PI_SETTINGS
+fn legacy_row(path: &str) -> Option<AgentReader> {
+    AGENT_SETTINGS
         .iter()
         .find(|(row, _)| *row == path)
         .map(|(_, read)| *read)
@@ -591,7 +587,7 @@ fn pi_row(path: &str) -> Option<PiReader> {
 fn model_thinking_level(
     key: &str,
     value: &Value,
-    pi: &mut PiPreferences,
+    pi: &mut AgentPreferences,
 ) -> Result<Mapping, WrongType> {
     let level = text(value)?;
     let Some((_, model)) = key
@@ -600,7 +596,7 @@ fn model_thinking_level(
     else {
         return Ok(Mapping::Unmapped(NOT_A_QUIP_MODEL));
     };
-    if PiThinkingLevel::parse(level).is_none() {
+    if ThinkingLevel::parse(level).is_none() {
         return Ok(Mapping::Unmapped(OUT_OF_RANGE));
     }
     Ok(match pi.thinking_models.entry(model.to_owned()) {
@@ -663,7 +659,7 @@ fn within(
 /// and is reported unmapped; any other must be one `[context]` accepts.
 fn tokens(value: &Value, bundled: u64, setting: &mut Option<u64>) -> Result<Mapping, WrongType> {
     Ok(match whole(value)? {
-        Some(tokens) if tokens == bundled => Mapping::Unmapped(QWEN_PI_DEFAULT),
+        Some(tokens) if tokens == bundled => Mapping::Unmapped(LEGACY_DEFAULT),
         Some(tokens) if (1..=MAX_CONTEXT_OVERRIDE_TOKENS).contains(&tokens) => {
             *setting = Some(tokens);
             Mapping::Mapped

@@ -30,7 +30,7 @@ pub(crate) struct Located {
 /// Find the keybinding file. The first that exists wins, and files are never merged:
 /// `<config>/keybindings.toml`, `<config>/keybindings.json`, then Pi's
 /// `<pi agent dir>/keybindings.json` as the whole configuration.
-pub(crate) fn locate(config: &Path, pi_agent_dir: Option<&Path>) -> Located {
+pub(crate) fn locate(config: &Path, compat_agent_dir: Option<&Path>) -> Located {
     let exists = |path: &Path| fs::metadata(path).is_ok();
     let toml = config.join("keybindings.toml");
     let json = config.join("keybindings.json");
@@ -43,7 +43,7 @@ pub(crate) fn locate(config: &Path, pi_agent_dir: Option<&Path>) -> Located {
     }
     let source = [
         Some(json),
-        pi_agent_dir.map(|dir| dir.join("keybindings.json")),
+        compat_agent_dir.map(|dir| dir.join("keybindings.json")),
     ]
     .into_iter()
     .flatten()
@@ -581,11 +581,11 @@ editor = { undo = "alt+z" }
         let config_path = config.path();
         assert_eq!(locate(config_path, Some(pi.path())), Located::default());
 
-        let pi_file = pi.path().join("keybindings.json");
-        fs::write(&pi_file, "{}").unwrap();
+        let compat_file = pi.path().join("keybindings.json");
+        fs::write(&compat_file, "{}").unwrap();
         assert_eq!(
             locate(config_path, Some(pi.path())).source,
-            Some((pi_file.clone(), Format::Json))
+            Some((compat_file.clone(), Format::Json))
         );
         assert_eq!(locate(config_path, None), Located::default());
 

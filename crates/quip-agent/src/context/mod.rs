@@ -7,10 +7,10 @@
 
 pub mod counters;
 mod groups;
+pub mod legacy;
 mod mail;
 mod native;
 pub mod notices;
-pub mod pi;
 pub(crate) mod stored;
 mod system;
 

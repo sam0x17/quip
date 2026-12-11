@@ -3,7 +3,7 @@
 
 use clap::{ArgAction, Args};
 use quip_runtime::chat_setup::{ChatSetup, Diagnostic, ModelRequest};
-use quip_types::PiThinkingLevel;
+use quip_types::ThinkingLevel;
 
 #[derive(Args, Clone, Debug, Default, PartialEq, Eq)]
 pub struct ChatFlags {
@@ -71,7 +71,7 @@ impl ChatFlags {
         let mut diagnostics = Vec::new();
         let mut thinking = None;
         for level in &self.thinking {
-            match level.parse::<PiThinkingLevel>() {
+            match level.parse::<ThinkingLevel>() {
                 Ok(level) => thinking = Some(level),
                 Err(error) => diagnostics.push(Diagnostic::warning(error.to_string())),
             }
@@ -122,7 +122,7 @@ mod tests {
         assert_eq!(flags.provider.as_deref(), Some("q"));
         let (setup, diagnostics) = parse(&["--thinking", "low", "--thinking", "max"]).setup();
         assert!(diagnostics.is_empty());
-        assert_eq!(setup.models.thinking, Some(PiThinkingLevel::Max));
+        assert_eq!(setup.models.thinking, Some(ThinkingLevel::Max));
     }
 
     #[test]
@@ -143,7 +143,7 @@ mod tests {
             "High",
         ])
         .setup();
-        assert_eq!(setup.models.thinking, Some(PiThinkingLevel::High));
+        assert_eq!(setup.models.thinking, Some(ThinkingLevel::High));
         assert_eq!(
             diagnostics
                 .iter()
@@ -166,10 +166,7 @@ mod tests {
         let merged = top.clone().then(later);
         assert_eq!(merged.model.as_deref(), Some("b"));
         assert_eq!(merged.provider.as_deref(), Some("p"));
-        assert_eq!(
-            merged.setup().0.models.thinking,
-            Some(PiThinkingLevel::High)
-        );
+        assert_eq!(merged.setup().0.models.thinking, Some(ThinkingLevel::High));
         assert_eq!(top.clone().then(ChatFlags::default()), top);
         assert!(ChatFlags::default().is_empty() && !top.is_empty());
     }

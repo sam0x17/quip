@@ -5,18 +5,18 @@
 //! make the import read-only. No filesystem access, ID rewriting, environment
 //! binding, attachment decoding, or database transaction happens here.
 
-#[path = "pi_convert.rs"]
+#[path = "legacy_convert.rs"]
 mod convert;
-#[path = "pi_projection.rs"]
+#[path = "legacy_projection.rs"]
 mod projection;
-#[path = "pi_replay.rs"]
+#[path = "legacy_replay.rs"]
 mod replay;
 
 pub use convert::{
-    PI_CONVERTER_VERSION, PiConversionError, PiConversionOptions, PreparedPiEntry,
-    PreparedPiImport, prepare_incremental_pi_import, prepare_pi_import,
+    LEGACY_CONVERTER_VERSION, LegacyConversionError, LegacyConversionOptions, PreparedLegacyEntry,
+    PreparedLegacyImport, prepare_incremental_legacy_import, prepare_legacy_import,
 };
-pub use projection::{PiContext, PiModel, PiProjection, PiSourceContribution};
+pub use projection::{LegacyContext, LegacyModel, LegacyProjection, LegacySourceContribution};
 
 use super::{IssueKind, ProjectionError, ProjectionIssue};
 use serde::{Deserialize, Serialize};
@@ -25,7 +25,7 @@ use std::collections::BTreeMap;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum PiEntryKind {
+pub enum LegacyEntryKind {
     Message,
     ModelChange,
     ThinkingLevelChange,
@@ -40,7 +40,7 @@ pub enum PiEntryKind {
     Unknown(String),
 }
 
-impl PiEntryKind {
+impl LegacyEntryKind {
     fn parse(name: &str) -> Self {
         match name {
             "message" => Self::Message,
@@ -60,10 +60,10 @@ impl PiEntryKind {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct PiEntry {
+pub struct LegacyEntry {
     pub id: String,
     pub parent_id: Option<String>,
-    pub kind: PiEntryKind,
+    pub kind: LegacyEntryKind,
     pub source_line: usize,
     pub timestamp_ms: i64,
     /// Never normalized or edited by projection.
@@ -71,13 +71,13 @@ pub struct PiEntry {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub struct PiImportLimits {
+pub struct LegacyImportLimits {
     pub max_source_bytes: usize,
     pub max_entry_bytes: usize,
     pub max_entries: usize,
 }
 
-impl Default for PiImportLimits {
+impl Default for LegacyImportLimits {
     fn default() -> Self {
         Self {
             max_source_bytes: 64 * 1024 * 1024,
@@ -88,21 +88,21 @@ impl Default for PiImportLimits {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PiLeaf<'a> {
+pub enum LegacyLeaf<'a> {
     Last,
     Empty,
     Entry(&'a str),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PiProvenance {
+pub struct LegacyProvenance {
     pub source_identity: String,
     pub format_version: u32,
     pub source_bytes: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PiLabel {
+pub struct LegacyLabel {
     pub target_id: String,
     pub label: String,
     pub timestamp: String,
@@ -111,32 +111,32 @@ pub struct PiLabel {
 /// Metadata is flat to avoid allocating a recursively nested tree for long chats.
 /// Parent relationships and serialized order remain available in `entries()`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct PiMetadata {
+pub struct LegacyMetadata {
     pub header: Value,
     pub reopened_leaf_id: Option<String>,
     pub session_name: Option<String>,
-    pub labels: Vec<PiLabel>,
+    pub labels: Vec<LegacyLabel>,
 }
 
 #[derive(Clone, Debug)]
-pub struct PiSession {
-    provenance: PiProvenance,
+pub struct LegacySession {
+    provenance: LegacyProvenance,
     source_text: String,
     header: Value,
-    entries: Vec<PiEntry>,
+    entries: Vec<LegacyEntry>,
     by_id: BTreeMap<String, usize>,
     issues: Vec<ProjectionIssue>,
 }
 
-impl PiSession {
+impl LegacySession {
     pub fn parse(source_identity: impl Into<String>, input: &str) -> Result<Self, ProjectionError> {
-        Self::parse_with_limits(source_identity, input, PiImportLimits::default())
+        Self::parse_with_limits(source_identity, input, LegacyImportLimits::default())
     }
 
     pub fn parse_with_limits(
         source_identity: impl Into<String>,
         input: &str,
-        limits: PiImportLimits,
+        limits: LegacyImportLimits,
     ) -> Result<Self, ProjectionError> {
         if input.len() > limits.max_source_bytes {
             return Err(ProjectionError::LimitExceeded("Pi source byte limit"));
@@ -202,8 +202,8 @@ impl PiSession {
                 / 1_000_000;
             let timestamp_ms = i64::try_from(timestamp_ms)
                 .map_err(|_| invalid(source_line, "timestamp exceeds supported range"))?;
-            let kind = PiEntryKind::parse(name);
-            if let PiEntryKind::Unknown(name) = &kind {
+            let kind = LegacyEntryKind::parse(name);
+            if let LegacyEntryKind::Unknown(name) = &kind {
                 issues.push(ProjectionIssue::new(
                     IssueKind::UnknownEntry,
                     Some(id.clone()),
@@ -211,7 +211,7 @@ impl PiSession {
                 ));
             }
             by_id.insert(id.clone(), entries.len());
-            entries.push(PiEntry {
+            entries.push(LegacyEntry {
                 id,
                 parent_id,
                 kind,
@@ -231,7 +231,7 @@ impl PiSession {
         }
         issues.extend(projection::validate_import(&entries));
         Ok(Self {
-            provenance: PiProvenance {
+            provenance: LegacyProvenance {
                 source_identity: source_identity.into(),
                 format_version: 3,
                 source_bytes: input.len(),
@@ -244,7 +244,7 @@ impl PiSession {
         })
     }
 
-    pub fn provenance(&self) -> &PiProvenance {
+    pub fn provenance(&self) -> &LegacyProvenance {
         &self.provenance
     }
     pub fn with_source_identity(mut self, identity: String) -> Self {
@@ -257,33 +257,33 @@ impl PiSession {
     pub fn header(&self) -> &Value {
         &self.header
     }
-    pub fn entries(&self) -> &[PiEntry] {
+    pub fn entries(&self) -> &[LegacyEntry] {
         &self.entries
     }
     pub fn import_issues(&self) -> &[ProjectionIssue] {
         &self.issues
     }
 
-    pub fn metadata(&self) -> PiMetadata {
+    pub fn metadata(&self) -> LegacyMetadata {
         let session_name = self
             .entries
             .iter()
             .rev()
-            .find(|entry| entry.kind == PiEntryKind::SessionInfo)
+            .find(|entry| entry.kind == LegacyEntryKind::SessionInfo)
             .and_then(|entry| string(&entry.raw, "name"))
             .map(str::trim)
             .filter(|name| !name.is_empty())
             .map(str::to_owned);
         let mut labels = BTreeMap::new();
         for entry in &self.entries {
-            if entry.kind != PiEntryKind::Label {
+            if entry.kind != LegacyEntryKind::Label {
                 continue;
             }
             if let Some(target) = string(&entry.raw, "targetId") {
                 if let Some(label) = string(&entry.raw, "label").filter(|value| !value.is_empty()) {
                     labels.insert(
                         target.to_owned(),
-                        PiLabel {
+                        LegacyLabel {
                             target_id: target.into(),
                             label: label.into(),
                             timestamp: string(&entry.raw, "timestamp").unwrap_or_default().into(),
@@ -294,7 +294,7 @@ impl PiSession {
                 }
             }
         }
-        PiMetadata {
+        LegacyMetadata {
             header: self.header.clone(),
             reopened_leaf_id: self.entries.last().map(|entry| entry.id.clone()),
             session_name,
@@ -302,15 +302,15 @@ impl PiSession {
         }
     }
 
-    pub fn project(&self, leaf: PiLeaf<'_>) -> Result<PiProjection, ProjectionError> {
+    pub fn project(&self, leaf: LegacyLeaf<'_>) -> Result<LegacyProjection, ProjectionError> {
         projection::project(self, leaf)
     }
 
-    fn path(&self, leaf: PiLeaf<'_>) -> Result<Vec<&PiEntry>, ProjectionError> {
+    fn path(&self, leaf: LegacyLeaf<'_>) -> Result<Vec<&LegacyEntry>, ProjectionError> {
         let mut current = match leaf {
-            PiLeaf::Empty => None,
-            PiLeaf::Last => self.entries.len().checked_sub(1),
-            PiLeaf::Entry(id) => Some(*self.by_id.get(id).ok_or_else(|| {
+            LegacyLeaf::Empty => None,
+            LegacyLeaf::Last => self.entries.len().checked_sub(1),
+            LegacyLeaf::Entry(id) => Some(*self.by_id.get(id).ok_or_else(|| {
                 ProjectionError::InvalidPath("requested Pi leaf does not exist".into())
             })?),
         };
@@ -326,7 +326,7 @@ impl PiSession {
 }
 
 fn validate_graph(
-    entries: &[PiEntry],
+    entries: &[LegacyEntry],
     by_id: &BTreeMap<String, usize>,
 ) -> Result<(), ProjectionError> {
     let mut states = vec![0u8; entries.len()];

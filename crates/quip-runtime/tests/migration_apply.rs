@@ -3,12 +3,12 @@
 use quip_runtime::{
     RuntimePaths, StateGuard,
     migration::{
-        ChatImportSelection, ImportSessionRequest, InventoryLimits, QwenPiSource,
+        ChatImportSelection, ImportSessionRequest, InventoryLimits, LegacySource,
         ReviewedChatBatch, SessionImportError, bind_imported_session, list_imported_branches,
         write_imported_jsonl,
     },
 };
-use quip_store::{PiImportOutcome, Store, StoreError};
+use quip_store::{LegacyImportOutcome, Store, StoreError};
 use quip_types::{
     BranchId, Command, CommandId, CommandRequest, ImportedMetadata, Message, NodeId, NodePayload,
     Role, RunId, SessionId,
@@ -20,14 +20,14 @@ const TIMESTAMP: &str = "2026-03-06T12:00:00Z";
 
 struct Fixture {
     root: tempfile::TempDir,
-    source: QwenPiSource,
+    source: LegacySource,
     paths: RuntimePaths,
 }
 
 impl Fixture {
     fn new() -> Self {
         let root = tempfile::tempdir().unwrap();
-        let source = QwenPiSource {
+        let source = LegacySource {
             runtime: root.path().join("source"),
             config: root.path().join("source-config"),
         };
@@ -71,7 +71,7 @@ impl Fixture {
         sha256: &str,
         command_id: CommandId,
         expected_revision: Option<u64>,
-    ) -> Result<PiImportOutcome, SessionImportError> {
+    ) -> Result<LegacyImportOutcome, SessionImportError> {
         self.source.import_session(
             &self.paths,
             &ImportSessionRequest {
@@ -419,7 +419,7 @@ fn divergent_source_revision_keeps_native_branch_and_updates_cross_branch_refere
     );
     let mapping = |revision| {
         store
-            .pi_import_entry_mappings(&first.source_identity, revision)
+            .legacy_import_entry_mappings(&first.source_identity, revision)
             .unwrap()
             .into_iter()
             .map(|entry| (entry.source_id, entry.node_id))

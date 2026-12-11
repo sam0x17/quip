@@ -2,7 +2,7 @@ use clap::{Args, Subcommand};
 use quip_runtime::{
     RuntimePaths,
     migration::{
-        ImportSessionRequest, InventoryLimits, QwenPiSource, bind_imported_session,
+        ImportSessionRequest, InventoryLimits, LegacySource, bind_imported_session,
         list_imported_branches, reconvert_imported_session, write_imported_jsonl,
     },
 };
@@ -60,7 +60,7 @@ pub enum MigrationAction {
         limit: u32,
     },
     /// Write an import revision's original Pi JSONL to standard output.
-    ExportPi {
+    ExportOriginal {
         source_identity: String,
         revision: Revision,
     },
@@ -77,8 +77,8 @@ pub struct SourceArgs {
 }
 
 impl SourceArgs {
-    pub(crate) fn resolve(&self) -> std::io::Result<QwenPiSource> {
-        QwenPiSource::from_environment(
+    pub(crate) fn resolve(&self) -> std::io::Result<LegacySource> {
+        LegacySource::from_environment(
             self.source_runtime.as_deref(),
             self.source_config.as_deref(),
         )
@@ -99,7 +99,7 @@ pub async fn run(
         MigrationAction::Inventory(_) => unreachable!("inventory does not resolve a destination"),
         MigrationAction::Rollback => {
             let service = crate::setup_cli::user_service(paths, std::env::current_exe()?)?;
-            serde_json::to_value(service.rollback_qwen_pi_cutover().await?)?
+            serde_json::to_value(service.rollback_legacy_cutover().await?)?
         }
         MigrationAction::ImportSession {
             source,
@@ -138,7 +138,7 @@ pub async fn run(
             after,
             limit,
         )?)?,
-        MigrationAction::ExportPi {
+        MigrationAction::ExportOriginal {
             source_identity,
             revision,
         } => {

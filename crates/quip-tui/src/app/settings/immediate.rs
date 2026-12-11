@@ -11,7 +11,7 @@ use crate::{
     transcript::safe_text,
 };
 use quip_types::{
-    DoubleEscapeAction, PiThinkingLevel, QuietStartup, ReasoningLevel, SessionId, TreeFilterMode,
+    DoubleEscapeAction, QuietStartup, ReasoningLevel, SessionId, ThinkingLevel, TreeFilterMode,
     TuiMode,
 };
 use std::{
@@ -532,9 +532,9 @@ impl App {
                 Some(level) => level.clone(),
                 None => self.default_level_name(),
             };
-            let set = PiThinkingLevel::parse(&requested)?.clamp(&chat_model.thinking_levels)?;
-            let before = PiThinkingLevel::parse(&state.display.thinking)
-                .and_then(PiThinkingLevel::reasoning);
+            let set = ThinkingLevel::parse(&requested)?.clamp(&chat_model.thinking_levels)?;
+            let before =
+                ThinkingLevel::parse(&state.display.thinking).and_then(ThinkingLevel::reasoning);
             Some((state.session_id, set, before))
         });
         self.preference_writes

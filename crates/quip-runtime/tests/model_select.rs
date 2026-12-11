@@ -9,7 +9,7 @@ use quip_runtime::model_select::{
     NO_MODELS, Reference, Status, Suffix, locale_compare, resolve_cli_model,
     resolve_model_reference,
 };
-use quip_types::{ChatModel, PiThinkingLevel, ReasoningLevel};
+use quip_types::{ChatModel, ReasoningLevel, ThinkingLevel};
 use serde::Deserialize;
 use std::cmp::Ordering;
 
@@ -70,7 +70,7 @@ struct Collation {
 
 fn fixture() -> Fixture {
     let fixture: Fixture =
-        serde_json::from_str(include_str!("fixtures/pi-model-resolution.json")).unwrap();
+        serde_json::from_str(include_str!("fixtures/oracle-model-resolution.json")).unwrap();
     assert_eq!(fixture.source.version, "1.8.0");
     assert_eq!(fixture.collator_locale, "en-US");
     fixture
@@ -98,9 +98,9 @@ fn name(model: &ChatModel) -> String {
     format!("{}/{}", model.provider, model.id)
 }
 
-fn level(text: &Option<String>) -> Option<PiThinkingLevel> {
+fn level(text: &Option<String>) -> Option<ThinkingLevel> {
     text.as_deref()
-        .map(|text| PiThinkingLevel::parse(text).unwrap())
+        .map(|text| ThinkingLevel::parse(text).unwrap())
 }
 
 /// Pi builds a custom model where Quip, which routes only configured models,

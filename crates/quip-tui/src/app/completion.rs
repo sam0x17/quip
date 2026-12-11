@@ -1,5 +1,5 @@
 //! Pi 1.8.0 command menu behavior and built-in command strings.
-//! See ../PI-LICENSE for the upstream MIT notice.
+//! See ../UPSTREAM-LICENSE for the upstream MIT notice.
 
 mod paths;
 

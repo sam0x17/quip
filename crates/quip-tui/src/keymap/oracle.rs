@@ -1,9 +1,9 @@
-//! Parity with Pi 1.8.0, checked against `tests/fixtures/pi-keys.json`, which
-//! `tests/fixtures/pi-keys.mjs` captures from Pi's own keybinding code.
+//! Parity with Pi 1.8.0, checked against `tests/fixtures/oracle-keys.json`, which
+//! `tests/fixtures/oracle-keys.mjs` captures from Pi's own keybinding code.
 
 use super::{
     Action, KeyId, Keymap, Platform,
-    actions::{LEGACY_NAMES, PI_ACTIONS},
+    actions::{LEGACY_NAMES, UPSTREAM_ACTIONS},
     file::{self, Format},
     key::format_key_text,
 };
@@ -14,7 +14,7 @@ use std::{collections::BTreeSet, sync::OnceLock};
 fn oracle() -> &'static Value {
     static ORACLE: OnceLock<Value> = OnceLock::new();
     ORACLE.get_or_init(|| {
-        serde_json::from_str(include_str!("../../tests/fixtures/pi-keys.json")).unwrap()
+        serde_json::from_str(include_str!("../../tests/fixtures/oracle-keys.json")).unwrap()
     })
 }
 
@@ -57,7 +57,10 @@ fn oracle_holds_every_documented_case() {
     // The counts in docs/development.md; a truncated recapture fails here.
     let oracle = oracle();
     for (platform, _) in platforms() {
-        assert_eq!(array(&oracle["keybindings"][platform]).len(), PI_ACTIONS);
+        assert_eq!(
+            array(&oracle["keybindings"][platform]).len(),
+            UPSTREAM_ACTIONS
+        );
         assert_eq!(array(&oracle["files"][platform]).len(), 28, "{platform}");
     }
     assert_eq!(array(&oracle["migrations"]).len(), 59);
@@ -74,7 +77,7 @@ fn oracle_holds_every_documented_case() {
 #[test]
 fn oracle_was_captured_from_pi_1_8_0() {
     let oracle = oracle();
-    assert_eq!(oracle["pi_version"], "1.8.0");
+    assert_eq!(oracle["oracle_version"], "1.8.0");
     for path in [
         "dist/core/keybindings.js",
         "dist/core/key-id-schema.js",
@@ -116,13 +119,13 @@ fn actions_match_pi_on_every_platform() {
             );
         }
         // Quip's own actions follow Pi's and use IDs Pi does not have.
-        for action in &Action::ALL[PI_ACTIONS..] {
+        for action in &Action::ALL[UPSTREAM_ACTIONS..] {
             assert!(
                 expected.iter().all(|pi| pi["id"] != action.id()),
                 "{}",
                 action.id()
             );
-            assert!(!action.is_pi());
+            assert!(!action.is_upstream());
         }
     }
 }
@@ -181,7 +184,7 @@ fn keybinding_files_resolve_as_pi_does() {
                 .unwrap()
                 .keys()
                 .map(String::as_str)
-                .filter(|id| Action::from_id(id).is_some_and(|action| action.is_pi()))
+                .filter(|id| Action::from_id(id).is_some_and(|action| action.is_upstream()))
                 .collect();
             let read = match file::parse(source, Format::Json) {
                 Ok(read) => read,
@@ -201,7 +204,7 @@ fn keybinding_files_resolve_as_pi_does() {
                 .collect();
             assert_eq!(overridden, accepted, "{label}");
             let keymap = Keymap::new(platform, read.overrides);
-            for (action, pi) in Action::ALL[..PI_ACTIONS].iter().zip(defaults) {
+            for (action, pi) in Action::ALL[..UPSTREAM_ACTIONS].iter().zip(defaults) {
                 let expected = changed.get(action.id()).unwrap_or(&pi["defaults"]);
                 let keys: Vec<&str> = keymap.keys(*action).iter().map(KeyId::raw).collect();
                 assert_eq!(keys, strings(expected), "{label} {}", action.id());

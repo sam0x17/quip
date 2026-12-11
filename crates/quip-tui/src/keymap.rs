@@ -1,6 +1,6 @@
 //! Pi-compatible named key bindings: Pi 1.8's actions with their default keys, user overrides
 //! from `~/.quip/keybindings.toml` or `.json` (or Pi's own `keybindings.json`), conflict
-//! detection, and Pi's key text for hints (see the crate's PI-LICENSE).
+//! detection, and Pi's key text for hints (see the crate's UPSTREAM-LICENSE).
 //!
 //! Key bindings belong to the client. Nothing here crosses IPC or reaches the daemon.
 

@@ -22,7 +22,7 @@ pub(crate) use import::{
     with_reserved_kinds,
 };
 
-use crate::{foreign_import::ForeignImportMetadata, pi_import::PiImportRevision, *};
+use crate::{foreign_import::ForeignImportMetadata, legacy_import::LegacyImportRevision, *};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::Deserialize;
 use std::{
@@ -37,8 +37,8 @@ pub const MAX_EXPORT_NODES: u64 = 1_000_000;
 pub const MAX_EXPORT_BRANCHES: u64 = 1_000_000;
 /// Largest number of distinct attachments in one export.
 pub const MAX_EXPORT_BLOBS: u64 = 100_000;
-const MAX_EXPORT_PI_REVISIONS: u64 = 10_000;
-const MAX_EXPORT_PI_ENTRIES: u64 = 4_000_000;
+const MAX_EXPORT_LEGACY_REVISIONS: u64 = 10_000;
+const MAX_EXPORT_LEGACY_ENTRIES: u64 = 4_000_000;
 const MAX_EXPORT_FOREIGN_IMPORTS: u64 = 10_000;
 /// A node record is at most 1 MiB; the rest leaves room for the envelope.
 const MAX_LINE_BYTES: usize = MAX_RECORD_BYTES + 64 * 1024;
@@ -81,9 +81,13 @@ enum Record {
     QuipSession(Header),
     Branch(BranchRecord),
     Node(Box<NodeRecord>),
-    PiRevision(Box<PiImportRevision>),
-    PiEntry(PiEntryRecord),
-    PiBranch(PiBranchRecord),
+    // Export files keep the first format's record names.
+    #[serde(rename = "pi_revision")]
+    LegacyRevision(Box<LegacyImportRevision>),
+    #[serde(rename = "pi_entry")]
+    LegacyEntry(LegacyEntryRecord),
+    #[serde(rename = "pi_branch")]
+    LegacyBranch(LegacyBranchRecord),
     /// A Claude Code or Codex import: metadata only. The source stays in the
     /// journal that imported it.
     ForeignImport(Box<ForeignImportMetadata>),
@@ -120,9 +124,13 @@ struct HeaderSession {
 struct Counts {
     branches: u64,
     nodes: u64,
-    pi_revisions: u64,
-    pi_entries: u64,
-    pi_branches: u64,
+    // Export files keep the first format's count names.
+    #[serde(rename = "pi_revisions")]
+    legacy_revisions: u64,
+    #[serde(rename = "pi_entries")]
+    legacy_entries: u64,
+    #[serde(rename = "pi_branches")]
+    legacy_branches: u64,
     /// Absent unless the chat holds a Claude Code or Codex import, so other
     /// exports keep the format older releases read.
     #[serde(default, skip_serializing_if = "is_zero")]
@@ -155,7 +163,7 @@ struct NodeRecord {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct PiEntryRecord {
+struct LegacyEntryRecord {
     revision: Revision,
     source_id: String,
     source_parent_id: Option<String>,
@@ -166,7 +174,7 @@ struct PiEntryRecord {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct PiBranchRecord {
+struct LegacyBranchRecord {
     revision: Revision,
     position: u64,
     branch: BranchId,
@@ -464,9 +472,9 @@ trait Visitor {
     fn header(&mut self, header: &Header) -> Result<()>;
     fn branch(&mut self, branch: BranchRecord) -> Result<()>;
     fn node(&mut self, node: NodeRecord) -> Result<()>;
-    fn pi_revision(&mut self, revision: PiImportRevision) -> Result<()>;
-    fn pi_entry(&mut self, entry: PiEntryRecord) -> Result<()>;
-    fn pi_branch(&mut self, branch: PiBranchRecord) -> Result<()>;
+    fn legacy_revision(&mut self, revision: LegacyImportRevision) -> Result<()>;
+    fn legacy_entry(&mut self, entry: LegacyEntryRecord) -> Result<()>;
+    fn legacy_branch(&mut self, branch: LegacyBranchRecord) -> Result<()>;
     fn foreign_import(&mut self, record: ForeignImportMetadata) -> Result<()>;
     /// Consume an attachment's bytes. The walker verifies their length and digest.
     fn blob(&mut self, reference: &BlobRef, bytes: &mut dyn Read) -> Result<()>;
@@ -476,9 +484,9 @@ trait Visitor {
 enum Section {
     Branches,
     Nodes,
-    PiRevisions,
-    PiEntries,
-    PiBranches,
+    LegacyRevisions,
+    LegacyEntries,
+    LegacyBranches,
     ForeignImports,
     Blobs,
 }
@@ -526,30 +534,30 @@ fn walk(reader: impl BufRead, visitor: &mut impl Visitor) -> Result<(Header, Str
                 payload_blobs(&node.payload, |source| referenced.add(source))?;
                 visitor.node(*node)?;
             }
-            Record::PiRevision(revision) => {
-                advance(Section::PiRevisions, &mut section)?;
-                seen.pi_revisions += 1;
-                if seen.pi_revisions > header.counts.pi_revisions {
+            Record::LegacyRevision(revision) => {
+                advance(Section::LegacyRevisions, &mut section)?;
+                seen.legacy_revisions += 1;
+                if seen.legacy_revisions > header.counts.legacy_revisions {
                     return Err(invalid("the export has more Pi revisions than it declares"));
                 }
                 referenced.add(&revision.source)?;
-                visitor.pi_revision(*revision)?;
+                visitor.legacy_revision(*revision)?;
             }
-            Record::PiEntry(entry) => {
-                advance(Section::PiEntries, &mut section)?;
-                seen.pi_entries += 1;
-                if seen.pi_entries > header.counts.pi_entries {
+            Record::LegacyEntry(entry) => {
+                advance(Section::LegacyEntries, &mut section)?;
+                seen.legacy_entries += 1;
+                if seen.legacy_entries > header.counts.legacy_entries {
                     return Err(invalid("the export has more Pi entries than it declares"));
                 }
-                visitor.pi_entry(entry)?;
+                visitor.legacy_entry(entry)?;
             }
-            Record::PiBranch(branch) => {
-                advance(Section::PiBranches, &mut section)?;
-                seen.pi_branches += 1;
-                if seen.pi_branches > header.counts.pi_branches {
+            Record::LegacyBranch(branch) => {
+                advance(Section::LegacyBranches, &mut section)?;
+                seen.legacy_branches += 1;
+                if seen.legacy_branches > header.counts.legacy_branches {
                     return Err(invalid("the export has more Pi branches than it declares"));
                 }
-                visitor.pi_branch(branch)?;
+                visitor.legacy_branch(branch)?;
             }
             Record::ForeignImport(record) => {
                 advance(Section::ForeignImports, &mut section)?;
@@ -668,11 +676,12 @@ fn validate_header(header: &Header) -> Result<()> {
         || counts.nodes > MAX_EXPORT_NODES
         || counts.blobs > MAX_EXPORT_BLOBS
         || counts.blob_bytes > MAX_SESSION_EXPORT_BYTES
-        || counts.pi_revisions > MAX_EXPORT_PI_REVISIONS
-        || counts.pi_entries > MAX_EXPORT_PI_ENTRIES
+        || counts.legacy_revisions > MAX_EXPORT_LEGACY_REVISIONS
+        || counts.legacy_entries > MAX_EXPORT_LEGACY_ENTRIES
         || counts.foreign_imports > MAX_EXPORT_FOREIGN_IMPORTS
-        || counts.pi_branches > counts.branches
-        || (counts.pi_revisions == 0 && (counts.pi_entries != 0 || counts.pi_branches != 0))
+        || counts.legacy_branches > counts.branches
+        || (counts.legacy_revisions == 0
+            && (counts.legacy_entries != 0 || counts.legacy_branches != 0))
     {
         return Err(invalid("the export header declares invalid record counts"));
     }
@@ -694,8 +703,8 @@ struct Graph {
     revisions: Vec<Revision>,
     conversions: HashSet<(String, u32, u32)>,
     entries: RevisionEntries,
-    pi_branches: HashSet<BranchId>,
-    pi_positions: HashSet<(Revision, u64)>,
+    legacy_branches: HashSet<BranchId>,
+    legacy_positions: HashSet<(Revision, u64)>,
 }
 
 /// Uniqueness of Pi entry provenance within the revision being read. Entries
@@ -771,7 +780,7 @@ impl Graph {
         self.revisions.binary_search(&revision).is_ok()
     }
 
-    fn pi_revision(&mut self, revision: &PiImportRevision) -> Result<()> {
+    fn legacy_revision(&mut self, revision: &LegacyImportRevision) -> Result<()> {
         if revision.revision == 0
             || self
                 .revisions
@@ -797,7 +806,7 @@ impl Graph {
         Ok(())
     }
 
-    fn pi_entry(&mut self, entry: &PiEntryRecord) -> Result<()> {
+    fn legacy_entry(&mut self, entry: &LegacyEntryRecord) -> Result<()> {
         if !self.known_revision(entry.revision)
             || entry.revision < self.entries.revision
             || !bounded_source_id(&entry.source_id)
@@ -837,7 +846,7 @@ impl Graph {
         Ok(())
     }
 
-    fn pi_branch(&mut self, record: &PiBranchRecord) -> Result<()> {
+    fn legacy_branch(&mut self, record: &LegacyBranchRecord) -> Result<()> {
         if !self.known_revision(record.revision) {
             return Err(invalid("an imported Pi branch has no revision"));
         }
@@ -849,8 +858,10 @@ impl Graph {
         {
             return Err(invalid("an imported Pi branch refers to missing history"));
         }
-        if !self.pi_branches.insert(record.branch)
-            || !self.pi_positions.insert((record.revision, record.position))
+        if !self.legacy_branches.insert(record.branch)
+            || !self
+                .legacy_positions
+                .insert((record.revision, record.position))
         {
             return Err(invalid("an imported Pi branch is repeated"));
         }
@@ -888,14 +899,14 @@ impl Visitor for Inspector {
     fn node(&mut self, node: NodeRecord) -> Result<()> {
         self.0.node(&node)
     }
-    fn pi_revision(&mut self, revision: PiImportRevision) -> Result<()> {
-        self.0.pi_revision(&revision)
+    fn legacy_revision(&mut self, revision: LegacyImportRevision) -> Result<()> {
+        self.0.legacy_revision(&revision)
     }
-    fn pi_entry(&mut self, entry: PiEntryRecord) -> Result<()> {
-        self.0.pi_entry(&entry)
+    fn legacy_entry(&mut self, entry: LegacyEntryRecord) -> Result<()> {
+        self.0.legacy_entry(&entry)
     }
-    fn pi_branch(&mut self, branch: PiBranchRecord) -> Result<()> {
-        self.0.pi_branch(&branch)
+    fn legacy_branch(&mut self, branch: LegacyBranchRecord) -> Result<()> {
+        self.0.legacy_branch(&branch)
     }
     fn foreign_import(&mut self, _: ForeignImportMetadata) -> Result<()> {
         Ok(())

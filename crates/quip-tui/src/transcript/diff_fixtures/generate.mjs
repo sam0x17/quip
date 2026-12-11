@@ -1,8 +1,8 @@
 // Regenerates the diff fixtures from Pi 1.8's own modules, offline:
 //
-//   FORCE_COLOR=3 node generate.mjs PI_PACKAGE_DIR
+//   FORCE_COLOR=3 node generate.mjs PACKAGE_DIR
 //
-// PI_PACKAGE_DIR is an installed @earendil-works/pi-coding-agent 1.8, which
+// PACKAGE_DIR is an installed @earendil-works/pi-coding-agent 1.8, which
 // bundles jsdiff 8.0.4. It writes word_diff.json (jsdiff's diffWords) and
 // render.json (Pi's edit diff lines with their roles and inverse ranges,
 // beside the unified patch Quip's edit tool would record for the same edit
@@ -13,7 +13,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const pi = process.argv[2];
-if (!pi) throw new Error("usage: node generate.mjs PI_PACKAGE_DIR");
+if (!pi) throw new Error("usage: node generate.mjs PACKAGE_DIR");
 const load = (path) => import(pathToFileURL(join(pi, path)).href);
 const Diff = await load("node_modules/diff/libesm/index.js");
 const { renderDiff } = await load("dist/modes/interactive/components/diff.js");

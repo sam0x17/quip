@@ -1,15 +1,15 @@
 //! Prepare Pi source bytes and native records for a later journal transaction.
 
-#[path = "pi_convert/content.rs"]
+#[path = "legacy_convert/content.rs"]
 mod content;
-#[path = "pi_convert/graph.rs"]
+#[path = "legacy_convert/graph.rs"]
 mod graph;
 
-use super::{PiEntryKind, PiLeaf, PiSession, replay, string};
+use super::{LegacyEntryKind, LegacyLeaf, LegacySession, replay, string};
 use crate::context::{IssueKind, project_native};
 use content::{ContentConverter, ContentError, system_patch, token_usage};
 use graph::Graph;
-use quip_store::{BlobStore, MAX_RECORD_BYTES, PiImportEntryMapping, StoreError};
+use quip_store::{BlobStore, LegacyImportEntryMapping, MAX_RECORD_BYTES, StoreError};
 use quip_types::*;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -19,19 +19,19 @@ use std::{
 };
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
-pub const PI_CONVERTER_VERSION: u32 = 2;
+pub const LEGACY_CONVERTER_VERSION: u32 = 2;
 const MAX_PAYLOAD_BYTES: usize = MAX_RECORD_BYTES - 4096;
 const MAX_SOURCE_ID_BYTES: usize = 1024;
 
 /// Verification work across a branching tree can exceed the size of the input.
 /// A source that exceeds either cap can still be retained for inspection.
 #[derive(Clone, Copy, Debug)]
-pub struct PiConversionOptions {
+pub struct LegacyConversionOptions {
     pub max_validation_nodes: usize,
     pub max_validation_bytes: usize,
 }
 
-impl Default for PiConversionOptions {
+impl Default for LegacyConversionOptions {
     fn default() -> Self {
         Self {
             max_validation_nodes: 1_000_000,
@@ -41,7 +41,7 @@ impl Default for PiConversionOptions {
 }
 
 #[derive(Debug, thiserror::Error)]
-pub enum PiConversionError {
+pub enum LegacyConversionError {
     #[error("Pi entry or source identity exceeds its limit")]
     IdentityLimit,
     #[error("supplied native node IDs are not unique")]
@@ -54,7 +54,7 @@ pub enum PiConversionError {
 
 /// A converter may emit a partial native projection for inspection. The
 /// transaction must persist `read_only()` for every branch of that import.
-pub struct PreparedPiImport {
+pub struct PreparedLegacyImport {
     pub source_identity: String,
     pub format_version: u32,
     pub converter_version: u32,
@@ -66,7 +66,7 @@ pub struct PreparedPiImport {
     pub parent_session: Option<String>,
     pub created_at: Option<TimestampMs>,
     /// Parent-first insertion order. `source_line` retains serialized order.
-    pub entries: Vec<PreparedPiEntry>,
+    pub entries: Vec<PreparedLegacyEntry>,
     /// The final serialized entry. This may be an interior node or be absent.
     pub reopened_head: Option<NodeId>,
     /// Actual tree leaves, in source order.
@@ -76,13 +76,13 @@ pub struct PreparedPiImport {
     pub validation_limit_reached: bool,
 }
 
-impl PreparedPiImport {
+impl PreparedLegacyImport {
     pub fn read_only(&self) -> bool {
         self.validation_limit_reached || !self.issue_counts.is_empty()
     }
 }
 
-pub struct PreparedPiEntry {
+pub struct PreparedLegacyEntry {
     pub source_id: String,
     pub source_parent_id: Option<String>,
     pub source_line: usize,
@@ -94,7 +94,7 @@ pub struct PreparedPiEntry {
     pub payload: NodePayload,
 }
 
-impl PreparedPiEntry {
+impl PreparedLegacyEntry {
     /// Placement is assigned by the import transaction, which owns session and
     /// branch IDs. A shared ancestor needs only one durable native node.
     pub fn into_node(self, session_id: SessionId, branch_id: BranchId) -> ConversationNode {
@@ -112,12 +112,12 @@ impl PreparedPiEntry {
 /// Prepare conversion before opening the journal transaction. Reused IDs must
 /// come from verified provenance. The transaction still checks the expected
 /// import revision and that immutable records with those IDs are unchanged.
-pub fn prepare_pi_import(
-    session: &PiSession,
+pub fn prepare_legacy_import(
+    session: &LegacySession,
     blobs: &BlobStore,
     existing_ids: &BTreeMap<String, NodeId>,
-    options: PiConversionOptions,
-) -> Result<PreparedPiImport, PiConversionError> {
+    options: LegacyConversionOptions,
+) -> Result<PreparedLegacyImport, LegacyConversionError> {
     prepare_with_ids(session, blobs, options, |graph, _| {
         graph
             .session
@@ -135,23 +135,23 @@ pub fn prepare_pi_import(
 
 /// Reuse immutable records from the preceding revision only when their source
 /// records, ancestry, and referenced native IDs still match.
-pub fn prepare_incremental_pi_import(
-    session: &PiSession,
+pub fn prepare_incremental_legacy_import(
+    session: &LegacySession,
     blobs: &BlobStore,
-    previous: &[PiImportEntryMapping],
-    options: PiConversionOptions,
-) -> Result<PreparedPiImport, PiConversionError> {
+    previous: &[LegacyImportEntryMapping],
+    options: LegacyConversionOptions,
+) -> Result<PreparedLegacyImport, LegacyConversionError> {
     prepare_with_ids(session, blobs, options, |graph, records| {
         incremental_ids(graph, records, previous)
     })
 }
 
 fn prepare_with_ids(
-    session: &PiSession,
+    session: &LegacySession,
     blobs: &BlobStore,
-    options: PiConversionOptions,
+    options: LegacyConversionOptions,
     ids: impl FnOnce(&Graph<'_>, &[(String, usize)]) -> Vec<NodeId>,
-) -> Result<PreparedPiImport, PiConversionError> {
+) -> Result<PreparedLegacyImport, LegacyConversionError> {
     let graph = Graph::new(session);
     let original_session_id = string(session.header(), "id").expect("parsed session header");
     let identity = &session.provenance().source_identity;
@@ -163,7 +163,7 @@ fn prepare_with_ids(
             .iter()
             .any(|entry| entry.id.len() > MAX_SOURCE_ID_BYTES)
     {
-        return Err(PiConversionError::IdentityLimit);
+        return Err(LegacyConversionError::IdentityLimit);
     }
     let source_text = session.original_text();
     let source = blobs.put(
@@ -198,7 +198,7 @@ fn prepare_with_ids(
         .collect();
     let node_ids = ids(&graph, &source_records);
     if node_ids.iter().copied().collect::<BTreeSet<_>>().len() != node_ids.len() {
-        return Err(PiConversionError::DuplicateNode);
+        return Err(LegacyConversionError::DuplicateNode);
     }
     let converter = EntryConverter {
         graph: &graph,
@@ -239,7 +239,7 @@ fn prepare_with_ids(
             *issue_counts.entry(IssueKind::InvalidContent).or_default() += 1;
             0
         });
-        entries.push(PreparedPiEntry {
+        entries.push(PreparedLegacyEntry {
             source_id: entry.id.clone(),
             source_parent_id: entry.parent_id.clone(),
             source_line: entry.source_line,
@@ -266,10 +266,10 @@ fn prepare_with_ids(
         .and_then(|timestamp| {
             u64::try_from(timestamp.unix_timestamp_nanos().div_euclid(1_000_000)).ok()
         });
-    Ok(PreparedPiImport {
+    Ok(PreparedLegacyImport {
         source_identity: identity.clone(),
         format_version: session.provenance().format_version,
-        converter_version: PI_CONVERTER_VERSION,
+        converter_version: LEGACY_CONVERTER_VERSION,
         source,
         original_session_id: original_session_id.into(),
         name: metadata.session_name,
@@ -287,7 +287,7 @@ fn prepare_with_ids(
 fn incremental_ids(
     graph: &Graph<'_>,
     records: &[(String, usize)],
-    previous: &[PiImportEntryMapping],
+    previous: &[LegacyImportEntryMapping],
 ) -> Vec<NodeId> {
     let entries = graph.session.entries();
     if previous.is_empty() {
@@ -301,9 +301,9 @@ fn incremental_ids(
     let mut dependents = vec![Vec::new(); entries.len()];
     for (index, entry) in entries.iter().enumerate() {
         let reference_field = match entry.kind {
-            PiEntryKind::Label | PiEntryKind::ContextEdit => Some("targetId"),
-            PiEntryKind::BranchSummary => Some("fromId"),
-            PiEntryKind::Compaction => Some("firstKeptEntryId"),
+            LegacyEntryKind::Label | LegacyEntryKind::ContextEdit => Some("targetId"),
+            LegacyEntryKind::BranchSummary => Some("fromId"),
+            LegacyEntryKind::Compaction => Some("firstKeptEntryId"),
             _ => None,
         };
         let reference = reference_field.and_then(|field| string(&entry.raw, field));
@@ -348,9 +348,9 @@ fn incremental_ids(
 /// recognizes a pending group, but historical calls may never be dispatched.
 fn validate_branches(
     graph: &Graph<'_>,
-    entries: &[PreparedPiEntry],
+    entries: &[PreparedLegacyEntry],
     path_bytes: &[usize],
-    options: PiConversionOptions,
+    options: LegacyConversionOptions,
     issues: &mut BTreeMap<IssueKind, usize>,
 ) -> bool {
     let mut remaining_nodes = options.max_validation_nodes;
@@ -390,9 +390,9 @@ fn validate_branches(
                 // Pi enumerates numeric section names before its other keys.
                 // Compare the collapsed prompt and tool declarations instead of
                 // accepting a changed prompt as equivalent.
-                let matches_pi = graph
+                let matches_source = graph
                     .session
-                    .project(PiLeaf::Entry(&graph.session.entries()[head].id))
+                    .project(LegacyLeaf::Entry(&graph.session.entries()[head].id))
                     .is_ok_and(|expected| {
                         for issue in expected
                             .issues
@@ -407,7 +407,7 @@ fn validate_branches(
                                 &projection.system.tools,
                             )
                     });
-                if !matches_pi {
+                if !matches_source {
                     *issues
                         .entry(IssueKind::UnsupportedImportedNode)
                         .or_default() += 1;
@@ -447,31 +447,31 @@ impl EntryConverter<'_> {
         let raw = &entry.raw;
         let metadata = |metadata| Ok(NodePayload::ImportedMetadata(metadata));
         match entry.kind {
-            PiEntryKind::Message => self.message(&raw["message"]),
-            PiEntryKind::CustomMessage => self.custom(raw),
-            PiEntryKind::ModelChange => metadata(ImportedMetadata::Model {
+            LegacyEntryKind::Message => self.message(&raw["message"]),
+            LegacyEntryKind::CustomMessage => self.custom(raw),
+            LegacyEntryKind::ModelChange => metadata(ImportedMetadata::Model {
                 provider: required(raw, "provider")?.into(),
                 model: required(raw, "modelId")?.into(),
             }),
-            PiEntryKind::ThinkingLevelChange => metadata(ImportedMetadata::Reasoning {
+            LegacyEntryKind::ThinkingLevelChange => metadata(ImportedMetadata::Reasoning {
                 level: required(raw, "thinkingLevel")?.into(),
             }),
-            PiEntryKind::SessionInfo => metadata(ImportedMetadata::Name {
+            LegacyEntryKind::SessionInfo => metadata(ImportedMetadata::Name {
                 name: optional(raw, "name")?.map(str::to_owned),
             }),
-            PiEntryKind::Custom => metadata(ImportedMetadata::Custom {
+            LegacyEntryKind::Custom => metadata(ImportedMetadata::Custom {
                 kind: required(raw, "customType")?.into(),
             }),
-            PiEntryKind::Label => metadata(ImportedMetadata::Label {
+            LegacyEntryKind::Label => metadata(ImportedMetadata::Label {
                 target: self.ids[self.graph.resolve(required(raw, "targetId")?)?],
                 label: optional(raw, "label")?
                     .filter(|label| !label.is_empty())
                     .map(str::to_owned),
             }),
-            PiEntryKind::Usage => metadata(ImportedMetadata::Usage(
+            LegacyEntryKind::Usage => metadata(ImportedMetadata::Usage(
                 token_usage(&raw["usage"])?.ok_or(ContentError::Invalid("missing Pi usage"))?,
             )),
-            PiEntryKind::BranchSummary => {
+            LegacyEntryKind::BranchSummary => {
                 let summary =
                     string(raw, "summary").ok_or(ContentError::Invalid("missing summary"))?;
                 if summary.is_empty() {
@@ -483,7 +483,7 @@ impl EntryConverter<'_> {
                     })
                 }
             }
-            PiEntryKind::Compaction => {
+            LegacyEntryKind::Compaction => {
                 let kept = self.graph.resolve(required(raw, "firstKeptEntryId")?)?;
                 if kept != index && !self.graph.is_ancestor(kept, index) {
                     return Err(ContentError::Invalid(
@@ -503,7 +503,7 @@ impl EntryConverter<'_> {
                     controller_notes: None,
                 })
             }
-            PiEntryKind::ContextEdit => {
+            LegacyEntryKind::ContextEdit => {
                 let target = self.graph.resolve(required(raw, "targetId")?)?;
                 if !self.graph.is_ancestor(target, index) {
                     return Err(ContentError::Invalid(
@@ -511,7 +511,7 @@ impl EntryConverter<'_> {
                     ));
                 }
                 let entry = &self.graph.session.entries()[target];
-                let role = if entry.kind == PiEntryKind::CustomMessage {
+                let role = if entry.kind == LegacyEntryKind::CustomMessage {
                     Role::User
                 } else {
                     match string(&entry.raw["message"], "role") {
@@ -541,7 +541,7 @@ impl EntryConverter<'_> {
                     replacement,
                 })
             }
-            PiEntryKind::Unknown(_) => Err(ContentError::Invalid("unsupported Pi entry")),
+            LegacyEntryKind::Unknown(_) => Err(ContentError::Invalid("unsupported Pi entry")),
         }
     }
 

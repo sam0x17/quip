@@ -16,7 +16,7 @@ use quip_models::{
 use quip_runtime::{
     RuntimePaths,
     migration::{
-        ChatImportSelection, InventoryLimits, QwenPiPreferences, QwenPiSource, ReviewedChatBatch,
+        ChatImportSelection, InventoryLimits, LegacyPreferences, LegacySource, ReviewedChatBatch,
         SettingsImportReview,
     },
     service::{ChatImportReport, Linger, ServiceManager, ServiceSpec, SystemCommandRunner},
@@ -58,20 +58,20 @@ pub(crate) struct SetupArgs {
     model: Option<String>,
     /// Review qwen-pi settings and apply compatible preferences during setup.
     #[arg(long)]
-    import_qwen_pi: bool,
+    import_previous_setup: bool,
     /// Hand control of the legacy oMLX port to Quip after verifying the old service is idle.
-    #[arg(long, requires = "import_qwen_pi")]
+    #[arg(long, requires = "import_previous_setup")]
     cutover: bool,
     /// Select a reviewed legacy chat. Repeat to import multiple chats after setup.
     #[arg(
         long = "import-chat",
         value_name = "PATH=SHA256[:EXPECTED_REVISION]",
-        requires = "import_qwen_pi",
+        requires = "import_previous_setup",
         value_parser = OsStringValueParser::new().try_map(parse_chat_argument)
     )]
     import_chats: Vec<ChatImportArgument>,
     /// Print the import review and exit without installing or saving anything.
-    #[arg(long, requires = "import_qwen_pi")]
+    #[arg(long, requires = "import_previous_setup")]
     review_import: bool,
     #[command(flatten)]
     source: SourceArgs,
@@ -139,7 +139,7 @@ struct SetupReview<'a> {
 }
 
 struct ReviewedImport {
-    preferences: QwenPiPreferences,
+    preferences: LegacyPreferences,
     chats: Option<ReviewedChatBatch>,
     cutover: bool,
 }
@@ -174,7 +174,7 @@ pub(crate) async fn run(paths: RuntimePaths, args: SetupArgs) -> Result<()> {
         return finish_chat_import(&report);
     }
     let source = args.source.resolve()?;
-    let (paths, imported) = if args.import_qwen_pi {
+    let (paths, imported) = if args.import_previous_setup {
         let imported = {
             let source = source.clone();
             let chats = args.import_chats.clone();
@@ -220,7 +220,7 @@ pub(crate) async fn run(paths: RuntimePaths, args: SetupArgs) -> Result<()> {
 }
 
 fn review_import(
-    source: &QwenPiSource,
+    source: &LegacySource,
     selected_chats: &[ChatImportArgument],
     cutover: bool,
 ) -> std::result::Result<ReviewedImport, Box<dyn std::error::Error + Send + Sync>> {
@@ -271,7 +271,7 @@ pub(crate) fn user_service(paths: RuntimePaths, executable: PathBuf) -> Result<S
 async fn run_setup(
     paths: RuntimePaths,
     requested_model: Option<String>,
-    source: &QwenPiSource,
+    source: &LegacySource,
     import: Option<ReviewedImport>,
     token: &DownloadCancellation,
 ) -> Result<()> {
@@ -305,7 +305,7 @@ async fn run_setup(
         &settings,
         requested_model
             .as_deref()
-            .or_else(|| imported.and_then(QwenPiPreferences::model)),
+            .or_else(|| imported.and_then(LegacyPreferences::model)),
     )?;
     validate_instances(&settings.execution, imported)?;
     let _model = busy_lock(store.lock_model_download(model.id))?;
@@ -403,10 +403,10 @@ fn selected_model(settings: &Settings, requested: Option<&str>) -> Result<&'stat
 
 fn validate_instances(
     execution: &ExecutionSettings,
-    imported: Option<&QwenPiPreferences>,
+    imported: Option<&LegacyPreferences>,
 ) -> Result<()> {
     let instances = imported
-        .and_then(QwenPiPreferences::instances)
+        .and_then(LegacyPreferences::instances)
         .or(match execution {
             ExecutionSettings::ManagedOmlx(active) => Some(active.instances),
             _ => None,
@@ -428,7 +428,7 @@ fn configure_engine(
     execution: ExecutionSettings,
     environment: &PlatformEnvironment,
     model: &str,
-    imported: Option<&QwenPiPreferences>,
+    imported: Option<&LegacyPreferences>,
 ) -> ExecutionSettings {
     use quip_runtime::settings::ManagedOmlxSettings;
     let mut managed = ManagedOmlxSettings::new(environment.python().into());
@@ -458,12 +458,12 @@ fn configure_engine(
     execution: ExecutionSettings,
     _: &PlatformEnvironment,
     model: &str,
-    imported: Option<&QwenPiPreferences>,
+    imported: Option<&LegacyPreferences>,
 ) -> ExecutionSettings {
     linux_settings(
         execution,
         model,
-        imported.and_then(QwenPiPreferences::idle_timeout_seconds),
+        imported.and_then(LegacyPreferences::idle_timeout_seconds),
     )
 }
 
@@ -527,8 +527,8 @@ async fn prepare_model(
     config: &Path,
     model: &CatalogEntry,
     protected_model: Option<&Path>,
-    source: &QwenPiSource,
-    imported: Option<&QwenPiPreferences>,
+    source: &LegacySource,
+    imported: Option<&LegacyPreferences>,
     token: &DownloadCancellation,
 ) -> Result<Option<PathBuf>> {
     let destination = settings.model_storage.destination(config, model.id)?;

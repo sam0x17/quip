@@ -14,7 +14,7 @@
 //! ambiguity names the candidates without Pi's sentence about which providers
 //! are authenticated. An empty catalog points to `quip setup`.
 
-use quip_types::{ChatModel, PiThinkingLevel, fuzzy::is_js_whitespace};
+use quip_types::{ChatModel, ThinkingLevel, fuzzy::is_js_whitespace};
 use std::cmp::Ordering;
 
 /// How a trailing `:<suffix>` is read when the whole text is not a model.
@@ -51,7 +51,7 @@ pub enum Status<'m> {
 pub struct Resolution<'m> {
     pub status: Status<'m>,
     /// The level from a valid `:<level>` suffix.
-    pub thinking: Option<PiThinkingLevel>,
+    pub thinking: Option<ThinkingLevel>,
     /// Set when a lenient suffix was not a level.
     pub warning: Option<String>,
 }
@@ -72,7 +72,7 @@ pub struct CliModel<'m> {
     pub model: &'m ChatModel,
     /// The level from a `--model <pattern>:<level>` suffix, which an explicit
     /// `--thinking` overrides.
-    pub thinking: Option<PiThinkingLevel>,
+    pub thinking: Option<ThinkingLevel>,
     pub warning: Option<String>,
 }
 
@@ -213,9 +213,9 @@ fn resolve_text<'m>(text: &str, request: Reference<'_>, pool: &[&'m ChatModel]) 
     }
 }
 
-fn split_thinking_suffix(text: &str) -> Option<(&str, PiThinkingLevel)> {
+fn split_thinking_suffix(text: &str) -> Option<(&str, ThinkingLevel)> {
     let colon = text.rfind(':')?;
-    let level = PiThinkingLevel::parse(&text[colon + 1..])?;
+    let level = ThinkingLevel::parse(&text[colon + 1..])?;
     Some((&text[..colon], level))
 }
 

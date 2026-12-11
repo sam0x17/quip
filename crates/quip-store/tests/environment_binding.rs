@@ -1,7 +1,7 @@
 use quip_store::{
     AgentActor, AgentPolicy, AgentWorktree, BlobStore, CommandDisposition, DirectoryRewrite,
-    DirectoryUse, EnvironmentReferences, GOAL_STATE_MEDIA_TYPE, PiImportRequest, PreparedImport,
-    Store, StoreError, sessions_under, worktrees_under,
+    DirectoryUse, EnvironmentReferences, GOAL_STATE_MEDIA_TYPE, LegacyImportRequest,
+    PreparedImport, Store, StoreError, sessions_under, worktrees_under,
 };
 use quip_types::*;
 use std::{
@@ -412,8 +412,8 @@ fn stale_revisions_and_deleted_chats_are_refused() {
 fn an_imported_chat_that_was_never_bound_takes_its_first_binding_as_imported() {
     let mut store = Store::in_memory().unwrap();
     let imported = store
-        .import_pi(
-            &PiImportRequest {
+        .import_legacy(
+            &LegacyImportRequest {
                 command_id: CommandId::new(),
                 expected_revision: None,
                 cwd_override: None,
@@ -494,8 +494,8 @@ fn an_imported_chat_that_was_never_bound_takes_its_first_binding_as_imported() {
 /// An imported chat with no transcript, not yet bound to a snapshot.
 fn import_unbound(store: &mut Store, label: &str, now: TimestampMs) -> Session {
     let imported = store
-        .import_pi(
-            &PiImportRequest {
+        .import_legacy(
+            &LegacyImportRequest {
                 command_id: CommandId::new(),
                 expected_revision: None,
                 cwd_override: None,
@@ -1035,8 +1035,8 @@ fn an_imported_chat_that_was_never_bound_forks_only_with_a_snapshot() {
     let mut store = Store::in_memory().unwrap();
     let node = NodeId::new();
     let imported = store
-        .import_pi(
-            &PiImportRequest {
+        .import_legacy(
+            &LegacyImportRequest {
                 command_id: CommandId::new(),
                 expected_revision: None,
                 cwd_override: None,
@@ -1167,8 +1167,8 @@ fn every_chat_that_names_a_snapshot_counts_as_a_reference() {
     // An imported chat that was never bound names no snapshot.
     fixture
         .store
-        .import_pi(
-            &PiImportRequest {
+        .import_legacy(
+            &LegacyImportRequest {
                 command_id: CommandId::new(),
                 expected_revision: None,
                 cwd_override: None,

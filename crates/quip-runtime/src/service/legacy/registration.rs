@@ -72,7 +72,7 @@ struct Environment {
     #[serde(rename = "PATH")]
     path: String,
     #[serde(rename = "QWEN_PI_HOME")]
-    qwen_pi_home: Option<PathBuf>,
+    legacy_home: Option<PathBuf>,
     #[serde(rename = "PYTHONUNBUFFERED")]
     python_unbuffered: String,
     #[serde(rename = "HF_HUB_OFFLINE")]
@@ -200,7 +200,7 @@ fn inspect_paths(
 
     let environment = &agent.environment_variables;
     let runtime_path = program_runtime.display();
-    let expected_path = if let Some(home) = &environment.qwen_pi_home {
+    let expected_path = if let Some(home) = &environment.legacy_home {
         if canonical_directory(home)? != runtime {
             return Err(ownership("uses an environment from a different runtime"));
         }

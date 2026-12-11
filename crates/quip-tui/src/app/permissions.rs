@@ -1,7 +1,7 @@
 //! `/permissions`: a Quip command that sets the agent permissions in the
 //! global settings at once. With no argument it opens a selector laid out as
 //! Pi 1.8.0's thinking selector (`/thinking`), whose rows it follows.
-//! See ../../PI-LICENSE for the upstream MIT notice.
+//! See ../../UPSTREAM-LICENSE for the upstream MIT notice.
 //!
 //! Pi has no permission UI, so nothing here appears unless the user asks
 //! for it or the permissions are restricted.

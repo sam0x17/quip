@@ -45,10 +45,10 @@ pub struct SystemPromptFiles {
 }
 
 impl SystemPromptFiles {
-    /// `pi_agent_dir` must already be resolved against `cwd`. Discovery reads
+    /// `compat_agent_dir` must already be resolved against `cwd`. Discovery reads
     /// only these fixed paths and never walks a directory.
-    pub fn discover(cwd: &Path, config: &Path, pi_agent_dir: Option<&Path>) -> Self {
-        let globals: Vec<&Path> = std::iter::once(config).chain(pi_agent_dir).collect();
+    pub fn discover(cwd: &Path, config: &Path, compat_agent_dir: Option<&Path>) -> Self {
+        let globals: Vec<&Path> = std::iter::once(config).chain(compat_agent_dir).collect();
         // With the home directory as cwd, `<cwd>/.quip` is the config
         // directory. Its files are global and are not read twice.
         let projects: Vec<PathBuf> = [cwd.join(".quip"), cwd.join(".pi")]

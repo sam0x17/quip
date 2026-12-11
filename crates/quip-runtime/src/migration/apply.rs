@@ -1,14 +1,14 @@
 use super::{
-    CapturedSession, InventoryError, QwenPiSource, SourceDigest, changed_source,
+    CapturedSession, InventoryError, LegacySource, SourceDigest, changed_source,
     import_destination, parse_capture,
 };
 use crate::{EnvironmentStore, RuntimeError, RuntimePaths, StateGuard, now_ms};
-use quip_agent::context::pi::{
-    PI_CONVERTER_VERSION, PiConversionError, PiConversionOptions, PiImportLimits, PiSession,
-    PreparedPiImport, prepare_incremental_pi_import,
+use quip_agent::context::legacy::{
+    LEGACY_CONVERTER_VERSION, LegacyConversionError, LegacyConversionOptions, LegacyImportLimits,
+    LegacySession, PreparedLegacyImport, prepare_incremental_legacy_import,
 };
 use quip_store::{
-    BlobStore, PiImportBranch, PiImportOutcome, PiImportRequest, PreparedImport,
+    BlobStore, LegacyImportBranch, LegacyImportOutcome, LegacyImportRequest, PreparedImport,
     PreparedImportEntry, Store, StoreError,
 };
 use quip_types::{CommandId, Revision, Session, SessionId};
@@ -40,7 +40,7 @@ pub enum SessionImportError {
     #[error(transparent)]
     Store(#[from] StoreError),
     #[error(transparent)]
-    Conversion(#[from] PiConversionError),
+    Conversion(#[from] LegacyConversionError),
     #[error(transparent)]
     Io(#[from] io::Error),
     #[error("could not serialize Pi compatibility findings: {0}")]
@@ -60,17 +60,17 @@ pub enum SessionImportError {
     #[error("pending chat import has an invalid source, path, or position")]
     InvalidChatBatch,
     #[error("the file is not a valid Pi v3 session{}", line.map_or(String::new(), |line| format!(" (line {line})")))]
-    InvalidPiFile { line: Option<usize> },
+    InvalidLegacyFile { line: Option<usize> },
 }
 
-impl QwenPiSource {
+impl LegacySource {
     /// Import one explicitly reviewed snapshot while the destination daemon is
     /// stopped. No command or embedded path in the source is executed.
     pub fn import_session(
         &self,
         paths: &RuntimePaths,
         request: &ImportSessionRequest<'_>,
-    ) -> Result<PiImportOutcome, SessionImportError> {
+    ) -> Result<LegacyImportOutcome, SessionImportError> {
         check_digest(request.sha256)?;
         let cwd_override = request.cwd_override.map(working_directory).transpose()?;
         let (runtime, capture) = self.capture_import(request.path, request.sha256)?;
@@ -83,7 +83,7 @@ impl QwenPiSource {
             &mut store,
             &blobs,
             &capture.session,
-            &PiImportRequest {
+            &LegacyImportRequest {
                 command_id: request.command_id,
                 expected_revision: request.expected_revision,
                 cwd_override,
@@ -96,7 +96,7 @@ impl QwenPiSource {
         path: &Path,
         expected_sha256: &str,
     ) -> Result<(PathBuf, CapturedSession), SessionImportError> {
-        let limits = PiImportLimits::default();
+        let limits = LegacyImportLimits::default();
         let (runtime, bytes) = self.snapshot_session(path, limits)?;
         let digest = SourceDigest::of(&bytes);
         if digest.sha256 != expected_sha256 {
@@ -127,19 +127,23 @@ pub(super) fn check_digest(digest: &str) -> Result<(), SessionImportError> {
 pub(super) fn import_captured(
     store: &mut Store,
     blobs: &BlobStore,
-    session: &PiSession,
-    request: &PiImportRequest,
-) -> Result<PiImportOutcome, SessionImportError> {
+    session: &LegacySession,
+    request: &LegacyImportRequest,
+) -> Result<LegacyImportOutcome, SessionImportError> {
     let identity = &session.provenance().source_identity;
-    let mappings = match store.latest_pi_import(identity)? {
-        Some(prior) if prior.converter_version == PI_CONVERTER_VERSION => {
-            store.pi_import_entry_mappings(identity, prior.revision)?
+    let mappings = match store.latest_legacy_import(identity)? {
+        Some(prior) if prior.converter_version == LEGACY_CONVERTER_VERSION => {
+            store.legacy_import_entry_mappings(identity, prior.revision)?
         }
         _ => Vec::new(),
     };
-    let prepared =
-        prepare_incremental_pi_import(session, blobs, &mappings, PiConversionOptions::default())?;
-    Ok(store.import_pi(request, prepared_records(prepared)?, now_ms())?)
+    let prepared = prepare_incremental_legacy_import(
+        session,
+        blobs,
+        &mappings,
+        LegacyConversionOptions::default(),
+    )?;
+    Ok(store.import_legacy(request, prepared_records(prepared)?, now_ms())?)
 }
 
 /// Reconvert a read-only import using the verified original in Quip's blob
@@ -147,17 +151,17 @@ pub(super) fn import_captured(
 pub fn reconvert_imported_session(
     paths: &RuntimePaths,
     id: SessionId,
-) -> Result<PiImportOutcome, SessionImportError> {
+) -> Result<LegacyImportOutcome, SessionImportError> {
     let guard = StateGuard::acquire(paths)?;
     let mut store = open_existing(&guard)?;
-    let prior = store.session_pi_import(id)?;
-    if !prior.read_only || prior.converter_version >= PI_CONVERTER_VERSION {
-        return Ok(PiImportOutcome {
+    let prior = store.session_legacy_import(id)?;
+    if !prior.read_only || prior.converter_version >= LEGACY_CONVERTER_VERSION {
+        return Ok(LegacyImportOutcome {
             revision: prior,
             applied: false,
         });
     }
-    let limits = PiImportLimits::default();
+    let limits = LegacyImportLimits::default();
     if prior.source.byte_length > limits.max_source_bytes as u64 {
         return Err(SessionImportError::InvalidSavedSource);
     }
@@ -167,12 +171,16 @@ pub fn reconvert_imported_session(
         .open_reader(&prior.source)?
         .take(prior.source.byte_length + 1)
         .read_to_string(&mut text)?;
-    let session = PiSession::parse_with_limits(&prior.source_identity, &text, limits)
+    let session = LegacySession::parse_with_limits(&prior.source_identity, &text, limits)
         .map_err(|_| SessionImportError::InvalidSavedSource)?;
-    let prepared =
-        prepare_incremental_pi_import(&session, &blobs, &[], PiConversionOptions::default())?;
-    Ok(store.reconvert_pi(
-        &PiImportRequest {
+    let prepared = prepare_incremental_legacy_import(
+        &session,
+        &blobs,
+        &[],
+        LegacyConversionOptions::default(),
+    )?;
+    Ok(store.reconvert_legacy(
+        &LegacyImportRequest {
             command_id: CommandId::new(),
             expected_revision: Some(prior.revision),
             cwd_override: None,
@@ -207,7 +215,7 @@ pub fn list_imported_branches(
     revision: Revision,
     after: Option<u64>,
     limit: u32,
-) -> Result<Vec<PiImportBranch>, SessionImportError> {
+) -> Result<Vec<LegacyImportBranch>, SessionImportError> {
     let guard = StateGuard::acquire(paths)?;
     Ok(open_existing(&guard)?.pi_import_branches(source_identity, revision, after, limit)?)
 }
@@ -220,7 +228,7 @@ pub fn write_imported_jsonl(
     output: &mut impl io::Write,
 ) -> Result<(), SessionImportError> {
     let guard = StateGuard::acquire(paths)?;
-    let imported = open_existing(&guard)?.get_pi_import(source_identity, revision)?;
+    let imported = open_existing(&guard)?.get_legacy_import(source_identity, revision)?;
     let blobs = BlobStore::open(guard.paths.state.join("blobs"))?;
     let mut reader = blobs.open_reader(&imported.source)?;
     io::copy(&mut reader, output)?;
@@ -233,21 +241,21 @@ pub fn write_imported_jsonl(
 /// file becomes another chat. `quip migration` remains the way to follow one
 /// qwen-pi session across revisions. Original bytes and attachments are stored
 /// in `blobs`; nothing in the file is executed.
-pub(crate) fn prepare_pi_file(
+pub(crate) fn prepare_legacy_file(
     bytes: &[u8],
     sha256: &str,
     blobs: &BlobStore,
 ) -> Result<PreparedImport, SessionImportError> {
     check_digest(sha256)?;
-    let limits = PiImportLimits::default();
+    let limits = LegacyImportLimits::default();
     if bytes.len() > limits.max_source_bytes {
-        return Err(SessionImportError::InvalidPiFile { line: None });
+        return Err(SessionImportError::InvalidLegacyFile { line: None });
     }
-    let text =
-        std::str::from_utf8(bytes).map_err(|_| SessionImportError::InvalidPiFile { line: None })?;
+    let text = std::str::from_utf8(bytes)
+        .map_err(|_| SessionImportError::InvalidLegacyFile { line: None })?;
     // Parser errors can quote source text. Report only the location.
-    let session = PiSession::parse_with_limits("pi-file", text, limits).map_err(|error| {
-        SessionImportError::InvalidPiFile {
+    let session = LegacySession::parse_with_limits("pi-file", text, limits).map_err(|error| {
+        SessionImportError::InvalidLegacyFile {
             line: match error {
                 quip_agent::context::ProjectionError::InvalidImport { line, .. } => Some(line),
                 _ => None,
@@ -255,8 +263,12 @@ pub(crate) fn prepare_pi_file(
         }
     })?;
     let session = session.with_source_identity(format!("pi-file:{sha256}"));
-    let prepared =
-        prepare_incremental_pi_import(&session, blobs, &[], PiConversionOptions::default())?;
+    let prepared = prepare_incremental_legacy_import(
+        &session,
+        blobs,
+        &[],
+        LegacyConversionOptions::default(),
+    )?;
     Ok(prepared_records(prepared)?)
 }
 
@@ -266,7 +278,7 @@ pub(super) fn open_existing(guard: &StateGuard) -> Result<Store, SessionImportEr
     Ok(Store::open(path)?)
 }
 
-fn prepared_records(prepared: PreparedPiImport) -> Result<PreparedImport, serde_json::Error> {
+fn prepared_records(prepared: PreparedLegacyImport) -> Result<PreparedImport, serde_json::Error> {
     let read_only = prepared.read_only();
     let mut issue_counts = serde_json::from_value::<std::collections::BTreeMap<_, _>>(
         serde_json::to_value(prepared.issue_counts)?,
@@ -331,22 +343,22 @@ mod tests {
             "\n",
         );
         let identity = "synthetic-import";
-        let session = PiSession::parse(identity, source).unwrap();
+        let session = LegacySession::parse(identity, source).unwrap();
         let guard = StateGuard::acquire(&paths).unwrap();
         let blobs = BlobStore::open(guard.paths.state.join("blobs")).unwrap();
         let mut store = Store::open(guard.paths.database()).unwrap();
-        let first_command = PiImportRequest {
+        let first_command = LegacyImportRequest {
             command_id: CommandId::new(),
             expected_revision: None,
             cwd_override: None,
         };
         let records = || {
             prepared_records(
-                prepare_incremental_pi_import(
+                prepare_incremental_legacy_import(
                     &session,
                     &blobs,
                     &[],
-                    PiConversionOptions::default(),
+                    LegacyConversionOptions::default(),
                 )
                 .unwrap(),
             )
@@ -358,7 +370,10 @@ mod tests {
         older
             .issue_counts
             .insert("unsupported_imported_node".into(), 1);
-        let initial = store.import_pi(&first_command, older, 1).unwrap().revision;
+        let initial = store
+            .import_legacy(&first_command, older, 1)
+            .unwrap()
+            .revision;
         let alternate = store.pi_import_branches(identity, 1, None, 10).unwrap()[1].clone();
         let chat = store.get_session(initial.session_id).unwrap();
         store
@@ -388,14 +403,14 @@ mod tests {
         assert_eq!(repeat.revision, upgraded);
 
         let mut store = Store::open(paths.database()).unwrap();
-        assert_eq!(store.get_pi_import(identity, 1).unwrap(), initial);
+        assert_eq!(store.get_legacy_import(identity, 1).unwrap(), initial);
         let active = store.get_session(chat.id).unwrap().active_branch;
         let new_alternate = store.pi_import_branches(identity, 2, None, 10).unwrap()[1].clone();
         assert_eq!(active, new_alternate.branch_id);
         assert_ne!(active, alternate.branch_id);
         assert_eq!(
             store
-                .import_pi(&first_command, records(), 3)
+                .import_legacy(&first_command, records(), 3)
                 .unwrap()
                 .revision,
             initial

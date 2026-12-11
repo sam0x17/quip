@@ -33,7 +33,7 @@ pub struct RetryPolicy {
 
 impl RetryPolicy {
     /// The qwen-pi baseline: two retries, after 2 s and 4 s.
-    pub const QWEN_PI: Self = Self {
+    pub const BASELINE: Self = Self {
         enabled: true,
         max_retries: 2,
         base_delay_ms: 2_000,
@@ -44,7 +44,7 @@ impl RetryPolicy {
     pub const DISABLED: Self = Self {
         enabled: false,
         max_retries: 0,
-        ..Self::QWEN_PI
+        ..Self::BASELINE
     };
 
     /// Retries this policy allows for one request (Pi's `maxAttempts`).
@@ -322,7 +322,7 @@ mod tests {
     fn delays_double_up_to_the_cap_and_honor_retry_after() {
         let policy = RetryPolicy {
             max_retries: 5,
-            ..RetryPolicy::QWEN_PI
+            ..RetryPolicy::BASELINE
         };
         let delays = (1..=5)
             .map(|attempt| policy.delay_ms(attempt, None))
@@ -345,7 +345,7 @@ mod tests {
     fn decisions_follow_the_sampled_ceiling() {
         let first = RequestRetry::default();
         assert_eq!(
-            decide(RetryPolicy::QWEN_PI, &first, &transient(None)),
+            decide(RetryPolicy::BASELINE, &first, &transient(None)),
             Decision::Retry {
                 attempt: 1,
                 max_attempts: 2,
@@ -357,7 +357,7 @@ mod tests {
             ..RequestRetry::default()
         };
         assert_eq!(
-            decide(RetryPolicy::QWEN_PI, &second, &transient(Some(5_000))),
+            decide(RetryPolicy::BASELINE, &second, &transient(Some(5_000))),
             Decision::Retry {
                 attempt: 2,
                 max_attempts: 2,
@@ -369,7 +369,7 @@ mod tests {
             ..RequestRetry::default()
         };
         assert_eq!(
-            decide(RetryPolicy::QWEN_PI, &at_ceiling, &transient(None)),
+            decide(RetryPolicy::BASELINE, &at_ceiling, &transient(None)),
             Decision::Final { max_attempts: 2 }
         );
         assert_eq!(
@@ -378,7 +378,7 @@ mod tests {
         );
         let switched_off = RetryPolicy {
             enabled: false,
-            ..RetryPolicy::QWEN_PI
+            ..RetryPolicy::BASELINE
         };
         assert_eq!(
             decide(switched_off, &first, &transient(None)),
@@ -386,7 +386,7 @@ mod tests {
         );
         let zero = RetryPolicy {
             max_retries: 0,
-            ..RetryPolicy::QWEN_PI
+            ..RetryPolicy::BASELINE
         };
         assert_eq!(
             decide(zero, &first, &transient(None)),
@@ -394,12 +394,12 @@ mod tests {
         );
         let lasting = ModelError::new(ErrorKind::Authentication, "unauthorized");
         assert_eq!(
-            decide(RetryPolicy::QWEN_PI, &first, &lasting),
+            decide(RetryPolicy::BASELINE, &first, &lasting),
             Decision::Final { max_attempts: 2 }
         );
         let excessive = RetryPolicy {
             max_retries: 50,
-            ..RetryPolicy::QWEN_PI
+            ..RetryPolicy::BASELINE
         };
         assert_eq!(excessive.ceiling(), MAX_MODEL_RETRIES);
         let exhausted = RequestRetry {

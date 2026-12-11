@@ -260,7 +260,7 @@ actions! {
 }
 
 /// The number of Pi's actions, which come first in [`Action::ALL`].
-pub(crate) const PI_ACTIONS: usize = 90;
+pub(crate) const UPSTREAM_ACTIONS: usize = 90;
 
 /// Pi's `KEYBINDING_NAME_MIGRATIONS`: names that Pi's keybinding files used before action IDs.
 /// A file may still use them; when it also names the action's ID, the ID wins.
@@ -366,8 +366,8 @@ impl Action {
     }
 
     /// Whether Pi has this action. Quip's own actions follow Pi's.
-    pub(crate) fn is_pi(self) -> bool {
-        self.index() < PI_ACTIONS
+    pub(crate) fn is_upstream(self) -> bool {
+        self.index() < UPSTREAM_ACTIONS
     }
 }
 
@@ -379,7 +379,7 @@ mod tests {
     #[test]
     fn ids_are_unique_and_found_by_id() {
         assert_eq!(Action::ALL.len(), INFO.len());
-        assert_eq!(Action::ALL.len(), PI_ACTIONS + 3);
+        assert_eq!(Action::ALL.len(), UPSTREAM_ACTIONS + 3);
         let mut seen = HashSet::new();
         for (index, action) in Action::ALL.iter().enumerate() {
             assert_eq!(action.index(), index);
@@ -388,14 +388,14 @@ mod tests {
         }
         assert_eq!(Action::from_id("cursorUp"), None);
         assert_eq!(Action::from_id("app.sesion.new"), None);
-        assert!(Action::TuiEditorCursorUp.is_pi());
-        assert!(Action::AppTreeFilterCycleBackward.is_pi());
+        assert!(Action::TuiEditorCursorUp.is_upstream());
+        assert!(Action::AppTreeFilterCycleBackward.is_upstream());
         for action in [
             Action::AppAgentsFocus,
             Action::AppItemsInspect,
             Action::AppAgentsApproval,
         ] {
-            assert!(!action.is_pi());
+            assert!(!action.is_upstream());
         }
     }
 

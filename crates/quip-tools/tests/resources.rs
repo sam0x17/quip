@@ -272,7 +272,7 @@ fn system_files_use_the_first_global_candidate_and_list_before_project_instructi
         f.project.join(".pi/APPEND_SYSTEM.md"),
         "pi project append loses",
     );
-    let pi_rules = put(f.pi.join("CLAUDE.md"), "pi rules");
+    let compat_rules = put(f.pi.join("CLAUDE.md"), "pi rules");
     let rules = put(f.project.join("AGENTS.md"), "project rules");
     let resources = f.load(&f.project, &[]);
     assert_eq!(resources.system_prompt(), Some("quip system"));
@@ -280,7 +280,7 @@ fn system_files_use_the_first_global_candidate_and_list_before_project_instructi
     // Pi's [Context] order: SYSTEM.md, the global addendum, then the project files.
     assert_eq!(
         listed(&resources),
-        [&system, &append, &project_append, &pi_rules, &rules].map(|path| text(path))
+        [&system, &append, &project_append, &compat_rules, &rules].map(|path| text(path))
     );
     let prompt = resources.instruction_prompt();
     assert!(

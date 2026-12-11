@@ -3363,7 +3363,7 @@ async fn the_launch_flags_apply_to_the_first_chat_before_it_is_shown_and_only_on
         worker.launch_setup = Some(PreparedSetup {
             models: chat_setup::ModelChoice {
                 model: Some("qwen4-standard".into()),
-                thinking: Some(PiThinkingLevel::Minimal),
+                thinking: Some(ThinkingLevel::Minimal),
             },
             name: None,
         });

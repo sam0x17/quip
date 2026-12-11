@@ -513,11 +513,12 @@ pub(super) fn replace_snapshot(
     let previous_cwd = chat.cwd.clone();
     // An imported chat that was never bound cannot have run, so its first
     // binding needs no idle check.
-    let source = if previous_environment.is_none() && pi_import::is_imported_session(c, chat.id)? {
-        EnvironmentSource::Imported
-    } else {
-        EnvironmentSource::Refreshed
-    };
+    let source =
+        if previous_environment.is_none() && legacy_import::is_imported_session(c, chat.id)? {
+            EnvironmentSource::Imported
+        } else {
+            EnvironmentSource::Refreshed
+        };
     let current = current_binding(&chat);
     let binding = SessionBinding {
         environment_revision: increment(current.environment_revision)?,

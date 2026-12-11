@@ -1,12 +1,12 @@
-use quip_store::{PiImportRequest, PreparedImport, PreparedImportEntry, Store, StoreError};
+use quip_store::{LegacyImportRequest, PreparedImport, PreparedImportEntry, Store, StoreError};
 use quip_types::*;
 use rusqlite::{Connection, OpenFlags};
 use std::collections::BTreeMap;
 
 const IDENTITY: &str = "qwen-pi:synthetic";
 
-fn request(expected_revision: Option<Revision>) -> PiImportRequest {
-    PiImportRequest {
+fn request(expected_revision: Option<Revision>) -> LegacyImportRequest {
+    LegacyImportRequest {
         command_id: CommandId::new(),
         expected_revision,
         cwd_override: None,
@@ -109,9 +109,9 @@ fn only_a_committed_first_import_advances_an_existing_v1_journal() {
     let mut store = Store::open(&path).unwrap();
     assert_eq!(version(&open_read_only(&path)), 1);
     assert!(backups().is_empty());
-    assert!(store.latest_pi_import(IDENTITY).unwrap().is_none());
+    assert!(store.latest_legacy_import(IDENTITY).unwrap().is_none());
     assert!(matches!(
-        store.get_pi_import(IDENTITY, 1),
+        store.get_legacy_import(IDENTITY, 1),
         Err(StoreError::NotFound { .. })
     ));
 
@@ -127,7 +127,7 @@ fn only_a_committed_first_import_advances_an_existing_v1_journal() {
     // This graph is valid, but publishing collides with an unrelated native
     // node after the schema step. The import and migration must both roll back.
     assert!(matches!(
-        store.import_pi(&attempt, input(native), 3),
+        store.import_legacy(&attempt, input(native), 3),
         Err(StoreError::Conflict(_))
     ));
     assert_eq!(version(&open_read_only(&path)), 1);
@@ -136,7 +136,9 @@ fn only_a_committed_first_import_advances_an_existing_v1_journal() {
     assert_eq!(before_retry.len(), 1);
     assert_eq!(version(&open_read_only(&before_retry[0])), 1);
 
-    let restored = store.import_pi(&attempt, input(NodeId::new()), 4).unwrap();
+    let restored = store
+        .import_legacy(&attempt, input(NodeId::new()), 4)
+        .unwrap();
     assert!(restored.applied);
     assert_eq!(version(&open_read_only(&path)), 2);
     assert_eq!(backups().len(), 2);
@@ -157,7 +159,7 @@ fn only_a_committed_first_import_advances_an_existing_v1_journal() {
         Some(receipt)
     );
     assert_eq!(
-        store.latest_pi_import(IDENTITY).unwrap(),
+        store.latest_legacy_import(IDENTITY).unwrap(),
         Some(restored.revision)
     );
     assert_eq!(backups().len(), 2);
@@ -184,7 +186,7 @@ fn import_preserves_tree_serialization_order_and_receipts_after_reopen() {
         )
     };
     let first_request = request(None);
-    let first = store.import_pi(&first_request, make(), 70).unwrap();
+    let first = store.import_legacy(&first_request, make(), 70).unwrap();
     let imported = first.revision;
     assert!(first.applied);
     assert_eq!(imported.first_event, 1);
@@ -211,7 +213,7 @@ fn import_preserves_tree_serialization_order_and_receipts_after_reopen() {
 
     drop(store);
     let mut store = Store::open(&path).unwrap();
-    let replay = store.import_pi(&first_request, make(), 90).unwrap();
+    let replay = store.import_legacy(&first_request, make(), 90).unwrap();
     assert!(!replay.applied);
     assert_eq!(replay.revision, imported);
 
@@ -220,7 +222,7 @@ fn import_preserves_tree_serialization_order_and_receipts_after_reopen() {
     let other_request = request(None);
     let fresh_id = NodeId::new();
     let duplicate = store
-        .import_pi(
+        .import_legacy(
             &other_request,
             prepared(
                 "aa",
@@ -233,11 +235,11 @@ fn import_preserves_tree_serialization_order_and_receipts_after_reopen() {
         .unwrap();
     assert!(!duplicate.applied);
     assert_eq!(duplicate.revision, imported);
-    let failed = store.import_pi(&other_request, prepared("cc", vec![], None, vec![]), 101);
+    let failed = store.import_legacy(&other_request, prepared("cc", vec![], None, vec![]), 101);
     assert!(matches!(failed, Err(StoreError::Conflict(_))));
     assert_eq!(store.last_event_sequence().unwrap(), imported.last_event);
 
-    let mappings = store.pi_import_entry_mappings(IDENTITY, 1).unwrap();
+    let mappings = store.legacy_import_entry_mappings(IDENTITY, 1).unwrap();
     assert_eq!(
         mappings
             .iter()
@@ -270,7 +272,7 @@ fn later_revision_preserves_native_branch_and_reuses_verified_ancestor() {
     let mut store = Store::in_memory().unwrap();
     let root = NodeId::new();
     let original = store
-        .import_pi(
+        .import_legacy(
             &request(None),
             prepared(
                 "aa",
@@ -311,11 +313,11 @@ fn later_revision_preserves_native_branch_and_reuses_verified_ancestor() {
         )
     };
     assert!(matches!(
-        store.import_pi(&request(None), make(), 89),
+        store.import_legacy(&request(None), make(), 89),
         Err(StoreError::Conflict(_))
     ));
     let second = store
-        .import_pi(&request(Some(1)), make(), 90)
+        .import_legacy(&request(Some(1)), make(), 90)
         .unwrap()
         .revision;
     assert_eq!(second.revision, 2);
@@ -355,13 +357,13 @@ fn later_revision_preserves_native_branch_and_reuses_verified_ancestor() {
     let events = store.read_events(original.last_event, 10).unwrap();
     assert!(events.iter().any(|event| matches!(
         event.event,
-        Event::PiImportPublished {
+        Event::LegacyImportPublished {
             created_nodes: 1,
             entry_count: 2,
             ..
         }
     )));
-    assert_eq!(store.latest_pi_import(IDENTITY).unwrap(), Some(second));
+    assert_eq!(store.latest_legacy_import(IDENTITY).unwrap(), Some(second));
 }
 
 #[test]
@@ -369,7 +371,7 @@ fn conflict_after_writing_a_node_rolls_back_entire_revision_and_receipt() {
     let mut store = Store::in_memory().unwrap();
     let root = NodeId::new();
     let original = store
-        .import_pi(
+        .import_legacy(
             &request(None),
             prepared(
                 "aa",
@@ -385,7 +387,7 @@ fn conflict_after_writing_a_node_rolls_back_entire_revision_and_receipt() {
     let next_request = request(Some(1));
     let mut changed = entry(root, "root", 2, None);
     changed.source_sha256 = "cd".repeat(32);
-    let failed = store.import_pi(
+    let failed = store.import_legacy(
         &next_request,
         prepared(
             "bb",
@@ -397,11 +399,14 @@ fn conflict_after_writing_a_node_rolls_back_entire_revision_and_receipt() {
     );
     assert!(matches!(failed, Err(StoreError::Conflict(_))));
     assert_eq!(store.last_event_sequence().unwrap(), original.last_event);
-    assert_eq!(store.latest_pi_import(IDENTITY).unwrap(), Some(original));
+    assert_eq!(
+        store.latest_legacy_import(IDENTITY).unwrap(),
+        Some(original)
+    );
 
     // The same ID and the earlier staged node can be used on retry.
     let retried = store
-        .import_pi(
+        .import_legacy(
             &next_request,
             prepared(
                 "bb",
@@ -420,7 +425,7 @@ fn conflict_after_writing_a_node_rolls_back_entire_revision_and_receipt() {
 fn imported_run_needs_environment_and_can_resume_after_an_unrelated_read_only_revision() {
     let mut store = Store::in_memory().unwrap();
     let first = store
-        .import_pi(&request(None), prepared("aa", vec![], None, vec![]), 70)
+        .import_legacy(&request(None), prepared("aa", vec![], None, vec![]), 70)
         .unwrap()
         .revision;
     let run_id = RunId::new();
@@ -457,7 +462,7 @@ fn imported_run_needs_environment_and_can_resume_after_an_unrelated_read_only_re
         supersede: None,
     });
     store.execute(&begin, 74).unwrap();
-    let blocked = store.import_pi(&request(Some(1)), prepared("bb", vec![], None, vec![]), 75);
+    let blocked = store.import_legacy(&request(Some(1)), prepared("bb", vec![], None, vec![]), 75);
     assert!(matches!(blocked, Err(StoreError::Busy(_))));
     let run = store.get_run(run_id).unwrap();
     store
@@ -481,7 +486,7 @@ fn imported_run_needs_environment_and_can_resume_after_an_unrelated_read_only_re
     unsupported.read_only = true;
     unsupported.issue_counts.insert("unknown_entry".into(), 1);
     let imported = store
-        .import_pi(&request(Some(1)), unsupported, 80)
+        .import_legacy(&request(Some(1)), unsupported, 80)
         .unwrap()
         .revision;
     assert!(imported.read_only);
@@ -506,7 +511,7 @@ fn incompatible_revision_and_forks_from_unvetted_nodes_are_read_only() {
     let mut store = Store::in_memory().unwrap();
     let shared = NodeId::new();
     let first = store
-        .import_pi(
+        .import_legacy(
             &request(None),
             prepared(
                 "aa",
@@ -541,7 +546,7 @@ fn incompatible_revision_and_forks_from_unvetted_nodes_are_read_only() {
         .issue_counts
         .insert("invalid_reference".into(), 1);
     let second = store
-        .import_pi(&request(Some(1)), unsupported, 72)
+        .import_legacy(&request(Some(1)), unsupported, 72)
         .unwrap()
         .revision;
     assert_eq!(second.reopened_head, Some(shared));
@@ -649,7 +654,7 @@ fn import_refuses_cross_branch_edits_and_forged_executable_opaque_history() {
         vec![target, other],
     );
     assert!(matches!(
-        store.import_pi(&request, cross_branch, 75),
+        store.import_legacy(&request, cross_branch, 75),
         Err(StoreError::Invalid(_))
     ));
 
@@ -660,10 +665,10 @@ fn import_refuses_cross_branch_edits_and_forged_executable_opaque_history() {
     };
     let claimed_compatible = prepared("aa", vec![opaque], Some(other), vec![other]);
     assert!(matches!(
-        store.import_pi(&request, claimed_compatible, 76),
+        store.import_legacy(&request, claimed_compatible, 76),
         Err(StoreError::Invalid(_))
     ));
-    assert!(store.latest_pi_import(IDENTITY).unwrap().is_none());
+    assert!(store.latest_legacy_import(IDENTITY).unwrap().is_none());
     assert_eq!(store.last_event_sequence().unwrap(), 0);
     assert!(store.list_sessions(10).unwrap().is_empty());
 }
@@ -671,21 +676,21 @@ fn import_refuses_cross_branch_edits_and_forged_executable_opaque_history() {
 #[test]
 fn duplicate_source_cannot_silently_discard_a_new_cwd_override() {
     let mut store = Store::in_memory().unwrap();
-    let first_request = PiImportRequest {
+    let first_request = LegacyImportRequest {
         cwd_override: Some("/tmp/original-project".into()),
         ..request(None)
     };
     let make = || prepared("aa", vec![], None, vec![]);
     let first = store
-        .import_pi(&first_request, make(), 70)
+        .import_legacy(&first_request, make(), 70)
         .unwrap()
         .revision;
-    let overwrite = PiImportRequest {
+    let overwrite = LegacyImportRequest {
         cwd_override: Some("/tmp/different-project".into()),
         ..request(None)
     };
     assert!(matches!(
-        store.import_pi(&overwrite, make(), 71),
+        store.import_legacy(&overwrite, make(), 71),
         Err(StoreError::Conflict(message)) if message.contains("environment binding")
     ));
     assert_eq!(
@@ -694,17 +699,17 @@ fn duplicate_source_cannot_silently_discard_a_new_cwd_override() {
     );
     assert_eq!(
         store
-            .import_pi(&request(None), make(), 72)
+            .import_legacy(&request(None), make(), 72)
             .unwrap()
             .revision,
         first
     );
-    let update = PiImportRequest {
+    let update = LegacyImportRequest {
         cwd_override: Some("/tmp/different-project".into()),
         ..request(Some(1))
     };
     assert!(matches!(
-        store.import_pi(&update, prepared("bb", vec![], None, vec![]), 73),
+        store.import_legacy(&update, prepared("bb", vec![], None, vec![]), 73),
         Err(StoreError::Conflict(message)) if message.contains("first import")
     ));
     assert_eq!(store.last_event_sequence().unwrap(), first.last_event);
@@ -753,7 +758,7 @@ fn stats_use_original_entries_once_across_revisions_and_copied_sessions() {
         r#"{raw}{{"type":"message","message":{{"role":"toolResult","usage":{{"input":8,"cacheRead":2,"cost":{{"total":0.25}}}}}}}}"#
     );
     store
-        .import_pi(&request(None), prepared_source(first, &first_raw), 42)
+        .import_legacy(&request(None), prepared_source(first, &first_raw), 42)
         .unwrap();
 
     let mut second = prefix();
@@ -773,7 +778,7 @@ fn stats_use_original_entries_once_across_revisions_and_copied_sessions() {
         )
     );
     let revision = store
-        .import_pi(&request(Some(1)), prepared_source(second, &second_raw), 43)
+        .import_legacy(&request(Some(1)), prepared_source(second, &second_raw), 43)
         .unwrap()
         .revision;
 
@@ -922,12 +927,12 @@ fn reconversion_counts_each_original_pi_record_once_as_the_source_grows() {
         .issue_counts
         .insert("unsupported_imported_node".into(), 1);
     let chat = store
-        .import_pi(&request(None), first, 1)
+        .import_legacy(&request(None), first, 1)
         .unwrap()
         .revision
         .session_id;
     store
-        .reconvert_pi(&request(Some(1)), prepare(2, &[(new, "a", 3)], false), 2)
+        .reconvert_legacy(&request(Some(1)), prepare(2, &[(new, "a", 3)], false), 2)
         .unwrap();
     let totals = |s: &Store| {
         let stats = s.session_stats(chat, &blobs).unwrap();
@@ -936,7 +941,7 @@ fn reconversion_counts_each_original_pi_record_once_as_the_source_grows() {
     assert_eq!(totals(&store), (1, 3));
     let extra = NodeId::new();
     store
-        .import_pi(
+        .import_legacy(
             &request(Some(2)),
             prepare(2, &[(new, "a", 3), (extra, "b", 5)], true),
             3,
@@ -945,7 +950,7 @@ fn reconversion_counts_each_original_pi_record_once_as_the_source_grows() {
     assert_eq!(totals(&store), (2, 8));
     // A different source record with the same Pi entry ID is distinct history.
     store
-        .import_pi(
+        .import_legacy(
             &request(Some(3)),
             prepare(2, &[(NodeId::new(), "a", 7)], false),
             4,

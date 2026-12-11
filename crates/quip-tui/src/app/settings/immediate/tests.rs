@@ -621,7 +621,7 @@ fn a_model_id_is_one_quoted_key() {
 
 /// Opens the thinking level per model pages over the fixture's models,
 /// with the saved default `global`.
-fn levels_open(global: Option<PiThinkingLevel>) -> (App, Arc<Host>) {
+fn levels_open(global: Option<ThinkingLevel>) -> (App, Arc<Host>) {
     let mut preferences = Saved::default();
     preferences.thinking.default = global;
     let (mut app, host, _) = with_host(preferences, false, Vec::new());
@@ -727,7 +727,7 @@ async fn the_level_pages_save_a_level_per_model_and_return() {
 /// a level for another model leaves the chat alone.
 #[tokio::test]
 async fn a_level_for_the_chats_model_applies_to_the_chat() {
-    let (mut app, _) = levels_open(Some(PiThinkingLevel::Medium));
+    let (mut app, _) = levels_open(Some(ThinkingLevel::Medium));
     let (actions, mut messages) = mpsc::channel(8);
     app.status = "before".into();
     choose(&mut app, 0, &actions);

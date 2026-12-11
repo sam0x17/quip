@@ -879,7 +879,7 @@ fn a_send_box_names_its_mail_and_any_hold() {
 }
 
 /// The rows of a transcript of the Pi preset, Ctrl+O on or off.
-fn pi_rows(chat: &Chat, names: &AgentNames, expanded: bool) -> Vec<String> {
+fn legacy_rows(chat: &Chat, names: &AgentNames, expanded: bool) -> Vec<String> {
     let mut transcript = chat.transcript(Appearance::pi(), names);
     transcript.set_visibility(true, expanded);
     text(&mut transcript, 120)
@@ -945,7 +945,7 @@ fn large_receipts_are_cut_and_keep_checks_and_unresolved_items() {
             .all(|entry| entry.bytes <= MAX_NODE_BYTES)
     );
     for expanded in [false, true] {
-        let rows = pi_rows(&chat, &family.names, expanded);
+        let rows = legacy_rows(&chat, &family.names, expanded);
         let first = format!(" agent {} · running · Survey part 0", short(long[0]));
         assert!(rows.contains(&first), "{expanded}: {rows:#?}");
         // A listed objective keeps its first 200 bytes and ends with `…`.
@@ -1073,7 +1073,7 @@ fn agent_boxes_fall_back_to_the_stored_result() {
     chat.push(NodePayload::Message(message));
     let lines: Vec<String> = (1..=12).map(|line| format!("child {line}")).collect();
     chat.result("l1", &lines.join("\n"), false);
-    let rows = pi_rows(&chat, &family.names, false);
+    let rows = legacy_rows(&chat, &family.names, false);
     let result = rows
         .iter()
         .position(|row| row == " agent_result Tester")
@@ -1096,7 +1096,7 @@ fn agent_boxes_fall_back_to_the_stored_result() {
     assert_eq!(rows[list + 2], " child 1");
     assert_eq!(rows[list + 11], " child 10");
     assert_eq!(rows[list + 12], " ... (2 more lines, ctrl+o to expand)");
-    let rows = pi_rows(&chat, &family.names, true);
+    let rows = legacy_rows(&chat, &family.names, true);
     assert!(rows.contains(&" child 12".to_owned()), "{rows:#?}");
     // With `reads` on, the same box opens from the row.
     let mut transcript = chat.transcript(Appearance::default(), &family.names);

@@ -1,5 +1,5 @@
-// Regenerates pi-theme.json from an installed Pi 1.8.0 package:
-//   HOME="$(mktemp -d)" node pi-theme.mjs <pi-coding-agent directory> > pi-theme.json
+// Regenerates oracle-theme.json from an installed Pi 1.8.0 package:
+//   HOME="$(mktemp -d)" node oracle-theme.mjs <pi-coding-agent directory> > oracle-theme.json
 // The committed file was captured with Node v26.14.0 (its `node` field). The script needs
 // module.registerHooks, which arrived in Node 22.15 and 23.5.
 // Every case is synthetic. Theme documents are written to a temporary directory, loaded through
@@ -13,7 +13,7 @@ import { join, relative } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 if (typeof nodeModule.registerHooks !== "function") {
-  throw new Error(`pi-theme.mjs needs module.registerHooks (Node 22.15, 23.5 or later); this is Node ${process.version}`);
+  throw new Error(`oracle-theme.mjs needs module.registerHooks (Node 22.15, 23.5 or later); this is Node ${process.version}`);
 }
 const loaded = [];
 nodeModule.registerHooks({
@@ -253,7 +253,7 @@ const documents = [
   ["quip-parse-deep", `{"name":"x","vars":{"a\\nb":${"[".repeat(200)}${"]".repeat(200)}},"colors":${json(base.colors)}}`],
   ["quip-parse-deep-checked", `{"$schema":${"[".repeat(200)}${"]".repeat(200)},"name":"x","colors":${json(base.colors)}}`],
 ];
-const tmp = mkdtempSync(join(tmpdir(), "pi-theme-"));
+const tmp = mkdtempSync(join(tmpdir(), "oracle-theme-"));
 const documentResults = documents.map(([label, source]) => {
   const file = `${label}.json`;
   const path = join(tmp, file);
@@ -324,8 +324,8 @@ const sources = {};
 const packages = {};
 for (const path of [...new Set(loaded)].sort()) {
   const inside = relative(root, path);
-  const piModule = /^(?:dist\/|node_modules\/@earendil-works\/pi-tui\/dist\/)/.test(inside);
-  if (piModule) {
+  const packageModule = /^(?:dist\/|node_modules\/@earendil-works\/pi-tui\/dist\/)/.test(inside);
+  if (packageModule) {
     sources[inside] = sha256(path);
     continue;
   }
@@ -346,8 +346,8 @@ const dependencies = Object.fromEntries(
 console.log(
   JSON.stringify(
     {
-      generator: "pi-theme.mjs",
-      pi_version: "1.8.0",
+      generator: "oracle-theme.mjs",
+      oracle_version: "1.8.0",
       node: process.version,
       sources,
       dependencies,

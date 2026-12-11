@@ -688,7 +688,7 @@ async fn saved_thinking_levels_apply_from_the_next_turn_clamped_to_the_model() {
     save_thinking(
         &store,
         ThinkingPreferences {
-            default: Some(PiThinkingLevel::Minimal),
+            default: Some(ThinkingLevel::Minimal),
             ..ThinkingPreferences::default()
         },
     );
@@ -708,7 +708,7 @@ async fn saved_thinking_levels_apply_from_the_next_turn_clamped_to_the_model() {
     save_thinking(
         &store,
         ThinkingPreferences {
-            default: Some(PiThinkingLevel::Minimal),
+            default: Some(ThinkingLevel::Minimal),
             models: [("primary".to_owned(), "max".to_owned())].into(),
         },
     );
@@ -840,7 +840,7 @@ async fn a_model_switch_takes_the_saved_level_for_the_new_model() {
     save_thinking(
         &store,
         ThinkingPreferences {
-            default: Some(PiThinkingLevel::Minimal),
+            default: Some(ThinkingLevel::Minimal),
             models: [("primary".to_owned(), "xhigh".to_owned())].into(),
         },
     );
@@ -858,7 +858,7 @@ async fn a_model_switch_takes_the_saved_level_for_the_new_model() {
     save_thinking(
         &store,
         ThinkingPreferences {
-            default: Some(PiThinkingLevel::Max),
+            default: Some(ThinkingLevel::Max),
             models: [("primary".to_owned(), "xhigh".to_owned())].into(),
         },
     );
@@ -894,7 +894,7 @@ async fn launch_flags_without_a_level_keep_the_chat_level() {
     save_thinking(
         &store,
         ThinkingPreferences {
-            default: Some(PiThinkingLevel::Low),
+            default: Some(ThinkingLevel::Low),
             models: [("alternate".to_owned(), "off".to_owned())].into(),
         },
     );

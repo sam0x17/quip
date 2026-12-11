@@ -4,11 +4,11 @@
 mod chat_import;
 mod cutover;
 mod format;
+mod legacy;
 mod lifecycle;
 mod linger;
 mod manager;
 mod ownership;
-mod qwen_pi;
 mod registration;
 mod runner;
 mod setup;

@@ -13,7 +13,7 @@ const MAX_SOURCE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_ID_BYTES: usize = 1024;
 
 #[derive(Clone, Debug)]
-pub struct PiImportRequest {
+pub struct LegacyImportRequest {
     pub command_id: CommandId,
     /// Requires the latest revision used to prepare the entry mapping. None
     /// allows the first import only. Historical receipts precede this check.
@@ -55,7 +55,7 @@ pub struct PreparedImportEntry {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PiImportRevision {
+pub struct LegacyImportRevision {
     pub source_identity: String,
     pub revision: Revision,
     pub source: BlobRef,
@@ -78,14 +78,14 @@ pub struct PiImportRevision {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PiImportOutcome {
-    pub revision: PiImportRevision,
+pub struct LegacyImportOutcome {
+    pub revision: LegacyImportRevision,
     /// False for both command retries and a new request for an existing digest.
     pub applied: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PiImportEntryMapping {
+pub struct LegacyImportEntryMapping {
     pub source_id: String,
     pub source_parent_id: Option<String>,
     pub source_line: usize,
@@ -94,7 +94,7 @@ pub struct PiImportEntryMapping {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PiImportBranch {
+pub struct LegacyImportBranch {
     pub position: u64,
     pub branch_id: BranchId,
     /// Snapshot of the head at import time. The live branch can advance.
@@ -104,33 +104,33 @@ pub struct PiImportBranch {
 impl Store {
     /// Prepare artifacts before calling this transaction. This method inserts
     /// no runs, tool invocations, or executable actor leases.
-    pub fn import_pi(
+    pub fn import_legacy(
         &mut self,
-        request: &PiImportRequest,
+        request: &LegacyImportRequest,
         input: PreparedImport,
         now: TimestampMs,
-    ) -> Result<PiImportOutcome> {
-        self.publish_pi(request, input, now, false)
+    ) -> Result<LegacyImportOutcome> {
+        self.publish_legacy(request, input, now, false)
     }
 
     /// Reprocess the latest preserved source with a newer converter. The old
     /// verdict and branches remain available under the previous revision.
-    pub fn reconvert_pi(
+    pub fn reconvert_legacy(
         &mut self,
-        request: &PiImportRequest,
+        request: &LegacyImportRequest,
         input: PreparedImport,
         now: TimestampMs,
-    ) -> Result<PiImportOutcome> {
-        self.publish_pi(request, input, now, true)
+    ) -> Result<LegacyImportOutcome> {
+        self.publish_legacy(request, input, now, true)
     }
 
-    fn publish_pi(
+    fn publish_legacy(
         &mut self,
-        request: &PiImportRequest,
+        request: &LegacyImportRequest,
         input: PreparedImport,
         now: TimestampMs,
         reconvert: bool,
-    ) -> Result<PiImportOutcome> {
+    ) -> Result<LegacyImportOutcome> {
         validate_header(request, &input)?;
         let request_hash =
             import_request_hash(request, &input, input.converter_version, reconvert)?;
@@ -140,7 +140,7 @@ impl Store {
         let available = schema_available(&tx)?;
         let latest = if available {
             if let Some(saved) = import_receipt(&tx, request, &input, &request_hash, reconvert)? {
-                return Ok(PiImportOutcome {
+                return Ok(LegacyImportOutcome {
                     revision: saved,
                     applied: false,
                 });
@@ -154,7 +154,7 @@ impl Store {
                 }
                 insert_receipt(&tx, request.command_id, &request_hash, &saved)?;
                 tx.commit()?;
-                return Ok(PiImportOutcome {
+                return Ok(LegacyImportOutcome {
                     revision: saved,
                     applied: false,
                 });
@@ -203,27 +203,27 @@ impl Store {
         }
         let graph = ImportGraph::new(&input)?;
         if reconvert {
-            schema::activate_pi_reconversion(&tx, self.path.as_deref())?;
+            schema::activate_legacy_reconversion(&tx, self.path.as_deref())?;
         } else if !available {
-            schema::activate_pi_import(&tx, self.path.as_deref())?;
+            schema::activate_legacy_import(&tx, self.path.as_deref())?;
         }
         let saved = publish(&tx, request, input, graph, latest.as_ref(), reconvert, now)?;
         insert_receipt(&tx, request.command_id, &request_hash, &saved)?;
         tx.commit()?;
-        Ok(PiImportOutcome {
+        Ok(LegacyImportOutcome {
             revision: saved,
             applied: true,
         })
     }
 
-    pub fn latest_pi_import(&self, identity: &str) -> Result<Option<PiImportRevision>> {
+    pub fn latest_legacy_import(&self, identity: &str) -> Result<Option<LegacyImportRevision>> {
         if !schema_available(&self.connection)? {
             return Ok(None);
         }
         latest_revision(&self.connection, identity)
     }
 
-    pub fn session_pi_import(&self, id: SessionId) -> Result<PiImportRevision> {
+    pub fn session_legacy_import(&self, id: SessionId) -> Result<LegacyImportRevision> {
         if schema_available(&self.connection)? {
             let record: Option<String> = self.connection.query_row(
                 "SELECT r.record FROM pi_import_sources s JOIN pi_import_revisions r
@@ -240,19 +240,23 @@ impl Store {
         })
     }
 
-    pub fn get_pi_import(&self, identity: &str, revision: Revision) -> Result<PiImportRevision> {
+    pub fn get_legacy_import(
+        &self,
+        identity: &str,
+        revision: Revision,
+    ) -> Result<LegacyImportRevision> {
         get_revision(&self.connection, identity, revision)
     }
 
     /// Recover a batch receipt from the journal without rereading a mutable
     /// source. A prior import of the same digest may already have set a cwd.
-    pub fn replay_pi_import(
+    pub fn replay_legacy_import(
         &self,
         command_id: CommandId,
         identity: &str,
         sha256: &str,
         format_version: u32,
-    ) -> Result<Option<PiImportOutcome>> {
+    ) -> Result<Option<LegacyImportOutcome>> {
         if !schema_available(&self.connection)? {
             return Ok(None);
         }
@@ -267,17 +271,17 @@ impl Store {
                 "import request ID was used with different input".into(),
             ));
         }
-        Ok(Some(PiImportOutcome {
+        Ok(Some(LegacyImportOutcome {
             revision,
             applied: false,
         }))
     }
 
-    pub fn pi_import_entry_mappings(
+    pub fn legacy_import_entry_mappings(
         &self,
         identity: &str,
         revision: Revision,
-    ) -> Result<Vec<PiImportEntryMapping>> {
+    ) -> Result<Vec<LegacyImportEntryMapping>> {
         get_revision(&self.connection, identity, revision)?;
         entry_mappings(&self.connection, identity, revision)
     }
@@ -288,7 +292,7 @@ impl Store {
         revision: Revision,
         after: Option<u64>,
         limit: u32,
-    ) -> Result<Vec<PiImportBranch>> {
+    ) -> Result<Vec<LegacyImportBranch>> {
         query_limit(limit)?;
         get_revision(&self.connection, identity, revision)?;
         let mut statement = self.connection.prepare(
@@ -313,7 +317,7 @@ impl Store {
         )?;
         rows.map(|row| {
             let (position, id, head) = row?;
-            Ok(PiImportBranch {
+            Ok(LegacyImportBranch {
                 position,
                 branch_id: parse_id(&id)?,
                 imported_head: head.as_deref().map(parse_id).transpose()?,
@@ -393,7 +397,7 @@ impl Store {
 }
 
 pub(super) fn schema_available(connection: &Connection) -> Result<bool> {
-    Ok(schema::version(connection)? >= schema::PI_IMPORT_SCHEMA_VERSION)
+    Ok(schema::version(connection)? >= schema::LEGACY_IMPORT_SCHEMA_VERSION)
 }
 
 pub(super) fn require_executable(
@@ -471,7 +475,7 @@ pub(super) fn is_imported_session(connection: &Connection, id: SessionId) -> Res
 
 fn select_reconverted_branch(
     connection: &Connection,
-    previous: &PiImportRevision,
+    previous: &LegacyImportRevision,
     branches: &[Branch],
     entries: &[PreparedImportEntry],
     graph: &ImportGraph,
@@ -522,7 +526,7 @@ fn get_revision(
     connection: &Connection,
     identity: &str,
     revision: Revision,
-) -> Result<PiImportRevision> {
+) -> Result<LegacyImportRevision> {
     if !schema_available(connection)? {
         return Err(StoreError::NotFound {
             kind: "Pi import revision",
@@ -543,7 +547,10 @@ fn get_revision(
     Ok(serde_json::from_str(&record)?)
 }
 
-fn latest_revision(connection: &Connection, identity: &str) -> Result<Option<PiImportRevision>> {
+fn latest_revision(
+    connection: &Connection,
+    identity: &str,
+) -> Result<Option<LegacyImportRevision>> {
     let row: Option<String> = connection
         .query_row(
             "SELECT r.record FROM pi_import_sources s
@@ -560,7 +567,7 @@ fn latest_revision(connection: &Connection, identity: &str) -> Result<Option<PiI
 fn digest_revision(
     connection: &Connection,
     source: &PreparedImport,
-) -> Result<Option<PiImportRevision>> {
+) -> Result<Option<LegacyImportRevision>> {
     let row: Option<String> = connection.query_row(
         "SELECT record FROM pi_import_revisions WHERE identity = ?1 AND source_sha256 = ?2 AND format_version = ?3 ORDER BY revision DESC LIMIT 1",
         params![source.source_identity, source.source.sha256, source.format_version],
@@ -572,11 +579,11 @@ fn digest_revision(
 
 fn import_receipt(
     connection: &Connection,
-    request: &PiImportRequest,
+    request: &LegacyImportRequest,
     input: &PreparedImport,
     request_hash: &str,
     reconvert: bool,
-) -> Result<Option<PiImportRevision>> {
+) -> Result<Option<LegacyImportRevision>> {
     let Some((stored, revision)) = recorded_receipt(connection, request.command_id)? else {
         return Ok(None);
     };
@@ -593,7 +600,7 @@ fn import_receipt(
 fn recorded_receipt(
     connection: &Connection,
     id: CommandId,
-) -> Result<Option<(String, PiImportRevision)>> {
+) -> Result<Option<(String, LegacyImportRevision)>> {
     let receipt: Option<(String, String, u64)> = connection
         .query_row(
             "SELECT request_hash, identity, revision FROM pi_import_receipts WHERE id = ?1",
@@ -612,7 +619,7 @@ fn insert_receipt(
     connection: &Connection,
     id: CommandId,
     request_hash: &str,
-    imported: &PiImportRevision,
+    imported: &LegacyImportRevision,
 ) -> Result<()> {
     connection.execute(
         "INSERT INTO pi_import_receipts (id, request_hash, identity, revision) VALUES (?1, ?2, ?3, ?4)",
@@ -625,7 +632,7 @@ fn entry_mappings(
     connection: &Connection,
     identity: &str,
     revision: Revision,
-) -> Result<Vec<PiImportEntryMapping>> {
+) -> Result<Vec<LegacyImportEntryMapping>> {
     let mut statement = connection.prepare(
         "SELECT source_id, source_parent_id, source_line, source_sha256, node_id
          FROM pi_import_entries WHERE identity = ?1 AND revision = ?2 ORDER BY source_line",
@@ -641,7 +648,7 @@ fn entry_mappings(
     })?;
     rows.map(|row| {
         let (source_id, source_parent_id, source_line, source_sha256, id) = row?;
-        Ok(PiImportEntryMapping {
+        Ok(LegacyImportEntryMapping {
             source_id,
             source_parent_id,
             source_line: usize::try_from(source_line)
@@ -654,7 +661,7 @@ fn entry_mappings(
 }
 
 fn import_request_hash(
-    request: &PiImportRequest,
+    request: &LegacyImportRequest,
     input: &PreparedImport,
     converter: u32,
     reconvert: bool,
@@ -679,7 +686,7 @@ fn import_request_hash(
         .collect())
 }
 
-fn validate_header(request: &PiImportRequest, input: &PreparedImport) -> Result<()> {
+fn validate_header(request: &LegacyImportRequest, input: &PreparedImport) -> Result<()> {
     if !bounded_id(&input.source_identity)
         || !bounded_id(&input.original_session_id)
         || input
@@ -756,13 +763,13 @@ fn invalid(message: &str) -> StoreError {
 
 fn publish(
     tx: &Connection,
-    request: &PiImportRequest,
+    request: &LegacyImportRequest,
     mut prepared: PreparedImport,
     graph: ImportGraph,
-    latest: Option<&PiImportRevision>,
+    latest: Option<&LegacyImportRevision>,
     reconvert: bool,
     now: TimestampMs,
-) -> Result<PiImportRevision> {
+) -> Result<LegacyImportRevision> {
     let before = last_sequence(tx)?;
     let revision = increment(latest.map_or(0, |previous| previous.revision))?;
     let session_id = latest.map_or_else(SessionId::new, |previous| previous.session_id);
@@ -828,7 +835,7 @@ fn publish(
     let last_event = emit(
         tx,
         session_id,
-        Event::PiImportPublished {
+        Event::LegacyImportPublished {
             revision,
             source_sha256: prepared.source.sha256.clone(),
             format_version: prepared.format_version,
@@ -839,7 +846,7 @@ fn publish(
         },
         now,
     )?;
-    let record = PiImportRevision {
+    let record = LegacyImportRevision {
         source_identity: prepared.source_identity,
         revision,
         source: prepared.source,
@@ -866,7 +873,7 @@ fn publish(
 
 fn create_imported_session(
     tx: &Connection,
-    request: &PiImportRequest,
+    request: &LegacyImportRequest,
     input: &PreparedImport,
     id: SessionId,
     active_branch: BranchId,
@@ -951,7 +958,7 @@ fn verify_existing_node(
 
 fn save_revision(
     tx: &Connection,
-    imported: &PiImportRevision,
+    imported: &LegacyImportRevision,
     entries: &[PreparedImportEntry],
     branches: &[Branch],
 ) -> Result<()> {

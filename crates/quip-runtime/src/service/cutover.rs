@@ -1,6 +1,6 @@
 //! Restore the legacy service only after Quip has drained and stopped.
 
-use super::qwen_pi::{LegacySnapshot, PORT};
+use super::legacy::{LegacySnapshot, PORT};
 use super::*;
 use crate::settings::{ExecutionSettings, SettingsStore};
 
@@ -23,7 +23,7 @@ enum Phase {
 
 #[derive(Serialize)]
 pub struct MigrationRollbackReport {
-    pub restored_qwen_pi: bool,
+    pub restored_previous_setup: bool,
     pub quip: ServiceStatus,
 }
 
@@ -145,7 +145,7 @@ impl ServiceManager {
 
     /// Restore the recorded qwen-pi service. Keep Quip's journal, settings, and
     /// executable registrations available and inhibit its daemon.
-    pub async fn rollback_qwen_pi_cutover(&self) -> ServiceResult<MigrationRollbackReport> {
+    pub async fn rollback_legacy_cutover(&self) -> ServiceResult<MigrationRollbackReport> {
         let layout = ownership::paths(&self.spec, false)?;
         let _lock = ownership::lock(&layout)?;
         update::require_no_update(&layout)?;
@@ -176,7 +176,7 @@ impl ServiceManager {
             ownership::save_cutover(&layout, &cutover)?;
         }
         Ok(MigrationRollbackReport {
-            restored_qwen_pi: true,
+            restored_previous_setup: true,
             quip: self.status().await?,
         })
     }

@@ -5,18 +5,18 @@ mod batch;
 mod preferences;
 mod source_fs;
 
-pub(crate) use apply::prepare_pi_file;
+pub(crate) use apply::prepare_legacy_file;
 pub use apply::{
     ImportSessionRequest, SessionImportError, bind_imported_session, list_imported_branches,
     reconvert_imported_session, write_imported_jsonl,
 };
 pub use batch::{ChatImportSelection, ChatImportWriter, ReviewedChatBatch};
-pub use preferences::{QwenPiPreferences, SettingsImportError, SettingsImportReview};
+pub use preferences::{LegacyPreferences, SettingsImportError, SettingsImportReview};
 
 use crate::RuntimePaths;
 use quip_agent::context::{
     IssueKind, ProjectionError,
-    pi::{PiImportLimits, PiSession},
+    legacy::{LegacyImportLimits, LegacySession},
 };
 use quip_models::catalog::MODEL_CATALOG;
 use rustix::fs::FileType;
@@ -37,7 +37,7 @@ const MAX_SETTINGS_FILE: usize = 8 * 1024 * 1024;
 /// each session directory and file relative to that pinned root.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct QwenPiSource {
+pub struct LegacySource {
     #[serde(
         serialize_with = "serialize_path",
         deserialize_with = "deserialize_path"
@@ -54,7 +54,7 @@ pub struct QwenPiSource {
 pub struct InventoryLimits {
     pub max_directory_entries: usize,
     pub max_total_bytes: usize,
-    pub pi: PiImportLimits,
+    pub pi: LegacyImportLimits,
 }
 
 impl Default for InventoryLimits {
@@ -62,7 +62,7 @@ impl Default for InventoryLimits {
         Self {
             max_directory_entries: 32_768,
             max_total_bytes: 1024 * 1024 * 1024,
-            pi: PiImportLimits::default(),
+            pi: LegacyImportLimits::default(),
         }
     }
 }
@@ -89,7 +89,7 @@ pub struct SessionSource {
     #[serde(serialize_with = "serialize_paths")]
     pub aliases: Vec<PathBuf>,
     pub source_identity: String,
-    pub pi_session_id: String,
+    pub original_session_id: String,
     pub format_version: u32,
     pub sha256: String,
     pub bytes: usize,
@@ -158,7 +158,7 @@ pub enum SourceProblem {
     #[error("source file is not UTF-8")]
     InvalidUtf8,
     #[error("source file is not a supported Pi session")]
-    InvalidPi { line: Option<usize> },
+    InvalidSession { line: Option<usize> },
     #[error("source session ID is invalid")]
     InvalidIdentity,
 }
@@ -181,7 +181,7 @@ pub enum InventoryError {
     },
 }
 
-impl QwenPiSource {
+impl LegacySource {
     /// Read the same location overrides as the qwen-pi launcher. Explicit
     /// arguments take precedence over environment overrides.
     pub fn from_environment(runtime: Option<&Path>, config: Option<&Path>) -> io::Result<Self> {
@@ -221,9 +221,9 @@ impl QwenPiSource {
         if let Some(root) = optional_root(&report.runtime)?
             && let Some(pi) = optional_directory(&root, "pi", &report.runtime)?
         {
-            let pi_path = report.runtime.join("pi");
-            if let Some(sessions) = optional_directory(&pi, "sessions", &pi_path)? {
-                let sessions_path = pi_path.join("sessions");
+            let legacy_path = report.runtime.join("pi");
+            if let Some(sessions) = optional_directory(&pi, "sessions", &legacy_path)? {
+                let sessions_path = legacy_path.join("sessions");
                 for (name, kind) in access(
                     &sessions_path,
                     source_fs::names(&sessions, &mut remaining_names),
@@ -265,7 +265,7 @@ impl QwenPiSource {
             }
             if let Some(settings) = inventory_settings(
                 &pi,
-                &pi_path,
+                &legacy_path,
                 "settings.json",
                 SettingsSourceKind::Pi,
                 &mut remaining_bytes,
@@ -359,8 +359,8 @@ impl QwenPiSource {
     pub fn capture_session(
         &self,
         expected: &SessionSource,
-        limits: PiImportLimits,
-    ) -> Result<PiSession, InventoryError> {
+        limits: LegacyImportLimits,
+    ) -> Result<LegacySession, InventoryError> {
         let path = &expected.path;
         let (runtime, captured) = self.snapshot_session(path, limits)?;
         let digest = SourceDigest::of(&captured);
@@ -386,7 +386,7 @@ impl QwenPiSource {
     fn snapshot_session(
         &self,
         path: &Path,
-        limits: PiImportLimits,
+        limits: LegacyImportLimits,
     ) -> Result<(PathBuf, Vec<u8>), InventoryError> {
         let (child, file) = session_path(path)
             .ok_or_else(|| InventoryError::InvalidSessionPath(path.to_owned()))?;
@@ -546,7 +546,7 @@ fn report_session(
     directory: &OwnedFd,
     path: PathBuf,
     kind: FileType,
-    limits: PiImportLimits,
+    limits: LegacyImportLimits,
     remaining: &mut usize,
 ) -> Result<(), InventoryError> {
     let captured = if kind != FileType::RegularFile {
@@ -582,7 +582,7 @@ fn report_session(
 
 struct CapturedSession {
     source: SessionSource,
-    session: PiSession,
+    session: LegacySession,
 }
 
 fn parse_capture(
@@ -590,17 +590,17 @@ fn parse_capture(
     path: &Path,
     bytes: &[u8],
     digest: SourceDigest,
-    limits: PiImportLimits,
+    limits: LegacyImportLimits,
 ) -> Result<CapturedSession, SourceProblem> {
     let input = std::str::from_utf8(bytes).map_err(|_| SourceProblem::InvalidUtf8)?;
-    let session = PiSession::parse_with_limits("qwen-pi", input, limits).map_err(|error| {
+    let session = LegacySession::parse_with_limits("qwen-pi", input, limits).map_err(|error| {
         // Parser failures can include source text. The inventory exposes only
         // the location and error category.
         let line = match error {
             ProjectionError::InvalidImport { line, .. } => Some(line),
             _ => None,
         };
-        SourceProblem::InvalidPi { line }
+        SourceProblem::InvalidSession { line }
     })?;
     let id = session.header()["id"]
         .as_str()
@@ -626,7 +626,7 @@ fn parse_capture(
             path: path.to_owned(),
             aliases: Vec::new(),
             source_identity: source_identity.clone(),
-            pi_session_id: id.into(),
+            original_session_id: id.into(),
             format_version: session.provenance().format_version,
             sha256: digest.sha256,
             bytes: digest.bytes,
@@ -811,20 +811,20 @@ mod tests {
     #[test]
     fn migration_record_paths_round_trip_non_utf8_and_reject_malformed_hex() {
         use std::{ffi::OsString, os::unix::ffi::OsStringExt};
-        let source = QwenPiSource {
+        let source = LegacySource {
             runtime: OsString::from_vec(b"/old-\xff".to_vec()).into(),
             config: "/old-config".into(),
         };
         let record = serde_json::to_value(&source).unwrap();
         assert_eq!(record["runtime"]["unix_path_hex"], "2f6f6c642dff");
         assert_eq!(record["config"], "/old-config");
-        let decoded: QwenPiSource = serde_json::from_value(record).unwrap();
+        let decoded: LegacySource = serde_json::from_value(record).unwrap();
         assert_eq!(decoded.runtime, source.runtime);
         assert_eq!(decoded.config, source.config);
         for malformed in ["2f6", "é"] {
             let encoded =
                 serde_json::json!({"runtime":{"unix_path_hex":malformed},"config":"/settings"});
-            assert!(serde_json::from_value::<QwenPiSource>(encoded).is_err());
+            assert!(serde_json::from_value::<LegacySource>(encoded).is_err());
         }
     }
 

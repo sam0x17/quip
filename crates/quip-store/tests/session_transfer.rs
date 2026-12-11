@@ -2,8 +2,8 @@
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use quip_store::{
-    BlobStore, HtmlHeader, IMPORTED_SYSTEM_PROMPT, InspectedSessionExport, MAX_EXPORT_BRANCHES,
-    MAX_EXPORT_NODES, MAX_RECORD_BYTES, PiImportRequest, PiImportRevision, PreparedImport,
+    BlobStore, HtmlHeader, IMPORTED_SYSTEM_PROMPT, InspectedSessionExport, LegacyImportRequest,
+    LegacyImportRevision, MAX_EXPORT_BRANCHES, MAX_EXPORT_NODES, MAX_RECORD_BYTES, PreparedImport,
     PreparedImportEntry, SessionImportRequest, Store, StoreError, inspect_session_export,
     is_session_export_header,
 };
@@ -15,7 +15,7 @@ use std::{collections::BTreeMap, io::Read, os::unix::fs::PermissionsExt};
 use tempfile::TempDir;
 
 const PNG: &[u8] = b"\x89PNG\r\n\x1a\nsynthetic image bytes";
-const PI_SOURCE: &str = concat!(
+const LEGACY_SOURCE: &str = concat!(
     "{\"type\":\"session\",\"version\":3,\"id\":\"pi-source\",\"cwd\":\"/pi/project\"}\n",
     "{\"type\":\"message\",\"id\":\"a1\",\"parentId\":null,\"message\":{\"role\":\"user\",\"content\":\"hello  \\u00e9\"}}\n",
 );
@@ -534,7 +534,7 @@ fn references_between_entries_point_into_the_copy() {
 #[test]
 fn every_revision_of_a_followed_pi_import_round_trips() {
     let mut source = journal();
-    let original = pi_revisions(&mut source);
+    let original = legacy_revisions(&mut source);
     let chat = source.store.get_session(original.session_id).unwrap();
     let bytes = export(&source, chat.id);
     let inspected = inspect_session_export(&bytes[..]).unwrap();
@@ -549,16 +549,16 @@ fn every_revision_of_a_followed_pi_import_round_trips() {
         projection(&target.store, imported.id),
         projection(&source.store, chat.id)
     );
-    let copied = target.store.session_pi_import(imported.id).unwrap();
+    let copied = target.store.session_legacy_import(imported.id).unwrap();
     assert_eq!(copied.revision, 4);
     let identity = format!("transfer:{}", imported.id);
     assert_eq!(copied.source_identity, identity);
     for revision in 1..=4 {
         let before = source
             .store
-            .get_pi_import(&original.source_identity, revision)
+            .get_legacy_import(&original.source_identity, revision)
             .unwrap();
-        let after = target.store.get_pi_import(&identity, revision).unwrap();
+        let after = target.store.get_legacy_import(&identity, revision).unwrap();
         assert_eq!(after.source, before.source);
         assert_eq!(after.entry_count, before.entry_count);
         let mut restored = Vec::new();
@@ -571,7 +571,7 @@ fn every_revision_of_a_followed_pi_import_round_trips() {
         assert_eq!(digest(&restored), before.source.sha256);
         let mappings = target
             .store
-            .pi_import_entry_mappings(&identity, revision)
+            .legacy_import_entry_mappings(&identity, revision)
             .unwrap();
         assert_eq!(mappings.len(), revision as usize + 2);
         for mapping in &mappings {
@@ -1306,14 +1306,14 @@ fn limits_are_enforced_before_reading_unbounded_input() {
     ));
 }
 
-fn pi_source(blobs: &BlobStore) -> BlobRef {
+fn legacy_source(blobs: &BlobStore) -> BlobRef {
     blobs
-        .put(PI_SOURCE.as_bytes(), "application/x-ndjson", 1 << 20)
+        .put(LEGACY_SOURCE.as_bytes(), "application/x-ndjson", 1 << 20)
         .unwrap()
 }
 
-fn pi_import(journal: &mut Journal, read_only: bool) -> PiImportRevision {
-    let source = pi_source(&journal.blobs);
+fn legacy_import(journal: &mut Journal, read_only: bool) -> LegacyImportRevision {
+    let source = legacy_source(&journal.blobs);
     let root = NodeId::new();
     let mut payload = NodePayload::Message(Message::text(Role::User, "hello  é"));
     if read_only {
@@ -1349,8 +1349,8 @@ fn pi_import(journal: &mut Journal, read_only: bool) -> PiImportRevision {
     };
     journal
         .store
-        .import_pi(
-            &PiImportRequest {
+        .import_legacy(
+            &LegacyImportRequest {
                 command_id: CommandId::new(),
                 expected_revision: None,
                 cwd_override: None,
@@ -1364,7 +1364,7 @@ fn pi_import(journal: &mut Journal, read_only: bool) -> PiImportRevision {
 
 /// A Pi chat followed across four revisions of a growing source file. Each
 /// revision keeps two leaves and adds one entry, reusing earlier nodes.
-fn pi_revisions(journal: &mut Journal) -> PiImportRevision {
+fn legacy_revisions(journal: &mut Journal) -> LegacyImportRevision {
     // (source ID, parent position)
     const SHAPE: [(&str, Option<usize>); 6] = [
         ("root", None),
@@ -1378,7 +1378,7 @@ fn pi_revisions(journal: &mut Journal) -> PiImportRevision {
     const REVISIONS: [(usize, [usize; 2]); 4] =
         [(3, [1, 2]), (4, [3, 2]), (5, [3, 4]), (6, [5, 4])];
     let ids: Vec<NodeId> = SHAPE.iter().map(|_| NodeId::new()).collect();
-    let mut latest: Option<PiImportRevision> = None;
+    let mut latest: Option<LegacyImportRevision> = None;
     for (number, (count, leaves)) in REVISIONS.into_iter().enumerate() {
         let mut text = String::from(
             "{\"type\":\"session\",\"version\":3,\"id\":\"pi-grown\",\"cwd\":\"/pi/project\"}\n",
@@ -1429,8 +1429,8 @@ fn pi_revisions(journal: &mut Journal) -> PiImportRevision {
         };
         let outcome = journal
             .store
-            .import_pi(
-                &PiImportRequest {
+            .import_legacy(
+                &LegacyImportRequest {
                     command_id: CommandId::new(),
                     expected_revision: latest.as_ref().map(|latest| latest.revision),
                     cwd_override: None,
@@ -1448,11 +1448,11 @@ fn pi_revisions(journal: &mut Journal) -> PiImportRevision {
 fn original_pi_sources_pass_through_byte_for_byte() {
     for read_only in [false, true] {
         let mut source = journal();
-        let original = pi_import(&mut source, read_only);
+        let original = legacy_import(&mut source, read_only);
         let bytes = export(&source, original.session_id);
         let mut target = journal();
         let (imported, _) = import(&mut target, &bytes, EnvironmentId::new()).unwrap();
-        let copied = target.store.session_pi_import(imported.id).unwrap();
+        let copied = target.store.session_legacy_import(imported.id).unwrap();
         assert_eq!(copied.source, original.source);
         assert_eq!(copied.read_only, read_only);
         assert_eq!(copied.format_version, 3);
@@ -1466,11 +1466,11 @@ fn original_pi_sources_pass_through_byte_for_byte() {
             .unwrap()
             .read_to_end(&mut restored)
             .unwrap();
-        assert_eq!(restored, PI_SOURCE.as_bytes());
+        assert_eq!(restored, LEGACY_SOURCE.as_bytes());
         assert_eq!(
             target
                 .store
-                .pi_import_entry_mappings(&copied.source_identity, copied.revision)
+                .legacy_import_entry_mappings(&copied.source_identity, copied.revision)
                 .unwrap()
                 .len(),
             1

@@ -91,7 +91,7 @@ fn non_default_values_round_trip_with_pi_spellings() {
     assert_eq!(decode::<ContextPreferences>(value).unwrap(), context);
 
     let thinking = ThinkingPreferences {
-        default: Some(PiThinkingLevel::Xhigh),
+        default: Some(ThinkingLevel::Xhigh),
         models: [("local-qwen4".to_owned(), "low".to_owned())].into(),
     };
     let value = serde_json::to_value(&thinking).unwrap();
@@ -108,7 +108,7 @@ fn non_default_values_round_trip_with_pi_spellings() {
 /// file that uses only those four.
 #[test]
 fn the_default_level_takes_pi_spellings_and_keeps_quip_spellings() {
-    for level in PiThinkingLevel::ALL {
+    for level in ThinkingLevel::ALL {
         let value = json!({"default": level.as_str()});
         let thinking: ThinkingPreferences = decode(value.clone()).unwrap();
         assert_eq!(thinking.default, Some(level));
@@ -121,7 +121,7 @@ fn the_default_level_takes_pi_spellings_and_keeps_quip_spellings() {
         ReasoningLevel::Xhigh,
     ] {
         assert_eq!(
-            serde_json::to_string(&PiThinkingLevel::from(level)).unwrap(),
+            serde_json::to_string(&ThinkingLevel::from(level)).unwrap(),
             serde_json::to_string(&level).unwrap()
         );
     }

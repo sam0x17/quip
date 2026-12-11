@@ -1,6 +1,6 @@
 {
- "generator": "pi-keys.mjs",
- "pi_version": "1.8.0",
+ "generator": "oracle-keys.mjs",
+ "oracle_version": "1.8.0",
  "node": "v26.14.0",
  "sources": {
   "dist/cli/args.js": "25acb952f7dacbf4a9d3f9a126dd5d754f20addb77358d8eff9ef63bf555b425",

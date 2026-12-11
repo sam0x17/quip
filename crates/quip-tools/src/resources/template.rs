@@ -1,5 +1,5 @@
 //! Parsing and argument substitution for Pi-compatible Markdown prompt templates.
-//! The upstream Pi license accompanies this module in `PI-LICENSE`.
+//! The upstream Pi license accompanies this module in `UPSTREAM-LICENSE`.
 
 use regex::{Captures, Regex};
 use std::{collections::HashMap, sync::LazyLock};

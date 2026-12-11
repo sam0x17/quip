@@ -821,7 +821,7 @@ mod tests {
     /// its comments included, stays as it was, and `None` removes the key.
     #[tokio::test]
     async fn a_preference_write_changes_one_key_and_keeps_the_rest_of_the_file() {
-        use quip_types::PiThinkingLevel;
+        use quip_types::ThinkingLevel;
         let root = tempfile::tempdir().unwrap();
         let paths =
             RuntimePaths::new(root.path().join("state"), root.path().join("config")).unwrap();
@@ -840,10 +840,7 @@ mod tests {
             .await
             .unwrap();
         let saved = store.load().unwrap();
-        assert_eq!(
-            saved.settings.thinking.default,
-            Some(PiThinkingLevel::Xhigh)
-        );
+        assert_eq!(saved.settings.thinking.default, Some(ThinkingLevel::Xhigh));
         assert_eq!(saved.settings.revision, annotated.settings.revision + 1);
         assert!(
             saved.toml.starts_with("# Keep this note\n"),
@@ -853,7 +850,7 @@ mod tests {
         assert_eq!(saved.settings.system_prompt, "Keep the prompt");
         let mut expected = annotated.settings.clone();
         expected.revision = saved.settings.revision;
-        expected.thinking.default = Some(PiThinkingLevel::Xhigh);
+        expected.thinking.default = Some(ThinkingLevel::Xhigh);
         assert!(saved.settings == expected);
 
         SettingsSource
@@ -895,7 +892,7 @@ mod tests {
     /// one kept.
     #[tokio::test]
     async fn preference_writes_land_in_the_order_they_were_made() {
-        use quip_types::PiThinkingLevel;
+        use quip_types::ThinkingLevel;
         let root = tempfile::tempdir().unwrap();
         let paths =
             RuntimePaths::new(root.path().join("state"), root.path().join("config")).unwrap();
@@ -913,7 +910,7 @@ mod tests {
         second.await.unwrap().unwrap();
         assert_eq!(
             store.load().unwrap().settings.thinking.default,
-            Some(PiThinkingLevel::Low)
+            Some(ThinkingLevel::Low)
         );
 
         // A write dropped before it ran does not hold up the next one.
@@ -924,7 +921,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             store.load().unwrap().settings.thinking.default,
-            Some(PiThinkingLevel::Xhigh)
+            Some(ThinkingLevel::Xhigh)
         );
     }
 
@@ -989,7 +986,7 @@ mod tests {
     /// up and leaves the other writer's save in place.
     #[test]
     fn a_preference_write_retries_three_times_on_a_newer_revision() {
-        use quip_types::PiThinkingLevel;
+        use quip_types::ThinkingLevel;
         /// Saves a new prompt elsewhere before each of the first `limit` writes.
         fn save_elsewhere(store: &SettingsStore, limit: usize) -> impl FnMut() + '_ {
             let mut writes = 0;
@@ -1018,7 +1015,7 @@ mod tests {
         )
         .unwrap()
         .unwrap();
-        assert_eq!(saved.settings.thinking.default, Some(PiThinkingLevel::High));
+        assert_eq!(saved.settings.thinking.default, Some(ThinkingLevel::High));
         assert_eq!(saved.settings.system_prompt, "other writer 3");
         assert_eq!(store.load().unwrap().stamp, saved.stamp);
 
@@ -1033,7 +1030,7 @@ mod tests {
         .unwrap_err();
         assert!(matches!(error, SettingsError::Conflict), "{error}");
         let current = store.load().unwrap().settings;
-        assert_eq!(current.thinking.default, Some(PiThinkingLevel::High));
+        assert_eq!(current.thinking.default, Some(ThinkingLevel::High));
         assert_eq!(current.system_prompt, "other writer 4");
     }
 
@@ -1650,7 +1647,7 @@ mod tests {
     /// its draft and shows the backend, MCP servers and extensions as saved.
     #[tokio::test]
     async fn the_panel_maps_its_new_rows_and_reports_each_save() {
-        use quip_types::PiThinkingLevel;
+        use quip_types::ThinkingLevel;
         let root = tempfile::tempdir().unwrap();
         let paths =
             RuntimePaths::new(root.path().join("state"), root.path().join("config")).unwrap();
@@ -1698,7 +1695,7 @@ mod tests {
         // draft, so the draft's copy is not written.
         draft.context.auto_compaction = false;
         draft.context.reserve_tokens = Some(32_768);
-        draft.thinking_default = Some(PiThinkingLevel::Xhigh);
+        draft.thinking_default = Some(ThinkingLevel::Xhigh);
         assert_eq!(
             panel.session.save(Some(draft)).await.unwrap().message,
             "Settings saved. New turns use them."
@@ -1712,10 +1709,7 @@ mod tests {
         assert!(saved.settings.context.auto_compaction);
         assert_eq!(saved.settings.context.reserve_tokens, Some(32_768));
         assert_eq!(saved.settings.context.keep_recent_tokens, None);
-        assert_eq!(
-            saved.settings.thinking.default,
-            Some(PiThinkingLevel::Xhigh)
-        );
+        assert_eq!(saved.settings.thinking.default, Some(ThinkingLevel::Xhigh));
         assert_eq!(saved.settings.thinking.models["qwen4-standard"], "low");
         assert_eq!(saved.settings.mcp.servers.len(), 2);
 
@@ -1723,7 +1717,7 @@ mod tests {
         let panel = SettingsSource.open(&paths).unwrap();
         let mut draft = panel.draft;
         assert_eq!(draft.context.reserve_tokens, Some(32_768));
-        assert_eq!(draft.thinking_default, Some(PiThinkingLevel::Xhigh));
+        assert_eq!(draft.thinking_default, Some(ThinkingLevel::Xhigh));
         draft.goals.resume_after_restart = false;
         let applied = panel.session.save(Some(draft)).await.unwrap();
         assert_eq!(

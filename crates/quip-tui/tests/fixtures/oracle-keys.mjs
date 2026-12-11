@@ -1,5 +1,5 @@
-// Regenerates pi-keys.json from an installed Pi 1.8.0 package:
-//   HOME="$(mktemp -d)" node pi-keys.mjs <pi-coding-agent directory> > pi-keys.json
+// Regenerates oracle-keys.json from an installed Pi 1.8.0 package:
+//   HOME="$(mktemp -d)" node oracle-keys.mjs <pi-coding-agent directory> > oracle-keys.json
 // The committed file was captured with Node v26.14.0 (its `node` field). The script needs
 // module.registerHooks, which arrived in Node 22.15 and 23.5.
 // Every case is synthetic. Keybinding documents are written to a temporary directory, loaded
@@ -15,7 +15,7 @@ import { join, relative } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 if (typeof nodeModule.registerHooks !== "function") {
-  throw new Error(`pi-keys.mjs needs module.registerHooks (Node 22.15, 23.5 or later); this is Node ${process.version}`);
+  throw new Error(`oracle-keys.mjs needs module.registerHooks (Node 22.15, 23.5 or later); this is Node ${process.version}`);
 }
 const loaded = [];
 nodeModule.registerHooks({
@@ -117,7 +117,7 @@ const documents = [
   ["user-conflict", json({ "app.session.new": "ctrl+l", "app.model.select": "ctrl+l" })],
   ["four-modifiers", json({ "app.session.new": "ctrl+shift+alt+super+n" })],
 ];
-const tmp = mkdtempSync(join(tmpdir(), "pi-keys-"));
+const tmp = mkdtempSync(join(tmpdir(), "oracle-keys-"));
 let counter = 0;
 const loadDocument = (Manager, source) => {
   const path = join(tmp, `keybindings-${counter++}.json`);
@@ -326,8 +326,8 @@ const dependencies = Object.fromEntries(
 console.log(
   JSON.stringify(
     {
-      generator: "pi-keys.mjs",
-      pi_version: "1.8.0",
+      generator: "oracle-keys.mjs",
+      oracle_version: "1.8.0",
       node: process.version,
       sources,
       dependencies,

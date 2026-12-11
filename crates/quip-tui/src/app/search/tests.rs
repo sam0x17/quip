@@ -32,7 +32,7 @@ fn text(line: &Line<'_>) -> String {
 }
 
 /// Pi's `AltScreenSearchComponent.render` footer and button geometry.
-fn pi_footer(width: usize) -> (String, Option<(usize, usize, usize, usize)>) {
+fn reference_footer(width: usize) -> (String, Option<(usize, usize, usize, usize)>) {
     let inner = width - 2;
     let (mut previous, mut next, mut separator) = ("↑ Shift+Enter", "↓ Enter", " · ");
     let available = inner.saturating_sub(3);
@@ -78,7 +78,7 @@ fn panel_geometry_matches_pi_at_wide_and_narrow_widths() {
     for width in [26u16, 40, 32, 20, 5, 3, 2] {
         let search = Search::default();
         let (lines, buttons) = search.render(width);
-        let (footer, geometry) = pi_footer(usize::from(width));
+        let (footer, geometry) = reference_footer(usize::from(width));
         assert_eq!(
             text(&lines[0]),
             format!("┌{}┐", "─".repeat(usize::from(width) - 2))

@@ -3,7 +3,7 @@
 //! its own questions too: `/import`'s confirmation and the missing working
 //! directory choice. Rendering is pure; the caller owns the dock and routes
 //! keys here. mcp-reload's framed menus and select lists join this module.
-//! See ../PI-LICENSE for the upstream MIT notice.
+//! See ../UPSTREAM-LICENSE for the upstream MIT notice.
 
 use crate::{
     palette::role,

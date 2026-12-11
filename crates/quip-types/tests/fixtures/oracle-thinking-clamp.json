@@ -1,5 +1,5 @@
 {
- "generator": "pi-thinking-clamp.mjs",
+ "generator": "oracle-thinking-clamp.mjs",
  "source": {
   "package": "@earendil-works/pi-ai",
   "version": "1.8.0",

@@ -298,8 +298,8 @@ fn files_are_sniffed_and_quip_and_pi_imports_are_unchanged() {
     assert_eq!(imported["cwd"]["source"], "client");
 
     // A Pi session still goes to the Pi importer.
-    let pi =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/pi/branches-v3.input.jsonl");
+    let pi = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/legacy-sessions/branches-v3.input.jsonl");
     std::fs::copy(&pi, work.join("branches.jsonl")).unwrap();
     let imported = fixture.json(&["session", "import", "branches.jsonl"]);
     assert_eq!(imported["format"], "pi_v3");

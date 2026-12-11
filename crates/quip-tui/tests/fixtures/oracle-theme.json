@@ -1,6 +1,6 @@
 {
- "generator": "pi-theme.mjs",
- "pi_version": "1.8.0",
+ "generator": "oracle-theme.mjs",
+ "oracle_version": "1.8.0",
  "node": "v26.14.0",
  "sources": {
   "dist/config.js": "08a766271736065c0f0dc978766bc93fbcea5f44dfc58020fafb50c2084c5713",

@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    migration::{ChatImportSelection, InventoryLimits, QwenPiSource},
+    migration::{ChatImportSelection, InventoryLimits, LegacySource},
     service::update::tests::Fixture,
 };
 use quip_store::Store;
@@ -8,14 +8,14 @@ use serde_json::json;
 use std::fs;
 
 struct LegacyChats {
-    source: QwenPiSource,
+    source: LegacySource,
     live: SessionId,
 }
 
 impl LegacyChats {
     fn new(fixture: &Fixture) -> Self {
         let home = &fixture.manager.spec.home;
-        let source = QwenPiSource {
+        let source = LegacySource {
             runtime: home.join("legacy runtime"),
             config: home.join("legacy config"),
         };

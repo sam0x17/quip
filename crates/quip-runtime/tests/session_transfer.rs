@@ -410,8 +410,8 @@ async fn reimporting_a_deleted_chats_file_returns_it_still_deleted() {
 async fn pi_sessions_import_once_and_invalid_files_create_nothing() {
     let fixture = Fixture::new();
     let (daemon, mut client) = fixture.start().await;
-    let pi =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/pi/branches-v3.input.jsonl");
+    let pi = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/legacy-sessions/branches-v3.input.jsonl");
     let receipt = bounded(import_session(
         &mut client,
         &fixture.paths,
@@ -421,7 +421,7 @@ async fn pi_sessions_import_once_and_invalid_files_create_nothing() {
     .await
     .unwrap();
     assert!(receipt.applied);
-    assert_eq!(receipt.format, SessionImportFormat::PiV3);
+    assert_eq!(receipt.format, SessionImportFormat::LegacyV3);
     assert_eq!(receipt.session.cwd, fixture.work().to_str().unwrap());
     assert!(receipt.session.environment.is_some());
     // The file's system message becomes an inert marker, so the chat runs
@@ -455,7 +455,7 @@ async fn pi_sessions_import_once_and_invalid_files_create_nothing() {
     .await
     .unwrap();
     let text = fs::read_to_string(&exported.path).unwrap();
-    assert!(text.contains("\"type\":\"pi_revision\""));
+    assert!(text.contains("\"type\":\"legacy_revision\""));
 
     let before = sessions(&mut client).await;
     let bogus = fixture.directory.path().join("bogus.jsonl");
@@ -501,8 +501,8 @@ async fn a_new_import_whose_snapshot_disappeared_is_refused_before_it_commits() 
     ))
     .await
     .unwrap();
-    let pi =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/pi/branches-v3.input.jsonl");
+    let pi = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/legacy-sessions/branches-v3.input.jsonl");
     let work = fixture.work();
     let store = EnvironmentStore::open(&fixture.paths.state).unwrap();
     for source in [&native, &pi] {
@@ -572,12 +572,12 @@ async fn staged_imports_wait_for_a_directory_and_report_missing_files_like_pi() 
 
     // The Pi fixture records a directory that does not exist here. The
     // verified file stays staged until the client commits or disconnects.
-    let pi =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/pi/branches-v3.input.jsonl");
+    let pi = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/legacy-sessions/branches-v3.input.jsonl");
     let before = sessions(&mut client).await;
     let mut staging = bounded(Client::connect(&fixture.paths)).await.unwrap();
     let preview = bounded(stage_import(&mut staging, &pi)).await.unwrap();
-    assert_eq!(preview.format, SessionImportFormat::PiV3);
+    assert_eq!(preview.format, SessionImportFormat::LegacyV3);
     assert_eq!(
         missing_import_directory(&preview),
         Some("/synthetic/projects/Caf\u{e9} \u{65e5}\u{672c}\u{8a9e}")
@@ -668,8 +668,8 @@ async fn offline_render_names_the_recorded_session() {
 #[test]
 fn offline_render_accepts_quip_exports_and_pi_sessions() {
     let directory = tempfile::tempdir().unwrap();
-    let pi =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/pi/branches-v3.input.jsonl");
+    let pi = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/legacy-sessions/branches-v3.input.jsonl");
     let output = directory.path().join("pi.html");
     let exported = render_session_file(&pi, &output).unwrap();
     assert_eq!(exported.path, output);

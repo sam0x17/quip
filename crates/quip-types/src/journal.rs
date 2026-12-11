@@ -444,7 +444,9 @@ pub enum Event {
         node: ConversationNode,
         context_revision: Revision,
     },
-    PiImportPublished {
+    // Journals keep the event's first name.
+    #[serde(rename = "pi_import_published")]
+    LegacyImportPublished {
         revision: Revision,
         source_sha256: String,
         format_version: u32,

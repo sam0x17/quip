@@ -1,5 +1,6 @@
 use crate::{
-    BlobStore, GOAL_STATE_MEDIA_TYPE, PiImportRequest, PreparedImport, Store, StoreError, schema,
+    BlobStore, GOAL_STATE_MEDIA_TYPE, LegacyImportRequest, PreparedImport, Store, StoreError,
+    schema,
 };
 use quip_types::{
     BlobRef, BranchId, Command, CommandId, CommandRequest, GoalCheckpoint, GoalId, GoalSlot,
@@ -156,7 +157,7 @@ fn goal_schema_upgrade_retains_existing_pi_records_and_receipts() {
     schema::initialize_with_migrations(
         &mut connection,
         Some(&path),
-        &[include_str!("pi_import/schema.sql")],
+        &[include_str!("legacy_import/schema.sql")],
     )
     .unwrap();
     assert_eq!(version(&connection), 2);
@@ -168,7 +169,7 @@ fn goal_schema_upgrade_retains_existing_pi_records_and_receipts() {
     let (session, request) = create_session();
     let receipt = original.execute(&request, 1).unwrap();
     let source_identity = "qwen-pi:goal-migration-fixture";
-    let pi_request = PiImportRequest {
+    let legacy_request = LegacyImportRequest {
         command_id: CommandId::new(),
         expected_revision: None,
         cwd_override: None,
@@ -193,7 +194,9 @@ fn goal_schema_upgrade_retains_existing_pi_records_and_receipts() {
         issue_counts: Default::default(),
         read_only: false,
     };
-    let pi_receipt = original.import_pi(&pi_request, prepared(), 2).unwrap();
+    let legacy_receipt = original
+        .import_legacy(&legacy_request, prepared(), 2)
+        .unwrap();
     let cursor = original.last_event_sequence().unwrap();
     drop(original);
 
@@ -202,9 +205,11 @@ fn goal_schema_upgrade_retains_existing_pi_records_and_receipts() {
     assert!(backups(directory.path()).is_empty());
     assert_eq!(migrated.last_event_sequence().unwrap(), cursor);
     assert_eq!(migrated.replay_command(&request).unwrap(), Some(receipt));
-    let replayed = migrated.import_pi(&pi_request, prepared(), 3).unwrap();
+    let replayed = migrated
+        .import_legacy(&legacy_request, prepared(), 3)
+        .unwrap();
     assert!(!replayed.applied);
-    assert_eq!(replayed.revision, pi_receipt.revision);
+    assert_eq!(replayed.revision, legacy_receipt.revision);
     assert!(migrated.active_goal(session).unwrap().is_none());
     assert!(migrated.active_goals(None, 10).unwrap().is_empty());
     assert!(migrated.goal_attempts(None, 10).unwrap().is_empty());
@@ -221,8 +226,8 @@ fn goal_schema_upgrade_retains_existing_pi_records_and_receipts() {
     assert_eq!(migrated.last_event_sequence().unwrap(), cursor + 1);
     assert_eq!(migrated.active_goal(session).unwrap().unwrap().id, goal);
     assert_eq!(
-        migrated.latest_pi_import(source_identity).unwrap(),
-        Some(pi_receipt.revision.clone()),
+        migrated.latest_legacy_import(source_identity).unwrap(),
+        Some(legacy_receipt.revision.clone()),
     );
 
     let backup = backups(directory.path());
@@ -237,8 +242,8 @@ fn goal_schema_upgrade_retains_existing_pi_records_and_receipts() {
     };
     assert_eq!(backup.last_event_sequence().unwrap(), cursor);
     assert_eq!(
-        backup.latest_pi_import(source_identity).unwrap(),
-        Some(pi_receipt.revision),
+        backup.latest_legacy_import(source_identity).unwrap(),
+        Some(legacy_receipt.revision),
     );
 }
 

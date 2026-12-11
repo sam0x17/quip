@@ -30,7 +30,7 @@ pub(crate) struct Keybindings {
 /// Read the presentation files for `paths`, finding Pi's agent directory from this process's
 /// environment.
 pub(crate) fn load(paths: &RuntimePaths, platform: Platform) -> Loaded {
-    let pi = pi_agent_dir(|name| env::var_os(name));
+    let pi = compat_agent_dir(|name| env::var_os(name));
     Loaded {
         keybindings: keybindings(&paths.config, pi.as_deref(), platform),
     }
@@ -39,10 +39,10 @@ pub(crate) fn load(paths: &RuntimePaths, platform: Platform) -> Loaded {
 /// Read the first keybinding file that exists (see [`file::locate`]).
 pub(crate) fn keybindings(
     config: &Path,
-    pi_agent_dir: Option<&Path>,
+    compat_agent_dir: Option<&Path>,
     platform: Platform,
 ) -> Keybindings {
-    let located = file::locate(config, pi_agent_dir);
+    let located = file::locate(config, compat_agent_dir);
     let mut issues = Vec::new();
     if located.ignored_json {
         issues.push(file::IGNORED_JSON.to_owned());
@@ -69,7 +69,7 @@ pub(crate) fn keybindings(
 
 /// Pi's agent directory, by the daemon's rule: `PI_CODING_AGENT_DIR` with a leading `~`
 /// expanded, else `$HOME/.pi/agent`. Empty variables count as unset.
-pub(crate) fn pi_agent_dir(var: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+pub(crate) fn compat_agent_dir(var: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
     let get = |name: &str| {
         var(name)
             .filter(|value| !value.is_empty())
@@ -106,29 +106,29 @@ mod tests {
             }
         };
         assert_eq!(
-            pi_agent_dir(env(&[("HOME", "/home/u")])),
+            compat_agent_dir(env(&[("HOME", "/home/u")])),
             Some(PathBuf::from("/home/u/.pi/agent"))
         );
         assert_eq!(
-            pi_agent_dir(env(&[("HOME", "/home/u"), ("PI_CODING_AGENT_DIR", "")])),
+            compat_agent_dir(env(&[("HOME", "/home/u"), ("PI_CODING_AGENT_DIR", "")])),
             Some(PathBuf::from("/home/u/.pi/agent"))
         );
         assert_eq!(
-            pi_agent_dir(env(&[
+            compat_agent_dir(env(&[
                 ("HOME", "/home/u"),
                 ("PI_CODING_AGENT_DIR", "~/π agent")
             ])),
             Some(PathBuf::from("/home/u/π agent"))
         );
         assert_eq!(
-            pi_agent_dir(env(&[("HOME", "/home/u"), ("PI_CODING_AGENT_DIR", "~pi")])),
+            compat_agent_dir(env(&[("HOME", "/home/u"), ("PI_CODING_AGENT_DIR", "~pi")])),
             Some(PathBuf::from("~pi"))
         );
         assert_eq!(
-            pi_agent_dir(env(&[("PI_CODING_AGENT_DIR", "/srv/pi")])),
+            compat_agent_dir(env(&[("PI_CODING_AGENT_DIR", "/srv/pi")])),
             Some(PathBuf::from("/srv/pi"))
         );
-        assert_eq!(pi_agent_dir(env(&[])), None);
+        assert_eq!(compat_agent_dir(env(&[])), None);
     }
 
     #[test]

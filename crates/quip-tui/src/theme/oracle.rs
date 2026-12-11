@@ -1,5 +1,5 @@
-//! Parity with Pi 1.8.0, checked against `tests/fixtures/pi-theme.json`, which
-//! `tests/fixtures/pi-theme.mjs` captures from Pi's own theme code.
+//! Parity with Pi 1.8.0, checked against `tests/fixtures/oracle-theme.json`, which
+//! `tests/fixtures/oracle-theme.mjs` captures from Pi's own theme code.
 
 use super::{
     Appearance, BUILTINS, builtin,
@@ -15,7 +15,7 @@ use std::sync::OnceLock;
 fn oracle() -> &'static Value {
     static ORACLE: OnceLock<Value> = OnceLock::new();
     ORACLE.get_or_init(|| {
-        serde_json::from_str(include_str!("../../tests/fixtures/pi-theme.json")).unwrap()
+        serde_json::from_str(include_str!("../../tests/fixtures/oracle-theme.json")).unwrap()
     })
 }
 
@@ -106,7 +106,7 @@ fn oracle_holds_every_documented_case() {
 #[test]
 fn oracle_was_captured_from_pi_1_8_0() {
     let oracle = oracle();
-    assert_eq!(oracle["pi_version"], "1.8.0");
+    assert_eq!(oracle["oracle_version"], "1.8.0");
     for path in [
         "dist/modes/interactive/theme/theme.js",
         "dist/modes/interactive/theme/theme-schema.js",

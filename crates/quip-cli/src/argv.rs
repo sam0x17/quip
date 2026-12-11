@@ -15,7 +15,7 @@ use std::ffi::{OsStr, OsString};
 /// Pi's multi-character short flags and the long flags they stand for. Each
 /// is rewritten only when its long flag exists, so the table can name flags
 /// that Quip does not define yet.
-const PI_SHORT_FLAGS: [(&str, &str); 8] = [
+const MULTI_CHAR_SHORT_FLAGS: [(&str, &str); 8] = [
     ("-nt", "no-tools"),
     ("-nbt", "no-builtin-tools"),
     ("-xt", "exclude-tools"),
@@ -75,7 +75,7 @@ pub fn normalize(args: impl IntoIterator<Item = OsString>, mut command: Command)
             continue;
         }
         if text.len() > 1 && text.starts_with('-') {
-            if let Some(flag) = PI_SHORT_FLAGS
+            if let Some(flag) = MULTI_CHAR_SHORT_FLAGS
                 .iter()
                 .find(|(short, _)| *short == text)
                 .and_then(|(_, long)| find_long(scope, long))
@@ -191,7 +191,7 @@ mod tests {
     /// Quip's command with the tool and name flags a later batch adds, so the
     /// short-flag table can be exercised before those flags exist. Their
     /// values may start with a dash, as Pi takes the next argument.
-    fn with_pi_flags() -> Command {
+    fn with_short_flags() -> Command {
         let flag = |name: &'static str| Arg::new(name).long(name).action(ArgAction::SetTrue);
         let value = |name: &'static str| {
             Arg::new(name)
@@ -295,7 +295,7 @@ mod tests {
             ),
         ];
         for (argv, expected) in table {
-            assert_eq!(run(with_pi_flags(), argv), *expected, "{argv:?}");
+            assert_eq!(run(with_short_flags(), argv), *expected, "{argv:?}");
         }
     }
 

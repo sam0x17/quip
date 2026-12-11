@@ -1,7 +1,7 @@
 use base64::{Engine, engine::general_purpose::STANDARD};
 use quip_agent::context::{
     IssueKind,
-    pi::{PiConversionOptions, PiSession, PreparedPiImport, prepare_pi_import},
+    legacy::{LegacyConversionOptions, LegacySession, PreparedLegacyImport, prepare_legacy_import},
     project_native,
 };
 use quip_store::BlobStore;
@@ -12,28 +12,28 @@ use std::{collections::BTreeMap, fs, io::Read, os::unix::fs::PermissionsExt};
 const FIXTURES: &[(&str, &str, &str)] = &[
     (
         "branches",
-        include_str!("../../../fixtures/pi/branches-v3.input.jsonl"),
-        include_str!("../../../fixtures/pi/branches-v3.expected.json"),
+        include_str!("../../../fixtures/legacy-sessions/branches-v3.input.jsonl"),
+        include_str!("../../../fixtures/legacy-sessions/branches-v3.expected.json"),
     ),
     (
         "compactions",
-        include_str!("../../../fixtures/pi/compactions-v3.input.jsonl"),
-        include_str!("../../../fixtures/pi/compactions-v3.expected.json"),
+        include_str!("../../../fixtures/legacy-sessions/compactions-v3.input.jsonl"),
+        include_str!("../../../fixtures/legacy-sessions/compactions-v3.expected.json"),
     ),
     (
         "unknown-and-null",
-        include_str!("../../../fixtures/pi/unknown-and-null-v3.input.jsonl"),
-        include_str!("../../../fixtures/pi/unknown-and-null-v3.expected.json"),
+        include_str!("../../../fixtures/legacy-sessions/unknown-and-null-v3.input.jsonl"),
+        include_str!("../../../fixtures/legacy-sessions/unknown-and-null-v3.expected.json"),
     ),
     (
         "fork-source",
-        include_str!("../../../fixtures/pi/fork-source-v3.input.jsonl"),
-        include_str!("../../../fixtures/pi/fork-source-v3.expected.json"),
+        include_str!("../../../fixtures/legacy-sessions/fork-source-v3.input.jsonl"),
+        include_str!("../../../fixtures/legacy-sessions/fork-source-v3.expected.json"),
     ),
     (
         "fork-extracted",
-        include_str!("../../../fixtures/pi/fork-extracted-v3.input.jsonl"),
-        include_str!("../../../fixtures/pi/fork-extracted-v3.expected.json"),
+        include_str!("../../../fixtures/legacy-sessions/fork-extracted-v3.input.jsonl"),
+        include_str!("../../../fixtures/legacy-sessions/fork-extracted-v3.expected.json"),
     ),
 ];
 
@@ -135,10 +135,15 @@ fn forward_parent_references_keep_serialized_reopening_and_stable_source_digests
     assert_eq!(original.heads, [child]);
     assert_eq!(original.entries[1].parent, Some(root));
     let extended = format!("{input}\n{}\n", user("tail", Some("root")));
-    let session = PiSession::parse("source", &extended).unwrap();
+    let session = LegacySession::parse("source", &extended).unwrap();
     let reused = BTreeMap::from([("root".into(), root), ("child".into(), child)]);
-    let newer =
-        prepare_pi_import(&session, &blobs, &reused, PiConversionOptions::default()).unwrap();
+    let newer = prepare_legacy_import(
+        &session,
+        &blobs,
+        &reused,
+        LegacyConversionOptions::default(),
+    )
+    .unwrap();
     assert_ne!(original.source.sha256, newer.source.sha256);
     for older in original.entries {
         let current = newer
@@ -184,12 +189,12 @@ fn an_unresolved_call_on_an_unselected_branch_makes_import_read_only() {
 fn validation_limits_preserve_source_without_authorizing_work() {
     let (_temp, blobs) = fixture_store();
     let input = format!("{HEADER}\n{}\n", user("root", None));
-    let session = PiSession::parse("source", &input).unwrap();
-    let options = PiConversionOptions {
+    let session = LegacySession::parse("source", &input).unwrap();
+    let options = LegacyConversionOptions {
         max_validation_nodes: 0,
-        ..PiConversionOptions::default()
+        ..LegacyConversionOptions::default()
     };
-    let prepared = prepare_pi_import(&session, &blobs, &BTreeMap::new(), options).unwrap();
+    let prepared = prepare_legacy_import(&session, &blobs, &BTreeMap::new(), options).unwrap();
     assert!(prepared.validation_limit_reached);
     assert!(prepared.read_only());
     assert_eq!(prepared.entries.len(), 1);
@@ -321,18 +326,18 @@ fn fixture_store() -> (tempfile::TempDir, BlobStore) {
     (temp, blobs)
 }
 
-fn prepare(name: &str, input: &str, blobs: &BlobStore) -> PreparedPiImport {
-    let session = PiSession::parse(name, input).unwrap();
-    prepare_pi_import(
+fn prepare(name: &str, input: &str, blobs: &BlobStore) -> PreparedLegacyImport {
+    let session = LegacySession::parse(name, input).unwrap();
+    prepare_legacy_import(
         &session,
         blobs,
         &BTreeMap::new(),
-        PiConversionOptions::default(),
+        LegacyConversionOptions::default(),
     )
     .unwrap()
 }
 
-fn assert_original_source(prepared: &PreparedPiImport, input: &str, blobs: &BlobStore) {
+fn assert_original_source(prepared: &PreparedLegacyImport, input: &str, blobs: &BlobStore) {
     assert_eq!(read_blob(blobs, &prepared.source), input.as_bytes());
 }
 
@@ -346,7 +351,7 @@ fn read_blob(blobs: &BlobStore, reference: &BlobRef) -> Vec<u8> {
     bytes
 }
 
-fn native_path(prepared: &PreparedPiImport, mut head: Option<NodeId>) -> Vec<ConversationNode> {
+fn native_path(prepared: &PreparedLegacyImport, mut head: Option<NodeId>) -> Vec<ConversationNode> {
     let entries: BTreeMap<_, _> = prepared
         .entries
         .iter()

@@ -1,11 +1,11 @@
 use super::{
-    CapturedSession, ImportInventory, QwenPiSource, SessionImportError,
+    CapturedSession, ImportInventory, LegacySource, SessionImportError,
     apply::{check_digest, import_captured, open_existing},
     canonical_future, changed_source, deserialize_path, import_destination, serialize_path,
     session_path,
 };
 use crate::{RuntimePaths, StateGuard};
-use quip_store::{BlobStore, PiImportOutcome, PiImportRequest, Store};
+use quip_store::{BlobStore, LegacyImportOutcome, LegacyImportRequest, Store};
 use quip_types::{CommandId, Revision};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -26,7 +26,7 @@ pub struct ChatImportSelection {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReviewedChatBatch {
-    pub(crate) source: QwenPiSource,
+    pub(crate) source: LegacySource,
     pub(crate) entries: Vec<ReviewedChat>,
 }
 
@@ -49,11 +49,11 @@ pub(crate) struct ReviewedChat {
 pub struct ChatImportWriter {
     store: Store,
     blobs: BlobStore,
-    source: QwenPiSource,
+    source: LegacySource,
     _guard: StateGuard,
 }
 
-impl QwenPiSource {
+impl LegacySource {
     /// Check that the selected source bytes still match the read-only inventory.
     /// Each selected alias stays bound to its own path, even if it is an exact
     /// copy of another file at review time.
@@ -62,7 +62,7 @@ impl QwenPiSource {
         inventory: &ImportInventory,
         selections: Vec<ChatImportSelection>,
     ) -> Result<ReviewedChatBatch, SessionImportError> {
-        let source = QwenPiSource {
+        let source = LegacySource {
             runtime: canonical_future(&self.runtime)?,
             config: canonical_future(&self.config)?,
         };
@@ -184,7 +184,7 @@ impl ChatImportWriter {
         &mut self,
         batch: &ReviewedChatBatch,
         position: usize,
-    ) -> Result<PiImportOutcome, SessionImportError> {
+    ) -> Result<LegacyImportOutcome, SessionImportError> {
         if self.source.runtime != batch.source.runtime || self.source.config != batch.source.config
         {
             return Err(SessionImportError::InvalidChatBatch);
@@ -194,7 +194,7 @@ impl ChatImportWriter {
             .get(position)
             .ok_or(SessionImportError::InvalidChatBatch)?;
         check_digest(&row.sha256)?;
-        if let Some(outcome) = self.store.replay_pi_import(
+        if let Some(outcome) = self.store.replay_legacy_import(
             row.command_id,
             &row.source_identity,
             &row.sha256,
@@ -207,7 +207,7 @@ impl ChatImportWriter {
             &mut self.store,
             &self.blobs,
             &capture.session,
-            &PiImportRequest {
+            &LegacyImportRequest {
                 command_id: row.command_id,
                 expected_revision: row.expected_revision,
                 cwd_override: None,
@@ -217,7 +217,7 @@ impl ChatImportWriter {
 }
 
 impl ReviewedChat {
-    fn capture(&self, source: &QwenPiSource) -> Result<CapturedSession, SessionImportError> {
+    fn capture(&self, source: &LegacySource) -> Result<CapturedSession, SessionImportError> {
         let (root, capture) = source.capture_import(&self.path, &self.sha256)?;
         if root != source.runtime
             || capture.source.source_identity != self.source_identity

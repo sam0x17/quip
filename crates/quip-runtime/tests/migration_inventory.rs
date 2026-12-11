@@ -1,9 +1,9 @@
 #![cfg(feature = "server")]
 
-use quip_agent::context::{IssueKind, pi::PiImportLimits};
+use quip_agent::context::{IssueKind, legacy::LegacyImportLimits};
 use quip_models::catalog::MODEL_CATALOG;
 use quip_runtime::migration::{
-    InventoryError, InventoryLimits, QwenPiSource, SettingsSourceKind, SourceProblem,
+    InventoryError, InventoryLimits, LegacySource, SettingsSourceKind, SourceProblem,
 };
 use serde_json::json;
 use std::{
@@ -17,8 +17,8 @@ const TRANSCRIPT: &str = "synthetic private transcript";
 const PRIVATE_SETTINGS: &str = "synthetic private settings";
 const PRIVATE_ENTRY_TYPE: &str = "synthetic-unknown-entry-payload";
 
-fn source(root: &Path) -> QwenPiSource {
-    let source = QwenPiSource {
+fn source(root: &Path) -> LegacySource {
+    let source = LegacySource {
         runtime: root.join("legacy runtime"),
         config: root.join("old config"),
     };
@@ -67,7 +67,7 @@ fn inventory_coalesces_exact_copies_and_reports_distinct_source_revisions() {
 
     let alias = temp.path().join("qwen-pi");
     symlink(&source.runtime, &alias).unwrap();
-    let alias = QwenPiSource {
+    let alias = LegacySource {
         runtime: alias,
         config: source.config.clone(),
     };
@@ -79,7 +79,7 @@ fn inventory_coalesces_exact_copies_and_reports_distinct_source_revisions() {
     let reviewed = &report.sessions[1];
     assert_eq!(reviewed.path, Path::new("project/a.jsonl"));
     assert_eq!(reviewed.aliases, [Path::new("project/alias.jsonl")]);
-    assert_eq!(reviewed.pi_session_id, "source-id");
+    assert_eq!(reviewed.original_session_id, "source-id");
     assert_eq!(reviewed.bytes, original.len());
     assert_eq!(reviewed.entries, 1);
     assert_eq!(reviewed.format_version, 3);
@@ -94,7 +94,7 @@ fn inventory_coalesces_exact_copies_and_reports_distinct_source_revisions() {
     );
 
     let captured = source
-        .capture_session(reviewed, PiImportLimits::default())
+        .capture_session(reviewed, LegacyImportLimits::default())
         .unwrap();
     assert_eq!(
         captured.provenance().source_identity,
@@ -124,7 +124,7 @@ fn recapture_rejects_mutation_and_paths_outside_the_session_tree() {
     let reviewed = &inventory.sessions[0];
     fs::write(&path, transcript("same", temp.path(), "new")).unwrap();
     assert!(matches!(
-        source.capture_session(reviewed, PiImportLimits::default()),
+        source.capture_session(reviewed, LegacyImportLimits::default()),
         Err(InventoryError::Source {
             problem: SourceProblem::Changed,
             ..
@@ -133,7 +133,7 @@ fn recapture_rejects_mutation_and_paths_outside_the_session_tree() {
     let mut invalid = reviewed.clone();
     invalid.path = "../session.jsonl".into();
     assert!(matches!(
-        source.capture_session(&invalid, PiImportLimits::default()),
+        source.capture_session(&invalid, LegacyImportLimits::default()),
         Err(InventoryError::InvalidSessionPath(_))
     ));
     fs::remove_file(&path).unwrap();
@@ -141,7 +141,7 @@ fn recapture_rejects_mutation_and_paths_outside_the_session_tree() {
     fs::write(&outside, transcript("same", temp.path(), "old")).unwrap();
     symlink(&outside, &path).unwrap();
     assert!(matches!(
-        source.capture_session(reviewed, PiImportLimits::default()),
+        source.capture_session(reviewed, LegacyImportLimits::default()),
         Err(InventoryError::Source {
             problem: SourceProblem::NotRegular,
             ..
@@ -213,7 +213,7 @@ fn inventory_ignores_external_trees_and_masks_parser_and_settings_contents() {
     assert_eq!(
         rejected,
         [
-            SourceProblem::InvalidPi { line: Some(1) },
+            SourceProblem::InvalidSession { line: Some(1) },
             SourceProblem::InvalidUtf8,
             SourceProblem::NotRegular,
         ]
@@ -279,9 +279,9 @@ fn budgets_cover_rejected_sources_and_non_session_directory_entries() {
         Err(InventoryError::Io { .. })
     ));
     let limits = InventoryLimits {
-        pi: PiImportLimits {
+        pi: LegacyImportLimits {
             max_source_bytes: session.len() - 1,
-            ..PiImportLimits::default()
+            ..LegacyImportLimits::default()
         },
         ..InventoryLimits::default()
     };

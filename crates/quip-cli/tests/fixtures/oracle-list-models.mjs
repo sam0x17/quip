@@ -1,6 +1,6 @@
-// Regenerates pi-list-models.json from an installed Pi 1.8 package:
+// Regenerates oracle-list-models.json from an installed Pi 1.8 package:
 //   HOME="$(mktemp -d)" PI_CODING_AGENT_DIR="$HOME" LANG=en_US.UTF-8 \
-//     node pi-list-models.mjs <pi-coding-agent directory> > pi-list-models.json
+//     node oracle-list-models.mjs <pi-coding-agent directory> > oracle-list-models.json
 // The catalogs are synthetic and every model counts as available, so nothing
 // reads Pi's configuration, credentials or a network. Pi's own listModels
 // prints each table; console.log is captured as it would format it.
@@ -79,7 +79,7 @@ for (const [name, models, search] of cases) {
   });
 }
 console.log(JSON.stringify({
-  generator: "pi-list-models.mjs",
+  generator: "oracle-list-models.mjs",
   source: { package: "@earendil-works/pi-coding-agent", version, file: "dist/cli/list-models.js", sha256: sha256(source) },
   node: process.version,
   icu: process.versions.icu,

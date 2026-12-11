@@ -1,5 +1,5 @@
 //! Chat-local model controls based on Pi 1.8.0's selectors and shortcuts.
-//! See ../../PI-LICENSE for the upstream MIT notice.
+//! See ../../UPSTREAM-LICENSE for the upstream MIT notice.
 //!
 //! `/model` opens one panel for the model, its reasoning effort, and the
 //! chat's context ceiling. `/effort` opens the same panel on the effort row.

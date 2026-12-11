@@ -163,8 +163,8 @@ fn session_export_and_import_round_trip_without_environment_values() {
 fn top_level_export_renders_session_files_like_pi() {
     let fixture = Fixture::new();
     let work = fixture.work();
-    let pi =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/pi/branches-v3.input.jsonl");
+    let pi = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/legacy-sessions/branches-v3.input.jsonl");
     std::fs::copy(&pi, work.join("branches.jsonl")).unwrap();
     // Pi prints the destination as given; the default is relative.
     let output = fixture.run(&["--export", "branches.jsonl"]);

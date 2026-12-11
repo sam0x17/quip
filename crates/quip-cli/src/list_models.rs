@@ -227,11 +227,12 @@ mod tests {
     }
 
     /// Pi 1.8's own `listModels` printed each expected table, from
-    /// `tests/fixtures/pi-list-models.mjs`.
+    /// `tests/fixtures/oracle-list-models.mjs`.
     #[test]
     fn tables_match_pi() {
         let oracle: Oracle =
-            serde_json::from_str(include_str!("../tests/fixtures/pi-list-models.json")).unwrap();
+            serde_json::from_str(include_str!("../tests/fixtures/oracle-list-models.json"))
+                .unwrap();
         assert_eq!(oracle.source["version"], "1.8.0");
         for case in oracle.cases {
             let models = case

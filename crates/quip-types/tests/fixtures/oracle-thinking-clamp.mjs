@@ -1,5 +1,5 @@
-// Regenerates pi-thinking-clamp.json from an installed Pi 1.8 package:
-//   HOME="$(mktemp -d)" node pi-thinking-clamp.mjs <pi-coding-agent directory> > pi-thinking-clamp.json
+// Regenerates oracle-thinking-clamp.json from an installed Pi 1.8 package:
+//   HOME="$(mktemp -d)" node oracle-thinking-clamp.mjs <pi-coding-agent directory> > oracle-thinking-clamp.json
 // Each case is a synthetic model offering a subset of Pi's seven levels, which
 // covers every subset of Quip's (off, low, high, xhigh) and of an external
 // model's efforts; the other levels are disabled through `thinkingLevelMap`.
@@ -36,7 +36,7 @@ for (const requested of pi) {
 const sha256 = (path) => createHash("sha256").update(readFileSync(path)).digest("hex");
 const version = JSON.parse(readFileSync(join(ai, "package.json"), "utf8")).version;
 console.log(JSON.stringify({
-  generator: "pi-thinking-clamp.mjs",
+  generator: "oracle-thinking-clamp.mjs",
   source: { package: "@earendil-works/pi-ai", version, file: "dist/models.js", sha256: sha256(source) },
   node: process.version,
   cases,

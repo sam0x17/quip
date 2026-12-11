@@ -1,6 +1,6 @@
-// Regenerates pi-model-resolution.json from an installed Pi 1.8 package:
+// Regenerates oracle-model-resolution.json from an installed Pi 1.8 package:
 //   HOME="$(mktemp -d)" PI_CODING_AGENT_DIR="$HOME" LANG=en_US.UTF-8 \
-//     node pi-model-resolution.mjs <pi-coding-agent directory> > pi-model-resolution.json
+//     node oracle-model-resolution.mjs <pi-coding-agent directory> > oracle-model-resolution.json
 // The catalog is synthetic, every provider counts as authenticated (Quip has
 // no unusable models), and nothing reads Pi's configuration or a network.
 import { createHash } from "node:crypto";
@@ -164,7 +164,7 @@ for (const a of collation) for (const b of collation) comparisons.push(Math.sign
 const sha256 = (path) => createHash("sha256").update(readFileSync(path)).digest("hex");
 const version = JSON.parse(readFileSync(join(root, "package.json"), "utf8")).version;
 console.log(JSON.stringify({
-  generator: "pi-model-resolution.mjs",
+  generator: "oracle-model-resolution.mjs",
   source: { package: "@earendil-works/pi-coding-agent", version, file: "dist/core/model-resolver.js", sha256: sha256(source) },
   node: process.version,
   icu: process.versions.icu,

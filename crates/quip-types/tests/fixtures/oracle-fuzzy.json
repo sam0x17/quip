@@ -1,5 +1,5 @@
 {
- "generator": "pi-fuzzy.mjs",
+ "generator": "oracle-fuzzy.mjs",
  "source": {
   "package": "@earendil-works/pi-tui",
   "version": "1.8.0",
