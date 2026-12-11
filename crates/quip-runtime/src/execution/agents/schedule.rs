@@ -1,7 +1,9 @@
 //! Child admission, terminal settlement, and executor recovery.
 
 use super::*;
-use quip_store::{AgentClaim, AgentTurnClaim, AgentTurnTrigger, FinalReply, RunFence};
+use quip_store::{
+    AgentClaim, AgentTurnClaim, AgentTurnTrigger, BindingProblem, FinalReply, RunFence,
+};
 
 impl Supervisor {
     pub(crate) fn notify_agent_scheduler(&self) {
@@ -127,7 +129,7 @@ impl Supervisor {
                     continue;
                 }
                 let session = self.journal.get_session(id).await.map_err(runtime_error)?;
-                let child = self
+                let mut child = self
                     .coordination
                     .registered(id)
                     .await
@@ -167,25 +169,21 @@ impl Supervisor {
                         }
                     }
                     Err(error) => {
-                        if let Some(child) =
-                            child.filter(|child| child.state == AgentState::Pending)
-                        {
-                            self.coordination
-                                .apply(
-                                    AgentActor::Controller,
-                                    child_update(
-                                        &child,
-                                        AgentState::Failed,
-                                        Some(error.message),
-                                        None,
-                                    ),
-                                )
-                                .await
-                                .map_err(runtime_error)?;
-                        }
+                        self.unprepared(session.id, child, error).await?;
                         continue;
                     }
                 };
+                if !self.binding_skips.is_empty() {
+                    self.binding_skips.retain(|(session, _)| *session != id);
+                }
+                // An agent paused because its chat could not run resumes
+                // now that it can, and takes the turn that woke it.
+                if child
+                    .as_ref()
+                    .is_some_and(|child| child.paused_by() == Some(PauseCause::Environment))
+                {
+                    child = self.resume_after_environment(id).await?;
+                }
                 prepared.child = child;
                 // A one-turn answer run only reads and sends mail, so it may
                 // run while its shared workspace is busy, and mail that would
@@ -226,6 +224,95 @@ impl Supervisor {
             }
         }
         Ok(())
+    }
+
+    /// What the scheduler does with a chat it could not prepare. An agent
+    /// whose chat cannot run, because its directory is missing or its
+    /// snapshot cannot be used, pauses for that, and its parent hears how to
+    /// fix it; nothing is made terminal. A root's wake waits for the fix,
+    /// and the daemon logs the chat and the problem kind once. A pending
+    /// agent refused for another reason fails.
+    async fn unprepared(
+        &mut self,
+        session_id: SessionId,
+        child: Option<AgentRecord>,
+        error: ProtocolError,
+    ) -> Result<()> {
+        let problem = error.detail.as_ref().and_then(BindingProblem::from_detail);
+        match (child, problem) {
+            (Some(child), Some(problem)) => self
+                .pause_for_environment(&child, problem)
+                .await
+                .map_err(runtime_error),
+            (None, Some(problem)) => {
+                if self.binding_skips.insert((session_id, problem.kind())) {
+                    eprintln!(
+                        "quip: chat {session_id} cannot take the turn it was woken for: {}",
+                        problem.kind()
+                    );
+                }
+                Ok(())
+            }
+            (Some(child), None) if child.state == AgentState::Pending => {
+                self.coordination
+                    .apply(
+                        AgentActor::Controller,
+                        child_update(&child, AgentState::Failed, Some(error.message), None),
+                    )
+                    .await
+                    .map_err(runtime_error)?;
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Pause `child` because its chat cannot run, or record a problem that
+    /// changed, and check again in thirty seconds whether it can. A new
+    /// pause sends status mail, which may wake the parent, so the scheduler
+    /// looks again.
+    pub(in crate::execution) async fn pause_for_environment(
+        &mut self,
+        child: &AgentRecord,
+        problem: BindingProblem,
+    ) -> quip_store::Result<()> {
+        let (id, revision) = (child.id, child.revision);
+        let paused = self
+            .journal
+            .call(move |store| {
+                store.pause_agent_for_environment(id, revision, &problem, crate::now_ms())
+            })
+            .await;
+        match paused {
+            Ok(Some(_)) => {
+                self.arm_binding_recheck();
+                self.notify_agent_scheduler();
+            }
+            Ok(None) | Err(StoreError::Conflict(_) | StoreError::Busy(_)) => {
+                if child.paused_by() == Some(PauseCause::Environment) {
+                    self.arm_binding_recheck();
+                }
+            }
+            Err(error) => return Err(error),
+        }
+        Ok(())
+    }
+
+    /// Resume the agent `id`, paused because its chat could not run, once
+    /// its chat was prepared, and read it again.
+    async fn resume_after_environment(&mut self, id: AgentId) -> Result<Option<AgentRecord>> {
+        let resumed = self
+            .journal
+            .call(move |store| store.resume_agent_after_environment(id, crate::now_ms()))
+            .await;
+        match resumed {
+            Ok(_) | Err(StoreError::Conflict(_) | StoreError::Busy(_)) => {}
+            Err(error) => return Err(runtime_error(error)),
+        }
+        self.coordination
+            .registered(id)
+            .await
+            .map_err(runtime_error)
     }
 
     /// How an answer run executes: its tools, narrowed to mail when its

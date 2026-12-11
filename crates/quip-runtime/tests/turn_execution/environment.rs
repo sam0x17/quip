@@ -1079,3 +1079,212 @@ async fn a_temporary_chat_has_no_binding_to_change() {
     drop((client, other));
     daemon.stop().await;
 }
+
+/// The user spawns a child of `parent` that works in its parent's directory
+/// with the parent's permissions, so it writes there and waits for any turn
+/// in that directory.
+async fn shared_child(client: &mut Client, parent: &Session) -> AgentId {
+    let ServerResult::AgentCommand(outcome) = ask(
+        client,
+        ClientAction::AgentCommand(Box::new(AgentControlRequest {
+            id: CommandId::new(),
+            session_id: parent.id,
+            command: AgentUserCommand::Spawn(Box::new(AgentSpawnArgs {
+                name: None,
+                objective: "Edit the fixture.".into(),
+                model: None,
+                workspace: Some(AgentWorkspaceChoice::Shared),
+                permissions: None,
+            })),
+        })),
+    )
+    .await
+    else {
+        panic!("expected a receipt");
+    };
+    let AgentCommandResult::Agent(child) = outcome.result else {
+        panic!("expected the child");
+    };
+    assert_eq!(child.permissions.files, AgentFileAccess::ReadWrite);
+    child.id
+}
+
+async fn agent(client: &mut Client, id: AgentId) -> AgentRecord {
+    let ServerResult::Agent(record) = ask(client, ClientAction::GetAgent { agent_id: id }).await
+    else {
+        panic!("expected the agent");
+    };
+    *record
+}
+
+/// Waits for `id` to pause because its chat cannot run.
+async fn environment_paused(client: &mut Client, id: AgentId) -> AgentRecord {
+    bounded(async {
+        loop {
+            let record = agent(client, id).await;
+            if record.paused_by() == Some(PauseCause::Environment) {
+                return record;
+            }
+            assert!(!record.state.is_terminal(), "{record:?}");
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+}
+
+/// The bodies of the status mail `from` sent `to`.
+async fn notices(client: &mut Client, from: AgentId, to: SessionId) -> Vec<String> {
+    let ServerResult::AgentInbox(items) = ask(
+        client,
+        ClientAction::ReadAgentInbox {
+            session_id: to,
+            after: 0,
+            limit: 10,
+            unread_only: false,
+            newest_first: false,
+            before: None,
+        },
+    )
+    .await
+    else {
+        panic!("expected the inbox");
+    };
+    items
+        .into_iter()
+        .filter(|item| item.item.mail.from == from && item.item.mail.kind == MailKind::Status)
+        .map(|item| item.item.mail.body)
+        .collect()
+}
+
+async fn no_request(listener: &TcpListener) {
+    assert!(
+        timeout(Duration::from_millis(200), listener.accept())
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn a_shared_child_whose_directory_went_away_pauses_and_resumes_after_its_roots_override() {
+    let (listener, endpoint) = listener().await;
+    let fixture = Fixture::new();
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let gone = fixture.cwd.join("gone");
+    fs::create_dir(&gone).unwrap();
+    let root = chat_in(&fixture, &mut client, &gone).await;
+    let run = receipt_run(&command(ask(&mut client, begin(&root, 0)).await));
+    let (mut call, _) = request(&listener).await;
+    // The child waits for the root's turn in the directory they share.
+    let child = shared_child(&mut client, &root).await;
+    no_request(&listener).await;
+
+    // The directory goes away before the child's first turn.
+    fs::remove_dir(&gone).unwrap();
+    reply(&mut call, &done()).await;
+    assert_eq!(
+        finished_run(&mut client, run.id).await.state,
+        RunState::Completed
+    );
+    let paused = environment_paused(&mut client, child).await;
+    assert_eq!(paused.state, AgentState::Paused);
+    let reason = format!("working directory missing: {}", gone.display());
+    assert_eq!(paused.reason.as_deref(), Some(reason.as_str()));
+    let sent = notices(&mut client, child, root.id).await;
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert!(sent[0].contains("does not exist"), "{}", sent[0]);
+    // The notice wakes the root, which cannot run in the missing directory
+    // either, and the child stays paused rather than failing.
+    no_request(&listener).await;
+    assert_eq!(agent(&mut client, child).await, paused);
+
+    let expected_revision = current(&mut client, &root).await.metadata_revision;
+    change_binding(
+        &mut client,
+        Command::SetSessionCwdOverride {
+            session_id: root.id,
+            expected_revision,
+            cwd: Some(fixture.cwd.to_str().unwrap().into()),
+            descendants: true,
+        },
+    )
+    .await
+    .unwrap();
+    // The root runs first, with the notice in its request.
+    let (mut call, body) = request(&listener).await;
+    assert!(
+        body["messages"]
+            .to_string()
+            .contains("its working directory"),
+        "{body}"
+    );
+    live_turn(&mut client, root.id).await;
+    reply(&mut call, &done()).await;
+    // Then the resumed child takes its first turn in the new directory.
+    let (call, body) = request(&listener).await;
+    assert!(body["messages"].to_string().contains("Edit the fixture."));
+    live_turn(&mut client, child).await;
+    assert_eq!(agent(&mut client, child).await.paused_by(), None);
+    assert_eq!(notices(&mut client, child, root.id).await.len(), 1);
+    drop(call);
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn a_child_whose_snapshot_is_gone_pauses_while_its_root_runs_and_resumes_after_a_refresh() {
+    let (listener, endpoint) = listener().await;
+    let fixture = Fixture::new();
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let root = fixture.session(&mut client).await;
+    let run = receipt_run(&command(ask(&mut client, begin(&root, 0)).await));
+    let (mut call, _) = request(&listener).await;
+    let child = shared_child(&mut client, &root).await;
+    // The child alone takes a snapshot that is then deleted.
+    let snapshots = EnvironmentStore::open(&fixture.paths.state).unwrap();
+    let chat = current_chat(&mut client, child).await;
+    let refreshed = refresh_to(&fixture, &mut client, &chat, labelled("child")).await;
+    let CommandResult::EnvironmentBound { session, .. } = &refreshed.result else {
+        panic!("expected a binding receipt");
+    };
+    snapshots.discard(session.environment.unwrap()).unwrap();
+
+    reply(&mut call, &done()).await;
+    assert_eq!(
+        finished_run(&mut client, run.id).await.state,
+        RunState::Completed
+    );
+    let paused = environment_paused(&mut client, child).await;
+    assert_eq!(
+        paused.reason.as_deref(),
+        Some("environment snapshot missing")
+    );
+    // The root can run, and its turn reads the notice; the child stays
+    // paused.
+    let (mut call, body) = request(&listener).await;
+    assert!(
+        body["messages"]
+            .to_string()
+            .contains("its environment snapshot is missing"),
+        "{body}"
+    );
+    live_turn(&mut client, root.id).await;
+    reply(&mut call, &done()).await;
+    no_request(&listener).await;
+    assert_eq!(agent(&mut client, child).await.reason, paused.reason);
+    assert_eq!(notices(&mut client, child, root.id).await.len(), 1);
+
+    // A refresh of the child resumes it.
+    let chat = current_chat(&mut client, child).await;
+    refresh_to(&fixture, &mut client, &chat, labelled("again")).await;
+    let (call, _) = request(&listener).await;
+    live_turn(&mut client, child).await;
+    drop(call);
+    daemon.stop().await;
+}
+
+async fn current_chat(client: &mut Client, session_id: SessionId) -> Session {
+    let ServerResult::Session(session) = ask(client, ClientAction::GetSession { session_id }).await
+    else {
+        panic!("expected the chat");
+    };
+    session
+}

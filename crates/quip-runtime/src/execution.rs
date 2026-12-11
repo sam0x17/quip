@@ -31,7 +31,11 @@ use quip_store::{BlobStore, CommandDisposition};
 use quip_tools::skills::{self, DiscoveryLimits, SkillPaths, SkillSettings};
 use quip_tools::{ToolError, native::*};
 use quip_types::*;
-use std::{collections::HashMap, path::PathBuf, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    path::PathBuf,
+    sync::Arc,
+};
 use tokio::{
     sync::{Semaphore, mpsc, oneshot},
     task::{Id, JoinError, JoinSet},
@@ -370,9 +374,13 @@ pub(crate) struct Supervisor {
     /// When the next agent notice is due: a wait timeout, a cycle notice or
     /// a reminder.
     agent_notice_at: Option<TimestampMs>,
-    /// When goals blocked on their chat's directory or snapshot next check
-    /// whether it came back; `None` while no such goal is known.
+    /// When goals blocked on their chat's directory or snapshot, and agents
+    /// paused for it, next check whether it came back; `None` while none is
+    /// known.
     binding_recheck_at: Option<TimestampMs>,
+    /// The root chats whose wake the agent scheduler skipped because the chat
+    /// could not run, by chat and problem kind, each logged once.
+    binding_skips: HashSet<(SessionId, &'static str)>,
     tasks: JoinSet<(RunLease, std::result::Result<(), String>)>,
     branch_summaries: branch_summary::BranchSummaries,
     user_shells: user_shell::UserShells,
@@ -487,6 +495,7 @@ impl Supervisor {
             agent_wake_at: None,
             agent_notice_at: None,
             binding_recheck_at: None,
+            binding_skips: HashSet::new(),
             tasks: JoinSet::new(),
             branch_summaries: branch_summary::BranchSummaries::default(),
             user_shells: Default::default(),

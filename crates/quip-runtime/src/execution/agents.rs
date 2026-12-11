@@ -13,7 +13,7 @@ use quip_tools::ToolResult;
 use serde::Serialize;
 use tokio::sync::{Mutex, Notify};
 
-const PAGE: u32 = 32;
+pub(super) const PAGE: u32 = 32;
 
 /// Gives reads of agent mail the current policy: whether the engine admits
 /// turns and what child mail does to a paused root.
