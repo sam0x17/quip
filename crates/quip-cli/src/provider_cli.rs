@@ -72,7 +72,7 @@ pub enum ProviderAction {
         cwd: Option<PathBuf>,
     },
     /// Report what a provider leaves or changes outside Quip: for Codex,
-    /// the Codex pipe's daemon, originator, AGENTS.md block, [otel] table
+    /// the Codex pipe's daemon, originator, AGENTS.md block, otel table
     /// and leftover threads.
     Doctor {
         #[arg(value_enum)]
