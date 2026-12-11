@@ -1285,14 +1285,15 @@ daemon scans the chat's folder again, and before each call or command is sent
 or a process starts, also after waiting for a busy process, it reads the saved
 decisions again. An executable that changed since the decision leaves the next
 request's tools, its process stops within seconds, and nothing starts it again
-until a new decision covers it. A decision saved elsewhere, such as by another
-terminal or the CLI, refuses the next call with `Extension configuration
-changed or access was disabled.` and drops the tools from the next request.
-Each start checks the executable against the decision once more and starts it
-from its canonical path, so a symlink cannot be pointed at another file in
-between. The startup listing's `[Extensions]` names admitted project
-extensions under `project`. `quip extension status` also lists the project
-extensions found in the folders of chats that use extensions, each with
+until a new decision covers it; one saved again with the same bytes has not
+changed, and its process keeps running. A decision saved elsewhere, such as by
+another terminal or the CLI, refuses the next call with `Extension
+configuration changed or access was disabled.` and drops the tools from the
+next request. Each start checks the executable against the decision once more
+and starts it from its canonical path, so a symlink cannot be pointed at
+another file in between. The startup listing's `[Extensions]` names admitted
+project extensions under `project`. `quip extension status` also lists the
+project extensions found in the folders of chats that use extensions, each with
 `"source": "project"` and its `project_root`, enabled while a decision admits
 it for one of those chats. Child chats still get no extensions.
 

@@ -692,6 +692,85 @@ async fn a_changed_project_executable_never_starts() {
     fixture.extensions.shutdown().await.unwrap();
 }
 
+/// A decision binds the executable's path and content, so a change to its
+/// status alone, such as a checkout or a build that writes the same bytes
+/// again, keeps the running process and its tools, and a process that exits
+/// starts again once its file still holds those bytes.
+#[tokio::test]
+async fn a_project_extension_keeps_its_process_while_its_executable_holds_the_same_bytes() {
+    let mut fixture = Fixture::without_global(AgentPermissions::FULL);
+    fixture.write_project("fake", &project_reporter());
+    fixture.decide(true);
+    let scope = fixture.scope(SessionId::new());
+    let cancellation = Cancellation::new();
+    let arguments = serde_json::json!({});
+    let first = lease();
+    assert_eq!(
+        names(&scope.definitions(first, &cancellation).await),
+        [REPORT]
+    );
+    let answered = text(
+        &scope
+            .call(first, REPORT, &arguments, &cancellation)
+            .await
+            .unwrap(),
+    );
+
+    // Saved again as a new file with the same bytes, it keeps its tools,
+    // also while a command holds the process, and the process serves on.
+    fixture.write_project("fake", &project_reporter());
+    let slot = scope.existing_slot("fake").unwrap();
+    let busy = slot.open.lock().await;
+    let lease = lease();
+    assert_eq!(
+        names(&scope.definitions(lease, &cancellation).await),
+        [REPORT]
+    );
+    drop(busy);
+    let again = scope
+        .call(lease, REPORT, &arguments, &cancellation)
+        .await
+        .unwrap();
+    assert!(!again.is_error, "{}", text(&again));
+    assert_eq!(text(&again), answered);
+    assert_eq!(
+        names(&scope.definitions(lease, &cancellation).await),
+        [REPORT]
+    );
+    fixture.extensions.reap();
+    assert_eq!(fixture.lines("project-starts"), 1);
+    let [status] = &fixture.extensions.status().unwrap()[..] else {
+        panic!("expected the project extension's row");
+    };
+    assert_eq!(status.running_sessions, 1);
+
+    // Once the process exits, the next request starts it again from the
+    // same bytes.
+    let killed = std::process::Command::new("/bin/kill")
+        .arg(pid(&answered))
+        .status()
+        .unwrap();
+    assert!(killed.success());
+    tokio::time::timeout(PATIENCE, async {
+        loop {
+            let mut open = slot.open.lock().await;
+            if !open.as_mut().unwrap().session.is_running() {
+                break;
+            }
+            drop(open);
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the process exits");
+    assert_eq!(
+        names(&scope.definitions(lease, &cancellation).await),
+        [REPORT]
+    );
+    assert_eq!(fixture.lines("project-starts"), 2);
+    fixture.extensions.shutdown().await.unwrap();
+}
+
 /// How long a test waits for a task to reach a point.
 const PATIENCE: Duration = Duration::from_secs(10);
 

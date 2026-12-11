@@ -88,15 +88,40 @@ pub(crate) enum ExtensionSource {
     Project(Box<ProjectSource>),
 }
 
-/// A project extension as a decision admitted it.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+/// A project extension as a decision admitted it. Two are the same while
+/// their folder, entry digest and executable path are: the digest binds the
+/// executable's size and content, which a touch, a new link or a rewrite
+/// with the same bytes leave as they were, so such a change keeps the
+/// running process and its tools.
+#[derive(Clone, Debug)]
 pub(crate) struct ProjectSource {
     /// The canonical folder that defines it.
     pub root: String,
     pub entry_digest: String,
-    /// The executable at its canonical path, with the identity the decision
-    /// covers, which each start checks again.
+    /// The executable at its canonical path, as the chat's scan found it,
+    /// which each start checks the file against. A file whose status
+    /// changed since is read again, and starts while it holds the same bytes.
     pub executable: LaunchFile,
+}
+
+impl ProjectSource {
+    fn key(&self) -> (&str, &str, &Path) {
+        (&self.root, &self.entry_digest, &self.executable.path)
+    }
+}
+
+impl PartialEq for ProjectSource {
+    fn eq(&self, other: &Self) -> bool {
+        self.key() == other.key()
+    }
+}
+
+impl Eq for ProjectSource {}
+
+impl Hash for ProjectSource {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.key().hash(state);
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
