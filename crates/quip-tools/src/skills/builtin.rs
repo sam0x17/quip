@@ -244,7 +244,7 @@ mod tests {
         for skill in BUILTIN_SKILLS {
             let header =
                 super::super::metadata::header(&mut skill.markdown.as_bytes(), 128 * 1024).unwrap();
-            let metadata = super::super::metadata::parse(&header, "fallback").unwrap();
+            let metadata = super::super::metadata::parse(header.yaml(), Some("fallback")).unwrap();
             assert_eq!(metadata.name, skill.name);
             assert!(!metadata.disable_model_invocation);
         }

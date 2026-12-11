@@ -1,6 +1,7 @@
 #[cfg(test)]
 mod agent_mail_tests;
 mod attachments;
+mod collate;
 mod compaction;
 pub(crate) mod completion;
 mod debug;
@@ -13,11 +14,14 @@ mod focus;
 #[cfg(test)]
 mod golden;
 mod input;
+mod listing;
 mod login;
+mod mcp;
 mod models;
 mod patches;
 mod permissions;
 mod picker;
+mod reload;
 pub(crate) mod render;
 mod scroll;
 mod search;
@@ -230,6 +234,7 @@ pub(crate) async fn run(
                     }
                     app.update(update);
                     app.apply_requested_chat_model(&actions);
+                    app.send_mcp_reconnects(&actions);
                     app.apply_login(&actions);
                     app.poll_prefetch();
                     app.sync_patches(&actions);
@@ -238,7 +243,7 @@ pub(crate) async fn run(
                 },
                 None => return Err(TuiError::Message("terminal client worker stopped".into())),
             },
-            _ = draw.tick(), if dirty || app.is_working() || app.running_shell().is_some() || app.branch_summary_working() || app.compaction.is_some() || probe.needs_tick() || app.settings_pending() || app.picker_flash.is_some() || app.prefetch.is_some() => {
+            _ = draw.tick(), if dirty || app.is_working() || app.running_shell().is_some() || app.branch_summary_working() || app.compaction.is_some() || probe.needs_tick() || app.settings_pending() || app.reloading() || app.picker_flash.is_some() || app.prefetch.is_some() => {
                 let mut exit = false;
                 probe.tick(|event| {
                     let (quit, redraw) = app.event(event, &actions);
@@ -248,6 +253,7 @@ pub(crate) async fn run(
                 if exit { break; }
                 dirty |= app.take_palette(&mut probe);
                 dirty |= app.poll_settings(&actions);
+                dirty |= app.poll_reload(&actions);
                 dirty |= app.poll_flash();
                 dirty |= app.poll_prefetch();
                 if dirty || app.is_working() || app.running_shell().is_some() || app.branch_summary_working() || app.compaction.is_some() {
@@ -422,6 +428,15 @@ struct App {
     settings_source: Option<Arc<dyn crate::settings::Source>>,
     thinking_save: thinking::ThinkingSave,
     settings: Option<settings::Modal>,
+    /// The `/mcp` manager and the server messages it keeps for the chat.
+    mcp: mcp::Manager,
+    /// The `/reload` waiting for the daemon and the terminal's own files.
+    reload: Option<reload::Reload>,
+    /// The saved Show thinking choice last applied, at startup or by a
+    /// `/settings` save. Ctrl+T, which the reference agent saves, changes only
+    /// `thinking`, so `/reload` applies the saved choice only when the file
+    /// changed it.
+    saved_hide_thinking: Option<bool>,
     models: models::Controls,
     /// `/login`'s selector or provider panel, and the chat's Rechecks.
     login: login::Login,
@@ -479,6 +494,11 @@ struct App {
     extension_commands: Vec<ExtensionCommandInfo>,
     /// Sanitized extension diagnostics, shown under `[Extension issues]`.
     extension_issues: Vec<String>,
+    /// The terminal's own theme and keybinding loads: their files, and
+    /// their diagnostics, listed after the chat's resources.
+    client_resources: listing::ClientResources,
+    /// The listing's rows from the last frame.
+    listing: listing::ListingCache,
     /// The extension command waiting for its outcome. Escape cancels it.
     extension_running: Option<String>,
     git_branch: Option<String>,
@@ -559,6 +579,9 @@ impl Default for App {
             settings_source: None,
             thinking_save: Default::default(),
             settings: None,
+            mcp: mcp::Manager::default(),
+            reload: None,
+            saved_hide_thinking: None,
             models: models::Controls::default(),
             login: login::Login::default(),
             permissions: permissions::Permissions::default(),
@@ -609,6 +632,8 @@ impl Default for App {
             resources: ResourceInventory::default(),
             extension_commands: Vec::new(),
             extension_issues: Vec::new(),
+            client_resources: listing::ClientResources::default(),
+            listing: listing::ListingCache::default(),
             extension_running: None,
             git_branch: None,
             picker_all: false,
@@ -685,6 +710,7 @@ impl App {
     }
 
     fn apply_appearance(&mut self, appearance: quip_types::Appearance) {
+        self.saved_hide_thinking = Some(appearance.hide_thinking);
         self.thinking = !appearance.hide_thinking;
         self.tools = appearance.expand_tool_output;
         self.transcript.set_visibility(self.thinking, self.tools);
@@ -724,6 +750,7 @@ impl App {
             self.change_display(patches::Change::Appearance(appearance));
         }
         if outcome.close {
+            self.read_resources_after_save(actions);
             self.notice(safe_text(&outcome.message));
         }
         true
@@ -884,6 +911,8 @@ impl App {
                     .filter(|_| self.screen != Screen::Picker)
                 {
                     modal.paste(&text);
+                } else if self.mcp_takes_paste() || self.reload_shown() {
+                    // The `/mcp` manager and the reload box ignore it.
                 } else if let Some(tree) = &mut self.tree
                     && tree.summary_progress().is_none()
                 {
@@ -1027,12 +1056,16 @@ impl App {
                     .is_none_or(|current| current.id != session.id)
                 {
                     self.extension_running = None;
+                    // The worker stops polling another chat's manager.
+                    self.mcp = Default::default();
+                    // A reload of the chat left ends without a message.
+                    self.reload = None;
                 }
                 self.ephemeral = ephemeral;
                 self.transcript.set_ephemeral(ephemeral);
                 self.shells.clear();
                 self.resources = ResourceInventory::default();
-                self.input.menu.set_templates(&[]);
+                self.input.menu.set_inventory(&self.resources);
                 self.extension_commands.clear();
                 self.extension_issues.clear();
                 self.input.menu.set_extension_commands(&[]);
@@ -1267,7 +1300,6 @@ impl App {
             Update::Resources {
                 session_id,
                 inventory,
-                reloaded,
             } => {
                 if self
                     .session
@@ -1275,25 +1307,15 @@ impl App {
                     .is_some_and(|session| session.id == session_id)
                 {
                     let menu_open = self.input.menu.open();
-                    self.input.menu.set_templates(&inventory.templates);
+                    self.input.menu.set_inventory(&inventory);
                     if menu_open {
                         self.refresh_completion();
-                    }
-                    if reloaded {
-                        self.pending = false;
-                        self.status = if let Some(diagnostic) = inventory.diagnostics.first() {
-                            format!("Resource reload: {}", safe_text(diagnostic))
-                        } else {
-                            format!(
-                                "Reloaded {} context files and {} prompt templates.",
-                                inventory.instructions.len(),
-                                inventory.templates.len()
-                            )
-                        };
                     }
                     self.resources = inventory;
                 }
             }
+            Update::Reloaded { session_id, result } => self.reload_answered(session_id, result),
+            Update::McpSession { session_id, update } => self.mcp_update(session_id, update),
             Update::ExtensionCommands { session_id, result } => {
                 if self
                     .session
@@ -1525,6 +1547,7 @@ impl App {
                 }
             }
             Update::Status(status) => self.status = safe_text(&status),
+            Update::SkillLoadFailed(message) => self.transcript.add_error(message),
             Update::Transferred(message) => {
                 self.pending = false;
                 self.switching = false;
@@ -1550,6 +1573,7 @@ impl App {
             Update::Environment(report) => self.show_environment(*report),
             Update::EnvironmentRefreshed(message) => self.environment_refreshed(message),
         }
+        self.transcript.set_streaming_reply(self.streaming_reply());
     }
 
     /// Ask the worker to read the dimensions of tool-result images that entered the
@@ -1640,7 +1664,7 @@ impl App {
             self.totals = TokenUsage::default();
             self.usage_tail = None;
             self.resources = ResourceInventory::default();
-            self.input.menu.set_templates(&[]);
+            self.input.menu.set_inventory(&self.resources);
             self.extension_commands.clear();
             self.extension_issues.clear();
             self.extension_running = None;
@@ -1662,6 +1686,7 @@ impl App {
             // its modal, which closes itself when the save finishes.
             self.search = None;
             self.import_prompt = None;
+            self.mcp = Default::default();
             self.login = login::Login::default();
             self.directory_prompt = None;
             if !self.settings_pending() {
@@ -1881,6 +1906,9 @@ impl App {
                 let input = input.to_owned();
                 return self.command(&input, actions);
             }
+            if let Some(quit) = self.reload_while_pending(actions) {
+                return quit;
+            }
             self.status = "Waiting for the command receipt; your draft is preserved.".into();
             return false;
         }
@@ -1899,11 +1927,15 @@ impl App {
             if let Some((extension, command, arguments)) = self.extension_command(input) {
                 return self.run_extension_command(extension, command, arguments, actions);
             }
+            // The reference agent sends every `/skill:` command for expansion,
+            // also one for a skill the listing does not have.
             let template = crate::prompt_template_name(input).is_some_and(|name| {
-                self.resources
-                    .templates
-                    .iter()
-                    .any(|template| template.name == name)
+                name.starts_with("skill:")
+                    || self
+                        .resources
+                        .templates
+                        .iter()
+                        .any(|template| template.name == name)
             });
             // `/debug` is not one of Quip's commands, and Pi queues it as text.
             if !template && !(follow_up && debug::is_command(input)) {
@@ -1992,15 +2024,9 @@ impl App {
         match command {
             "/quit" => return true,
             "/reload" => {
-                let Some(session) = &self.session else {
-                    self.status = "Open a chat before reloading its resources.".into();
-                    return false;
-                };
-                if !self.send(actions, Action::ReloadResources(session.id)) {
+                if !self.start_reload(actions) {
                     return false;
                 }
-                self.pending = true;
-                self.status = "Reloading resources...".into();
             }
             "/agents" | "/reconcile" | "/jobs" => {
                 let parsed = match command {
@@ -2066,6 +2092,11 @@ impl App {
                     }
                     self.pending = true;
                     self.status = "Contacting the goal controller...".into();
+                }
+            }
+            "/mcp" => {
+                if !self.open_mcp(argument, actions) {
+                    return false;
                 }
             }
             "/settings" | "/qwen-settings" => self.open_settings(),
@@ -3967,13 +3998,14 @@ mod tests {
                 description: "Review changes".into(),
                 argument_hint: Some("<branch>".into()),
                 path: "/project/.pi/prompts/review.md".into(),
+                scope: None,
             }],
             diagnostics: vec!["fixture warning".into()],
+            ..Default::default()
         };
         app.update(Update::Resources {
             session_id: id,
             inventory,
-            reloaded: false,
         });
         app.run = Some(running(&app));
         let (tx, mut rx) = mpsc::channel(2);
@@ -3983,18 +4015,57 @@ mod tests {
             matches!(rx.try_recv().unwrap(), Action::QueueInput {kind: QueuedInputKind::FollowUp, text, ..} if text == "/review feature")
         );
         app.update(Update::Accepted);
+        app.run = None;
         app.editor.set_text("/reload").unwrap();
         app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
-        assert!(matches!(rx.try_recv().unwrap(), Action::ReloadResources(s) if s == id));
-        app.update(Update::Resources {
+        assert!(matches!(rx.try_recv().unwrap(), Action::Reload(s) if s == id));
+        app.update(Update::Reloaded {
             session_id: id,
-            inventory: Default::default(),
-            reloaded: true,
+            result: Ok(ResourceReload {
+                inventory: Default::default(),
+                mcp: McpReload::Restarted,
+                settings: Default::default(),
+            }),
         });
+        assert!(app.poll_reload(&tx));
+        assert!(matches!(rx.try_recv().unwrap(), Action::ReadChatModels(s) if s == id));
+        assert!(matches!(rx.try_recv().unwrap(), Action::McpReloaded(s) if s == id));
         app.editor.set_text("/review now").unwrap();
         app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
         assert!(app.status.contains("Unknown command"));
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn skill_commands_go_to_the_daemon_without_a_listed_skill() {
+        let mut app = attached();
+        let (tx, mut rx) = mpsc::channel(2);
+        // The listing has no skills, and the reference agent still expands or
+        // sends the command, while a turn runs too.
+        app.editor.set_text("/skill:fixture go").unwrap();
+        app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+        assert!(
+            matches!(rx.try_recv().unwrap(), Action::Submit { text, .. } if text == "/skill:fixture go")
+        );
+        app.update(Update::Accepted);
+        app.run = Some(running(&app));
+        app.editor.set_text("/skill:").unwrap();
+        app.key(key(KeyCode::Enter, KeyModifiers::ALT), &tx);
+        assert!(
+            matches!(rx.try_recv().unwrap(), Action::QueueInput {kind: QueuedInputKind::FollowUp, text, ..} if text == "/skill:")
+        );
+        // The reference agent's error line for a skill that could not be read
+        // stays in the transcript after the command is accepted.
+        let message = "Skill \"fixture\" could not be loaded: skill body exceeds its byte limit";
+        app.update(Update::SkillLoadFailed(message.into()));
+        app.update(Update::Accepted);
+        assert!(app.status.is_empty());
+        let rows: Vec<String> = app
+            .inline_document(100, 40)
+            .iter()
+            .map(|line| line.to_string().trim_end().to_owned())
+            .collect();
+        assert!(rows.contains(&format!(" {message}")), "{rows:#?}");
     }
 
     #[test]

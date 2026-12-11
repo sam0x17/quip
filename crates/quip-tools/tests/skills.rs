@@ -1,8 +1,8 @@
 #![cfg(feature = "skills")]
 
 use quip_tools::skills::{
-    DiscoveryLimits, Invocation, SkillCatalog, SkillError, SkillPaths, SkillSettings, SkillSource,
-    discover,
+    DiscoveryLimits, Invocation, SkillCatalog, SkillCollision, SkillError, SkillPaths,
+    SkillSettings, SkillSource, body, discover, invocation_text,
 };
 use std::{
     fs,
@@ -86,6 +86,50 @@ fn metadata_only_discovery_and_explicit_body_load() {
     assert_eq!(loaded.skill, catalog.skills[0]);
 }
 
+// The reference agent reads the skill a `/skill:` command names with Node's
+// UTF-8 decoder. Each expectation is what Node 26's `readFileSync(path, "utf-8")` returns
+// for the same bytes. The model's `load_skill` still needs UTF-8.
+#[test]
+fn a_user_reads_a_body_that_is_not_utf8_as_node_does() {
+    let fixture = Fixture::new();
+    let header = "---\nname: bytes\ndescription: Bytes\n---\n";
+    let path = fixture.raw(".codex/skills/bytes", header);
+    let cases: [(&[u8], &str); 10] = [
+        (&[0xff], "\u{fffd}"),
+        (&[0xff, 0xfe, 0x20, 0x62], "\u{fffd}\u{fffd} b"),
+        (&[0xe2, 0x82], "\u{fffd}"),
+        (&[0xe2, 0x82, 0x41], "\u{fffd}A"),
+        (
+            &[0xf0, 0x80, 0x80, 0x80],
+            "\u{fffd}\u{fffd}\u{fffd}\u{fffd}",
+        ),
+        (&[0xed, 0xa0, 0x80], "\u{fffd}\u{fffd}\u{fffd}"),
+        (&[0xc0, 0xaf], "\u{fffd}\u{fffd}"),
+        (
+            &[0xf4, 0x90, 0x80, 0x80],
+            "\u{fffd}\u{fffd}\u{fffd}\u{fffd}",
+        ),
+        (&[0xf0, 0x9f, 0x98], "\u{fffd}"),
+        (
+            &[0x61, 0xf0, 0x9f, 0x98, 0x80, 0x80, 0x62],
+            "a\u{1f600}\u{fffd}b",
+        ),
+    ];
+    for (bytes, decoded) in cases {
+        fs::write(&path, [header.as_bytes(), bytes].concat()).unwrap();
+        let catalog = fixture.catalog();
+        let loaded = catalog.load("bytes", Invocation::User).unwrap();
+        assert_eq!(loaded.markdown, format!("{header}{decoded}"), "{bytes:x?}");
+        assert!(
+            matches!(
+                catalog.load("bytes", Invocation::Model),
+                Err(SkillError::Invalid("skill body is not UTF-8"))
+            ),
+            "{bytes:x?}"
+        );
+    }
+}
+
 #[test]
 fn discovery_does_not_decode_or_require_a_bounded_body() {
     let fixture = Fixture::new();
@@ -95,7 +139,7 @@ fn discovery_does_not_decode_or_require_a_bounded_body() {
     let catalog = fixture.catalog();
     assert_eq!(catalog.skills.len(), 1);
     assert!(matches!(
-        catalog.load("large", Invocation::User),
+        catalog.load("large", Invocation::Model),
         Err(SkillError::Invalid(_))
     ));
     file.set_len(32 * 1024 * 1024).unwrap();
@@ -110,12 +154,23 @@ fn discovery_does_not_decode_or_require_a_bounded_body() {
 #[test]
 fn precedence_is_explicit_then_codex_then_claude() {
     let fixture = Fixture::new();
-    fixture.skill(".claude/skills/first", "writing");
     let codex = fixture.skill(".codex/skills/second", "writing");
     let override_path = fixture.skill("custom/override", "writing");
+    let first = fixture.skill(".claude/skills/first", "writing");
     let catalog = fixture.catalog();
-    assert_eq!(catalog.skills[0].path, fs::canonicalize(codex).unwrap());
+    assert_eq!(catalog.skills[0].path, fs::canonicalize(&codex).unwrap());
     assert_eq!(catalog.diagnostics.len(), 1);
+    // The skipped copy names the file that kept the name, as found.
+    assert_eq!(catalog.diagnostics[0].path, first);
+    assert_eq!(
+        catalog.diagnostics[0].collision,
+        Some(SkillCollision {
+            name: "writing".into(),
+            winner: codex.clone(),
+        })
+    );
+    let wire = serde_json::to_value(&catalog.diagnostics[0]).unwrap();
+    assert_eq!(wire["collision"]["name"], "writing");
     let settings = SkillSettings {
         additional_dirs: vec![PathBuf::from("~/custom")],
         ..SkillSettings::default()
@@ -183,6 +238,48 @@ fn symlinks_hardlinks_and_cycles_do_not_duplicate_skills() {
     let catalog = fixture.catalog();
     assert_eq!(catalog.skills.len(), 1);
     assert!(catalog.diagnostics.is_empty());
+}
+
+#[test]
+fn skill_blocks_name_the_discovered_path_through_a_symlinked_directory() {
+    let fixture = Fixture::new();
+    let target = fixture.raw(
+        "shared/fixture",
+        "---\r\nname: fixture\r\ndescription: Fixture skill\r\n---\r\n\r\n# Fixture\r\n",
+    );
+    let skills = fixture.paths.claude.join("skills");
+    fs::create_dir_all(&skills).unwrap();
+    symlink(target.parent().unwrap(), skills.join("linked-skill-dir")).unwrap();
+    let catalog = fixture.catalog();
+    let origin = skills.join("linked-skill-dir/SKILL.md");
+    assert_eq!(catalog.skills.len(), 1);
+    assert_eq!(catalog.skills[0].origin(), origin);
+    assert_eq!(catalog.skills[0].path, fs::canonicalize(&target).unwrap());
+    assert!(
+        !serde_json::to_string(&catalog)
+            .unwrap()
+            .contains("linked-skill-dir")
+    );
+
+    // The path it found and its parent are used, not the link's target.
+    let loaded = catalog.load("fixture", Invocation::User).unwrap();
+    let skill = &loaded.skill;
+    let text = invocation_text(
+        &skill.name,
+        skill.origin(),
+        skill.origin().parent().unwrap(),
+        &body(&loaded.markdown),
+        " go ",
+    )
+    .unwrap();
+    assert_eq!(
+        text,
+        format!(
+            "<skill name=\"fixture\" location=\"{}\">\nReferences are relative to {}.\n\n# Fixture\n</skill>\n\ngo",
+            origin.display(),
+            skills.join("linked-skill-dir").display()
+        )
+    );
 }
 
 #[test]
@@ -321,7 +418,7 @@ fn bom_crlf_quoted_and_folded_yaml_and_nested_metadata_work() {
     fixture.raw(".codex/skills/fallback", "\u{feff}---\r\ndescription: >-\r\n  Read \"quoted\" text\r\n  over lines.\r\nmetadata:\r\n  name: ignored\r\n  description: ignored\r\nallowed-tools: [bash, read]\r\n---\r\nbody");
     fixture.raw(
         ".codex/skills/quoted",
-        "---\nname: 'quote: name'\ndescription: !!str true\n...\nbody",
+        "---\nname: 'quote: name'\ndescription: !!str true\n...\n---\nbody",
     );
     let catalog = fixture.catalog();
     assert!(catalog.diagnostics.is_empty(), "{:?}", catalog.diagnostics);
@@ -332,6 +429,115 @@ fn bom_crlf_quoted_and_folded_yaml_and_nested_metadata_work() {
     );
     assert_eq!(catalog.skills[1].name, "quote: name");
     assert_eq!(catalog.skills[1].description, "true");
+}
+
+// Discovery ends the frontmatter where the reference agent 1.8.0's
+// extractFrontmatter does, so `body` strips exactly the frontmatter discovery
+// read. Which files load, and their bodies, are what its own
+// loadSkillsFromDir and stripFrontmatter gave for the same files under Node.
+#[test]
+fn frontmatter_ends_at_the_line_where_the_reference_ends_it() {
+    let fixture = Fixture::new();
+    let cases = [
+        // A YAML document end does not close the frontmatter, and nor does
+        // anything after a second byte order mark.
+        (
+            "dots",
+            "---\nname: dots\ndescription: closes with dots\n...\nBody text\n",
+            Err("skill frontmatter is unclosed"),
+        ),
+        (
+            "two-marks",
+            "\u{feff}\u{feff}---\nname: two-marks\ndescription: d\n---\nBody\n",
+            Err("skill needs YAML frontmatter"),
+        ),
+        (
+            "dots-then-text",
+            "---\nname: dots-then-text\ndescription: d\n...\n# Title\ntext\n---\nmore\n",
+            Err("multiple frontmatter documents"),
+        ),
+        (
+            "dots-then-dashes",
+            "---\nname: dots-then-dashes\ndescription: d\n...\n---\nBody\n",
+            Ok("Body"),
+        ),
+        (
+            "one-mark",
+            "\u{feff}---\nname: one-mark\ndescription: d\n---\nBody\n",
+            Ok("Body"),
+        ),
+        (
+            "spaces",
+            "--- \nname: spaces\ndescription: d\n---  \nBody\n",
+            Ok("Body"),
+        ),
+        // Any line that starts with three dashes closes it.
+        (
+            "dashes-then-text",
+            "---\nname: dashes-then-text\ndescription: d\n---trailing\nBody\n",
+            Ok("trailing\nBody"),
+        ),
+        (
+            "four-dashes",
+            "---\nname: four-dashes\ndescription: d\n----\nBody\n",
+            Ok("-\nBody"),
+        ),
+        (
+            "early-dashes",
+            "---\nname: early-dashes\ndescription: d\n---x\nmore: 1\n---\nBody",
+            Ok("x\nmore: 1\n---\nBody"),
+        ),
+        // A carriage return alone ends a line.
+        (
+            "lone-return",
+            "---\nname: lone-return\ndescription: d\r---\rBody\n---\nRest\n",
+            Ok("Body\n---\nRest"),
+        ),
+        (
+            "returns-only",
+            "---\rname: returns-only\rdescription: d\r---\rBody",
+            Ok("Body"),
+        ),
+        (
+            "mixed-returns",
+            "---\r\nname: mixed-returns\r\ndescription: d\r\r---\r\nBody\r\n",
+            Ok("Body"),
+        ),
+        // The reference agent also opens frontmatter on a first line that
+        // only starts with three dashes and reads the rest of that line as
+        // YAML. Discovery refuses it, as it refuses YAML the reference agent
+        // accepts.
+        (
+            "four-dash-opening",
+            "----\nname: four-dash-opening\ndescription: d\n---\nBody\n",
+            Err("skill needs YAML frontmatter"),
+        ),
+    ];
+    for (name, text, _) in cases {
+        fixture.raw(&format!(".claude/skills/{name}"), text);
+    }
+    let catalog = fixture.catalog();
+    for (name, _, expected) in cases {
+        let origin = fixture.paths.claude.join(format!("skills/{name}/SKILL.md"));
+        let diagnostics = catalog
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.path == origin)
+            .map(|diagnostic| diagnostic.message.as_str())
+            .collect::<Vec<_>>();
+        match expected {
+            Ok(expected) => {
+                assert!(diagnostics.is_empty(), "{name}: {diagnostics:?}");
+                let loaded = catalog.load(name, Invocation::User).unwrap();
+                assert_eq!(loaded.skill.description, "d", "{name}");
+                assert_eq!(body(&loaded.markdown), expected, "{name}");
+            }
+            Err(message) => {
+                assert_eq!(diagnostics, [message], "{name}");
+                assert!(catalog.skills.iter().all(|skill| skill.name != name));
+            }
+        }
+    }
 }
 
 #[test]
@@ -546,6 +752,7 @@ fn non_utf8_diagnostic_paths_remain_serializable() {
     let diagnostic = quip_tools::skills::SkillDiagnostic {
         path: std::ffi::OsString::from_vec(vec![b'/', 0xff]).into(),
         message: "source path is not UTF-8".into(),
+        collision: None,
     };
     assert!(
         serde_json::to_string(&diagnostic)

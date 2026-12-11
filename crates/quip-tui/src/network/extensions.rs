@@ -200,6 +200,24 @@ impl Worker {
     }
 }
 
+/// A new connection for one of a chat's own requests. An ephemeral chat's
+/// content is reachable only on a connection bound to it.
+pub(super) async fn side_connection(
+    paths: &RuntimePaths,
+    session_id: SessionId,
+    private: bool,
+) -> Result<Client, TuiError> {
+    let mut client = connect(paths).await?;
+    if private {
+        let bound = exchange(&mut client, ClientAction::BindSession { session_id }).await?;
+        if !matches!(bound, ServerResult::BoundSession { session, ephemeral: true } if session.id == session_id)
+        {
+            return Err(TuiError::Message("ephemeral session is unavailable".into()));
+        }
+    }
+    Ok(client)
+}
+
 async fn request(
     paths: &RuntimePaths,
     session_id: SessionId,
@@ -227,14 +245,7 @@ pub(super) async fn own_connection(
     limit: Duration,
     late: &'static str,
 ) -> Result<ServerResult, TuiError> {
-    let mut client = connect(paths).await?;
-    if private {
-        let bound = exchange(&mut client, ClientAction::BindSession { session_id }).await?;
-        if !matches!(bound, ServerResult::BoundSession { session, ephemeral: true } if session.id == session_id)
-        {
-            return Err(TuiError::Message("ephemeral session is unavailable".into()));
-        }
-    }
+    let mut client = side_connection(paths, session_id, private).await?;
     tokio::time::timeout(limit, client.request(action))
         .await
         .map_err(|_| TuiError::Message(late.into()))?

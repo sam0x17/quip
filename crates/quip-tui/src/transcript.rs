@@ -4,12 +4,15 @@ mod agent;
 mod compact;
 mod diff;
 mod group;
+mod notices;
 mod session;
 mod shell;
+mod skill;
 mod tool;
 mod word_diff;
 
 use crate::markdown::{MarkdownOptions, render_markdown};
+use notices::Place;
 
 use group::CallView;
 use quip_types::{
@@ -20,6 +23,7 @@ use ratatui::{
     style::{Color, Modifier, Style},
     text::{Line, Span},
 };
+use skill::{SkillCard, skill_card};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     io::Write,
@@ -265,7 +269,8 @@ enum Kind {
     Plain,
     Markdown,
     Reasoning,
-    Skill,
+    /// The reference agent's skill card, titled with the skill's name.
+    Skill(SkillCard),
     Tool(ToolPreview),
 }
 
@@ -448,7 +453,9 @@ impl Turns {
 }
 
 struct Notice {
+    /// The entry the notice follows, or `None` before the window's first.
     after: Option<NodeId>,
+    place: Place,
     content: NoticeContent,
 }
 
@@ -476,6 +483,9 @@ struct Panel {
 pub(crate) struct Transcript {
     entries: VecDeque<Entry>,
     notices: VecDeque<Notice>,
+    /// The tool calls of the reply streaming below the window, while one
+    /// streams.
+    reply: Option<usize>,
     bytes: usize,
     earlier_history: bool,
     thinking: bool,
@@ -535,6 +545,7 @@ impl Default for Transcript {
         Self {
             entries: VecDeque::new(),
             notices: VecDeque::new(),
+            reply: None,
             bytes: 0,
             earlier_history: false,
             thinking: true,
@@ -595,6 +606,7 @@ impl Transcript {
         if self.entries.is_empty() && node.parent.is_some() {
             self.earlier_history = true;
         }
+        let previous = self.latest_id();
         let mut entry = preview(node);
         size_images(&mut entry, &self.image_sizes);
         self.unread_images |= entry.images().any(|source| {
@@ -603,6 +615,7 @@ impl Transcript {
         });
         self.bytes += entry.bytes;
         self.entries.push_back(entry);
+        self.settle_notices(previous);
         while self.entries.len() > MAX_NODES || self.bytes > MAX_WINDOW_BYTES {
             if let Some(entry) = self.entries.pop_front() {
                 self.bytes -= entry.bytes;
@@ -1065,6 +1078,8 @@ impl Transcript {
     }
 
     /// The first prompt's text, when the window starts where the chat does.
+    /// A `/skill:` command's message goes by its text, block included, as the
+    /// chat's picker row does.
     pub(crate) fn first_prompt(&self) -> Option<&str> {
         if self.earlier_history {
             return None;
@@ -1074,7 +1089,10 @@ impl Transcript {
             .find(|entry| matches!(entry.kind, EntryKind::User))?
             .sections
             .iter()
-            .map(|section| section.body.as_str())
+            .map(|section| match &section.kind {
+                Kind::Skill(card) => card.prompt().unwrap_or_default(),
+                _ => section.body.as_str(),
+            })
             .find(|body| !body.trim().is_empty())
     }
 
@@ -1148,11 +1166,13 @@ impl Transcript {
 
     fn push_notice(&mut self, content: NoticeContent) {
         let after = self.latest_id();
+        let place = self.place(after);
         self.cached_width = None;
         if matches!(content, NoticeContent::Status(_))
             && let Some(last) = self.notices.back_mut()
             && matches!(last.content, NoticeContent::Status(_))
             && last.after == after
+            && last.place == place
         {
             last.content = content;
             return;
@@ -1160,11 +1180,16 @@ impl Transcript {
         if self.notices.len() == 32 {
             self.notices.pop_front();
         }
-        self.notices.push_back(Notice { after, content });
+        self.notices.push_back(Notice {
+            after,
+            place,
+            content,
+        });
     }
 
-    fn render_notices(&self, rows: &mut Rows, width: u16, after: Option<NodeId>) {
-        for notice in self.notices.iter().filter(|notice| notice.after == after) {
+    /// Draws the notices `shown` picks, in the order they arrived.
+    fn render_notices(&self, rows: &mut Rows, width: u16, shown: impl Fn(&Notice) -> bool) {
+        for notice in self.notices.iter().filter(|notice| shown(notice)) {
             rows.push(Line::raw(""));
             // Pi draws these with `Text`, which wraps at word boundaries, so a
             // URL or config key stays on one row when it fits.
@@ -1226,7 +1251,9 @@ impl Transcript {
                 rows.wrapped(HISTORY_NOTICE, width, dim);
             }
             if !self.earlier_history {
-                self.render_notices(&mut rows, width, None);
+                self.render_notices(&mut rows, width, |notice| {
+                    notice.after.is_none() && notice.place == Place::After
+                });
             }
             let pieces = self.group();
             self.assemble(&pieces, width, &mut rows);
@@ -1295,12 +1322,36 @@ impl Entry {
         let base = crate::palette::role("text");
         match &self.kind {
             EntryKind::User => {
+                // The reference agent draws a `/skill:` command's block as a
+                // skill card, and the command's arguments after it as a user
+                // message.
+                let mut sections = self.sections.as_slice();
+                if let [
+                    skill @ Section {
+                        kind: Kind::Skill(card),
+                        ..
+                    },
+                    rest @ ..,
+                ] = sections
+                {
+                    rows.blank(base);
+                    let item = Item::Skill {
+                        node: self.id,
+                        section: 0,
+                    };
+                    let expanded = display.expanded(&item);
+                    skill_card(rows, width, skill, card, item, expanded);
+                    if rest.is_empty() {
+                        return;
+                    }
+                    sections = rest;
+                }
                 let style = rows.theme.user;
                 rows.blank(base);
                 let first = rows.pushed;
                 rows.blank(style);
                 rows.mark(first);
-                for section in &self.sections {
+                for section in sections {
                     rows.markdown(&section.body, width, style, true);
                 }
                 rows.blank(style);
@@ -1353,29 +1404,14 @@ impl Entry {
                             rows.region(start..rows.pushed, false, item, open);
                             needs_spacer = true;
                         }
-                        Kind::Skill => {
+                        Kind::Skill(card) => {
                             rows.blank(base);
-                            let (card, text) = (rows.theme.custom, rows.theme.custom_text);
-                            rows.blank(card);
                             let item = Item::Skill {
                                 node: self.id,
                                 section: index,
                             };
                             let expanded = display.expanded(&item);
-                            let start = rows.pushed;
-                            let mut label = vec![
-                                Span::styled("[skill] ", rows.theme.custom_label),
-                                Span::styled(section.title.as_str(), text),
-                            ];
-                            if !expanded {
-                                label.push(Span::styled(" (ctrl+o to expand)", text.patch(MUTED)));
-                            }
-                            rows.styled(&label, width, card, true);
-                            if expanded {
-                                rows.padded(&section.body, width, text, card, true);
-                            }
-                            rows.region(start..rows.pushed, true, item, expanded);
-                            rows.blank(card);
+                            skill_card(rows, width, section, card, item, expanded);
                             needs_spacer = true;
                         }
                         Kind::Markdown | Kind::Plain => {
@@ -2042,7 +2078,12 @@ impl Builder {
                         source.byte_length,
                         fragment(&source.sha256)
                     );
-                    self.section(&fragment(name), &body, Kind::Skill, tone);
+                    self.section(
+                        &fragment(name),
+                        &body,
+                        Kind::Skill(SkillCard::loaded()),
+                        tone,
+                    );
                 }
             }
             if matches!(
@@ -2173,7 +2214,9 @@ fn entry(node: &ConversationNode) -> Entry {
         NodePayload::Message(message) => match message.role {
             Role::User => {
                 kind = EntryKind::User;
-                builder.content(&message.content, true, Tone::Default, false);
+                if !builder.skill_invocation(&message.content) {
+                    builder.content(&message.content, true, Tone::Default, false);
+                }
             }
             Role::Assistant => {
                 kind = EntryKind::Assistant;
@@ -2649,6 +2692,58 @@ mod tests {
             assert!(rows.contains(&expected), "{expected:?} in {text}");
         }
         assert_eq!(rows.iter().filter(|row| row.contains(url)).count(), 2);
+    }
+
+    #[test]
+    fn warnings_are_padded_warning_lines_that_never_coalesce() {
+        let warning = Style::new().fg(Color::Indexed(3));
+        let mut transcript = Transcript::new();
+        transcript.set_theme(TranscriptTheme {
+            warning,
+            ..TranscriptTheme::default()
+        });
+        transcript.add_notice("Reloading".into(), true);
+        transcript.add_warning(
+            "MCP servers need attention:\n  notes: failed: \u{1b}[31mspawn ENOENT\nRun /mcp to fix."
+                .into(),
+        );
+        transcript.add_warning("Wait for the current response to finish before reloading.".into());
+        transcript.add_notice("Reloaded".into(), true);
+        let rows = transcript.rows(40).to_vec();
+        let text: Vec<String> = rows
+            .iter()
+            .map(|row| row.to_string().trim_end().to_owned())
+            .collect();
+        assert_eq!(
+            text,
+            [
+                "",
+                " Reloading",
+                "",
+                " Warning: MCP servers need attention:",
+                "   notes: failed: spawn ENOENT",
+                " Run /mcp to fix.",
+                "",
+                " Warning: Wait for the current response",
+                " to finish before reloading.",
+                "",
+                " Reloaded",
+            ]
+        );
+        for row in [3, 4, 5, 7, 8].map(|index| &rows[index]) {
+            let styled: Vec<_> = row
+                .spans
+                .iter()
+                .filter(|span| !span.content.trim().is_empty())
+                .collect();
+            assert!(!styled.is_empty());
+            assert!(
+                styled.iter().all(|span| span.style.fg == warning.fg),
+                "{row:?}"
+            );
+        }
+        transcript.clear_notices();
+        assert!(transcript.rows(40).is_empty());
     }
 
     #[test]

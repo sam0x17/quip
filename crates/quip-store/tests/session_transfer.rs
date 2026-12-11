@@ -1929,3 +1929,258 @@ fn html_renders_markdown_system_prompts_and_tools() {
     assert!(!page.contains(&chat.id.to_string()));
     assert!(!page.contains("Updated:"));
 }
+
+#[test]
+fn html_shows_a_skill_command_as_a_skill_card_and_its_arguments_as_the_message() {
+    let mut source = journal();
+    let chat = create(&mut source.store, "Skills", EnvironmentId::new());
+    let block = |name: &str, body: &str| {
+        format!(
+            "<skill name=\"{name}\" location=\"/skills/{name}/SKILL.md\">\nReferences are relative to /skills/{name}.\n\n{body}\n</skill>"
+        )
+    };
+    let image = source.blobs.put(PNG, "image/png", 1024).unwrap();
+    append(
+        &mut source.store,
+        chat.id,
+        message(
+            Role::User,
+            vec![ContentBlock::text(format!(
+                "{}\n\n  fix the **docs**\n",
+                block("fixture", "Use *care*.")
+            ))],
+        ),
+    );
+    append(
+        &mut source.store,
+        chat.id,
+        message(Role::Assistant, vec![ContentBlock::text("Done.")]),
+    );
+    // A name is escaped, and an image after a block without arguments still
+    // gets the user's message.
+    append(
+        &mut source.store,
+        chat.id,
+        message(
+            Role::User,
+            vec![
+                ContentBlock::text(block("<b>x</b>", "Plain.")),
+                ContentBlock::Image {
+                    source: image.clone(),
+                },
+            ],
+        ),
+    );
+    // A message saved as a text blob is read back whole.
+    let long = block("long", &"word ".repeat(60 * 1024));
+    let long = format!("{long}\n\nafter the long skill");
+    let saved = source
+        .blobs
+        .put(long.as_bytes(), "text/plain", 1024 * 1024)
+        .unwrap();
+    append(
+        &mut source.store,
+        chat.id,
+        message(
+            Role::User,
+            vec![ContentBlock::TextBlob {
+                source: saved,
+                preview: long[..1024].into(),
+                kind: TextBlobKind::Text,
+                seal: None,
+                item: None,
+            }],
+        ),
+    );
+    // Text that only resembles a block stays an ordinary message.
+    append(
+        &mut source.store,
+        chat.id,
+        message(
+            Role::User,
+            vec![ContentBlock::text(format!(
+                "{}\nafter",
+                block("near", "Miss.")
+            ))],
+        ),
+    );
+    let page = html(&source, chat.id);
+    let body = transcript(&page);
+    let card = |name: &str| {
+        format!(
+            "<details class=\"skill-invocation\"><summary><span class=\"skill-invocation-label\">[skill]</span> {name}</summary><div class=\"skill-invocation-content\">"
+        )
+    };
+    in_order(
+        body,
+        &[
+            "<div class=\"skill-user-entry\" id=\"e-",
+            "<div class=\"message-timestamp\">",
+            &card("fixture"),
+            "<div class=\"markdown-content\"><p>References are relative to /skills/fixture.</p><p>Use <em>care</em>.</p></div>",
+            "</div></details><div class=\"user-message\"><div class=\"assistant-text\"><div class=\"markdown-content\"><p>fix the <strong>docs</strong></p></div></div></div></div>",
+            "Done.",
+            &card("&lt;b&gt;x&lt;/b&gt;"),
+            "<p>Plain.</p></div></div></details><div class=\"user-message\">",
+            "data:image/png;base64,",
+            &card("long"),
+            "word word",
+            "</details><div class=\"user-message\"><div class=\"assistant-text\"><div class=\"markdown-content\"><p>after the long skill</p>",
+            "<div class=\"user-message\" id=\"e-",
+            "&lt;skill name=&quot;near&quot;",
+        ],
+    );
+    assert_eq!(body.matches("class=\"skill-user-entry\"").count(), 3);
+    assert!(!body.contains("&lt;skill name=&quot;fixture"));
+    assert!(!body.contains("&lt;/skill&gt;\n\nafter the long"));
+    // The tree names the skill and the arguments, and links each to its
+    // entry.
+    for expected in [
+        "<span class=\"tree-role-skill\">skill:</span> fixture \u{b7} <span class=\"tree-role-user\">user:</span> fix the **docs**</span></a>",
+        "<span class=\"tree-role-skill\">skill:</span> &lt;b&gt;x&lt;/b&gt;</span></a>",
+        "<span class=\"tree-role-skill\">skill:</span> long \u{b7} <span class=\"tree-role-user\">user:</span> after the long skill</span></a>",
+        "<span class=\"tree-role-user\">user:</span> &lt;skill name=&quot;near&quot;",
+    ] {
+        assert!(page.contains(expected), "missing {expected}");
+    }
+    assert!(page.contains(".tree-role-skill { color: var(--customMessageLabel); }"));
+    for link in page.split("href=\"#").skip(1) {
+        let anchor = &link[..link.find('"').unwrap()];
+        assert!(
+            body.contains(&format!("id=\"{anchor}\"")),
+            "{anchor} has no target"
+        );
+    }
+}
+
+#[test]
+fn html_keeps_saved_text_after_a_skill_commands_arguments() {
+    let mut source = journal();
+    let chat = create(&mut source.store, "Skills", EnvironmentId::new());
+    let block = |name: &str| {
+        format!(
+            "<skill name=\"{name}\" location=\"/skills/{name}/SKILL.md\">\nbody of {name}\n</skill>"
+        )
+    };
+    let pasted = |label: &str| {
+        let text = format!("{label}-START {} {label}-END", "x".repeat(300));
+        let saved = source
+            .blobs
+            .put(text.as_bytes(), "text/plain", 1024 * 1024)
+            .unwrap();
+        ContentBlock::TextBlob {
+            source: saved,
+            preview: format!("{label}-PREVIEW"),
+            kind: TextBlobKind::Text,
+            seal: None,
+            item: None,
+        }
+    };
+    // Pasted text saved as a blob after the command.
+    let first_paste = pasted("PASTED");
+    append(
+        &mut source.store,
+        chat.id,
+        message(
+            Role::User,
+            vec![
+                ContentBlock::text(format!("{}\n\nargs-here", block("fx"))),
+                first_paste,
+            ],
+        ),
+    );
+    // A message saved whole as a blob, then more saved text.
+    let whole = format!("{}\n\nsaved-args", block("saved"));
+    let whole = ContentBlock::TextBlob {
+        source: source
+            .blobs
+            .put(whole.as_bytes(), "text/plain", 1024 * 1024)
+            .unwrap(),
+        preview: whole,
+        kind: TextBlobKind::Text,
+        seal: None,
+        item: None,
+    };
+    let second_paste = pasted("SECOND");
+    append(
+        &mut source.store,
+        chat.id,
+        message(Role::User, vec![whole, second_paste]),
+    );
+    let page = html(&source, chat.id);
+    let body = transcript(&page);
+    in_order(
+        body,
+        &[
+            "[skill]</span> fx</summary>",
+            "<p>body of fx</p>",
+            "</details><div class=\"user-message\">",
+            "<p>args-here</p>",
+            "<div class=\"assistant-text plain-text\">PASTED-START ",
+            " PASTED-END</div></div></div>\n",
+            "[skill]</span> saved</summary>",
+            "<p>body of saved</p>",
+            "</details><div class=\"user-message\">",
+            "<p>saved-args</p>",
+            "<div class=\"assistant-text plain-text\">SECOND-START ",
+            " SECOND-END</div></div></div>\n",
+        ],
+    );
+    assert_eq!(body.matches("class=\"skill-user-entry\"").count(), 2);
+}
+
+#[test]
+fn html_tree_names_a_saved_skill_message_only_when_its_entry_shows_the_card() {
+    let mut source = journal();
+    let chat = create(&mut source.store, "Skills", EnvironmentId::new());
+    let saved = |source: &mut Journal, text: &str| {
+        let blob = source
+            .blobs
+            .put(text.as_bytes(), "text/plain", 8 * 1024 * 1024)
+            .unwrap();
+        ContentBlock::TextBlob {
+            source: blob,
+            preview: text[..1024].into(),
+            kind: TextBlobKind::Text,
+            seal: None,
+            item: None,
+        }
+    };
+    let block = |name: &str, body: &str| {
+        format!("<skill name=\"{name}\" location=\"/skills/{name}/SKILL.md\">\n{body}\n</skill>")
+    };
+    // Over the page's 4 MiB text limit, the entry shows only the preview.
+    let huge = format!(
+        "{}\n\nhuge-args",
+        block("huge", &"word ".repeat(1024 * 1024))
+    );
+    let huge = saved(&mut source, &huge);
+    append(&mut source.store, chat.id, message(Role::User, vec![huge]));
+    // A preview that opens a block whose text never closes it.
+    let open = format!(
+        "<skill name=\"open\" location=\"/x\">\n{}",
+        "word ".repeat(1024)
+    );
+    let open = saved(&mut source, &open);
+    append(&mut source.store, chat.id, message(Role::User, vec![open]));
+    let page = html(&source, chat.id);
+    let body = transcript(&page);
+    assert!(!body.contains("class=\"skill-user-entry\""));
+    in_order(
+        body,
+        &[
+            "<div class=\"user-message\" id=\"e-",
+            "&lt;skill name=&quot;huge&quot;",
+            "only the preview is shown",
+            "<div class=\"user-message\" id=\"e-",
+            "&lt;skill name=&quot;open&quot;",
+        ],
+    );
+    assert!(!page.contains("tree-role-skill\">skill:</span>"));
+    for name in ["huge", "open"] {
+        let row = format!(
+            "<span class=\"tree-role-user\">user:</span> &lt;skill name=&quot;{name}&quot;"
+        );
+        assert!(page.contains(&row), "missing {row}");
+    }
+}

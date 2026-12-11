@@ -292,7 +292,9 @@ async fn request(client: &mut Client, action: ClientAction) -> Result<ServerResu
 }
 
 /// Builds the turn as the terminal client would: a prompt naming one of its
-/// built-in commands is sent as written, not expanded as a template.
+/// built-in commands is sent as written, not expanded as a template. A
+/// `/skill:` command whose skill cannot be read writes the daemon's message
+/// to stderr.
 pub(super) async fn prepare_turn(
     client: &mut Client,
     session: &Session,
@@ -305,6 +307,7 @@ pub(super) async fn prepare_turn(
         run_id,
         prompt,
         quip_tui::prompt_template_name,
+        |message| eprintln!("{message}"),
     )
     .await?)
 }

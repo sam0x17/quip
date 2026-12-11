@@ -31,6 +31,7 @@ fn session(cwd: &Path, args: &[&str], timeout: Duration) -> ExtensionSession {
             cwd: cwd.to_path_buf(),
             environment: vec![("PWD".into(), cwd.into())],
             call_timeout: timeout,
+            verify: Vec::new(),
         },
     )
     .unwrap()

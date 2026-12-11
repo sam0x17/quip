@@ -19,7 +19,9 @@ use quip_tui::settings::{
     Applied, Draft, ManagedOmlxDraft, ModelSummary, PermissionsProblem, PermissionsSaved,
     SaveControl, SaveFuture, Session, Snapshot, Source,
 };
-use quip_types::{ClientAction, DisplayProfile, LifecycleStatus, ServerResult};
+use quip_types::{
+    ClientAction, DisplayProfile, LifecycleStatus, McpServerRef, Revision, ServerResult,
+};
 use std::{
     io,
     path::PathBuf,
@@ -73,6 +75,18 @@ impl Source for SettingsSource {
             Err(SettingsError::Missing) => Ok(None),
             Err(error) => Err(error.to_string()),
         }
+    }
+
+    fn set_mcp_enabled(
+        &self,
+        paths: &RuntimePaths,
+        server: &McpServerRef,
+        enabled: bool,
+    ) -> Result<Revision, String> {
+        let store = SettingsStore::open(&paths.config).map_err(|error| error.to_string())?;
+        crate::mcp_cli::save_enabled(&store, server, enabled)
+            .map(|saved| saved.stamp.revision)
+            .map_err(|error| error.to_string())
     }
 
     fn open(&self, paths: &RuntimePaths) -> Result<Snapshot, String> {
@@ -184,6 +198,8 @@ fn draft(settings: &Settings) -> Draft {
         skills_enabled: settings.skills.enabled,
         codex_skills: settings.skills.codex,
         claude_skills: settings.skills.claude,
+        user_skills: settings.skills.user,
+        project_skills: settings.skills.project,
         additional_skill_dirs: settings.skills.additional_dirs.clone(),
     }
 }
@@ -405,6 +421,8 @@ impl EditSession {
         settings.skills.enabled = draft.skills_enabled;
         settings.skills.codex = draft.codex_skills;
         settings.skills.claude = draft.claude_skills;
+        settings.skills.user = draft.user_skills;
+        settings.skills.project = draft.project_skills;
         settings
             .skills
             .additional_dirs
@@ -607,6 +625,98 @@ mod tests {
         assert_eq!(saved.lightpanda_executable, Some("/bin/true".into()));
     }
 
+    #[test]
+    fn mcp_switches_save_one_leaf_and_keep_comments_and_other_settings() {
+        let root = tempfile::tempdir().unwrap();
+        let paths =
+            RuntimePaths::new(root.path().join("state"), root.path().join("config")).unwrap();
+        assert_eq!(
+            SettingsSource
+                .set_mcp_enabled(&paths, &McpServerRef::Lightpanda, false)
+                .unwrap_err(),
+            SettingsError::Missing.to_string()
+        );
+        let store = SettingsStore::open(&paths.config).unwrap();
+        let initial = store.initialize(Settings::default()).unwrap();
+        let document = r#"# Reviewed settings
+schema_version = 1
+revision = 0
+system_prompt = "Keep this prompt"
+lightpanda_executable = "/bin/true"
+
+[execution]
+mode = "journal_only"
+
+[appearance]
+hide_thinking = true
+
+# Disabled until reviewed
+[mcp.servers.notes]
+transport = "stdio"
+enabled = false # flipped from /mcp
+executable = "/bin/sh"
+cwd = "/tmp"
+
+[mcp.servers.remote]
+transport = "streamable_http"
+enabled = false
+url = "https://example.invalid/mcp"
+"#;
+        let before = store.update_document(&initial.stamp, document).unwrap();
+        let notes = McpServerRef::Configured("notes".into());
+
+        assert_eq!(SettingsSource.set_mcp_enabled(&paths, &notes, true), Ok(2));
+        let saved = store.load().unwrap();
+        assert_eq!(
+            saved.toml,
+            document
+                .replace("revision = 0", "revision = 2")
+                .replace("enabled = false # flipped", "enabled = true # flipped")
+        );
+        assert_eq!(saved.settings.appearance, before.settings.appearance);
+        assert!(!saved.settings.mcp.servers["remote"].enabled());
+        assert_eq!(SettingsSource.set_mcp_enabled(&paths, &notes, true), Ok(2));
+
+        assert_eq!(
+            SettingsSource.set_mcp_enabled(&paths, &McpServerRef::Lightpanda, false),
+            Ok(3)
+        );
+        let saved = store.load().unwrap();
+        assert!(!saved.settings.lightpanda);
+        assert!(saved.toml.contains("# Disabled until reviewed"));
+        assert!(saved.settings.mcp.servers["notes"].enabled());
+        assert_eq!(saved.settings.system_prompt, "Keep this prompt");
+        assert_eq!(
+            SettingsSource.set_mcp_enabled(&paths, &McpServerRef::Lightpanda, true),
+            Ok(4)
+        );
+        assert!(store.load().unwrap().settings.lightpanda);
+
+        assert_eq!(
+            SettingsSource.set_mcp_enabled(
+                &paths,
+                &McpServerRef::Configured("missing".into()),
+                true
+            ),
+            Err("unknown MCP server".into())
+        );
+        assert_eq!(store.load().unwrap().stamp.revision, 4);
+
+        // The executable applies at the next daemon start, so a file that no
+        // longer names one refuses Enable, as /settings does.
+        let current = store.load().unwrap();
+        let mut settings = current.settings;
+        settings.lightpanda = false;
+        settings.lightpanda_executable = None;
+        store.update(&current.stamp, settings).unwrap();
+        assert_eq!(
+            SettingsSource.set_mcp_enabled(&paths, &McpServerRef::Lightpanda, true),
+            Err("configure the Lightpanda executable before enabling it".into())
+        );
+        assert_eq!(store.load().unwrap().stamp.revision, 5);
+        assert!(!root.path().join("state").exists());
+    }
+
     /// `/agents list` reads the agent permissions as the daemon does: the
     /// defaults without a file and the saved ones. While the file cannot be
     /// read whole, as with an unknown key, it reads none, since the daemon
@@ -793,12 +903,18 @@ mod tests {
         assert_eq!(first.models.len(), 2);
         assert!(first.draft.managed_omlx.is_none());
         assert!(first.max_instances.is_none());
+        assert!(first.draft.user_skills && first.draft.project_skills);
         first.draft.system_prompt = "Preserve the formatter's output.".into();
         first.draft.codex_skills = false;
+        first.draft.project_skills = false;
         first.session.save(Some(first.draft.clone())).await.unwrap();
         let stored = store.load().unwrap();
         assert_eq!(stored.settings.system_prompt, first.draft.system_prompt);
         assert!(!stored.settings.skills.codex);
+        assert!(stored.settings.skills.user && !stored.settings.skills.project);
+        assert!(stored.toml.contains("project = false"), "{}", stored.toml);
+        assert!(!stored.toml.contains("user ="), "{}", stored.toml);
+        assert!(!SettingsSource.open(&paths).unwrap().draft.project_skills);
         assert_eq!(stored.settings.skills.disabled_skills, ["example"]);
         assert!(!stored.settings.skills.claude_plugins);
         assert_eq!(stored.settings.execution, settings.execution);

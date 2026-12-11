@@ -1,6 +1,11 @@
 //! Pi 1.8.0 keyboard actions and editor dispatch.
 
-use super::{Action, App, QueuedInputKind, Screen, completion::Menu, patches::Change, search};
+use super::{
+    Action, App, QueuedInputKind, Screen,
+    completion::{self, Menu},
+    patches::Change,
+    search,
+};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{style::Style, text::Line};
 use std::time::{Duration, Instant};
@@ -162,6 +167,18 @@ impl App {
             }
             self.login_key(key, actions);
             return false;
+        }
+        // The reference agent's manager and selector replace the editor and
+        // take every key while they are on screen, also over a branch summary's
+        // progress; Ctrl+C goes back or closes them, as Escape does.
+        if self.mcp_shown() {
+            self.mcp_key(key, actions);
+            return false;
+        }
+        // The reference agent's reload box takes the editor's place and every
+        // key until the reload ends; a double Ctrl+C still exits.
+        if self.reload_shown() {
+            return ctrl_c && self.input.press_ctrl_c(Instant::now());
         }
         if self.screen == Screen::Picker {
             return self.picker_key(key, actions);
@@ -357,19 +374,28 @@ impl App {
             KeyCode::Backspace => self.editor.backspace(),
             KeyCode::Delete => self.editor.delete(),
             KeyCode::Tab if !shift => {
-                self.refresh_completion_mode(true);
+                self.refresh_completion_mode(true, false);
                 return false;
             }
             KeyCode::Char(ch) if !control && !alt => {
                 if let Err(error) = self.editor.type_character(ch) {
                     self.status = error.to_string();
                 }
-                self.refresh_completion();
+                let arguments = menu_was_active || completion::triggers_arguments(ch);
+                self.refresh_completion_mode(false, arguments);
                 return false;
             }
             _ => {}
         }
-        if menu_was_active || key.code == KeyCode::Backspace {
+        // The reference TUI's editor reopens a closed menu after deleting one
+        // character either way (Backspace, Delete, Ctrl+D), but not after
+        // deleting a word.
+        let deleted_character = match key.code {
+            KeyCode::Backspace | KeyCode::Delete => !alt,
+            KeyCode::Char('d') => control && !alt,
+            _ => false,
+        };
+        if menu_was_active || deleted_character {
             self.refresh_completion();
         }
         false
@@ -380,7 +406,8 @@ impl App {
         !(self.screen == Screen::Picker && self.session.is_none())
     }
 
-    /// Ctrl+O, which Pi's questions in a chat pass on too.
+    /// Ctrl+O, which the reference agent's questions in a chat and its
+    /// extension selector pass on too.
     pub(super) fn toggle_tool_output(&mut self) {
         // A second Ctrl+O while the first waits for patches leaves the
         // transcript as it is.
@@ -453,14 +480,24 @@ impl App {
     }
 
     pub(super) fn refresh_completion(&mut self) {
-        self.refresh_completion_mode(false);
+        self.refresh_completion_mode(false, true);
     }
 
-    fn refresh_completion_mode(&mut self, explicit_tab: bool) {
+    /// Tab forces path completion. A slash command's argument menu opens when
+    /// `arguments` allows it.
+    fn refresh_completion_mode(&mut self, explicit_tab: bool, arguments: bool) {
         let before = &self.editor.text()[..self.editor.cursor()];
         let forced = explicit_tab || self.input.menu.forced_paths();
         let opening = !self.input.menu.open();
         self.input.menu.refresh(before);
+        if arguments
+            && !forced
+            && !self.input.menu.open()
+            && let Some(found) = completion::Arguments::find(before)
+        {
+            let items = self.argument_items(found.command, found.text);
+            self.input.menu.set_arguments(&found, items);
+        }
         if opening && self.input.menu.open() {
             // The menu lists extension commands, which the permissions decide.
             self.watch_permissions();

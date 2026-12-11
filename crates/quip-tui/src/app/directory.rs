@@ -720,6 +720,7 @@ mod tests {
             description: "Review changes".into(),
             argument_hint: None,
             path: "/project/.pi/prompts/review.md".into(),
+            scope: Default::default(),
         }];
     }
 

@@ -12,8 +12,7 @@ use crate::{
     transcript::{Live, safe_text, wrap_preview},
 };
 use quip_types::{
-    ModelRetryStatus, QueuedInputKind, ResourceInventory, Run, RunState, SessionShellActivity,
-    TurnPhase,
+    ModelRetryStatus, QueuedInputKind, Run, RunState, SessionShellActivity, TurnPhase,
 };
 use ratatui::{
     Frame,
@@ -425,6 +424,29 @@ impl App {
             ));
             dock.push(Line::raw(""));
         }
+        // The reference agent's `/mcp` manager and selector replace the editor
+        // and keep the loader above.
+        if let Some(manager) = self.mcp_rows(width, height, dock.len()) {
+            dock.extend(manager);
+            dock.extend(self.footer(width));
+            return Surface {
+                document,
+                prompts,
+                dock,
+                cursor: None,
+            };
+        }
+        // So does the reference agent's reload box.
+        if let Some(rows) = self.reload_rows(width) {
+            dock.extend(rows);
+            dock.extend(self.footer(width));
+            return Surface {
+                document,
+                prompts,
+                dock,
+                cursor: None,
+            };
+        }
         dock.push(rule(width, self.border_style()));
         let editor_row = dock.len() as u16;
         dock.extend(view.lines.into_iter().map(Line::raw));
@@ -446,13 +468,8 @@ impl App {
     }
 
     fn document(&mut self, width: u16) -> (Vec<Line<'static>>, Vec<usize>) {
-        let mut lines = header(
-            width,
-            self.tools,
-            self.logo_frame,
-            &self.resources,
-            &self.extension_issues,
-        );
+        let mut lines = header(width, self.tools, self.logo_frame);
+        lines.extend_from_slice(self.loaded_resources(width));
         let offset = lines.len();
         // The calls of a live run that have not settled are drawn on every
         // frame, where they go among the cached rows (design 3.6).
@@ -600,6 +617,7 @@ impl App {
             && self.tree.is_none()
             && self.rename_dialog.is_none()
             && self.import_prompt.is_none()
+            && !self.mcp.is_open()
             && self.login.dialog.is_none()
             && self.directory_prompt.is_none()
             && width >= 7
@@ -624,13 +642,7 @@ impl App {
         // the terminal's scrollback, could change it.
         if !self.logo_visible && self.logo_frame != 0 && top_on_screen {
             self.logo_frame = 0;
-            let rows = header(
-                width,
-                self.tools,
-                0,
-                &self.resources,
-                &self.extension_issues,
-            );
+            let rows = header(width, self.tools, 0);
             for (line, row) in surface.document.iter_mut().zip(rows) {
                 *line = row;
             }
@@ -846,18 +858,33 @@ impl App {
         (!call_id.is_empty()).then(|| call_id.clone())
     }
 
+    /// The tool calls of the reply streaming below the transcript, or `None`
+    /// when no reply streams. A notice that arrives meanwhile follows it.
+    pub(super) fn streaming_reply(&self) -> Option<usize> {
+        self.preview
+            .as_ref()
+            .filter(|preview| preview.phase == TurnPhase::Generating)
+            .map(|preview| preview.tools.len())
+    }
+
     /// The streaming reply, and its prompt mark: like Pi's streaming
     /// assistant message, a reply without tool calls marks its first row.
     /// Its calls are drawn as the transcript draws calls that have not
     /// settled: live rows, or Pi's pending boxes. Also returns the ID of
-    /// each call drawn, with the first of its rows.
+    /// each call drawn, with the first of its rows. The notices that arrived
+    /// while it streamed follow its text and the tool calls it showed then,
+    /// also once it stopped until it is saved.
     fn preview_rows(
         &self,
         width: u16,
         live: &Live<'_>,
     ) -> (Vec<Line<'static>>, Option<usize>, Vec<(String, usize)>) {
         let Some(preview) = &self.preview else {
-            return (Vec::new(), None, Vec::new());
+            return (
+                self.transcript.streaming_notice_rows(width, ..),
+                None,
+                Vec::new(),
+            );
         };
         let mut lines = Vec::new();
         let mut calls = Vec::new();
@@ -887,6 +914,7 @@ impl App {
                 calls.push((tool.call_id.clone(), usize::from(spaced)));
                 lines.extend(rows);
             }
+            lines.extend(self.transcript.streaming_notice_rows(width, ..));
             return (lines, None, calls);
         }
         if preview.truncated {
@@ -904,7 +932,12 @@ impl App {
         ));
         let mark = (preview.tools.is_empty() && lines.len() > first).then_some(first);
         let mut spaced = !lines.is_empty() || !self.transcript.ends_with_row();
-        for tool in &preview.tools {
+        for (call, tool) in preview.tools.iter().enumerate() {
+            let notices = self.transcript.streaming_notice_rows(width, call..=call);
+            if !notices.is_empty() {
+                lines.extend(notices);
+                spaced = true;
+            }
             let (rows, row) = self.transcript.tool_preview_rows(
                 &tool.name,
                 &tool.arguments,
@@ -917,6 +950,10 @@ impl App {
             lines.extend(rows);
             spaced = !row;
         }
+        lines.extend(
+            self.transcript
+                .streaming_notice_rows(width, preview.tools.len()..),
+        );
         (lines, mark, calls)
     }
 
@@ -1361,13 +1398,9 @@ fn rule(width: u16, style: Style) -> Line<'static> {
     Line::styled("─".repeat(usize::from(width)), style)
 }
 
-fn header(
-    width: u16,
-    expanded: bool,
-    frame: usize,
-    resources: &ResourceInventory,
-    extension_issues: &[String],
-) -> Vec<Line<'static>> {
+/// The reference agent's startup header: the version, key hints and intro. The
+/// listing of the chat's resources follows it.
+fn header(width: u16, expanded: bool, frame: usize) -> Vec<Line<'static>> {
     let version = format!("v{}", env!("CARGO_PKG_VERSION"));
     let intro =
         "Quip can explain its own features and look up its docs. Ask it how to use or extend Quip.";
@@ -1432,57 +1465,6 @@ fn header(
                 role("dim"),
             ),
         ]));
-    }
-    if expanded {
-        // Pi draws its warning headings, such as "[Extension issues]", in the
-        // warning color.
-        for (label, entries, style, heading) in [
-            (
-                "[Context]",
-                resources
-                    .instructions
-                    .iter()
-                    .map(String::as_str)
-                    .collect::<Vec<_>>(),
-                role("muted"),
-                role("accent"),
-            ),
-            (
-                "[Prompts]",
-                resources
-                    .templates
-                    .iter()
-                    .map(|t| t.path.as_str())
-                    .collect(),
-                role("muted"),
-                role("accent"),
-            ),
-            (
-                "[Resource diagnostics]",
-                resources.diagnostics.iter().map(String::as_str).collect(),
-                role("warning"),
-                role("warning"),
-            ),
-            (
-                "[Extension issues]",
-                extension_issues.iter().map(String::as_str).collect(),
-                role("warning"),
-                role("warning"),
-            ),
-        ] {
-            if entries.is_empty() {
-                continue;
-            }
-            lines.push(Line::raw(""));
-            lines.push(Line::styled(label, heading));
-            for entry in entries {
-                lines.extend(
-                    wrap_preview(entry, width.saturating_sub(1))
-                        .into_iter()
-                        .map(|line| pad_line(line, style)),
-                );
-            }
-        }
     }
     lines.push(Line::raw(""));
     add_header_logo(&mut lines, width, expanded, frame);
@@ -1646,29 +1628,4 @@ fn prompt_tokens(usage: &quip_types::TokenUsage) -> u64 {
         .input
         .saturating_add(usage.cache_read)
         .saturating_add(usage.cache_write)
-}
-
-#[cfg(test)]
-mod header_tests {
-    use super::*;
-
-    #[test]
-    fn expanded_header_lists_extension_issues() {
-        let issues = ["Extension broken: extension could not start: NotFound".to_owned()];
-        let rows = |expanded| -> Vec<String> {
-            header(100, expanded, 0, &ResourceInventory::default(), &issues)
-                .iter()
-                .map(|line| line.to_string().trim().to_owned())
-                .collect()
-        };
-        let expanded = rows(true);
-        let label = expanded
-            .iter()
-            .position(|row| row == "[Extension issues]")
-            .expect("extension issues section");
-        assert_eq!(expanded[label + 1], issues[0]);
-        let lines = header(100, true, 0, &ResourceInventory::default(), &issues);
-        assert_eq!(lines[label].style, role("warning"));
-        assert!(!rows(false).iter().any(|row| row.contains("Extension")));
-    }
 }

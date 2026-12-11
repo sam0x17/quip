@@ -107,6 +107,21 @@ settings that name Pi levels, such as an external model's efforts. The tests
 compare the matcher and both clamps with outputs captured from Pi 1.8; the
 generators under `tests/fixtures` record the source files and hashes they ran.
 
+`skill_block` recognizes the text that a `/skill:name` command sends, so
+clients and exports can show it as a skill block. It follows version 1.8.0
+of the reference agent, whose license is retained in
+[src/UPSTREAM-LICENSE](src/UPSTREAM-LICENSE). It trims with
+`fuzzy::is_js_whitespace`, the whitespace JavaScript's `trim` removes, which
+`quip-tools` also trims skill bodies and prompt templates with.
+
+Project trust messages describe the executables a chat's folder defines, its
+MCP servers and extensions, and the decision that lets the daemon start them.
+`GetProjectTrust` reads a `ProjectTrustView`; `SetProjectTrust` sends the
+user's choice with the folder and the manifest digest the user reviewed, so a
+choice made on a folder or resources that changed since can be refused. The
+daemon evaluates and enforces trust; clients only show and record decisions. MCP and extension status rows
+say whether they come from global settings or a project folder.
+
 `GetActiveRun` requests a session's authoritative unfinished run. Paginated
 session queries use update time and ID as their cursor; paginated run queries
 order opaque IDs and do not establish creation chronology.
