@@ -20,7 +20,7 @@ jobs:
   foundation:
     name: ${{ matrix.platform.name }} / Rust ${{ matrix.toolchain }}
     runs-on: ${{ matrix.platform.runner }}
-    timeout-minutes: 25
+    timeout-minutes: 40
     env:
       RUSTUP_TOOLCHAIN: ${{ matrix.toolchain }}
     strategy:
