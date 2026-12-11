@@ -7,7 +7,8 @@
 //!   bound to it is open. Its requests are never dropped part way, so a
 //!   cancelled control command stops only its own wait.
 //! - At most [`RPC_GENERAL_CONNECTIONS`] general connections, opened when a
-//!   read needs one and closed after [`RpcTuning::general_idle`] unused.
+//!   read needs one and closed after [`RpcTuning::general_idle`] unused, by
+//!   the keepalive task, before the daemon's own idle limit closes them.
 //!   Cancelling a read drops its request, which closes its connection.
 //!
 //! Every new connection first sends `Status` and must answer within
@@ -38,7 +39,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    sync::{OwnedSemaphorePermit, Semaphore},
+    sync::{Notify, OwnedSemaphorePermit, Semaphore},
     task::JoinHandle,
     time::Instant,
 };
@@ -165,6 +166,8 @@ pub(crate) struct Pool {
     control: Arc<tokio::sync::Mutex<Option<Client>>>,
     control_used: Mutex<Instant>,
     idle: Mutex<Vec<(Client, Instant)>>,
+    /// Wakes the keepalive task when a general connection becomes idle.
+    returned: Arc<Notify>,
     general: Arc<Semaphore>,
     opened: AtomicU64,
 }
@@ -184,6 +187,7 @@ impl Pool {
             control: Arc::new(tokio::sync::Mutex::new(Some(control))),
             control_used: Mutex::new(Instant::now()),
             idle: Mutex::new(Vec::new()),
+            returned: Arc::default(),
             general: Arc::new(Semaphore::new(RPC_GENERAL_CONNECTIONS)),
             opened: AtomicU64::new(0),
         })
@@ -226,18 +230,28 @@ impl Pool {
     }
 
     /// Sends `Status` on the control connection whenever it has been idle for
-    /// the keepalive time, until the pool is dropped. Stdout plays no part.
+    /// the keepalive time, and closes general connections unused for
+    /// [`RpcTuning::general_idle`], until the pool is dropped. Stdout plays no
+    /// part.
     pub fn keep_alive(self: &Arc<Self>) -> JoinHandle<()> {
         let pool: Weak<Self> = Arc::downgrade(self);
+        let returned = self.returned.clone();
         tokio::spawn(async move {
             loop {
                 let due = {
                     let Some(pool) = pool.upgrade() else { return };
                     let used = *pool.control_used.lock().expect("control clock lock");
-                    used + pool.tuning.keepalive
+                    let keepalive = used + pool.tuning.keepalive;
+                    pool.close_idle()
+                        .map_or(keepalive, |close| close.min(keepalive))
                 };
-                tokio::time::sleep_until(due).await;
+                tokio::select! {
+                    () = tokio::time::sleep_until(due) => {}
+                    // A connection just became idle; work out when it closes.
+                    () = returned.notified() => continue,
+                }
                 let Some(pool) = pool.upgrade() else { return };
+                pool.close_idle();
                 let used = *pool.control_used.lock().expect("control clock lock");
                 if used.elapsed() >= pool.tuning.keepalive {
                     // A failed keepalive leaves the connection to be opened
@@ -246,6 +260,16 @@ impl Pool {
                 }
             }
         })
+    }
+
+    /// Closes the general connections unused for the idle time. Returns when
+    /// the next of the others is due to close.
+    fn close_idle(&self) -> Option<Instant> {
+        let mut idle = self.idle.lock().expect("idle connection lock");
+        idle.retain(|(_, since)| since.elapsed() < self.tuning.general_idle);
+        idle.iter()
+            .map(|(_, since)| *since + self.tuning.general_idle)
+            .min()
     }
 
     /// A general connection for a read of the bound chat, reused while it
@@ -273,11 +297,8 @@ impl Pool {
             .acquire_owned()
             .await
             .expect("the general connection semaphore is never closed");
-        let idle = {
-            let mut idle = self.idle.lock().expect("idle connection lock");
-            idle.retain(|(_, since)| since.elapsed() < self.tuning.general_idle);
-            idle.pop()
-        };
+        self.close_idle();
+        let idle = self.idle.lock().expect("idle connection lock").pop();
         let (client, reused) = match idle {
             Some((client, _)) => (client, true),
             None => (self.open().await?, false),
@@ -434,6 +455,7 @@ impl Drop for Lease {
                 .lock()
                 .expect("idle connection lock")
                 .push((client, Instant::now()));
+            self.pool.returned.notify_one();
         }
     }
 }
@@ -688,5 +710,46 @@ mod tests {
             pool.general().await.err().unwrap().code,
             RpcErrorCode::SessionUnavailable
         );
+    }
+
+    #[tokio::test]
+    async fn the_keepalive_task_closes_general_connections_unused_for_the_idle_time() {
+        let fixture = fixture();
+        let (control, pid) = handshake(&fixture.paths, Duration::from_secs(5))
+            .await
+            .unwrap();
+        // A keepalive due long after the connections' idle time.
+        let tuning = RpcTuning {
+            keepalive: Duration::from_secs(30),
+            general_idle: Duration::from_millis(600),
+            ..tuning()
+        };
+        let pool = Pool::new(
+            fixture.paths.clone(),
+            tuning,
+            Binding::saved(SessionId::new(), pid, 0),
+            control,
+        );
+        let keepalive = pool.keep_alive();
+        let first = pool.general().await.unwrap();
+        let second = pool.general().await.unwrap();
+        drop(first);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        drop(second);
+        tokio::time::sleep(Duration::from_millis(450)).await;
+        assert_eq!(
+            fixture.daemon.closed.load(Ordering::SeqCst),
+            1,
+            "the first connection closes after its idle time, without a read"
+        );
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(fixture.daemon.closed.load(Ordering::SeqCst), 2);
+        // The control connection stays open.
+        assert!(matches!(
+            pool.control(ClientAction::Status).await.unwrap(),
+            ServerResult::Status { .. }
+        ));
+        assert_eq!(fixture.daemon.closed.load(Ordering::SeqCst), 2);
+        keepalive.abort();
     }
 }

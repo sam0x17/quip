@@ -2411,7 +2411,8 @@ and only then writes one `rpc_ready` record; a failed start writes nothing to
 stdout and returns the reason. Each input line runs in its own task and gets
 one response with its `id` when it finishes, in any order. `hello`, `ping` and
 `cancel` answer at once. The read commands share at most two general daemon
-connections, and at most two of `get_messages`, `get_entries`, `get_tree`,
+connections, closed after 45 s unused, before the daemon's 60 s idle limit,
+and at most two of `get_messages`, `get_entries`, `get_tree`,
 `get_last_assistant_text` and `read_blob` run at a time: `get_state`,
 `get_available_models`, `get_available_thinking_levels`, `get_session_stats`,
 `get_fork_messages`, `get_commands`, `get_queue`, and the steering and
