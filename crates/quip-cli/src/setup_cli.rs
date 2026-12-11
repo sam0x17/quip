@@ -1,5 +1,5 @@
 use crate::{
-    asset_download::{self, ProgressDisplay},
+    asset_download::{self, ModelFetch, ProgressDisplay},
     migration_cli::SourceArgs,
     model_cli::{
         check_model_destination, model_name, platform_manifest, platform_weights, verify_model,
@@ -594,7 +594,8 @@ async fn prepare_model(
             )
             .into());
         }
-        asset_download::run_cancellable(&manifest, &destination, model_name(model), token).await?;
+        let fetch = ModelFetch::for_settings(settings, model, &manifest, &destination);
+        asset_download::run_model_fetch(fetch, token).await?;
     }
     verify_model(config, model, &destination, manifest.total_bytes(), token).await?;
     Ok(None)

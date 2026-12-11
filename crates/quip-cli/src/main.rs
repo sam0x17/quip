@@ -467,6 +467,7 @@ fn terminal_safe(text: &str) -> String {
 }
 
 fn main() {
+    install_tls_provider();
     if let Err(error) = launch() {
         if error.is::<doctor_cli::ChecksFailed>() {
             std::process::exit(1);
@@ -479,6 +480,20 @@ fn main() {
         eprintln!("quip: {}", terminal_safe(&error.to_string()));
         std::process::exit(exit::code_for(error.as_ref()).code());
     }
+}
+
+/// Make ring the process-default rustls provider. Quip's own clients name
+/// their provider, but the Pirate Face fallback links librqbit, whose TLS
+/// stack brings aws-lc-rs too. With both compiled in, rustls cannot choose a
+/// default, so a dependency that builds a TLS configuration without naming a
+/// provider would panic.
+fn install_tls_provider() {
+    // The provider Quip's own clients already name. rustls deprecates it only
+    // because ring has no post-quantum key exchange.
+    #[allow(deprecated)]
+    let provider = rustls::crypto::ring::default_provider();
+    // Only fails when a provider is already installed, which is just as good.
+    let _ = provider.install_default();
 }
 
 fn launch() -> Result<(), Box<dyn std::error::Error>> {
@@ -1243,6 +1258,25 @@ async fn fork_request(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ring_is_the_default_tls_provider_although_aws_lc_rs_is_linked() {
+        // The mirror's BitTorrent client links the second provider into the CLI.
+        let aws_lc_rs = rustls::crypto::aws_lc_rs::default_provider();
+        assert_eq!(format!("{:?}", aws_lc_rs.key_provider), "AwsLcRs");
+        install_tls_provider();
+        install_tls_provider();
+        let provider = rustls::crypto::CryptoProvider::get_default().expect("a default provider");
+        assert_eq!(format!("{:?}", provider.key_provider), "Ring");
+        // Without a default, two linked providers make this panic.
+        let config = rustls::ClientConfig::builder()
+            .with_root_certificates(rustls::RootCertStore::empty())
+            .with_no_client_auth();
+        assert_eq!(
+            format!("{:?}", config.crypto_provider().key_provider),
+            "Ring"
+        );
+    }
 
     #[test]
     fn terminal_safe_errors_escape_control_characters_but_keep_line_breaks() {

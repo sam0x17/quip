@@ -6,6 +6,7 @@
 //! answers.
 
 use crate::print::PrintExitError;
+use quip_models::{download::DownloadError, mirror::FetchError};
 use quip_runtime::{Client, RuntimeError, RuntimePaths};
 use std::{error::Error, fmt, io};
 
@@ -19,7 +20,8 @@ pub enum ExitCode {
     Error,
     /// A usage error (clap); in print mode, the run paused.
     Usage,
-    /// Blocked or unusable: the daemon refused, or the target cannot be used.
+    /// Blocked or unusable: the daemon refused, the target cannot be used,
+    /// or Pirate Face lists a model only for signed-in users.
     Blocked,
     /// Print mode only: the run was interrupted.
     Interrupted,
@@ -27,9 +29,11 @@ pub enum ExitCode {
     Cancelled,
     /// A choice is needed and there is no TTY or `--yes`.
     ChoiceNeeded,
-    /// Not found: an external store, a session id or a file.
+    /// Not found: an external store, a session id, a file, or a model file
+    /// Pirate Face does not mirror.
     NotFound,
-    /// A provider endpoint or the daemon is unreachable.
+    /// A provider endpoint or the daemon is unreachable, or no source could
+    /// serve a model download.
     Unreachable,
     /// A provider rejected the credentials.
     AuthRejected,
@@ -134,13 +138,44 @@ pub fn code_for(error: &(dyn Error + 'static)) -> ExitCode {
     if let Some(print) = error.downcast_ref::<PrintExitError>() {
         return print.exit_code();
     }
+    if let Some(fetch) = error.downcast_ref::<FetchError>() {
+        return fetch_code(fetch);
+    }
     if matches!(
-        error.downcast_ref::<quip_models::download::DownloadError>(),
-        Some(quip_models::download::DownloadError::Cancelled)
+        error.downcast_ref::<DownloadError>(),
+        Some(DownloadError::Cancelled)
     ) {
         return ExitCode::CtrlC;
     }
     ExitCode::Error
+}
+
+/// The exit code of a model download, which may have continued from the
+/// Pirate Face swarm.
+pub fn fetch_code(error: &FetchError) -> ExitCode {
+    match error {
+        FetchError::Cancelled
+        | FetchError::Source {
+            error: DownloadError::Cancelled,
+            ..
+        } => ExitCode::CtrlC,
+        FetchError::NotMirrored { .. } => ExitCode::NotFound,
+        FetchError::LicenceRequired { .. } => ExitCode::Blocked,
+        // Hugging Face failed with the fallback off, Pirate Face is down, or
+        // the swarm sent nothing: no source could serve the files.
+        FetchError::Source {
+            reason: Some(_), ..
+        }
+        | FetchError::MirrorUnavailable { .. }
+        | FetchError::NoPeers { .. }
+        | FetchError::Stalled { .. } => ExitCode::Unreachable,
+        // Integrity failures, local errors and Hugging Face failures that do
+        // not allow a mirror.
+        FetchError::Source { reason: None, .. }
+        | FetchError::MirrorIntegrity { .. }
+        | FetchError::DuplicateContent { .. }
+        | FetchError::Swarm(_) => ExitCode::Error,
+    }
 }
 
 #[cfg(test)]
@@ -203,6 +238,127 @@ mod tests {
         assert_eq!(code_for(missing.as_ref()), ExitCode::Error);
         let chat: Box<dyn Error> = Box::new(quip_tui::TuiError::Unreachable("gone".into()));
         assert_eq!(code_for(chat.as_ref()), ExitCode::Unreachable);
+    }
+
+    #[test]
+    fn model_downloads_exit_with_the_documented_codes() {
+        use quip_models::{
+            download::{FallbackReason, TransportFailure},
+            mirror::{
+                api::Outage,
+                plan::LicenceGate,
+                swarm::{IntegrityCause, NoPeersDetail, SwarmError},
+            },
+        };
+        use std::time::Duration;
+        let reason = || FallbackReason::AuthenticationRequired {
+            host: "huggingface.co".into(),
+            status: 403,
+            redirected: false,
+            failures: 1,
+        };
+        let cases = [
+            (FetchError::Cancelled, ExitCode::CtrlC),
+            (
+                FetchError::Source {
+                    reason: None,
+                    error: DownloadError::Cancelled,
+                },
+                ExitCode::CtrlC,
+            ),
+            (
+                FetchError::NotMirrored {
+                    model: "m".into(),
+                    reason: reason(),
+                    missing: Vec::new(),
+                    found_in: Vec::new(),
+                },
+                ExitCode::NotFound,
+            ),
+            (
+                FetchError::LicenceRequired {
+                    repository: "org/model".into(),
+                    gate: LicenceGate::NoTorrent,
+                },
+                ExitCode::Blocked,
+            ),
+            (
+                FetchError::Source {
+                    reason: Some(reason()),
+                    error: DownloadError::HttpStatus(403),
+                },
+                ExitCode::Unreachable,
+            ),
+            (
+                FetchError::MirrorUnavailable {
+                    reason: reason(),
+                    outage: Outage::Transport(TransportFailure::Dns),
+                },
+                ExitCode::Unreachable,
+            ),
+            (
+                FetchError::NoPeers {
+                    model: "m".into(),
+                    detail: NoPeersDetail::NoneFound,
+                    listed_seeders: 0,
+                    waited: Duration::from_secs(120),
+                },
+                ExitCode::Unreachable,
+            ),
+            (
+                FetchError::Stalled {
+                    model: "m".into(),
+                    live: 1,
+                    seeders: 0,
+                    available: 1,
+                    total: 2,
+                    waited: Duration::from_secs(600),
+                },
+                ExitCode::Unreachable,
+            ),
+            (
+                FetchError::Source {
+                    reason: None,
+                    error: DownloadError::DigestMismatch,
+                },
+                ExitCode::Error,
+            ),
+            (
+                FetchError::Source {
+                    reason: None,
+                    error: DownloadError::HttpStatus(404),
+                },
+                ExitCode::Error,
+            ),
+            (
+                FetchError::MirrorIntegrity {
+                    path: "a.bin".into(),
+                    repository: "org/model".into(),
+                    infohash: "0".repeat(40),
+                    cause: IntegrityCause::DigestMismatch,
+                    kept: 0,
+                    unlisted: None,
+                },
+                ExitCode::Error,
+            ),
+            (
+                FetchError::DuplicateContent {
+                    model: "m".into(),
+                    first: "a".into(),
+                    second: "b".into(),
+                },
+                ExitCode::Error,
+            ),
+            (
+                FetchError::Swarm(SwarmError::Session("no address family".into())),
+                ExitCode::Error,
+            ),
+        ];
+        for (error, expected) in cases {
+            let message = error.to_string();
+            let error: Box<dyn Error> = Box::new(error);
+            assert_eq!(code_for(error.as_ref()), expected, "{message}");
+        }
     }
 
     #[test]

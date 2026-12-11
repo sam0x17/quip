@@ -194,7 +194,7 @@ to an apply class:
 |---|---|---|
 | `client` | `auto_update`, `external_editor`, `[appearance]` | In the terminal that saved it; other terminals when they start |
 | `immediate` | `[agents.permissions]`, `lightpanda` | At the daemon's next check: the next tool call and the tool list of the next model request, also in running chats and for a request already waiting for an inference slot. A goal blocked on a permission resumes when it is granted |
-| `next_use` | the rest of `[agents]` (with its own row for `[agents.mail]`), `[mcp]`, `[extensions]`, `prompt_paths` | The next time the daemon uses it, such as before a tool call or the next mail decision |
+| `next_use` | the rest of `[agents]` (with its own row for `[agents.mail]`), `[mcp]`, `[extensions]`, `prompt_paths`, `pirate_face_fallback` | The next time the daemon uses it, such as before a tool call or the next mail decision; `pirate_face_fallback` at the start of the next model download |
 | `next_turn` | `system_prompt`, `[skills]` | When the next turn starts; a running turn keeps its prompt and skills |
 | `next_daemon_start` | `[execution]`, `[model_storage]`, `lightpanda_executable`, `lightpanda_idle_timeout_seconds` | When the daemon next starts |
 | `unused` | `[context]`, `[thinking]`, `[goals]`, `[ui]`, `[images]` | Saved; nothing reads them yet |
@@ -863,7 +863,319 @@ saves an override for the selected model under `[model_storage.locations]`.
 
 The terminal shows aggregate progress, transfer rate, and ETA. Ctrl-C keeps
 verifiable partial downloads. Run the same model command again to resume in the
-saved directory. Downloading stages the files for future activation.
+saved directory. Downloading stages the files for future activation. When
+Hugging Face is unreachable or refuses the download, it can continue from the
+Pirate Face BitTorrent swarm after a privacy notice; see
+[Model downloads and the Pirate Face fallback](#model-downloads-and-the-pirate-face-fallback).
+
+### Download retries and transport failures
+
+Every verified download retries failures that are likely to clear: model
+files, the Lightpanda binary and Linux backend files alike.
+
+| Failure | Retry |
+| --- | --- |
+| DNS lookup failed | Once, after 2 s, to confirm it. |
+| Connection failed, timed out or cut during the transfer | Up to three attempts in all, 1 s and then 4 s apart. |
+| HTTP 500, 502, 503 or 504 | Up to three attempts in all, 1 s and then 4 s apart. |
+| HTTP 403 from a host the pinned URL redirected to (a CDN) | Once, at once, from the pinned URL, because the CDN's signed URL may have expired. |
+| Anything else: a TLS handshake failure, 401, 404, 410, 429, 451, a length or SHA-256 mismatch, an unsafe destination, a busy cache | None. |
+
+When the server gave a strong validator (an ETag that is not weak), a retry
+resumes from the bytes already verified with a ranged request, and progress
+counts each byte once. Without one, the retry starts the file again from its
+first byte, so those bytes are transferred and counted again. A cancelled
+download stops at once, also during the wait. Tests use `RetryPolicy::none()`
+or zero delays.
+
+A transport failure names its cause, with the host and the attempt count
+after the file name, for example
+`artifact model.safetensors: artifact download transport failed: DNS lookup failed (huggingface.co, 2 attempts)`.
+The causes are "DNS lookup failed", "connection failed", "TLS handshake
+failed", "timed out", "connection was cut during the transfer" and "request
+failed". The TLS cause is found inside the I/O error that rustls wraps.
+
+`DownloadError::fallback_reason` marks the failures after which a mirror may
+be tried: an unreachable host (DNS, connection, TLS, timeout or a cut
+transfer), HTTP 401, 403 and 451, and any 5xx status, each after its retries.
+Its text completes a sentence that starts with the server's name:
+
+- "could not be reached (DNS lookup for huggingface.co failed twice)";
+- "could not be reached (connection to huggingface.co failed)", and the same
+  for a "TLS handshake with";
+- "did not answer in time (huggingface.co)";
+- "cut the connection during a transfer (huggingface.co)";
+- "refused anonymous access (HTTP 401: sign-in required, or the repository is
+  no longer public)";
+- "refused access to this model (HTTP 403 from cdn-lfs.hf.co, also after a
+  fresh request)", or "(HTTP 403)" from the pinned host;
+- "blocks this model for legal reasons (HTTP 451)";
+- "failed with HTTP 503 three times".
+
+Where the text says how often a failure happened, it counts only the requests
+that failed the same way as the last one. After a timeout and then two DNS
+failures, it says the DNS lookup "failed twice", while the error itself says
+"3 attempts".
+
+The `mirror` feature of `quip-models`, which `quip-cli` enables, holds the
+Pirate Face client, planner, torrent checks, the swarm transfer and the fetch
+below that joins them to the HTTP downloader.
+
+#### Model downloads and the Pirate Face fallback
+
+`quip model download`, the model step of `quip setup` and `/settings` model
+staging on the Mac all download through `mirror::fetch_model`. Each reads
+`pirate_face_fallback` from the stored settings when the download starts
+(default `true`; `quip settings set pirate_face_fallback false` turns it off).
+Hugging Face stays the only source unless it fails in one of the ways
+`fallback_reason` lists above. Lightpanda, the oMLX environment and Linux
+backend files keep the plain downloader and never fall back. The daemon
+(`quip daemon run`) is the same binary, so `mirror` is built into it too,
+but no daemon code calls `mirror::fetch_model` today. When daemon jobs
+download models (model-install MIA2), they must pass `Fallback::Off` until
+the protocol can carry the notice to a client and its answer back. Until
+then CI fails if daemon code names the fallback
+([Feature boundaries](#feature-boundaries)).
+
+When the fallback applies, the CLI prints on their own lines, above the
+progress bar:
+
+```
+Hugging Face refused access to this model (HTTP 403). Looking for Qwen4 35B A3B Standard (8-bit) on Pirate Face…
+Found 28 of 28 files on Pirate Face in mlx-community/Qwen4-35B-A3B-oQ8e-mtp (listed seeders: 0).
+Hugging Face refused access to this model (HTTP 403), so Quip is downloading Qwen4 35B A3B Standard (8-bit) (62.1 GB) from the Pirate Face BitTorrent swarm.
+Trackers, DHT nodes and peers in the swarm can see your IP address and which model you are downloading.
+Quip checks every file against its own pinned SHA-256 before installing it, and stops sharing each torrent as soon as all of its files are verified.
+To turn this fallback off: quip settings set pirate_face_fallback false
+```
+
+The last four lines are the privacy notice, shown once per download before
+any swarm contact. On a terminal the bar then counts down
+`Starting in 5 s. Press Ctrl-C to cancel.` one second at a time; Ctrl-C
+during the countdown exits 130 before a BitTorrent session exists. Without a
+terminal on stderr the notice is printed and the download continues at
+once. `/settings` shows the same messages as muted rows above its bar and
+runs the countdown in its detail line, where Escape or Ctrl-C cancels the
+save; its title reads `Downloading from Pirate Face` during the swarm phase.
+When the terminal is too short for every message, the panel keeps its title,
+bar, detail line and cancel hint and fits the newest message first: the
+earlier ones go, then the blank rows around the panel, and only then is the
+privacy notice cut, from its end, with "…".
+
+The bar's text, and the line printed every 10 seconds without a terminal,
+show what the swarm is doing, with the connected peers and seeders:
+
+- `Pirate Face: checking existing data  files 20/28`;
+- `Pirate Face: looking for peers (01:45 left) · 0 peers, 0 seeders · listed seeders 0  files 20/28`;
+- `Pirate Face: 5 peers, 2 seeders · 41.00 GB/62.06 GB  12.30 MB/s  ETA 28:16  files 20/28`.
+
+Without a terminal, a line is also printed at once after each message and
+whenever the swarm moves to another of these phases. Download sizes are in
+decimal units, as in the notice.
+
+A model download that fails exits with one of these codes:
+
+| Code | When | First line of the message |
+| --- | --- | --- |
+| 7 | Pirate Face does not have every file still needed | `Hugging Face <how>, and Pirate Face does not have every file of <model>. Missing: …` |
+| 3 | A licence-gated listing or torrent is the first route to a file | `Pirate Face lists <repository> only for signed-in users who accepted its licence (HTTP 403).`, or `… but publishes no torrent for it to anonymous clients.`, then the sign-in steps |
+| 8 | No source could serve the files: Hugging Face failed with the fallback off, Pirate Face is unavailable, no peer sent data within 2 minutes, or the swarm stalled for 10 minutes | The Hugging Face error and `Pirate Face fallback is off (pirate_face_fallback = false).`; `… and Pirate Face is unavailable too (…). Try again later.`; `No data from Pirate Face peers for <model> after 2 minutes (…)`; `The Pirate Face swarm sent no verified data for <model> in 10 minutes (…)` |
+| 1 | A file failed its pinned size or SHA-256 (from Hugging Face or the swarm), a Hugging Face failure that allows no mirror (404, 410, 429), a local error, or a swarm session that could not start | The error; a Hugging Face integrity failure adds `This is an integrity failure; Quip does not fall back to a mirror for it.` |
+| 130 | Ctrl-C, also during the countdown | `download cancelled` |
+
+Files already verified, and partial files, are kept in every case. Today
+Pirate Face lists the standard model on the Mac and the abliterated GGUF on
+Linux; the default abliterated Mac model and the standard GGUF on Linux are
+not listed, so for them the fallback ends with exit 7 unless another listing
+holds every file. Both listed torrents reported no seeders when last read,
+so exit 8 after two minutes is likely until someone seeds them.
+
+The tests of these paths in `quip-cli` (`asset_download/tests.rs` and the
+`/settings` staging tests) run the real fetch against loopback fixtures: a
+scripted Hugging Face server, a scripted Pirate Face site and an in-process
+seeder. They come from the `test-fixtures` feature of `quip-models`, which
+only `quip-cli`'s dev-dependency enables; CI checks that the `quip` command's
+own dependency tree never has it, so the command can reach only
+`pirateface.co` and the public swarm.
+
+#### Fetch with the Pirate Face fallback
+
+`mirror::fetch_model` downloads a manifest from Hugging Face and continues
+from the Pirate Face swarm when the fallback is on and Hugging Face failed in
+a way that allows it. It opens the destination's cache once and holds the
+lock through both phases. When the HTTP phase ends, its report decides, in
+this order:
+
+1. A file that failed its pinned size or SHA-256 ends the run with that
+   error, followed by "This is an integrity failure; Quip does not fall back
+   to a mirror for it." It wins even when another worker failed DNS first.
+2. Any other failure without a `fallback_reason` (404, 410, 429, an invalid
+   response, local I/O, a busy or unsafe destination) ends the run unchanged.
+3. A cancelled run ends as cancelled, and a run that verified every file
+   never contacts Pirate Face.
+4. With `Fallback::Off`, the Hugging Face failure ends the run, followed by
+   "Pirate Face fallback is off (pirate_face_fallback = false)."
+5. Otherwise the final file of every pin the HTTP phase did not verify is
+   checked on disk, with as many checks at once as the HTTP phase runs
+   workers; pins it verified are not hashed again. Only the pins that still
+   fail go to the planner, so a 28-file model with 27 files on disk sends
+   one hash to the index.
+
+The planner's errors (not mirrored, licence required, Pirate Face
+unavailable, duplicate content) all come before any swarm traffic. The
+caller's gate, `Fallback::On(gate)`, is then called once per run with a
+`SwarmNotice`, whose text is the privacy notice. No BitTorrent session exists
+until it returns `NoticeDecision::Proceed`; `Cancel`, or the caller's
+cancellation while it waits, ends the run as cancelled. `FetchUpdate` carries
+progress over the whole manifest and `FetchNotice`s: the lookup starting,
+what was found (with the number of files already verified, by Hugging Face
+or on disk), and each torrent rejected and replaced.
+
+A torrent rejected during the transfer is replaced within the run when the
+planner finds other torrents for the files it had not published. The planner
+reuses the run's lookups, so no listing, index query or torrent is requested
+twice, and it excludes the rejected torrent and every torrent the run used.
+The replacements join the same session with fresh slots, and if no byte was
+verified since the rejection, the first-data timer starts again when their
+check ends. A run replaces at most two torrents and holds at most eight; past
+that, or when nothing else holds the files, the rejection's integrity error
+ends the run. When the new lookup finds a licence gate as the first route to
+one of the files, for example a gated listing that was skipped while the
+rejected torrent held its files, the run reports the rejection and ends with
+the licence error and its sign-in steps. Replacements share what the running
+torrents leave of the 64-peer budget, at least 8 each, so a run can briefly
+reach 82 peer sockets: a plan of three torrents at 21 loses one, and five
+replacements at 8 join the two left (`swarm::MAX_PEER_SOCKETS`).
+
+The Pirate Face client sends `quip/<version>` as its user agent and no
+cookie or credential; a Hugging Face token on the manifest's artifacts never
+reaches it.
+
+#### Pirate Face swarm transfer
+
+`mirror::swarm::transfer`, which only the fetch calls, fetches the pins of a
+plan from the BitTorrent swarm with `librqbit` 9.1.0 (no default features,
+`rust-tls`). It runs one session for the whole plan, rooted in the
+destination's staging directory and holding its cache lock:
+
+- The DHT keeps its routing table in memory. There is no session persistence
+  and no fast resume, so nothing is written outside the destination.
+- Local service discovery and UPnP are off. The TCP listener takes an
+  ephemeral port on every interface and closes when the session stops.
+- Only the trackers the plan kept are announced to, and trackers and peers see
+  librqbit's own client name, `rqbit 9.1.0`.
+- Each torrent may connect to `max(8, 64 / torrents)` peers, so a plan of up
+  to eight torrents stays within 64 peer sockets. Torrents that replace a
+  rejected one can take a run to 82 (see above).
+- Peers at loopback, unspecified, RFC 1918, shared (CGNAT), link-local,
+  multicast or reserved IPv4 addresses, their IPv4-mapped forms, and IPv6
+  loopback, unique local, link-local and multicast addresses are refused. The
+  list is written to `mirror-blocklist.txt` in staging for each session,
+  loaded from its `file://` URL and removed when the transfer ends. librqbit
+  stores each range up to one past its end with a saturating add, so
+  `255.255.255.255`, which TCP cannot reach, is the one address outside it.
+- librqbit 9.1.0 needs the IPv6 address family even for IPv4 peers: its UDP
+  tracker socket binds `[::]` whatever the session options say. On a kernel
+  without IPv6 (booted with `ipv6.disable=1`), the session cannot start, and
+  the transfer fails with "the BitTorrent session could not start", naming
+  the unsupported address family. IPv6 turned off through the `disable_ipv6`
+  sysctls, as in many containers, is fine.
+
+Each torrent fetches only its assigned files, and only into the same
+`<path key>.part` slot the HTTP path uses, through `PinnedStorage`. Torrent
+paths never reach the disk, and pad and unselected files have no storage. A
+read of an unselected file fails, which librqbit's initial check treats as a
+missing file. A write to an unselected file, past a pin's size or to a
+verified file, and any other length than the pin's, make the torrent
+untrustworthy: the transfer drops it and adds it to the reject list. Bytes
+already in a slot stay whatever wrote them, an HTTP prefix included, and the
+initial check keeps the pieces whose hashes match. The slot keeps the HTTP
+path's sidecar and length until the swarm first writes into it. That first
+write rewrites the sidecar to the swarm's identity, and pieces extend the
+file as they arrive; nothing pads it to the pin's size. A swarm run that
+writes nothing, because no peer sent data or the run was cancelled first,
+therefore leaves an HTTP prefix resumable over HTTP. A part the swarm wrote
+to resumes only in a later swarm run, and a reachable Hugging Face starts it
+again.
+
+A file is published once librqbit has every piece of it. The slot is sealed
+against writes, re-hashed from disk and checked against the pin's size and
+SHA-256, then renamed into place as on the HTTP path. A file that matches its
+torrent but not its pin is deleted with its sidecar, and the torrent's
+infohash goes into `mirror-rejected.json` in staging, which keeps the newest
+256 entries and is passed to the planner as `rejected` on later runs. Files
+of that torrent published earlier in the run stay installed, and the error
+counts them. If the reject list cannot be written, the error says so, with
+the cause, instead of promising that the torrent will not be used again.
+Each torrent is deleted from the session as soon as its files are published,
+so it stops serving them, and the session stops after the last one. Until
+then peers can still read a published file, so a verified file keeps
+uploading while the rest of its torrent downloads; the privacy notice says
+so. Nothing is seeded after the download. Every librqbit task of the
+session runs under a cancellation token whose drop guard the transfer
+holds, so a transfer future dropped instead of cancelled (by `select!`, a
+timeout or an aborted task) stops listening and uploading at once.
+
+Two timers count only payload in pieces that passed their hash, starting when
+the existing partial files have been checked. With no such byte after
+120 seconds, the run ends with `SwarmError::NoPeers`, whose message says
+whether peers were found, connected or sent anything, and how many seeders
+the listing claimed. After 600 seconds without a new one it ends with
+`SwarmError::Stalled`. Both keep the partial files. librqbit counts a piece
+as verified before it adds the piece to its file's progress, and its stats
+read the counter first, so the transfer reads the counter again after each
+sample and before it deletes a torrent; the verified payload then covers
+every piece of a published file. Progress
+uses `DownloadProgress` with its `swarm` field set: the phase (checking,
+looking for peers with the time left, downloading), live and seen peers, and
+every byte received, bad pieces included.
+
+`librqbit`'s HTTP client uses rustls with aws-lc-rs, so the CLI links both
+ring and aws-lc-rs. `quip` installs ring as the process-default rustls
+provider at start; without a default, a `ClientConfig::builder()` call in any
+dependency would panic. Quip's own clients still name ring explicitly.
+
+The swarm and fetch tests run in-process seeders on `127.0.0.1` with the
+DHT, trackers and blocklist off unless a test turns one on, and scripted
+Hugging Face and Pirate Face servers, and never leave the machine. They take
+about two minutes and run one at a time. One of them
+re-runs the test binary with empty `HOME`, `XDG_*` and `TMPDIR` directories
+and checks that a transfer with the DHT on writes nothing into them.
+
+#### Manual `.torrent` layout check
+
+The planner only uses a torrent whose selected files each start on a piece
+boundary and share no piece with another file. Checking the two listed
+catalog torrents needs their metainfo, which is not fetched by any test. Run
+this only with the owner's approval each time. It downloads two `.torrent`
+files under 4 MB each, contacts no peer or tracker, and never downloads
+weights:
+
+```sh
+mkdir -p .local/pf-torrents
+for infohash in 848c7bcebda7c8cc9a9b201532bf4ab14aa5637f 73a2088e39f24e082203038d24e1b63d8ad24886; do
+  curl --fail --proto '=https' --max-redirs 0 --max-filesize 4000000 \
+    --user-agent "quip/$(cargo pkgid -p quip-models | sed 's/.*[#@]//')" \
+    --output ".local/pf-torrents/$infohash.torrent" \
+    "https://pirateface.co/api/torrents/$infohash.torrent"
+done
+QUIP_MIRROR_TORRENTS=.local/pf-torrents cargo test -p quip-models --features mirror \
+  --lib mirror::tests::torrent::manual_torrent_layout_check -- --ignored --nocapture
+rm -r .local/pf-torrents
+```
+
+The test parses each file with the planner's limits, checks every file's
+alignment, and prints the infohash, piece length, file and pad counts, and
+how many catalog pins each torrent holds by path and size. The infohashes
+come from the mlx-community and bartowski listings of 2026-12-10.
+
+`live_pirate_face_catalog_listings`, also ignored, sends the four listing
+GETs for the catalog repositories and reports their coverage by SHA-256:
+
+```sh
+cargo test -p quip-models --features mirror --lib \
+  mirror::tests::api::live_pirate_face_catalog_listings -- --ignored --nocapture
+```
 
 ### Import qwen-pi settings
 
@@ -1722,11 +2034,11 @@ user shell command.
 | 0 | Done. |
 | 1 | An error, with a message on stderr (for an export, another file with the same name). |
 | 2 | Usage error; in print mode, the run paused. |
-| 3 | Blocked or unusable: the daemon refused, a limit was hit, or the target cannot be used. |
+| 3 | Blocked or unusable: the daemon refused, a limit was hit, the target cannot be used, or Pirate Face lists a model only for signed-in users. |
 | 4, 5 | Print mode only: interrupted, cancelled. |
 | 6 | A choice is needed and there is no terminal or `--yes`. |
-| 7 | Not found: an external store, a session id, a chat or a file. |
-| 8 | Unreachable: no daemon is running. |
+| 7 | Not found: an external store, a session id, a chat or a file, or model files Pirate Face does not mirror. |
+| 8 | Unreachable: no daemon is running, or no source could serve a model download. |
 | 9 | Reserved: a provider rejected the credentials. |
 | 130 | This client received Ctrl-C. |
 
@@ -3180,6 +3492,13 @@ must stay usable without either implementation. The example extension builds by
 itself with only `quip-tools/sdk`, and its normal dependency tree must exclude
 the runtime, Tokio, the MCP client, and native search/process libraries.
 
+`quip-cli` enables the `mirror` feature of `quip-models`, and the daemon
+(`quip daemon run`) is the same binary, so no feature boundary keeps the
+Pirate Face fallback out of it. CI instead fails if `quip-cli`'s
+`daemon_cli.rs` or the sources of `quip-runtime`, `quip-agent` or
+`quip-store` name `mirror::`, `fetch_model` or `Fallback::On`, since a
+daemon job cannot show the privacy notice.
+
 The TUI's normal, build, and development dependency trees must exclude
 `quip-agent`, `quip-store`, `quip-models`, and `quip-tools`. Its
 `quip-runtime` dependency must enable exactly the `client` feature. CI builds
@@ -3215,6 +3534,20 @@ there reports the full file system and leaves nothing behind
 Formatting,
 Clippy, and rustdoc use the development compiler. The small dependency and
 package inspectors use the hosted runner's Python 3 standard library.
+
+The Pirate Face swarm client (`librqbit` with `rust-tls`) brings `aws-lc-rs`,
+whose `aws-lc-sys` 0.47.0 compiles AWS-LC from C. It picks its `cc` builder
+on macOS and on Linux x86_64 and aarch64 (gnu), so a build needs a C compiler
+but not CMake. `rust:1.100.0-slim` and `rust:1.89.0-slim`, which have `gcc`
+and no `cmake`, built it on Linux arm64 and on emulated x86_64 when it
+arrived. It added 131 packages to `Cargo.lock` (363 to 494). A release `quip`
+on macOS arm64 grew from 34,134,320 to 36,051,296 bytes while nothing calls
+the transfer, and to 39,724,096 bytes (5.3 MiB more than before) in a probe
+build that calls it. A cold
+`cargo test --workspace --all-targets --all-features --locked --no-run` in
+`rust:1.100.0-slim` on Linux arm64, limited to four CPUs, took 179 s instead
+of 132 s, and the `quip-models` tests run about 75 s longer, mostly the swarm
+tests one after another.
 
 Every crate under `crates/` is published to crates.io; the example under
 `examples/` sets `publish = false`. [Releasing](releasing.md) describes the

@@ -87,10 +87,14 @@ impl Machine for System {
                             &desired,
                             model,
                             control.cancellation(),
-                            move |phase, sample| {
-                                let (percent, detail) =
-                                    crate::asset_download::progress_summary(sample);
-                                progress.transfer(phase, percent, detail);
+                            move |stage| match stage {
+                                crate::model_cli::Stage::Progress(phase, sample) => {
+                                    let (percent, detail) =
+                                        crate::asset_download::progress_summary(sample);
+                                    progress.transfer(phase, percent, detail);
+                                }
+                                crate::model_cli::Stage::Notice(text) => progress.notice(&text),
+                                crate::model_cli::Stage::Detail(text) => progress.detail(text),
                             },
                         )
                         .await?;

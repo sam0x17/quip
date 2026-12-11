@@ -657,6 +657,9 @@ impl Modal {
         self.hit_rows.clear();
         let mut rows = vec![Line::raw("")];
         let mut cursor = None;
+        // Blank rows around the body that a transfer's notice takes when
+        // the panel is short: first the one below, then the one above.
+        let mut padding_taken = 0;
         if let Some(save) = &self.result {
             let state = save.progress.borrow();
             match &*state {
@@ -675,9 +678,11 @@ impl Modal {
                     phase,
                     percent,
                     detail,
+                    notices,
                 } => {
                     let model = self.draft.model_alias.as_deref().unwrap_or_default();
-                    push_text(&mut rows, &format!("{phase} {model}"), " ", width, accent);
+                    let mut title = Vec::new();
+                    push_text(&mut title, &format!("{phase} {model}"), " ", width, accent);
                     let cells = usize::from(width.saturating_sub(10).min(40));
                     let filled = cells * usize::from(*percent) / 100;
                     let bar = format!(
@@ -685,8 +690,33 @@ impl Modal {
                         "━".repeat(filled),
                         "─".repeat(cells - filled)
                     );
-                    push_text(&mut rows, &bar, " ", width, accent);
-                    push_text(&mut rows, detail, " ", width, muted);
+                    let mut progress = Vec::new();
+                    push_text(&mut progress, &bar, " ", width, accent);
+                    push_text(&mut progress, detail, " ", width, muted);
+                    // The title, bar, detail and cancel hint always show,
+                    // with any error; the notice gets the rest of `height`.
+                    // The renderer drops the dock's top rows when it is
+                    // taller than the screen, which would cut the title and
+                    // then the start of the privacy notice.
+                    let fixed = 2
+                        + title.len()
+                        + progress.len()
+                        + 1
+                        + error_height(self.error.as_deref(), width, muted);
+                    let (notice, taken) = notice_rows(
+                        notices,
+                        width,
+                        usize::from(height).saturating_sub(fixed),
+                        2,
+                        muted,
+                    );
+                    padding_taken = taken;
+                    if padding_taken == 2 {
+                        rows.clear();
+                    }
+                    rows.extend(title);
+                    rows.extend(notice);
+                    rows.extend(progress);
                 }
             }
             if matches!(*state, SaveStatus::Preparing | SaveStatus::Transfer { .. }) {
@@ -797,13 +827,10 @@ impl Modal {
                         hint(SELECT_HINT, muted)
                     };
                     // Reserve space for the position, controls, bottom padding and any error.
-                    let error_height = self.error.as_ref().map_or(0, |error| {
-                        let mut lines = Vec::new();
-                        push_text(&mut lines, error, " ", width, muted);
-                        1 + lines.len()
-                    });
                     let available = usize::from(height)
-                        .saturating_sub(rows.len() + 4 + error_height)
+                        .saturating_sub(
+                            rows.len() + 4 + error_height(self.error.as_deref(), width, muted),
+                        )
                         .max(1);
                     self.hit_rows = push_choices(
                         &mut rows,
@@ -855,7 +882,9 @@ impl Modal {
             rows.push(Line::raw(""));
             push_text(&mut rows, error, " ", width, muted);
         }
-        rows.push(Line::raw(""));
+        if padding_taken == 0 {
+            rows.push(Line::raw(""));
+        }
         (rows, cursor)
     }
 
@@ -924,6 +953,93 @@ fn push_text(rows: &mut Vec<Line<'static>>, text: &str, prefix: &str, width: u16
             used += columns;
         }
         rows.push(padded_text(rendered, style));
+    }
+}
+
+/// The rows `error` takes below the body, with the blank row before it.
+fn error_height(error: Option<&str>, width: u16, muted: Style) -> usize {
+    error.map_or(0, |error| {
+        let mut lines = Vec::new();
+        push_text(&mut lines, error, " ", width, muted);
+        1 + lines.len()
+    })
+}
+
+/// A transfer's `notices` in at most `budget` rows, and how many of the
+/// body's `padding` blank rows they also take. The newest message comes
+/// first: it may take the blank rows, and if even they are not enough it
+/// keeps its first rows and ends in "…", so the privacy notice never loses
+/// its first line to the messages before it. Earlier messages follow, newest
+/// first, while each fits whole in what is left of `budget`, and keep their
+/// order on screen.
+fn notice_rows(
+    notices: &[String],
+    width: u16,
+    budget: usize,
+    padding: usize,
+    style: Style,
+) -> (Vec<Line<'static>>, usize) {
+    let Some((newest, earlier)) = notices.split_last() else {
+        return (Vec::new(), 0);
+    };
+    let mut last = Vec::new();
+    push_words(&mut last, newest, " ", width, style);
+    let room = (budget + padding).max(1);
+    if last.len() > room {
+        last.truncate(room);
+        if let Some(row) = last.last_mut() {
+            *row = ellipsized(&row.to_string(), width, style);
+        }
+    }
+    let taken = last.len().saturating_sub(budget).min(padding);
+    let mut left = budget.saturating_sub(last.len());
+    let mut before = Vec::new();
+    for notice in earlier.iter().rev() {
+        let mut message = Vec::new();
+        push_words(&mut message, notice, " ", width, style);
+        if message.len() > left {
+            break;
+        }
+        left -= message.len();
+        before.push(message);
+    }
+    let mut rows: Vec<Line<'static>> = before.into_iter().rev().flatten().collect();
+    rows.extend(last);
+    (rows, taken)
+}
+
+/// The row `row`, which [`push_text`] laid out, cut to end in "…" within
+/// `width`.
+fn ellipsized(row: &str, width: u16, style: Style) -> Line<'static> {
+    let body_width = usize::from(width).saturating_sub(2).max(1);
+    let content = row.strip_prefix(' ').unwrap_or(row).trim_end();
+    let mut kept = String::new();
+    for grapheme in content.graphemes(true) {
+        if kept.width() + grapheme.width() + 1 > body_width {
+            break;
+        }
+        kept.push_str(grapheme);
+    }
+    padded_text(format!(" {}…", kept.trim_end()), style)
+}
+
+/// [`push_text`], breaking lines at spaces, so a command in the text stays
+/// whole where it fits.
+fn push_words(rows: &mut Vec<Line<'static>>, text: &str, prefix: &str, width: u16, style: Style) {
+    let body_width = usize::from(width).saturating_sub(prefix.width() + 1).max(1);
+    for line in safe_text(text).lines() {
+        let mut current = String::new();
+        for word in line.split_whitespace() {
+            if !current.is_empty() && current.width() + 1 + word.width() > body_width {
+                push_text(rows, &current, prefix, width, style);
+                current.clear();
+            }
+            if !current.is_empty() {
+                current.push(' ');
+            }
+            current.push_str(word);
+        }
+        push_text(rows, &current, prefix, width, style);
     }
 }
 
@@ -1501,6 +1617,163 @@ mod tests {
         assert!(!modal.take_outcome().unwrap().close);
         assert_eq!(modal.draft.model_alias.as_deref(), Some("qwen4-standard"));
         assert_eq!(modal.error.as_deref(), Some("Download cancelled."));
+    }
+
+    /// A short panel keeps its title, bar, countdown and hint, and gives up
+    /// the messages before the privacy notice, then the blank rows, before
+    /// any of the notice; the renderer cuts a taller dock from the top.
+    #[test]
+    fn a_short_panel_keeps_the_privacy_notice_and_drops_earlier_messages_first() {
+        let (_, mut modal) = fixture(false);
+        modal.draft.model_alias = Some("qwen4-standard".into());
+        let (control, progress) = SaveControl::new();
+        let (_sender, result) = oneshot::channel();
+        modal.result = Some(PendingSave {
+            control: control.clone(),
+            progress,
+            result,
+        });
+        control.transfer("Downloading", 3, "1.86 GB/62.06 GB".into());
+        control.notice(
+            "Hugging Face refused access to this model (HTTP 403). Looking for Qwen4 35B A3B Standard (8-bit) on Pirate Face…",
+        );
+        control.notice(
+            "Found 28 of 28 files on Pirate Face in mlx-community/Qwen4-35B-A3B-oQ8e-mtp (listed seeders: 0).",
+        );
+        control.notice(
+            "Hugging Face refused access to this model (HTTP 403), so Quip is downloading Qwen4 35B A3B Standard (8-bit) (62.1 GB) from the Pirate Face BitTorrent swarm.\n\
+             Trackers, DHT nodes and peers in the swarm can see your IP address and which model you are downloading.\n\
+             Quip checks every file against its own pinned SHA-256 before installing it, and stops sharing each torrent as soon as all of its files are verified.\n\
+             To turn this fallback off: quip settings set pirate_face_fallback false",
+        );
+        control.detail("Starting in 5 s. Press Ctrl-C to cancel.".into());
+        let mut screen = |width, height| -> Vec<String> {
+            modal
+                .rows(width, height, Style::default(), Style::default())
+                .0
+                .iter()
+                .map(ToString::to_string)
+                .collect()
+        };
+        let has = |screen: &[String], text: &str| screen.iter().any(|row| row.contains(text));
+
+        // Tall enough for everything, with the blank rows around it.
+        let tall = screen(80, 40);
+        assert!(has(&tall, "Looking for Qwen4") && has(&tall, "Found 28 of 28"));
+        assert!(tall[0].trim().is_empty() && tall.last().unwrap().trim().is_empty());
+
+        for (width, height) in [(80, 12), (80, 14), (60, 16), (100, 11)] {
+            let rows = screen(width, height);
+            assert!(rows.len() <= usize::from(height), "{height}: {rows:#?}");
+            assert!(has(&rows, "Downloading qwen4-standard"), "{rows:#?}");
+            assert!(has(&rows, "BitTorrent"), "{rows:#?}");
+            assert!(has(&rows, "pirate_face_fallback false"), "{rows:#?}");
+            assert!(has(&rows, "  3%"), "{rows:#?}");
+            assert!(has(&rows, "Starting in 5 s."), "{rows:#?}");
+            assert!(has(&rows, "escape/ctrl+c"), "{rows:#?}");
+            // The earlier messages went first.
+            assert!(!has(&rows, "Looking for Qwen4"), "{rows:#?}");
+        }
+
+        // Too short for the whole notice: it keeps its first line and ends
+        // in an ellipsis within the panel's width.
+        let rows = screen(80, 9);
+        assert!(rows.len() <= 9, "{rows:#?}");
+        assert!(has(&rows, "Downloading qwen4-standard"), "{rows:#?}");
+        assert!(has(
+            &rows,
+            "Hugging Face refused access to this model (HTTP 403), so Quip"
+        ));
+        assert!(!has(&rows, "pirate_face_fallback false"), "{rows:#?}");
+        let cut = rows
+            .iter()
+            .find(|row| row.trim_end().ends_with('…'))
+            .unwrap_or_else(|| panic!("no ellipsis in {rows:#?}"));
+        assert!(cut.width() < 80, "{cut:?}");
+        assert!(has(&rows, "Starting in 5 s.") && has(&rows, "escape/ctrl+c"));
+    }
+
+    #[test]
+    fn a_pirate_face_notice_shows_above_the_bar_and_the_countdown_can_be_cancelled() {
+        let (_, mut modal) = fixture(false);
+        modal.draft.model_alias = Some("qwen4-standard".into());
+        let (control, progress) = SaveControl::new();
+        let (_sender, result) = oneshot::channel();
+        modal.result = Some(PendingSave {
+            control: control.clone(),
+            progress,
+            result,
+        });
+        control.transfer("Downloading", 40, "24.80 GB/62.06 GB".into());
+        control.notice("Hugging Face refused access to this model (HTTP 403). Looking for Qwen4 on Pirate Face…");
+        control.notice(
+            "Hugging Face refused access to this model (HTTP 403), so Quip is downloading Qwen4 (37.3 GB) from the Pirate Face BitTorrent swarm.\nTo turn this fallback off: quip settings set pirate_face_fallback false",
+        );
+        control.detail("Starting in 5 s. Press Ctrl-C to cancel.".into());
+        assert!(modal.progress_changed());
+        let screen: Vec<String> = modal
+            .rows(80, 40, Style::default(), Style::default())
+            .0
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        let position = |text: &str| {
+            screen
+                .iter()
+                .position(|line| line.contains(text))
+                .unwrap_or_else(|| panic!("missing {text:?} in {screen:#?}"))
+        };
+        let title = position("Downloading qwen4-standard");
+        let looking = position("Hugging Face refused access");
+        let off = position("quip settings set pirate_face_fallback false");
+        let bar = position("40%");
+        let countdown = position("Starting in 5 s.");
+        assert!(title < looking && looking < off && off < bar && bar < countdown);
+        // Broken at spaces within the panel's width.
+        assert!(
+            screen
+                .iter()
+                .all(|line| line.trim_end().chars().count() <= 80)
+        );
+        let words: Vec<&str> = screen
+            .iter()
+            .flat_map(|line| line.split_whitespace())
+            .collect();
+        for word in ["BitTorrent", "Pirate", "Looking", "pirate_face_fallback"] {
+            assert!(words.contains(&word), "{word} in {screen:#?}");
+        }
+
+        // Progress keeps the notice and replaces the countdown.
+        control.transfer(
+            "Downloading from Pirate Face",
+            41,
+            "Pirate Face: 1 peer, 1 seeder".into(),
+        );
+        let screen: Vec<String> = modal
+            .rows(60, 40, Style::default(), Style::default())
+            .0
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert!(
+            screen
+                .iter()
+                .any(|line| line.contains("pirate_face_fallback false"))
+        );
+        assert!(screen.iter().any(|line| line.contains("1 peer, 1 seeder")));
+        assert!(!screen.iter().any(|line| line.contains("Starting in")));
+
+        assert_eq!(modal.key(key(KeyCode::Esc)), Effect::Stay);
+        assert!(control.cancellation().is_cancelled());
+        control.notice("late");
+        control.detail("late".into());
+        assert!(
+            modal
+                .rows(60, 40, Style::default(), Style::default())
+                .0
+                .iter()
+                .all(|line| !line.to_string().contains("late"))
+        );
     }
 
     #[test]
