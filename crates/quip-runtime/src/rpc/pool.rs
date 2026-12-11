@@ -18,12 +18,14 @@
 //! daemon is the one that holds the chat. A chat whose journal head is behind
 //! what the process already saw was created again, as after the anchor was
 //! lost, so the binding is lost and chat commands fail with
-//! `session_unavailable`.
+//! `session_unavailable`; so is a replay the daemon refuses as a conflict. A
+//! refusal that may pass, such as `busy` while the daemon prepares a
+//! shutdown, fails only the read that opened the connection.
 
 use super::{RpcTuning, daemon_error, incompatible, session_unavailable};
 use crate::{Client, RuntimeError, RuntimePaths};
 use quip_types::{
-    ClientAction, CommandResult, EventSequence, ServerResult, SessionId,
+    ClientAction, CommandResult, ErrorCode, EventSequence, ServerResult, SessionId,
     rpc::{RPC_GENERAL_CONNECTIONS, RpcError, RpcErrorCode},
 };
 use std::{
@@ -320,7 +322,17 @@ impl Pool {
         match client.request(open.clone()).await {
             Ok(ServerResult::Command(outcome)) if matches!(&outcome.result, CommandResult::Session(session) if session.id == session_id) =>
                 {}
-            Ok(_) | Err(RuntimeError::Remote(_)) => return Err(self.binding.lose()),
+            // An answer for another chat, or a refusal of the replay itself,
+            // as when another chat took the ID, means the replay can never
+            // bind.
+            Ok(_) => return Err(self.binding.lose()),
+            Err(RuntimeError::Remote(error))
+                if matches!(error.code, ErrorCode::Conflict | ErrorCode::InvalidRequest) =>
+            {
+                return Err(self.binding.lose());
+            }
+            // Anything else may pass, as `busy` while the daemon prepares a
+            // shutdown it may still refuse, so the binding stays.
             Err(error) => return Err(daemon_error(error)),
         }
         let heads = ClientAction::WaitEvents {
@@ -589,6 +601,42 @@ mod tests {
             Binding::ephemeral(id, open_ephemeral(id), 77, 0),
             control,
         );
+        assert_eq!(
+            pool.general().await.err().unwrap().code,
+            RpcErrorCode::SessionUnavailable
+        );
+    }
+
+    #[tokio::test]
+    async fn a_replay_refused_while_the_daemon_is_busy_keeps_the_binding() {
+        let fixture = fixture();
+        let id = SessionId::new();
+        let (control, pid) = handshake(&fixture.paths, Duration::from_secs(5))
+            .await
+            .unwrap();
+        let pool = Pool::new(
+            fixture.paths.clone(),
+            tuning(),
+            Binding::ephemeral(id, open_ephemeral(id), pid, 0),
+            control,
+        );
+        // As while a shutdown the daemon then refuses is being prepared.
+        fixture.daemon.refuse_replay(ErrorCode::Busy);
+        let busy = pool.general().await.err().unwrap();
+        assert_eq!(busy.code, RpcErrorCode::Busy);
+        assert!(busy.code.retryable());
+        fixture.daemon.refuse_replay(ErrorCode::Internal);
+        let failed = pool.general().await.err().unwrap();
+        assert_eq!(failed.code, RpcErrorCode::Internal);
+        // Once the daemon admits work again, the next read binds.
+        let held = pool.general().await.unwrap();
+        assert!(pool.binding.check().is_ok());
+
+        // A conflict, as when another chat took the ID, cannot pass.
+        fixture.daemon.refuse_replay(ErrorCode::Conflict);
+        let lost = pool.general().await.err().unwrap();
+        assert_eq!(lost.code, RpcErrorCode::SessionUnavailable);
+        drop(held);
         assert_eq!(
             pool.general().await.err().unwrap().code,
             RpcErrorCode::SessionUnavailable

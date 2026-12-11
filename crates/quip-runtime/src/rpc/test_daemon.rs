@@ -52,6 +52,11 @@ pub(crate) fn session(id: SessionId, created_at: u64) -> Session {
 }
 
 impl FakeDaemon {
+    /// Makes the next creation replay fail with `code`.
+    pub fn refuse_replay(&self, code: ErrorCode) {
+        self.refusals.lock().unwrap().push_back(code);
+    }
+
     fn answer(&self, action: ClientAction) -> Result<ServerResult, ProtocolError> {
         match action {
             ClientAction::Status => {
