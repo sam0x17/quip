@@ -2,7 +2,7 @@
 //! `get_events`, which pages the bound chat's journal events.
 
 use super::{Data, Outcome, fields};
-use crate::rpc::{Shared, events::Change, unexpected};
+use crate::rpc::{Shared, events::Change, pool::Pool, unexpected};
 use quip_types::{
     ClientAction, EventSequence, ServerResult,
     rpc::{RPC_EVENT_PAGE_LIMIT, RpcError},
@@ -29,15 +29,15 @@ struct Subscribe {
 }
 
 /// The chat's journal head, read on the control connection.
-async fn session_head(shared: &Arc<Shared>) -> Result<EventSequence, RpcError> {
+async fn session_head(pool: &Arc<Pool>) -> Result<EventSequence, RpcError> {
     let heads = ClientAction::WaitEvents {
-        session_id: shared.pool.binding.session_id,
+        session_id: pool.binding.session_id,
         after: 0,
         limit: 0,
         preview: None,
         wait_ms: 0,
     };
-    match shared.pool.control(heads).await? {
+    match pool.control(heads).await? {
         ServerResult::EventWait(wait) => Ok(wait.session_head),
         _ => Err(unexpected("event")),
     }
@@ -56,8 +56,9 @@ pub(super) async fn subscribe(shared: &Arc<Shared>, record: Value) -> Outcome {
         previews,
         images,
     } = fields("subscribe", record)?;
-    shared.pool.binding.check()?;
-    let head = session_head(shared).await?;
+    let pool = shared.pool();
+    pool.binding.check()?;
+    let head = session_head(&pool).await?;
     if let Some(after) = after
         && after > head
     {
@@ -71,7 +72,11 @@ pub(super) async fn subscribe(shared: &Arc<Shared>, record: Value) -> Outcome {
         previews,
         inline_images: images.map(|images| images == Images::Inline),
     };
-    let cursor = shared.events.subscribe(change, after).await?;
+    // A cursor from another chat's journal means nothing to the stream.
+    let cursor = shared
+        .events
+        .subscribe(change, pool.binding.generation, after)
+        .await?;
     Ok(Data::Value(json!({"cursor": cursor, "head": head})))
 }
 
@@ -85,9 +90,10 @@ struct GetEvents {
 /// native form: at most `limit` of them, up to 256, and the chat's head.
 pub(super) async fn get_events(shared: &Arc<Shared>, record: Value) -> Outcome {
     let GetEvents { after, limit } = fields("get_events", record)?;
-    let mut lease = shared.pool.general().await?;
+    let pool = shared.pool();
+    let mut lease = pool.general().await?;
     let page = ClientAction::WaitEvents {
-        session_id: shared.pool.binding.session_id,
+        session_id: pool.binding.session_id,
         after,
         limit: limit
             .unwrap_or(RPC_EVENT_PAGE_LIMIT)

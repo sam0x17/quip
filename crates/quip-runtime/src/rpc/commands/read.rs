@@ -57,9 +57,10 @@ async fn catalog(lease: &mut Lease) -> Result<Vec<ChatModel>, RpcError> {
 
 /// `get_state`: Pi's keys, then Quip's.
 pub(super) async fn get_state(shared: &Arc<Shared>) -> Outcome {
-    let binding = &shared.pool.binding;
+    let pool = shared.pool();
+    let binding = &pool.binding;
     let session_id = binding.session_id;
-    let mut lease = shared.pool.general().await?;
+    let mut lease = pool.general().await?;
     let (session, branch) = chat(&mut lease, session_id).await?;
     let ServerResult::ActiveRun(run) = lease
         .request(ClientAction::GetActiveRun { session_id })
@@ -149,12 +150,16 @@ pub(super) async fn get_state(shared: &Arc<Shared>) -> Outcome {
     );
     state.insert("contextTokens".into(), display.context_tokens.into());
     state.insert("eventCursor".into(), binding.cursor().into());
+    // The revisions `expectedRevision` names: the chat's, for renames and
+    // deletion, and its model settings', for model changes.
+    state.insert("sessionRevision".into(), session.metadata_revision.into());
+    state.insert("modelRevision".into(), models.preferences.revision.into());
     Ok(Data::Value(state.into()))
 }
 
 /// `get_available_models`, which needs no chat.
 pub(super) async fn get_available_models(shared: &Arc<Shared>) -> Outcome {
-    let mut lease = shared.pool.general_without_chat().await?;
+    let mut lease = shared.pool().general_without_chat().await?;
     let models: Vec<_> = catalog(&mut lease)
         .await?
         .iter()
@@ -164,8 +169,9 @@ pub(super) async fn get_available_models(shared: &Arc<Shared>) -> Outcome {
 }
 
 pub(super) async fn get_available_thinking_levels(shared: &Arc<Shared>) -> Outcome {
-    let mut lease = shared.pool.general().await?;
-    let state = chat_models(&mut lease, shared.pool.binding.session_id).await?;
+    let pool = shared.pool();
+    let mut lease = pool.general().await?;
+    let state = chat_models(&mut lease, pool.binding.session_id).await?;
     let model = state
         .models
         .iter()
@@ -205,8 +211,9 @@ fn older(page: &[ConversationNode]) -> Option<NodeId> {
 /// `get_session_stats`. `contextUsage` is the terminal footer's figure: the
 /// newest reply's prompt and output against the chat's context window.
 pub(super) async fn get_session_stats(shared: &Arc<Shared>) -> Outcome {
-    let session_id = shared.pool.binding.session_id;
-    let mut lease = shared.pool.general().await?;
+    let pool = shared.pool();
+    let session_id = pool.binding.session_id;
+    let mut lease = pool.general().await?;
     let (session, branch) = chat(&mut lease, session_id).await?;
     let ServerResult::SessionStats(stats) = lease
         .request(ClientAction::GetSessionStats { session_id })
@@ -284,7 +291,7 @@ fn text_blocks<'a>(
 
 /// Reads the stored text of messages whole, failing with `too_large` before
 /// reading anything when their text together exceeds the record limit.
-async fn stored_text(
+pub(super) async fn stored_text(
     lease: &mut Lease,
     contents: &[&[ContentBlock]],
     what: &str,
@@ -311,7 +318,7 @@ async fn stored_text(
 
 /// A message's text blocks joined without a separator, as Pi's
 /// `contentText(content, "")`, with stored text from `bodies`.
-fn text_of(content: &[ContentBlock], bodies: &HashMap<String, Vec<u8>>) -> String {
+pub(super) fn text_of(content: &[ContentBlock], bodies: &HashMap<String, Vec<u8>>) -> String {
     let mut text = String::new();
     for block in text_blocks([content]) {
         match block {
@@ -330,8 +337,9 @@ fn text_of(content: &[ContentBlock], bodies: &HashMap<String, Vec<u8>>) -> Strin
 /// `get_fork_messages`: the user messages with text on every branch of the
 /// chat, in the order they were appended, as Pi lists its session's entries.
 pub(super) async fn get_fork_messages(shared: &Arc<Shared>) -> Outcome {
-    let session_id = shared.pool.binding.session_id;
-    let mut lease = shared.pool.general().await?;
+    let pool = shared.pool();
+    let session_id = pool.binding.session_id;
+    let mut lease = pool.general().await?;
     let hint = "read them with get_entries in pages with since and limit, or with blobs \"ref\"";
     let mut prompts = Vec::new();
     let mut bytes = 0_u64;
@@ -421,8 +429,9 @@ fn last_reply(payload: &NodePayload) -> Option<&[ContentBlock]> {
 /// `get_last_assistant_text`: the text of the newest reply on the active
 /// path that [`last_reply`] accepts, trimmed, or null when it has none.
 pub(super) async fn get_last_assistant_text(shared: &Arc<Shared>) -> Outcome {
-    let session_id = shared.pool.binding.session_id;
-    let mut lease = shared.pool.general().await?;
+    let pool = shared.pool();
+    let session_id = pool.binding.session_id;
+    let mut lease = pool.general().await?;
     let (_, branch) = chat(&mut lease, session_id).await?;
     let mut before = None;
     let reply = 'path: loop {
@@ -459,8 +468,9 @@ pub(super) async fn get_last_assistant_text(shared: &Arc<Shared>) -> Outcome {
 /// `get_commands`: extension commands, then prompt templates. Quip loads
 /// skills with its `load_skill` tool, so there are no `skill:` entries.
 pub(super) async fn get_commands(shared: &Arc<Shared>) -> Outcome {
-    let session_id = shared.pool.binding.session_id;
-    let mut lease = shared.pool.general().await?;
+    let pool = shared.pool();
+    let session_id = pool.binding.session_id;
+    let mut lease = pool.general().await?;
     let (session, _) = chat(&mut lease, session_id).await?;
     let ServerResult::SessionResources(resources) = lease
         .request(ClientAction::GetSessionResources { session_id })
@@ -516,8 +526,9 @@ pub(super) async fn get_commands(shared: &Arc<Shared>) -> Outcome {
 /// `get_queue`: the queued steering and follow-up messages, as previews of
 /// up to 256 characters.
 pub(super) async fn get_queue(shared: &Arc<Shared>) -> Outcome {
-    let session_id = shared.pool.binding.session_id;
-    let mut lease = shared.pool.general().await?;
+    let pool = shared.pool();
+    let session_id = pool.binding.session_id;
+    let mut lease = pool.general().await?;
     let (_, branch) = chat(&mut lease, session_id).await?;
     let ServerResult::QueuedInputs(queued) = lease
         .request(ClientAction::GetQueuedInputs {
@@ -576,10 +587,10 @@ struct MessagePage {
 async fn context_messages(
     shared: &Shared,
     lease: &mut Lease,
+    session_id: SessionId,
     offset: u32,
     limit: u32,
 ) -> Result<Vec<ContextMessage>, RpcError> {
-    let session_id = shared.pool.binding.session_id;
     let end = offset.saturating_add(limit);
     'attempt: for _ in 0..CONTEXT_ATTEMPTS {
         let mut messages = Vec::new();
@@ -623,12 +634,20 @@ async fn context_messages(
 /// text and images as references.
 pub(super) async fn get_messages(shared: &Arc<Shared>, record: Value) -> Outcome {
     let page: MessagePage = fields("get_messages", record)?;
-    let mut lease = shared.pool.general().await?;
+    let pool = shared.pool();
+    let mut lease = pool.general().await?;
     let limit = page.limit.unwrap_or(u32::MAX);
     let messages = if limit == 0 {
         Vec::new()
     } else {
-        context_messages(shared, &mut lease, page.offset, limit).await?
+        context_messages(
+            shared,
+            &mut lease,
+            pool.binding.session_id,
+            page.offset,
+            limit,
+        )
+        .await?
     };
     let models = catalog(&mut lease).await?;
     let bodies = match page.blobs {
@@ -740,8 +759,9 @@ pub(super) async fn get_entries(shared: &Arc<Shared>, record: Value) -> Outcome 
         None => None,
         Some(since) => Some(since.parse::<NodeId>().map_err(|_| not_found(since))?),
     };
-    let session_id = shared.pool.binding.session_id;
-    let mut lease = shared.pool.general().await?;
+    let pool = shared.pool();
+    let session_id = pool.binding.session_id;
+    let mut lease = pool.general().await?;
     let hint = "read them in pages with since and limit, or with blobs \"ref\"";
     let Some(nodes) = session_nodes(
         &mut lease,
@@ -777,8 +797,9 @@ struct TreeOptions {
 /// result is written as text without recursion.
 pub(super) async fn get_tree(shared: &Arc<Shared>, record: Value) -> Outcome {
     let TreeOptions { blobs } = fields("get_tree", record)?;
-    let session_id = shared.pool.binding.session_id;
-    let mut lease = shared.pool.general().await?;
+    let pool = shared.pool();
+    let session_id = pool.binding.session_id;
+    let mut lease = pool.general().await?;
     let hint = "use get_entries with since and limit, or blobs \"ref\"";
     let nodes = session_nodes(&mut lease, session_id, None, u32::MAX, hint)
         .await?
@@ -890,7 +911,7 @@ pub(super) async fn read_blob(shared: &Arc<Shared>, record: Value) -> Outcome {
     if remaining == 0 {
         return Ok(Data::Value(json!({"base64": "", "offset": offset})));
     }
-    let mut lease = shared.pool.general().await?;
+    let mut lease = shared.pool().general().await?;
     let reference = blob.into();
     let ServerResult::BlobChunk { bytes, .. } = lease
         .request(ClientAction::ReadBlob {

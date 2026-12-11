@@ -53,23 +53,21 @@ pub(super) fn hello(shared: &Arc<Shared>, record: Value) -> Outcome {
 
 /// Asks the daemon for its status on the control connection.
 pub(super) async fn ping(shared: &Arc<Shared>) -> Outcome {
-    let status = tokio::time::timeout(
-        shared.tuning.request,
-        shared.pool.control(ClientAction::Status),
-    )
-    .await
-    .map_err(|_| {
-        RpcError::new(
-            RpcErrorCode::DaemonTimeout,
-            "the quip daemon did not answer in time",
-        )
-    })??;
+    let pool = shared.pool();
+    let status = tokio::time::timeout(shared.tuning.request, pool.control(ClientAction::Status))
+        .await
+        .map_err(|_| {
+            RpcError::new(
+                RpcErrorCode::DaemonTimeout,
+                "the quip daemon did not answer in time",
+            )
+        })??;
     let ServerResult::Status { daemon_pid, .. } = status else {
         return Err(unexpected("status"));
     };
     Ok(Data::Value(json!({
         "daemonPid": daemon_pid,
-        "eventCursor": shared.pool.binding.cursor(),
+        "eventCursor": pool.binding.cursor(),
     })))
 }
 

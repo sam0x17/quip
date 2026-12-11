@@ -13,7 +13,10 @@
 //! up to that journal cursor is written, and it publishes the cursor. A
 //! response that waits for the events its command caused queues only once
 //! the published cursor reaches them, or after [`OutputLimits::barrier`],
-//! when it is written with `eventsPending`.
+//! when it is written with `eventsPending`. Each binding of a chat has its
+//! own generation, and a marker of a later binding releases every response
+//! that waits for an earlier one's events: those events are no longer
+//! streamed.
 
 use quip_types::{
     EventSequence,
@@ -52,13 +55,34 @@ impl Default for OutputLimits {
     }
 }
 
+/// A place in the event stream: the binding of a chat, counted from 0 for
+/// the chat the process started with, and a journal cursor of that chat.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Mark {
+    pub generation: u64,
+    pub cursor: EventSequence,
+}
+
+impl Mark {
+    pub fn new(generation: u64, cursor: EventSequence) -> Self {
+        Self { generation, cursor }
+    }
+
+    /// Whether the stream at this mark has written every event record up to
+    /// `through`, or has moved on to a later binding.
+    fn reaches(self, through: Self) -> bool {
+        self.generation > through.generation
+            || (self.generation == through.generation && self.cursor >= through.cursor)
+    }
+}
+
 /// A serialized record and the queue room it holds until it is written, or a
 /// cursor marker, which has no line and holds no room.
 struct Record {
     line: Vec<u8>,
     _room: Vec<OwnedSemaphorePermit>,
-    /// For a marker, the journal cursor every event record before it reaches.
-    cursor: Option<EventSequence>,
+    /// For a marker, the place every event record before it reaches.
+    mark: Option<Mark>,
 }
 
 /// A budget of serialized bytes in which one record larger than the whole
@@ -100,8 +124,8 @@ struct Shared {
     event_slots: Budget,
     event_room: Budget,
     closed: watch::Receiver<bool>,
-    /// The journal cursor of the last marker the writer reached.
-    written: watch::Receiver<EventSequence>,
+    /// The last marker the writer reached.
+    written: watch::Receiver<Mark>,
 }
 
 /// The writer task, which ends once every [`Output`] is dropped and the
@@ -125,7 +149,8 @@ impl Writer {
 impl Output {
     /// Starts the writer. `first`, a record's JSON text, is written before
     /// anything else, as `rpc_ready` must be. `cursor` is the journal cursor
-    /// the event stream starts from, which counts as written.
+    /// the event stream starts from in generation 0, which counts as
+    /// written.
     pub fn start(
         writer: impl AsyncWrite + Unpin + Send + 'static,
         mut first: Vec<u8>,
@@ -136,7 +161,7 @@ impl Output {
         let (responses, response_queue) = mpsc::unbounded_channel();
         let (events, event_queue) = mpsc::unbounded_channel();
         let (closing, closed) = watch::channel(false);
-        let (marking, written) = watch::channel(cursor);
+        let (marking, written) = watch::channel(Mark::new(0, cursor));
         let queues = Queues {
             responses: response_queue,
             events: event_queue,
@@ -164,21 +189,20 @@ impl Output {
     }
 
     /// Queues a response as [`Output::respond`] does, once every event
-    /// record up to journal cursor `through` is written, so the host reads
-    /// the events a command caused before its answer. After
-    /// [`OutputLimits::barrier`] the response is queued anyway, with
-    /// `eventsPending`.
+    /// record up to `through` is written, so the host reads the events a
+    /// command caused before its answer. After [`OutputLimits::barrier`] the
+    /// response is queued anyway, with `eventsPending`.
     pub async fn respond_after(
         &self,
         mut response: RpcResponse,
         raw: Option<String>,
-        through: Option<EventSequence>,
+        through: Option<Mark>,
     ) {
         if let Some(through) = through {
             let mut written = self.shared.written.clone();
             let reached = tokio::time::timeout(
                 self.shared.limits.barrier,
-                written.wait_for(|written| *written >= through),
+                written.wait_for(|written| written.reaches(through)),
             )
             .await
             .is_ok_and(|reached| reached.is_ok());
@@ -206,7 +230,7 @@ impl Output {
         let _ = self.shared.responses.send(Record {
             line,
             _room: vec![room],
-            cursor: None,
+            mark: None,
         });
     }
 
@@ -218,17 +242,17 @@ impl Output {
         let _ = self.shared.events.send(Record {
             line,
             _room: vec![slot, room],
-            cursor: None,
+            mark: None,
         });
     }
 
-    /// Queues a marker that publishes `cursor` once the writer has written
+    /// Queues a marker that publishes `mark` once the writer has written
     /// every event record queued before it. Markers take no room.
-    pub fn mark(&self, cursor: EventSequence) {
+    pub fn mark(&self, mark: Mark) {
         let _ = self.shared.events.send(Record {
             line: Vec::new(),
             _room: Vec::new(),
-            cursor: Some(cursor),
+            mark: Some(mark),
         });
     }
 
@@ -250,9 +274,9 @@ impl Output {
         self.shared.limits.max_record
     }
 
-    /// The journal cursor of the last marker written.
+    /// The last marker written.
     #[cfg(test)]
-    pub fn written(&self) -> EventSequence {
+    pub fn written(&self) -> Mark {
         *self.shared.written.borrow()
     }
 
@@ -286,7 +310,7 @@ async fn write(
     first: Vec<u8>,
     queues: Queues,
     closing: watch::Sender<bool>,
-    marking: watch::Sender<EventSequence>,
+    marking: watch::Sender<Mark>,
 ) {
     let Queues {
         mut responses,
@@ -303,11 +327,11 @@ async fn write(
                 Some(record) = events.recv() => record,
                 else => break,
             };
-            match record.cursor {
+            match record.mark {
                 // Every event record before the marker is written. A rewound
                 // stream publishes an earlier cursor.
-                Some(cursor) => {
-                    marking.send_replace(cursor);
+                Some(mark) => {
+                    marking.send_replace(mark);
                 }
                 None => writer.write_all(&record.line).await?,
             }
@@ -500,25 +524,25 @@ mod tests {
         let (output, writer) = Output::start(stdout, b"{}".to_vec(), limits(), 3);
         // Events up to the start cursor count as written.
         output
-            .respond_after(response("old", json!({})), None, Some(3))
+            .respond_after(response("old", json!({})), None, Some(Mark::new(0, 3)))
             .await;
         let waiting = tokio::spawn({
             let output = output.clone();
             async move {
                 output
-                    .respond_after(response("new", json!({})), None, Some(5))
+                    .respond_after(response("new", json!({})), None, Some(Mark::new(0, 5)))
                     .await;
             }
         });
         // Not before the marker that covers its events.
         output.event(b"{\"type\":\"e\",\"n\":4}".to_vec()).await;
-        output.mark(4);
+        output.mark(Mark::new(0, 4));
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(!waiting.is_finished());
         output.event(b"{\"type\":\"e\",\"n\":5}".to_vec()).await;
-        output.mark(5);
+        output.mark(Mark::new(0, 5));
         waiting.await.unwrap();
-        assert_eq!(output.written(), 5);
+        assert_eq!(output.written(), Mark::new(0, 5));
         drop(output);
         writer.finish(Duration::from_secs(5)).await;
         let mut host = BufReader::new(host);
@@ -534,12 +558,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_later_binding_releases_responses_that_wait_for_an_earlier_ones_events() {
+        let (stdout, host) = tokio::io::duplex(1 << 16);
+        let (output, writer) = Output::start(stdout, b"{}".to_vec(), limits(), 40);
+        let waiting = tokio::spawn({
+            let output = output.clone();
+            async move {
+                output
+                    .respond_after(response("old", json!({})), None, Some(Mark::new(0, 50)))
+                    .await;
+            }
+        });
+        let switched = tokio::spawn({
+            let output = output.clone();
+            async move {
+                output
+                    .respond_after(response("switch", json!({})), None, Some(Mark::new(1, 7)))
+                    .await;
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!waiting.is_finished() && !switched.is_finished());
+        // The next chat's journal counts from its own start, below the cursor
+        // the first one waits for.
+        output.event(b"{\"type\":\"session_bound\"}".to_vec()).await;
+        output.mark(Mark::new(1, 7));
+        waiting.await.unwrap();
+        switched.await.unwrap();
+        drop(output);
+        writer.finish(Duration::from_secs(5)).await;
+        let mut host = BufReader::new(host);
+        read_line(&mut host).await;
+        assert_eq!(read_line(&mut host).await["type"], "session_bound");
+        for _ in 0..2 {
+            let answer = read_line(&mut host).await;
+            assert!(answer.get("eventsPending").is_none(), "{answer}");
+        }
+    }
+
+    #[tokio::test]
     async fn a_response_whose_events_never_arrive_is_written_with_events_pending() {
         let (stdout, host) = tokio::io::duplex(1 << 16);
         let (output, writer) = Output::start(stdout, b"{}".to_vec(), limits(), 0);
         let started = tokio::time::Instant::now();
         output
-            .respond_after(response("late", json!({})), None, Some(9))
+            .respond_after(response("late", json!({})), None, Some(Mark::new(0, 9)))
             .await;
         assert!(started.elapsed() >= limits().barrier);
         drop(output);
@@ -557,7 +620,7 @@ mod tests {
         let (output, writer) = Output::start(stdout, b"{}".to_vec(), limits(), 0);
         assert_eq!(output.event_room().await, 2);
         for cursor in 1..=100 {
-            output.mark(cursor);
+            output.mark(Mark::new(0, cursor));
         }
         // Each event is 16 bytes: the writer blocks on the first, which
         // keeps its slot until written, and the second fills the queue.
@@ -565,7 +628,7 @@ mod tests {
         output.event(event(0)).await;
         output.event(event(1)).await;
         tokio::time::timeout(Duration::from_secs(5), async {
-            while output.written() != 100 {
+            while output.written() != Mark::new(0, 100) {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })

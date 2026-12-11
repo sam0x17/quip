@@ -4,12 +4,14 @@
 use super::*;
 use crate::rpc::{
     input::MIN_RECORD_COST,
+    pool::Binding,
     test_daemon::{Fixture, fixture},
 };
 use quip_types::{
     BlobRef, BranchId, ContentBlock, ConversationNode, Message, NodeId, NodePayload, Role,
     TextBlobKind,
 };
+use serde_json::json;
 use std::sync::atomic::Ordering;
 use tokio::io::{AsyncWriteExt, DuplexStream};
 
@@ -30,16 +32,19 @@ async fn shared(fixture: &Fixture, stdout: DuplexStream) -> Arc<Shared> {
         ..OutputLimits::default()
     };
     let (output, _writer) = Output::start(stdout, b"{\"type\":\"rpc_ready\"}".to_vec(), limits, 0);
-    Arc::new(Shared {
+    let context = Context {
+        paths: fixture.paths.clone(),
+        setup: PreparedSetup::default(),
+        cwd: fixture.paths.state.clone(),
+        ephemeral: false,
+    };
+    Arc::new(Shared::new(
         pool,
-        requests: Arc::default(),
         output,
-        large: Arc::new(Semaphore::new(RPC_LARGE_RESULT_PERMITS)),
-        hydrator: Hydrator::default(),
-        events: EventStream::idle(),
-        capabilities: Mutex::new(Vec::new()),
+        EventStream::idle(),
         tuning,
-    })
+        context,
+    ))
 }
 
 fn spawn_serve<R: AsyncBufRead + Unpin + Send + 'static>(
@@ -159,7 +164,8 @@ async fn whole_stored_text_is_not_read_past_what_a_record_can_hold() {
     let (rpc_stdout, _stdout) = tokio::io::duplex(64 * 1024);
     let shared = shared(&fixture, rpc_stdout).await;
     for command in ["get_fork_messages", "get_last_assistant_text"] {
-        let error = commands::run(&shared, command, serde_json::json!({"type": command}))
+        let ticket = shared.requests.admit(None, Lane::Large).unwrap();
+        let error = commands::run(&shared, &ticket, command, json!({"type": command}))
             .await
             .err()
             .unwrap();

@@ -1,4 +1,5 @@
-//! The requests in flight: their IDs, lanes and cancellation.
+//! The requests in flight: their IDs, lanes and cancellation, and the order
+//! of the commands that change the chat.
 //!
 //! A request with an `id` may not share it with another in flight. At most
 //! [`MAX_RPC_IN_FLIGHT`] requests outside the control lane run at once; more
@@ -6,6 +7,12 @@
 //! still arrives. Cancelling sets a flag the request's task watches. A
 //! request that has produced its result is no longer cancelled, and `cancel`
 //! reports it completed.
+//!
+//! Commands that change the chat run one at a time, in the order they were
+//! read, so the process never races itself into a revision conflict. Until
+//! one sends its durable command to the daemon it can be cancelled; from
+//! then on `cancel` answers `too_late` and the command completes, so a
+//! cancelled change is never left half known.
 
 use quip_types::rpc::{MAX_RPC_IN_FLIGHT, RpcError, RpcErrorCode};
 use std::{
@@ -30,6 +37,13 @@ pub(crate) enum Lane {
     /// Reads with large results, which also take one of
     /// [`RPC_LARGE_RESULT_PERMITS`](quip_types::rpc::RPC_LARGE_RESULT_PERMITS).
     Large,
+    /// Commands that change the chat or bind another, one at a time in the
+    /// order they were read. Cancelling one stops it only before it sends
+    /// its durable command.
+    Mutation,
+    /// Exports, which wait for the changes read before them, then run beside
+    /// later ones as large results. Cancelling one stops its transfer.
+    Job,
 }
 
 /// What `cancel` found.
@@ -37,6 +51,8 @@ pub(crate) enum Lane {
 pub(crate) enum CancelState {
     /// The request stops and answers `cancelled`.
     Cancelled,
+    /// The request sent its durable command and completes.
+    TooLate,
     /// The request finished and answered, or is answering.
     Completed,
     /// No request in flight or recently finished has this ID.
@@ -47,6 +63,7 @@ impl CancelState {
     pub fn name(self) -> &'static str {
         match self {
             Self::Cancelled => "cancelled",
+            Self::TooLate => "too_late",
             Self::Completed => "completed",
             Self::NotFound => "not_found",
         }
@@ -64,6 +81,8 @@ struct Entry {
     lane: Lane,
     cancel: watch::Sender<bool>,
     done: bool,
+    /// A change sent its durable command to the daemon.
+    submitted: bool,
 }
 
 #[derive(Default)]
@@ -127,6 +146,7 @@ impl Requests {
                 lane,
                 cancel,
                 done: false,
+                submitted: false,
             },
         );
         Ok(Ticket {
@@ -142,13 +162,11 @@ impl Requests {
         let table = self.table.lock().expect("request table lock");
         match table.live.get(&Key::Id(id.to_owned())) {
             Some(entry) if entry.done => CancelState::Completed,
-            // Every lane served so far stops when cancelled.
-            Some(entry) => match entry.lane {
-                Lane::Control | Lane::Read | Lane::Large => {
-                    entry.cancel.send_replace(true);
-                    CancelState::Cancelled
-                }
-            },
+            Some(entry) if entry.lane == Lane::Mutation && entry.submitted => CancelState::TooLate,
+            Some(entry) => {
+                entry.cancel.send_replace(true);
+                CancelState::Cancelled
+            }
             None if table.finished_ids.contains(id) => CancelState::Completed,
             None => CancelState::NotFound,
         }
@@ -169,6 +187,22 @@ impl Ticket {
         if cancelled.wait_for(|cancelled| *cancelled).await.is_err() {
             std::future::pending::<()>().await;
         }
+    }
+
+    /// Marks a change as sending its durable command: from now on `cancel`
+    /// answers `too_late` and the request completes. Fails with `cancelled`
+    /// when a `cancel` came first, so the command is never sent.
+    pub fn submit(&self) -> Result<(), RpcError> {
+        let mut table = self.requests.table.lock().expect("request table lock");
+        let entry = table
+            .live
+            .get_mut(&self.key)
+            .expect("a ticket's entry lives until it is dropped");
+        if *entry.cancel.borrow() {
+            return Err(cancelled());
+        }
+        entry.submitted = true;
+        Ok(())
     }
 
     /// Marks the request answered with its result, so a later `cancel`
@@ -211,6 +245,68 @@ impl Drop for Ticket {
 /// The answer a cancelled request gives.
 pub(crate) fn cancelled() -> RpcError {
     RpcError::new(RpcErrorCode::Cancelled, "Request cancelled")
+}
+
+/// The order of the mutation lane: each command takes its place when it is
+/// read and runs once every command read before it has finished or been
+/// cancelled.
+pub(crate) struct Order {
+    state: Mutex<(u64, VecDeque<u64>)>,
+    /// Bumped whenever a place is given up.
+    moved: watch::Sender<u64>,
+}
+
+impl Default for Order {
+    fn default() -> Self {
+        Self {
+            state: Mutex::default(),
+            moved: watch::channel(0).0,
+        }
+    }
+}
+
+/// A command's place in the [`Order`], given up when dropped.
+pub(crate) struct Place {
+    order: Arc<Order>,
+    id: u64,
+}
+
+impl Order {
+    /// Takes the next place.
+    pub fn enter(self: &Arc<Self>) -> Place {
+        let mut state = self.state.lock().expect("order lock");
+        state.0 += 1;
+        let id = state.0;
+        state.1.push_back(id);
+        Place {
+            order: self.clone(),
+            id,
+        }
+    }
+
+    fn first(&self) -> Option<u64> {
+        self.state.lock().expect("order lock").1.front().copied()
+    }
+}
+
+impl Place {
+    /// Resolves once every place taken before this one is given up.
+    pub async fn ready(&self) {
+        let mut moved = self.order.moved.subscribe();
+        while self.order.first() != Some(self.id) {
+            // The sender lives as long as the order this place holds.
+            let _ = moved.changed().await;
+        }
+    }
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        let mut state = self.order.state.lock().expect("order lock");
+        state.1.retain(|id| *id != self.id);
+        drop(state);
+        self.order.moved.send_modify(|moved| *moved += 1);
+    }
 }
 
 #[cfg(test)]
@@ -274,6 +370,70 @@ mod tests {
         }
         assert_eq!(requests.cancel("slow"), CancelState::NotFound);
         assert_eq!(requests.cancel("later 1"), CancelState::Completed);
+    }
+
+    #[test]
+    fn a_change_can_be_cancelled_until_it_sends_its_command() {
+        let requests = Arc::new(Requests::default());
+        let preparing = requests.admit(Some("rename"), Lane::Mutation).unwrap();
+        assert_eq!(requests.cancel("rename"), CancelState::Cancelled);
+        assert_eq!(
+            preparing.submit().unwrap_err().code,
+            RpcErrorCode::Cancelled,
+            "a cancelled change never sends its command"
+        );
+        assert!(!preparing.finish());
+        drop(preparing);
+
+        let sent = requests.admit(Some("model"), Lane::Mutation).unwrap();
+        sent.submit().unwrap();
+        // A second submission, as a retry after a conflict, still stands.
+        sent.submit().unwrap();
+        assert_eq!(requests.cancel("model"), CancelState::TooLate);
+        assert_eq!(requests.cancel("model"), CancelState::TooLate);
+        assert!(sent.finish(), "the change completes with its result");
+        assert_eq!(requests.cancel("model"), CancelState::Completed);
+        drop(sent);
+
+        // An export stops whenever it is cancelled.
+        let export = requests.admit(Some("export"), Lane::Job).unwrap();
+        export.submit().unwrap();
+        assert_eq!(requests.cancel("export"), CancelState::Cancelled);
+        assert_eq!(CancelState::TooLate.name(), "too_late");
+    }
+
+    async fn ready(place: &Place) -> bool {
+        tokio::time::timeout(Duration::from_millis(30), place.ready())
+            .await
+            .is_ok()
+    }
+
+    #[tokio::test]
+    async fn changes_run_one_at_a_time_in_the_order_they_were_read() {
+        let order = Arc::new(Order::default());
+        let first = order.enter();
+        let second = order.enter();
+        let third = order.enter();
+        assert!(ready(&first).await);
+        assert!(!ready(&second).await && !ready(&third).await);
+        // A place given up while it waits passes nothing on early.
+        drop(second);
+        assert!(!ready(&third).await, "the first still runs");
+        let waiting = tokio::spawn(async move {
+            third.ready().await;
+            third
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(!waiting.is_finished());
+        drop(first);
+        let third = tokio::time::timeout(Duration::from_secs(1), waiting)
+            .await
+            .expect("the next place runs once the first is given up")
+            .unwrap();
+        let fourth = order.enter();
+        assert!(!ready(&fourth).await);
+        drop(third);
+        assert!(ready(&fourth).await);
     }
 
     #[tokio::test]

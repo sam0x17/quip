@@ -7,10 +7,13 @@
 //! each with the `id` its command carried.
 //!
 //! - `input` frames stdin and bounds the bytes held by parsed records.
-//! - `requests` keeps the commands in flight, their lanes and `cancel`.
+//! - `requests` keeps the commands in flight, their lanes and `cancel`, and
+//!   the order of the commands that change the chat.
 //! - `commands` holds the handlers.
-//! - `pool` holds the daemon connections: the control connection, which
-//!   anchors an ephemeral chat, and at most two general ones.
+//! - `pool` holds the daemon connections of the bound chat: the control
+//!   connection, which anchors an ephemeral chat, and at most two general
+//!   ones. `open` opens a chat on a control connection, at startup and when
+//!   a command binds another chat, which gets a pool of its own.
 //! - `hydrate` and `shape` read the daemon's records and give them the
 //!   session RPC's message, entry and model shapes.
 //! - `output` writes records to stdout with bounded queues.
@@ -18,13 +21,15 @@
 //!   records.
 //!
 //! This build serves startup, the event stream, the read commands, `hello`,
-//! `ping`, `cancel`, `subscribe` and `get_events`. Any other command fails
-//! with `Unknown command: <type>`.
+//! `ping`, `cancel`, `subscribe`, `get_events` and the commands that bind
+//! another chat, rename it or delete it. Any other command fails with
+//! `Unknown command: <type>`.
 
 mod commands;
 mod events;
 mod hydrate;
 mod input;
+mod open;
 mod output;
 mod pool;
 mod requests;
@@ -32,36 +37,36 @@ mod shape;
 #[cfg(test)]
 mod test_daemon;
 
-use crate::{
-    Client, EnvironmentStore, RuntimeError, RuntimePaths, SessionCreation,
-    chat_setup::{self, PreparedSetup},
-    turn,
-};
-use commands::Data;
+use crate::{Client, RuntimeError, RuntimePaths, chat_setup::PreparedSetup};
+use commands::{Answer, Data};
 use events::EventStream;
 use hydrate::Hydrator;
 use input::{Input, Line};
+use open::{Opened, Target};
 use output::{Output, OutputLimits};
-use pool::{Binding, Pool};
+use pool::Pool;
 use quip_types::{
-    ClientAction, CommandResult, ErrorCode, EventSequence, ServerResult, Session, SessionId,
+    ClientAction, ErrorCode, ServerResult, SessionId,
     rpc::{
         RPC_ANCHOR_KEEPALIVE, RPC_EVENT_QUEUE_BYTES, RPC_EVENT_QUEUE_RECORDS,
         RPC_GENERAL_IDLE_CLOSE, RPC_HANDSHAKE_TIMEOUT, RPC_LARGE_RESULT_PERMITS, RpcCapability,
         RpcCommandHeader, RpcError, RpcErrorCode, RpcEvent, RpcReady, RpcResponse, RpcSession,
     },
 };
-use requests::{Lane, Requests};
+use requests::{Lane, Order, Requests};
 use serde_json::Value;
 use std::{
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 use tokio::{
     io::{AsyncBufRead, AsyncRead, AsyncWrite, BufReader},
     sync::{Semaphore, mpsc},
-    task::JoinSet,
+    task::{JoinHandle, JoinSet},
 };
 
 /// The optional protocol features this build serves.
@@ -77,9 +82,10 @@ pub(crate) const SERVED_CAPABILITIES: &[RpcCapability] = &[
 #[derive(Clone, Debug)]
 pub struct RpcOptions {
     pub selection: RpcSelection,
-    /// The model flags and chat name, resolved with [`chat_setup::prepare`]
-    /// before the call. The chat the process binds gets them, as print mode
-    /// gives them to its chat.
+    /// The model flags and chat name, resolved with
+    /// [`crate::chat_setup::prepare`] before the call. Every chat the process
+    /// binds gets the flags, as print mode gives them to its chat; only the
+    /// chat it starts with gets the name.
     pub setup: PreparedSetup,
     /// Where a new chat works, and where `Continue` looks.
     pub cwd: PathBuf,
@@ -209,8 +215,10 @@ impl From<RpcError> for RpcStartError {
 
 /// What every command's task shares.
 pub(crate) struct Shared {
-    pub pool: Arc<Pool>,
+    bound: Mutex<Bound>,
     pub requests: Arc<Requests>,
+    /// The order of the mutation lane.
+    pub order: Arc<Order>,
     pub output: Output,
     /// Permits for the commands whose results can be large.
     pub large: Arc<Semaphore>,
@@ -219,6 +227,96 @@ pub(crate) struct Shared {
     /// The capabilities `hello` accepted.
     pub capabilities: Mutex<Vec<RpcCapability>>,
     pub tuning: RpcTuning,
+    pub context: Context,
+    /// The generation of the newest binding.
+    generation: AtomicU64,
+}
+
+/// What the commands that open chats need from the start.
+pub(crate) struct Context {
+    pub paths: RuntimePaths,
+    /// The model flags, which every chat the process binds gets.
+    pub setup: PreparedSetup,
+    /// The process's working directory: where relative paths start and
+    /// `new_session` creates chats.
+    pub cwd: PathBuf,
+    /// The process started with an ephemeral chat, so `new_session` creates
+    /// ephemeral chats.
+    pub ephemeral: bool,
+}
+
+/// The bound chat's connections and the task that keeps them open.
+struct Bound {
+    pool: Arc<Pool>,
+    keepalive: JoinHandle<()>,
+}
+
+impl Drop for Bound {
+    fn drop(&mut self) {
+        self.keepalive.abort();
+    }
+}
+
+impl Shared {
+    /// Shares `pool`, the bound chat's connections, and starts their
+    /// keepalive.
+    pub fn new(
+        pool: Arc<Pool>,
+        output: Output,
+        events: EventStream,
+        tuning: RpcTuning,
+        context: Context,
+    ) -> Self {
+        let generation = AtomicU64::new(pool.binding.generation);
+        Self {
+            bound: Mutex::new(Bound {
+                keepalive: pool.keep_alive(),
+                pool,
+            }),
+            requests: Arc::default(),
+            order: Arc::default(),
+            output,
+            large: Arc::new(Semaphore::new(RPC_LARGE_RESULT_PERMITS)),
+            hydrator: Hydrator::default(),
+            events,
+            capabilities: Mutex::new(Vec::new()),
+            tuning,
+            context,
+            generation,
+        }
+    }
+
+    /// The bound chat's connections. A command takes them once and finishes
+    /// on them, even when another chat is bound meanwhile.
+    pub fn pool(&self) -> Arc<Pool> {
+        self.bound.lock().expect("binding lock").pool.clone()
+    }
+
+    /// The generation the next binding takes.
+    pub fn next_generation(&self) -> u64 {
+        self.generation.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    /// Binds the chat `opened` reaches through `control`: commands read
+    /// after this use its connections, and the event stream streams it from
+    /// its head. The last chat's connections close once the commands that
+    /// took them finish, which ends an ephemeral chat no one else holds.
+    pub async fn bind(&self, control: Client, opened: Opened) -> Result<(), RpcError> {
+        let Opened { session, binding } = opened;
+        let ephemeral = binding.ephemeral_chat();
+        let pool = Pool::new(self.context.paths.clone(), self.tuning, binding, control);
+        let bound = Bound {
+            keepalive: pool.keep_alive(),
+            pool: pool.clone(),
+        };
+        drop(std::mem::replace(
+            &mut *self.bound.lock().expect("binding lock"),
+            bound,
+        ));
+        self.events
+            .bind(pool, RpcSession::new(&session, ephemeral))
+            .await
+    }
 }
 
 /// A daemon failure as an RPC error.
@@ -284,9 +382,17 @@ pub async fn serve_rpc(
         tuning,
     } = options;
     let (mut control, daemon_pid) = pool::handshake(paths, tuning.handshake).await?;
-    let started = tokio::time::timeout(
+    let ephemeral_start = matches!(selection, RpcSelection::New { ephemeral: true });
+    let opened = tokio::time::timeout(
         tuning.request,
-        start(&mut control, paths, selection, &setup, cwd, daemon_pid),
+        start(
+            &mut control,
+            paths,
+            selection,
+            &setup,
+            cwd.clone(),
+            daemon_pid,
+        ),
     )
     .await
     .map_err(|_| {
@@ -294,11 +400,8 @@ pub async fn serve_rpc(
             "the quip daemon did not answer in time while the chat was opened".into(),
         )
     })??;
-    let Started {
-        session,
-        binding,
-        cursor,
-    } = started;
+    let Opened { session, binding } = opened;
+    let cursor = binding.cursor();
     let ephemeral = binding.ephemeral_chat();
     let ready = RpcEvent::RpcReady(Box::new(RpcReady::new(
         env!("CARGO_PKG_VERSION"),
@@ -308,7 +411,6 @@ pub async fn serve_rpc(
     )));
     let first = serde_json::to_vec(&ready).expect("rpc_ready serializes");
     let pool = Pool::new(paths.clone(), tuning, binding, control);
-    let keepalive = pool.keep_alive();
     let limits = OutputLimits {
         event_records: tuning.event_records,
         event_bytes: tuning.event_bytes,
@@ -316,26 +418,22 @@ pub async fn serve_rpc(
     };
     let (output, writer) = Output::start(stdout, first, limits, cursor);
     let (events, pump) = EventStream::start(pool.clone(), output.clone(), tuning, cursor);
-    let shared = Arc::new(Shared {
-        pool,
-        requests: Arc::default(),
-        output,
-        large: Arc::new(Semaphore::new(RPC_LARGE_RESULT_PERMITS)),
-        hydrator: Hydrator::default(),
-        events,
-        capabilities: Mutex::new(Vec::new()),
-        tuning,
-    });
+    let context = Context {
+        paths: paths.clone(),
+        setup,
+        cwd,
+        ephemeral: ephemeral_start,
+    };
+    let shared = Arc::new(Shared::new(pool, output, events, tuning, context));
     let input = Input::new(BufReader::new(stdin));
     let (exit, flush) = serve(&shared, input, &mut signals).await;
     // The pump holds the output and a daemon connection; it stops first, so
     // the writer can finish and the connections close.
     pump.abort();
     let _ = pump.await;
-    keepalive.abort();
     // Requests still running were stopped with their tasks; dropping the
-    // last handle closes the daemon connections, which ends an ephemeral
-    // chat.
+    // last handle stops the keepalive and closes the daemon connections,
+    // which ends an ephemeral chat.
     drop(shared);
     if flush {
         writer.finish(tuning.drain).await;
@@ -343,12 +441,6 @@ pub async fn serve_rpc(
         writer.abort();
     }
     Ok(exit)
-}
-
-struct Started {
-    session: Session,
-    binding: Binding,
-    cursor: EventSequence,
 }
 
 /// Checks that the daemon serves `WaitEvents`, then opens the chat on the
@@ -360,7 +452,7 @@ async fn start(
     setup: &PreparedSetup,
     cwd: PathBuf,
     daemon_pid: u32,
-) -> Result<Started, RpcStartError> {
+) -> Result<Opened, RpcStartError> {
     // A missing directory for a new or continued chat is the caller's error,
     // not the daemon's.
     if !matches!(selection, RpcSelection::Existing(_)) {
@@ -369,75 +461,12 @@ async fn start(
         })?;
     }
     probe(control).await?;
-    let (session, open) = match selection {
-        RpcSelection::New { ephemeral } => {
-            let open = EnvironmentStore::create_session_with(
-                &paths.state,
-                &cwd,
-                ephemeral,
-                SessionCreation {
-                    id: None,
-                    name: setup.name.clone().unwrap_or_default(),
-                },
-            )
-            .map_err(|error| RpcStartError::Failed(error.to_string()))?;
-            let ServerResult::Command(outcome) =
-                control.request(open.clone()).await.map_err(daemon_error)?
-            else {
-                return Err(unexpected("chat creation").into());
-            };
-            let CommandResult::Session(session) = outcome.result else {
-                return Err(unexpected("chat creation").into());
-            };
-            let created = session.clone();
-            (session, ephemeral.then_some((open, created)))
-        }
-        RpcSelection::Existing(session_id) => {
-            let (session, ephemeral) = turn::bind_session(control, session_id)
-                .await
-                .map_err(daemon_error)?;
-            if ephemeral {
-                return Err(RpcStartError::Unsupported(format!(
-                    "chat {session_id} is another process's ephemeral chat, which only that process can use"
-                )));
-            }
-            (session, None)
-        }
-        // Pi's `--continue` starts a new session in a directory without
-        // one; this start fails instead, as print mode's does.
-        RpcSelection::Continue => {
-            let session = turn::newest_chat(control, &cwd)
-                .await
-                .map_err(daemon_error)?
-                .ok_or_else(|| {
-                    RpcStartError::NotFound(
-                        "no previous chat exists for this working directory".into(),
-                    )
-                })?;
-            (session, None)
-        }
+    let target = match selection {
+        RpcSelection::New { ephemeral } => Target::New { ephemeral, cwd },
+        RpcSelection::Existing(session_id) => Target::Existing(session_id),
+        RpcSelection::Continue => Target::Continue { cwd },
     };
-    let session_id = session.id;
-    chat_setup::apply(control, session_id, setup, true)
-        .await
-        .map_err(daemon_error)?;
-    let ServerResult::Session(session) = control
-        .request(ClientAction::GetSession { session_id })
-        .await
-        .map_err(daemon_error)?
-    else {
-        return Err(unexpected("chat").into());
-    };
-    let cursor = session_head(control, session_id).await?;
-    let binding = match open {
-        Some((open, created)) => Binding::ephemeral(&created, open, daemon_pid, cursor),
-        None => Binding::saved(session_id, daemon_pid, cursor),
-    };
-    Ok(Started {
-        session,
-        binding,
-        cursor,
-    })
+    Ok(open::open(control, paths, target, setup, true, daemon_pid, 0).await?)
 }
 
 /// Asks for the heads of a chat that does not exist: a daemon that serves
@@ -456,23 +485,6 @@ async fn probe(control: &mut Client) -> Result<(), RpcError> {
         Err(RuntimeError::Remote(error)) if error.code == ErrorCode::NotFound => Ok(()),
         Ok(_) | Err(RuntimeError::Remote(_)) => Err(incompatible()),
         Err(error) => Err(daemon_error(error)),
-    }
-}
-
-async fn session_head(
-    control: &mut Client,
-    session_id: SessionId,
-) -> Result<EventSequence, RpcError> {
-    let heads = ClientAction::WaitEvents {
-        session_id,
-        after: 0,
-        limit: 0,
-        preview: None,
-        wait_ms: 0,
-    };
-    match control.request(heads).await.map_err(daemon_error)? {
-        ServerResult::EventWait(wait) => Ok(wait.session_head),
-        _ => Err(incompatible()),
     }
 }
 
@@ -617,11 +629,21 @@ async fn accept(
             return None;
         }
     };
+    // A change takes its place in the order as it is read, and keeps it
+    // until its response is queued, so changes are answered in order too.
+    let mut place = matches!(lane, Lane::Mutation | Lane::Job).then(|| shared.order.enter());
     let shared = shared.clone();
     Some(async move {
         let work = async {
+            if let Some(place) = &place {
+                place.ready().await;
+            }
+            // An export waits only for the changes read before it.
+            if lane == Lane::Job {
+                place = None;
+            }
             let _large = match lane {
-                Lane::Large => Some(
+                Lane::Large | Lane::Job => Some(
                     shared
                         .large
                         .clone()
@@ -629,9 +651,9 @@ async fn accept(
                         .await
                         .expect("the large-result semaphore is never closed"),
                 ),
-                Lane::Control | Lane::Read => None,
+                Lane::Control | Lane::Read | Lane::Mutation => None,
             };
-            commands::run(&shared, &command, record).await
+            commands::run(&shared, &ticket, &command, record).await
         };
         let outcome = tokio::select! {
             biased;
@@ -643,13 +665,30 @@ async fn accept(
         } else {
             Err(requests::cancelled())
         };
-        let (response, raw) = match outcome {
-            Ok(Data::None) => (RpcResponse::success(id, command, None), None),
-            Ok(Data::Value(data)) => (RpcResponse::success(id, command, Some(data)), None),
-            Ok(Data::Raw(data)) => (RpcResponse::success(id, command, None), Some(data)),
-            Err(error) => (RpcResponse::failure(id, Some(command), error), None),
+        let (response, raw, through) = match outcome {
+            Ok(Answer {
+                data,
+                receipt,
+                through,
+            }) => {
+                let (mut response, raw) = match data {
+                    Data::None => (RpcResponse::success(id, command, None), None),
+                    Data::Value(data) => (RpcResponse::success(id, command, Some(data)), None),
+                    Data::Raw(data) => (RpcResponse::success(id, command, None), Some(data)),
+                };
+                if let Some(receipt) = receipt {
+                    response = response.with_receipt(
+                        receipt.command_id,
+                        receipt.first_event,
+                        receipt.last_event,
+                    );
+                }
+                (response, raw, through)
+            }
+            Err(error) => (RpcResponse::failure(id, Some(command), error), None, None),
         };
-        shared.output.respond(response, raw).await;
+        shared.output.respond_after(response, raw, through).await;
+        drop(place);
         // The record keeps its share of the stdin budget until its response
         // is queued, so a host that stops reading stops the reading of stdin
         // whatever it sends, and the ID stays in flight until then, so a

@@ -4,9 +4,14 @@
 mod control;
 mod events;
 mod read;
+mod session;
 
-use super::{Shared, requests::Lane};
-use quip_types::rpc::RpcError;
+use super::{
+    Shared,
+    output::Mark,
+    requests::{Lane, Ticket},
+};
+use quip_types::{CommandOutcome, rpc::RpcError};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use std::sync::Arc;
@@ -21,6 +26,43 @@ pub(crate) enum Data {
 }
 
 pub(crate) type Outcome = Result<Data, RpcError>;
+
+/// A successful result, with the durable command that produced it and the
+/// event records the response follows.
+pub(crate) struct Answer {
+    pub data: Data,
+    pub receipt: Option<Receipt>,
+    /// The response is written after the event stream has written through
+    /// this mark.
+    pub through: Option<Mark>,
+}
+
+/// The durable command a response names, and the events it wrote.
+pub(crate) struct Receipt {
+    pub command_id: quip_types::CommandId,
+    pub first_event: quip_types::EventSequence,
+    pub last_event: quip_types::EventSequence,
+}
+
+impl Receipt {
+    pub fn of(outcome: &CommandOutcome) -> Self {
+        Self {
+            command_id: outcome.command_id,
+            first_event: outcome.first_event,
+            last_event: outcome.last_event,
+        }
+    }
+}
+
+impl From<Data> for Answer {
+    fn from(data: Data) -> Self {
+        Self {
+            data,
+            receipt: None,
+            through: None,
+        }
+    }
+}
 
 /// The lane of a command this build serves.
 pub(crate) fn lane(command: &str) -> Option<Lane> {
@@ -41,12 +83,35 @@ pub(crate) fn lane(command: &str) -> Option<Lane> {
         | "get_fork_messages"
         | "get_last_assistant_text"
         | "read_blob" => Lane::Large,
+        "new_session" | "switch_session" | "fork" | "clone" | "set_session_name"
+        | "delete_session" => Lane::Mutation,
         _ => return None,
     })
 }
 
-/// Runs a command [`lane`] accepted.
-pub(crate) async fn run(shared: &Arc<Shared>, command: &str, record: Value) -> Outcome {
+/// Runs a command [`lane`] accepted. A command that changes the chat calls
+/// [`Ticket::submit`] before it sends its durable command, after which
+/// `cancel` no longer stops it.
+pub(crate) async fn run(
+    shared: &Arc<Shared>,
+    ticket: &Ticket,
+    command: &str,
+    record: Value,
+) -> Result<Answer, RpcError> {
+    let data = match command {
+        "new_session" => return session::new_session(shared, ticket, record).await,
+        "switch_session" => return session::switch_session(shared, ticket, record).await,
+        "fork" => return session::fork(shared, ticket, record).await,
+        "clone" => return session::clone(shared, ticket).await,
+        "set_session_name" => return session::set_session_name(shared, ticket, record).await,
+        "delete_session" => return session::delete_session(shared, ticket, record).await,
+        _ => read(shared, command, record).await?,
+    };
+    Ok(data.into())
+}
+
+/// Runs a command that changes nothing.
+async fn read(shared: &Arc<Shared>, command: &str, record: Value) -> Outcome {
     match command {
         "hello" => control::hello(shared, record),
         "ping" => control::ping(shared).await,
@@ -74,4 +139,37 @@ pub(crate) async fn run(shared: &Arc<Shared>, command: &str, record: Value) -> O
 pub(crate) fn fields<T: DeserializeOwned>(command: &str, record: Value) -> Result<T, RpcError> {
     serde_json::from_value(record)
         .map_err(|error| RpcError::invalid_request(format!("Invalid {command} command: {error}")))
+}
+
+/// The revision a change expects: the caller's `expectedRevision` when it
+/// sent one, which makes the change compare-and-set, else the current one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Expected {
+    /// The caller's revision; a stale one fails `conflict`.
+    Given(quip_types::Revision),
+    /// The revision read just before the change. A change that loses a race
+    /// with another client is read and sent once more, so the last writer
+    /// wins.
+    Current,
+}
+
+impl Expected {
+    pub fn new(given: Option<quip_types::Revision>) -> Self {
+        given.map_or(Self::Current, Self::Given)
+    }
+
+    /// The revision to send, given the one just read.
+    pub fn revision(self, current: quip_types::Revision) -> quip_types::Revision {
+        match self {
+            Self::Given(revision) => revision,
+            Self::Current => current,
+        }
+    }
+
+    /// Whether a conflict on attempt `attempt` (from zero) is tried again.
+    pub fn retries(self, error: &RpcError, attempt: usize) -> bool {
+        self == Self::Current
+            && attempt == 0
+            && error.code == quip_types::rpc::RpcErrorCode::Conflict
+    }
 }

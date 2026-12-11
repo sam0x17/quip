@@ -6,7 +6,7 @@ const STORED: &str = "stored text for read_blob";
 
 /// A saved chat with one finished turn, a project prompt template and a
 /// user one.
-async fn chat_with_history(
+pub(crate) async fn chat_with_history(
     fixture: &Fixture,
     listener: &TcpListener,
     client: &mut Client,

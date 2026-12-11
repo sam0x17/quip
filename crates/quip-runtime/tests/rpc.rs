@@ -1,8 +1,8 @@
 #![cfg(all(feature = "client", feature = "server"))]
 
 //! The session RPC against a daemon in this process: startup, `rpc_ready`,
-//! the read commands, `hello`, `ping`, `cancel`, the ephemeral anchor and
-//! the event stream.
+//! the read commands, `hello`, `ping`, `cancel`, the ephemeral anchor, the
+//! event stream, and the commands that bind, rename and delete chats.
 //! The host's stdin and stdout are in-memory pipes; the model endpoint is a
 //! local fake.
 
@@ -37,6 +37,8 @@ mod ephemeral;
 mod events;
 #[path = "rpc/reads.rs"]
 mod reads;
+#[path = "rpc/sessions.rs"]
+mod sessions;
 #[path = "rpc/startup.rs"]
 mod startup;
 

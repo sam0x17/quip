@@ -91,6 +91,9 @@ struct Replay {
 /// The chat a pool's connections reach.
 pub(crate) struct Binding {
     pub session_id: SessionId,
+    /// Which binding of the process this is: 0 for the chat it started
+    /// with, and one more for each chat it binds after.
+    pub generation: u64,
     /// `None` for a saved chat, which requests name explicitly.
     replay: Option<Replay>,
     /// The daemon that holds an ephemeral chat. Another daemon would create
@@ -128,11 +131,18 @@ impl Binding {
     ) -> Self {
         Self {
             session_id,
+            generation: 0,
             replay,
             daemon_pid,
             cursor: AtomicU64::new(cursor),
             lost: AtomicBool::new(false),
         }
+    }
+
+    /// The binding as the process's `generation`th.
+    pub fn at_generation(mut self, generation: u64) -> Self {
+        self.generation = generation;
+        self
     }
 
     pub fn ephemeral_chat(&self) -> bool {

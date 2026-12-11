@@ -17,15 +17,20 @@
 //! pump connects again with backoff and continues from its cursor, writing
 //! `connection_state {state: "restored"}`, and `resync {reason:
 //! "reconnected"}` when a reply was streaming. An ephemeral chat gone with
-//! its daemon writes `resync {reason: "session_lost"}` and stops the stream.
-//! A daemon that comes back speaking another protocol ends the process.
+//! its daemon writes `resync {reason: "session_lost"}` and stops the stream
+//! until another chat is bound. A daemon that comes back speaking another
+//! protocol ends the process.
+//!
+//! When the process binds another chat, the pump drops what it knew of the
+//! last one, writes `resync {reason: "session_changed"}` and `session_bound`,
+//! and streams the new chat from its head.
 
 mod translate;
 
 use super::{
     RpcTuning, daemon_error,
     hydrate::{self, Daemon, Wants},
-    output::Output,
+    output::{Mark, Output},
     pool::Pool,
     session_unavailable, unexpected,
 };
@@ -35,7 +40,7 @@ use quip_types::{
     ServerResult,
     rpc::{
         ConnectionState, RPC_EVENT_PAGE_LIMIT, RPC_EVENT_WAIT_MS, Resync, ResyncReason, RpcError,
-        RpcErrorCode, RpcEvent,
+        RpcErrorCode, RpcEvent, RpcSession,
     },
 };
 use serde_json::{Value, json};
@@ -116,8 +121,16 @@ impl Subscription {
 enum Control {
     Subscribe {
         change: Change,
+        /// The binding whose cursor `after` is.
+        generation: u64,
         after: Option<EventSequence>,
         reply: oneshot::Sender<Result<EventSequence, RpcError>>,
+    },
+    /// Stream another chat from its head.
+    Bind {
+        pool: Arc<Pool>,
+        session: RpcSession,
+        reply: oneshot::Sender<()>,
     },
 }
 
@@ -138,6 +151,7 @@ impl EventStream {
         let (control, controls) = mpsc::channel(8);
         let (failing, failed) = watch::channel(false);
         let pump = Pump {
+            generation: pool.binding.generation,
             pool,
             output,
             tuning,
@@ -149,6 +163,7 @@ impl EventStream {
             connection: None,
             watch: None,
             lost: false,
+            parked: None,
         };
         (Self { control, failed }, tokio::spawn(pump.run()))
     }
@@ -161,24 +176,42 @@ impl EventStream {
         Self { control, failed }
     }
 
-    /// Applies `change`, and with `after` rewinds the stream to that journal
-    /// cursor. Returns the cursor the stream continues from.
+    /// Applies `change`, and with `after`, a journal cursor of the
+    /// `generation`th binding, rewinds the stream to it. Returns the cursor
+    /// the stream continues from.
     pub async fn subscribe(
         &self,
         change: Change,
+        generation: u64,
         after: Option<EventSequence>,
     ) -> Result<EventSequence, RpcError> {
         let (reply, answer) = oneshot::channel();
-        let stopped = || RpcError::new(RpcErrorCode::Internal, "the event stream stopped");
         self.control
             .send(Control::Subscribe {
                 change,
+                generation,
                 after,
                 reply,
             })
             .await
             .map_err(|_| stopped())?;
         answer.await.map_err(|_| stopped())?
+    }
+
+    /// Streams the chat `pool` binds from the cursor it was bound at, once
+    /// the stream's `resync` and `session_bound` records are queued, with a
+    /// marker at that cursor.
+    pub async fn bind(&self, pool: Arc<Pool>, session: RpcSession) -> Result<(), RpcError> {
+        let (reply, answer) = oneshot::channel();
+        self.control
+            .send(Control::Bind {
+                pool,
+                session,
+                reply,
+            })
+            .await
+            .map_err(|_| stopped())?;
+        answer.await.map_err(|_| stopped())
     }
 
     /// Resolves once the daemon came back speaking another protocol.
@@ -188,6 +221,10 @@ impl EventStream {
             std::future::pending::<()>().await;
         }
     }
+}
+
+fn stopped() -> RpcError {
+    RpcError::new(RpcErrorCode::Internal, "the event stream stopped")
 }
 
 /// The pump's daemon connection.
@@ -239,6 +276,8 @@ struct Watch {
 }
 
 struct Pump {
+    /// The binding the pool reaches, which every marker names.
+    generation: u64,
     pool: Arc<Pool>,
     output: Output,
     tuning: RpcTuning,
@@ -254,12 +293,22 @@ struct Pump {
     watch: Option<Watch>,
     /// `connection_state {state: "lost"}` was written without a restore.
     lost: bool,
+    /// Why the stream stopped, until another chat is bound.
+    parked: Option<RpcError>,
 }
 
 impl Pump {
     async fn run(mut self) {
         let mut backoff = FIRST_BACKOFF;
         loop {
+            if self.parked.is_some() {
+                match self.controls.recv().await {
+                    Some(control) => self.control(control).await,
+                    None => return,
+                }
+                backoff = FIRST_BACKOFF;
+                continue;
+            }
             let room = tokio::select! {
                 biased;
                 control = self.controls.recv() => match control {
@@ -287,7 +336,8 @@ impl Pump {
                     self.connection = None;
                     self.lose().await;
                     self.failing.send_replace(true);
-                    return self.park(error).await;
+                    self.parked = Some(error);
+                    continue;
                 }
                 RpcErrorCode::SessionUnavailable => {
                     self.connection = None;
@@ -296,7 +346,8 @@ impl Pump {
                         cursor: self.cursor,
                     }))
                     .await;
-                    return self.park(session_unavailable()).await;
+                    self.parked = Some(session_unavailable());
+                    continue;
                 }
                 RpcErrorCode::DaemonUnavailable | RpcErrorCode::DaemonTimeout => {
                     self.connection = None;
@@ -321,13 +372,6 @@ impl Pump {
         }
     }
 
-    /// Answers controls with `error` until the process ends.
-    async fn park(mut self, error: RpcError) {
-        while let Some(Control::Subscribe { reply, .. }) = self.controls.recv().await {
-            let _ = reply.send(Err(error.clone()));
-        }
-    }
-
     async fn lose(&mut self) {
         if !self.lost {
             self.lost = true;
@@ -340,11 +384,34 @@ impl Pump {
     }
 
     async fn control(&mut self, control: Control) {
-        let Control::Subscribe {
-            change,
-            after,
-            reply,
-        } = control;
+        let (change, generation, after, reply) = match control {
+            Control::Subscribe {
+                change,
+                generation,
+                after,
+                reply,
+            } => (change, generation, after, reply),
+            Control::Bind {
+                pool,
+                session,
+                reply,
+            } => {
+                self.bind(pool, session).await;
+                let _ = reply.send(());
+                return;
+            }
+        };
+        if let Some(error) = &self.parked {
+            let _ = reply.send(Err(error.clone()));
+            return;
+        }
+        if after.is_some() && generation != self.generation {
+            let _ = reply.send(Err(RpcError::new(
+                RpcErrorCode::Conflict,
+                "Another chat was bound while subscribe ran; send it again",
+            )));
+            return;
+        }
         self.subscription.apply(change);
         if let Some(after) = after {
             self.quip(RpcEvent::Resync(Resync {
@@ -359,6 +426,33 @@ impl Pump {
             self.watch = None;
         }
         let _ = reply.send(Ok(self.cursor));
+    }
+
+    /// Forgets the chat streamed so far and streams the one `pool` binds
+    /// from its head, after `resync` and `session_bound` records.
+    async fn bind(&mut self, pool: Arc<Pool>, session: RpcSession) {
+        self.generation = pool.binding.generation;
+        self.cursor = pool.binding.cursor();
+        self.pool = pool;
+        self.connection = None;
+        self.translator = None;
+        self.watch = None;
+        // A daemon that came back speaking another protocol still ends the
+        // process.
+        if self
+            .parked
+            .as_ref()
+            .is_some_and(|error| error.code == RpcErrorCode::SessionUnavailable)
+        {
+            self.parked = None;
+        }
+        self.quip(RpcEvent::Resync(Resync {
+            reason: ResyncReason::SessionChanged,
+            cursor: self.cursor,
+        }))
+        .await;
+        self.quip(RpcEvent::SessionBound { session }).await;
+        self.output.mark(Mark::new(self.generation, self.cursor));
     }
 
     /// Opens the connection when there is none, and reads the chat's state
@@ -534,7 +628,7 @@ impl Pump {
                 .preview(&preview, self.cursor);
             self.emit(out).await;
         }
-        self.output.mark(written);
+        self.output.mark(Mark::new(self.generation, written));
         Ok(())
     }
 
@@ -721,7 +815,7 @@ mod tests {
             journal: Some(true),
             ..Change::default()
         };
-        assert_eq!(events.subscribe(journal, None).await.unwrap(), 0);
+        assert_eq!(events.subscribe(journal, 0, None).await.unwrap(), 0);
         let event = |sequence, name: String| JournalEvent {
             version: 1,
             sequence,
@@ -769,7 +863,7 @@ mod tests {
             journal: Some(true),
             ..Change::default()
         };
-        events.subscribe(journal, None).await.unwrap();
+        events.subscribe(journal, 0, None).await.unwrap();
         let session_id = SessionId::new();
         fixture
             .daemon
@@ -832,7 +926,10 @@ mod tests {
             json!({"type": "connection_state", "state": "lost"})
         );
         tokio::time::timeout(LIMIT, events.failed()).await.unwrap();
-        let error = events.subscribe(Change::default(), None).await.unwrap_err();
+        let error = events
+            .subscribe(Change::default(), 0, None)
+            .await
+            .unwrap_err();
         assert_eq!(error.code, RpcErrorCode::DaemonIncompatible);
     }
 }
