@@ -261,15 +261,27 @@ pub(super) async fn prepare_turn(
         .template_input()
         .filter(|input| quip_tui::prompt_template_name(input).is_some())
     {
-        let ServerResult::ExpandedPrompt(expansion) = request(
+        let response = request(
             client,
             ClientAction::ExpandPromptTemplate {
                 session_id: session.id,
                 input: input.to_owned(),
             },
         )
-        .await?
-        else {
+        .await;
+        // Pi reports a skill it could not read and sends the command as
+        // typed; a name no skill or template has is sent as typed too.
+        let response = match (skill_block::split_skill_command(input), response) {
+            (Some((name, _)), Err(error)) => match skill_load_error(name, error.as_ref()) {
+                Some(message) => {
+                    eprintln!("{message}");
+                    ServerResult::ExpandedPrompt(None)
+                }
+                None => return Err(error),
+            },
+            (_, response) => response?,
+        };
+        let ServerResult::ExpandedPrompt(expansion) = response else {
             return Err("daemon returned the wrong prompt expansion response".into());
         };
         if let Some(expanded) = &expansion {
@@ -297,6 +309,20 @@ pub(super) async fn prepare_turn(
         user_node_id: NodeId::new(),
         message,
     }))
+}
+
+/// The daemon's answer for a `/skill:` command whose skill `name` it found
+/// but could not read.
+fn skill_load_error<'a>(name: &str, error: &'a (dyn Error + 'static)) -> Option<&'a str> {
+    match error.downcast_ref::<RuntimeError>()? {
+        RuntimeError::Remote(error)
+            if error.code == ErrorCode::InvalidRequest
+                && skill_block::is_skill_load_error(name, &error.message) =>
+        {
+            Some(&error.message)
+        }
+        _ => None,
+    }
 }
 
 async fn select_session(

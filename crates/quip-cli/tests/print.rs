@@ -1247,6 +1247,121 @@ fn cli_prompts_expand_templates_once_and_preserve_unknown_and_builtin_commands()
     }
 }
 
+fn reply_result(
+    stream: &mut BufReader<UnixStream>,
+    request: &ClientRequest,
+    result: Result<ServerResult, ProtocolError>,
+) {
+    serde_json::to_writer(
+        stream.get_mut(),
+        &ServerResponse {
+            version: PROTOCOL_VERSION,
+            request_id: request.request_id,
+            result,
+        },
+    )
+    .unwrap();
+    stream.get_mut().write_all(b"\n").unwrap();
+    stream.get_mut().flush().unwrap();
+}
+
+#[test]
+fn skill_commands_send_the_block_or_the_typed_text_after_a_skill_that_cannot_be_read() {
+    let block = "<skill name=\"fixture\" location=\"/s/SKILL.md\">\nReferences are relative to /s.\n\nBody\n</skill>\n\nx";
+    let unreadable = skill_block::skill_load_error("broken", "skill body is not UTF-8");
+    let refused = |message: &str| ProtocolError {
+        code: ErrorCode::InvalidRequest,
+        message: message.into(),
+    };
+    for (input, answer, sent) in [
+        (
+            "/skill:fixture x",
+            Ok(ServerResult::ExpandedPrompt(Some(block.into()))),
+            Some(block),
+        ),
+        (
+            "/skill:missing x",
+            Ok(ServerResult::ExpandedPrompt(None)),
+            Some("/skill:missing x"),
+        ),
+        (
+            "/skill:broken x",
+            Err(refused(&unreadable)),
+            Some("/skill:broken x"),
+        ),
+        // Any other refusal fails the run, as a template's does.
+        (
+            "/skill:broken x",
+            Err(refused("expanded skill command exceeds its byte limit")),
+            None,
+        ),
+        ("/skill:fixture x", Err(refused(&unreadable)), None),
+    ] {
+        for print in [true, false] {
+            let fixture = Fixture::new();
+            let mut command = fixture.base_command();
+            if print {
+                command.args([
+                    "--print",
+                    "--session",
+                    &fixture.session.id.to_string(),
+                    input,
+                ]);
+            } else {
+                command.args(["session", "prompt", &fixture.session.id.to_string(), input]);
+            }
+            let answer = answer.clone();
+            let server = std::thread::spawn(move || {
+                let mut stream = accept(&fixture.listener);
+                fixture.bind(&mut stream);
+                fixture.branch(&mut stream);
+                let request = read(&mut stream);
+                assert!(matches!(
+                    &request.action,
+                    ClientAction::ExpandPromptTemplate { session_id, input: typed }
+                        if *session_id == fixture.session.id && typed == input
+                ));
+                reply_result(&mut stream, &request, answer);
+                let Some(sent) = sent else {
+                    assert_eq!(stream.read_line(&mut String::new()).unwrap(), 0);
+                    return;
+                };
+                let expected = Message::text(Role::User, sent);
+                let (mut stream, run, request) = fixture.turn(stream, expected);
+                let ClientAction::StartTurn(command) = &request.action else {
+                    unreachable!()
+                };
+                reply(&mut stream, &request, receipt(command.id, &run));
+                if print {
+                    let request = read(&mut stream);
+                    assert_events(&request);
+                    reply(
+                        &mut stream,
+                        &request,
+                        ServerResult::Events(vec![ended(&run, 12, RunState::Completed)]),
+                    );
+                }
+            });
+            let output = command.output().unwrap();
+            server.join().unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            if sent.is_none() {
+                assert!(!output.status.success());
+                assert!(!stderr.trim().is_empty());
+                continue;
+            }
+            assert!(output.status.success(), "{stderr}");
+            // Pi reports the skill it could not read on stderr, once.
+            let reported = sent == Some("/skill:broken x");
+            assert_eq!(
+                stderr.matches(unreadable.as_str()).count(),
+                usize::from(reported),
+                "{stderr}"
+            );
+        }
+    }
+}
+
 #[test]
 fn positional_files_and_piped_data_survive_template_expansion() {
     let fixture = Fixture::new();
