@@ -566,7 +566,7 @@ async fn latest_chat(paths: &RuntimePaths, cwd: &Path) -> Result<Option<Session>
         Err(error) if crate::exit::is_no_daemon(&error) => return Ok(None),
         Err(error) => return Err(crate::exit::connect_error(paths, error)),
     };
-    Ok(turn::latest_session(&mut client, cwd).await?)
+    Ok(turn::newest_chat(&mut client, cwd).await?)
 }
 
 async fn get_session(client: &mut Client, session_id: SessionId) -> Result<Session> {
