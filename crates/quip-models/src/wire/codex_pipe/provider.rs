@@ -7,7 +7,7 @@ use super::{
     calibrate::CalibrationTarget,
     catalog::{CatalogFile, create_private_dir},
     encode,
-    pipe::{self, Busy, CodexPipe, Live, StepGuard},
+    pipe::{self, Busy, CodexPipe, Live, PipeNotice, StepGuard},
     project::{self, MAX_ITEM_BYTES, Projected},
     session::{Controls, LiveThread, Plan, Session, TurnState, plan, watch},
     stream::{
@@ -162,6 +162,9 @@ struct Step {
     live: Live,
     guard: StepGuard,
     retry: Option<Box<StripRetry>>,
+    /// Codex refuses raw events and calibration allowed the degrade path
+    /// (CP §12.4).
+    degraded: bool,
 }
 
 impl CodexPipeProvider {
@@ -235,7 +238,7 @@ impl CodexPipeProvider {
         project::project(request, &self.plan())
     }
 
-    fn thread_start(&self, projected: &Projected, cwd: PathBuf) -> ThreadStart {
+    fn thread_start(&self, projected: &Projected, cwd: PathBuf, raw_events: bool) -> ThreadStart {
         let settings = &self.settings;
         ThreadStart {
             model: settings.model.clone(),
@@ -252,7 +255,7 @@ impl CodexPipeProvider {
                 disabled_mcp_servers: self.disabled_servers(),
                 custom_provider: (!settings.built_in).then(|| settings.provider_id.clone()),
             },
-            raw_events: true,
+            raw_events,
         }
     }
 
@@ -267,11 +270,15 @@ impl CodexPipeProvider {
     }
 
     /// `thread/start`'s refusal as a model error. A refusal of an
-    /// experimental field the pipe relies on is drift (CP §12.4), which
-    /// blocks the version, and so is an unknown method.
+    /// experimental field the pipe relies on is drift (CP §12.4):
+    /// `experimentalRawEvents` may take the degrade path, `dynamicTools` or
+    /// `environments` blocks the version; and so is an unknown method.
     fn start_refused(&self, error: PipeError) -> Opening {
         if let PipeError::Rpc { code, message, .. } = &error {
             let experimental = *code == -32600 && message.contains("experimentalApi");
+            if experimental && message.contains("experimentalRawEvents") {
+                return Opening::RawEventsRefused;
+            }
             if experimental || *code == -32601 {
                 self.pipe.inner.drift();
                 return Opening::Failed(pipe::version_blocked(
@@ -407,7 +414,8 @@ impl CodexPipeProvider {
         let inner = &self.pipe.inner;
         let guard = inner.begin_step();
         let (live, _) = inner.connection().await.map_err(pipe_error)?;
-        inner.check_version(&live, self.target()).await?;
+        let run = inner.check_version(&live, self.target()).await?;
+        let degraded = run.raw_events == Some(false);
         let controls = self.controls(&projected, &live.connection);
         let step = Step {
             projected,
@@ -416,6 +424,7 @@ impl CodexPipeProvider {
             live,
             guard,
             retry,
+            degraded,
         };
         let key = self
             .settings
@@ -453,7 +462,7 @@ impl CodexPipeProvider {
     /// another fresh thread (CP §12.1).
     async fn fresh(
         &self,
-        step: Step,
+        mut step: Step,
         items: Vec<Value>,
         sizes: &[usize],
         cwd: PathBuf,
@@ -461,9 +470,32 @@ impl CodexPipeProvider {
         used: ThreadUse,
     ) -> Result<CodexPipeStream> {
         let mut retried = false;
+        let mut degraded = step.degraded;
         let (thread, turn_id, queued, echoes) = loop {
-            match self.open(&step, &items, sizes, &cwd).await {
+            match self.open(&step, &items, sizes, &cwd, degraded).await {
                 Ok(opened) => break opened,
+                Err(Opening::RawEventsRefused) if !degraded => {
+                    // Codex stopped taking raw events: drift. Calibration
+                    // decides whether the degrade path is allowed (CP
+                    // §12.4).
+                    self.pipe.inner.drift();
+                    let run = self
+                        .pipe
+                        .inner
+                        .check_version(&step.live, self.target())
+                        .await?;
+                    if run.raw_events != Some(false) {
+                        return Err(pipe::version_blocked(
+                            "Codex refused raw events, and Quip couldn't calibrate this Codex version to run without them, so the Codex pipe won't use it".into(),
+                        ));
+                    }
+                    degraded = true;
+                }
+                Err(Opening::RawEventsRefused) => {
+                    return Err(pipe::version_blocked(
+                        "Codex refused a thread without raw events".into(),
+                    ));
+                }
                 Err(Opening::Mcp(name))
                     if !retried
                         && !self.settings.disabled_mcp_servers.contains(&name)
@@ -477,6 +509,12 @@ impl CodexPipeProvider {
                 Err(Opening::Failed(error)) => return Err(error),
             }
         };
+        step.degraded = degraded;
+        if degraded && let Some(version) = step.live.connection.info().codex_version() {
+            self.pipe.inner.notice(PipeNotice::Degraded {
+                version: version.to_string(),
+            });
+        }
         let ending = match busy {
             Some(busy) => Ending::Park(Box::new(Park {
                 busy,
@@ -508,6 +546,7 @@ impl CodexPipeProvider {
         items: &[Value],
         sizes: &[usize],
         cwd: &Path,
+        degraded: bool,
     ) -> std::result::Result<(LiveThread, TurnId, VecDeque<ThreadEvent>, usize), Opening> {
         let inner = &self.pipe.inner;
         let live = &step.live;
@@ -523,7 +562,7 @@ impl CodexPipeProvider {
             cwd,
             codex_home: self.pipe.codex_home(),
         };
-        let params = self.thread_start(&step.projected, cwd.to_owned());
+        let params = self.thread_start(&step.projected, cwd.to_owned(), !degraded);
         let (started, route) = watch(
             connection,
             rpc,
@@ -548,7 +587,8 @@ impl CodexPipeProvider {
             })?;
         let mut thread = pipe::live_thread(inner, live, route, lease);
         let scaffold = self.scaffold(&step.projected, &started);
-        let injected = inject(&mut thread, chunks, rpc, Some(&scaffold), items).await;
+        let audit = (!degraded).then_some(&scaffold);
+        let injected = inject(&mut thread, chunks, rpc, audit, items, degraded).await;
         if let Err(Opening::Failed(error)) = &injected
             && error.provider_code.as_deref() == Some(PURITY)
         {
@@ -584,7 +624,7 @@ impl CodexPipeProvider {
             (Plan::Inject(new), TurnState::Idle) => {
                 let sent = new.clone();
                 let chunks = project::chunk(new, &sizes[held..], chunk_bytes, cap)?;
-                let (queued, echoes) = inject(&mut thread, chunks, rpc, None, &sent)
+                let (queued, echoes) = inject(&mut thread, chunks, rpc, None, &sent, step.degraded)
                     .await
                     .map_err(Opening::into_error)?;
                 let turn_id = start_turn(&mut thread, rpc).await?;
@@ -670,6 +710,7 @@ impl CodexPipeProvider {
             step: step.guard,
             used,
             retry: step.retry,
+            degraded: step.degraded,
         })
     }
 }
@@ -700,6 +741,8 @@ fn continuation(
 enum Opening {
     /// An MCP server reported starting for the thread, by name.
     Mcp(String),
+    /// `thread/start` refused `experimentalRawEvents` (CP §12.4).
+    RawEventsRefused,
     Failed(ModelError),
 }
 
@@ -707,6 +750,7 @@ impl Opening {
     fn into_error(self) -> ModelError {
         match self {
             Self::Mcp(_) => stream::purity("an MCP server starting for the thread"),
+            Self::RawEventsRefused => pipe::version_blocked("Codex refused raw events".into()),
             Self::Failed(error) => error,
         }
     }
@@ -727,6 +771,7 @@ async fn inject(
     rpc: Duration,
     scaffold: Option<&Scaffold<'_>>,
     sent: &[Value],
+    degraded: bool,
 ) -> std::result::Result<(VecDeque<ThreadEvent>, usize), Opening> {
     let connection = Arc::clone(thread.connection());
     let injected: usize = chunks.iter().map(Vec::len).sum();
@@ -740,6 +785,13 @@ async fn inject(
         )
         .await
         .map_err(pipe_error)?;
+    }
+    if degraded {
+        // Without raw events Codex echoes nothing: calibration's request
+        // captures stand in for the audit (CP §12.4). Only an MCP server
+        // starting meanwhile can still be seen.
+        let (queued, _) = preflight(thread.route(), 0).await?;
+        return Ok((queued, 0));
     }
     let (queued, echoes) = preflight(thread.route(), expected).await?;
     if injected == 0 {

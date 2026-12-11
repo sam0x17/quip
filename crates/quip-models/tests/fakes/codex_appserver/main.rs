@@ -506,6 +506,9 @@ struct Thread {
     provider: String,
     /// The base instructions, the request's `instructions`.
     instructions: String,
+    /// The thread took `experimentalRawEvents`: raw items and responses
+    /// are reported.
+    raw: bool,
     /// The declared dynamic tools: namespace (empty for none) and name.
     tools: Vec<(String, String)>,
     scaffold: Vec<Value>,
@@ -653,11 +656,15 @@ impl State {
         }
     }
 
-    /// A notification to a thread's subscribers.
+    /// A notification to a thread's subscribers. Raw items and responses
+    /// go only to a thread that took raw events.
     fn notify_thread(&self, thread_id: &str, method: &str, mut params: Value) {
         let Some(thread) = self.threads.get(thread_id) else {
             return;
         };
+        if !thread.raw && method.starts_with("rawResponse") {
+            return;
+        }
         params["threadId"] = json!(thread_id);
         let mut subscribers: Vec<usize> = thread.subscribers.iter().copied().collect();
         subscribers.sort_unstable();
@@ -841,8 +848,19 @@ fn thread_start(state: &mut State, client: usize, id: &Value, params: &Value) {
         state.refuse(client, id, -32600, "thread/start takes an object");
         return;
     };
+    let refuses_raw = state.scenario == Scenario::RawEventsRefused;
+    if refuses_raw && params_map.contains_key("experimentalRawEvents") {
+        // A Codex that no longer takes raw events (CP §12.4).
+        state.refuse(
+            client,
+            id,
+            -32600,
+            "thread/start.experimentalRawEvents requires experimentalApi capability",
+        );
+        return;
+    }
     for key in THREAD_START_KEYS {
-        if !params_map.contains_key(key) {
+        if !params_map.contains_key(key) && !(refuses_raw && key == "experimentalRawEvents") {
             state.violation(format!("thread/start without {key}"));
         }
     }
@@ -857,11 +875,14 @@ fn thread_start(state: &mut State, client: usize, id: &Value, params: &Value) {
         ("sandbox", json!("read-only")),
         ("developerInstructions", json!("")),
         ("environments", json!([])),
-        ("experimentalRawEvents", json!(true)),
     ] {
         if params[key] != expected {
             state.violation(format!("thread/start {key}"));
         }
+    }
+    let raw = params["experimentalRawEvents"] == json!(true);
+    if !raw && !refuses_raw {
+        state.violation("thread/start experimentalRawEvents");
     }
     let model = params["model"].as_str().unwrap_or_default().to_owned();
     let provider = params["modelProvider"].as_str().unwrap_or_default();
@@ -934,6 +955,7 @@ fn thread_start(state: &mut State, client: usize, id: &Value, params: &Value) {
                 .as_str()
                 .unwrap_or_default()
                 .to_owned(),
+            raw,
             tools: tools
                 .into_iter()
                 .map(|(namespace, name, _)| (namespace, name))

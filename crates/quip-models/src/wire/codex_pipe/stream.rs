@@ -143,6 +143,10 @@ pub(crate) struct Adapter {
     /// The model's output items exactly as Codex reported them, in order:
     /// every item that isn't one of Codex's records, of whatever type.
     outputs: Vec<Value>,
+    /// On the degrade path (CP §12.4), what each item's deltas said, for
+    /// the items Quip builds in place of the raw ones: by output index, the
+    /// item id, the text and the summary parts.
+    said: HashMap<u64, (String, String, Vec<String>)>,
 }
 
 impl Adapter {
@@ -157,6 +161,7 @@ impl Adapter {
             foreign: 0,
             undeclared: 0,
             outputs: Vec::new(),
+            said: HashMap::new(),
         }
     }
 
@@ -186,9 +191,33 @@ impl Adapter {
         index
     }
 
+    /// Notes what a delta said, for the degrade path.
+    fn note(
+        &mut self,
+        index: u64,
+        item_id: &str,
+        text: Option<&str>,
+        summary: Option<(usize, &str)>,
+    ) {
+        let said = self
+            .said
+            .entry(index)
+            .or_insert_with(|| (item_id.to_owned(), String::new(), Vec::new()));
+        if let Some(text) = text {
+            said.1.push_str(text);
+        }
+        if let Some((part, text)) = summary {
+            if said.2.len() <= part {
+                said.2.resize(part + 1, String::new());
+            }
+            said.2[part].push_str(text);
+        }
+    }
+
     pub(crate) fn agent_delta(&mut self, item_id: &str, delta: &str) -> Vec<Value> {
         let mut events = Vec::new();
         let index = self.delta_item(item_id, Kind::Message, &mut events);
+        self.note(index, item_id, Some(delta), None);
         events.push(json!({
             "type": "response.output_text.delta",
             "output_index": index,
@@ -200,6 +229,8 @@ impl Adapter {
     pub(crate) fn summary_delta(&mut self, item_id: &str, delta: &str, summary: i64) -> Vec<Value> {
         let mut events = Vec::new();
         let index = self.delta_item(item_id, Kind::Reasoning, &mut events);
+        let part = usize::try_from(summary.max(0)).unwrap_or(0).min(64);
+        self.note(index, item_id, None, Some((part, delta)));
         events.push(json!({
             "type": "response.reasoning_summary_text.delta",
             "output_index": index,
@@ -291,6 +322,49 @@ impl Adapter {
             json!({"type": "response.output_item.added", "output_index": index, "item": item}),
             json!({"type": "response.output_item.done", "output_index": index, "item": item}),
         ]
+    }
+
+    /// On the degrade path, the items the deltas started, built from what
+    /// they said, in place of the raw items Codex doesn't send (CP §12.4).
+    /// A message goes in the model's outputs, for the parking check;
+    /// reasoning doesn't, since without its encrypted content Quip doesn't
+    /// replay it and Codex keeps its own copy on the thread.
+    pub(crate) fn close_open(&mut self) -> Vec<Value> {
+        let open: Vec<(u64, Kind)> = self.open.iter().copied().collect();
+        let mut events = Vec::new();
+        for (index, kind) in open {
+            let (id, text, summary) = self.said.remove(&index).unwrap_or_default();
+            let item = match kind {
+                Kind::Message => {
+                    let item = json!({"type": "message", "id": id, "role": "assistant",
+                                      "content": [{"type": "output_text", "text": text}]});
+                    self.outputs.push(item.clone());
+                    item
+                }
+                Kind::Reasoning => json!({"type": "reasoning", "id": id,
+                    "summary": summary.iter()
+                        .map(|text| json!({"type": "summary_text", "text": text}))
+                        .collect::<Vec<_>>()}),
+            };
+            if let Value::Object(item) = &item {
+                events.extend(self.done(item, kind));
+            }
+        }
+        events
+    }
+
+    /// On the degrade path, the call an `item/tool/call` request carries,
+    /// as the raw `function_call` item Codex doesn't send, after the items
+    /// the deltas started, which ended before it.
+    pub(crate) fn handle_call(&mut self, call: &HandleCall) -> Vec<Value> {
+        let mut item = json!({"type": "function_call", "call_id": call.call_id,
+                              "name": call.tool, "arguments": call.arguments.to_string()});
+        if let Some(namespace) = &call.namespace {
+            item["namespace"] = json!(namespace);
+        }
+        let mut events = self.close_open();
+        events.extend(self.raw_item(&item));
+        events
     }
 
     pub(crate) fn completed(usage: Option<&TokenUsage>) -> Value {
@@ -406,6 +480,8 @@ pub(crate) struct StepSetup {
     pub(crate) step: StepGuard,
     pub(crate) used: ThreadUse,
     pub(crate) retry: Option<Box<StripRetry>>,
+    /// Codex sends no raw events: the degrade path (CP §12.4).
+    pub(crate) degraded: bool,
 }
 
 /// One pipe step. Partial output stays readable after a failure; only
@@ -451,6 +527,7 @@ pub struct CodexPipeStream {
     /// retries it without them.
     restart: bool,
     seals_stripped: bool,
+    degraded: bool,
     _step: StepGuard,
 }
 
@@ -485,6 +562,7 @@ impl CodexPipeStream {
             step,
             used,
             retry,
+            degraded,
         } = setup;
         Self {
             thread_id: thread.thread_id().clone(),
@@ -518,6 +596,7 @@ impl CodexPipeStream {
             retry,
             restart: false,
             seals_stripped: false,
+            degraded,
             _step: step,
         }
     }
@@ -568,6 +647,12 @@ impl CodexPipeStream {
     /// was seen.
     pub fn sampled_again(&self) -> bool {
         self.sampled_again
+    }
+
+    /// Whether the step ran on the degrade path, without raw events (CP
+    /// §12.4).
+    pub fn degraded(&self) -> bool {
+        self.degraded
     }
 
     /// Whether the step failed at an error Codex said it would retry (CP
@@ -857,6 +942,14 @@ impl CodexPipeStream {
         if self.held.iter().any(|held| held.call_id == call.call_id) {
             return;
         }
+        if self.degraded && matches!(self.state, State::Streaming) {
+            for event in self.adapter.handle_call(&call) {
+                if let Err(error) = self.map(&event) {
+                    self.fail(error);
+                    return;
+                }
+            }
+        }
         self.held.push(HeldCall {
             call_id: call.call_id,
             request_id: call.request_id,
@@ -941,6 +1034,14 @@ impl CodexPipeStream {
                 if self.ours(&turn_id) =>
             {
                 vec![Adapter::completed(usage.as_ref())]
+            }
+            // Without raw events, the response's usage marks its end.
+            ThreadNotification::TokenUsage { turn_id, last, .. }
+                if self.degraded && self.ours(&turn_id) =>
+            {
+                let mut events = self.adapter.close_open();
+                events.push(Adapter::completed(Some(&last)));
+                events
             }
             ThreadNotification::TurnCompleted {
                 turn_id,
@@ -1304,6 +1405,55 @@ mod tests {
             name: None,
             arguments: "{\"n\":1}".into(),
         }));
+    }
+
+    /// Without raw events, the deltas and the `item/tool/call` requests
+    /// build the response: the reasoning, without a seal, isn't replayed,
+    /// the message closes before the call that follows it, and the outputs
+    /// Quip keeps for the parking check are the message and the call.
+    #[test]
+    fn the_degrade_path_builds_items_from_the_deltas_and_the_call_requests() {
+        let mut adapter = adapter(&["read"]);
+        let mut mapper = mapper();
+        let mut events = adapter.summary_delta("rs_1", "Look", 0);
+        events.extend(adapter.summary_delta("rs_1", " it up.", 0));
+        events.extend(adapter.agent_delta("msg_1", "Let me"));
+        events.extend(adapter.agent_delta("msg_1", " check."));
+        events.extend(adapter.handle_call(&HandleCall {
+            request_id: RequestId::Integer(0),
+            turn_id: TurnId::new("turn-1"),
+            call_id: "call_1".into(),
+            namespace: Some(NAMESPACE.into()),
+            tool: "read".into(),
+            arguments: json!({"n": 1}),
+        }));
+        events.extend(adapter.close_open());
+        events.push(Adapter::completed(Some(&TokenUsage {
+            input_tokens: 10,
+            output_tokens: 2,
+            ..TokenUsage::default()
+        })));
+        run(&mut mapper, events);
+        assert!(mapper.is_complete());
+        let response = mapper.finish().unwrap();
+        assert_eq!(response.finish_reason, FinishReason::ToolCalls);
+        assert_eq!(response.thinking, "Look it up.");
+        assert_eq!(response.text, "Let me check.");
+        assert!(matches!(
+            &response.parts[0],
+            AssistantPart::Thinking { seal: None, .. }
+        ));
+        assert!(matches!(&response.parts[1], AssistantPart::Text { .. }));
+        assert_eq!(response.tool_calls[0].name, "read");
+        assert_eq!(response.tool_calls[0].arguments, json!({"n": 1}));
+        assert_eq!(adapter.calls, ["call_1"]);
+        let kinds: Vec<&str> = adapter
+            .outputs
+            .iter()
+            .filter_map(|item| item["type"].as_str())
+            .collect();
+        assert_eq!(kinds, ["message", "function_call"]);
+        assert_eq!(adapter.outputs[0]["content"][0]["text"], "Let me check.");
     }
 
     #[test]

@@ -106,6 +106,10 @@ pub enum Scenario {
     /// A text answer after an output item of a type Quip doesn't replay: a
     /// `compaction` item with opaque content.
     UnknownItem,
+    /// `thread/start` refuses `experimentalRawEvents` as a Codex that
+    /// dropped it would; a thread started without it reports no raw items
+    /// or responses. Otherwise as `ToolCalls`.
+    RawEventsRefused,
     /// Codex runs the `notify` program of the home's `config.toml` at the
     /// end of each turn, ignoring the thread's override.
     NotifyCanary,
@@ -157,6 +161,7 @@ impl Scenario {
             "overloaded_unsubscribe" => Self::OverloadedUnsubscribe,
             "turn_start_answer_lost" => Self::TurnStartAnswerLost,
             "unknown_item" => Self::UnknownItem,
+            "raw_events_refused" => Self::RawEventsRefused,
             "notify_canary" => Self::NotifyCanary,
             "leak_developer_instructions" => Self::LeakDeveloperInstructions,
             _ => return None,
@@ -188,7 +193,7 @@ impl Scenario {
                 })));
                 response.text(&format!("msg_fake_{tag}"), &["Done."]);
             }
-            (Self::ToolCalls | Self::ChangedOutput, 0) => {
+            (Self::ToolCalls | Self::ChangedOutput | Self::RawEventsRefused, 0) => {
                 let id = format!("rs_fake_{tag}");
                 response.outputs.push(Output::SummaryDelta {
                     item: id.clone(),
@@ -235,7 +240,10 @@ impl Scenario {
                     })));
                 }
             }
-            (Self::ToolCalls | Self::ChangedOutput | Self::RawItems, _) => {
+            (
+                Self::ToolCalls | Self::ChangedOutput | Self::RawItems | Self::RawEventsRefused,
+                _,
+            ) => {
                 response.text(&format!("msg_fake_{tag}_{number}"), &["All done."]);
             }
             (Self::CodexTool, 0) => {

@@ -2,7 +2,8 @@
 //! `quip-fake-codex-appserver` (CP §12.2-§12.4): an untested version
 //! calibrates once against a private `app-server` (the fake in its stdio
 //! mode, through a `codex` script) and runs with a notice, a failure blocks
-//! it, and records are kept by version and binary.
+//! it, records are kept by version and binary, and a Codex that refuses raw
+//! events runs on the degrade path only when calibration allowed it.
 
 #[path = "support/codex_fake.rs"]
 mod codex_fake;
@@ -10,14 +11,14 @@ mod codex_fake;
 use codex_fake::*;
 use quip_codex_pipe::CodexVersion;
 use quip_models::{
-    ErrorKind, ModelError,
+    ErrorKind, FinishReason, ModelError, RequestMessage,
     wire::codex_pipe::{
         CALIBRATION_FAILED, CalibrationRecord, CalibrationStore, CalibrationTarget, CodexBinary,
         CodexPipe, CodexPipeProvider, PipeNotice, PipeOptions, VERSION_BLOCKED, calibrate,
         find_binary,
     },
 };
-use serde_json::json;
+use serde_json::{Value, json};
 use std::{path::Path, sync::Arc};
 
 const UNTESTED: &str = "0.176.0";
@@ -217,6 +218,143 @@ async fn an_untested_version_without_its_binary_runs_with_the_notice() {
     no_violations(&fake.released(1).await);
 }
 
+fn look_up() -> Vec<RequestMessage> {
+    vec![
+        RequestMessage::system("You are Quip."),
+        RequestMessage::user("Look up two things."),
+    ]
+}
+
+/// A Codex that refuses raw events calibrates without them; the record
+/// says so, and the pipe then runs on the degrade path with its notice:
+/// threads start without raw events, the stream is built from the deltas
+/// and the tool-call requests, and the held calls' answers go on the same
+/// turn.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_calibrated_version_without_raw_events_takes_the_degrade_path() {
+    let mut fake = Fake::start_versioned("raw_events_refused", UNTESTED);
+    let codex = fake.codex(UNTESTED, "raw_events_refused");
+    let pipe = pipe_with_codex(&fake, &codex);
+    let mut settings = fake.settings(PROVIDER);
+    settings.session = Some("chat-1".into());
+    let provider = CodexPipeProvider::new(Arc::clone(&pipe), settings);
+    let mut stream = provider
+        .stream(request(look_up(), &["read", "write"]))
+        .await
+        .unwrap();
+    let (events, error) = drain(&mut stream).await;
+    assert_eq!(error, None);
+    assert!(stream.degraded());
+    assert_eq!(texts(&events), ["Let me check."]);
+    let held: Vec<&str> = stream
+        .held_calls()
+        .iter()
+        .map(|call| call.call_id.as_str())
+        .collect();
+    assert_eq!(held, ["call_1_1", "call_1_2"]);
+    let response = stream.result().unwrap().clone();
+    assert_eq!(response.finish_reason, FinishReason::ToolCalls);
+    let calls: Vec<(&str, &Value)> = response
+        .tool_calls
+        .iter()
+        .map(|call| (call.name.as_str(), &call.arguments))
+        .collect();
+    assert_eq!(
+        calls,
+        [("read", &json!({"n": 1})), ("write", &json!({"n": 2}))]
+    );
+    assert_eq!(response.text, "Let me check.");
+    drop(stream);
+    assert_eq!(
+        pipe.take_notices(),
+        [
+            PipeNotice::UntestedVersion {
+                version: UNTESTED.into()
+            },
+            PipeNotice::Degraded {
+                version: UNTESTED.into()
+            },
+        ]
+    );
+    let kept = records(&fake);
+    assert!(kept[0].passed, "{:?}", kept[0].failures);
+    assert!(!kept[0].raw_events);
+
+    let mut answered = look_up();
+    answered.push(RequestMessage::Assistant {
+        parts: response.parts.clone(),
+    });
+    for (call_id, content) in [("call_1_1", "one"), ("call_1_2", "two")] {
+        answered.push(RequestMessage::Tool {
+            call_id: call_id.into(),
+            content: content.into(),
+            images: Vec::new(),
+        });
+    }
+    let mut second = provider
+        .stream(request(answered, &["read", "write"]))
+        .await
+        .unwrap();
+    let (events, error) = drain(&mut second).await;
+    assert_eq!(error, None);
+    assert_eq!(texts(&events), ["All done."]);
+    assert_eq!(second.result().unwrap().text, "All done.");
+    drop(second);
+
+    let record = fake.record();
+    no_violations(&record);
+    assert_eq!(record["threads_started"], 1);
+    let starts = frames(&record, "thread/start");
+    assert_eq!(starts.len(), 1);
+    assert!(starts[0]["params"].get("experimentalRawEvents").is_none());
+    assert_eq!(record["tool_answers"], json!([{"id": 0}, {"id": 1}]));
+}
+
+/// A tested version that starts refusing raw events is drift: with no
+/// `codex` to recalibrate, the pipe won't run on it.
+#[tokio::test(flavor = "multi_thread")]
+async fn refused_raw_events_without_calibration_block_the_version() {
+    let mut fake = Fake::start("raw_events_refused");
+    let provider = fake.provider(fake.settings(PROVIDER));
+    let error = refused(&provider).await;
+    assert_eq!(error.kind, ErrorKind::Refused);
+    assert_eq!(error.provider_code.as_deref(), Some(VERSION_BLOCKED));
+    let record = fake.record();
+    assert_eq!(record["threads_started"], 0);
+    assert_eq!(len(&record, "requests"), 0);
+}
+
+/// A tested version that starts refusing raw events recalibrates once with
+/// its `codex`, and runs on the degrade path when that passes.
+#[tokio::test(flavor = "multi_thread")]
+async fn refused_raw_events_on_a_tested_version_recalibrate_once() {
+    let mut fake = Fake::start("raw_events_refused");
+    let codex = fake.codex("0.175.0", "raw_events_refused");
+    let pipe = pipe_with_codex(&fake, &codex);
+    let provider = CodexPipeProvider::new(Arc::clone(&pipe), fake.settings(PROVIDER));
+    let mut stream = provider.stream(hello()).await.unwrap();
+    let (_, error) = drain(&mut stream).await;
+    assert_eq!(error, None);
+    assert!(stream.degraded());
+    drop(stream);
+    assert_eq!(
+        pipe.take_notices(),
+        [PipeNotice::Degraded {
+            version: "0.175.0".into()
+        }]
+    );
+    assert_eq!(fake.codex_runs(), ["--version", "app-server"]);
+    // The next step starts degraded at once.
+    let mut stream = provider.stream(hello()).await.unwrap();
+    drain(&mut stream).await;
+    assert!(stream.degraded());
+    drop(stream);
+    assert_eq!(app_servers(&fake), 1);
+    let record = fake.record();
+    no_violations(&record);
+    assert_eq!(record["threads_started"], 2);
+}
+
 async fn binary(fake: &Fake, version: &str, scenario: &str) -> CodexBinary {
     let codex = fake.codex(version, scenario);
     find_binary(
@@ -238,8 +376,9 @@ fn target<'a>(catalog: &'a Path, client_version: &'a str) -> CalibrationTarget<'
     }
 }
 
-/// Calibration on its own: a faithful Codex passes with raw events on, and
-/// one that rewrites what it is given fails on the echoes. `codex` is found on a `PATH` by version.
+/// Calibration on its own: a faithful Codex passes with raw events on, one
+/// that refuses them passes with them off, and one that rewrites what it
+/// is given fails on the echoes. `codex` is found on a `PATH` by version.
 #[tokio::test(flavor = "multi_thread")]
 async fn calibration_checks_what_codex_does_with_what_the_pipe_sends() {
     let fake = Fake::start("text");
@@ -253,6 +392,12 @@ async fn calibration_checks_what_codex_does_with_what_the_pipe_sends() {
     assert!(record.raw_events);
     assert_eq!(record.version, UNTESTED);
     assert_eq!(record.binary, faithful.sha16);
+
+    let refusing = binary(&fake, UNTESTED, "raw_events_refused").await;
+    assert_ne!(refusing.sha16, faithful.sha16);
+    let record = calibrate(&refusing, target(&catalog, VERSION), &scratch).await;
+    assert!(record.passed, "{:?}", record.failures);
+    assert!(!record.raw_events);
 
     let rewriting = binary(&fake, UNTESTED, "echo_changed").await;
     let record = calibrate(&rewriting, target(&catalog, VERSION), &scratch).await;
