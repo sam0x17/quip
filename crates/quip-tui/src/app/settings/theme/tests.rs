@@ -112,6 +112,18 @@ fn a_pair_opens_the_automatic_menu_with_pi_s_rows_and_descriptions() {
 }
 
 #[test]
+fn a_page_key_that_leaves_the_highlight_previews_nothing() {
+    let mut menu = Menu::open("system", names(), Appearance::Dark);
+    assert_eq!(menu.key(key(KeyCode::PageUp)), Outcome::Stay);
+    assert_eq!(menu.preview(), None);
+    menu.key(key(KeyCode::PageDown));
+    assert_eq!(menu.preview(), Some("solarized"));
+    menu.key(key(KeyCode::Up));
+    menu.key(key(KeyCode::PageDown));
+    assert_eq!(menu.preview(), Some("solarized"));
+}
+
+#[test]
 fn moving_the_highlight_previews_it_and_the_lists_wrap_around() {
     let mut menu = Menu::open("dark", names(), Appearance::Dark);
     assert_eq!(menu.key(key(KeyCode::Down)), Outcome::Stay);

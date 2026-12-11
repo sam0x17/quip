@@ -138,7 +138,17 @@ impl Menu {
     pub(super) fn key(&mut self, key: KeyEvent) -> Outcome {
         let rows = AUTOMATIC_ROWS.len();
         let action = match &mut self.screen {
-            Screen::Single(list) | Screen::Side(_, list) => list.key(key),
+            Screen::Single(list) | Screen::Side(_, list) => {
+                let before = list.selected_index();
+                let action = list.key(key);
+                // pi-tui's page keys report a change only when the highlight moves; Up and
+                // Down always do, even round a list of one.
+                let paged = matches!(key.code, KeyCode::PageUp | KeyCode::PageDown);
+                if paged && list.selected_index() == before {
+                    return Outcome::Stay;
+                }
+                action
+            }
             Screen::Automatic(selected) => {
                 let control = key.modifiers.contains(KeyModifiers::CONTROL);
                 let alt = key.modifiers.contains(KeyModifiers::ALT);
