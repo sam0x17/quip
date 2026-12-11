@@ -3539,7 +3539,11 @@ any case, or a session file. A value that holds `/` or `\`, or ends with
 `--export`, and a relative path starts in the current directory. Any other
 value is looked up in the persistent journal: the chat with that ID, deleted
 or not, or else the most recently updated chat that is not deleted and whose
-ID starts with the value, one stored in the current directory first.
+ID starts with the value, a root chat before a sub-agent's, then one stored in
+the current directory. A chat and the sub-agents it starts within about a
+minute share the start of their IDs, so the start of your own chat's ID never
+opens a newer sub-agent chat; the start that only a sub-agent's ID has, or its
+whole ID, still does.
 Ephemeral chats are never found; `quip resume ID` attaches to one while it
 runs. A value that matches no chat prints `No
 session found matching 'VALUE'` in red and exits 1 before the model flags

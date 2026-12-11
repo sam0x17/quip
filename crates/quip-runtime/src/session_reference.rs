@@ -52,8 +52,8 @@ impl Reference {
 
 /// The persistent chat `reference` names in a client working in `cwd`: the
 /// chat with that ID, deleted or not, else the most recently updated chat
-/// that is not deleted and whose ID starts with it, one stored in `cwd`
-/// first. `None` when no chat matches. An ephemeral chat is never found.
+/// that is not deleted and whose ID starts with it, a root chat before a
+/// sub-agent's, then one stored in `cwd`. `None` when no chat matches. An ephemeral chat is never found.
 pub async fn resolve(client: &mut Client, reference: &str, cwd: &Path) -> Result<Option<Session>> {
     let action = ClientAction::ResolveSession {
         reference: reference.to_owned(),

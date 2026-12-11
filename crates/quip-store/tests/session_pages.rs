@@ -320,3 +320,41 @@ fn a_reference_names_a_chat_by_its_id_or_the_start_of_it() {
     assert_eq!(deleted.id, here.id);
     assert!(deleted.archived);
 }
+
+/// The start of an ID names a root chat before a sub-agent's chat, even a
+/// more recently updated one stored in the given directory, since a root and
+/// the chats it spawns soon after share the start of their IDs. A start
+/// only a sub-agent's chat has, or its whole ID, still names it.
+#[test]
+fn the_start_of_an_id_names_a_root_chat_before_a_sub_agents() {
+    let mut store = Store::in_memory().unwrap();
+    let id = |high: u128, low: u128| (high << 112) | low;
+    let root = create(&mut store, id(0xabc1, 1), 5, "/elsewhere");
+    let outcome = store
+        .execute(
+            &CommandRequest::new(Command::CreateSession {
+                id: SessionId(uuid::Uuid::from_u128(id(0xabc2, 2))),
+                branch_id: BranchId::new(),
+                parent_id: Some(root.id),
+                cwd: "/here".into(),
+                name: "child".into(),
+                environment: None,
+                tools: None,
+            }),
+            9,
+        )
+        .unwrap();
+    let CommandResult::Session(child) = outcome.result else {
+        panic!("expected session");
+    };
+    assert_eq!(child.parent_id, Some(root.id));
+    let found = |reference: &str| {
+        store
+            .resolve_session(reference, "/here")
+            .unwrap()
+            .map(|session| session.id)
+    };
+    assert_eq!(found("abc"), Some(root.id));
+    assert_eq!(found("abc2"), Some(child.id));
+    assert_eq!(found(&child.id.to_string()), Some(child.id));
+}

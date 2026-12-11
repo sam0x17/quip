@@ -180,9 +180,11 @@ is.
 
 `resolve_session` finds the chat a command line names by its ID or the start
 of it, ignoring case: the chat with that ID, deleted or not, else the most
-recently updated chat that is not deleted and whose ID starts with it, one
-stored in the given directory before any other. A reference with a character
-no ID has names none.
+recently updated chat that is not deleted and whose ID starts with it, a root
+chat before a sub-agent's, then one stored in the given directory. A root and
+the chats it spawns within about a minute share the start of their IDs, so the
+start of the user's own chat never names a newer sub-agent chat. A reference
+with a character no ID has names none.
 
 `SetChatTools` saves a chat's tool flags (`ToolFlags`: Pi's `--tools`,
 `--exclude-tools`, `--no-tools`, `--no-builtin-tools` and `--no-mcp`) under

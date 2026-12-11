@@ -690,8 +690,8 @@ pub enum ClientAction {
     /// The persistent chat a command line names by its ID or the start of
     /// it, as `--session` and `--fork` do: the chat with this ID, deleted or
     /// not, else the most recently updated chat that is not deleted and
-    /// whose ID starts with it, one stored in `cwd` first. Case does not
-    /// matter. An ephemeral chat is never found, also from a connection
+    /// whose ID starts with it, a root chat before a sub-agent's, then one
+    /// stored in `cwd`. Case does not matter. An ephemeral chat is never found, also from a connection
     /// bound to one. A journal read that a daemon without a model answers.
     ResolveSession {
         reference: String,
