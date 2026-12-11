@@ -6,7 +6,7 @@ use super::{
 use crate::{
     ExecutionConfig, Result, RuntimeError, RuntimePaths,
     capacity::{
-        AppliedCapacity, ContextCapacity,
+        ContextCapacity,
         auto_probe::{AutoProbeRecord, read_auto_probe},
         health::{CapacityErrorKind, HealthMonitor},
         probe::ProbeProgress,
@@ -494,14 +494,15 @@ struct Managed {
     relaunch_pending: bool,
 }
 
-/// Record what a launch applied, and start the generation's health with
-/// it. The record is for doctor and crash recovery, so failing to write it
-/// never fails the launch.
-fn record_applied(paths: &RuntimePaths, routes: &EngineRoutes, applied: Option<AppliedCapacity>) {
-    let Some(applied) = applied else {
+/// Record what a launch with `config` applied, and start the generation's
+/// health with it. The record is for doctor and crash recovery, so failing
+/// to write it never fails the launch.
+fn record_applied(paths: &RuntimePaths, routes: &EngineRoutes, config: &mut ExecutionConfig) {
+    let Some(applied) = config.launched.take() else {
         return;
     };
-    routes.health.launched(&applied);
+    let measured = config.capacity.measured.map(|measured| measured.tokens);
+    routes.health.launched(&applied, measured);
     if let Err(error) = write_applied(&paths.state, &applied) {
         eprintln!("quip: could not record the applied engine capacity: {error}");
     }
@@ -552,7 +553,7 @@ impl EngineController {
                     .expect("managed inference routes"),
                 capacity,
             );
-            record_applied(paths, &routes, config.launched.take());
+            record_applied(paths, &routes, &mut config);
         }
         let managed = Managed {
             plan: Arc::new(plan),
@@ -732,7 +733,7 @@ impl Managed {
                 .expect("managed inference routes"),
             capacity,
         );
-        record_applied(paths, &self.routes, config.launched.take());
+        record_applied(paths, &self.routes, &mut config);
     }
 
     /// Show chats the capacity the next launch resolves, while production

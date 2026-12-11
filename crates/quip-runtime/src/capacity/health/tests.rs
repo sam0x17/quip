@@ -55,7 +55,7 @@ fn two_errors_below_the_ceiling_cap_it_until_the_next_launch() {
     let (_root, state) = state_dir();
     let (clock, read) = Clock::new();
     let monitor = HealthMonitor::with_clock(Some(&state), read.clone());
-    monitor.launched(&applied(Some(digest('a')), 589_824));
+    monitor.launched(&applied(Some(digest('a')), 589_824), Some(589_824));
     assert_eq!(monitor.status(), None);
 
     // At 95% of the ceiling the prompt, not the ceiling, is too large.
@@ -98,18 +98,18 @@ fn two_errors_below_the_ceiling_cap_it_until_the_next_launch() {
 
     // The next launch of the same receipt, as after `quip engine restart`
     // or a daemon restart, clears the cap but keeps the history.
-    monitor.launched(&applied(Some(digest('a')), 589_824));
+    monitor.launched(&applied(Some(digest('a')), 589_824), Some(589_824));
     assert_eq!(monitor.cap(), None);
     assert_eq!(monitor.status(), None);
     let restarted = HealthMonitor::with_clock(Some(&state), read);
-    restarted.launched(&applied(Some(digest('a')), 589_824));
+    restarted.launched(&applied(Some(digest('a')), 589_824), Some(589_824));
     assert_eq!(restarted.cap(), None);
     // Within the window, one more error sets it again from the record.
     restarted.capacity_error(440_000, CapacityErrorKind::MemoryAdmission);
     assert_eq!(restarted.cap(), Some(387_000));
 
     // A new receipt starts the record again.
-    restarted.launched(&applied(Some(digest('b')), 622_592));
+    restarted.launched(&applied(Some(digest('b')), 622_592), Some(622_592));
     assert_eq!(restarted.cap(), None);
     let record = read_health(&state, "llama.cpp", "qwen4-abliterated")
         .unwrap()
@@ -128,7 +128,7 @@ fn three_unexplained_degraded_loads_mark_the_receipt_suspect() {
     let (_root, state) = state_dir();
     let (clock, read) = Clock::new();
     let monitor = HealthMonitor::with_clock(Some(&state), read.clone());
-    monitor.launched(&applied(Some(digest('a')), 184_320));
+    monitor.launched(&applied(Some(digest('a')), 184_320), Some(184_320));
     monitor.degraded_load(PlacementVerdict::Spilled, 184_320, false, None);
     monitor.degraded_load(PlacementVerdict::Spilled, 184_320, true, None);
     monitor.degraded_load(PlacementVerdict::Unknown, 184_320, false, None);
@@ -146,9 +146,9 @@ fn three_unexplained_degraded_loads_mark_the_receipt_suspect() {
     );
 
     let restarted = HealthMonitor::with_clock(Some(&state), read);
-    restarted.launched(&applied(Some(digest('a')), 184_320));
+    restarted.launched(&applied(Some(digest('a')), 184_320), Some(184_320));
     assert_eq!(restarted.status().unwrap().suspect, Some(suspect));
-    restarted.launched(&applied(Some(digest('c')), 184_320));
+    restarted.launched(&applied(Some(digest('c')), 184_320), Some(184_320));
     assert_eq!(restarted.status(), None);
 }
 
@@ -157,7 +157,7 @@ fn three_unexplained_degraded_loads_mark_the_receipt_suspect() {
 #[test]
 fn a_kept_degraded_load_shows_until_a_full_load() {
     let monitor = HealthMonitor::in_memory();
-    monitor.launched(&applied(None, 184_320));
+    monitor.launched(&applied(None, 184_320), None);
     monitor.degraded_load(
         PlacementVerdict::Spilled,
         262_144,
@@ -173,8 +173,70 @@ fn a_kept_degraded_load_shows_until_a_full_load() {
         false,
         Some("kept".into()),
     );
-    monitor.launched(&applied(None, 184_320));
+    monitor.launched(&applied(None, 184_320), None);
     assert_eq!(monitor.status(), None);
+}
+
+/// A load `allow_partial_offload` kept at a context pinned above the
+/// receipt's full-offload measurement spills by design: it shows its notice
+/// but never marks the receipt suspect, however often it reloads. Without a
+/// measurement a kept load is expected too. A kept load at or below the
+/// measurement, and any load that was not kept, still counts.
+#[test]
+fn kept_loads_above_the_full_offload_measurement_never_mark_it_suspect() {
+    let monitor = HealthMonitor::in_memory();
+    monitor.launched(&applied(Some(digest('a')), 262_144), Some(184_320));
+    for _ in 0..4 {
+        monitor.degraded_load(
+            PlacementVerdict::Spilled,
+            262_144,
+            false,
+            Some("kept".into()),
+        );
+    }
+    let status = monitor.status().unwrap();
+    assert_eq!(status.degraded.as_deref(), Some("kept"));
+    assert_eq!(status.suspect, None);
+    let record = monitor.record().unwrap();
+    assert_eq!(record.loads.len(), 4);
+    assert!(record.loads.iter().all(|load| load.kept && load.expected));
+    assert_eq!(record.unexplained_loads(START), 0);
+    // The expectation is only written when it holds, so the record reads
+    // as before for any other load.
+    let text = serde_json::to_string(&record).unwrap();
+    assert_eq!(text.matches("\"expected\":true").count(), 4, "{text}");
+
+    let unmeasured = HealthMonitor::in_memory();
+    unmeasured.launched(&applied(None, 262_144), None);
+    for _ in 0..3 {
+        unmeasured.degraded_load(
+            PlacementVerdict::Spilled,
+            262_144,
+            false,
+            Some("kept".into()),
+        );
+    }
+    assert_eq!(unmeasured.status().unwrap().suspect, None);
+
+    // At the measured ceiling the load should have fit.
+    let at_ceiling = HealthMonitor::in_memory();
+    at_ceiling.launched(&applied(Some(digest('a')), 184_320), Some(184_320));
+    for load in 1..=3 {
+        at_ceiling.degraded_load(
+            PlacementVerdict::Unknown,
+            184_320,
+            false,
+            Some("kept".into()),
+        );
+        assert_eq!(
+            at_ceiling.status().unwrap().suspect.is_some(),
+            load == 3,
+            "load {load}"
+        );
+    }
+    let record = at_ceiling.record().unwrap();
+    assert!(record.loads.iter().all(|load| load.kept && !load.expected));
+    assert!(!serde_json::to_string(&record).unwrap().contains("expected"));
 }
 
 /// Without a launched generation nothing is recorded, the lists stay
@@ -201,7 +263,7 @@ fn health_records_are_bounded_and_replace_what_they_cannot_read() {
         )
         .unwrap();
     assert!(read_health(&state, "llama.cpp", "qwen4-abliterated").is_err());
-    monitor.launched(&applied(None, 184_320));
+    monitor.launched(&applied(None, 184_320), None);
     for _ in 0..40 {
         monitor.capacity_error(200_000, CapacityErrorKind::MemoryAdmission);
         monitor.degraded_load(PlacementVerdict::Spilled, 184_320, true, None);

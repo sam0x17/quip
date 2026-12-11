@@ -39,7 +39,9 @@
 //! `[capacity] allow_partial_offload`, the preset lets llama.cpp fit the
 //! model, a degraded load is kept with a persistent notice instead of
 //! unloaded, and a GPU short of the load's full-offload memory is no reason
-//! to wait; another compute job still is.
+//! to wait; another compute job still is. A kept load is reported once:
+//! later dispatches know it by its worker, or, when its worker cannot be
+//! found, by the router reporting no load since.
 
 #[cfg(test)]
 mod tests;
@@ -176,8 +178,13 @@ impl Failure {
 /// serializes dispatch checks.
 #[derive(Default)]
 struct LoadState {
-    /// The worker last classified as fully offloaded.
+    /// The worker last classified as fully offloaded, or kept partly on
+    /// the CPU.
     worker: Option<Worker>,
+    /// A kept degraded load whose worker could not be found, by the event
+    /// stream's position after it, so later dispatches neither check nor
+    /// report it again while the router reports no other load.
+    kept: Option<Mark>,
     /// The last load attempt that failed, until a load is full.
     failure: Option<Failure>,
 }
@@ -428,7 +435,7 @@ impl Loader {
             };
             match model {
                 Some(ModelState::Loaded | ModelState::Sleeping) => {
-                    match self.check_placement(&mut state.worker, mark).await {
+                    match self.check_placement(state, mark).await {
                         Ok(()) => {}
                         // A spill may be waited out; an unverifiable load
                         // stays unverifiable however the GPU changes.
@@ -488,6 +495,7 @@ impl Loader {
                     }
                     requests += 1;
                     state.worker = None;
+                    state.kept = None;
                     if let Some(placement) = self.placement() {
                         mark = Some(placement.mark().await);
                     }
@@ -658,9 +666,12 @@ impl Loader {
         }
     }
 
+    /// Classify the loaded model's placement, unless `state` already
+    /// verified or kept this load. `mark` is the event stream's position
+    /// before a load this dispatch requested.
     async fn check_placement(
         &self,
-        verified: &mut Option<Worker>,
+        state: &mut LoadState,
         mark: Option<Mark>,
     ) -> Result<(), LoadError> {
         let Some(offload) = &self.offload else {
@@ -668,7 +679,17 @@ impl Loader {
         };
         let placement = &offload.placement;
         let worker = placement.worker(self.router_pid).await;
-        if worker.is_some() && *verified == worker {
+        if worker.is_some() && state.worker == worker {
+            return Ok(());
+        }
+        // A kept load whose worker is unknown is the same load while the
+        // router has reported no other.
+        if worker.is_none()
+            && mark.is_none()
+            && state
+                .kept
+                .is_some_and(|kept| kept == placement.current_mark())
+        {
             return Ok(());
         }
         // A load this check requested must match its own memory report. A
@@ -699,7 +720,8 @@ impl Loader {
             if let Some(health) = &self.health {
                 health.full_load();
             }
-            *verified = worker;
+            state.worker = worker;
+            state.kept = None;
             // Another compute job could have changed what the GPU had free.
             if let (Some(gpu), Some(worker_mib)) = (&gpu, used)
                 && gpu.foreign.is_empty()
@@ -729,13 +751,15 @@ impl Loader {
                     Some(notice),
                 );
             }
-            *verified = worker;
+            state.worker = worker;
+            state.kept = worker.is_none().then(|| placement.current_mark());
             return Ok(());
         }
         if let Some(health) = &self.health {
             health.degraded_load(reported, u64::from(self.context_tokens), foreign, None);
         }
-        *verified = None;
+        state.worker = None;
+        state.kept = None;
         let unloaded = self.unload().await.is_ok();
         Err(LoadError::Placement {
             verdict,

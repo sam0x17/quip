@@ -615,7 +615,7 @@ async fn a_classified_spill_carries_its_evidence() {
     let error = harness
         .gate
         .loader
-        .check_placement(&mut None, None)
+        .check_placement(&mut LoadState::default(), None)
         .await
         .unwrap_err();
     assert!(matches!(
@@ -1393,18 +1393,27 @@ async fn low_system_memory_or_an_unreadable_gpu_blocks_the_dispatch() {
 
 /// A capacity health monitor for a generation launched without a receipt.
 fn health() -> Arc<HealthMonitor> {
+    measured_health(None)
+}
+
+/// A capacity health monitor for a generation launched with a receipt
+/// measured at `measured` tokens with the model entirely on the GPU.
+fn measured_health(measured: Option<u64>) -> Arc<HealthMonitor> {
     let health = Arc::new(HealthMonitor::in_memory());
-    health.launched(&crate::capacity::AppliedCapacity {
-        schema_version: crate::capacity::CAPACITY_RECORD_SCHEMA_VERSION,
-        applied_at_ms: 1_796_774_400_000,
-        backend: "llama.cpp".into(),
-        model: MODEL.into(),
-        receipt_digest: None,
-        context_tokens: u64::from(CONTEXT),
-        instances: 1,
-        automatic: false,
-        reason: "fixture".into(),
-    });
+    health.launched(
+        &crate::capacity::AppliedCapacity {
+            schema_version: crate::capacity::CAPACITY_RECORD_SCHEMA_VERSION,
+            applied_at_ms: 1_796_774_400_000,
+            backend: "llama.cpp".into(),
+            model: MODEL.into(),
+            receipt_digest: measured.map(|_| format!("sha256:{}", "a".repeat(64))),
+            context_tokens: u64::from(CONTEXT),
+            instances: 1,
+            automatic: false,
+            reason: "fixture".into(),
+        },
+        measured,
+    );
     health
 }
 
@@ -1428,6 +1437,75 @@ async fn three_spilled_loads_without_another_job_mark_the_receipt_suspect() {
         suspect.contains("Run /probe to measure it again."),
         "{suspect}"
     );
+}
+
+/// With `allow_partial_offload` and a context pinned above the receipt's
+/// full-offload measurement, every load after an idle unload spills as
+/// expected. Each shows the kept notice, and none marks the receipt suspect.
+/// At or below the measurement, kept spills count as any others do.
+#[tokio::test]
+async fn kept_spills_above_the_measurement_never_mark_the_receipt_suspect() {
+    for (measured, suspect) in [(131_072, false), (u64::from(CONTEXT), true)] {
+        let mut harness = Harness::gpu(SPILLED_RSS_KIB, Some(full_offload_memory())).await;
+        let monitor = measured_health(Some(measured));
+        harness.gate.loader.health = Some(monitor.clone());
+        harness.gate.loader.keep_partial = true;
+        for load in 1..=3 {
+            harness.dispatch().await.unwrap();
+            // A second dispatch on the kept worker reports nothing new.
+            harness.dispatch().await.unwrap();
+            assert_eq!(harness.fake.load_requests(), load);
+            let status = monitor.status().unwrap();
+            assert!(status.degraded.is_some(), "{status:?}");
+            assert_eq!(
+                status.suspect.is_some(),
+                suspect && load == 3,
+                "measured {measured}, load {load}: {status:?}"
+            );
+            harness.fake.control().unload(MODEL).await.unwrap();
+            harness.fake.wait_for("unloaded").await;
+        }
+        assert_eq!(monitor.record().unwrap().loads.len(), 3);
+    }
+}
+
+/// A kept load whose worker cannot be found is reported once: later
+/// dispatches know it by the router reporting no load since, and a new load
+/// is checked again.
+#[tokio::test]
+async fn a_kept_load_without_a_worker_is_reported_once() {
+    let mut harness = Harness::gpu(FULL_RSS_KIB, Some(full_offload_memory())).await;
+    // The worker's /proc entry is never written.
+    harness.fake.with(|state| state.proc = None);
+    let monitor = health();
+    harness.gate.loader.health = Some(monitor.clone());
+    harness.gate.loader.keep_partial = true;
+    for _ in 0..3 {
+        harness.dispatch().await.unwrap();
+    }
+    assert_eq!(harness.fake.load_requests(), 1);
+    let record = monitor.record().unwrap();
+    let [load] = record.loads.as_slice() else {
+        panic!("one degraded load: {record:?}");
+    };
+    assert_eq!(load.verdict, crate::capacity::PlacementVerdict::Unknown);
+    assert!(load.kept);
+    assert!(
+        monitor
+            .status()
+            .unwrap()
+            .degraded
+            .unwrap()
+            .starts_with("Quip could not confirm that llama.cpp loaded local-qwen4 entirely")
+    );
+
+    // After an idle unload the next load is checked and reported again.
+    harness.fake.control().unload(MODEL).await.unwrap();
+    harness.fake.wait_for("unloaded").await;
+    harness.dispatch().await.unwrap();
+    harness.dispatch().await.unwrap();
+    assert_eq!(harness.fake.load_requests(), 2);
+    assert_eq!(monitor.record().unwrap().loads.len(), 2);
 }
 
 /// `allow_partial_offload` keeps a spilled load, which then serves the

@@ -12,7 +12,9 @@
 //!   Mac's guard depends on what else runs at the time.
 //! - Three loads within 24 hours that were Spilled or Unknown with no
 //!   foreign compute process on the GPU mark the receipt suspect, so status
-//!   and the TUI suggest a re-probe.
+//!   and the TUI suggest a re-probe. A load `allow_partial_offload` kept at
+//!   a context above the receipt's full-offload measurement, or without
+//!   one, spills by design and does not count; it still shows its notice.
 //!
 //! The record holds sizes, kinds and times only, never prompts or backend
 //! output. Like the other capacity records it is owner-only, versioned,
@@ -91,6 +93,11 @@ pub struct DegradedLoad {
     pub foreign_compute: bool,
     /// `allow_partial_offload` kept the load instead of unloading it.
     pub kept: bool,
+    /// The kept load's context was above the receipt's full-offload
+    /// measurement, or no measurement applied, so it spilled by design and
+    /// says nothing about the receipt.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub expected: bool,
 }
 
 /// `capacity/health-<backend>-<model>.json`.
@@ -200,11 +207,11 @@ impl HealthRecord {
     }
 
     /// Degraded loads within the last 24 hours with no foreign compute
-    /// process to explain them.
+    /// process to explain them and no partial offload that expected them.
     pub fn unexplained_loads(&self, now: TimestampMs) -> usize {
         self.loads
             .iter()
-            .filter(|load| Self::recent(load.at_ms, now) && !load.foreign_compute)
+            .filter(|load| Self::recent(load.at_ms, now) && !load.foreign_compute && !load.expected)
             .count()
     }
 
@@ -303,6 +310,9 @@ struct MonitorState {
     record: Option<HealthRecord>,
     /// The launched generation's ceiling.
     ceiling: u64,
+    /// The full-offload ceiling of the receipt the generation launched
+    /// with, which a context pin with `allow_partial_offload` may exceed.
+    measured: Option<u64>,
     cap: Option<HealthCap>,
     /// The notice of a degraded load `allow_partial_offload` kept.
     degraded: Option<String>,
@@ -349,13 +359,15 @@ impl HealthMonitor {
         }
     }
 
-    /// A generation launched as `applied` records. Its cap starts empty,
-    /// and a receipt other than the record's starts the record again.
-    pub fn launched(&self, applied: &AppliedCapacity) {
+    /// A generation launched as `applied` records, with `measured`, the
+    /// full-offload ceiling of its receipt. Its cap starts empty, and a
+    /// receipt other than the record's starts the record again.
+    pub fn launched(&self, applied: &AppliedCapacity, measured: Option<u64>) {
         let mut state = self.lock();
         state.cap = None;
         state.degraded = None;
         state.ceiling = applied.context_tokens;
+        state.measured = measured;
         let kept = state
             .record
             .take()
@@ -406,7 +418,9 @@ impl HealthMonitor {
     }
 
     /// A llama.cpp load at `context_tokens` did not land entirely on the
-    /// GPU. `kept` is the notice when `allow_partial_offload` kept it.
+    /// GPU. `kept` is the notice when `allow_partial_offload` kept it. A
+    /// kept load above the receipt's full-offload measurement, or without
+    /// one, was expected to spill and never marks the receipt suspect.
     pub fn degraded_load(
         &self,
         verdict: PlacementVerdict,
@@ -416,6 +430,10 @@ impl HealthMonitor {
     ) {
         let now = (self.clock)();
         let mut state = self.lock();
+        let expected = kept.is_some()
+            && state
+                .measured
+                .is_none_or(|measured| context_tokens > measured);
         if let Some(record) = &mut state.record {
             record.push_load(DegradedLoad {
                 at_ms: now,
@@ -423,6 +441,7 @@ impl HealthMonitor {
                 context_tokens,
                 foreign_compute,
                 kept: kept.is_some(),
+                expected,
             });
             self.write(&mut state);
         }
@@ -432,6 +451,12 @@ impl HealthMonitor {
     /// A load landed entirely on the GPU, ending a kept degraded load.
     pub fn full_load(&self) {
         self.lock().degraded = None;
+    }
+
+    /// The record of the launched generation, as it would be written.
+    #[cfg(test)]
+    pub(crate) fn record(&self) -> Option<HealthRecord> {
+        self.lock().record.clone()
     }
 
     /// The ceiling requests are held to below the generation's, if any.

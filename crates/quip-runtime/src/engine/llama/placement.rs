@@ -435,6 +435,11 @@ impl PlacementCheck {
         self.reports.mark()
     }
 
+    /// The event stream's position now, without waiting for a connection.
+    pub fn current_mark(&self) -> Mark {
+        self.reports.mark()
+    }
+
     /// The memory report of the first load the router finished after `mark`.
     pub async fn report_after(&self, mark: Mark) -> Option<MemoryReport> {
         self.reports.report_after(mark, self.grace).await
