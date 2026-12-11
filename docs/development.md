@@ -574,6 +574,14 @@ already started is not stopped. A `/settings` save that also changes the
 model or another setting read only at startup writes the permissions first, so
 they apply at once while the rest waits for a restart or a busy service.
 
+A chat's tool selection narrows the permissions further and never widens
+them: the chat flags `--tools`, `--exclude-tools`, `--no-tools`,
+`--no-builtin-tools` and `--no-mcp` save one with the chat, `quip session
+tools` shows, replaces or clears it, and `[tools]` in `settings.toml` narrows
+every chat. Quip reads it at the same checks as the permissions, so a change
+to it also applies without a restart; see
+[Saved tool selections](#saved-tool-selections).
+
 #### Changing the permissions
 
 `/permissions` opens a selector laid out as Pi's `/thinking` selector, with
@@ -3465,6 +3473,39 @@ applies the switch, the status line reads `Switched to NAME`, with
 `(thinking: LEVEL)` added when the model has levels and the level is not
 `off`.
 
+These options open a chat or set it up, in the terminal and in print mode.
+All but `-c`, `-r`, `--session`, `--fork` and `--ephemeral` are also options
+of `quip resume` and `quip continue`, and any other subcommand refuses the
+model, tool and name flags with `quip: chat flags apply to chat commands
+only`. The paragraphs below, and
+[Saved tool selections](#saved-tool-selections) for the tool flags, describe
+each one:
+
+| Flag | Effect |
+| --- | --- |
+| `-c`, `--continue` | Continue the most recent root chat in this directory |
+| `-r`, `--resume` | Open the cross-project picker |
+| `--session ID\|PREFIX\|FILE` | Open a chat by its ID, the start of one, or a session file, imported first |
+| `--fork ID\|PREFIX\|FILE` | Copy a chat's active path into a new chat in this directory |
+| `-n`, `--name NAME` | Name the chat the command line opens |
+| `--ephemeral`, `--no-session` | Keep the chat in daemon memory only |
+| `--model PATTERN[:LEVEL]`, `--provider NAME` | Choose the chat's model, and its level |
+| `--thinking LEVEL` | Choose the chat's thinking level |
+| `--models PATTERNS` | Save the models Ctrl+P cycles, each with an optional level |
+| `--list-models [SEARCH]` | Print the daemon's models and exit |
+| `-t`, `--tools LIST` | Enable only the listed tools, or add and remove built-in tools |
+| `-xt`, `--exclude-tools LIST` | Turn the listed tools off |
+| `-nt`, `--no-tools` | Turn every tool off unless `--tools` names it |
+| `-nbt`, `--no-builtin-tools` | Turn the built-in tools off |
+| `--no-mcp` | Start no MCP servers and offer none of their tools |
+
+A prompt after the flags goes to the chat they open once it is shown, as
+[Development chats](#development-chats) describes. Errors in the flags exit 1
+before the terminal changes, and warnings print on stderr before it starts or
+as `Warning:` lines once the chat is shown, as the paragraphs below say.
+`.local/verification/quip-cli-flags-pty.py` drives them in a real terminal
+(see [Terminal screen tests](#terminal-screen-tests)).
+
 The launch flags choose a model and level before the chat's first turn, as
 Pi's do. `--model PATTERN` takes an exact model ID, `provider/ID` or a pattern
 that matches one of the daemon's models, with an optional `:LEVEL` suffix.
@@ -4627,6 +4668,36 @@ before the finish chunk, so each call is pending with its arguments streamed.
 It fails unless each pending box matches Pi's, except Pi's `Elapsed` row under
 a running command, the existing timer gap. A blank cell compares only its
 background and the attributes visible on it.
+
+`.local/verification/quip-cli-flags-pty.py` runs the chat flags on the same
+harness, in an 80x24 terminal against a foreground daemon whose endpoint offers
+three models:
+
+```sh
+cargo build -p quip-cli --locked
+python3 -I .local/verification/quip-cli-flags-pty.py target/debug/quip
+```
+
+It checks that `--models 'nomatch*'` shows its warning after the header, with a
+blank row before it, in the warning color; that `--model nosuch` writes only
+its error, to stderr, and exits 1 without entering the alternate screen; that
+`--thinking bogus` warns on stderr and the chat still starts; that with
+`--models alpha-coder:high,beta-coder` Ctrl+P keeps the level on the model
+without one and applies `high` on returning to the other, after Shift+Tab
+changed it; that `-c hello` sends `hello` to the chat in the directory; that
+`--tools read` gives the chat `/new` creates a request offering only `read` and
+`load_skill`; that `--fork PREFIX --name copy` run from another directory shows
+the copied history under the new name and runs the copy there; and that
+`--session ID` on a chat saved with `-nt` shows the warning that it keeps its
+selection, and with `-xt foo` the warning that replaces it. When the reference
+agent is installed under `~/.local/lib/node_modules`, it then runs that agent
+with a temporary home and agent directory, offline and with loopback-only
+networking, on the first two cases at the same size, and fails unless the
+warning row's text, indent, color, blank row and distance from the header text,
+and the error line's text, color and exit status, match Quip's.
+`--no-reference` skips that comparison. The evidence goes to
+`quip-cli-flags-pty.json` and the captures, with the request and daemon logs, to
+`quip-cli-flags-pty/`, both beside the script.
 
 ## Fixtures and live qualification
 
