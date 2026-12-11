@@ -1528,8 +1528,9 @@ max_concurrent_requests = 4
 - **Per chat.** A chat resolves from its own captured environment and
   working directory, as a `claude` started there would. The direct Messages
   API path takes an API key, a bearer token, a gateway, `apiKeyHelper` or an
-  Anthropic profile's `ant` token; a claude.ai login is reported as
-  unavailable until the Claude-session transport lands.
+  Anthropic profile's `ant` token; a claude.ai login or
+  `CLAUDE_CODE_OAUTH_TOKEN` goes through the Claude-session transport
+  (below).
   Resolutions are cached by snapshot, directory and settings generation for
   at most 15 seconds, so an edited Claude Code settings file applies within
   that, and a saved Quip setting at the chat's next model request.
@@ -1647,8 +1648,9 @@ these paths against `FakeAnthropic` with sentinel credentials.
 
 #### Claude-session steps
 
-The claude-session transport, which nothing routes to yet, runs each model
-step as one `claude -p` resuming a temporary session file. It is
+The claude-session transport runs each model step as one `claude -p`
+resuming a temporary session file; "The Claude-session transport" below says
+what routes to it. It is
 `quip_models::wire::claude_session`, and `ModelProvider::ClaudeSession`
 (`ClaudeSessionProvider`) drives it. Everything lives under
 `$QUIP_STATE/claude-session/`, created owner-only:
@@ -2393,6 +2395,76 @@ service_tier = "default"      # default | inherit | fast | flex
   The CLI's lines are tested with a temporary HOME and state; nothing
   connects to a real daemon.
 
+### The Claude-session transport
+
+A login only Claude Code can use, a claude.ai subscription or
+`CLAUDE_CODE_OAUTH_TOKEN`, goes through the claude-session steps above once
+`[providers.claude] enabled` is `auto` or `on`; a credential Quip can send
+itself stays direct. `docs/providers/claude-session.md` is the user's page;
+the design is `claude-cli-transport.md` (CT).
+
+```toml
+[providers.claude]
+transport = "auto"            # auto | direct | claude-session (forced, for testing)
+
+[providers.claude.session]
+enabled = "auto"              # auto: subscription and setup token | on: also the opt-in kinds | off
+setting_sources = "none"      # none | user (hooks and plugins off)
+max_concurrent = 0            # 0: 2 for subscription kinds, 4 otherwise
+audit = "records"             # records | debug-log
+```
+
+- **Selection.** `quip_external_config::claude::transport::choose` is the
+  rule, over the login kind, the two settings and whether a credential,
+  endpoint or transport variable comes from the user settings' `env`
+  block. `claude.no_usable_credential` is refined first: the chat's next
+  model listing or request runs `claude auth status --json` (labels only)
+  through `profile::ProfileChecks`, cached ten minutes per binary, config
+  dir and environment digest, then chooses again. A step that fails as
+  `claude.session_not_signed_in` marks the config dir (`Sessions::observer`),
+  bumps the session epoch so the cached resolution is rebuilt, and the next
+  route forgets that dir's answer and asks again. A failed `auth status`
+  leaves the verdict and its guidance. `off` never spawns anything for a
+  chat; direct kinds never spawn `claude -p`. The CLI's reports apply the
+  same rule and refinement (`report.rs`), and, as the daemon, neither while
+  `[providers.claude] enabled = "off"`.
+- **Routes.** `ReadyClaude` holds either the direct `AnthropicProvider` or a
+  `SessionRoute` (`execution/external/claude_session.rs`): the login kind,
+  the plan, the binary, its version (`claude --version` through the shared
+  caching spawner), the config dir, the endpoint key, the user's
+  `cleanupPeriodDays` and enabled plugins, and the usage memory. A step
+  builds `ClaudeSessionSettings` with the chat's effort, display, output
+  limit and window, the profile, the setting sources, the audit, the
+  overlay values, the known secrets, the version, the chat's start date
+  (the session id's UUIDv7 time), the seals and an observer. The session
+  host and its gate are made on first use; a failure is
+  `claude.session_state`.
+- **Permits.** One semaphore for the transport, apart from the direct
+  path's, sized `max_concurrent`, else 2 for subscription kinds and 4
+  otherwise, shared by chats, goals, subagents and summaries; a new size
+  takes effect for steps that start after it.
+- **Rate limits.** The observer keeps each `rate_limit_event`'s utilization
+  per config dir and puts it on `ProviderTransport.plan_usage` (the
+  five-hour window, then the most used weekly one), which `/login` and the
+  `/model` detail line show; the footer keeps its fixed fields. An
+  `allowed_warning` streams one notice per window and reset time. A
+  `rejected` event fails the step `QuotaExhausted` with `resets_at`.
+- **Notice.** The first route per config dir, kind and notice version
+  carries the one-time notice (`claude.session_notice`), as does a route
+  that loads user settings (`claude.session_user_settings`, keyed by the
+  variable). `notices::Offers`, shared with the Codex pipe, keeps an offered
+  notice due until a client fetches a `TurnPreview` holding it, and records
+  only digests in `$QUIP_STATE/provider-notices.json`. `quip provider show`,
+  `session` and doctor repeat its text on request, and `quip setup` lists a
+  served login as `Claude: ready, Claude subscription via Claude session`
+  with the text under it, before asking whether to show Claude's models.
+- **Tests.** The selection matrix, the notice, the route's settings, the
+  `auth status` cache and its rerun, and rate-limit events are unit tests in
+  `quip-runtime` (`claude_session.rs`) against the fake `claude` with a
+  temporary `HOME`, `CLAUDE_CONFIG_DIR` and state; the observer is in
+  `crates/quip-models/tests/claude_session_gate.rs`; the CLI's lines and the
+  print and JSON notice are tested in `quip-cli` with temporary dirs.
+
 ### Provider commands
 
 `quip provider` reports what a chat started in the current directory would
@@ -2405,8 +2477,20 @@ query, never a credential value.
 quip provider list [--json]
 quip provider show claude|codex [--cwd DIR | --session ID] [--json]
 quip provider check [claude|codex] [--cwd DIR]
+quip provider session claude [--cwd DIR] [--json]
 quip provider doctor claude|codex [--cwd DIR] [--release]
 ```
+
+For Claude, `show` adds the Claude-session transport (`session` in
+`--json`: the rule's choice, the login kind and label, the profile, the
+binary and whether the one-time notice is due) and repeats the notice.
+`check` and `doctor` add `providers.claude.transport`, `.session_version`
+(older than 2.1.299 fails, untested is a notice), `.calibration` (the
+binary's record), `.leftovers` (an ended daemon's step directories) and
+`.hooks` (managed hooks run in every step); `doctor` adds
+`.session_notice`. `session claude` gathers the status, the reason, the
+settings, the login, profile, binary, permits and audit, these lines, the
+notice, and how to turn the transport off or on; it sends nothing.
 
 For Codex, `show` adds the transport, the daemon socket's state, the login
 the pipe read, the global AGENTS.md block (path, size, SHA-256 prefix) and

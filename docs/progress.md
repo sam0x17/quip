@@ -623,3 +623,41 @@ Verification:
 - Each new test failed without its fix: with every step audited, a startup failure switched the binary to the debug log; with the fallback never rechecked, the records stayed unread; with the key the model alone, two shells recalibrated each other; with the old allowance, concurrent steps blocked the binary; with the digest's exact integers and the session unnormalized, or with tools compared unnormalized, the number test blocked; with the startup version unchecked, the new version ran; with the refusal off, the wrapper's next step failed transient again; with the detected version ignored, the block stayed; with the first record loaded, the older version came back; and with pruning off, three records were kept.
 - In a Linux ARM64 container without network access, under an init process, the workspace check, strict Clippy on `quip-models` and `quip-runtime`, the 85 claude-session unit tests, the 11 process tests, 19 provider tests and 18 gate tests three times each, and the runtime client-only check passed, and nothing was left in `/tmp` and no process but the container's init and shell.
 - The opt-in tests ran the installed Claude Code 2.1.341 offline: the calibration profile's temporary `HOME` and config dir, a dummy key, `FakeAnthropic` and the loopback server on loopback, and `sandbox-exec` allowing only loopback connections and no writes under `~/.claude`. Calibration passed with the canary's numbers; with the session unnormalized it failed at the second round's message digest, and with the tools compared unnormalized at the first round's tools. The provider and process tests passed. No model was called, no credential or user configuration was read or written by a test, and hosted CI has not run on these changes.
+
+The twenty-fourth external-providers batch lands milestone T3 of the claude-session transport design: once Claude models are on, a Claude subscription login or `CLAUDE_CODE_OAUTH_TOKEN` goes through the claude-session transport by default, behind calibration and the per-step audit, with a one-time notice that never blocks. API keys, bearer tokens and gateways stay direct.
+
+- **Selection.** After Claude Code's configuration is resolved, the transport rule reads `[providers.claude] transport` (`auto`, `direct`, or `claude-session` to force it) and `[providers.claude.session] enabled`: `auto` serves subscription logins and setup tokens, `on` also serves an API key Claude Code keeps in its own store, and `off` is the kill switch, which runs nothing. When Quip finds no credential it can send, the chat's next model listing or request asks `claude auth status --json`; the answer is kept ten minutes per binary, config dir and environment and asked for again after a step was refused for its login. Changed settings apply at the chat's next model request. An older Quip refuses the new keys, as it refuses any unknown key.
+- **Routes.** A session route carries the login kind, the profile, the binary and its version, the config dir, and the user's retention and enabled plugins for the overlay. Each step gets the chat's effort, output limit and window, the chat's start date from its session id, the gate and an observer. The transport has its own permits: 2 for subscription logins and 4 otherwise unless `max_concurrent` is set, shared by goals, subagents and summaries. A missing `claude` gives `claude.cli_missing`.
+- **Notice.** The first route per config dir, login kind and notice version carries the notice. It says what the transport does and that its requests draw on the plan's limits, quotes Anthropic's legal and compliance page with its two links, and names the off setting. The notice stays due until a client has fetched it, so a summary's route doesn't use it up. One store, shared with the Codex pipe's notice, keeps only digests. The TUI shows the notice, print mode writes it as one `Warning:` line and JSON mode as one `notice` record.
+- **Usage limits.** Claude Code's rate-limit events update the plan usage that `/login` and `/model` show: the five-hour window, then the most used weekly one. Usage near a limit gives a notice once per window. A rejection fails the step as `QuotaExhausted` with the reset time.
+- **Surfaces.** `quip provider show`, `list`, `check` and doctor describe the transport: the login, the profile, the binary, its calibration record, an untested or blocked version, managed hooks and the leftovers of an ended daemon. `quip provider session claude` adds the settings, the permits, the notice and how to turn the transport off or on. `quip setup` lists a login it serves as ready and shows the notice before asking. The goal-start notice names the plan's limits. The CLI reports apply the rule and its refinement as the daemon does, and, like the daemon, run nothing while Claude is off. A Recheck's answer that narrows the reason while the transport is off now carries the off sentence in the chat's row too.
+- **Docs.** `docs/providers/claude-session.md` covers when Quip uses the transport, setup, the settings, what the transport changes in Claude Code's config dir, Anthropic's published text and the reason codes. The external-providers design records the remaining claude-session amendments. The conversation-interchange amendment is left to that design's owner.
+- **Deviations.** The claude-session design records them:
+  - plan usage shows in `/login` and `/model`, not in the footer, whose fields stay fixed;
+  - the model list is the fallback table, without Claude Code's own list;
+  - the chat's start date comes from its session id;
+  - the transport's permit is a semaphore of its own;
+  - the transport serves only while `[providers.claude] enabled` isn't `off`, which stays the default until the live gate;
+  - managed hooks are found by their key alone;
+  - `check` doesn't repeat the notice;
+  - `claude.session_state` is a new code.
+
+  The batch is over the estimate: about 2,700 lines of module code with its unit tests and 500 of integration and CLI tests.
+
+Verification:
+
+- On Rust 1.100, with the test egress guard on, 2,525 of the workspace's 2,526 tests passed, with twelve opt-in tests skipped, and the documentation test passed. The one failure is `secrets_in_listed_titles_and_branches_are_redacted` in `quip-cli`'s interchange tests. It orders two Codex rows by modification times a few milliseconds apart. Its binary failed five runs in five on this branch and three in five at the batch's base, and this batch doesn't touch interchange. Also passed: fmt, strict Clippy, the workspace check, rustdoc, the client-only, SDK-only and no-SDK tools builds, the external configuration tests without credentials, the extension and TUI builds with their dependency-boundary checks, the client-tree check, the package checks and a Rust 1.89 workspace check. On Rust 1.89, `quip-runtime` still warns about the unfulfilled lint expectation.
+- The first full run found three daemon tests and one setup test that still expected a claude.ai login to be unusable, and one CLI test that showed `quip provider list` asking `claude auth status` while Claude was off. The tests now expect the transport, and the list asks nothing.
+- In a Linux ARM64 container without network access, under an init process, these passed:
+  - the workspace check;
+  - strict Clippy on `quip-external-config`, `quip-models`, `quip-runtime` and `quip-cli`;
+  - the transport and Claude configuration tests;
+  - the 85 claude-session unit tests;
+  - the 46 runtime external-provider unit tests and 19 gate tests, three times each;
+  - the CLI's provider and notice tests and its setup and goal tests;
+  - the daemon's provider-check and Claude tests;
+  - the TUI's login tests;
+  - the runtime client-only check.
+
+  Nothing was left in `/tmp`, and no process remained but the container's init and shell.
+- The tests use the fake `claude` with temporary homes, config dirs and state. No model was called, the real Claude Code wasn't run, no credential or user configuration was read or written by a test, and hosted CI has not run on these changes. Milestone T4's real-binary offline gate and live smoke remain.
