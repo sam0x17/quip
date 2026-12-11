@@ -332,7 +332,7 @@ async fn without_permissions_an_unrestricted_selection_keeps_the_context_tools()
 #[tokio::test]
 async fn a_tool_deselected_after_the_request_is_refused_before_it_starts() {
     let server = FakeServer::start(vec![
-        tool_reply("bash-1", "bash", json!({"command": "touch started"})),
+        tool_reply("bash-1", "bash", json!({"command": "true"})),
         answer("Noted."),
     ])
     .await;
@@ -352,7 +352,11 @@ async fn a_tool_deselected_after_the_request_is_refused_before_it_starts() {
         outcome.structured_content,
         json!({"tool_selection_denied": {"tool": "bash", "source": "chat"}, "not_started": true})
     );
-    assert!(!fixture.root.path().join("started").exists());
+    assert_eq!(
+        fixture.journal.starts.load(Ordering::SeqCst),
+        0,
+        "nothing started"
+    );
     assert!(
         requests[1]["messages"]
             .to_string()
@@ -417,6 +421,62 @@ async fn a_selection_narrowed_while_a_call_is_held_refuses_it_before_it_starts()
         json!({"tool_selection_denied": {"tool": "bash", "source": "chat"}, "not_started": true})
     );
     assert_eq!(tool_names(&requests[1]), natives_except(&["bash"]));
+}
+
+/// While the settings cannot be read, a call the chat's selection leaves
+/// out is refused at once, naming the selection, rather than held until
+/// they read again: the settings never widen a selection.
+#[tokio::test]
+async fn a_call_the_selection_leaves_out_is_refused_while_the_settings_are_held() {
+    let server = FakeServer::start(vec![
+        tool_reply("bash-1", "bash", json!({"command": "true"})),
+        answer("Noted."),
+    ])
+    .await;
+    let mut fixture = Fixture::new(server.endpoint.clone());
+    save(&fixture, cli(&["-xt", "bash"]));
+    // Unreadable from the prepare until the call settles, so a call held
+    // instead would wait until the turn times out.
+    let held = Arc::new(AtomicBool::new(false));
+    let ceiling = held.clone();
+    fixture.executor.permission_ceiling = Some(Arc::new(move || {
+        if ceiling.load(Ordering::SeqCst) {
+            Ceiling::Held {
+                keys: "agents.permissions".into(),
+            }
+        } else {
+            Ceiling::Ready(AgentPermissions::FULL)
+        }
+    }));
+    let on_prepare = held.clone();
+    {
+        let mut hooks = fixture.journal.after_command.lock().unwrap();
+        hooks.push_back((
+            is_prepare,
+            Box::new(move |_| on_prepare.store(true, Ordering::SeqCst)),
+        ));
+        hooks.push_back((
+            |command| matches!(command, Command::SettleToolAndAppend { .. }),
+            Box::new(move |_| held.store(false, Ordering::SeqCst)),
+        ));
+    }
+    assert_eq!(run(&fixture).await, TurnOutcome::Completed);
+    server.finish().await;
+    let [tool] = <[ToolInvocation; 1]>::try_from(fixture.tools()).unwrap();
+    assert_eq!(tool.state, ToolState::Settled);
+    assert_eq!(fixture.journal.starts.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        refusal_text(&tool),
+        "bash is not in this chat's tool selection (--tools)."
+    );
+    assert_eq!(
+        tool.outcome.as_ref().unwrap().structured_content,
+        json!({"tool_selection_denied": {"tool": "bash", "source": "chat"}, "not_started": true})
+    );
+    assert!(
+        fixture.journal.after_command.lock().unwrap().is_empty(),
+        "the call was prepared and settled"
+    );
 }
 
 /// Each refusal names what turned the tool off: the chat's selection
@@ -519,7 +579,7 @@ async fn refusals_name_the_selection_or_the_settings_key_in_precedence_order() {
     ];
     for case in cases {
         let server = FakeServer::start(vec![
-            tool_reply("refused", case.call, json!({"command": "touch started"})),
+            tool_reply("refused", case.call, json!({"command": "true"})),
             answer("Noted."),
         ])
         .await;
@@ -544,7 +604,12 @@ async fn refusals_name_the_selection_or_the_settings_key_in_precedence_order() {
             "{}",
             case.text
         );
-        assert!(!fixture.root.path().join("started").exists());
+        assert_eq!(
+            fixture.journal.starts.load(Ordering::SeqCst),
+            0,
+            "{}",
+            case.text
+        );
     }
 }
 
