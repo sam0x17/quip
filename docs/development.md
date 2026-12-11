@@ -1250,10 +1250,13 @@ resources:
 
 1. The chat's own decision, from "this session only", `--approve` or
    `--no-approve`, while the chat still runs in the folder it was made for.
-   A decision saved afterwards for the folder itself, from any chat or with
-   `quip trust`, replaces it. One saved afterwards for a folder above it
+   A decision a user saves afterwards for the folder itself, from any chat or
+   with `quip trust`, replaces it. One saved afterwards for a folder above it
    replaces it only when one of the two is untrusted, since a trusted folder
-   above approves none of this folder's resources.
+   above approves none of this folder's resources. A baseline (below), which
+   another chat opening in the folder can record, carries the decision of
+   the folder it follows, so it replaces the chat's own decision only as that
+   folder's decision would, and never one the chat made after it.
 2. The decision saved for the folder: Trust, with the resources it approved,
    or Do not trust. A folder trusted with Trust parent folder, or by a
    baseline (below), follows the parent folder: its decision applies only
@@ -1327,9 +1330,9 @@ would pass a limit first removes trusted chat decisions, those of archived
 chats before the others and the least recently used first, and then folder
 decisions that follow a parent, the oldest first; each removal leaves a chat
 with its folder's decision or a question. Decisions that users saved for
-folders, and chat decisions that start nothing, are never removed, since
-removing an untrusted chat decision could let a trusted folder decision start
-what it kept off. When they alone fill the store, a save is refused with
+folders, and untrusted chat decisions, are never removed, since removing an
+untrusted chat decision could let a trusted folder decision start what it
+kept off. When they alone fill the store, a save is refused with
 `trust store is full; remove decisions with quip trust revoke (see quip trust
 list)`. A chat decision lasts until it is revoked or removed or its chat is
 deleted, and archiving the chat keeps it. One made for a folder the chat no
