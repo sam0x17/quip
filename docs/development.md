@@ -2222,8 +2222,9 @@ first file to claim a name keeps it:
    (`PI_CODING_AGENT_DIR`, else `~/.pi/agent`).
 
 A directory loads its `.json` files in name order. It follows symlinks to
-files and skips subdirectories and names that start with a dot. A file reached
-twice loads once. A theme named `system` is ignored, because `system` always
+files and skips subdirectories and names that start with a dot. A `themes`
+directory that cannot be read, or is a file, is skipped without a note, as Pi
+skips its own. A file reached twice loads once. A theme named `system` is ignored, because `system` always
 means Pi's generated theme, and a theme named `dark` or `light` replaces Pi's
 built-in one. A name that none of these files claims is looked up as
 `<name>.json` in the two `themes` directories, as Pi looks in its own, and a
@@ -2243,8 +2244,14 @@ shortened to `~`:
     Variable reference not found: base03
 ```
 
-The label after `✓` is Pi's: `user` for a `theme_paths` entry and
-`auto (user)` for a file in either `themes` directory. Escape sequences and
+A path that is a loaded theme's file starts with Pi's label for where it came
+from: `user` for a `theme_paths` file and `auto (user)` for a file found in
+either `themes` directory. Other paths, such as a skipped copy, have no label.
+The files of the coming `--theme` flag take the label of the `theme_paths` or
+`themes` file at the same path, even when `--no-themes` keeps those from
+loading. Otherwise they are `user` under either `themes` directory, `project`
+under the working directory's `.quip/themes` or `.pi/themes`, and
+`path (temp)` elsewhere, as in Pi. Escape sequences and
 other control characters are removed from theme names and paths before they
 are drawn, so a theme file cannot send them to the terminal.
 
