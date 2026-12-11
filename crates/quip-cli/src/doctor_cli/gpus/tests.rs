@@ -48,6 +48,7 @@ fn read(
         ),
         devices,
         details: Some(details),
+        choice: choice.clone(),
     })
 }
 

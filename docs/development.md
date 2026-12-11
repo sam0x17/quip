@@ -712,15 +712,23 @@ cgroup namespace, such as `docker run --memory 64g`, the container's limit sits
 at the root of the visible cgroup tree, and it counts as well.
 
 Naming the GPUs a launch uses takes `nvidia-smi`, which the terminal must not
-wait for. Each engine launch, `quip doctor`, `quip probe --plan` and `quip
-settings set capacity.gpus` read the inventory with it and, on a host that
-lists more than one GPU, write `capacity/gpus.json`: owner-only, at most
-16 KiB, schema 1, with the device and detail rows and the `/proc` driver
-version. Every other receipt lookup, `/settings` among them, reads only
-`/proc` and that file. A host that lists at most one GPU reads nothing more.
-On one that lists several, a cache that names other GPUs or another driver is
-ignored, and the lookup uses no set until the next launch or doctor run
-refreshes it. Older builds never open the file.
+wait for. The daemon reads the inventory with it once for each engine launch,
+probe, automatic-probe check and capacity it shows while the engine is
+stopped, on a blocking thread, and keys the receipt from that one reading;
+the router, and every router of a probe, loads on the first GPU that reading
+uses, so a receipt always names the GPU it was measured on. When the
+inventory cannot be read, the launch fails as it did before the setting, and
+on a host that lists more than one GPU no receipt applies and no probe
+starts. `quip doctor`, `quip probe --plan` and `quip settings set
+capacity.gpus` read it too. Each reading on a host that lists more than one
+GPU writes `capacity/gpus.json`: owner-only, at most 16 KiB, schema 1, with
+the device and detail rows and the `/proc` driver version. Every other
+receipt lookup, `/settings` among them, reads only `/proc` and that file. A
+host that lists at most one GPU reads nothing more. On one that lists
+several, a cache that is missing or names other GPUs or another driver
+leaves the set unknown, and the lookup finds no receipt, rather than the one
+measured for the GPU earlier releases chose, until the next daemon reading
+or doctor run refreshes the cache. Older builds never open the file.
 
 The daemon ignores a receipt for a different host or profile, or one below
 the 16,384-token minimum, and the doctor reports a notice that names the

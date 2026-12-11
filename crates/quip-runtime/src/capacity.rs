@@ -235,7 +235,9 @@ pub struct CapacityTarget {
     /// puts what does not fit on the CPU.
     pub allow_partial_offload: bool,
     /// The GPUs a managed llama.cpp launch uses, whose set token, if any,
-    /// ends `profile.backend_revision`. Other backends know no set.
+    /// ends `profile.backend_revision`. Other backends know no set. The
+    /// daemon reads them with `nvidia-smi` at each launch, probe and
+    /// capacity resolution; other callers read the inventory cache.
     pub gpus: GpuFacts,
 }
 
@@ -454,7 +456,14 @@ impl CapacityTarget {
     }
 
     /// Read and classify this profile's receipt under its instance policy.
+    /// While the GPUs a managed llama.cpp launch uses are unknown, no
+    /// receipt is found: the profile then names no GPU set, so the receipt
+    /// it would find is the legacy GPU's, which may not be the GPU the
+    /// launch uses.
     pub fn lookup(&self, state_dir: &Path) -> ReceiptLookup {
+        if self.gpus == GpuFacts::Unknown {
+            return ReceiptLookup::Missing;
+        }
         lookup_receipt(state_dir, &self.profile, self.instances)
     }
 

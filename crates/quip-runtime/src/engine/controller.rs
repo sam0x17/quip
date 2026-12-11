@@ -154,24 +154,29 @@ impl EnginePlan {
     }
 
     /// The capacity a launch would resolve now, from the saved receipts.
-    fn resolve(&self, state: &Path) -> ContextCapacity {
+    /// Managed llama.cpp reads the GPUs that launch would use.
+    async fn next_capacity(&self, state: &Path) -> ContextCapacity {
         match self {
             Self::Omlx(plan) => plan.resolve(state),
-            Self::Llama(plan) => plan.resolve(state),
+            Self::Llama(plan) => plan.next_capacity(state).await,
         }
     }
 
-    fn disabled_execution(&self, paths: &RuntimePaths) -> Result<ExecutionConfig> {
-        // Construct the display and tool profile without binding a backend.
-        // The managed router is the only path to inference for this profile.
+    /// The display and tool profile without a backend bound to it. The
+    /// managed router is the only path to inference for this profile.
+    pub(super) fn unbound_execution(&self) -> Result<ExecutionConfig> {
         let endpoint =
             EndpointConfig::new("http://127.0.0.1:1/v1/chat/completions").map_err(state_error)?;
-        let mut config = match self {
+        match self {
             Self::Omlx(plan) => plan.execution(endpoint),
             Self::Llama(plan) => plan.execution(endpoint),
-        }?;
+        }
+    }
+
+    async fn disabled_execution(&self, paths: &RuntimePaths) -> Result<ExecutionConfig> {
+        let mut config = self.unbound_execution()?;
         // Chats see the capacity the next launch would use.
-        config.capacity = self.resolve(&paths.state);
+        config.capacity = self.next_capacity(&paths.state).await;
         Ok(config)
     }
 
@@ -545,7 +550,7 @@ impl EngineController {
         let mut plan = plan;
         plan.observe_health(&health);
         let (mut config, process) = if inhibited {
-            (plan.disabled_execution(paths)?, None)
+            (plan.disabled_execution(paths).await?, None)
         } else {
             let (config, process) = plan.launch(paths).await?;
             (config, Some(process))
@@ -745,8 +750,8 @@ impl Managed {
 
     /// Show chats the capacity the next launch resolves, while production
     /// stays stopped.
-    fn show_next_capacity(&self, paths: &RuntimePaths) {
-        match self.plan.disabled_execution(paths) {
+    async fn show_next_capacity(&self, paths: &RuntimePaths) {
+        match self.plan.disabled_execution(paths).await {
             Ok(config) => self
                 .routes
                 .show_capacity(Arc::new(GenerationCapacity::new(&config))),

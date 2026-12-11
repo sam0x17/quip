@@ -12,7 +12,7 @@ use crate::{
     RuntimePaths,
     capacity::{
         CapacityTarget, InstancePolicy, ProbeEngine,
-        host::{GpuInventory, NvidiaSmi, linux::Fincore},
+        host::{DetectedGpus, GpuInventory, NvidiaSmi, linux::Fincore},
         plan::{
             InstanceCost, OverheadEstimate, ProjectorPlacement, QWEN4_MAC_INSTANCE_ESTIMATE,
             QuantizationInputs, VramModel, plan_quantization,
@@ -27,7 +27,7 @@ use crate::{
     },
     engine::{
         EnginePlan, ProbeGenerations,
-        llama::{LlamaOracle, ProbeRouter},
+        llama::{self, LlamaOracle, ProbeRouter},
         omlx::{OmlxEngine, OmlxOracle},
     },
 };
@@ -63,16 +63,19 @@ impl Measurement for DaemonMeasurement {
 
 impl DaemonMeasurement {
     /// The measurement of `target` for `request` with probe engines of
-    /// `plan`. Errors name what this host lacks.
+    /// `plan`. Managed llama.cpp's probe routers load on the first used GPU
+    /// of `gpus`, the inventory read with `target`, which its sampler
+    /// watches. Errors name what this host lacks.
     pub(in crate::engine) async fn new(
         plan: Arc<EnginePlan>,
         paths: &RuntimePaths,
         run_id: &str,
         target: &CapacityTarget,
         request: &CapacityProbeRequest,
+        gpus: Option<Arc<DetectedGpus>>,
     ) -> Result<Self, String> {
         let config = plan
-            .disabled_execution(paths)
+            .unbound_execution()
             .map_err(|error| error.to_string())?;
         let seed = seed(run_id);
         match &*plan {
@@ -141,7 +144,7 @@ impl DaemonMeasurement {
                     })
                     .ok_or("the installed quantization has no GPU memory model")?;
                 let (gpu, qualified_gpu) =
-                    llama.probe_gpu().await.map_err(|error| error.to_string())?;
+                    llama::probe_gpu(gpus.as_deref()).map_err(|error| error.to_string())?;
                 let model_limit = target.model_limit.unwrap_or(target.configured);
                 let free_bytes = tokio::task::spawn_blocking({
                     let gpu = gpu.clone();
@@ -204,6 +207,7 @@ impl DaemonMeasurement {
                     paths: paths.clone(),
                     run_id: run_id.to_owned(),
                     spec,
+                    gpus,
                     probe: None,
                     router: None,
                 };
@@ -329,6 +333,9 @@ pub(in crate::engine) struct LlamaProbeEngines {
     paths: RuntimePaths,
     run_id: String,
     spec: RecallSpec,
+    /// The inventory the probe read at its start, whose first used GPU
+    /// every router loads on.
+    gpus: Option<Arc<DetectedGpus>>,
     probe: Option<ProbeGenerations>,
     router: Option<ProbeRouter>,
 }
@@ -356,6 +363,7 @@ impl ProbeEngines for LlamaProbeEngines {
                 probe,
                 u32::try_from(spec.context_tokens).unwrap_or(u32::MAX),
                 spec.partial_offload,
+                self.gpus.clone(),
             )
             .await
             .map_err(backend)?;

@@ -51,6 +51,7 @@ fn read(devices: Vec<GpuDevice>, details: Option<Vec<GpuDetails>>) -> DetectedGp
         ),
         devices,
         details,
+        choice: GpuChoice::All,
     }
 }
 

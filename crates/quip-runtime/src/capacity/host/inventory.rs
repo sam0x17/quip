@@ -119,6 +119,7 @@ impl GpuSetFacts {
             devices,
             details,
             selection,
+            choice: choice.clone(),
         })
     }
 
@@ -134,15 +135,10 @@ impl GpuSetFacts {
         options: EligibilityOptions,
         choice: &GpuChoice,
     ) -> GpuFacts {
-        let Some(linux) = host.linux() else {
-            return GpuFacts::default();
+        let linux = match (GpuFacts::unread(host), host.linux()) {
+            (GpuFacts::Unknown, Some(linux)) => linux,
+            (unread, _) => return unread,
         };
-        if linux.gpus.len() <= 1 {
-            return GpuFacts::Known(Self {
-                listed: linux.gpus.len(),
-                ..Self::default()
-            });
-        }
         let Some(listed) = linux
             .gpus
             .iter()
@@ -180,9 +176,12 @@ pub enum GpuFacts {
     /// The set is known. Hosts without NVIDIA GPUs, and hosts that list
     /// one, know it without reading anything.
     Known(GpuSetFacts),
-    /// The host lists several GPUs and the inventory cache is missing or
-    /// outdated, so the set is not known until `nvidia-smi` is read. A
-    /// profile then carries no set token.
+    /// The host lists several GPUs and the set is not known: the
+    /// inventory cache is missing or outdated, or `nvidia-smi` could not be
+    /// read. A profile then carries no set token, and
+    /// [`CapacityTarget::lookup`](crate::capacity::CapacityTarget::lookup)
+    /// finds no receipt for it, since the legacy GPU's could have been
+    /// measured on other GPUs than the launch uses.
     Unknown,
 }
 
@@ -194,6 +193,20 @@ impl Default for GpuFacts {
 }
 
 impl GpuFacts {
+    /// The set on `host` without reading the inventory: known on a host
+    /// without NVIDIA GPUs or with one listed, whose launch needs no set
+    /// token, and [`GpuFacts::Unknown`] on one that lists several.
+    pub fn unread(host: &HostFacts) -> Self {
+        match host.linux() {
+            None => Self::default(),
+            Some(linux) if linux.gpus.len() <= 1 => Self::Known(GpuSetFacts {
+                listed: linux.gpus.len(),
+                ..GpuSetFacts::default()
+            }),
+            Some(_) => Self::Unknown,
+        }
+    }
+
     /// The cached set for `settings` on `host`: managed llama.cpp reads it
     /// with [`GpuSetFacts::cached`], and every other backend uses none.
     pub fn cached_for(settings: &Settings, state_dir: &Path, host: &HostFacts) -> Self {
@@ -227,12 +240,14 @@ impl GpuFacts {
 
 /// What [`GpuSetFacts::detect`] read: the device rows, the best-effort
 /// details when they could be read, and every GPU sorted for the options
-/// and choice.
+/// and `choice`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DetectedGpus {
     pub devices: Vec<GpuDevice>,
     pub details: Option<Vec<GpuDetails>>,
     pub selection: GpuSelection,
+    /// The choice the selection was sorted for.
+    pub choice: GpuChoice,
 }
 
 impl DetectedGpus {

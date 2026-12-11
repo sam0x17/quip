@@ -19,7 +19,7 @@ pub use probe::{
 };
 
 use crate::capacity::{
-    host::{EligibilityOptions, GpuChoice},
+    host::DetectedGpus,
     plan::{OverheadEstimate, VramModel},
 };
 use fs2::FileExt;
@@ -80,11 +80,13 @@ pub struct LlamaConfig {
     pub backend: String,
     /// An existing, empty, owner-only directory for this generation.
     pub working_directory: PathBuf,
-    /// Which GPU the router may load on, from the profile's settings.
-    pub gpu: EligibilityOptions,
-    /// The GPUs `[capacity] gpus` lets the router load on, read for this
-    /// launch.
-    pub gpu_choice: GpuChoice,
+    /// The GPU inventory read for this launch, sorted with the profile's
+    /// eligibility options for the `[capacity] gpus` choice saved then. The
+    /// router loads on its first used GPU without reading the inventory
+    /// again, so it runs on the GPU the launch's capacity was keyed by.
+    /// `None` when the inventory could not be read, which fails a GPU
+    /// launch with [`LlamaError::GpuUnavailable`].
+    pub gpu_reading: Option<Arc<DetectedGpus>>,
     /// `[capacity] allow_partial_offload`: llama.cpp fits the model to the
     /// free GPU memory, putting what does not fit on the CPU, and a load
     /// that does so is kept with a notice instead of unloaded.
@@ -154,18 +156,17 @@ enum Launch {
 }
 
 impl GpuDevice {
-    /// The GPU of this host that `options` and `choice` select, which full
-    /// offload uses: one GPU, the first used GPU of
-    /// [`GpuRequirements::select_all`](crate::capacity::host::GpuRequirements::select_all),
-    /// for production and probe routers alike.
-    async fn select(options: EligibilityOptions, choice: GpuChoice) -> Result<Self, LlamaError> {
+    /// The GPU full offload uses: the first used GPU of `reading`, the
+    /// inventory the launch read for its saved choice, for production and
+    /// probe routers alike. Without a reading the inventory could not be
+    /// read.
+    fn launched_on(reading: Option<&DetectedGpus>) -> Result<Self, LlamaError> {
         if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
             return Err(LlamaError::UnsupportedPlatform);
         }
-        let gpu = tokio::task::spawn_blocking(move || gpu::NvidiaGpu::select(options, &choice))
-            .await
-            .map_err(|_| LlamaError::GpuUnavailable)??;
-        let gpu = Arc::new(gpu);
+        let gpu = Arc::new(gpu::NvidiaGpu::launched_on(
+            reading.ok_or(LlamaError::GpuUnavailable)?,
+        )?);
         let reader = gpu.clone();
         Ok(Self {
             uuid: gpu.uuid().to_owned(),
@@ -176,14 +177,11 @@ impl GpuDevice {
     }
 }
 
-/// The GPU a probe router loads on with `options` and `choice`: its UUID,
-/// which the probe's sampler watches, and whether it is a qualified model,
-/// which the receipt's method records.
-pub(crate) async fn probe_gpu(
-    options: EligibilityOptions,
-    choice: GpuChoice,
-) -> Result<(String, bool), LlamaError> {
-    let device = GpuDevice::select(options, choice).await?;
+/// The GPU a probe router loads on from `reading`, the inventory the probe
+/// read at its start: its UUID, which the probe's sampler watches, and
+/// whether it is a qualified model, which the receipt's method records.
+pub(crate) fn probe_gpu(reading: Option<&DetectedGpus>) -> Result<(String, bool), LlamaError> {
+    let device = GpuDevice::launched_on(reading)?;
     Ok((device.uuid, device.qualified))
 }
 
@@ -337,7 +335,7 @@ impl Router {
 
 impl LlamaEngine {
     pub async fn start(config: LlamaConfig) -> Result<Self, LlamaError> {
-        let device = GpuDevice::select(config.gpu, config.gpu_choice.clone()).await?;
+        let device = GpuDevice::launched_on(config.gpu_reading.as_deref())?;
         Self::launch(config, Some(device)).await
     }
 
