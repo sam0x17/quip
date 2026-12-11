@@ -9,16 +9,26 @@
 //! output limit capped by the model's, and the thinking display. Errors are
 //! scrubbed with the snapshot's and the resolution's scrubbers.
 //!
+//! With a [`ClaudeSessionGate`] ([`ClaudeSessionProvider::with_gate`]),
+//! every step first passes the gate: the binary and the model calibrated,
+//! or the route blocked (CT §12.2, §12.3). The calibrated templates become
+//! the step's context lines, the date patched and the texts Quip's, and the
+//! step's audit goes back to the gate when the process ends (§12.4).
+//! Without one, the settings' own context lines and version are used and
+//! the audit is only reported: tests, and the calibration's own steps.
+//!
 //! Nothing routes here yet: selection, the one-time notice and the settings
-//! are milestone T3's; the calibrated context lines, the version and the
-//! projection profile come with milestone T2.
+//! are milestone T3's.
 
 use super::{
     Audit, ClaudeSessionHost, Controls, Launch, LaunchError, Limits, POST_STOP_GRACE, Profile,
     StepError,
-    encode::{SessionPlan, encode},
+    audit::Expectations,
+    context::{pinned_lines, utc_date},
+    encode::{Encoded, SessionPlan, encode},
+    gate::ClaudeSessionGate,
     protocol::{self, McpServer},
-    stream::{ClaudeSessionStream, step_error, step_scrub},
+    stream::{ClaudeSessionStream, StepAudit, step_error, step_scrub},
 };
 use crate::{
     CompletionRequest, ErrorKind, ModelError, Result, StreamLimits, TransientCause,
@@ -32,6 +42,7 @@ use crate::{
         sse::EventMapper,
     },
 };
+use quip_external_config::claude::models::ONE_M_SUFFIX;
 use quip_external_config::{
     EnvView,
     claude::{
@@ -40,7 +51,8 @@ use quip_external_config::{
     },
 };
 use quip_external_session::claude::write::AttachmentLine;
-use std::{fmt, io, path::PathBuf, sync::Arc, time::Duration};
+use serde_json::{Value, json};
+use std::{borrow::Cow, fmt, io, path::PathBuf, sync::Arc, time::Duration};
 use uuid::Uuid;
 
 /// The per-route choices a claude-session provider is built with.
@@ -86,10 +98,30 @@ pub struct ClaudeSessionSettings {
     /// it from the route's resolution; without it only the snapshot's
     /// values and the credential shapes are scrubbed.
     pub scrub: Option<ProviderScrub>,
-    /// The calibrated Claude Code version the session lines record.
+    /// The Claude Code version the session lines record. With a gate, the
+    /// calibrated version replaces it; a detected version older than the
+    /// minimum is blocked before anything runs.
     pub version: Option<String>,
-    /// The calibrated context lines that open each session (CT §4.3).
+    /// The context lines that open each session (CT §4.3) without a gate;
+    /// with one, they come from the calibrated templates.
     pub pinned: Vec<AttachmentLine>,
+    /// What calibration recorded, for the audit, without a gate.
+    pub calibrated: Option<Calibrated>,
+    /// The date the chat started, `YYYY-MM-DD`, frozen in the context
+    /// lines' text; today's UTC date when `None`. Milestone T3 fills it
+    /// from the chat.
+    pub started: Option<String>,
+    /// Whether steps ask for the model's 1M window: `--model <id>[1m]`
+    /// (CT §9). Claude Code sends the model without the suffix.
+    pub one_m: bool,
+    /// The credential kind Claude Code should report for the profile
+    /// (`api-request-route`); another gives a notice. Milestone T3 fills
+    /// it.
+    pub credential_label: Option<String>,
+    /// Whether a step's stream reports the gate's notices as its first
+    /// events ([`crate::ModelEvent::Notice`]); off, they wait for
+    /// [`ClaudeSessionGate::take_notices`].
+    pub report_notices: bool,
     /// The transport's endpoint key ([`EndpointKey::claude_session`]), which
     /// binds its seals.
     pub endpoint: EndpointKey,
@@ -133,6 +165,11 @@ impl ClaudeSessionSettings {
             scrub: None,
             version: None,
             pinned: Vec::new(),
+            calibrated: None,
+            started: None,
+            one_m: false,
+            credential_label: None,
+            report_notices: false,
             endpoint,
             limits: StreamLimits::default(),
             step_limits: Limits::default(),
@@ -157,6 +194,7 @@ impl fmt::Debug for ClaudeSessionSettings {
             .field("scrub", &self.scrub.is_some())
             .field("version", &self.version)
             .field("pinned", &self.pinned.len())
+            .field("one_m", &self.one_m)
             .field("endpoint", &self.endpoint)
             .field("step_limits", &self.step_limits)
             .field("id", &self.id)
@@ -164,12 +202,24 @@ impl fmt::Debug for ClaudeSessionSettings {
     }
 }
 
+/// What calibration recorded for a binary and model, which the audit
+/// expects (CT §12.1).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Calibrated {
+    /// Claude Code's SDK identity line; the first system block isn't
+    /// checked without it.
+    pub sdk_line: Option<String>,
+    pub thinking_type: Option<String>,
+    pub context_management: Option<Value>,
+}
+
 /// Streams Claude through Claude Code, one `claude -p` per request. Clones
-/// share the host's directories and the settings.
+/// share the host's directories, the gate and the settings.
 #[derive(Clone)]
 pub struct ClaudeSessionProvider {
     host: ClaudeSessionHost,
     settings: Arc<ClaudeSessionSettings>,
+    gate: Option<ClaudeSessionGate>,
 }
 
 impl fmt::Debug for ClaudeSessionProvider {
@@ -186,12 +236,69 @@ impl ClaudeSessionProvider {
         Self {
             host,
             settings: Arc::new(settings),
+            gate: None,
         }
     }
 
-    /// The same host with other per-route settings.
+    /// Every step passes `gate` first (CT §12.2-§12.4).
+    pub fn with_gate(mut self, gate: ClaudeSessionGate) -> Self {
+        self.gate = Some(gate);
+        self
+    }
+
+    /// The same host and gate with other per-route settings.
     pub fn with_settings(&self, settings: ClaudeSessionSettings) -> Self {
-        Self::new(self.host.clone(), settings)
+        Self {
+            host: self.host.clone(),
+            settings: Arc::new(settings),
+            gate: self.gate.clone(),
+        }
+    }
+
+    pub fn gate(&self) -> Option<&ClaudeSessionGate> {
+        self.gate.as_ref()
+    }
+
+    /// The `--model` argument: the wire id, with `[1m]` when the step asks
+    /// for the 1M window.
+    pub fn model_arg(&self) -> Cow<'_, str> {
+        let model = &self.settings.model;
+        if self.settings.one_m && !model.ends_with(ONE_M_SUFFIX) {
+            Cow::Owned(format!("{model}{ONE_M_SUFFIX}"))
+        } else {
+            Cow::Borrowed(model)
+        }
+    }
+
+    /// Encodes `request` with the settings' own context lines and version,
+    /// as a step without a gate does.
+    pub fn encode(&self, request: &CompletionRequest) -> Result<Encoded> {
+        let settings = &self.settings;
+        self.encode_with(request, &settings.pinned, settings.version.as_deref())
+    }
+
+    fn encode_with(
+        &self,
+        request: &CompletionRequest,
+        pinned: &[AttachmentLine],
+        version: Option<&str>,
+    ) -> Result<Encoded> {
+        let settings = &self.settings;
+        let started_at_ms = i64::try_from(crate::wire::common::now_ms()).unwrap_or(i64::MAX);
+        encode(
+            request,
+            &SessionPlan {
+                model: &settings.model,
+                endpoint: &settings.endpoint,
+                cwd: self.host.neutral_cwd(),
+                version,
+                pinned,
+                images: settings.traits.images,
+                seals: settings.seals.as_deref(),
+                limits: &settings.limits,
+                started_at_ms,
+            },
+        )
     }
 
     pub fn settings(&self) -> &ClaudeSessionSettings {
@@ -267,31 +374,50 @@ impl ClaudeSessionProvider {
     /// removed.
     pub async fn stream(&self, request: CompletionRequest) -> Result<ClaudeSessionStream> {
         let settings = &self.settings;
-        let started_at_ms = i64::try_from(crate::wire::common::now_ms()).unwrap_or(i64::MAX);
-        let encoded = encode(
-            &request,
-            &SessionPlan {
-                model: &settings.model,
-                endpoint: &settings.endpoint,
-                cwd: self.host.neutral_cwd(),
-                version: settings.version.as_deref(),
-                pinned: &settings.pinned,
-                images: settings.traits.images,
-                seals: settings.seals.as_deref(),
-                limits: &settings.limits,
-                started_at_ms,
-            },
-        )?;
+        let (encoded, audit_mode, calibrated, gated) = match &self.gate {
+            Some(gate) => {
+                let prepared = gate.prepare(&self.host, settings).await?;
+                let today = utc_date(crate::wire::common::now_ms());
+                let started = settings.started.clone().unwrap_or_else(|| today.clone());
+                let pinned = pinned_lines(&prepared.templates, &settings.model, &started, &today)?;
+                let encoded = self.encode_with(&request, &pinned, Some(&prepared.version))?;
+                let calibrated = Calibrated {
+                    sdk_line: prepared.sdk_line.clone(),
+                    thinking_type: prepared.thinking_type.clone(),
+                    context_management: prepared.context_management.clone(),
+                };
+                let mode = if prepared.debug_log {
+                    Audit::DebugLog
+                } else {
+                    settings.audit
+                };
+                (
+                    encoded,
+                    mode,
+                    Some(calibrated),
+                    Some((gate.clone(), prepared)),
+                )
+            }
+            None => (
+                self.encode(&request)?,
+                settings.audit,
+                settings.calibrated.clone(),
+                None,
+            ),
+        };
         let controls = self.controls(&request);
+        let expectations = self.expectations(&encoded, &controls, calibrated.as_ref());
+        let model_arg = self.model_arg();
         let launch = Launch {
             program: &settings.program,
             session: &encoded.session,
+            resume_at_final: encoded.final_in_file,
             system_prompt: &encoded.system_prompt,
-            model: &settings.model,
+            model: &model_arg,
             controls: &controls,
             profile: settings.profile.clone(),
             setting_sources: settings.setting_sources,
-            audit: settings.audit,
+            audit: audit_mode,
             cleanup_period_days: settings.cleanup_period_days,
             enabled_plugins: &settings.enabled_plugins,
             snapshot: &settings.snapshot,
@@ -302,12 +428,15 @@ impl ClaudeSessionProvider {
             .await
             .map_err(launch_error)?;
         // The user frame's uuid is the session's last line's, so the
-        // request Claude Code builds from stdin is the one the file holds.
+        // request Claude Code builds from stdin is the one the file holds;
+        // with the final message in the file, stdin's empty message is
+        // another line.
         let uuid = encoded
             .session
             .entry_uuids
             .last()
             .copied()
+            .filter(|_| !encoded.final_in_file)
             .unwrap_or_else(Uuid::new_v4);
         for frame in [protocol::initialize(), protocol::user(&encoded.stdin, uuid)] {
             match process.send(&frame).await {
@@ -327,6 +456,21 @@ impl ClaudeSessionProvider {
             settings.limits.clone(),
         )
         .with_scrub(step_scrub(&settings.snapshot, settings.scrub.as_ref()));
+        let notices = match (&self.gate, settings.report_notices) {
+            (Some(gate), true) => gate
+                .take_notices()
+                .into_iter()
+                .map(|notice| notice.to_string())
+                .collect(),
+            _ => Vec::new(),
+        };
+        let audit = StepAudit {
+            expectations,
+            mode: audit_mode,
+            written: encoded.session.entry_uuids.len(),
+            session_file: encoded.session.file_name.clone(),
+            gate: gated,
+        };
         Ok(ClaudeSessionStream::new(
             process,
             mapper,
@@ -335,7 +479,40 @@ impl ClaudeSessionProvider {
             settings.limits.clone(),
             settings.post_stop_grace,
         )
-        .with_model(&settings.model))
+        .with_audit(&settings.model, Some(audit))
+        .with_notices(notices))
+    }
+
+    /// What the step should send (CT §12.1).
+    fn expectations(
+        &self,
+        encoded: &Encoded,
+        controls: &Controls,
+        calibrated: Option<&Calibrated>,
+    ) -> Expectations {
+        let calibrated = calibrated.cloned().unwrap_or_default();
+        let thinking_display = (calibrated.thinking_type.is_some()
+            && controls.thinking_display == ThinkingDisplay::Summarized)
+            .then(|| "summarized".to_owned());
+        Expectations {
+            model: self.settings.model.clone(),
+            max_tokens: Some(u64::from(controls.max_output_tokens)),
+            thinking_type: calibrated.thinking_type,
+            thinking_display,
+            context_management: calibrated.context_management,
+            sdk_line: calibrated.sdk_line,
+            system_prompt: encoded.system_prompt.clone(),
+            tools: encoded
+                .tools
+                .iter()
+                .map(|tool| {
+                    json!({"name": tool.name, "description": tool.description,
+                        "input_schema": tool.parameters})
+                })
+                .collect(),
+            messages: encoded.request_messages(),
+            credential: self.settings.credential_label.clone(),
+        }
     }
 }
 

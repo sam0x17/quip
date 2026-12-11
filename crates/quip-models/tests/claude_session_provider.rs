@@ -22,7 +22,6 @@ use quip_external_config::{
     },
     command::CredentialValue,
 };
-use quip_external_session::claude::write::AttachmentLine;
 use quip_models::{
     AssistantPart, AssistantResponse, CompletionRequest, ErrorKind, FinishReason, ModelError,
     ModelEvent, ModelProvider, RequestMessage, ToolCall, TransientCause,
@@ -34,8 +33,9 @@ use quip_models::{
             model::{ModelTraits, ThinkingDisplay},
         },
         claude_session::{
-            ClaudeSessionHost, ClaudeSessionProvider, ClaudeSessionSettings, ClaudeSessionStream,
-            Drift, KillReason, Limits, Profile, StepReport, find_claude, protocol::DENY_MESSAGE,
+            ClaudeSessionGate, ClaudeSessionHost, ClaudeSessionProvider, ClaudeSessionSettings,
+            ClaudeSessionStream, Drift, KillReason, Limits, Profile, StepReport, find_claude,
+            protocol::DENY_MESSAGE,
         },
     },
 };
@@ -59,6 +59,9 @@ struct Rig {
     dir: tempfile::TempDir,
     _scratch: tempfile::TempDir,
     host: ClaudeSessionHost,
+    /// Calibrates the fake for each model before its first step, as the
+    /// daemon does.
+    gate: ClaudeSessionGate,
     fake: FakeAnthropic,
     key: Sentinel,
 }
@@ -83,10 +86,12 @@ impl Rig {
             std::fs::canonicalize(scratch.path()).unwrap().join("root"),
         )
         .unwrap();
+        let gate = ClaudeSessionGate::new(&dir.path().join("state/claude-session"), "test");
         Self {
             dir,
             _scratch: scratch,
             host,
+            gate,
             fake: FakeAnthropic::start().await,
             key: Sentinel::new(),
         }
@@ -137,14 +142,14 @@ impl Rig {
             Arc::new(snapshot),
         );
         settings.effort = Some("low".into());
-        settings.version = Some("2.1.340".into());
-        settings.pinned = pinned();
+        settings.started = Some("2026-12-01".into());
         settings.id = Some(format!("claude/{MODEL}"));
         settings
     }
 
     fn provider(&self, scenario: &str) -> ClaudeSessionProvider {
         ClaudeSessionProvider::new(self.host.clone(), self.settings(scenario))
+            .with_gate(self.gate.clone())
     }
 
     fn provider_with(
@@ -154,7 +159,7 @@ impl Rig {
     ) -> ClaudeSessionProvider {
         let mut settings = self.settings(scenario);
         change(&mut settings);
-        ClaudeSessionProvider::new(self.host.clone(), settings)
+        ClaudeSessionProvider::new(self.host.clone(), settings).with_gate(self.gate.clone())
     }
 
     /// The fake's protocol log, emptied for the next step.
@@ -205,13 +210,6 @@ fn traits() -> ModelTraits {
         one_m: false,
         source: ModelSource::Requested,
     })
-}
-
-fn pinned() -> Vec<AttachmentLine> {
-    vec![
-        AttachmentLine::reminder(json!({"type": "environment"}), "Conversation host: Quip."),
-        AttachmentLine::reminder(json!({"type": "date", "date": "2026-12-11"}), "Started."),
-    ]
 }
 
 async fn until(what: &str, ready: impl Fn() -> bool) {
@@ -476,7 +474,7 @@ async fn a_text_answer_streams_and_the_step_leaves_nothing() {
 
     let report = &step.report;
     let init = report.init.as_ref().expect("system/init");
-    assert_eq!(init.version.as_deref(), Some("2.1.340"));
+    assert_eq!(init.version.as_deref(), Some("2.1.341"));
     assert_eq!(init.api_key_source.as_deref(), Some("none"));
     assert_eq!(init.tools, ["get_time", "read_file"]);
     assert_eq!((report.asks, report.denied, report.held_calls), (0, 0, 0));
@@ -494,14 +492,22 @@ async fn a_text_answer_streams_and_the_step_leaves_nothing() {
     assert_eq!(body["max_tokens"], 2_000);
     assert_eq!(body["output_config"], json!({"effort": "low"}));
     assert_eq!(body["system"][2]["text"], "You are Quip, a coding agent.");
+    // The calibrated context lines as one system message after the first,
+    // and nothing after the final user message, whose last block Claude
+    // Code marks for the cache.
     assert_eq!(
         body["messages"],
         json!([
             {"role": "user", "content": [{"type": "text", "text": "What time is it?"}]},
+            {"role": "system", "content": "Conversation host: Quip.\n\nModel: claude-opus-5-5\n\nConversation started: 2026-12-01"},
             {"role": "assistant", "content": [{"type": "text", "text": "Noon."}]},
-            {"role": "user", "content": [{"type": "text", "text": "And in Tokyo?"}]},
+            {"role": "user", "content": [{"type": "text", "text": "And in Tokyo?",
+                "cache_control": {"type": "ephemeral"}}]},
         ])
     );
+    let audit = report.audit.as_ref().expect("the audit ran");
+    assert!(audit.findings.is_empty(), "{:?}", audit.findings);
+    assert_eq!(audit.requests, 1);
     assert_eq!(
         body["tools"],
         json!([
@@ -584,7 +590,7 @@ async fn signed_thinking_is_sealed_to_the_transport_and_replayed() {
     step_ok(&provider, next).await;
     let body = rig.fake.requests()[1].json();
     assert_eq!(
-        body["messages"][3]["content"],
+        body["messages"][4]["content"],
         json!([
             {"type": "thinking", "thinking": "Tokyo is UTC+9.", "signature": "SIG-tokyo-1"},
             {"type": "text", "text": "Nine at night."},
@@ -745,16 +751,21 @@ async fn tool_results_and_their_errors_reach_the_request() {
     step_ok(&provider, request).await;
     let body = rig.fake.requests()[0].json();
     let messages = body["messages"].as_array().unwrap();
-    assert_eq!(messages.len(), 3);
     assert_eq!(
-        messages[1]["content"],
+        messages.len(),
+        4,
+        "the context lines' message after the first"
+    );
+    assert_eq!(messages[1]["role"], "system");
+    assert_eq!(
+        messages[2]["content"],
         json!([
             {"type": "thinking", "thinking": "Two lookups.", "signature": "SIG-round-1"},
             {"type": "tool_use", "id": "toolu_tokyo", "name": "get_time", "input": {"tz": "Asia/Tokyo"}},
             {"type": "tool_use", "id": "toolu_paris", "name": "get_time", "input": {"tz": "Europe/Paris"}},
         ])
     );
-    let results = messages[2]["content"].as_array().unwrap();
+    let results = messages[3]["content"].as_array().unwrap();
     assert_eq!(results.len(), 2);
     assert_eq!(results[0]["tool_use_id"], "toolu_tokyo");
     assert_eq!(results[0]["is_error"], false);
@@ -1172,9 +1183,13 @@ async fn a_credential_only_the_resolution_knows_is_scrubbed_from_errors() {
     );
     token.assert_absent("standard error", format!("{error:?} {error}"));
 
+    // Claude Code sends a request a 400 answered once more (CT §11.2), and
+    // reports the second answer.
+    rig.fake.push(api_error());
     rig.fake.push(api_error());
     let step = run_step(&provider("text", false), conversation()).await;
     assert!(leaked(step.result.as_ref().unwrap_err()));
+    rig.fake.push(api_error());
     rig.fake.push(api_error());
     let step = run_step(&provider("text", true), conversation()).await;
     let error = step.result.unwrap_err();
@@ -1369,7 +1384,8 @@ async fn a_step_drained_beside_a_timer_loses_nothing() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_one_message_request_needs_the_context_lines() {
     let rig = Rig::new().await;
-    let provider = rig.provider_with("text", |settings| settings.pinned.clear());
+    // Without a gate and without context lines.
+    let provider = ClaudeSessionProvider::new(rig.host.clone(), rig.settings("text"));
     let request = CompletionRequest {
         messages: vec![RequestMessage::system("Quip."), RequestMessage::user("Hi.")],
         ..CompletionRequest::default()
@@ -1378,16 +1394,25 @@ async fn a_one_message_request_needs_the_context_lines() {
     assert_eq!(error.kind, ErrorKind::InvalidRequest);
     assert!(rig.records().is_empty(), "nothing started");
 
+    // With the calibrated lines, the request ends with their message, a
+    // block list.
     rig.fake.push(anthropic::text(MODEL, "Hello."));
     let step = step_ok(&rig.provider("text"), request).await;
     assert_eq!(step.result.unwrap().text, "Hello.");
+    let body = rig.fake.requests()[0].json();
+    assert_eq!(body["messages"][1]["role"], "system");
+    assert_eq!(
+        body["messages"][1]["content"][0]["text"],
+        "Conversation host: Quip.\n\nModel: claude-opus-5-5\n\nConversation started: 2026-12-01"
+    );
+    assert!(step.report.audit.as_ref().unwrap().findings.is_empty());
     rig.no_steps_left().await;
 }
 
 /// The real request is Quip's projection: Quip's system prompt after
-/// Claude Code's two fixed blocks, the history, the pinned context lines
-/// as one system message after the first user message, and the final user
-/// message from stdin.
+/// Claude Code's two fixed blocks, the history, the calibrated context
+/// lines as one system message after the first user message, and the final
+/// user message from stdin.
 fn assert_projection(body: &Value) {
     let system = body["system"].as_array().expect("system blocks");
     assert_eq!(system.len(), 3, "Claude Code's two blocks, then Quip's");
@@ -1406,33 +1431,28 @@ fn assert_projection(body: &Value) {
     assert_eq!(messages[0]["content"], text("What time is it?"));
     assert_eq!(
         messages[1]["content"],
-        "Conversation host: Quip.\n\nStarted."
+        "Conversation host: Quip.\n\nModel: claude-opus-5-5\n\nConversation started: 2026-12-01"
     );
     assert_eq!(messages[2]["content"], text("Noon."));
+    let mut last = messages[3]["content"].clone();
+    if let Some(block) = last[0].as_object_mut() {
+        block.remove("cache_control");
+    }
     assert_eq!(
-        messages[3]["content"],
+        last,
         text("And in Tokyo?"),
         "the final user message, from stdin"
     );
-    // Nothing may follow the final user message. Until milestone T2 opens
-    // the session with calibrated context lines, Claude Code 2.1.341 doesn't
-    // take `pinned()`'s for its own and appends its environment block (CT
-    // §19.3). This pins that known gap; with T2's lines the tail is empty.
-    let tail = &messages[4..];
-    assert_eq!(tail.len(), 1, "{roles:?}");
-    assert_eq!(tail[0]["role"], "system");
-    assert!(
-        tail[0]["content"][0]["text"]
-            .as_str()
-            .is_some_and(|text| text.starts_with("# Environment")),
-        "only Claude Code's environment block follows the final user message"
-    );
+    // The calibrated context lines are Claude Code's own: nothing follows
+    // the final user message (CT §6.3, §19.3).
+    assert_eq!(messages.len(), 4, "{roles:?}");
 }
 
 /// The installed Claude Code, offline and with zero tokens: the
 /// calibration profile's fresh `HOME` and config dir, a dummy key and
 /// `FakeAnthropic` on loopback, and on macOS `sandbox-exec` allowing only
-/// loopback connections and no writes under `~/.claude`. It lists Quip's
+/// loopback connections and no writes under `~/.claude`. The gate
+/// calibrates it first against Quip's loopback server. It lists Quip's
 /// tools from the in-process MCP server, returns parallel calls unexecuted
 /// after the denial with `aborted_tools`, relays a thinking and text answer
 /// whose events are the direct path's, sends Quip's projection, effort and
@@ -1495,8 +1515,9 @@ async fn the_real_claude_returns_calls_unexecuted() {
         config_dir: calibration.config_dir(),
         base_url: rig.fake.base_url(),
     };
-    settings.pinned = pinned();
-    let provider = ClaudeSessionProvider::new(rig.host.clone(), settings);
+    settings.started = Some("2026-12-01".into());
+    let provider =
+        ClaudeSessionProvider::new(rig.host.clone(), settings).with_gate(rig.gate.clone());
 
     rig.fake.push(parallel_calls(Duration::from_millis(300)));
     let step = run_step(&provider, conversation()).await;
@@ -1527,6 +1548,8 @@ async fn the_real_claude_returns_calls_unexecuted() {
         .collect();
     assert_eq!(names, ["get_time", "read_file"]);
     assert_projection(&body);
+    let audit = step.report.audit.as_ref().expect("the step was audited");
+    assert!(audit.findings.is_empty(), "{:?}", audit.findings);
 
     // Claude Code relays the stream unchanged: the direct path's events.
     let direct_fake = FakeAnthropic::start().await;

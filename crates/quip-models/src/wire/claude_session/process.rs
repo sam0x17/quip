@@ -134,7 +134,7 @@ pub enum KillReason {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum LaunchError {
     /// The session has fewer than two entries, so no line comes before the
-    /// final user line for `--resume-session-at`.
+    /// final user line for `--resume-session-at`, or none at all.
     #[error("the session has no line before its final message to resume at")]
     NoResumePoint,
     /// The step directory or one of its files couldn't be written.
@@ -218,6 +218,9 @@ pub struct Launch<'a> {
     pub program: &'a Path,
     /// The rendered session; its last entry is the final user message.
     pub session: &'a RenderedSession,
+    /// Whether Claude Code resumes at the final user message itself rather
+    /// than the line before it ([`crate::wire::claude_session::Encoded::final_in_file`]).
+    pub resume_at_final: bool,
     pub system_prompt: &'a str,
     /// The exact wire model id.
     pub model: &'a str,
@@ -240,6 +243,7 @@ impl fmt::Debug for Launch<'_> {
             .field("program", &self.program)
             .field("session", &self.session.file_name)
             .field("session_bytes", &self.session.bytes.len())
+            .field("resume_at_final", &self.resume_at_final)
             .field("system_prompt_bytes", &self.system_prompt.len())
             .field("model", &self.model)
             .field("controls", &self.controls)
@@ -276,7 +280,7 @@ impl ClaudeSessionHost {
         let uuids = &launch.session.entry_uuids;
         let resume_at = *uuids
             .len()
-            .checked_sub(2)
+            .checked_sub(if launch.resume_at_final { 1 } else { 2 })
             .and_then(|index| uuids.get(index))
             .ok_or(LaunchError::NoResumePoint)?;
         let failed = |error: io::Error| LaunchError::StepDir(error.kind());
@@ -1188,6 +1192,7 @@ mod tests {
         let launch = Launch {
             program: Path::new("/usr/bin/true"),
             session: &session,
+            resume_at_final: false,
             system_prompt: "PRIVATE-SYSTEM-PROMPT",
             model: "claude-opus-5-5",
             controls: &controls,
@@ -1254,6 +1259,7 @@ mod tests {
         let launch = Launch {
             program: Path::new("/usr/bin/true"),
             session: &session,
+            resume_at_final: false,
             system_prompt: "You are Quip.",
             model: "claude-opus-5-5",
             controls: &controls,
@@ -1342,6 +1348,7 @@ mod tests {
             let launch = Launch {
                 program: Path::new("/usr/bin/true"),
                 session: &session,
+                resume_at_final: false,
                 system_prompt: &prompt,
                 model: "claude-opus-5-5",
                 controls: &controls,

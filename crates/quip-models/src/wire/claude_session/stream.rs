@@ -39,8 +39,10 @@
 //! loses no line, tears no stdin write and abandons no exit.
 
 use super::{
-    MCP_SERVER,
+    Audit, MCP_SERVER, SESSION_DIR,
+    audit::{AuditReport, Expectations, Records, audit, scan_debug_log},
     errors::{Signals, step_failure},
+    gate::{ClaudeSessionGate, Prepared},
     process::{KillReason, StepError, StepExit, StepProcess},
     protocol::{
         self, AssistantFrame, Control, Frame, InitLabels, McpReply, McpServer, RateLimitInfo,
@@ -120,10 +122,27 @@ pub struct StepReport {
     pub drift: Vec<Drift>,
     /// The last `rate_limit_event` (CT §11.3).
     pub rate_limit: Option<RateLimitInfo>,
+    /// The lines Claude Code appended to the session file, read when the
+    /// process ended (`audit = "records"`).
+    pub records: Option<Records>,
+    /// The step's audit (CT §12.1), once the process ended.
+    pub audit: Option<AuditReport>,
     /// `None` until the process ends, and for a step cancelled or failed
     /// while its process ran, whose group is killed and reaped in the
     /// background.
     pub exit: Option<ExitReport>,
+}
+
+/// What a step's audit needs (CT §12.1).
+#[derive(Clone, Debug)]
+pub(crate) struct StepAudit {
+    pub expectations: Expectations,
+    pub mode: Audit,
+    /// The lines Quip wrote to the session file.
+    pub written: usize,
+    pub session_file: String,
+    /// The gate that acts on the audit, with the step's calibration.
+    pub gate: Option<(ClaudeSessionGate, Prepared)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -172,6 +191,7 @@ pub struct ClaudeSessionStream {
     grace: Duration,
     /// The wire model, for the errors that name it.
     model: String,
+    audit: Option<StepAudit>,
 }
 
 impl fmt::Debug for ClaudeSessionStream {
@@ -236,12 +256,21 @@ impl ClaudeSessionStream {
             limits,
             grace,
             model: String::new(),
+            audit: None,
         }
     }
 
-    /// The wire model the step's errors name.
-    pub(crate) fn with_model(mut self, model: &str) -> Self {
+    /// The step's audit, and the model its errors name.
+    pub(crate) fn with_audit(mut self, model: &str, audit: Option<StepAudit>) -> Self {
         self.model = model.to_owned();
+        self.audit = audit;
+        self
+    }
+
+    /// Events handed out before the response's own: the gate's notices.
+    pub(crate) fn with_notices(mut self, notices: impl IntoIterator<Item = String>) -> Self {
+        self.events
+            .extend(notices.into_iter().map(ModelEvent::Notice));
         self
     }
 
@@ -268,10 +297,14 @@ impl ClaudeSessionStream {
         &self.report
     }
 
-    /// Never yet: when Claude Code strips thinking and sends again, the
-    /// audit of milestone T2 reports it here (CT §6.2, §11.2).
+    /// Whether Claude Code stripped the history's thinking and sent again,
+    /// as its records or debug log report (CT §6.2, §11.2): the executor
+    /// sets the chat's `seal_epoch`, and runs no strip of its own.
     pub fn seals_stripped(&self) -> bool {
-        false
+        self.report
+            .audit
+            .as_ref()
+            .is_some_and(AuditReport::thinking_stripped)
     }
 
     pub fn into_result(self) -> Result<AssistantResponse> {
@@ -601,16 +634,63 @@ impl ClaudeSessionStream {
             None => None,
         };
         let outcome = self.outcome(exit.as_ref());
-        // Dropping the exit removes the step directory.
+        // Claude Code's records are read before the step directory goes
+        // with the exit.
+        if let Some(exit) = &exit {
+            self.audit(exit);
+        }
         drop(exit);
+        let outcome = outcome.and_then(|response| match self.observe() {
+            Some(error) => Err(error),
+            None => Ok(response),
+        });
         match outcome {
             Ok(response) => {
                 self.cross_check(&response);
                 self.result = Some(response);
                 self.phase = Phase::Done;
             }
-            Err(error) => self.fail(error),
+            Err(error) => {
+                self.observe();
+                self.fail(error);
+            }
         }
+    }
+
+    /// Reads Claude Code's records, or its debug log, and audits them.
+    fn audit(&mut self, exit: &StepExit) {
+        let Some(setup) = &self.audit else {
+            return;
+        };
+        let report = match setup.mode {
+            Audit::Records => {
+                let path = exit.step.path().join(SESSION_DIR).join(&setup.session_file);
+                let Ok(bytes) = std::fs::read(path) else {
+                    return;
+                };
+                let records = Records::parse(&bytes, setup.written);
+                let report = audit(&records, &setup.expectations);
+                self.report.records = Some(records);
+                report
+            }
+            Audit::DebugLog => match std::fs::read(exit.step.debug_file()) {
+                Ok(log) => scan_debug_log(&log),
+                Err(_) => return,
+            },
+        };
+        self.report.audit = Some(report);
+    }
+
+    /// Hands the audit and the drift to the gate, once: `Some` fails the
+    /// step (CT §12.4).
+    fn observe(&mut self) -> Option<ModelError> {
+        let (gate, prepared) = self.audit.as_mut()?.gate.take()?;
+        gate.observe(
+            &prepared,
+            &self.model,
+            self.report.audit.as_ref(),
+            &self.report.drift,
+        )
     }
 
     /// The step's outcome once its process has ended.

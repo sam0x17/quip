@@ -41,15 +41,33 @@
 //!   errors.
 //! - **Provider** ([`ClaudeSessionProvider`]): `ModelProvider::ClaudeSession`.
 //!
+//! Every step is checked (milestone T2):
+//!
+//! - **Projection profile** ([`encode()`], [`pinned_lines`]): the file
+//!   holds exactly the messages Claude Code sends, opened by context lines
+//!   built from the calibrated templates with Quip's own texts; seals are
+//!   replayed only for the same endpoint key and model; a final message
+//!   with an image goes from the file; the slash escape.
+//! - **Calibration** ([`ClaudeSessionGate`], [`calibrate()`]): each binary
+//!   identity and model, before its first step, against Quip's loopback
+//!   Messages server ([`loopback::Loopback`]) with zero tokens; a record per
+//!   binary ([`CalibrationStore`]); the version policy.
+//! - **Audit** ([`audit()`], [`Records`]): Claude Code's own request
+//!   records, or its debug log, after every step: one request, Quip's
+//!   system prompt, tools and messages, and hidden resends; the drift
+//!   responses ([`ClaudeSessionGate::observe`]).
+//! - **Errors** (CT §11.1): each of Claude Code's failures as a model error.
+//!
 //! Nothing routes to it yet: selection, its notice and settings are
-//! milestone T3; the projection profile, calibration, the audit and the
-//! rest of the error mapping are T2.
+//! milestone T3.
 
 mod audit;
+mod calibrate;
 mod command;
 mod context;
 mod encode;
 mod errors;
+mod gate;
 pub mod loopback;
 mod process;
 pub mod protocol;
@@ -62,6 +80,12 @@ pub use audit::{
     AuditReport, Expectations, Finding, RESEND_LINE, Records, RequestRecord, STRIP_LINE, Verdict,
     audit, digest, scan_debug_log,
 };
+pub use calibrate::{
+    BinaryIdentity, CALIBRATION_DIR, CALIBRATION_LIMIT, CALIBRATION_PROMPT, Calibration,
+    CalibrationRecord, CalibrationStore, CalibrationTarget, MIN_CLAUDE_SESSION, ModelCalibration,
+    TESTED_CLAUDE_SESSION, calibrate, canary_requests, canary_tools, compare_versions,
+    is_billing_block, tested, too_old,
+};
 pub use command::{
     Audit, CALIBRATION_API_KEY, CALIBRATION_KEPT, Controls, MCP_CONFIG, MCP_SERVER, Overlay,
     Profile, REMOVED_PREFIXES, REMOVED_VARIABLES, StepArgs, args, control_variables, environment,
@@ -70,15 +94,18 @@ pub use command::{
 pub use context::{
     HOST_TEXT, PINNED_KINDS, Templates, lines_text, pinned_lines, pinned_message_text, utc_date,
 };
-pub use encode::{Encoded, SessionPlan, encode};
+pub use encode::{EMPTY_STDIN, Encoded, SealDrops, SessionPlan, encode};
 pub use errors::{RATE_LIMIT_FLOOR_MS, SIGNED_OUT};
+pub use gate::{
+    CALIBRATION_FAILED, ClaudeSessionGate, DRIFT_BLOCKED, GateNotice, Prepared, VERSION_BLOCKED,
+};
 pub use process::{
     BUSY_RETRY, EXIT_GRACE, IDLE_LIMIT, KillReason, Launch, LaunchError, Limits, MAX_LINE,
     MAX_OUTPUT, MAX_STDERR, RSS_INTERVAL, STARTUP_LIMIT, StepCommand, StepError, StepExit,
     StepProcess, find_claude,
 };
 pub use protocol::RateLimitInfo;
-pub use provider::{ClaudeSessionProvider, ClaudeSessionSettings};
+pub use provider::{Calibrated, ClaudeSessionProvider, ClaudeSessionSettings};
 pub use step::{
     CALIBRATION_PREFIX, CONFIG_DIR, CWD_DIR, CalibrationDirs, ClaudeSessionHost, DEBUG_FILE,
     LOCK_SUFFIX, MAX_SOCKET_PATH, OVERLAY_FILE, PID_FILE, RUN_DIR, SCRATCH_PREFIX, SESSION_DIR,

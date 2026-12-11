@@ -175,6 +175,7 @@ impl Rig {
                 Launch {
                     program: &program,
                     session,
+                    resume_at_final: false,
                     system_prompt: SYSTEM,
                     model: MODEL,
                     controls: &controls,
@@ -585,7 +586,12 @@ async fn a_step_runs_the_designs_command_and_leaves_nothing() {
     assert_eq!(requests.len(), 1);
     assert_eq!(requests[0].header("x-api-key"), Some(rig.key.as_str()));
     let body = requests[0].json();
-    assert_eq!(body["messages"].as_array().unwrap().len(), 3);
+    // A history without context lines: Claude Code adds its own after the
+    // final message, as the real one does; a calibrated step pins them
+    // (claude_session_gate.rs).
+    let messages = body["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 4);
+    assert_eq!(messages[3]["role"], "system");
     assert_eq!(body["system"][2]["text"], SYSTEM);
     assert_eq!(body["max_tokens"], 4096);
 }
@@ -607,6 +613,7 @@ async fn a_debug_log_step_gets_an_owner_only_log() {
             Launch {
                 program: &program,
                 session: &session,
+                resume_at_final: false,
                 system_prompt: SYSTEM,
                 model: MODEL,
                 controls: &controls,
@@ -750,6 +757,7 @@ async fn a_session_with_nothing_to_resume_at_is_refused_before_any_file() {
             Launch {
                 program: &program,
                 session: &header_session,
+                resume_at_final: false,
                 system_prompt: SYSTEM,
                 model: MODEL,
                 controls: &controls,
@@ -1052,6 +1060,7 @@ async fn daemon_stand_in() {
             Launch {
                 program: &program,
                 session: &session,
+                resume_at_final: false,
                 system_prompt: SYSTEM,
                 model: MODEL,
                 controls: &controls,
@@ -1315,6 +1324,7 @@ async fn the_real_claude_finishes_its_request_after_stdin_closes() {
             .prepare(&Launch {
                 program: &binary,
                 session: &session,
+                resume_at_final: false,
                 system_prompt: SYSTEM,
                 model: MODEL,
                 controls: &controls,

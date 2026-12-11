@@ -216,7 +216,7 @@ pub struct Expectations {
     /// The tools as Claude Code sends them, `{name, description,
     /// input_schema}`, in the MCP server's order.
     pub tools: Vec<Value>,
-    /// The messages Claude Code should send, `cache_control` aside.
+    /// [`super::Encoded::request_messages`].
     pub messages: Vec<Value>,
     /// The credential label the profile should show, if known.
     pub credential: Option<String>,

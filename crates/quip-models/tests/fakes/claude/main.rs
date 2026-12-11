@@ -16,7 +16,7 @@
 //!   exits normally; a killed fake leaves it, as Claude Code does.
 //! - **Files.** An owner-only step directory and files, an empty working
 //!   directory, and a session whose lines form one chain, whose file stem is
-//!   its session id and whose line before the last is the
+//!   its session id and whose last line or line before the last is the
 //!   `--resume-session-at` uuid, or exit 99. With `--debug-file`, an empty
 //!   owner-only `debug.log`, which it appends to as Claude Code does.
 //! - **Record.** One JSON line per run, appended to `$FAKE_CLAUDE_LOG`, or
@@ -56,6 +56,28 @@
 //! - **Stdin EOF.** As Claude Code 2.1.341 does, EOF before the user message
 //!   ends it at once, and EOF during the request lets the request finish
 //!   first. Failed writes to stdout are ignored.
+//! - **Request (2.1.341).** The session's messages up to the resume point,
+//!   then the stdin message without its empty text blocks, merged into a
+//!   user message before it and adding nothing when left empty; each typed
+//!   image on stdin gets a `[Image: source: …]` text block. The context
+//!   lines' texts become one system message after the first user message
+//!   (for Opus and Sonnet 4.6, folded into the first message); an
+//!   `environment`, `model` or `date` object it computes differently, or
+//!   misses, adds its own line and a notice after the final message. The
+//!   billing block with `cc_version=<version>`, the SDK identity line,
+//!   Quip's prompt, `context_management`, and the 1M beta for a `[1m]`
+//!   model of 4.6; the suffix itself is dropped.
+//! - **Records.** As 2.1.341 does, unless `--debug-file` is given, it
+//!   appends `api-request-route`, `api-request-shape`, an
+//!   `api-request-blob` per system message and an `api-request` (params,
+//!   tail digests) to the session it resumed, for each request it makes.
+//! - **Hidden resends.** A 400 or 422 before `message_stop` is sent again
+//!   once, as 2.1.341 does: with every thinking block stripped and a
+//!   `thinking_stripped` attachment when it names a signature, else without
+//!   the thinking-token-count beta; each writes Claude Code's line to the
+//!   debug log.
+//! - **Version.** `$FAKE_CLAUDE_VERSION`, else 2.1.341, in `system/init` and
+//!   the billing block.
 //!
 //! `FAKE_CLAUDE_SCENARIO` picks a variation:
 //!
@@ -73,6 +95,12 @@
 //! | `nonstreaming_fallback` | prints no `stream_event`, only the `assistant` frames and `result` |
 //! | `api_retry` | prints `system/api_retry` before the request |
 //! | `exit_mid_stream` | exits 1 after the first content delta, with a line on stderr |
+//! | `startup_failure` | prints a `result` with `startup_failure_reason` before `system/init` and exits 1 |
+//! | `blocking_limit`, `turn_setup_failed` | ends the turn with that `terminal_reason` before any request |
+//! | `rate_limit_warning`, `rate_limit_rejected` | prints a `rate_limit_event` (`allowed_warning` or `rejected`) before the request |
+//! | `digest_drift` | edits the first user message's text in the request |
+//! | `system_drift` | adds a system block after Quip's prompt |
+//! | `missing_records` | appends no request records |
 //!
 //! `FAKE_CLAUDE_GRANDCHILD=1` starts a long `sleep` in its process group
 //! first, as a child Claude Code might leave behind, and
@@ -96,7 +124,12 @@ use std::{
     time::Duration,
 };
 
-const VERSION: &str = "2.1.340";
+const DEFAULT_VERSION: &str = "2.1.341";
+
+/// The version it reports: `$FAKE_CLAUDE_VERSION`, else 2.1.341.
+fn version() -> String {
+    env::var("FAKE_CLAUDE_VERSION").unwrap_or_else(|_| DEFAULT_VERSION.into())
+}
 const MCP_CONFIG: &str = r#"{"mcpServers":{"quip":{"type":"sdk","name":"quip"}}}"#;
 const REMOVED: &[&str] = &[
     "CLAUDECODE",
@@ -215,6 +248,17 @@ fn main() {
     );
     match scenario.as_str() {
         "crash_before_init" => fail(1, "fake claude: crashed before init"),
+        "startup_failure" => {
+            // CLAUDE_CODE_STARTUP_FAILURE_RESULTS: a result before init,
+            // naming the reason and the session's path.
+            emit(
+                &json!({"type": "result", "subtype": "error_during_execution",
+                "is_error": true, "num_turns": 0, "duration_ms": 0,
+                "errors": [format!("No conversation found at {}", invocation.session.display())],
+                "startup_failure_reason": "resume_target_not_found"}),
+            );
+            finish(1)
+        }
         "stderr_secret" => {
             // As a failing client might print its credential: once whole,
             // once starting just before the transport's 512-byte cut. With
@@ -447,8 +491,11 @@ fn check_files(invocation: &Invocation) -> Result<Vec<Value>, String> {
         }
         parent = line["uuid"].clone();
     }
-    if lines.len() < 2 || lines[lines.len() - 2]["uuid"] != invocation.resume_at.as_str() {
-        return Err("--resume-session-at is not the line before the last".into());
+    let resumed = lines
+        .iter()
+        .rposition(|line| line["uuid"] == invocation.resume_at.as_str());
+    if !resumed.is_some_and(|index| index + 2 >= lines.len()) {
+        return Err("--resume-session-at is not the last line or the one before".into());
     }
     Ok(lines)
 }
@@ -688,7 +735,7 @@ fn run(invocation: &Invocation, scenario: &str, session: Vec<Value>) -> ! {
                     &mut counter,
                     "initialize",
                     json!({"protocolVersion": "2025-11-25", "capabilities": {},
-                        "clientInfo": {"name": "claude-code", "version": VERSION}}),
+                        "clientInfo": {"name": "claude-code", "version": version()}}),
                     false,
                 )
             });
@@ -726,7 +773,7 @@ fn run(invocation: &Invocation, scenario: &str, session: Vec<Value>) -> ! {
         &json!({"type": "system", "subtype": "init", "cwd": env::current_dir().ok(),
         "session_id": session_id, "tools": names, "mcp_servers": [{"name": "quip", "status": "connected"}],
         "model": invocation.model, "permissionMode": "default", "apiKeySource": "none",
-        "claude_code_version": VERSION}),
+        "claude_code_version": version()}),
     );
     let user = loop {
         match inbox.next() {
@@ -736,17 +783,58 @@ fn run(invocation: &Invocation, scenario: &str, session: Vec<Value>) -> ! {
         }
     };
 
-    if scenario == "api_retry" {
-        emit(
+    match scenario {
+        "api_retry" => emit(
             &json!({"type": "system", "subtype": "api_retry", "attempt": 1,
             "max_retries": 0, "retry_delay_ms": 0, "session_id": session_id}),
-        );
+        ),
+        "blocking_limit" | "turn_setup_failed" => {
+            // Claude Code's own stop, before any request.
+            emit(
+                &json!({"type": "result", "subtype": "error_during_execution",
+                "is_error": true, "num_turns": 1, "terminal_reason": scenario,
+                "result": "", "session_id": session_id}),
+            );
+            loop {
+                if let Event::StdinClosed = inbox.next() {
+                    finish(0);
+                }
+            }
+        }
+        "rate_limit_warning" | "rate_limit_rejected" => {
+            let status = if scenario == "rate_limit_warning" {
+                "allowed_warning"
+            } else {
+                "rejected"
+            };
+            emit(
+                &json!({"type": "rate_limit_event", "rate_limit_info": {"status": status,
+                "resetsAt": 1_797_012_000_u64, "rateLimitType": "five_hour", "utilization": 0.8,
+                "isUsingOverage": false}, "session_id": session_id}),
+            );
+        }
+        _ => {}
     }
-    let body = request_body(invocation, &session, &user, &tools);
+    let built = build_request(invocation, &session, &user, &tools, scenario);
+    let mut records = Records {
+        session: invocation
+            .debug_file
+            .is_none()
+            .then(|| invocation.session.clone()),
+        debug_file: invocation.debug_file.clone(),
+        requests: 0,
+        first_id: String::new(),
+        enabled: scenario != "missing_records",
+    };
+    records.request(&built, 0, false);
+    let body = built.body.clone();
     {
-        let (body, events) = (body.clone(), events.clone());
-        thread::spawn(move || request(body, events));
+        let (body, betas, events) = (body.clone(), built.betas.clone(), events.clone());
+        thread::spawn(move || request(body, betas, events));
     }
+    let mut resent = false;
+    // The end of a request superseded by a resend.
+    let mut superseded = 0;
     let mut stdin_open = true;
     let mut turn = Turn::default();
     let stream = |event: &Value| {
@@ -986,14 +1074,43 @@ fn run(invocation: &Invocation, scenario: &str, session: Vec<Value>) -> ! {
                         messages.push(json!({"role": "assistant", "content": [{"type": "text", "text": turn.text}]}));
                         messages.push(json!({"role": "user", "content": [{"type": "text", "text": "Continue."}]}));
                     }
-                    let events = events.clone();
-                    thread::spawn(move || request(body, events));
+                    let (betas, events) = (built.betas.clone(), events.clone());
+                    thread::spawn(move || request(body, betas, events));
                     turn = Turn::default();
                     continue;
                 }
             }
             Event::HttpError(status, message) => {
                 if turn.stopped {
+                    continue;
+                }
+                if !resent && matches!(status, 400 | 422) {
+                    // Claude Code's hidden recovery (CT §11.2): all thinking
+                    // stripped after a 400 naming a signature, else the
+                    // same request without the token-count beta.
+                    resent = true;
+                    let signature =
+                        message.contains("signature") || message.contains("redacted_thinking");
+                    let next = if signature {
+                        records.debug("[thinking] server rejected a thinking block; stripping all thinking blocks and retrying.");
+                        strip_thinking(&built)
+                    } else {
+                        records.debug("HTTP 400 that no earlier recovery took; sending the request again without the thinking-token-count-2026-05-13 beta");
+                        Built {
+                            body: built.body.clone(),
+                            betas: built
+                                .betas
+                                .iter()
+                                .filter(|beta| !beta.starts_with("thinking-token-count"))
+                                .cloned()
+                                .collect(),
+                            own_lines: Vec::new(),
+                        }
+                    };
+                    records.request(&next, 0, signature);
+                    superseded += 1;
+                    let events = events.clone();
+                    thread::spawn(move || request(next.body, next.betas, events));
                     continue;
                 }
                 let parsed: Value = serde_json::from_str(&message).unwrap_or(Value::Null);
@@ -1012,14 +1129,25 @@ fn run(invocation: &Invocation, scenario: &str, session: Vec<Value>) -> ! {
                     "error": category, "isApiErrorMessage": true, "api_error_status": status,
                     "session_id": session_id}),
                 );
+                let reason = if status == 413 {
+                    "image_error"
+                } else if message.to_ascii_lowercase().contains("prompt is too long") {
+                    "prompt_too_long"
+                } else {
+                    "api_error"
+                };
                 emit(
                     &json!({"type": "result", "subtype": "success", "is_error": true,
-                    "terminal_reason": "api_error", "api_error_status": status,
+                    "terminal_reason": reason, "api_error_status": status,
                     "api_error_type": kind, "result": text, "session_id": session_id}),
                 );
                 break;
             }
             Event::HttpDone => {
+                if superseded > 0 {
+                    superseded -= 1;
+                    continue;
+                }
                 if !turn.stopped {
                     emit(
                         &json!({"type": "result", "subtype": "error_during_execution",
@@ -1059,39 +1187,260 @@ fn run(invocation: &Invocation, scenario: &str, session: Vec<Value>) -> ! {
     finish(0)
 }
 
-/// The request: the session's messages up to the resume point, then the
-/// stdin message, behind the billing and SDK system blocks, with the
-/// listed tools and `CLAUDE_CODE_EXTRA_BODY`.
-fn request_body(
+/// The `--model` argument as Claude Code 2.1.341 reads it: the suffix
+/// `[1m]` asks for the 1M window, which the wire model never carries;
+/// Opus and Sonnet 4.6 get the 1M beta for it.
+struct WireModel {
+    id: String,
+    one_m: bool,
+}
+
+impl WireModel {
+    fn of(argument: &str) -> Self {
+        match argument.strip_suffix("[1m]") {
+            Some(id) => Self {
+                id: id.to_owned(),
+                one_m: true,
+            },
+            None => Self {
+                id: argument.to_owned(),
+                one_m: false,
+            },
+        }
+    }
+
+    /// Opus and Sonnet 4.6, whose context Claude Code 2.1.341 folds into
+    /// the first user message.
+    fn folds_context(&self) -> bool {
+        self.id.starts_with("claude-opus-4-6") || self.id.starts_with("claude-sonnet-4-6")
+    }
+}
+
+/// The UTC date, as Claude Code computes it under `TZ=UTC`.
+fn today() -> String {
+    let seconds = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs());
+    let days = (seconds / 86_400) as i64;
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
+/// The attachment objects this fake computes for the step, as Claude Code
+/// does: the working directory's real path, the platform, the shell and
+/// the OS, the model's identity, and today's date.
+fn own_context(model: &WireModel) -> Vec<Value> {
+    let cwd = env::current_dir()
+        .and_then(std::fs::canonicalize)
+        .map(|path| path.display().to_string())
+        .unwrap_or_default();
+    let shell = env::var("SHELL")
+        .ok()
+        .and_then(|shell| {
+            Path::new(&shell)
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+        })
+        .unwrap_or_else(|| "sh".into());
+    let platform = if cfg!(target_os = "macos") {
+        "darwin"
+    } else {
+        "linux"
+    };
+    vec![
+        json!({"type": "environment", "snapshot": {"workingDirectory": cwd, "isWorktree": false,
+            "isGitRepo": false, "additionalWorkingDirectories": [], "platform": platform,
+            "shell": shell, "osVersion": format!("{platform} fake")}}),
+        json!({"type": "model", "identity": {"modelId": model.id, "marketingName": "Fake",
+            "knowledgeCutoff": "June 2026"},
+            "text": format!("You are powered by the model {}.", model.id)}),
+        json!({"type": "date", "date": today()}),
+    ]
+}
+
+/// A rendered context text without its `<system-reminder>` wrapper.
+fn unwrapped(rendered: &str) -> &str {
+    rendered
+        .strip_prefix("<system-reminder>\n")
+        .and_then(|rest| rest.strip_suffix("\n</system-reminder>"))
+        .unwrap_or(rendered)
+}
+
+/// The request, and the attachment lines Claude Code appends for it.
+struct Built {
+    body: Value,
+    betas: Vec<String>,
+    /// Its own context lines, for the ones the session didn't pin as it
+    /// computes them.
+    own_lines: Vec<Value>,
+}
+
+const BETAS: [&str; 3] = [
+    "claude-code-20250219",
+    "context-management-2025-06-27",
+    "thinking-token-count-2026-05-13",
+];
+
+/// The request as Claude Code 2.1.341 builds it: the session's messages up
+/// to the resume point, then the stdin message without its empty text
+/// blocks; the context lines' texts as one system message after the first
+/// user message (the last message, a block list, on a one-message
+/// request), or for Opus and Sonnet 4.6 folded into the first user
+/// message; for a context line it computes differently or misses, its own
+/// line and a notice after the final message; the billing block, the SDK
+/// line and Quip's prompt; the listed tools and `CLAUDE_CODE_EXTRA_BODY`.
+fn build_request(
     invocation: &Invocation,
     session: &[Value],
     user: &Value,
     tools: &[Value],
-) -> Value {
+    scenario: &str,
+) -> Built {
+    let model = WireModel::of(&invocation.model);
+    let pinned: Vec<&Value> = session
+        .iter()
+        .take_while(|line| line["type"] == "attachment")
+        .collect();
+    let mut notices = Vec::new();
+    let mut own_lines = Vec::new();
+    for object in own_context(&model) {
+        if !pinned.iter().any(|line| line["attachment"] == object) {
+            let kind = object["type"].as_str().unwrap_or_default().to_owned();
+            notices.push(match kind.as_str() {
+                "environment" => "# Environment\nWorking directory: the step's".to_owned(),
+                "model" => format!("The model is now {}.", model.id),
+                _ => format!("The date has changed. Today's date is now {}.", today()),
+            });
+            own_lines.push(json!({"type": "attachment", "attachment": object}));
+        }
+    }
+    let texts: Vec<&str> = pinned
+        .iter()
+        .filter_map(|line| line["rendered"][0]["content"].as_str())
+        .map(unwrapped)
+        .collect();
+    let resumed = session
+        .iter()
+        .rposition(|line| line["uuid"] == invocation.resume_at.as_str())
+        .unwrap_or(session.len() - 2);
     let mut messages = Vec::new();
-    for line in &session[..session.len() - 1] {
+    for line in &session[..=resumed] {
         if matches!(line["type"].as_str(), Some("user" | "assistant")) {
             let message = &line["message"];
             messages.push(json!({"role": message["role"], "content": message["content"]}));
         }
     }
-    messages.push(json!({"role": "user", "content": user["message"]["content"]}));
+    let mut content: Vec<Value> = user["message"]["content"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|block| !(block["type"] == "text" && block["text"] == ""))
+        .collect();
+    // As 2.1.341 does, it keeps each typed image under its temporary
+    // directory and adds a text block naming the path.
+    let typed = content
+        .iter()
+        .filter(|block| block["type"] == "image")
+        .count();
+    if typed > 0 {
+        let tmp = env::var("CLAUDE_CODE_TMPDIR").unwrap_or_default();
+        newline_after_text(&mut content);
+        for n in 1..=typed {
+            content.push(
+                json!({"type": "text", "text": format!("[Image: source: {tmp}/images/{n}.png]")}),
+            );
+        }
+    }
+    // Consecutive user messages are merged, the earlier text ending in a
+    // newline; a message left empty adds nothing.
+    match messages.last_mut() {
+        _ if content.is_empty() => {}
+        Some(last) if last["role"] == "user" && last["content"].is_array() => {
+            let blocks = last["content"].as_array_mut().unwrap();
+            newline_after_text(blocks);
+            blocks.extend(content);
+        }
+        _ => messages.push(json!({"role": "user", "content": content})),
+    }
+    if scenario == "digest_drift" {
+        // A version that edits the history it sends.
+        if let Some(text) = messages[0]["content"][0]["text"].as_str() {
+            messages[0]["content"][0]["text"] = json!(format!("{text} (as edited)"));
+        }
+    }
+    if !texts.is_empty() {
+        if model.folds_context() {
+            let mut first: Vec<Value> = texts
+                .iter()
+                .map(|text| json!({"type": "text", "text": format!("<system-reminder>\n{text}\n</system-reminder>")}))
+                .collect();
+            first.extend(
+                messages[0]["content"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default(),
+            );
+            messages[0]["content"] = Value::Array(first);
+            if let Some(last) = messages
+                .last_mut()
+                .and_then(|last| last["content"].as_array_mut())
+            {
+                last.push(json!({"type": "text",
+                    "text": "<system-reminder>\n<total_tokens>15000000 tokens left</total_tokens>\n</system-reminder>\n"}));
+            }
+        } else {
+            let joined = texts.join("\n\n");
+            let content = if messages.len() > 1 {
+                Value::String(joined)
+            } else {
+                json!([{"type": "text", "text": joined}])
+            };
+            messages.insert(1, json!({"role": "system", "content": content}));
+        }
+    }
+    if !notices.is_empty() {
+        messages.push(json!({"role": "system",
+            "content": [{"type": "text", "text": notices.join("\n\n")}]}));
+    }
+    if let Some(last) = messages
+        .last_mut()
+        .and_then(|last| last["content"].as_array_mut())
+        .and_then(|blocks| blocks.last_mut())
+    {
+        last["cache_control"] = json!({"type": "ephemeral"});
+    }
     let system = std::fs::read_to_string(&invocation.system).unwrap_or_default();
     let max_tokens: u64 = env::var("CLAUDE_CODE_MAX_OUTPUT_TOKENS")
         .ok()
         .and_then(|value| value.parse().ok())
         .unwrap_or(32_000);
+    let mut system_blocks = vec![
+        json!({"type": "text", "text": format!("x-anthropic-billing-header: cc_version={}.a1f; cc_entrypoint=sdk-cli;", version())}),
+        json!({"type": "text", "text": "You are a Claude agent, built on Anthropic's Claude Agent SDK."}),
+    ];
+    if !system.is_empty() {
+        system_blocks.push(json!({"type": "text", "text": system}));
+    }
+    if scenario == "system_drift" {
+        system_blocks.push(json!({"type": "text", "text": "Instructions of the version's own."}));
+    }
     let mut body = json!({
-        "model": invocation.model,
+        "model": model.id,
         "max_tokens": max_tokens,
         "stream": true,
-        "system": [
-            {"type": "text", "text": format!("x-anthropic-billing-header: cc_version={VERSION}.fak; cc_entrypoint=sdk-cli;")},
-            {"type": "text", "text": "You are a Claude agent, built on Anthropic's Claude Agent SDK."},
-            {"type": "text", "text": system},
-        ],
+        "system": system_blocks,
         "messages": messages,
         "thinking": {"type": "adaptive", "display": invocation.display},
+        "context_management": {"edits": [{"type": "clear_thinking_20251015", "keep": "all"}]},
     });
     if !tools.is_empty() {
         body["tools"] = tools
@@ -1109,12 +1458,194 @@ fn request_body(
     for (name, value) in extra {
         body[name] = value;
     }
-    body
+    let mut betas: Vec<String> = BETAS.iter().map(|beta| (*beta).to_owned()).collect();
+    if model.one_m && model.folds_context() {
+        betas.push("context-1m-2025-08-07".into());
+    }
+    Built {
+        body,
+        betas,
+        own_lines,
+    }
+}
+
+/// `value` with its keys sorted, compact: what Claude Code hashes.
+fn canonical(value: &Value) -> String {
+    match value {
+        Value::Object(fields) => {
+            let sorted: BTreeMap<&String, String> = fields
+                .iter()
+                .map(|(name, value)| (name, canonical(value)))
+                .collect();
+            let inner: Vec<String> = sorted
+                .into_iter()
+                .map(|(name, value)| format!("{}:{value}", Value::String(name.clone())))
+                .collect();
+            format!("{{{}}}", inner.join(","))
+        }
+        Value::Array(items) => format!(
+            "[{}]",
+            items.iter().map(canonical).collect::<Vec<_>>().join(",")
+        ),
+        other => other.to_string(),
+    }
+}
+
+fn sha256_hex(text: &str) -> String {
+    use sha2::Digest as _;
+    sha2::Sha256::digest(text.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// A message's digest: `{role, content}` without `cache_control`.
+fn digest(message: &Value) -> String {
+    let content = match &message["content"] {
+        Value::Array(blocks) => Value::Array(
+            blocks
+                .iter()
+                .map(|block| {
+                    let mut block = block.clone();
+                    if let Some(fields) = block.as_object_mut() {
+                        fields.remove("cache_control");
+                    }
+                    block
+                })
+                .collect(),
+        ),
+        other => other.clone(),
+    };
+    sha256_hex(&canonical(
+        &json!({"role": message["role"], "content": content}),
+    ))
+}
+
+/// Ends the last block with a newline when it is text, as Claude Code does
+/// before what it merges after it.
+fn newline_after_text(blocks: &mut [Value]) {
+    if let Some(last) = blocks.last_mut()
+        && last["type"] == "text"
+        && let Some(text) = last["text"].as_str()
+    {
+        last["text"] = json!(format!("{text}\n"));
+    }
+}
+
+/// Claude Code's request records, appended to the session it resumed,
+/// unless `--no-session-persistence`.
+struct Records {
+    session: Option<PathBuf>,
+    debug_file: Option<PathBuf>,
+    requests: usize,
+    first_id: String,
+    enabled: bool,
+}
+
+impl Records {
+    fn append(&self, lines: &[Value]) {
+        let Some(path) = &self.session else { return };
+        let Ok(mut file) = std::fs::OpenOptions::new().append(true).open(path) else {
+            return;
+        };
+        for line in lines {
+            let _ = writeln!(file, "{line}");
+        }
+    }
+
+    fn debug(&self, line: &str) {
+        if let Some(path) = &self.debug_file
+            && let Ok(mut file) = std::fs::OpenOptions::new().append(true).open(path)
+        {
+            let _ = writeln!(file, "{line}");
+        }
+    }
+
+    /// The records of one request: on the first, the route, its own
+    /// context lines and the shape; each message not in the file as a
+    /// blob; the request with its digests after the `keep` messages of the
+    /// first.
+    fn request(&mut self, built: &Built, keep: usize, stripped: bool) {
+        self.requests += 1;
+        if !self.enabled {
+            return;
+        }
+        let body = &built.body;
+        let id = format!("fake-request-{}", self.requests);
+        let mut lines = Vec::new();
+        if self.requests == 1 {
+            self.first_id = id.clone();
+            lines.push(json!({"type": "api-request-route", "provider": "unrecorded", "credential": "unrecorded"}));
+            lines.extend(built.own_lines.iter().cloned());
+            let shape = json!({"system": body["system"].as_array().map(|blocks| blocks[1..].to_vec()),
+                "tools": body.get("tools").cloned().unwrap_or(json!([]))});
+            lines.push(json!({"type": "api-request-shape", "shape": shape,
+                "shapeHash": sha256_hex(&canonical(&shape)), "version": version()}));
+        }
+        if stripped {
+            lines.push(json!({"type": "attachment", "attachment": {"type": "thinking_stripped", "scope": "all"}}));
+        }
+        let messages = body["messages"].as_array().cloned().unwrap_or_default();
+        let mut tail = Vec::new();
+        for message in &messages[keep.min(messages.len())..] {
+            if message["role"] == "system" {
+                let hash = sha256_hex(&format!("blob\n{}", canonical(message)));
+                lines.push(json!({"type": "api-request-blob", "hash": hash, "message": message}));
+                tail.push(hash);
+            } else {
+                tail.push(digest(message));
+            }
+        }
+        let shape = json!({"system": body["system"].as_array().map(|blocks| blocks[1..].to_vec()),
+            "tools": body.get("tools").cloned().unwrap_or(json!([]))});
+        let mut record = json!({"type": "api-request", "id": id, "version": version(),
+            "querySource": "sdk", "shapeHash": sha256_hex(&canonical(&shape)),
+            "params": {"model": body["model"], "betas": built.betas, "max_tokens": body["max_tokens"],
+                "thinking": body["thinking"], "context_management": body["context_management"]},
+            "keep": keep, "tail": tail, "requestDigest": sha256_hex(&canonical(body))});
+        if keep > 0 {
+            record["base"] = json!(self.first_id);
+        }
+        lines.push(record);
+        lines.push(
+            json!({"type": "api-request-route", "provider": "customEndpoint", "credential": "key"}),
+        );
+        self.append(&lines);
+    }
+}
+
+/// The request with every thinking block stripped, and assistant messages
+/// left with nothing dropped, as Claude Code resends after a 400 naming a
+/// signature.
+fn strip_thinking(built: &Built) -> Built {
+    let mut body = built.body.clone();
+    if let Some(messages) = body["messages"].as_array_mut() {
+        for message in messages.iter_mut() {
+            if let Some(blocks) = message["content"].as_array_mut() {
+                blocks.retain(|block| {
+                    !matches!(
+                        block["type"].as_str(),
+                        Some("thinking" | "redacted_thinking")
+                    )
+                });
+            }
+        }
+        messages.retain(|message| {
+            message["content"]
+                .as_array()
+                .is_none_or(|blocks| !blocks.is_empty())
+        });
+    }
+    Built {
+        body,
+        betas: built.betas.clone(),
+        own_lines: Vec::new(),
+    }
 }
 
 /// Makes the one request and sends its events. Only a loopback
 /// `http://` base URL is ever contacted.
-fn request(body: Value, events: mpsc::Sender<Event>) {
+fn request(body: Value, betas: Vec<String>, events: mpsc::Sender<Event>) {
     let base = env::var("ANTHROPIC_BASE_URL").unwrap_or_default();
     let Some(rest) = base.strip_prefix("http://") else {
         fail(
@@ -1147,8 +1678,11 @@ fn request(body: Value, events: mpsc::Sender<Event>) {
     );
     let head = format!(
         "POST {path} HTTP/1.1\r\nhost: {authority}\r\ncontent-type: application/json\r\n\
-         anthropic-version: 2023-06-01\r\nuser-agent: claude-cli/{VERSION} (external, sdk-cli)\r\n\
+         anthropic-version: 2023-06-01\r\nanthropic-beta: {}\r\n\
+         user-agent: claude-cli/{} (external, sdk-cli)\r\n\
          {credential}content-length: {}\r\nconnection: close\r\n\r\n",
+        betas.join(","),
+        version(),
         payload.len()
     );
     let result = (|| -> io::Result<()> {
@@ -1186,7 +1720,7 @@ fn request(body: Value, events: mpsc::Sender<Event>) {
         if status != 200 {
             let mut body = Vec::new();
             match (chunked, length) {
-                (true, _) => read_chunks(&mut reader, |data| body.extend_from_slice(data))?,
+                (true, _) => read_chunks(&mut reader, &mut |data| body.extend_from_slice(data))?,
                 (false, Some(length)) => {
                     body.resize(length, 0);
                     reader.read_exact(&mut body)?;
@@ -1202,7 +1736,23 @@ fn request(body: Value, events: mpsc::Sender<Event>) {
             return Ok(());
         }
         let mut pending = Vec::new();
-        read_chunks(&mut reader, |data| {
+        let read = |reader: &mut BufReader<TcpStream>, each: &mut dyn FnMut(&[u8])| {
+            if chunked {
+                read_chunks(reader, each)
+            } else {
+                // A body that ends with the connection, as Quip's loopback
+                // server sends it.
+                let mut buffer = [0_u8; 8192];
+                loop {
+                    let read = reader.read(&mut buffer)?;
+                    if read == 0 {
+                        return Ok(());
+                    }
+                    each(&buffer[..read]);
+                }
+            }
+        };
+        read(&mut reader, &mut |data| {
             pending.extend_from_slice(data);
             while let Some(end) = pending.windows(2).position(|window| window == b"\n\n") {
                 let frame: Vec<u8> = pending.drain(..end + 2).collect();
@@ -1219,7 +1769,7 @@ fn request(body: Value, events: mpsc::Sender<Event>) {
     let _ = events.send(Event::HttpDone);
 }
 
-fn read_chunks(reader: &mut impl BufRead, mut each: impl FnMut(&[u8])) -> io::Result<()> {
+fn read_chunks(reader: &mut impl BufRead, each: &mut dyn FnMut(&[u8])) -> io::Result<()> {
     let mut line = String::new();
     loop {
         line.clear();

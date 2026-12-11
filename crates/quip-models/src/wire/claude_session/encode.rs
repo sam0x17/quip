@@ -3,23 +3,37 @@
 //! final user message for stdin.
 //!
 //! The messages are the direct path's projection
-//! ([`crate::wire::anthropic::request::build`], EP §5.2.1): same-role
-//! messages merged, empty text dropped, an assistant turn without text or a
-//! tool call dropped, tool results leading their message, call ids and
-//! history tool names the API would refuse replaced by stable hashes, and
-//! only seals bound to this transport's endpoint key replayed. Each message
-//! becomes one session entry, every assistant entry stamped with the
-//! request model (CT §6.1), and the calibrated context lines open the
-//! session (CT §4.3). The final user message goes on stdin exactly as the
-//! file holds it, so the request Claude Code sends from stdin this step and
-//! from the file the next step is the same.
+//! ([`crate::wire::anthropic::request::build`], EP §5.2.1) under the
+//! `ClaudeSession` profile (CT §6), each rule doing Claude Code's own
+//! normalization first so that the file holds exactly the messages Claude
+//! Code sends:
 //!
-//! What this leaves to the `ClaudeSession` projection profile of milestone
-//! T2: the same-model seal rule (CT §6.2), the stdin image profile (§6.4)
-//! and the slash escape (§6.5).
+//! - same-role messages merged, empty text dropped, a whitespace-only user
+//!   message written as `(no content)`, an assistant turn without text or a
+//!   tool call dropped, tool results leading their message, call ids and
+//!   history tool names the API would refuse replaced by stable hashes, and
+//!   every message a block list (§6.1);
+//! - Anthropic seals replayed only when bound to this transport's endpoint
+//!   key **and** the request model (§6.2): any other is left out, counted
+//!   in [`SealDrops`], before the build, so the turn it leaves with only
+//!   thinking is dropped and its neighbours merged;
+//! - a final user message with a top-level image stays in the file, and the
+//!   step resumes at it with only an empty text block on stdin (§6.4):
+//!   Claude Code 2.1.341 stores a typed image and adds a text block naming
+//!   its path, and re-encodes a large one, but sends images in the file as
+//!   they are; images in tool results go on stdin unchanged;
+//! - the slash escape on stdin only (§6.5): when the final message's last
+//!   text block starts with `/`, an empty text block follows it, which
+//!   Claude Code removes.
+//!
+//! Each message becomes one session entry, every assistant entry stamped
+//! with the request model (§6.1), and the calibrated context lines open the
+//! session (§4.3). [`Encoded::request_messages`] is what Claude Code sends
+//! from the file: the audit and calibration compare against it.
 
+use super::context::lines_text;
 use crate::{
-    CompletionRequest, ErrorKind, ModelError, Result, StreamLimits,
+    AssistantPart, CompletionRequest, ErrorKind, ModelError, RequestMessage, Result, StreamLimits,
     external::http::EndpointKey,
     wire::anthropic::{
         memory::SealMemory,
@@ -31,15 +45,20 @@ use quip_external_session::claude::write::{
     AssistantBlock, AttachmentLine, Entry, Entrypoint, ImageMediaType, LineIds, RenderedSession,
     SessionHeader, SingleText, StopReason, ToolResultContent, UserBlock, render,
 };
-use quip_types::ToolDefinition;
-use serde_json::Value;
+use quip_types::{SealFamily, SealKind, ToolDefinition};
+use serde_json::{Value, json};
 use std::{fmt, path::Path};
 use uuid::Uuid;
+
+/// stdin's content when the final user message stays in the file: Claude
+/// Code drops the empty block and sends the file's message (CT §6.4).
+pub const EMPTY_STDIN: &str = r#"[{"type":"text","text":""}]"#;
 
 /// What a step's encoding needs beyond the request.
 #[derive(Clone, Debug)]
 pub struct SessionPlan<'a> {
-    /// The exact wire model id, stamped on every assistant entry.
+    /// The exact wire model id, stamped on every assistant entry; seals of
+    /// another model are left out.
     pub model: &'a str,
     /// Seals bound to this key are replayed; all others are left out.
     pub endpoint: &'a EndpointKey,
@@ -58,6 +77,16 @@ pub struct SessionPlan<'a> {
     pub started_at_ms: i64,
 }
 
+/// Anthropic seals the profile left out (CT §6.2).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SealDrops {
+    /// Bound to this endpoint key but another model.
+    pub other_model: usize,
+    /// Bound to another endpoint key: the direct path's, or another config
+    /// dir's or profile's.
+    pub other_endpoint: usize,
+}
+
 /// One step's inputs. Its `Debug` gives sizes and counts, never the
 /// conversation or the system prompt.
 #[derive(Clone)]
@@ -69,13 +98,24 @@ pub struct Encoded {
     /// The request's tools, sorted by name, which the step's MCP server
     /// lists (CT §7).
     pub tools: Vec<ToolDefinition>,
-    /// The final user message's content, a block list, exactly as the
-    /// session file's last line holds it.
+    /// stdin's content, a block list: the session file's last line's, with
+    /// the slash escape (CT §6.5), or [`EMPTY_STDIN`] when
+    /// [`Encoded::final_in_file`].
     pub stdin: Value,
+    /// Whether the step resumes at the final user message itself, which a
+    /// top-level image keeps off stdin (CT §6.4).
+    pub final_in_file: bool,
+    /// The file's messages as `{role, content}`, in order, without the
+    /// context lines: what Claude Code sends from the file.
+    pub messages: Vec<Value>,
+    /// The system message Claude Code builds from the context lines.
+    pub pinned_text: Option<String>,
     /// Whether the history replays at least one seal.
     pub carries_seals: bool,
     /// The `seal_key` of each replayed seal.
     pub seals: Vec<u64>,
+    /// The Anthropic seals the same-model and same-endpoint rule left out.
+    pub drops: SealDrops,
 }
 
 impl fmt::Debug for Encoded {
@@ -86,15 +126,40 @@ impl fmt::Debug for Encoded {
             .field("entries", &self.session.entry_uuids.len())
             .field("system_prompt_bytes", &self.system_prompt.len())
             .field("tools", &self.tools.len())
+            .field("final_in_file", &self.final_in_file)
             .field("carries_seals", &self.carries_seals)
+            .field("drops", &self.drops)
             .finish()
+    }
+}
+
+impl Encoded {
+    /// The messages Claude Code sends for this step, `cache_control` aside:
+    /// the file's, with the context lines' system message after the first.
+    /// On a one-message conversation that system message ends the request
+    /// as a block list; otherwise it is a string (CT §4.3).
+    pub fn request_messages(&self) -> Vec<Value> {
+        let mut messages = self.messages.clone();
+        if let Some(text) = &self.pinned_text {
+            let content = if messages.len() > 1 {
+                Value::String(text.clone())
+            } else {
+                json!([{"type": "text", "text": text}])
+            };
+            messages.insert(
+                messages.len().min(1),
+                json!({"role": "system", "content": content}),
+            );
+        }
+        messages
     }
 }
 
 /// Encodes `request` for one step.
 pub fn encode(request: &CompletionRequest, plan: &SessionPlan<'_>) -> Result<Encoded> {
+    let (request, drops) = same_model_seals(request, plan);
     let built = build(
-        request,
+        &request,
         &RequestPlan {
             model: plan.model,
             endpoint: plan.endpoint,
@@ -144,7 +209,18 @@ pub fn encode(request: &CompletionRequest, plan: &SessionPlan<'_>) -> Result<Enc
             format!("Quip couldn't write this conversation as a Claude Code session: {error}"),
         )
     })?;
-    let stdin = last_content(&session)?;
+    let written = written_messages(&session)?;
+    let mut stdin = written
+        .last()
+        .filter(|message| message["role"] == "user" && message["content"].is_array())
+        .map(|message| message["content"].clone())
+        .ok_or_else(|| unexpected("the final user message"))?;
+    let final_in_file = final_in_file(&stdin);
+    if final_in_file {
+        stdin = serde_json::from_str(EMPTY_STDIN).map_err(|_| unexpected("stdin"))?;
+    } else {
+        slash_escape(&mut stdin);
+    }
     let mut tools = request.tools.clone();
     tools.sort_by(|left, right| left.name.cmp(&right.name));
     Ok(Encoded {
@@ -152,9 +228,91 @@ pub fn encode(request: &CompletionRequest, plan: &SessionPlan<'_>) -> Result<Enc
         system_prompt,
         tools,
         stdin,
+        final_in_file,
+        messages: written,
+        pinned_text: lines_text(plan.pinned),
         carries_seals: built.carries_seals,
         seals: built.seals,
+        drops,
     })
+}
+
+/// The request with every Anthropic seal of another endpoint key or model
+/// taken off its thinking (CT §6.2), which the build then leaves out with
+/// the rest of the unsealed thinking.
+fn same_model_seals(
+    request: &CompletionRequest,
+    plan: &SessionPlan<'_>,
+) -> (CompletionRequest, SealDrops) {
+    let mut drops = SealDrops::default();
+    let mut request = request.clone();
+    for message in &mut request.messages {
+        let RequestMessage::Assistant { parts } = message else {
+            continue;
+        };
+        for part in parts {
+            let AssistantPart::Thinking { seal, .. } = part else {
+                continue;
+            };
+            let Some(sealed) = seal.as_deref() else {
+                continue;
+            };
+            if sealed.family != SealFamily::Anthropic
+                || !matches!(sealed.kind, SealKind::Signature | SealKind::Redacted)
+            {
+                continue;
+            }
+            if sealed.endpoint != plan.endpoint.as_str() {
+                drops.other_endpoint += 1;
+                *seal = None;
+            } else if sealed.model != plan.model {
+                drops.other_model += 1;
+                *seal = None;
+            }
+        }
+    }
+    (request, drops)
+}
+
+/// The slash escape (CT §6.5): an empty text block after the last text
+/// block when it starts with `/`, so Claude Code reads no command in it.
+fn slash_escape(content: &mut Value) {
+    let Some(blocks) = content.as_array_mut() else {
+        return;
+    };
+    let last_text = blocks
+        .iter()
+        .rev()
+        .find(|block| block["type"] == "text")
+        .and_then(|block| block["text"].as_str());
+    if last_text.is_some_and(|text| text.trim_start().starts_with('/')) {
+        blocks.push(json!({"type": "text", "text": ""}));
+    }
+}
+
+/// The written lines' messages as `{role, content}`, in order.
+fn written_messages(session: &RenderedSession) -> Result<Vec<Value>> {
+    let mut messages = Vec::new();
+    for line in session.bytes.split(|&byte| byte == b'\n') {
+        if line.is_empty() {
+            continue;
+        }
+        let value: Value =
+            serde_json::from_slice(line).map_err(|_| unexpected("a session line"))?;
+        if matches!(value["type"].as_str(), Some("user" | "assistant")) {
+            let message = &value["message"];
+            messages.push(json!({"role": message["role"], "content": message["content"]}));
+        }
+    }
+    Ok(messages)
+}
+
+/// Whether the final user message goes in the file rather than on stdin:
+/// it has a top-level image (CT §6.4).
+fn final_in_file(content: &Value) -> bool {
+    content
+        .as_array()
+        .is_some_and(|blocks| blocks.iter().any(|block| block["type"] == "image"))
 }
 
 /// The session entry for one projected message.
@@ -261,21 +419,6 @@ fn assistant_block(block: &Value) -> Result<AssistantBlock> {
     }
 }
 
-/// The content of the session's last line, the final user message.
-fn last_content(session: &RenderedSession) -> Result<Value> {
-    let line = session
-        .bytes
-        .split(|&byte| byte == b'\n')
-        .rfind(|line| !line.is_empty())
-        .ok_or_else(|| unexpected("the session's last line"))?;
-    let value: Value =
-        serde_json::from_slice(line).map_err(|_| unexpected("the session's last line"))?;
-    if value["type"] != "user" || !value["message"]["content"].is_array() {
-        return Err(unexpected("the final user message"));
-    }
-    Ok(value["message"]["content"].clone())
-}
-
 /// A projection this module doesn't know how to write: a bug, not input.
 fn unexpected(what: &str) -> ModelError {
     ModelError::new(
@@ -287,7 +430,7 @@ fn unexpected(what: &str) -> ModelError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{AssistantPart, ImageSource, RequestMessage, ToolCall, UserContent};
+    use crate::{ImageSource, ToolCall, UserContent};
     use quip_types::{ReasoningSeal, SealFamily, SealKind};
     use serde_json::json;
 
@@ -551,6 +694,263 @@ mod tests {
         assert_eq!(encoded.session.entry_uuids.len(), 4);
         assert_eq!(encoded.stdin, json!([{"type": "text", "text": "hi"}]));
         assert_eq!(encoded.system_prompt, "");
+    }
+
+    /// A seal of this endpoint key but another model is left out like one
+    /// of another endpoint key, and each is counted (CT §6.2).
+    #[test]
+    fn only_seals_of_this_endpoint_and_model_are_replayed() {
+        let key = endpoint();
+        let direct = EndpointKey::claude_session(Path::new("/elsewhere"), "isolated", None);
+        let limits = StreamLimits::default();
+        let pinned = pinned();
+        let other_model = |payload: &str| {
+            let mut sealed = seal(SealKind::Signature, payload, &key);
+            sealed.as_mut().unwrap().model = "claude-sonnet-5".into();
+            sealed
+        };
+        let request = CompletionRequest {
+            messages: vec![
+                RequestMessage::user("one"),
+                RequestMessage::Assistant {
+                    parts: vec![
+                        AssistantPart::Thinking {
+                            text: "same".into(),
+                            seal: seal(SealKind::Signature, "SIG-SAME", &key),
+                        },
+                        AssistantPart::text("Two."),
+                    ],
+                },
+                RequestMessage::user("three"),
+                RequestMessage::Assistant {
+                    parts: vec![
+                        AssistantPart::Thinking {
+                            text: "other model".into(),
+                            seal: other_model("SIG-OTHER-MODEL"),
+                        },
+                        AssistantPart::Thinking {
+                            text: String::new(),
+                            seal: seal(SealKind::Redacted, "REDACTED-ELSEWHERE", &direct),
+                        },
+                        AssistantPart::text("Four."),
+                    ],
+                },
+                RequestMessage::user("five"),
+            ],
+            ..CompletionRequest::default()
+        };
+        let encoded = encode(&request, &plan(&key, &pinned, &limits)).unwrap();
+        assert_eq!(
+            encoded.drops,
+            SealDrops {
+                other_model: 1,
+                other_endpoint: 1
+            }
+        );
+        let written = String::from_utf8_lossy(&encoded.session.bytes).into_owned();
+        assert!(written.contains("SIG-SAME"));
+        assert!(!written.contains("SIG-OTHER-MODEL"));
+        assert!(!written.contains("REDACTED-ELSEWHERE"));
+        assert_eq!(encoded.seals.len(), 1);
+    }
+
+    /// The last text block starting with `/` gets an empty block after it
+    /// on stdin only; the file keeps the message as the request sends it.
+    #[test]
+    fn the_slash_escape_is_on_stdin_only() {
+        let key = endpoint();
+        let limits = StreamLimits::default();
+        let pinned = pinned();
+        for (text, escaped) in [
+            ("/clear now", true),
+            ("  /compact", true),
+            ("x /clear", false),
+        ] {
+            let request = CompletionRequest {
+                messages: vec![RequestMessage::user(text)],
+                ..CompletionRequest::default()
+            };
+            let encoded = encode(&request, &plan(&key, &pinned, &limits)).unwrap();
+            let file = json!([{"type": "text", "text": text}]);
+            assert_eq!(encoded.messages.last().unwrap()["content"], file);
+            let mut stdin = file.clone();
+            if escaped {
+                stdin
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"type": "text", "text": ""}));
+            }
+            assert_eq!(encoded.stdin, stdin, "{text}");
+        }
+    }
+
+    /// A final user message with a top-level image stays in the file,
+    /// byte for byte, and stdin carries only an empty text block, with no
+    /// slash escape; a final message whose image is in a tool result goes
+    /// on stdin.
+    #[test]
+    fn a_final_message_with_an_image_stays_in_the_file() {
+        let key = endpoint();
+        let limits = StreamLimits::default();
+        let pinned = pinned();
+        let png = ImageSource::Inline {
+            media_type: "image/png".into(),
+            bytes: vec![0x89, b'P', b'N', b'G'],
+        };
+        let image = json!({"type": "image",
+            "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw=="}});
+        let request = CompletionRequest {
+            messages: vec![
+                RequestMessage::user("hi"),
+                RequestMessage::assistant("Hello.", None, Vec::new()),
+                RequestMessage::User {
+                    content: vec![
+                        UserContent::Text("/clear what is this?".into()),
+                        UserContent::Image(png.clone()),
+                    ],
+                },
+            ],
+            ..CompletionRequest::default()
+        };
+        let encoded = encode(&request, &plan(&key, &pinned, &limits)).unwrap();
+        assert!(encoded.final_in_file);
+        assert_eq!(encoded.stdin, json!([{"type": "text", "text": ""}]));
+        assert_eq!(
+            encoded.stdin,
+            serde_json::from_str::<Value>(EMPTY_STDIN).unwrap()
+        );
+        assert_eq!(
+            lines(&encoded.session).last().unwrap()["message"]["content"],
+            json!([{"type": "text", "text": "/clear what is this?"}, image])
+        );
+        assert_eq!(
+            encoded.request_messages().last().unwrap()["content"],
+            json!([{"type": "text", "text": "/clear what is this?"}, image])
+        );
+
+        let mut tool_round = request.clone();
+        tool_round.messages.truncate(2);
+        tool_round.messages[1] = RequestMessage::Assistant {
+            parts: vec![AssistantPart::tool_call(ToolCall {
+                id: "toolu_1".into(),
+                name: "screenshot".into(),
+                arguments: json!({}),
+            })],
+        };
+        tool_round.messages.push(RequestMessage::Tool {
+            call_id: "toolu_1".into(),
+            content: String::new(),
+            images: vec![png],
+        });
+        let encoded = encode(&tool_round, &plan(&key, &pinned, &limits)).unwrap();
+        assert!(!encoded.final_in_file);
+        assert_eq!(encoded.stdin[0]["content"], json!([image]));
+    }
+
+    /// The context lines' system message follows the first message: a
+    /// block list ending a one-message request, a string otherwise.
+    #[test]
+    fn the_pinned_message_follows_the_first() {
+        let key = endpoint();
+        let limits = StreamLimits::default();
+        let pinned = pinned();
+        let one = encode(
+            &CompletionRequest {
+                messages: vec![RequestMessage::user("hi")],
+                ..CompletionRequest::default()
+            },
+            &plan(&key, &pinned, &limits),
+        )
+        .unwrap();
+        let text = "Conversation host: Quip.\n\nModel: claude-opus-5-5\n\nStarted.";
+        assert_eq!(one.pinned_text.as_deref(), Some(text));
+        assert_eq!(
+            one.request_messages(),
+            [
+                json!({"role": "user", "content": [{"type": "text", "text": "hi"}]}),
+                json!({"role": "system", "content": [{"type": "text", "text": text}]}),
+            ]
+        );
+        let three = encode(
+            &CompletionRequest {
+                messages: vec![
+                    RequestMessage::user("hi"),
+                    RequestMessage::Assistant {
+                        parts: vec![AssistantPart::text("hello")],
+                    },
+                    RequestMessage::user("again"),
+                ],
+                ..CompletionRequest::default()
+            },
+            &plan(&key, &pinned, &limits),
+        )
+        .unwrap();
+        let messages = three.request_messages();
+        assert_eq!(messages.len(), 4);
+        assert_eq!(messages[1], json!({"role": "system", "content": text}));
+        assert_eq!(messages[2]["role"], "assistant");
+        let bare = encode(
+            &CompletionRequest {
+                messages: vec![RequestMessage::user("hi"), RequestMessage::user("again")],
+                ..CompletionRequest::default()
+            },
+            &plan(&key, &[], &limits),
+        )
+        .unwrap();
+        assert_eq!(bare.request_messages(), bare.messages);
+    }
+
+    /// The projection goldens (CT §6): for each canary round (an image in
+    /// the first message; signed and redacted thinking with parallel calls
+    /// and mixed `is_error`; another model's turn with a mapped call id, an
+    /// image tool result, a later system note and a slash command), the
+    /// session file's messages with the context lines' system message are
+    /// byte for byte the request messages Claude Code 2.1.341 sent for
+    /// them, `cache_control` aside, as the opt-in real-binary calibration
+    /// test confirms. `QUIP_BLESS_GOLDENS=1` rewrites them.
+    #[test]
+    fn projection_goldens_are_what_claude_code_sends() {
+        let key = endpoint();
+        let limits = StreamLimits::default();
+        let templates = super::super::context::Templates::from_attachments(&[
+            json!({"type": "environment", "snapshot": {"workingDirectory": "/state/claude-session/cwd",
+                "isWorktree": false, "isGitRepo": false, "additionalWorkingDirectories": [],
+                "platform": "darwin", "shell": "zsh", "osVersion": "Darwin 27.2.0"}}),
+            json!({"type": "model", "identity": {"modelId": MODEL, "marketingName": "Opus 5.5",
+                "knowledgeCutoff": "June 2026"}, "text": "You are powered by the model named Opus 5.5."}),
+            json!({"type": "date", "date": "2026-12-11"}),
+        ]);
+        let pinned =
+            super::super::context::pinned_lines(&templates, MODEL, "1970-01-01", "2026-12-11")
+                .unwrap();
+        let directory =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("src/wire/claude_session/goldens");
+        let bless = std::env::var_os("QUIP_BLESS_GOLDENS").is_some();
+        for (index, request) in super::super::calibrate::canary_requests(MODEL, &key)
+            .into_iter()
+            .enumerate()
+        {
+            let encoded = encode(&request, &plan(&key, &pinned, &limits)).unwrap();
+            let file_messages: Vec<Value> = lines(&encoded.session)
+                .iter()
+                .filter(|line| line["type"] != "attachment")
+                .map(|line| json!({"role": line["message"]["role"], "content": line["message"]["content"]}))
+                .collect();
+            assert_eq!(file_messages, encoded.messages);
+            let bytes = serde_json::to_string(&encoded.request_messages()).unwrap() + "\n";
+            let path = directory.join(format!("round{}.json", index + 1));
+            if bless {
+                std::fs::create_dir_all(&directory).unwrap();
+                std::fs::write(&path, &bytes).unwrap();
+            }
+            let golden = std::fs::read_to_string(&path).unwrap();
+            assert!(
+                golden == bytes,
+                "round {} differs from {}",
+                index + 1,
+                path.display()
+            );
+        }
     }
 
     /// The `Debug` of a step's inputs shows sizes, never the conversation
