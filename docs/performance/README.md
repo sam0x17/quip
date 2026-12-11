@@ -678,15 +678,20 @@ A hardware profile ID names a class of machine, never a host:
 `mac-<chip>-<GiB>g` (`mac-m5max-128g`) or
 `linux-<arch>-<cpu class>-<GiB>g` (`linux-x86_64-ryzen-9-7950x-64g`). It is
 lowercase ASCII letters, digits, `-` and `_`, at most 64 characters. Each
-report also records the host fingerprint that Quip's capacity code computes:
-a SHA-256 over the platform, memory, processor, macOS major version and GPU
-wired limit on a Mac, and the memory, processor, GPU models and UUIDs and
-NVIDIA driver on Linux, with no host or user names. A baseline applies to a
-report only when both the profile ID and the fingerprint match, so an OS
-upgrade, a new driver or a changed wired limit needs a new baseline. Reports
-from before the capacity code's second fact set
-(`quip-capacity-host-v2`), such as the published 2026-12-11 Mac run, record
-the earlier digest, which no newer report matches.
+report also records a host fingerprint, the SHA-256 that Quip's capacity code
+computes over the platform, memory, processor, macOS major version and GPU
+wired limit on a Mac, and the memory, processor, GPU models and NVIDIA driver
+on Linux, with no host or user names. The capacity code's Linux fingerprint
+also covers each GPU's UUID, which belongs to one GPU, so a published report
+that kept it would name the machine it ran on. The harness leaves the UUIDs
+out and takes the GPUs in model order, so the fingerprint names a class of
+hardware, as the profile ID does. On a Mac, or on Linux without an NVIDIA
+GPU, it is the capacity code's fingerprint, whose first 8 hexadecimal digits
+`quip probe --plan` shows. A baseline applies to a report only when both the
+profile ID and the fingerprint match, so an OS upgrade, a new driver or a
+changed wired limit needs a new baseline. Reports from before the capacity
+code's second fact set (`quip-capacity-host-v2`), such as the published
+2026-12-11 Mac run, record the earlier digest, which no newer report matches.
 
 The hardware section records the OS and kernel, CPU, physical and performance
 cores, memory, the storage holding the run (its file system, SSD or

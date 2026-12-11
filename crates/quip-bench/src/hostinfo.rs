@@ -18,6 +18,10 @@ mod scenario;
 pub use scenario::*;
 
 use crate::report::{Hardware, valid_profile_id};
+use quip_runtime::capacity::{
+    fingerprint,
+    host::{HostFacts, PlatformFacts},
+};
 use std::{
     fs,
     path::Path,
@@ -49,7 +53,7 @@ impl Platform {
     }
 }
 
-/// The host's facts, with `profile_id` and `quip_runtime`'s host fingerprint.
+/// The host's facts, with `profile_id` and [`hardware_fingerprint`].
 /// `storage` is a path on the volume that holds the run's state.
 pub fn collect(profile_id: &str, storage: &Path) -> Hardware {
     let mut hardware = match Platform::current() {
@@ -58,8 +62,23 @@ pub fn collect(profile_id: &str, storage: &Path) -> Hardware {
         Platform::Other => Hardware::default(),
     };
     hardware.profile_id = profile_id.into();
-    hardware.host_fingerprint = quip_runtime::capacity::host_fingerprint();
+    hardware.host_fingerprint = hardware_fingerprint(HostFacts::detect());
     hardware
+}
+
+/// The fingerprint a report records: the digest Quip's capacity code takes
+/// of `facts`, without the GPU UUIDs it adds on Linux. A UUID belongs to one
+/// GPU, so a published report would otherwise name the machine it ran on;
+/// without them the GPUs are taken in model order, and the digest names the
+/// hardware, as the profile ID does. On a Mac, and on Linux without an
+/// NVIDIA GPU, it equals `quip_runtime::capacity::host_fingerprint()`.
+pub fn hardware_fingerprint(mut facts: HostFacts) -> String {
+    if let PlatformFacts::Linux(linux) = &mut facts.platform {
+        for gpu in &mut linux.gpus {
+            gpu.uuid = None;
+        }
+    }
+    fingerprint(&facts.fingerprint_facts())
 }
 
 fn command(program: &str, args: &[&str]) -> Option<String> {
@@ -1000,11 +1019,96 @@ mod tests {
     }
 
     #[test]
+    fn the_fingerprint_names_the_hardware_not_the_machine() {
+        use quip_runtime::capacity::host::{LinuxFacts, MacFacts, linux::KernelGpu};
+        let linux = |gpus: &[(&str, Option<&str>)]| HostFacts {
+            os: "linux".into(),
+            arch: "x86_64".into(),
+            platform: PlatformFacts::Linux(LinuxFacts {
+                memory_total_kib: Some(131_072_000),
+                cpu: Some("AMD Ryzen 9 7950X 16-Core Processor".into()),
+                gpus: gpus
+                    .iter()
+                    .map(|(model, uuid)| KernelGpu {
+                        model: (*model).into(),
+                        uuid: uuid.map(Into::into),
+                    })
+                    .collect(),
+                driver: Some("595.91.07".into()),
+            }),
+        };
+        const FAST: &str = "NVIDIA GeForce RTX 4090";
+        const SLOW: &str = "NVIDIA GeForce RTX 3090";
+        let low = "GPU-0b3c56a1-8d2e-4f7a-9c11-2e5d6f708192";
+        let high = "GPU-f1e2d3c4-b5a6-4978-8a6b-5c4d3e2f1a0b";
+        let capacity = |facts: &HostFacts| fingerprint(&facts.fingerprint_facts());
+
+        // The same parts in another machine: other UUIDs, which sort the
+        // GPUs the other way round. The capacity code tells the two apart;
+        // a report does not.
+        let one = linux(&[(FAST, Some(low)), (SLOW, Some(high))]);
+        let other = linux(&[(FAST, Some(high)), (SLOW, Some(low))]);
+        assert_ne!(capacity(&one), capacity(&other));
+        assert_eq!(
+            hardware_fingerprint(one.clone()),
+            hardware_fingerprint(other)
+        );
+        // Without UUIDs, as before the driver initializes the GPUs, it is
+        // the capacity code's fingerprint.
+        let unnamed = linux(&[(FAST, None), (SLOW, None)]);
+        assert_eq!(hardware_fingerprint(one.clone()), capacity(&unnamed));
+        // Other hardware still differs: a GPU model, the driver or memory.
+        let slower = linux(&[(SLOW, Some(low)), (SLOW, Some(high))]);
+        assert_ne!(
+            hardware_fingerprint(one.clone()),
+            hardware_fingerprint(slower)
+        );
+        let mut driver = one.clone();
+        if let PlatformFacts::Linux(facts) = &mut driver.platform {
+            facts.driver = Some("580.65.06".into());
+        }
+        assert_ne!(
+            hardware_fingerprint(one.clone()),
+            hardware_fingerprint(driver)
+        );
+        let mut memory = one.clone();
+        if let PlatformFacts::Linux(facts) = &mut memory.platform {
+            facts.memory_total_kib = Some(65_536_000);
+        }
+        assert_ne!(hardware_fingerprint(one), hardware_fingerprint(memory));
+
+        // A Mac's facts name no single device.
+        let mac = HostFacts {
+            os: "macos".into(),
+            arch: "aarch64".into(),
+            platform: PlatformFacts::Mac(MacFacts {
+                model: Some("Mac17,7".into()),
+                chip: Some("Apple M5 Max".into()),
+                memory_bytes: Some(128 << 30),
+                os_version: Some("27.2".into()),
+                wired_limit_mb: Some(0),
+                translated: false,
+            }),
+        };
+        assert_eq!(hardware_fingerprint(mac.clone()), capacity(&mac));
+    }
+
+    #[test]
     fn this_host_reports_its_facts() {
         let directory = tempfile::tempdir().unwrap();
         let hardware = collect("test-host", directory.path());
         assert_eq!(hardware.profile_id, "test-host");
         assert!(hardware.host_fingerprint.starts_with("sha256:"));
+        let facts = HostFacts::detect();
+        if facts
+            .linux()
+            .is_none_or(|linux| linux.gpus.iter().all(|gpu| gpu.uuid.is_none()))
+        {
+            assert_eq!(
+                hardware.host_fingerprint,
+                quip_runtime::capacity::host_fingerprint()
+            );
+        }
         if Platform::current() != Platform::Other {
             assert!(hardware.os.is_some(), "{hardware:?}");
             assert!(hardware.kernel.is_some(), "{hardware:?}");

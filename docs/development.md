@@ -6875,10 +6875,10 @@ the threshold policy, the calibration table, the hardware requirements and the
 index of published reports. `quip-bench` writes reports in the
 `quip-perf-report/1` format: each metric's sample statistics and status,
 the build (commit, compiler, Cargo profile, binary and feature hashes) and the
-host (OS, CPU, memory, storage, power, thermal state and a fingerprint, never
-its name), with home paths, host and user names, remote endpoints and
-addresses redacted. Build the `quip-perf` binary into its own target
-directory:
+host (OS, CPU, memory, storage, power, thermal state and a fingerprint of its
+hardware without GPU UUIDs, never its name), with home paths, host and user
+names, remote endpoints and addresses redacted. Build the `quip-perf` binary
+into its own target directory:
 
 ```sh
 cargo build --release --locked -p quip-bench --target-dir target/perf

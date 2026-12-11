@@ -290,9 +290,10 @@ rewrites them after an intended change; a change to the Markdown also bumps
 `collect(profile_id, storage)` describes the host without naming it: OS and
 kernel, CPU, physical and performance cores, memory, the storage holding
 `storage`, power source, thermal state, Low Power Mode, virtualization, GPU
-and driver, the Linux CPU governor and cpuset, and `host_fingerprint()` from
-Quip's capacity code. macOS facts come from `sysctl`, `pmset`, `df` and
-`diskutil`; Linux facts from `/proc`, `/sys` and `df`. `pressure()` reads
+and driver, the Linux CPU governor and cpuset, and `hardware_fingerprint`:
+the host fingerprint from Quip's capacity code without its Linux GPU UUIDs,
+which would name one machine. macOS facts come from `sysctl`, `pmset`, `df`
+and `diskutil`; Linux facts from `/proc`, `/sys` and `df`. `pressure()` reads
 macOS memory pressure (`kern.memorystatus_vm_pressure_level`, through a
 system call rather than a `sysctl` process) or Linux PSI, and
 `unqualified_reasons` lists the qualification preconditions a host misses.

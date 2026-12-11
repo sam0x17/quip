@@ -141,7 +141,9 @@ pub struct ProfileSettings {
 pub struct Hardware {
     /// `mac-m5max-128g`, `linux-x86_64-<cpu-class>-<ram>`.
     pub profile_id: String,
-    /// `quip_runtime::capacity::host_fingerprint()`.
+    /// [`hardware_fingerprint`](crate::hostinfo::hardware_fingerprint): the
+    /// capacity code's host fingerprint without GPU UUIDs, so it names the
+    /// hardware rather than one machine.
     pub host_fingerprint: String,
     pub os: Option<String>,
     pub kernel: Option<String>,
