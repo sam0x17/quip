@@ -412,10 +412,37 @@ struct Cached<R> {
     resolution: Arc<R>,
 }
 
+/// A transport's concurrency permits: one semaphore per [`PermitClass`], so
+/// steps of a login that draws on a plan always share theirs, whatever
+/// other logins' steps run in the same daemon (CT §13, CP §13). A class's
+/// new size takes effect for steps that start after it.
 #[derive(Default)]
 struct Permits {
-    size: u32,
-    semaphore: Option<Arc<Semaphore>>,
+    classes: HashMap<PermitClass, (u32, Arc<Semaphore>)>,
+}
+
+/// Which of a transport's semaphores a step takes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum PermitClass {
+    /// A size from settings, which every login shares.
+    Configured,
+    /// The default for logins that draw on a plan's usage limits: a
+    /// Claude subscription or setup token, a ChatGPT login.
+    Plan,
+    /// The default for every other login.
+    Other,
+}
+
+impl PermitClass {
+    /// The class and size of a transport's step: `configured` when it is
+    /// not 0, else `default` in the plan or the other class.
+    pub(crate) fn of(configured: u32, plan: bool, default: u32) -> (Self, u32) {
+        match configured {
+            0 if plan => (Self::Plan, default),
+            0 => (Self::Other, default),
+            size => (Self::Configured, size),
+        }
+    }
 }
 
 /// One chat's in-memory estimate and seal state.
@@ -874,7 +901,7 @@ impl ExternalProviders {
     /// Claude's concurrency permit, separate from Codex's and from local
     /// admission.
     fn permit(&self, size: u32) -> Arc<Semaphore> {
-        permit(&self.permits, size)
+        permit(&self.permits, (PermitClass::Configured, size))
     }
 
     /// A chat's route to one of its Claude models, with the settings its
@@ -973,16 +1000,15 @@ impl ExternalProviders {
 /// A provider's concurrency permit, sized by the current settings. A new
 /// size takes effect for later routes; requests already admitted keep the
 /// old semaphore.
-fn permit(permits: &Mutex<Permits>, size: u32) -> Arc<Semaphore> {
+fn permit(permits: &Mutex<Permits>, (class, size): (PermitClass, u32)) -> Arc<Semaphore> {
     let mut permits = lock(permits);
-    match &permits.semaphore {
-        Some(semaphore) if permits.size == size => Arc::clone(semaphore),
+    match permits.classes.get(&class) {
+        Some((held, semaphore)) if *held == size => Arc::clone(semaphore),
         _ => {
             let semaphore = Arc::new(Semaphore::new(size as usize));
-            *permits = Permits {
-                size,
-                semaphore: Some(Arc::clone(&semaphore)),
-            };
+            permits
+                .classes
+                .insert(class, (size, Arc::clone(&semaphore)));
             semaphore
         }
     }

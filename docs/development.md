@@ -2439,10 +2439,13 @@ audit = "records"             # records | debug-log
   (the session id's UUIDv7 time), the seals and an observer. The session
   host and its gate are made on first use; a failure is
   `claude.session_state`.
-- **Permits.** One semaphore for the transport, apart from the direct
-  path's, sized `max_concurrent`, else 2 for subscription kinds and 4
-  otherwise, shared by chats, goals, subagents and summaries; a new size
-  takes effect for steps that start after it.
+- **Permits.** The transport's semaphores are apart from the direct
+  path's: one sized `max_concurrent` that every login shares when it is set,
+  else one of 2 for the subscription kinds and one of 4 for the others
+  (`PermitClass`), so subscription steps never get more than 2 however other
+  logins' routes interleave. Each is shared by chats, goals, subagents and
+  summaries; a new size takes effect for steps that start after it. The
+  Codex pipe's permits work the same way, with 2 for ChatGPT logins.
 - **Rate limits.** The observer keeps each `rate_limit_event`'s utilization
   per config dir and puts it on `ProviderTransport.plan_usage` (the
   five-hour window, then the most used weekly one), which `/login` and the

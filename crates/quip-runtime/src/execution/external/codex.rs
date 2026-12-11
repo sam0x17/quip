@@ -1146,7 +1146,7 @@ impl ExternalProviders {
     /// Codex's concurrency permit, separate from Claude's and from local
     /// admission.
     fn codex_permit(&self, size: u32) -> Arc<Semaphore> {
-        permit(&self.codex_permits, size)
+        permit(&self.codex_permits, (PermitClass::Configured, size))
     }
 }
 

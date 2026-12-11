@@ -244,14 +244,18 @@ impl Pipes {
     }
 
     /// The pipe's sampling permit (CP §13): `max_concurrent`, or 2 for a
-    /// ChatGPT login and 4 otherwise when it is 0. It is separate from the
-    /// direct path's and from local admission.
+    /// ChatGPT login and 4 otherwise when it is 0, each its own semaphore,
+    /// so ChatGPT logins share 2 whatever other logins run. It is separate
+    /// from the direct path's and from local admission.
     pub(crate) fn permit(&self, settings: &CodexPipeSettings, kind: PipeKind) -> Arc<Semaphore> {
-        let size = match settings.max_concurrent {
-            0 => kind.default_permits(),
-            size => size,
-        };
-        permit(&self.permits, size)
+        permit(
+            &self.permits,
+            PermitClass::of(
+                settings.max_concurrent,
+                kind == PipeKind::Chatgpt,
+                kind.default_permits(),
+            ),
+        )
     }
 
     /// Whether a route for `home` and `kind` carries the first-use notice:
@@ -522,10 +526,30 @@ mod tests {
         ] {
             assert_eq!(pipes.permit(&settings, kind).available_permits(), 4);
         }
+        // Other logins' routes in between leave ChatGPT logins their one
+        // semaphore of 2 (CP §13).
+        let held = chatgpt.clone().try_acquire_owned().unwrap();
+        assert!(Arc::ptr_eq(
+            &chatgpt,
+            &pipes.permit(&settings, PipeKind::Chatgpt)
+        ));
+        assert_eq!(
+            pipes
+                .permit(&settings, PipeKind::Chatgpt)
+                .available_permits(),
+            1
+        );
+        drop(held);
         settings.max_concurrent = 3;
         assert_eq!(
             pipes
                 .permit(&settings, PipeKind::Chatgpt)
+                .available_permits(),
+            3
+        );
+        assert_eq!(
+            pipes
+                .permit(&settings, PipeKind::Forced)
                 .available_permits(),
             3
         );

@@ -189,14 +189,14 @@ impl Sessions {
     }
 
     /// The transport's permit (CT §13): `max_concurrent`, or 2 for the
-    /// subscription kinds and 4 otherwise when it is 0. It is separate from
-    /// the direct path's and from local admission.
+    /// subscription kinds and 4 otherwise when it is 0, each its own
+    /// semaphore, so subscription steps share 2 whatever other logins run.
+    /// It is separate from the direct path's and from local admission.
     pub(crate) fn permit(&self, max_concurrent: u32, kind: LoginKind) -> Arc<Semaphore> {
-        let size = match max_concurrent {
-            0 => kind.default_permits(),
-            size => size,
-        };
-        permit(&self.permits, size)
+        permit(
+            &self.permits,
+            PermitClass::of(max_concurrent, kind.on_by_default(), kind.default_permits()),
+        )
     }
 
     /// Bumped whenever a step is refused for its login, so cached
@@ -1002,12 +1002,8 @@ mod tests {
         // Permits: 2 for the subscription kinds, 4 otherwise, or
         // max_concurrent.
         let sessions = &rig.providers.sessions;
-        assert_eq!(
-            sessions
-                .permit(0, LoginKind::SetupToken)
-                .available_permits(),
-            2
-        );
+        let plan = sessions.permit(0, LoginKind::SetupToken);
+        assert_eq!(plan.available_permits(), 2);
         assert_eq!(
             sessions
                 .permit(0, LoginKind::KeychainKey)
@@ -1021,6 +1017,16 @@ mod tests {
                 .available_permits(),
             3
         );
+        // Routes of other kinds in between leave the subscription kinds
+        // their one semaphore of 2, held permits included (CT §13).
+        let held = plan.clone().try_acquire_owned().unwrap();
+        for kind in [LoginKind::Direct, LoginKind::KeychainKey] {
+            sessions.permit(0, kind);
+            let again = sessions.permit(0, LoginKind::Subscription);
+            assert!(Arc::ptr_eq(&plan, &again));
+            assert_eq!(again.available_permits(), 1);
+        }
+        drop(held);
     }
 
     /// The route-path refinement (CT §3.1): `claude auth status --json` runs
