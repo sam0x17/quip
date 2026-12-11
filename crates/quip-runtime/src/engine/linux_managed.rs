@@ -351,7 +351,8 @@ impl ManagedLlamaPlan {
         }
         let lease_dir = paths.state.join("managed-llama");
         Directory::create(&lease_dir).map_err(super::state_error)?;
-        let lease = llama::engine_lease(&lease_dir).map_err(super::state_error)?;
+        // Production has just stopped for the probe.
+        let lease = llama::settled_engine_lease(&lease_dir).map_err(super::state_error)?;
         ProbeGenerations::create(&lease_dir, lease, run).map_err(super::state_error)
     }
 

@@ -22,12 +22,40 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::SystemTime,
+    time::{Duration, Instant, SystemTime},
 };
 
 const PREFIX: &str = "generation-";
 const PROBE_PREFIX: &str = "probe-";
 const MAX_RUN_ID_BYTES: usize = 64;
+
+/// How long taking an engine lease waits for a holder that has stopped to
+/// let it go. A process the daemon starts while the lease is open, such as
+/// a tool command as a probe ends, holds a copy of it until it executes its
+/// program, and a router's model worker can exit a moment after the router.
+pub(crate) const LEASE_SETTLE: Duration = Duration::from_secs(1);
+
+/// Take an engine lease with `take`, trying again for up to
+/// [`LEASE_SETTLE`] while `held` says another process still holds it, as it
+/// can just after production stops for a probe or a probe ends for
+/// production. Only the attempt repeats: a lease is never unlocked before
+/// it closes, since the engine it starts inherits it, and an engine that
+/// still runs keeps it past the wait. The wait blocks the calling thread,
+/// for at most a second, and only while the lease is held.
+pub(crate) fn settled_lease<T, E>(
+    mut take: impl FnMut() -> Result<T, E>,
+    held: impl Fn(&E) -> bool,
+) -> Result<T, E> {
+    let deadline = Instant::now() + LEASE_SETTLE;
+    loop {
+        match take() {
+            Err(error) if held(&error) && Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            result => return result,
+        }
+    }
+}
 
 /// The generation directories of one capacity probe's engines,
 /// `<lease dir>/probe-<run>`, which exist only while the probe holds the
@@ -285,8 +313,42 @@ mod tests {
     use std::{
         fs::FileTimes,
         os::unix::fs::{PermissionsExt, symlink},
-        time::Duration,
     };
+
+    /// A lease a stopped holder lets go within the wait is taken; one held
+    /// past it is refused once the wait ends.
+    #[test]
+    fn a_lease_is_taken_once_its_last_holder_lets_it_go() {
+        use fs2::FileExt;
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("engine.lock");
+        let lease = || {
+            let file = File::options()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&path)?;
+            file.try_lock_exclusive().map(|()| file)
+        };
+        let busy = |error: &io::Error| error.kind() == io::ErrorKind::WouldBlock;
+
+        let holder = lease().unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            drop(holder);
+        });
+        let started = Instant::now();
+        let taken = settled_lease(lease, busy).unwrap();
+        assert!(started.elapsed() >= Duration::from_millis(90));
+        release.join().unwrap();
+
+        let started = Instant::now();
+        let refused = settled_lease(lease, busy).unwrap_err();
+        assert!(busy(&refused));
+        assert!(started.elapsed() >= LEASE_SETTLE);
+        drop(taken);
+    }
 
     fn generation(parent: &Path, name: &str, age_seconds: u64) -> PathBuf {
         let path = parent.join(name);

@@ -708,7 +708,9 @@ impl LlamaConfig {
             Launch::Production => {
                 let lease_directory = generation_parent.to_owned();
                 (
-                    engine_lease(&lease_directory)?,
+                    // Production may have stopped for a probe that just
+                    // ended.
+                    settled_engine_lease(&lease_directory)?,
                     lease_directory,
                     ROUTER_ARGUMENTS.to_vec(),
                     None,
@@ -963,6 +965,14 @@ fn private_file(path: &Path) -> io::Result<File> {
         .write(true)
         .mode(0o600)
         .open(path)
+}
+
+/// [`engine_lease`], waiting for a holder that has stopped to let it go.
+pub(super) fn settled_engine_lease(parent: &Path) -> Result<File, LlamaError> {
+    super::generations::settled_lease(
+        || engine_lease(parent),
+        |error| matches!(error, LlamaError::PreviousEngineAlive),
+    )
 }
 
 pub(super) fn engine_lease(parent: &Path) -> Result<File, LlamaError> {

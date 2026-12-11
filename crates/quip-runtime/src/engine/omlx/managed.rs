@@ -179,7 +179,8 @@ impl ManagedOmlxPlan {
             .map_err(engine_error)?;
         let root = paths.state.join("managed-omlx");
         owned_directory(&root).map_err(engine_error)?;
-        let process_lease = engine_lease(&root).map_err(engine_error)?;
+        // Production may have stopped for a probe that just ended.
+        let process_lease = settled_engine_lease(&root).map_err(engine_error)?;
         let cache = root.join(format!(
             "cache-{OMLX_VERSION}-{}-{}",
             self.catalog.id, self.catalog.mac_artifact.revision,
@@ -263,7 +264,8 @@ impl ManagedOmlxPlan {
         }
         let root = paths.state.join("managed-omlx");
         owned_directory(&root).map_err(engine_error)?;
-        let lease = engine_lease(&root).map_err(engine_error)?;
+        // Production has just stopped for the probe.
+        let lease = settled_engine_lease(&root).map_err(engine_error)?;
         ProbeGenerations::create(&root, lease, run).map_err(engine_error)
     }
 
@@ -444,6 +446,14 @@ fn owned_directory(path: &Path) -> Result<(), OmlxError> {
         return Err(OmlxError::Invalid("oMLX state directory is not owner-only"));
     }
     Ok(())
+}
+
+/// [`engine_lease`], waiting for a holder that has stopped to let it go.
+fn settled_engine_lease(parent: &Path) -> Result<File, OmlxError> {
+    generations::settled_lease(
+        || engine_lease(parent),
+        |error| matches!(error, OmlxError::PreviousEngineAlive),
+    )
 }
 
 fn engine_lease(parent: &Path) -> Result<File, OmlxError> {
