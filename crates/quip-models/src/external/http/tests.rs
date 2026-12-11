@@ -102,6 +102,38 @@ fn codex_pipe_keys_hash_the_home_and_the_provider() {
 }
 
 #[test]
+fn claude_session_keys_hash_the_config_dir_the_profile_and_the_host() {
+    let config = Path::new("/nonexistent-quip-config");
+    // Python: dir = sha256(b"/nonexistent-quip-config")[:16 hex], then
+    // sha256(b"quip-endpoint-v1\nanthropic\nclaude-session://" + dir +
+    // b"/user-config/default")[:16 hex].
+    let key = EndpointKey::claude_session(config, "user-config", None);
+    assert_eq!(key.as_str(), "84e3fcdec5012525");
+    assert_eq!(
+        EndpointKey::claude_session(config, "isolated", None).as_str(),
+        "78313b900131c027"
+    );
+    assert_eq!(
+        EndpointKey::claude_session(config, "user-config", Some("gateway.example")).as_str(),
+        "fc14dd9fbc68b404"
+    );
+    // A config dir reached through a symlink keys as its real path.
+    let directory = tempfile::tempdir().unwrap();
+    let real = directory.path().join("config");
+    std::fs::create_dir(&real).unwrap();
+    let link = directory.path().join("link");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    assert_eq!(
+        EndpointKey::claude_session(&link, "user-config", None),
+        EndpointKey::claude_session(&real, "user-config", None)
+    );
+    assert_ne!(
+        EndpointKey::claude_session(&real, "user-config", Some("api.anthropic.com")),
+        EndpointKey::new(Family::Anthropic, &base("https://api.anthropic.com"))
+    );
+}
+
+#[test]
 fn oauth_shaped_values_are_refused_in_any_secret_header() {
     let token = "sk-ant-oat01-QUIP-UNIT-0123456789";
     for (plan, source) in [
