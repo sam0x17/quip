@@ -84,10 +84,10 @@ journal format or the library APIs.
   tool that has already started is not stopped. Sub-agents follow the settings
   within the limits their parent gave them.
   [Agent permissions](https://github.com/sam0x17/quip/blob/main/docs/development.md#agent-permissions)
-- The local protocol is now 7, for turns that wait while `settings.toml`
-  cannot be read and for environment bindings. Run `quip restart` after
-  updating; until then the client reports a version mismatch with the running
-  daemon.
+- The local protocol is now 8, for turns that wait while `settings.toml`
+  cannot be read, for environment bindings and for each chat's saved tool
+  selection. Run `quip restart` after updating; until then the client reports
+  a version mismatch with the running daemon.
 - The first environment refresh or directory override moves the journal to
   schema 17 and saves a backup of the previous schema. Earlier builds refuse
   the journal after that; roll back by restoring the backup.
@@ -115,6 +115,11 @@ journal format or the library APIs.
   hides one item; Alt+O does the same from the keyboard. Thinking is hidden by
   default, and Ctrl+T shows or hides it. The `Pi 1.8` transcript preset in
   `/settings` and the `[appearance.collapse]` switches bring back Pi's boxes.
+- A chat may sit at most 17 levels deep, root included, as deep as the
+  deepest agent tree. `quip session new --parent` on a chat 17 levels deep
+  exits 1 with `quip: InvalidRequest: invalid operation: chats nest at most 17
+  levels deep, counting the root chat`; before, chats could nest without
+  limit.
 
 ### Fixed
 

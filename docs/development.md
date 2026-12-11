@@ -782,8 +782,9 @@ selection is read together with those of its ancestors, which will cap what
 the chat may use. No command-line flag sets a selection yet, and tool calls do
 not consult them yet. So that reading a chat's ancestry stays one bounded
 query, a chat may sit at most 17 levels deep, root included, as deep as the
-deepest agent tree: `quip session new --parent` refuses a deeper chat with
-`chats nest at most 17 levels deep, counting the root chat`.
+deepest agent tree: `quip session new --parent` refuses a deeper chat, exits
+1 and prints `quip: InvalidRequest: invalid operation: chats nest at most 17
+levels deep, counting the root chat`.
 
 The first saved selection advances the journal to schema 18, the tool
 selection step, taking any earlier step it lacks on the way, and saves a
