@@ -661,9 +661,13 @@ impl Modal {
                     phase,
                     percent,
                     detail,
+                    notice,
                 } => {
                     let model = self.draft.model_alias.as_deref().unwrap_or_default();
                     push_text(&mut rows, &format!("{phase} {model}"), " ", width, accent);
+                    if let Some(notice) = notice {
+                        push_words(&mut rows, notice, " ", width, muted);
+                    }
                     let cells = usize::from(width.saturating_sub(10).min(40));
                     let filled = cells * usize::from(*percent) / 100;
                     let bar = format!(
@@ -900,6 +904,26 @@ fn push_text(rows: &mut Vec<Line<'static>>, text: &str, prefix: &str, width: u16
             used += columns;
         }
         rows.push(padded_text(rendered, style));
+    }
+}
+
+/// [`push_text`], breaking lines at spaces, so a command in the text stays
+/// whole where it fits.
+fn push_words(rows: &mut Vec<Line<'static>>, text: &str, prefix: &str, width: u16, style: Style) {
+    let body_width = usize::from(width).saturating_sub(prefix.width() + 1).max(1);
+    for line in safe_text(text).lines() {
+        let mut current = String::new();
+        for word in line.split_whitespace() {
+            if !current.is_empty() && current.width() + 1 + word.width() > body_width {
+                push_text(rows, &current, prefix, width, style);
+                current.clear();
+            }
+            if !current.is_empty() {
+                current.push(' ');
+            }
+            current.push_str(word);
+        }
+        push_text(rows, &current, prefix, width, style);
     }
 }
 
@@ -1384,6 +1408,89 @@ mod tests {
         assert!(!modal.take_outcome().unwrap().close);
         assert_eq!(modal.draft.model_alias.as_deref(), Some("qwen4-standard"));
         assert_eq!(modal.error.as_deref(), Some("Download cancelled."));
+    }
+
+    #[test]
+    fn a_pirate_face_notice_shows_above_the_bar_and_the_countdown_can_be_cancelled() {
+        let (_, mut modal) = fixture(false);
+        modal.draft.model_alias = Some("qwen4-standard".into());
+        let (control, progress) = SaveControl::new();
+        let (_sender, result) = oneshot::channel();
+        modal.result = Some(PendingSave {
+            control: control.clone(),
+            progress,
+            result,
+        });
+        control.transfer("Downloading", 40, "24.80 GB/62.06 GB".into());
+        control.notice("Hugging Face refused access to this model (HTTP 403). Looking for Qwen4 on Pirate Face…");
+        control.notice(
+            "Hugging Face refused access to this model (HTTP 403), so Quip is downloading Qwen4 (37.3 GB) from the Pirate Face BitTorrent swarm.\nTo turn this fallback off: quip settings set pirate_face_fallback false",
+        );
+        control.detail("Starting in 5 s. Press Ctrl-C to cancel.".into());
+        assert!(modal.progress_changed());
+        let screen: Vec<String> = modal
+            .rows(80, 40, Style::default(), Style::default())
+            .0
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        let position = |text: &str| {
+            screen
+                .iter()
+                .position(|line| line.contains(text))
+                .unwrap_or_else(|| panic!("missing {text:?} in {screen:#?}"))
+        };
+        let title = position("Downloading qwen4-standard");
+        let looking = position("Hugging Face refused access");
+        let off = position("quip settings set pirate_face_fallback false");
+        let bar = position("40%");
+        let countdown = position("Starting in 5 s.");
+        assert!(title < looking && looking < off && off < bar && bar < countdown);
+        // Broken at spaces within the panel's width.
+        assert!(
+            screen
+                .iter()
+                .all(|line| line.trim_end().chars().count() <= 80)
+        );
+        let words: Vec<&str> = screen
+            .iter()
+            .flat_map(|line| line.split_whitespace())
+            .collect();
+        for word in ["BitTorrent", "Pirate", "Looking", "pirate_face_fallback"] {
+            assert!(words.contains(&word), "{word} in {screen:#?}");
+        }
+
+        // Progress keeps the notice and replaces the countdown.
+        control.transfer(
+            "Downloading from Pirate Face",
+            41,
+            "Pirate Face: 1 peer, 1 seeder".into(),
+        );
+        let screen: Vec<String> = modal
+            .rows(60, 40, Style::default(), Style::default())
+            .0
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert!(
+            screen
+                .iter()
+                .any(|line| line.contains("pirate_face_fallback false"))
+        );
+        assert!(screen.iter().any(|line| line.contains("1 peer, 1 seeder")));
+        assert!(!screen.iter().any(|line| line.contains("Starting in")));
+
+        assert_eq!(modal.key(key(KeyCode::Esc)), Effect::Stay);
+        assert!(control.cancellation().is_cancelled());
+        control.notice("late");
+        control.detail("late".into());
+        assert!(
+            modal
+                .rows(60, 40, Style::default(), Style::default())
+                .0
+                .iter()
+                .all(|line| !line.to_string().contains("late"))
+        );
     }
 
     #[test]
