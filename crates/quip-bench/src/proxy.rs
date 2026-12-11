@@ -21,7 +21,10 @@ use crate::Error;
 use serde_json::Value;
 use std::{
     net::{IpAddr, SocketAddr},
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 use tokio::{
@@ -250,6 +253,9 @@ pub enum Outcome {
     UpstreamUnavailable,
     /// No route serves the path; the client got `404`.
     NoRoute,
+    /// The route was refused ([`RecordingProxy::refuse`]); the client got
+    /// `503` and the upstream was not contacted.
+    Refused,
     /// The request was malformed or too large; the client got `400`.
     BadRequest,
 }
@@ -299,6 +305,8 @@ impl ProxyRecord {
 
 struct Shared {
     routes: Vec<ProxyRoute>,
+    /// Per route, whether its requests are refused.
+    refused: Vec<AtomicBool>,
     records: Mutex<Vec<ProxyRecord>>,
     count: watch::Sender<usize>,
     connections: Mutex<Vec<JoinHandle<()>>>,
@@ -335,6 +343,7 @@ impl RecordingProxy {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
         let shared = Arc::new(Shared {
+            refused: routes.iter().map(|_| AtomicBool::new(false)).collect(),
             routes,
             records: Mutex::new(Vec::new()),
             count: watch::Sender::new(0),
@@ -355,6 +364,14 @@ impl RecordingProxy {
     /// The proxy URL of route `index`, for the daemon's endpoint flags.
     pub fn url(&self, index: usize) -> String {
         format!("http://{}{}", self.address, self.shared.routes[index].path)
+    }
+
+    /// Refuses route `index`'s requests from now on, or serves them again:
+    /// a refused request gets `503` from the proxy and never reaches the
+    /// upstream. A live run refuses completions while a daemon counts a
+    /// context, so that no model request follows the count.
+    pub fn refuse(&self, index: usize, refuse: bool) {
+        self.shared.refused[index].store(refuse, Ordering::SeqCst);
     }
 
     /// The records of every exchange that ended, ordered by arrival.
@@ -632,6 +649,19 @@ async fn exchange(shared: Arc<Shared>, mut client: TcpStream) {
         return;
     };
     record.route = Some(index);
+    if shared.refused[index].load(Ordering::SeqCst) {
+        record.outcome = Outcome::Refused;
+        record.status = Some(503);
+        answer(
+            &mut client,
+            "503 Service Unavailable",
+            "quip-perf proxy: this route is refused for now",
+        )
+        .await;
+        record.ended = Instant::now();
+        shared.publish(record);
+        return;
+    }
     let route = &shared.routes[index];
     let connected = tokio::time::timeout(CONNECT_TIMEOUT, connect_loopback(&route.authority))
         .await
@@ -1291,6 +1321,40 @@ mod tests {
             ]
         );
         assert!(records.iter().all(|record| record.forwarded.is_none()));
+    }
+
+    #[tokio::test]
+    async fn a_refused_route_answers_503_without_reaching_the_upstream() {
+        let upstream = FakeHttp::start(vec![Exchange::post(
+            "/v1/chat/completions",
+            Reply::json(200, json!({"ok": true})),
+        )])
+        .await;
+        let proxy = RecordingProxy::start(vec![
+            ProxyRoute::to(&upstream.url("/v1/chat/completions")).unwrap(),
+        ])
+        .await
+        .unwrap();
+        let request =
+            b"POST /v1/chat/completions HTTP/1.1\r\nHost: proxy\r\nContent-Length: 2\r\n\r\n{}";
+        proxy.refuse(0, true);
+        let reply = roundtrip(proxy.address(), request).await;
+        assert!(reply.starts_with(b"HTTP/1.1 503 Service Unavailable\r\n"));
+        proxy.refuse(0, false);
+        let reply = roundtrip(proxy.address(), request).await;
+        assert!(reply.starts_with(b"HTTP/1.1 200 OK\r\n"), "{reply:?}");
+        let records = proxy.wait_for_records(2, WAIT).await.unwrap();
+        assert_eq!(
+            records
+                .iter()
+                .map(|record| (record.outcome, record.status, record.forwarded.is_some()))
+                .collect::<Vec<_>>(),
+            [
+                (Outcome::Refused, Some(503), false),
+                (Outcome::Complete, Some(200), true)
+            ]
+        );
+        assert_eq!(upstream.requests().len(), 1);
     }
 
     #[tokio::test]
