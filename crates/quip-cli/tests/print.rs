@@ -86,17 +86,43 @@ impl Fixture {
     }
 
     fn handshake(&self) -> (BufReader<UnixStream>, Run, CommandId) {
-        let (mut stream, run, request) = self.prepare(
-            accept(&self.listener),
-            Message::text(Role::User, "test input"),
-            true,
-        );
+        let (mut stream, run, request) =
+            self.prepare(self.open(), Message::text(Role::User, "test input"), true);
         let ClientAction::StartTurn(command) = &request.action else {
             unreachable!()
         };
         let command_id = command.id;
         reply(&mut stream, &request, receipt(command_id, &run));
         (stream, run, command_id)
+    }
+
+    /// Answers the connection on which the client finds the chat
+    /// `--session` names with this fixture's chat, then accepts the next.
+    fn open(&self) -> BufReader<UnixStream> {
+        self.resolve();
+        accept(&self.listener)
+    }
+
+    /// Answers the connection on which the client finds the chat
+    /// `--session` names, before it reads any model catalog, with this
+    /// fixture's chat.
+    fn resolve(&self) {
+        let mut stream = accept(&self.listener);
+        let request = read(&mut stream);
+        assert!(
+            matches!(
+                &request.action,
+                ClientAction::ResolveSession { reference, .. }
+                    if *reference == self.session.id.to_string()
+            ),
+            "{:?}",
+            request.action
+        );
+        reply(
+            &mut stream,
+            &request,
+            ServerResult::SessionMatch(Some(self.session.clone())),
+        );
     }
 
     fn bind(&self, stream: &mut BufReader<UnixStream>) {
@@ -524,7 +550,7 @@ fn broken_stdout_detaches_without_sending_a_pause() {
     let (closed, wait_closed) = mpsc::channel();
     let server = std::thread::spawn(move || {
         let (mut stream, run, request) = fixture.prepare(
-            accept(&fixture.listener),
+            fixture.open(),
             Message::text(Role::User, "test input"),
             true,
         );
@@ -702,7 +728,7 @@ fn ctrl_c_during_turn_acceptance_requests_pause_without_resubmitting() {
     let (ready, observed) = mpsc::channel();
     let server = std::thread::spawn(move || {
         let (mut original, run, _) = fixture.prepare(
-            accept(&fixture.listener),
+            fixture.open(),
             Message::text(Role::User, "test input"),
             true,
         );
@@ -796,7 +822,7 @@ fn piped_input_automatically_selects_print_and_precedes_the_prompt() {
         .stdin(Stdio::piped());
     let server = std::thread::spawn(move || {
         let (mut stream, run, request) = fixture.prepare(
-            accept(&fixture.listener),
+            fixture.open(),
             Message::text(Role::User, "piped input\nexplicit prompt"),
             true,
         );
@@ -851,7 +877,7 @@ fn large_piped_prompt_uploads_before_submission_and_keeps_exact_utf8() {
     let expected = format!("{input}test input");
     assert!(expected.len() > 1024 * 1024);
     let server = std::thread::spawn(move || {
-        let mut stream = accept(&fixture.listener);
+        let mut stream = fixture.open();
         fixture.bind(&mut stream);
         fixture.tools(&mut stream);
         fixture.branch(&mut stream);
@@ -1248,7 +1274,11 @@ fn cli_prompts_expand_templates_once_and_preserve_unknown_and_builtin_commands()
                 command.args(["session", "prompt", &fixture.session.id.to_string(), input]);
             }
             let server = std::thread::spawn(move || {
-                let mut stream = accept(&fixture.listener);
+                let mut stream = if print {
+                    fixture.open()
+                } else {
+                    accept(&fixture.listener)
+                };
                 fixture.bind(&mut stream);
                 // `quip session prompt` applies no chat flags.
                 if print {
@@ -1329,7 +1359,7 @@ fn positional_files_and_piped_data_survive_template_expansion() {
         .stderr(Stdio::piped());
 
     let server = std::thread::spawn(move || {
-        let mut stream = accept(&fixture.listener);
+        let mut stream = fixture.open();
         fixture.bind(&mut stream);
         fixture.tools(&mut stream);
         fixture.branch(&mut stream);
@@ -1435,7 +1465,7 @@ fn a_missing_stored_directory_stops_print_mode_with_pis_error() {
         let mut command = fixture.command(false);
         command.current_dir(&work);
         let server = std::thread::spawn(move || {
-            let mut stream = accept(&fixture.listener);
+            let mut stream = fixture.open();
             fixture.bind(&mut stream);
             // Neither a model choice nor a turn follows.
             let mut line = String::new();
@@ -1570,7 +1600,7 @@ fn print_mode_clears_a_stale_override_and_runs_in_the_stored_directory() {
         let mut command = fixture.command(false);
         let server = std::thread::spawn(move || {
             let id = fixture.session.id;
-            let mut stream = accept(&fixture.listener);
+            let mut stream = fixture.open();
             fixture.bind(&mut stream);
             let (request, command_id) = read_clear(&mut stream, id, 0);
             match conflict {

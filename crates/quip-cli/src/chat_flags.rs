@@ -113,6 +113,15 @@ struct ChatArgs {
         overrides_with = "name"
     )]
     name: Option<String>,
+    /// Fork a session by file path or full/partial ID into the current
+    /// directory
+    #[arg(
+        long,
+        value_name = "PATH|ID",
+        allow_hyphen_values = true,
+        overrides_with = "fork"
+    )]
+    fork: Option<String>,
 }
 
 /// The longest chat name the journal stores, in bytes.
@@ -132,6 +141,9 @@ pub struct ChatFlags {
     pub no_mcp: bool,
     /// `--name` or `-n`, as given.
     pub name: Option<String>,
+    /// `--fork`, as given: a chat's ID or the start of it, or a session
+    /// file.
+    pub fork: Option<String>,
     /// Every `--thinking`, `--tools` (or `-t`) and `--exclude-tools`, with
     /// its value, in command-line order.
     pub ordered: Vec<OrderedFlag>,
@@ -310,6 +322,7 @@ impl FromArgMatches for ChatFlags {
             no_builtin_tools: args.no_builtin_tools,
             no_mcp: args.no_mcp,
             name: args.name,
+            fork: args.fork,
             ordered: ordered.into_iter().map(|(_, flag)| flag).collect(),
         })
     }
@@ -396,6 +409,7 @@ impl ChatFlags {
             no_builtin_tools: self.no_builtin_tools || later.no_builtin_tools,
             no_mcp: self.no_mcp || later.no_mcp,
             name: later.name.or(self.name),
+            fork: later.fork.or(self.fork),
             ordered: self.ordered.into_iter().chain(later.ordered).collect(),
         }
     }
@@ -531,6 +545,20 @@ mod tests {
         let (setup, diagnostics) = parse(&["--thinking", "low", "--thinking", "max"]).setup();
         assert!(diagnostics.is_empty());
         assert_eq!(setup.models.thinking, Some(PiThinkingLevel::Max));
+    }
+
+    /// `--fork` keeps its value as given, even one that starts with a dash,
+    /// and a later one wins, also from a subcommand's flags.
+    #[test]
+    fn the_last_fork_wins_as_given() {
+        let flags = parse(&["--fork", "3f2a", "--fork", "-chat.jsonl"]);
+        assert_eq!(flags.fork.as_deref(), Some("-chat.jsonl"));
+        assert!(!flags.is_empty());
+        assert_eq!(flags.setup().1, Vec::new());
+        let merged = parse(&["--fork", "a"]).then(parse(&["--fork", "b"]));
+        assert_eq!(merged.fork.as_deref(), Some("b"));
+        let kept = parse(&["--fork", "a"]).then(parse(&[]));
+        assert_eq!(kept.fork.as_deref(), Some("a"));
     }
 
     #[test]

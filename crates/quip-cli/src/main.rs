@@ -27,6 +27,7 @@ mod model_cli;
 mod print;
 mod release_update;
 mod session_env_cli;
+mod session_flags;
 mod session_tools_cli;
 mod settings_cli;
 mod settings_tui;
@@ -96,15 +97,21 @@ struct Arguments {
         conflicts_with_all = ["resume", "session"]
     )]
     continue_last: bool,
-    /// Attach to this session (alias for `resume ID`).
-    #[arg(long, overrides_with = "session", conflicts_with_all = ["resume", "continue_last"])]
-    session: Option<SessionId>,
+    /// Open a session by file path or full/partial ID
+    #[arg(
+        long,
+        value_name = "PATH|ID",
+        allow_hyphen_values = true,
+        overrides_with = "session",
+        conflicts_with_all = ["resume", "continue_last"]
+    )]
+    session: Option<String>,
     /// Export a Quip or Pi session file to HTML and exit.
     #[arg(
         long,
         num_args = 1..=2,
         value_names = ["SESSION_FILE", "OUTPUT"],
-        conflicts_with_all = ["ephemeral", "resume", "continue_last", "session", "print", "json"]
+        conflicts_with_all = ["ephemeral", "resume", "continue_last", "session", "fork", "print", "json"]
     )]
     export: Option<Vec<PathBuf>>,
     #[command(flatten)]
@@ -128,6 +135,24 @@ impl Arguments {
             }
             _ => self.chat.clone(),
         }
+    }
+
+    /// The errors of `--session` and `--fork`, which the reference CLI
+    /// checks after the chat flags, the version and `--export`. The
+    /// `resume` and `continue` subcommands count as `--resume` and
+    /// `--continue`.
+    fn session_diagnostics(&self) -> Vec<chat_setup::Diagnostic> {
+        let fork = self.chat_flags().fork;
+        session_flags::diagnostics(
+            fork.as_deref(),
+            &session_flags::Choices {
+                session: self.session.as_deref(),
+                continue_last: self.continue_last
+                    || matches!(self.command, Some(Action::Continue { .. })),
+                resume: self.resume || matches!(self.command, Some(Action::Resume { .. })),
+                ephemeral: self.ephemeral,
+            },
+        )
     }
 }
 
@@ -602,8 +627,12 @@ fn launch() -> Result<(), Box<dyn std::error::Error>> {
 /// which clap answers as soon as it reads `--help` or `--version`. The
 /// command line is read again with those as plain switches and without each
 /// refused option, so every chat flag is checked wherever it stands, and
-/// the refused options are reported after them. A command line for another
-/// command, or one that still does not parse, has none.
+/// the refused options are reported after them. The session flags' errors
+/// follow the chat flags' when those hold none and the version was not
+/// asked for. A command line for another command, or one that still does
+/// not parse, has none, except one that forks next to options clap refuses
+/// together, such as `--session` and `--resume`, which names them as a
+/// command line that forks next to one of them does.
 fn chat_line_diagnostics(line: &argv::Line) -> Option<Vec<chat_setup::Diagnostic>> {
     use clap::{Arg, ArgAction, FromArgMatches};
     let plain = |command: clap::Command| {
@@ -626,13 +655,47 @@ fn chat_line_diagnostics(line: &argv::Line) -> Option<Vec<chat_setup::Diagnostic
     let command = plain(Arguments::command())
         .mut_subcommand("resume", plain)
         .mut_subcommand("continue", plain);
-    let (mut matches, refused) = argv::read_leniently(line, command)?;
+    let (mut matches, refused, together) = match argv::read_leniently(line, command.clone()) {
+        Some((matches, refused)) => (matches, refused, false),
+        None if line.refused().is_empty() => {
+            let matches = command
+                .ignore_errors(true)
+                .try_get_matches_from(&line.args)
+                .ok()?;
+            (matches, Vec::new(), true)
+        }
+        None => return None,
+    };
+    let asked = |matches: &clap::ArgMatches| {
+        matches
+            .try_get_one::<bool>("plain_version")
+            .ok()
+            .flatten()
+            .copied()
+            .unwrap_or(false)
+    };
+    let version = asked(&matches) || matches.subcommand().is_some_and(|(_, sub)| asked(sub));
     let arguments = Arguments::from_arg_matches_mut(&mut matches).ok()?;
-    matches!(
+    if !matches!(
         arguments.command,
         None | Some(Action::Resume { .. } | Action::Continue { .. })
-    )
-    .then(|| diagnostics::with_refused(arguments.chat_flags().setup().1, refused))
+    ) {
+        return None;
+    }
+    let mut found = arguments.chat_flags().setup().1;
+    let stopped = found
+        .iter()
+        .any(|diagnostic| diagnostic.kind == chat_setup::DiagnosticKind::Error);
+    let session = if stopped || version {
+        Vec::new()
+    } else {
+        arguments.session_diagnostics()
+    };
+    if together && (arguments.chat_flags().fork.is_none() || !stopped && session.is_empty()) {
+        return None;
+    }
+    found.extend(session);
+    Some(diagnostics::with_refused(found, refused))
 }
 
 async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
@@ -671,6 +734,7 @@ async fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
         }
         return Ok(());
     }
+    diagnostics::report(arguments.session_diagnostics())?;
     let chat = chat_target(&arguments)?;
     if let Some(Action::Setup(args)) = &arguments.command {
         setup_cli::preflight(args).await?;
@@ -841,12 +905,16 @@ fn process_cwd() -> Result<PathBuf, Box<dyn std::error::Error>> {
     })
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum ChatTarget {
     New,
     Ephemeral,
     Resume(Option<SessionId>),
     Continue,
+    /// `--session`: a chat by its ID or the start of it, or a session file.
+    Session(String),
+    /// `--fork`: the same, copied into the current directory.
+    Fork(String),
 }
 
 fn chat_target(arguments: &Arguments) -> Result<Option<ChatTarget>, Box<dyn std::error::Error>> {
@@ -857,12 +925,14 @@ fn chat_target(arguments: &Arguments) -> Result<Option<ChatTarget>, Box<dyn std:
     } else if arguments.continue_last {
         Some(ChatTarget::Continue)
     } else {
-        arguments
-            .session
-            .map(|session| ChatTarget::Resume(Some(session)))
+        arguments.session.clone().map(ChatTarget::Session)
     };
     match &arguments.command {
-        None => Ok(Some(alias.unwrap_or(ChatTarget::New))),
+        // `--fork` is a chat flag, which no other choice may join.
+        None => Ok(Some(match (alias, &arguments.chat.fork) {
+            (None, Some(fork)) => ChatTarget::Fork(fork.clone()),
+            (alias, _) => alias.unwrap_or(ChatTarget::New),
+        })),
         Some(Action::Resume { session, .. }) if alias.is_none() => {
             Ok(Some(ChatTarget::Resume(*session)))
         }
@@ -892,14 +962,28 @@ async fn run_chat(
     let stdin_is_terminal = std::io::stdin().is_terminal();
     let print_mode =
         print_requested || json || !stdin_is_terminal || !std::io::stdout().is_terminal();
+    // The chat `--session` or `--fork` names is found before the model
+    // flags resolve; it opens once the prompt is read.
+    let fork = matches!(target, ChatTarget::Fork(_));
+    let named = match &target {
+        ChatTarget::Session(value) | ChatTarget::Fork(value) => {
+            Some(session_flags::find(&paths, value, &process_cwd()?).await?)
+        }
+        _ => None,
+    };
     // The model flags resolve before any file, piped input or chat is read,
     // so a bad --model stops with Pi's error before the terminal changes.
     let (chat_setup, warnings) = match prepare_chat_setup(&paths, setup).await {
         Ok(prepared) => prepared,
         Err(error) => {
-            // Pi stops at a resumed chat's missing stored directory before
-            // it resolves the model flags.
-            if print_mode && let ChatTarget::Resume(Some(session_id)) = target {
+            // A resumed chat's missing stored directory stops the process
+            // before the model flags resolve, as in the reference CLI.
+            let resumed = match (&target, &named) {
+                (ChatTarget::Resume(Some(session_id)), _) => Some(*session_id),
+                (ChatTarget::Session(_), Some(named)) => named.chat().map(|chat| chat.id),
+                _ => None,
+            };
+            if print_mode && let Some(session_id) = resumed {
                 print::check_stored_directory(&paths, session_id).await?;
             }
             return Err(error);
@@ -955,6 +1039,9 @@ async fn run_chat(
                 cwd: process_cwd()?,
             },
             ChatTarget::Resume(Some(session)) => print::SessionSelection::Existing(session),
+            ChatTarget::Session(_) | ChatTarget::Fork(_) => {
+                print::SessionSelection::Existing(open_named(&paths, named, fork).await?)
+            }
             ChatTarget::Resume(None) => {
                 return Err(
                     "the session picker needs a terminal; use --session ID for print mode".into(),
@@ -975,6 +1062,13 @@ async fn run_chat(
         )
         .await;
     }
+    update_cli::on_launch(&paths);
+    if let Some(code) = release_update::before_chat(&paths, updated).await {
+        // The update prompt ends the process before the terminal starts, so
+        // the warnings it would have shown print now, as `exit` drops nothing.
+        drop(warnings);
+        std::process::exit(code);
+    }
     let launch = match target {
         ChatTarget::New | ChatTarget::Ephemeral => quip_tui::LaunchMode::New {
             ephemeral: target == ChatTarget::Ephemeral,
@@ -991,14 +1085,13 @@ async fn run_chat(
             cwd: process_cwd()?,
             initial_prompt: explicit_prompt,
         },
+        // Imported or copied only now, after an update prompt that may end
+        // the process.
+        ChatTarget::Session(_) | ChatTarget::Fork(_) => quip_tui::LaunchMode::Resume {
+            session: Some(open_named(&paths, named, fork).await?),
+            initial_prompt: explicit_prompt,
+        },
     };
-    update_cli::on_launch(&paths);
-    if let Some(code) = release_update::before_chat(&paths, updated).await {
-        // The update prompt ends the process before the terminal starts, so
-        // the warnings it would have shown print now, as `exit` drops nothing.
-        drop(warnings);
-        std::process::exit(code);
-    }
     quip_tui::run_with_settings(
         paths,
         quip_tui::Launch {
@@ -1014,6 +1107,18 @@ async fn run_chat(
     .await
     .map_err(chat_error)?;
     Ok(())
+}
+
+/// Opens the chat `--session` or `--fork` named, found before the model
+/// flags resolved: imported, copied into the current directory, or as it
+/// is.
+async fn open_named(
+    paths: &RuntimePaths,
+    named: Option<session_flags::Named>,
+    fork: bool,
+) -> Result<SessionId, Box<dyn std::error::Error>> {
+    let named = named.ok_or("no chat was named")?;
+    session_flags::open(paths, named, fork, &process_cwd()?).await
 }
 
 /// A launch the chat refused prints Pi's red error and exits 1.
@@ -1696,18 +1801,39 @@ mod tests {
             assert_eq!(chat_target(&arguments).unwrap(), expected);
         }
         let session = SessionId::new();
-        for argv in [
-            vec!["quip".to_owned(), "resume".into(), session.to_string()],
-            vec!["quip".to_owned(), "--session".into(), session.to_string()],
+        let arguments = Arguments::try_parse_from(["quip", "resume", &session.to_string()]);
+        assert_eq!(
+            chat_target(&arguments.unwrap()).unwrap(),
+            Some(ChatTarget::Resume(Some(session)))
+        );
+        // `--session` and `--fork` keep their value as given, for the
+        // daemon to resolve or the CLI to import.
+        for (argv, expected) in [
+            (
+                vec!["quip", "--session", "3F2A"],
+                ChatTarget::Session("3F2A".into()),
+            ),
+            (
+                vec!["quip", "--session", "-chat.jsonl", "-p", "hi"],
+                ChatTarget::Session("-chat.jsonl".into()),
+            ),
+            (
+                vec!["quip", "--fork", "3f2a"],
+                ChatTarget::Fork("3f2a".into()),
+            ),
+            (
+                vec!["quip", "-p", "--fork", "./chat.jsonl", "hi"],
+                ChatTarget::Fork("./chat.jsonl".into()),
+            ),
         ] {
-            let arguments = Arguments::try_parse_from(argv).unwrap();
-            assert_eq!(
-                chat_target(&arguments).unwrap(),
-                Some(ChatTarget::Resume(Some(session)))
-            );
+            let arguments = Arguments::try_parse_from(&argv).unwrap();
+            assert_eq!(chat_target(&arguments).unwrap(), Some(expected), "{argv:?}");
+            assert!(arguments.session_diagnostics().is_empty(), "{argv:?}");
         }
         for argv in [
             vec!["quip", "--print", "status"],
+            vec!["quip", "--session", "3f2a", "status"],
+            vec!["quip", "--fork", "3f2a", "status"],
             vec!["quip", "--ephemeral", "resume"],
             vec!["quip", "--ephemeral", "status"],
             vec!["quip", "--resume", "status"],
@@ -1770,7 +1896,7 @@ mod tests {
         ])
         .unwrap();
         assert!(arguments.print && arguments.json);
-        assert_eq!(arguments.session, Some(last));
+        assert_eq!(arguments.session, Some(last.to_string()));
         assert_eq!(arguments.tui_mode, TuiMode::Fullscreen);
         for argv in [
             ["quip", "-r", "--resume"],
@@ -1782,6 +1908,106 @@ mod tests {
         }
         let regular = Arguments::try_parse_from(["quip", "status", "--tui-mode=regular"]).unwrap();
         assert_eq!(regular.tui_mode, TuiMode::Regular);
+    }
+
+    /// `--fork` refuses every other way to choose the chat, in the reference
+    /// CLI's order, the `resume` and `continue` subcommands as `--resume`
+    /// and `--continue`, and neither it nor `--session` takes an empty value.
+    #[test]
+    fn a_fork_names_the_choices_it_cannot_join() {
+        for (argv, expected) in [
+            (
+                vec!["quip", "--fork", "a", "--session", "b"],
+                vec!["Error: --fork cannot be combined with --session"],
+            ),
+            (
+                vec!["quip", "--fork", "a", "-c"],
+                vec!["Error: --fork cannot be combined with --continue"],
+            ),
+            (
+                vec!["quip", "-r", "--fork", "a"],
+                vec!["Error: --fork cannot be combined with --resume"],
+            ),
+            (
+                vec!["quip", "--fork", "a", "--ephemeral"],
+                vec!["Error: --fork cannot be combined with --no-session"],
+            ),
+            (
+                vec!["quip", "resume", "--fork", "a"],
+                vec!["Error: --fork cannot be combined with --resume"],
+            ),
+            (
+                vec!["quip", "--fork", "a", "continue"],
+                vec!["Error: --fork cannot be combined with --continue"],
+            ),
+            (
+                vec!["quip", "--fork", ""],
+                vec!["Error: --fork requires a session ID"],
+            ),
+            (
+                vec!["quip", "--session", "", "-p", "hi"],
+                vec!["Error: --session requires a session ID"],
+            ),
+            (vec!["quip", "--fork", "a", "--fork", "b"], vec![]),
+        ] {
+            let arguments = Arguments::try_parse_from(&argv).unwrap();
+            let found: Vec<String> = arguments
+                .session_diagnostics()
+                .iter()
+                .map(ToString::to_string)
+                .collect();
+            assert_eq!(found, expected, "{argv:?}");
+        }
+        // `--export` keeps its conflicts, `--fork` among them.
+        assert!(Arguments::try_parse_from(["quip", "--export", "a.jsonl", "--fork", "b"]).is_err());
+    }
+
+    /// A command line clap refuses for options it does not allow together
+    /// names them as the reference CLI does when it also forks, after the
+    /// chat flags' errors, and keeps clap's error otherwise. The version
+    /// is printed before the session flags are checked.
+    #[test]
+    fn a_forking_line_that_clap_refuses_names_its_conflicts() {
+        let found = |argv: &[&str]| {
+            let line = argv::normalize(
+                argv.iter().map(std::ffi::OsString::from),
+                Arguments::command(),
+            );
+            chat_line_diagnostics(&line).map(|found| {
+                found
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<String>>()
+            })
+        };
+        assert_eq!(
+            found(&["quip", "--fork", "a", "--session", "b", "--resume"]),
+            Some(vec![
+                "Error: --fork cannot be combined with --session, --resume".to_owned()
+            ])
+        );
+        assert_eq!(
+            found(&["quip", "--fork", "a", "-c", "-r", "-h"]),
+            Some(vec![
+                "Error: --fork cannot be combined with --continue, --resume".to_owned()
+            ])
+        );
+        assert_eq!(
+            found(&["quip", "--fork", "a", "-n", "", "-c", "-r"]),
+            Some(vec!["Error: --name requires a non-empty value".to_owned()])
+        );
+        assert_eq!(found(&["quip", "--session", "b", "--resume"]), None);
+        assert_eq!(found(&["quip", "--fork", "a", "--export", "x.jsonl"]), None);
+        assert_eq!(
+            found(&["quip", "--fork", "a", "--session", "b", "--version"]),
+            Some(Vec::new())
+        );
+        assert_eq!(
+            found(&["quip", "--fork", "a", "--session", "b", "--help"]),
+            Some(vec![
+                "Error: --fork cannot be combined with --session".to_owned()
+            ])
+        );
     }
 
     #[tokio::test]

@@ -118,9 +118,12 @@ Each line is a separate way to open a chat. `resume` opens the cross-project
 picker or attaches directly by ID. `continue` selects the most recently updated,
 nonarchived root chat for the current directory. `--resume` (or `-r`),
 `--continue` (or `-c`), and `--session SESSION_ID` provide equivalent
-top-level aliases. Attaching to an existing chat does not generate a turn
-unless the command line gives a prompt. `-c 'Run the tests again'` or
-`--session SESSION_ID 'Run the tests again'` sends the prompt, with any
+top-level aliases. `--session` also takes the start of an ID or a session
+file, and `--fork` copies a chat into the current directory; see
+[Terminal controls](#terminal-controls). Attaching to an existing chat does
+not generate a turn unless the command line gives a prompt. `-c 'Run the
+tests again'` or `--session SESSION_ID 'Run the tests again'` sends the
+prompt, with any
 `@file` attachments, to that chat once it is shown and the chat flags have
 applied, and `-r 'Run the tests again'` sends it to the chat chosen in the
 picker. With `-c` in a directory that has no chat yet, the new chat gets it.
@@ -3529,6 +3532,50 @@ keep their own names. An empty name prints `Error: --name requires a
 non-empty value`, and a name with a line break or another control character,
 or longer than 1,024 bytes, prints `Error: --name must be one line of at most
 1024 bytes`. Both exit 1 before the daemon is asked.
+
+`--session VALUE` and `--fork VALUE` take a chat's ID, the start of one in
+any case, or a session file. A value that holds `/` or `\`, or ends with
+`.jsonl` or `.jsonl.zst`, is a file: `~` and `file://` expand as they do for
+`--export`, and a relative path starts in the current directory. Any other
+value is looked up in the persistent journal: the chat with that ID, deleted
+or not, or else the most recently updated chat that is not deleted and whose
+ID starts with the value, one stored in the current directory first.
+Ephemeral chats are never found; `quip resume ID` attaches to one while it
+runs. A value that matches no chat prints `No
+session found matching 'VALUE'` in red and exits 1 before the model flags
+resolve, piped input is read or a prompt is needed. Without a daemon the
+lookup waits until the chat opens, so the flags' own errors come first and
+the missing daemon then exits 8. `--session` opens the chat it names. A file
+is imported as `quip session import FILE` imports it, a Claude Code session
+or a Codex rollout included, but without asking: the first time into a new
+chat, and after that into the chat the first import made, so the same file
+always opens the same chat.
+
+`--fork VALUE` copies the named chat's active path into a new chat that runs
+in the current directory, bound to a new snapshot of this process's
+environment. The copy keeps the source's name, model choices and saved tool
+selection, which the launch's model and tool flags then change as for any
+chat they open, and `--name` renames it. The source, a deleted one included,
+stays as it was. A file is imported as for `--session`, and that import is
+copied, so each `--fork FILE` gives a new chat that starts from what the
+import holds: the file's history, plus any turns `--session FILE` added. A
+chat with nothing to copy gives a new empty chat in the current directory
+with its name and saved tool selection. A chat that changes while it is
+copied is read again once. When the journal refuses the copy, the process
+prints `Error: ` with the reason in red and exits 1 before any turn, as for a
+chat that is still answering: `Error: wait for the current response to finish
+before changing the session tree`. The file is imported, or the copy made,
+only once the prompt is read, so a flag error or a missing prompt leaves no
+new chat. `--fork` cannot be combined with `--session`, `--continue`,
+`--resume` or `--no-session`, in any spelling, or with the `resume` and
+`continue` subcommands: the command line prints `Error: --fork cannot be
+combined with` and the ones it gives, as in `Error: --fork cannot be combined
+with --session, --resume`, and exits 1 before the daemon is asked, also when
+the parser refuses the others together. An empty value prints `Error: --fork
+requires a session ID`, or `Error: --session requires a session ID`. These
+checks follow the chat flags' own errors and come before the help, but after
+the version, which still prints. `--export` refuses `--fork` as it refuses
+`--session`.
 
 A chat command line, `quip` without a subcommand or with `resume` or
 `continue`, reports the options it cannot read in the reference CLI's words

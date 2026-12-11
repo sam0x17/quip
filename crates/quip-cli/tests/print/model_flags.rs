@@ -147,6 +147,7 @@ fn model_flags_apply_to_the_selected_chat_as_one_revision_before_its_turn() {
         "test input",
     ]);
     let server = std::thread::spawn(move || {
+        fixture.resolve();
         serve_catalog(&fixture.listener);
         let mut stream = accept(&fixture.listener);
         fixture.bind(&mut stream);
@@ -189,6 +190,7 @@ fn a_model_scope_warns_on_stderr_and_reaches_the_chat_before_its_turn() {
         "test input",
     ]);
     let server = std::thread::spawn(move || {
+        fixture.resolve();
         serve_catalog(&fixture.listener);
         let mut stream = accept(&fixture.listener);
         fixture.bind(&mut stream);
@@ -248,8 +250,9 @@ fn a_thinking_flag_alone_reads_no_catalog_and_clamps_to_the_chats_model() {
         "test input",
     ]);
     let server = std::thread::spawn(move || {
-        // The first request is the chat binding, not a catalog read.
-        let mut stream = accept(&fixture.listener);
+        // After the chat lookup, the first request is the chat binding,
+        // not a catalog read.
+        let mut stream = fixture.open();
         fixture.bind(&mut stream);
         fixture.tools(&mut stream);
         expect_change(
@@ -381,6 +384,7 @@ fn a_missing_stored_directory_is_reported_before_a_bad_model_flag() {
         ]);
         let needs_catalog = flags.contains(&"--model");
         let server = std::thread::spawn(move || {
+            fixture.resolve();
             if needs_catalog {
                 serve_catalog(&fixture.listener);
             }

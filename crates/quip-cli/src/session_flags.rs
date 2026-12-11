@@ -1,0 +1,257 @@
+//! `--session` and `--fork`: their checks, and the chat each one opens.
+//!
+//! A value names a chat by its whole ID or the start of it, or a session
+//! file. The chat is found before the model flags resolve, so a value that
+//! matches nothing stops the process first, with `No session found matching
+//! '<value>'`. Without a daemon it is looked up only when it opens, which
+//! then reports the missing daemon, so the flags' errors come first. A file
+//! is imported, and a fork made, only once the prompt is read, so a refused
+//! flag or a missing prompt leaves no new chat behind.
+
+use crate::{diagnostics::Failure, exit};
+use quip_runtime::{
+    Client, RuntimeError, RuntimePaths,
+    chat_setup::Diagnostic,
+    session_reference::{self, Reference},
+};
+use quip_types::{Session, SessionId};
+use std::{
+    error::Error,
+    path::{Path, PathBuf},
+};
+
+/// The ways to choose a chat that the reference CLI refuses next to
+/// `--fork`, and whether each was given.
+pub struct Choices<'a> {
+    pub session: Option<&'a str>,
+    /// `--continue`, `-c` or the `continue` subcommand.
+    pub continue_last: bool,
+    /// `--resume`, `-r` or the `resume` subcommand.
+    pub resume: bool,
+    /// `--no-session` or `--ephemeral`.
+    pub ephemeral: bool,
+}
+
+/// The session flags' errors, which follow the chat flags' diagnostics:
+/// an empty `--fork` or `--session`, and `--fork` next to another way to
+/// choose the chat, named as the reference CLI names them.
+pub fn diagnostics(fork: Option<&str>, choices: &Choices<'_>) -> Vec<Diagnostic> {
+    let mut found = Vec::new();
+    for (flag, value) in [("--fork", fork), ("--session", choices.session)] {
+        if value == Some("") {
+            found.push(Diagnostic::error(format!("{flag} requires a session ID")));
+        }
+    }
+    if fork.is_some_and(|fork| !fork.is_empty()) {
+        let given: Vec<&str> = [
+            (
+                "--session",
+                choices.session.is_some_and(|value| !value.is_empty()),
+            ),
+            ("--continue", choices.continue_last),
+            ("--resume", choices.resume),
+            ("--no-session", choices.ephemeral),
+        ]
+        .into_iter()
+        .filter_map(|(flag, given)| given.then_some(flag))
+        .collect();
+        if !given.is_empty() {
+            found.push(Diagnostic::error(format!(
+                "--fork cannot be combined with {}",
+                given.join(", ")
+            )));
+        }
+    }
+    found
+}
+
+/// What a `--session` or `--fork` value named.
+#[derive(Debug)]
+pub enum Named {
+    /// The chat found by its ID or the start of it.
+    Chat(Box<Session>),
+    /// A chat ID or the start of one, to look up once a daemon runs.
+    Later(String),
+    File(PathBuf),
+}
+
+impl Named {
+    /// The chat a value named by its ID, once found, for the checks that
+    /// need one before the chat opens.
+    pub fn chat(&self) -> Option<&Session> {
+        match self {
+            Self::Chat(session) => Some(session),
+            Self::Later(_) | Self::File(_) => None,
+        }
+    }
+}
+
+/// Finds the chat `value` names, working in `cwd`. A file is only named
+/// here; it is read when the chat opens.
+pub async fn find(paths: &RuntimePaths, value: &str, cwd: &Path) -> Result<Named, Box<dyn Error>> {
+    let reference = match Reference::parse(value, cwd) {
+        Reference::File(path) => return Ok(Named::File(path)),
+        Reference::Chat(reference) => reference,
+    };
+    match Client::connect(paths).await {
+        Ok(mut client) => Ok(Named::Chat(Box::new(
+            lookup(&mut client, &reference, cwd).await?,
+        ))),
+        Err(_) => Ok(Named::Later(reference)),
+    }
+}
+
+/// The chat `reference` names, or the reference CLI's error when none does.
+async fn lookup(
+    client: &mut Client,
+    reference: &str,
+    cwd: &Path,
+) -> Result<Session, Box<dyn Error>> {
+    match session_reference::resolve(client, reference, cwd).await {
+        Ok(Some(session)) => Ok(session),
+        Ok(None) => Err(Box::new(Failure::new(format!(
+            "No session found matching '{reference}'"
+        )))),
+        Err(error) => Err(failure(error)),
+    }
+}
+
+/// The chat to attach for `named`: with `fork`, a new chat in `cwd` that
+/// copies it, otherwise the chat itself. A file is imported first, where
+/// `quip session import` would put it, or found when it was imported
+/// before. That import stands in for the file, as the file itself does for
+/// the reference CLI: `--session` opens it, and each `--fork` copies it, so
+/// every fork starts from the file's history.
+pub async fn open(
+    paths: &RuntimePaths,
+    named: Named,
+    fork: bool,
+    cwd: &Path,
+) -> Result<SessionId, Box<dyn Error>> {
+    let named = match named {
+        Named::Chat(session) if !fork => return Ok(session.id),
+        named => named,
+    };
+    let mut client = exit::connect(paths).await?;
+    let source = match named {
+        Named::Chat(session) => *session,
+        Named::Later(reference) => lookup(&mut client, &reference, cwd).await?,
+        Named::File(path) => {
+            let imported = session_reference::import(&mut client, paths, &path, None)
+                .await
+                .map_err(failure)?;
+            if !fork {
+                return Ok(imported.id);
+            }
+            imported
+        }
+    };
+    if !fork {
+        return Ok(source.id);
+    }
+    session_reference::fork(&mut client, paths, &source, cwd)
+        .await
+        .map(|copy| copy.id)
+        .map_err(failure)
+}
+
+/// A refusal or failure while finding or opening the chat, as the reference
+/// CLI reports one: `Error: <text>` in red, exit 1. The daemon's refusal
+/// reads without the journal's kind prefix, as in `Error: wait for the
+/// current response to finish before changing the session tree`.
+fn failure(error: RuntimeError) -> Box<dyn Error> {
+    let text = match &error {
+        RuntimeError::Remote(error) => session_reference::refusal(error).to_owned(),
+        error => error.to_string(),
+    };
+    Box::new(Failure::new(format!("Error: {text}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn errors(fork: Option<&str>, choices: Choices<'_>) -> Vec<String> {
+        diagnostics(fork, &choices)
+            .into_iter()
+            .map(|diagnostic| diagnostic.to_string())
+            .collect()
+    }
+
+    const NONE: Choices<'static> = Choices {
+        session: None,
+        continue_last: false,
+        resume: false,
+        ephemeral: false,
+    };
+
+    #[test]
+    fn a_fork_names_each_other_choice_in_order() {
+        assert!(errors(Some("3f2a"), NONE).is_empty());
+        assert!(
+            errors(
+                None,
+                Choices {
+                    resume: true,
+                    ..NONE
+                }
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            errors(
+                Some("3f2a"),
+                Choices {
+                    session: Some("b"),
+                    continue_last: true,
+                    resume: true,
+                    ephemeral: true,
+                }
+            ),
+            ["Error: --fork cannot be combined with --session, --continue, --resume, --no-session"]
+        );
+        assert_eq!(
+            errors(
+                Some("3f2a"),
+                Choices {
+                    ephemeral: true,
+                    ..NONE
+                }
+            ),
+            ["Error: --fork cannot be combined with --no-session"]
+        );
+    }
+
+    #[test]
+    fn an_empty_value_names_its_flag() {
+        assert_eq!(
+            errors(Some(""), NONE),
+            ["Error: --fork requires a session ID"]
+        );
+        // An empty value chooses nothing, so nothing conflicts with it.
+        assert_eq!(
+            errors(
+                Some(""),
+                Choices {
+                    session: Some(""),
+                    resume: true,
+                    ..NONE
+                }
+            ),
+            [
+                "Error: --fork requires a session ID",
+                "Error: --session requires a session ID"
+            ]
+        );
+        assert_eq!(
+            errors(
+                Some("a"),
+                Choices {
+                    session: Some(""),
+                    ..NONE
+                }
+            ),
+            ["Error: --session requires a session ID"]
+        );
+    }
+}

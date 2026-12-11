@@ -96,7 +96,7 @@ fn an_existing_chat_is_renamed_before_its_turn() {
         "test input",
     ]);
     let server = std::thread::spawn(move || {
-        let mut stream = accept(&fixture.listener);
+        let mut stream = fixture.open();
         fixture.bind(&mut stream);
         fixture.tools(&mut stream);
         let request = read(&mut stream);

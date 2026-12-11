@@ -38,7 +38,7 @@ fn a_chat_opened_without_tool_flags_keeps_its_selection_and_says_so_on_stderr() 
         let id = fixture.session.id;
         let mut command = fixture.command(json);
         let server = std::thread::spawn(move || {
-            let mut stream = accept(&fixture.listener);
+            let mut stream = fixture.open();
             fixture.bind(&mut stream);
             fixture.saved_tools(
                 &mut stream,
@@ -166,7 +166,7 @@ fn tool_flags_replace_an_existing_chats_selection_and_name_both_on_stderr() {
             .args(arguments)
             .arg("test input");
         let server = std::thread::spawn(move || {
-            let mut stream = accept(&fixture.listener);
+            let mut stream = fixture.open();
             fixture.bind(&mut stream);
             fixture.saved_tools(&mut stream, saved.clone());
             expect_tools_write(&fixture, &mut stream, &saved, &expected);
@@ -203,7 +203,7 @@ fn a_replaced_selection_is_named_before_a_later_refusal() {
         "test input",
     ]);
     let server = std::thread::spawn(move || {
-        let mut stream = accept(&fixture.listener);
+        let mut stream = fixture.open();
         fixture.bind(&mut stream);
         let saved = flags(None, &["foo"], None);
         fixture.saved_tools(&mut stream, saved.clone());
@@ -255,7 +255,7 @@ fn the_selection_a_chat_already_has_is_left_alone() {
         "test input",
     ]);
     let server = std::thread::spawn(move || {
-        let mut stream = accept(&fixture.listener);
+        let mut stream = fixture.open();
         fixture.bind(&mut stream);
         fixture.saved_tools(&mut stream, flags(None, &[], Some(NoTools::All)));
         complete_turn(&fixture, stream);
@@ -419,7 +419,7 @@ fn a_tool_flag_after_the_separator_is_the_prompt() {
         "-nt",
     ]);
     let server = std::thread::spawn(move || {
-        let mut stream = accept(&fixture.listener);
+        let mut stream = fixture.open();
         fixture.bind(&mut stream);
         fixture.tools(&mut stream);
         fixture.branch(&mut stream);

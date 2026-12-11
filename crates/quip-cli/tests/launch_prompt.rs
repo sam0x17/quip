@@ -1,8 +1,10 @@
-//! A prompt on the command line of a terminal launch that opens an existing
-//! chat, `quip -c PROMPT` or `quip --session ID PROMPT`, end to end in a
-//! pseudo-terminal: the terminal opens the chat and sends the prompt as its
-//! next turn. A scripted daemon answers each request on every connection the
-//! client opens and records them; nothing else runs.
+//! A terminal launch that opens an existing chat, end to end in a
+//! pseudo-terminal. With a prompt, `quip -c PROMPT` or `quip --session ID
+//! PROMPT`, the terminal opens the chat and sends the prompt as its next
+//! turn. `quip --fork PREFIX --name NAME` copies a chat into the current
+//! directory and shows the copy's history under the new name. A scripted
+//! daemon answers each request on every connection the client opens and
+//! records them; nothing else runs.
 
 #[allow(dead_code)]
 #[path = "support/pty.rs"]
@@ -26,29 +28,81 @@ use std::{
 
 /// The chat the daemon serves and every request it was asked.
 struct Daemon {
-    session: Session,
+    /// The chat the terminal shows: the one it opens, or the copy a fork
+    /// makes, renamed as the client asks.
+    session: Mutex<Session>,
     branch: Branch,
+    /// The shown chat's history.
+    history: Vec<ConversationNode>,
+    /// The chat a fork copies, with its branch.
+    source: Option<(Session, Branch)>,
     seen: Mutex<Vec<ClientAction>>,
 }
 
 impl Daemon {
+    fn new(session: Session, branch: Branch) -> Self {
+        Self {
+            session: Mutex::new(session),
+            branch,
+            history: Vec::new(),
+            source: None,
+            seen: Mutex::default(),
+        }
+    }
+
+    fn session(&self) -> Session {
+        self.session.lock().unwrap().clone()
+    }
+
     fn answer(&self, action: &ClientAction) -> Result<ServerResult, ProtocolError> {
-        let id = self.session.id;
+        let id = self.session().id;
         Ok(match action {
             ClientAction::GetDisplayProfile => ServerResult::DisplayProfile(None),
+            ClientAction::ResolveSession { .. } => ServerResult::SessionMatch(Some(
+                self.source
+                    .as_ref()
+                    .map_or_else(|| self.session(), |(source, _)| source.clone()),
+            )),
             ClientAction::GetSession { session_id } if *session_id == id => {
-                ServerResult::Session(self.session.clone())
+                ServerResult::Session(self.session())
             }
             ClientAction::ListSessionPage { before: None, .. } => {
-                ServerResult::Sessions(vec![self.session.clone()])
+                ServerResult::Sessions(vec![self.session()])
             }
             ClientAction::ListSessionPage { .. } => ServerResult::Sessions(Vec::new()),
             ClientAction::BindSession { session_id } if *session_id == id => {
                 ServerResult::BoundSession {
-                    session: self.session.clone(),
+                    session: self.session(),
                     ephemeral: false,
                 }
             }
+            ClientAction::GetBranch { branch_id }
+                if self
+                    .source
+                    .as_ref()
+                    .is_some_and(|(_, branch)| branch.id == *branch_id) =>
+            {
+                ServerResult::Branch(self.source.as_ref().unwrap().1.clone())
+            }
+            ClientAction::Execute(request) => match &request.command {
+                Command::ForkSession { .. } if self.source.is_some() => {
+                    receipt(request, self.session())
+                }
+                Command::RenameSession {
+                    session_id, name, ..
+                } if *session_id == id => {
+                    let mut session = self.session.lock().unwrap();
+                    session.name = name.clone();
+                    session.metadata_revision += 1;
+                    receipt(request, session.clone())
+                }
+                _ => {
+                    return Err(ProtocolError::new(
+                        ErrorCode::NotFound,
+                        "not served by this fixture",
+                    ));
+                }
+            },
             ClientAction::GetChatTools { session_id } if *session_id == id => {
                 ServerResult::ChatTools(ChatToolsState {
                     session_id: id,
@@ -58,6 +112,9 @@ impl Daemon {
             }
             ClientAction::GetBranch { branch_id } if *branch_id == self.branch.id => {
                 ServerResult::Branch(self.branch.clone())
+            }
+            ClientAction::ReadBranch { before: None, .. } => {
+                ServerResult::Nodes(self.history.clone())
             }
             ClientAction::ReadBranch { .. } => ServerResult::Nodes(Vec::new()),
             ClientAction::GetActiveRun { .. } => ServerResult::ActiveRun(None),
@@ -151,6 +208,15 @@ impl Daemon {
     }
 }
 
+fn receipt(request: &CommandRequest, session: Session) -> ServerResult {
+    ServerResult::Command(Box::new(CommandOutcome {
+        command_id: request.id,
+        first_event: 1,
+        last_event: 1,
+        result: CommandResult::Session(session),
+    }))
+}
+
 fn chat_models(session_id: SessionId) -> ChatModelState {
     ChatModelState {
         session_id,
@@ -236,11 +302,7 @@ fn a_prompt_with_continue_or_session_is_sent_to_the_chat_once_it_is_open() {
             archived: false,
             binding: None,
         };
-        let daemon = Arc::new(Daemon {
-            session,
-            branch,
-            seen: Mutex::default(),
-        });
+        let daemon = Arc::new(Daemon::new(session, branch));
         let stop = Arc::new(AtomicBool::new(false));
         let listener = UnixListener::bind(state.path().join("daemon.sock")).unwrap();
         listen(listener, daemon.clone(), stop.clone());
@@ -309,4 +371,237 @@ fn a_prompt_with_continue_or_session_is_sent_to_the_chat_once_it_is_open() {
         assert!(bind < tools && tools < start, "{seen:?}");
         drop(terminal);
     }
+}
+
+/// `quip --fork PREFIX --name copy` finds the chat by the start of its ID,
+/// copies it into the current directory with a snapshot of the client's
+/// environment, names the copy and shows its history with the new name in
+/// the footer.
+#[test]
+fn a_fork_opens_the_copy_with_its_history_and_new_name() {
+    use rustix::fs::{OFlags, fcntl_setfl};
+    let state = tempfile::Builder::new()
+        .prefix("quip-lp-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    std::fs::set_permissions(state.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let project = tempfile::Builder::new()
+        .prefix("quip-lp-project-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let cwd = project.path().canonicalize().unwrap();
+    let chat = |id: SessionId, cwd: &str, branch: BranchId| Session {
+        id,
+        root_id: id,
+        parent_id: None,
+        copied_from: None,
+        cwd: cwd.into(),
+        name: "earlier work".into(),
+        environment: None,
+        active_branch: branch,
+        metadata_revision: 1,
+        created_at: 1,
+        updated_at: 1,
+        archived: false,
+        binding: None,
+    };
+    let (source_id, copy_id) = (SessionId::new(), SessionId::new());
+    let source_branch = Branch {
+        id: BranchId::new(),
+        session_id: source_id,
+        head: Some(NodeId::new()),
+        context_revision: 3,
+    };
+    let node = ConversationNode {
+        id: NodeId::new(),
+        session_id: copy_id,
+        branch_id: BranchId::new(),
+        parent: None,
+        payload: NodePayload::Message(Message::text(Role::User, "Plan the refactor")),
+        created_at: 1,
+    };
+    let branch = Branch {
+        id: node.branch_id,
+        session_id: copy_id,
+        head: Some(node.id),
+        context_revision: 1,
+    };
+    let source = chat(source_id, "/elsewhere", source_branch.id);
+    let copy = chat(copy_id, cwd.to_str().unwrap(), branch.id);
+    let daemon = Arc::new(Daemon {
+        history: vec![node],
+        source: Some((source, source_branch)),
+        ..Daemon::new(copy, branch)
+    });
+    let stop = Arc::new(AtomicBool::new(false));
+    let listener = UnixListener::bind(state.path().join("daemon.sock")).unwrap();
+    listen(listener, daemon.clone(), stop.clone());
+
+    let (controller, terminal) = terminal();
+    rustix::termios::tcsetwinsize(
+        &terminal,
+        rustix::termios::Winsize {
+            ws_row: 24,
+            ws_col: 80,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        },
+    )
+    .unwrap();
+    let prefix = source_id.to_string()[..8].to_owned();
+    let mut command = Process::new(env!("CARGO_BIN_EXE_quip"));
+    command
+        .env_remove("HOME")
+        .env("NO_COLOR", "1")
+        .current_dir(&cwd)
+        .arg("--state-dir")
+        .arg(state.path())
+        .arg("--config-dir")
+        .arg(state.path().join("config"))
+        .args(["--fork", &prefix, "--name", "copy"])
+        .stdin(Stdio::from(terminal.try_clone().unwrap()))
+        .stdout(Stdio::from(terminal.try_clone().unwrap()))
+        .stderr(Stdio::null());
+    let mut child = ChildGuard(command.spawn().unwrap());
+    drop(command);
+    fcntl_setfl(&controller, OFlags::RDWR | OFlags::NONBLOCK).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut buffer = [0; 4096];
+    let mut drawn = Vec::new();
+    loop {
+        let text = screen(&drawn).join("\n");
+        if text.contains("Plan the refactor") && text.contains("\u{2022} copy") {
+            break;
+        }
+        if let Some(status) = child.0.try_wait().unwrap() {
+            panic!("the client exited before showing the copy: {status}: {text}");
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the copy was not shown: {text}\n{:?}",
+            daemon.seen.lock().unwrap()
+        );
+        match rustix::io::read(&controller, &mut buffer) {
+            Ok(count) if count > 0 => drawn.extend_from_slice(&buffer[..count]),
+            _ => std::thread::sleep(Duration::from_millis(10)),
+        }
+    }
+    drop(child);
+    stop.store(true, Ordering::Relaxed);
+    let seen = daemon.seen.lock().unwrap();
+    let cwd = cwd.to_str().unwrap();
+    assert!(
+        seen.iter().any(|action| matches!(
+            action,
+            ClientAction::ResolveSession { reference, cwd: from }
+                if *reference == prefix && from == cwd
+        )),
+        "{seen:?}"
+    );
+    let commands: Vec<&Command> = seen
+        .iter()
+        .filter_map(|action| match action {
+            ClientAction::Execute(request) => Some(&request.command),
+            _ => None,
+        })
+        .collect();
+    let [
+        Command::ForkSession {
+            source_session_id,
+            expected_context_revision,
+            target,
+            cwd: Some(fork_cwd),
+            environment: Some(environment),
+            ..
+        },
+        Command::RenameSession {
+            session_id, name, ..
+        },
+    ] = commands[..]
+    else {
+        panic!("expected a fork, then a rename: {commands:?}");
+    };
+    assert_eq!(*source_session_id, source_id);
+    assert_eq!(*expected_context_revision, 3);
+    assert_eq!(*target, SessionForkTarget::ActiveLeaf);
+    assert_eq!(fork_cwd, cwd);
+    assert_eq!((*session_id, name.as_str()), (copy_id, "copy"));
+    // The copy keeps the snapshot it is bound to.
+    assert!(
+        state
+            .path()
+            .join("environments")
+            .read_dir()
+            .unwrap()
+            .any(|entry| entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .contains(&environment.to_string()))
+    );
+    assert!(seen.iter().any(|action| matches!(
+        action,
+        ClientAction::BindSession { session_id } if *session_id == copy_id
+    )));
+    drop(terminal);
+}
+
+/// The text an 80 by 24 terminal shows after `output`: only cursor
+/// positioning, screen clearing and printed characters count, which is all
+/// the client's frames use to place text.
+fn screen(output: &[u8]) -> Vec<String> {
+    const ROWS: usize = 24;
+    const COLUMNS: usize = 80;
+    let text = String::from_utf8_lossy(output);
+    let mut grid = vec![vec![' '; COLUMNS]; ROWS];
+    let (mut row, mut column) = (0, 0);
+    let mut characters = text.chars();
+    while let Some(character) = characters.next() {
+        match character {
+            '\u{1b}' => match characters.next() {
+                Some('[') => {
+                    let mut parameters = String::new();
+                    let end = loop {
+                        match characters.next() {
+                            Some(end @ '\u{40}'..='\u{7e}') => break end,
+                            Some(parameter) => parameters.push(parameter),
+                            None => break '\0',
+                        }
+                    };
+                    match end {
+                        'H' => {
+                            let mut at = parameters
+                                .split(';')
+                                .map(|value| value.parse::<usize>().unwrap_or(1).max(1) - 1);
+                            row = at.next().unwrap_or(0);
+                            column = at.next().unwrap_or(0);
+                        }
+                        'J' if parameters == "2" => grid = vec![vec![' '; COLUMNS]; ROWS],
+                        _ => {}
+                    }
+                }
+                // An operating system command ends with BEL or ST.
+                Some(']') => {
+                    for character in characters.by_ref() {
+                        if character == '\u{7}' || character == '\u{1b}' {
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            },
+            '\r' => column = 0,
+            '\n' => row += 1,
+            character if character.is_control() => {}
+            character => {
+                if row < ROWS && column < COLUMNS {
+                    grid[row][column] = character;
+                }
+                column += 1;
+            }
+        }
+    }
+    grid.into_iter()
+        .map(|row| row.into_iter().collect::<String>().trim_end().to_owned())
+        .collect()
 }

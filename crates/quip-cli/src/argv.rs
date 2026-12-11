@@ -853,7 +853,7 @@ mod tests {
             &["--state-dir", ""],
             &["--state-dir="],
             &["resume", "a", "b"],
-            &["--session", "not-an-id"],
+            &["resume", "not-an-id"],
             &["--help"],
         ] {
             assert!(lenient(argv).is_none(), "{argv:?}");

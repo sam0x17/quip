@@ -175,6 +175,7 @@ fn an_unknown_option_or_a_missing_value_exits_1_in_the_reference_words() {
             &["--session"],
             "Error: Unknown option: --session\n".to_owned(),
         ),
+        (&["--fork"], "Error: Unknown option: --fork\n".to_owned()),
         (
             &["-p", "hi", "-t"],
             "Error: Unknown option: -t\n".to_owned(),
@@ -297,6 +298,10 @@ fn other_commands_and_conflicts_keep_the_parsers_error() {
             "'--ephemeral' cannot be used with '--continue'",
         ),
         (&["resume", "not-an-id"], "invalid value 'not-an-id'"),
+        (
+            &["--export", "a.jsonl", "--fork", "b"],
+            "cannot be used with '--fork <PATH|ID>'",
+        ),
         // More options the parser refuses than the CLI looks for.
         (&["-x"; 65][..], "unexpected argument '-x'"),
     ] {
@@ -329,6 +334,8 @@ fn the_help_and_the_version_print_without_a_refused_option() {
         "-r, --resume",
         "-c, --continue",
         "[alias: --no-session]",
+        "--session <PATH|ID>\n          Open a session by file path or full/partial ID\n",
+        "--fork <PATH|ID>\n          Fork a session by file path or full/partial ID into the current directory\n",
     ] {
         assert!(help.contains(line), "{line}: {help}");
     }
@@ -354,4 +361,69 @@ fn another_subcommand_refuses_the_chat_flags_and_aliases() {
     ] {
         fixture.refused(arguments, stderr);
     }
+}
+
+/// `--fork` refuses every other way to choose the chat, in any spelling and
+/// also when the parser refuses those together, and an empty `--fork` or
+/// `--session`, in the reference CLI's words and before the daemon is asked.
+/// The version still prints first.
+#[test]
+fn a_fork_refuses_other_choices_and_empty_values_before_the_daemon() {
+    let fixture = Fixture::new();
+    for (arguments, stderr) in [
+        (
+            &["--fork", "a", "--session", "b"][..],
+            "Error: --fork cannot be combined with --session\n",
+        ),
+        (
+            &["-p", "--fork", "a", "-c", "hi"],
+            "Error: --fork cannot be combined with --continue\n",
+        ),
+        (
+            &["--fork", "a", "--session", "b", "--resume"],
+            "Error: --fork cannot be combined with --session, --resume\n",
+        ),
+        (
+            &["--no-session", "--fork", "a"],
+            "Error: --fork cannot be combined with --no-session\n",
+        ),
+        (
+            &["resume", "--fork", "a"],
+            "Error: --fork cannot be combined with --resume\n",
+        ),
+        (
+            &["--fork", "a", "continue", "-n", "x"],
+            "Error: --fork cannot be combined with --continue\n",
+        ),
+        (
+            &["--fork", "a", "--session", "b", "--help"],
+            "Error: --fork cannot be combined with --session\n",
+        ),
+        (
+            &["--fork", "a", "-r", "--foo"],
+            "Error: --fork cannot be combined with --resume\n",
+        ),
+        (
+            &["--fork", "a", "-n", "", "--session", "b"],
+            "Error: --name requires a non-empty value\n",
+        ),
+        (&["--fork", ""], "Error: --fork requires a session ID\n"),
+        (
+            &["-p", "--session", "", "hi"],
+            "Error: --session requires a session ID\n",
+        ),
+        (
+            &["--fork", "a", "status"],
+            "quip: chat flags apply to chat commands only\n",
+        ),
+        (
+            &["--session", "a", "status"],
+            "quip: choose a chat alias or a subcommand, not both\n",
+        ),
+    ] {
+        fixture.refused(arguments, stderr);
+    }
+    let output = fixture.run(&["--fork", "a", "--session", "b", "--version"]);
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
 }
