@@ -56,6 +56,9 @@ image = { version = "=0.25.10", default-features = false, features = ["png", "jp
 quip-external-config = { workspace = true, features = ["credentials"] }
 quip-secrets.workspace = true
 quip-codex-pipe.workspace = true
+# The claude-session transport writes each step's session file with the
+# Claude session writer (CT §4.2).
+quip-external-session.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 # `process`: calibration runs a private `codex app-server` (CP §12.2).
@@ -73,6 +76,11 @@ uuid = { workspace = true, features = ["v4"] }
 # The fake daemon's server side; the same versions the pipe client uses.
 tokio-tungstenite = { version = "=0.30.0", default-features = false, features = ["handshake"], optional = true }
 futures-util = { version = "0.3.34", default-features = false, features = ["sink", "std"], optional = true }
+
+# A claude-session step's start time, for the start-up sweep, and its
+# resident size (CT §13, §14.2).
+[target.'cfg(target_os = "macos")'.dependencies]
+libproc = "0.15.0"
 
 [features]
 # Builds `quip-fake-codex-appserver` and the codex-pipe tests that drive it.

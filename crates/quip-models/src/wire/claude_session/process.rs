@@ -1,0 +1,808 @@
+//! One step's `claude -p` (CT §5, §8.2, §8.3, §14.1).
+//!
+//! [`ClaudeSessionHost::launch`] writes the step's files, builds the command
+//! line and environment, and starts `claude` in a new process group, with
+//! its working directory the neutral cwd and its stdin, stdout and stderr
+//! Quip's pipes. The group's id and the leader's start time go to the step's
+//! `pid` file for the start-up sweep.
+//!
+//! - **Reading.** [`StepProcess::next_line`] reads one stdout line at a time
+//!   under the startup and idle watchdogs and the size caps. A watchdog or a
+//!   cap kills the group.
+//! - **Cancel.** Dropping a [`StepProcess`] that hasn't finished kills its
+//!   group with `SIGKILL`, removes the step directory, and reaps the child in
+//!   the background, removing the directory again once it is gone. No
+//!   `interrupt` control request is sent.
+//! - **Finishing.** [`StepProcess::finish`] closes stdin and waits for the
+//!   leader to exit, killing the group if it overstays
+//!   [`Limits::exit_grace`]. The group is killed again before the leader is
+//!   reaped, so no child of `claude` outlives the step, and its id can't
+//!   have been reused meanwhile.
+//! - **Daemon death.** The workspace forbids `unsafe`, so there is no
+//!   `PR_SET_PDEATHSIG`. When Quip's daemon dies, `claude`'s stdin closes;
+//!   Claude Code then finishes the request it is making, if any, and exits
+//!   (CT §8.3). The start-up sweep kills what is still running.
+//! - **Memory.** The kernel's high-water mark of the leader's memory is
+//!   sampled while it runs, and the peak is reported ([`StepExit::peak_rss`],
+//!   CT §13).
+
+use super::{
+    command::{Audit, Controls, Overlay, Profile, StepArgs, args, control_variables, environment},
+    step::{ClaudeSessionHost, StepDir},
+};
+use quip_external_config::{EnvView, claude::transport::SettingSources, scrub::Scrubber};
+use quip_external_session::claude::write::RenderedSession;
+use rustix::process::{Pid, Signal, WaitId, WaitIdOptions, kill_process_group, waitid};
+use serde::{Deserialize, Serialize};
+use std::{
+    ffi::OsString,
+    io,
+    path::{Path, PathBuf},
+    process::{ExitStatus, Stdio},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    process::{Child, ChildStdin, ChildStdout},
+    task::JoinHandle,
+    time::Instant,
+};
+
+/// No stdout line within this long of the start kills the step (CT §8.2).
+pub const STARTUP_LIMIT: Duration = Duration::from_secs(20);
+/// No stdout line for this long kills the step (CT §8.2, EP §5.1).
+pub const IDLE_LIMIT: Duration = Duration::from_secs(120);
+/// How long `claude` may take to exit once its stdin is closed.
+pub const EXIT_GRACE: Duration = Duration::from_secs(3);
+/// The longest stdout line (CT §8.2).
+pub const MAX_LINE: usize = 32 * 1024 * 1024;
+/// The most stdout one step may print (CT §8.2).
+pub const MAX_OUTPUT: usize = 64 * 1024 * 1024;
+/// Standard error kept after scrubbing (CT §8.2, EP §10.4).
+pub const MAX_STDERR: usize = 512;
+/// Standard error read before the scrub, so a secret that straddles the
+/// cut to [`MAX_STDERR`] is still recognised whole.
+const STDERR_WINDOW: usize = 4096;
+/// How often the leader's peak memory is sampled.
+pub const RSS_INTERVAL: Duration = Duration::from_millis(50);
+/// How often [`StepProcess::finish`] looks for the leader's exit.
+const EXIT_POLL: Duration = Duration::from_millis(5);
+/// How long a killed leader is waited for before it is left to tokio.
+const KILLED_WAIT: Duration = Duration::from_secs(5);
+/// How long the end of standard error is waited for once the group is gone.
+const STDERR_WAIT: Duration = Duration::from_millis(500);
+
+/// The `pid` file's format version.
+const PID_VERSION: u32 = 1;
+
+/// One step's watchdogs and caps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Limits {
+    pub startup: Duration,
+    pub idle: Duration,
+    pub exit_grace: Duration,
+    pub max_line: usize,
+    pub max_output: usize,
+    pub rss_interval: Duration,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            startup: STARTUP_LIMIT,
+            idle: IDLE_LIMIT,
+            exit_grace: EXIT_GRACE,
+            max_line: MAX_LINE,
+            max_output: MAX_OUTPUT,
+            rss_interval: RSS_INTERVAL,
+        }
+    }
+}
+
+/// Why Quip killed a step's process group.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KillReason {
+    /// The step was dropped before it finished: Esc, a revoked route.
+    Cancelled,
+    /// No stdout line within [`Limits::startup`].
+    StartupTimeout,
+    /// No stdout line for [`Limits::idle`].
+    IdleTimeout,
+    /// A stdout line longer than [`Limits::max_line`].
+    LineTooLong,
+    /// More stdout than [`Limits::max_output`].
+    OutputTooLarge,
+    /// It didn't exit within [`Limits::exit_grace`] of its stdin closing.
+    ExitTimeout,
+    /// The caller stopped it for a reason of its own ([`StepProcess::kill`]).
+    Stopped,
+}
+
+/// Why a step couldn't start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum LaunchError {
+    /// The session has fewer than two entries, so no line comes before the
+    /// final user line for `--resume-session-at`.
+    #[error("the session has no line before its final message to resume at")]
+    NoResumePoint,
+    /// The step directory or one of its files couldn't be written.
+    #[error("the step directory could not be prepared ({0})")]
+    StepDir(io::ErrorKind),
+    /// `claude` couldn't be started.
+    #[error("claude could not be started ({0})")]
+    Start(io::ErrorKind),
+}
+
+/// Why a stdout line couldn't be read. Every variant but [`Self::Io`]
+/// killed the group.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum StepError {
+    #[error("claude printed nothing within {} s of starting", .0.as_secs_f64())]
+    StartupTimeout(Duration),
+    #[error("claude printed nothing for {} s", .0.as_secs_f64())]
+    IdleTimeout(Duration),
+    #[error("claude printed a line longer than {0} bytes")]
+    LineTooLong(usize),
+    #[error("claude printed more than {0} bytes")]
+    OutputTooLarge(usize),
+    #[error("reading from claude failed ({0})")]
+    Io(io::ErrorKind),
+}
+
+/// Everything one step runs: the program, its arguments, its whole
+/// environment and its working directory.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StepCommand {
+    /// `claude`'s realpath.
+    pub program: PathBuf,
+    pub args: Vec<OsString>,
+    /// The child's whole environment: nothing else is inherited.
+    pub env: Vec<(OsString, OsString)>,
+    pub cwd: PathBuf,
+}
+
+/// The inputs of one step.
+#[derive(Clone, Debug)]
+pub struct Launch<'a> {
+    /// `claude`'s realpath ([`find_claude`]).
+    pub program: &'a Path,
+    /// The rendered session; its last entry is the final user message.
+    pub session: &'a RenderedSession,
+    pub system_prompt: &'a str,
+    /// The exact wire model id.
+    pub model: &'a str,
+    pub controls: &'a Controls,
+    pub profile: Profile,
+    pub setting_sources: SettingSources,
+    pub audit: Audit,
+    /// The user's effective `cleanupPeriodDays`.
+    pub cleanup_period_days: Option<u64>,
+    /// The plugins user settings enable, turned off in the overlay when the
+    /// step loads user settings.
+    pub enabled_plugins: &'a [String],
+    /// The chat's environment snapshot.
+    pub snapshot: &'a EnvView,
+}
+
+/// `claude`'s realpath on the snapshot's `PATH`.
+pub fn find_claude(snapshot: &EnvView) -> Option<PathBuf> {
+    let found = quip_external_config::spawn::find_program("claude", snapshot)?;
+    std::fs::canonicalize(found).ok()
+}
+
+impl ClaudeSessionHost {
+    /// Writes a new step directory for `launch` and starts its `claude`.
+    pub async fn launch(
+        &self,
+        launch: Launch<'_>,
+        limits: Limits,
+    ) -> Result<StepProcess, LaunchError> {
+        let (step, command) = self.prepare(&launch)?;
+        StepProcess::spawn(command, step, limits).await
+    }
+
+    /// Writes a new step directory for `launch` and builds its command,
+    /// without starting anything.
+    pub fn prepare(&self, launch: &Launch<'_>) -> Result<(StepDir, StepCommand), LaunchError> {
+        let uuids = &launch.session.entry_uuids;
+        let resume_at = *uuids
+            .len()
+            .checked_sub(2)
+            .and_then(|index| uuids.get(index))
+            .ok_or(LaunchError::NoResumePoint)?;
+        let failed = |error: io::Error| LaunchError::StepDir(error.kind());
+        let step = self.step().map_err(failed)?;
+        let session_file = step.write_session(launch.session).map_err(failed)?;
+        let system_file = step.write_system(launch.system_prompt).map_err(failed)?;
+        let control = control_variables(launch.controls, &step.cc_tmp());
+        let overlay = Overlay {
+            cleanup_period_days: launch.cleanup_period_days,
+            disabled_plugins: match launch.setting_sources {
+                SettingSources::None => Vec::new(),
+                SettingSources::User => launch.enabled_plugins.to_vec(),
+            },
+            env: control.clone(),
+        };
+        let overlay_file = step.write_overlay(&overlay.to_bytes()).map_err(failed)?;
+        let debug_file = step.debug_file();
+        let args = args(&StepArgs {
+            session_file: &session_file,
+            resume_at,
+            overlay_file: &overlay_file,
+            system_file: &system_file,
+            debug_file: &debug_file,
+            model: launch.model,
+            setting_sources: launch.setting_sources,
+            audit: launch.audit,
+        });
+        let command = StepCommand {
+            program: launch.program.to_owned(),
+            args,
+            env: environment(launch.snapshot, &launch.profile, &control),
+            cwd: self.neutral_cwd().to_owned(),
+        };
+        Ok((step, command))
+    }
+}
+
+/// What a step's `pid` file holds: enough for the sweep to find the group
+/// and to tell its leader from a process that reused the id.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct PidRecord {
+    #[serde(default)]
+    pub version: u32,
+    pub pid: u32,
+    /// The process group, the leader's own id.
+    pub pgid: u32,
+    /// [`start_identity`], or `None` where it can't be read, in which case
+    /// the sweep never signals the group.
+    pub start: Option<String>,
+}
+
+/// A running step.
+#[derive(Debug)]
+pub struct StepProcess {
+    /// `None` once reaped by [`Self::finish`].
+    child: Option<Child>,
+    pid: u32,
+    group: Pid,
+    stdin: Option<ChildStdin>,
+    stdout: Option<BufReader<ChildStdout>>,
+    stderr: Option<JoinHandle<(Vec<u8>, bool)>>,
+    sampler: JoinHandle<()>,
+    peak_rss: Arc<AtomicU64>,
+    limits: Limits,
+    idle: Duration,
+    lines: usize,
+    output: usize,
+    killed: Option<KillReason>,
+    /// `None` once handed to [`StepExit`] or the background reaper.
+    step: Option<StepDir>,
+}
+
+/// How a step's process ended.
+#[derive(Debug)]
+pub struct StepExit {
+    /// The leader's exit status; `None` only if waiting for it failed.
+    pub status: Option<ExitStatus>,
+    /// Why Quip killed the group, if it did.
+    pub killed: Option<KillReason>,
+    /// The leader's peak memory while it ran, in bytes, from the kernel's
+    /// high-water mark: the resident size on Linux, the physical footprint
+    /// on macOS (or the resident size, if larger). Sampled every
+    /// [`Limits::rss_interval`] and when [`StepProcess::finish`] starts; a
+    /// leader that grows after that is undercounted. `None` when no sample
+    /// was taken.
+    pub peak_rss: Option<u64>,
+    pub pid: u32,
+    /// The step directory, which goes when this is dropped. Claude Code's
+    /// records in the session file are read from it first.
+    pub step: StepDir,
+    stderr: Vec<u8>,
+    stderr_cut: bool,
+}
+
+impl StepExit {
+    /// The start of standard error, scrubbed with `scrubber` and cut to
+    /// [`MAX_STDERR`] bytes. Never logged unscrubbed.
+    pub fn stderr(&self, scrubber: &Scrubber<'_>) -> String {
+        let text = String::from_utf8_lossy(&self.stderr);
+        let text = if self.stderr_cut {
+            scrubber.scrub_cut(&text)
+        } else {
+            scrubber.scrub(&text)
+        };
+        let mut end = text.len().min(MAX_STDERR);
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text[..end].to_owned()
+    }
+}
+
+impl StepProcess {
+    /// Starts `command` in a new process group, owning `step`.
+    pub async fn spawn(
+        command: StepCommand,
+        step: StepDir,
+        limits: Limits,
+    ) -> Result<Self, LaunchError> {
+        let mut child = tokio::process::Command::new(&command.program)
+            .args(&command.args)
+            .env_clear()
+            .envs(command.env.iter().map(|(name, value)| (name, value)))
+            .current_dir(&command.cwd)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .process_group(0)
+            .kill_on_drop(false)
+            .spawn()
+            .map_err(|error| LaunchError::Start(error.kind()))?;
+        let pid = child.id().unwrap_or_default();
+        let Some(group) = i32::try_from(pid).ok().and_then(Pid::from_raw) else {
+            let _ = child.start_kill();
+            return Err(LaunchError::Start(io::ErrorKind::Other));
+        };
+        let peak_rss = Arc::new(AtomicU64::new(0));
+        let sampler = tokio::spawn(sample_rss(pid, limits.rss_interval, Arc::clone(&peak_rss)));
+        let record = PidRecord {
+            version: PID_VERSION,
+            pid,
+            pgid: pid,
+            start: start_identity(pid),
+        };
+        let stdin = child.stdin.take();
+        let stdout = child.stdout.take().map(BufReader::new);
+        let stderr = child
+            .stderr
+            .take()
+            .map(|stderr| tokio::spawn(read_window(stderr)));
+        let process = Self {
+            child: Some(child),
+            pid,
+            group,
+            stdin,
+            stdout,
+            stderr,
+            sampler,
+            peak_rss,
+            limits,
+            idle: limits.idle,
+            lines: 0,
+            output: 0,
+            killed: None,
+            step: Some(step),
+        };
+        let written = serde_json::to_vec(&record)
+            .map_err(io::Error::other)
+            .and_then(|bytes| process.step_dir().write_pid(&bytes));
+        if let Err(error) = written {
+            // Dropping the process kills the group and removes the step.
+            return Err(LaunchError::StepDir(error.kind()));
+        }
+        if process.stdin.is_none() || process.stdout.is_none() {
+            return Err(LaunchError::Start(io::ErrorKind::BrokenPipe));
+        }
+        Ok(process)
+    }
+
+    fn sample_rss(&self) {
+        if let Some(bytes) = resident_bytes(self.pid) {
+            self.peak_rss.fetch_max(bytes, Ordering::Relaxed);
+        }
+    }
+
+    fn step_dir(&self) -> &StepDir {
+        self.step
+            .as_ref()
+            .expect("a running step owns its directory")
+    }
+
+    /// The step's directory.
+    pub fn step(&self) -> &Path {
+        self.step_dir().path()
+    }
+
+    /// The leader's id, which is also its group's.
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    /// Why Quip killed the group, if it did.
+    pub fn killed(&self) -> Option<KillReason> {
+        self.killed
+    }
+
+    /// Changes the idle watchdog for the lines still to come, such as the
+    /// grace after `message_stop` (CT §8.2).
+    pub fn set_idle(&mut self, idle: Duration) {
+        self.idle = idle;
+    }
+
+    /// Writes one stdin line; `line` must not hold a newline.
+    pub async fn send(&mut self, line: &[u8]) -> io::Result<()> {
+        let stdin = self
+            .stdin
+            .as_mut()
+            .ok_or_else(|| io::Error::from(io::ErrorKind::BrokenPipe))?;
+        stdin.write_all(line).await?;
+        stdin.write_all(b"\n").await?;
+        stdin.flush().await
+    }
+
+    /// Closes stdin. Claude Code exits once it has finished what it is
+    /// doing.
+    pub fn close_stdin(&mut self) {
+        self.stdin = None;
+    }
+
+    /// Kills the group with `SIGKILL`, keeping the first reason. Does
+    /// nothing once the leader is reaped.
+    pub fn kill(&mut self, reason: KillReason) {
+        if self.child.is_none() {
+            return;
+        }
+        let _ = kill_process_group(self.group, Signal::KILL);
+        self.killed.get_or_insert(reason);
+    }
+
+    /// The next stdout line, without its newline, or `None` at the end of
+    /// stdout. The first line must come within [`Limits::startup`], each
+    /// later one within the idle limit; a missed watchdog, a line over
+    /// [`Limits::max_line`] or output over [`Limits::max_output`] kills the
+    /// group.
+    pub async fn next_line(&mut self) -> Result<Option<Vec<u8>>, StepError> {
+        let Some(stdout) = self.stdout.as_mut() else {
+            return Ok(None);
+        };
+        let (limit, timed_out, reason) = if self.lines == 0 {
+            (
+                self.limits.startup,
+                StepError::StartupTimeout(self.limits.startup),
+                KillReason::StartupTimeout,
+            )
+        } else {
+            (
+                self.idle,
+                StepError::IdleTimeout(self.idle),
+                KillReason::IdleTimeout,
+            )
+        };
+        let max_line = self.limits.max_line;
+        let read = tokio::time::timeout(limit, read_line(stdout, max_line)).await;
+        let line = match read {
+            Err(_) => {
+                self.kill(reason);
+                return Err(timed_out);
+            }
+            Ok(Err(ReadError::TooLong)) => {
+                self.kill(KillReason::LineTooLong);
+                return Err(StepError::LineTooLong(max_line));
+            }
+            Ok(Err(ReadError::Io(kind))) => return Err(StepError::Io(kind)),
+            Ok(Ok(None)) => return Ok(None),
+            Ok(Ok(Some(line))) => line,
+        };
+        self.lines += 1;
+        self.output = self.output.saturating_add(line.len() + 1);
+        if self.output > self.limits.max_output {
+            self.kill(KillReason::OutputTooLarge);
+            return Err(StepError::OutputTooLarge(self.limits.max_output));
+        }
+        Ok(Some(line))
+    }
+
+    /// Closes stdin and waits for the leader to exit, killing the group if
+    /// it takes longer than [`Limits::exit_grace`]; then kills whatever is
+    /// left of the group and reaps the leader. The step directory comes
+    /// back in the result, for the audit to read before it goes.
+    pub async fn finish(mut self) -> StepExit {
+        // A high-water mark taken now, while the leader is still alive, sees
+        // the whole request, however short it was next to the interval.
+        self.sample_rss();
+        self.close_stdin();
+        // Unread output must not hold the leader up on a full pipe.
+        let drain = self.stdout.take().map(|mut stdout| {
+            tokio::spawn(async move {
+                let mut sink = tokio::io::sink();
+                let _ = tokio::io::copy(&mut stdout, &mut sink).await;
+            })
+        });
+        let deadline = Instant::now() + self.limits.exit_grace;
+        let give_up = deadline + KILLED_WAIT;
+        let leader = loop {
+            let state = leader_state(self.group);
+            let now = Instant::now();
+            if !matches!(state, Leader::Running) || now >= give_up {
+                break state;
+            }
+            if now >= deadline {
+                self.kill(KillReason::ExitTimeout);
+            }
+            tokio::time::sleep(EXIT_POLL).await;
+        };
+        self.sampler.abort();
+        // Once more for whatever came after: macOS still answers for a
+        // zombie, Linux no longer does.
+        self.sample_rss();
+        if matches!(leader, Leader::Exited) {
+            // The leader is a zombie, so the group's id is still this step's:
+            // kill any child `claude` left behind before reaping it.
+            let _ = kill_process_group(self.group, Signal::KILL);
+        }
+        let mut child = self.child.take().expect("finish reaps once");
+        // A leader that outlived even SIGKILL is left to tokio to reap.
+        let status = tokio::time::timeout(KILLED_WAIT, child.wait())
+            .await
+            .ok()
+            .and_then(Result::ok);
+        if let Some(drain) = drain {
+            drain.abort();
+        }
+        let (stderr, stderr_cut) = match self.stderr.take() {
+            Some(task) => tokio::time::timeout(STDERR_WAIT, task)
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or_default(),
+            None => (Vec::new(), false),
+        };
+        let peak = self.peak_rss.load(Ordering::Relaxed);
+        StepExit {
+            status,
+            killed: self.killed,
+            peak_rss: (peak > 0).then_some(peak),
+            pid: self.pid,
+            step: self
+                .step
+                .take()
+                .expect("finish hands the directory over once"),
+            stderr,
+            stderr_cut,
+        }
+    }
+}
+
+impl Drop for StepProcess {
+    /// A cancel: kills the group, removes the step directory, and reaps the
+    /// leader in the background, removing the directory again after it.
+    fn drop(&mut self) {
+        let Some(child) = self.child.take() else {
+            return;
+        };
+        self.sampler.abort();
+        let _ = kill_process_group(self.group, Signal::KILL);
+        self.killed.get_or_insert(KillReason::Cancelled);
+        self.stdin = None;
+        let step = self.step.take();
+        if let Some(step) = &step {
+            // A process killed mid-write can finish that one write, so the
+            // reaper removes the directory again.
+            let _ = step.remove();
+        }
+        if let Some(stderr) = self.stderr.take() {
+            stderr.abort();
+        }
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => {
+                runtime.spawn(async move {
+                    let mut child = child;
+                    let _ = child.wait().await;
+                    drop(step);
+                });
+            }
+            // Without a runtime, tokio reaps the dropped child itself.
+            Err(_) => drop((child, step)),
+        }
+    }
+}
+
+enum ReadError {
+    TooLong,
+    Io(io::ErrorKind),
+}
+
+/// Reads one line, without its newline, refusing one longer than `max`.
+/// A last line without a newline is returned as it is.
+async fn read_line(
+    reader: &mut BufReader<ChildStdout>,
+    max: usize,
+) -> Result<Option<Vec<u8>>, ReadError> {
+    let mut line = Vec::new();
+    loop {
+        let available = reader
+            .fill_buf()
+            .await
+            .map_err(|error| ReadError::Io(error.kind()))?;
+        if available.is_empty() {
+            return Ok((!line.is_empty()).then_some(line));
+        }
+        let (taken, done) = match available.iter().position(|&byte| byte == b'\n') {
+            Some(end) => (end, true),
+            None => (available.len(), false),
+        };
+        if line.len() + taken > max {
+            return Err(ReadError::TooLong);
+        }
+        line.extend_from_slice(&available[..taken]);
+        reader.consume(taken + usize::from(done));
+        if done {
+            return Ok(Some(line));
+        }
+    }
+}
+
+/// Reads all of standard error, keeping the first [`STDERR_WINDOW`] bytes,
+/// and whether more followed.
+async fn read_window(mut stderr: tokio::process::ChildStderr) -> (Vec<u8>, bool) {
+    let mut kept = Vec::new();
+    let mut cut = false;
+    let mut chunk = [0_u8; 4096];
+    loop {
+        match stderr.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(read) => {
+                let room = STDERR_WINDOW.saturating_sub(kept.len());
+                kept.extend_from_slice(&chunk[..read.min(room)]);
+                cut |= read > room;
+            }
+        }
+    }
+    (kept, cut)
+}
+
+/// Whether a step's leader is still running, has exited but isn't reaped,
+/// or is gone.
+enum Leader {
+    Running,
+    Exited,
+    Gone,
+}
+
+/// Looks for the leader's exit without reaping it.
+fn leader_state(leader: Pid) -> Leader {
+    match waitid(
+        WaitId::Pid(leader),
+        WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT,
+    ) {
+        Ok(Some(_)) => Leader::Exited,
+        Ok(None) => Leader::Running,
+        Err(_) => Leader::Gone,
+    }
+}
+
+/// Samples `pid`'s peak memory every `interval`, keeping the largest.
+async fn sample_rss(pid: u32, interval: Duration, peak: Arc<AtomicU64>) {
+    loop {
+        if let Some(bytes) = resident_bytes(pid) {
+            peak.fetch_max(bytes, Ordering::Relaxed);
+        }
+        tokio::time::sleep(interval).await;
+    }
+}
+
+/// `pid`'s peak resident size on Linux: the kernel's high-water mark.
+#[cfg(target_os = "linux")]
+fn resident_bytes(pid: u32) -> Option<u64> {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    let line = status
+        .lines()
+        .find_map(|line| line.strip_prefix("VmHWM:"))?;
+    let kilobytes: u64 = line.trim().strip_suffix("kB")?.trim().parse().ok()?;
+    kilobytes.checked_mul(1024)
+}
+
+/// `pid`'s peak memory on macOS: the kernel's lifetime high-water mark of
+/// its physical footprint, which, unlike its resident size, a late sample
+/// still sees.
+#[cfg(target_os = "macos")]
+fn resident_bytes(pid: u32) -> Option<u64> {
+    use libproc::pid_rusage::{RUsageInfoV4, pidrusage};
+    let usage = pidrusage::<RUsageInfoV4>(i32::try_from(pid).ok()?).ok()?;
+    let peak = usage
+        .ri_lifetime_max_phys_footprint
+        .max(usage.ri_resident_size);
+    (peak > 0).then_some(peak)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn resident_bytes(_pid: u32) -> Option<u64> {
+    None
+}
+
+/// When `pid` started, in a form that a later process with the same id
+/// can't share: the boot and the start time in clock ticks on Linux, the
+/// start time to the microsecond on macOS. `None` for a process that
+/// doesn't exist or can't be read.
+#[cfg(target_os = "linux")]
+pub(crate) fn start_identity(pid: u32) -> Option<String> {
+    use std::io::Read;
+    let mut stat = Vec::new();
+    std::fs::File::open(format!("/proc/{pid}/stat"))
+        .ok()?
+        .take(16 * 1024)
+        .read_to_end(&mut stat)
+        .ok()?;
+    let end = stat.iter().rposition(|&byte| byte == b')')?;
+    let tail = std::str::from_utf8(&stat[end + 1..]).ok()?;
+    // After the command come the state (field 3) and on to the start time
+    // (field 22).
+    let start: u64 = tail.split_whitespace().nth(19)?.parse().ok()?;
+    let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+    let boot = boot.trim();
+    (!boot.is_empty() && boot.len() <= 64).then(|| format!("linux:{boot}:{start}"))
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn start_identity(pid: u32) -> Option<String> {
+    let info =
+        libproc::proc_pid::pidinfo::<libproc::bsd_info::BSDInfo>(i32::try_from(pid).ok()?, 0)
+            .ok()?;
+    (info.pbi_start_tvsec != 0).then(|| {
+        format!(
+            "macos:{}.{:06}",
+            info.pbi_start_tvsec, info.pbi_start_tvusec
+        )
+    })
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn start_identity(_pid: u32) -> Option<String> {
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn this_process_has_a_stable_start_identity() {
+        let own = std::process::id();
+        let first = start_identity(own).expect("readable");
+        assert_eq!(start_identity(own).as_deref(), Some(first.as_str()));
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let pid = child.id();
+        child.wait().unwrap();
+        assert_eq!(start_identity(pid), None, "a reaped process has none");
+    }
+
+    #[test]
+    fn this_process_has_a_resident_size() {
+        assert!(resident_bytes(std::process::id()).unwrap() > 1024 * 1024);
+    }
+
+    #[test]
+    fn standard_error_is_scrubbed_before_the_cut() {
+        let secret = "sk-ant-api03-SENTINELSENTINELSENTINEL";
+        let env = EnvView::from_vars([("ANTHROPIC_API_KEY", secret)]);
+        let scrubber = Scrubber::from_env(&env);
+        let (_dir, step) = scratch_step();
+        let mut text = "x".repeat(MAX_STDERR - 10);
+        text.push(' ');
+        text.push_str(secret);
+        let exit = StepExit {
+            status: None,
+            killed: None,
+            peak_rss: None,
+            pid: 1,
+            step,
+            stderr: text.into_bytes(),
+            stderr_cut: false,
+        };
+        let shown = exit.stderr(&scrubber);
+        assert!(shown.len() <= MAX_STDERR);
+        assert!(!shown.contains("sk-ant-api03-SENT"), "{shown}");
+    }
+
+    fn scratch_step() -> (tempfile::TempDir, StepDir) {
+        let state = tempfile::tempdir().unwrap();
+        let (host, _) = ClaudeSessionHost::open(state.path().join("cs")).unwrap();
+        let step = host.step().unwrap();
+        (state, step)
+    }
+}

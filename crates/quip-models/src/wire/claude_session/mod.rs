@@ -3,21 +3,48 @@
 //! file that holds Quip's projected history, so that Claude Code supplies
 //! its login and its HTTP client and nothing else.
 //!
-//! This part builds what a step runs (milestone T1, first half):
+//! This part runs the process and leaves nothing behind (milestone T1,
+//! first half):
 //!
+//! - **Directories** ([`ClaudeSessionHost`], [`StepDir`]): an owner-only
+//!   step directory per request under `$QUIP_STATE/claude-session/run/`,
+//!   holding the session, Quip's system prompt, the settings overlay, Claude
+//!   Code's `CLAUDE_CODE_TMPDIR` and the child's `pid` record; the shared,
+//!   empty neutral working directory; the isolated profile's config dir;
+//!   and a calibration run's fresh `HOME` and config dir.
 //! - **Command** ([`args`], [`environment`], [`control_variables`],
 //!   [`Overlay`]): the fixed flag set with nothing secret or large on it,
 //!   and the environment of each profile ([`Profile`]) without the
 //!   variables of an enclosing Claude Code session ([`REMOVED_VARIABLES`]).
+//! - **Process** ([`StepProcess`]): `claude` in its own process group,
+//!   stdout read line by line under the startup and idle watchdogs and the
+//!   size caps, the group killed with `SIGKILL` on a cancel, a watchdog or a
+//!   cap, and again before the leader is reaped; its peak memory.
+//! - **Sweep** ([`sweep()`]): at start, the children and step directories of
+//!   a daemon that ended without cleaning up.
 //!
 //! The stream-json and control protocol, the per-event SSE mapping, the
 //! tool-call return and `ModelProvider::ClaudeSession` are the second half
 //! of milestone T1; the projection, calibration and audit are T2.
 
 mod command;
+mod process;
+mod step;
+mod sweep;
 
 pub use command::{
     Audit, CALIBRATION_API_KEY, CALIBRATION_KEPT, Controls, MCP_CONFIG, MCP_SERVER, Overlay,
     Profile, REMOVED_PREFIXES, REMOVED_VARIABLES, StepArgs, args, control_variables, environment,
     is_removed,
 };
+pub use process::{
+    EXIT_GRACE, IDLE_LIMIT, KillReason, Launch, LaunchError, Limits, MAX_LINE, MAX_OUTPUT,
+    MAX_STDERR, RSS_INTERVAL, STARTUP_LIMIT, StepCommand, StepError, StepExit, StepProcess,
+    find_claude,
+};
+pub use step::{
+    CALIBRATION_PREFIX, CC_TMP_DIR, CONFIG_DIR, CWD_DIR, CalibrationDirs, ClaudeSessionHost,
+    DEBUG_FILE, LOCK_SUFFIX, OVERLAY_FILE, PID_FILE, RUN_DIR, SESSION_DIR, STATE_DIR, STEP_PREFIX,
+    SYSTEM_FILE, StepDir,
+};
+pub use sweep::{KEPT_BACKUPS, SweepReport, has_leftovers, sweep};
