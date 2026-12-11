@@ -142,9 +142,7 @@ impl EndpointKey {
     /// homes, or two providers in one home, never share seals, and a pipe
     /// seal never replays on the direct path, nor a direct one on the pipe.
     pub fn codex_pipe(codex_home: &Path, provider_id: &str) -> Self {
-        use std::os::unix::ffi::OsStrExt;
-        let home = std::fs::canonicalize(codex_home).unwrap_or_else(|_| codex_home.to_owned());
-        let home = hex16(&Sha256::digest(home.as_os_str().as_bytes()));
+        let home = codex_home_key(codex_home);
         Self::of(
             Family::OpenAiResponses,
             &format!("codex-pipe://{home}/{provider_id}"),
@@ -163,6 +161,15 @@ impl EndpointKey {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+}
+
+/// The first 16 hex characters of the SHA-256 of `codex_home`'s real path
+/// (the path itself when it can't be resolved): how the codex-pipe
+/// transport tells `CODEX_HOME`s apart in seals and leases (CP §6.3, §14.2).
+pub(crate) fn codex_home_key(codex_home: &Path) -> String {
+    use std::os::unix::ffi::OsStrExt;
+    let home = std::fs::canonicalize(codex_home).unwrap_or_else(|_| codex_home.to_owned());
+    hex16(&Sha256::digest(home.as_os_str().as_bytes()))
 }
 
 /// The first 16 hex characters of a digest.

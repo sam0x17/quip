@@ -1,14 +1,17 @@
-//! The codex-pipe provider (CP §4.2-§4.5): one model step on a fresh
-//! ephemeral thread in the user's Codex app-server daemon.
+//! The codex-pipe provider (CP §4.2-§4.5, §5): one model step in the
+//! user's Codex app-server daemon, on the chat's session thread when it can
+//! be continued, else on a fresh ephemeral thread.
 
 use super::{
     catalog::{CatalogFile, create_private_dir},
+    pipe::{self, Busy, CodexPipe, Live, StepGuard},
     project::{self, MAX_ITEM_BYTES, Projected},
-    stream::{self, CodexPipeStream, PURITY, is_echo_turn},
+    session::{Controls, EchoKey, LiveThread, Plan, Session, TurnState, echo_key, plan, watch},
+    stream::{self, CodexPipeStream, Ending, PURITY, Park, StepSetup, ThreadUse, is_echo_turn},
 };
 use crate::{
     CompletionRequest, ErrorKind, ModelError, Result, StreamLimits, TransientCause,
-    external::http::EndpointKey,
+    external::http::{EndpointKey, IDLE_READ_TIMEOUT},
     vision::ImageTokenProfile,
     wire::{
         responses::{
@@ -19,11 +22,11 @@ use crate::{
     },
 };
 use quip_codex_pipe::{
-    ConnectOptions, Connection, Error as PipeError, ServiceTier, ThreadConfig, ThreadEvent,
-    ThreadEvents, ThreadNotification, ThreadStart, ThreadStarted, daemon_text,
-    socket::TrustedSocket,
+    Connection, Error as PipeError, ServiceTier, ThreadConfig, ThreadEvent, ThreadEvents,
+    ThreadNotification, ThreadStart, ThreadStarted, TurnId, daemon_text,
 };
-use serde_json::Value;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     collections::VecDeque,
     fmt,
@@ -51,89 +54,6 @@ pub const GLOBAL_INSTRUCTIONS: [&str; 2] = ["AGENTS.md", "AGENTS.override.md"];
 /// How long the pre-flight echoes may take after the last inject answer
 /// (CP §8.2).
 pub const ECHO_WAIT: Duration = Duration::from_secs(5);
-
-/// The connection to one `CODEX_HOME`'s daemon, shared by every provider
-/// for that home. It opens on first use and is opened again after it
-/// closes. Quip never starts, stops or reconfigures the daemon.
-pub struct CodexPipe {
-    codex_home: PathBuf,
-    state_dir: PathBuf,
-    /// `None`: `codex_home`'s control socket is verified at each connect.
-    socket: Option<TrustedSocket>,
-    options: ConnectOptions,
-    connection: tokio::sync::Mutex<Option<Arc<Connection>>>,
-}
-
-impl fmt::Debug for CodexPipe {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("CodexPipe")
-            .field("codex_home", &self.codex_home)
-            .finish_non_exhaustive()
-    }
-}
-
-impl CodexPipe {
-    /// The pipe to `codex_home`'s daemon. `state_dir` is Quip's
-    /// `$QUIP_STATE/codex-pipe`, which holds the threads' neutral working
-    /// directory; `client_version` is Quip's version, for `initialize`.
-    pub fn new(
-        codex_home: impl Into<PathBuf>,
-        state_dir: impl Into<PathBuf>,
-        client_version: &str,
-    ) -> Self {
-        Self {
-            codex_home: codex_home.into(),
-            state_dir: state_dir.into(),
-            socket: None,
-            options: ConnectOptions::new(client_version),
-            connection: tokio::sync::Mutex::new(None),
-        }
-    }
-
-    /// The pipe through a socket already verified for `codex_home`, such as
-    /// one a test lays out under a stand-in for `/tmp`.
-    pub fn with_socket(
-        codex_home: impl Into<PathBuf>,
-        state_dir: impl Into<PathBuf>,
-        socket: TrustedSocket,
-        client_version: &str,
-    ) -> Self {
-        Self {
-            socket: Some(socket),
-            ..Self::new(codex_home, state_dir, client_version)
-        }
-    }
-
-    pub fn codex_home(&self) -> &Path {
-        &self.codex_home
-    }
-
-    /// The working directory every pipe thread gets: an empty owner-only
-    /// directory under Quip's state, never the chat's (CP §4.2).
-    pub fn neutral_dir(&self) -> PathBuf {
-        self.state_dir.join("neutral")
-    }
-
-    /// The open connection, or a new one.
-    async fn connection(&self) -> std::result::Result<Arc<Connection>, PipeError> {
-        let mut slot = self.connection.lock().await;
-        if let Some(connection) = slot.as_ref()
-            && connection.closed().is_none()
-        {
-            return Ok(Arc::clone(connection));
-        }
-        *slot = None;
-        let connection = match &self.socket {
-            Some(socket) => {
-                Connection::connect_to(socket, &self.codex_home, self.options.clone()).await?
-            }
-            None => Connection::connect(&self.codex_home, self.options.clone()).await?,
-        };
-        let connection = Arc::new(connection);
-        *slot = Some(Arc::clone(&connection));
-        Ok(connection)
-    }
-}
 
 /// The per-route choices a pipe provider is built with.
 #[derive(Clone, Debug)]
@@ -169,12 +89,21 @@ pub struct CodexPipeSettings {
     pub id: Option<String>,
     /// The chat's rejected seals; `None` keeps none across requests.
     pub seals: Option<Arc<SealMemory>>,
+    /// The chat's key, and branch's, for its session thread (CP §5.1): the
+    /// steps of one key continue one thread while its history only grows.
+    /// `None`, or a pipe with session threads off, runs each step on a
+    /// fresh thread released when the step ends (CP §5.5).
+    pub session: Option<String>,
+    /// The watchdog's budget for a step's first event after `turn/start` or
+    /// the last answer, and between events (CP §8.2): the direct path's
+    /// idle timeout by default.
+    pub stream_idle: Duration,
 }
 
 impl CodexPipeSettings {
     /// Settings for `model` on `provider_id` with the pure catalog `catalog`,
-    /// with no effort, summary or verbosity set, the service tier cleared and
-    /// images on.
+    /// with no effort, summary or verbosity set, the service tier cleared,
+    /// images on and no session key.
     pub fn new(
         model: impl Into<String>,
         provider_id: impl Into<String>,
@@ -195,12 +124,14 @@ impl CodexPipeSettings {
             limits: StreamLimits::default(),
             id: None,
             seals: None,
+            session: None,
+            stream_idle: IDLE_READ_TIMEOUT,
         }
     }
 }
 
 /// Runs model steps through the user's Codex daemon. Clones share the
-/// connection.
+/// connection and the session threads.
 #[derive(Clone)]
 pub struct CodexPipeProvider {
     pipe: Arc<CodexPipe>,
@@ -218,9 +149,18 @@ impl fmt::Debug for CodexPipeProvider {
     }
 }
 
+/// What a step sends besides the items.
+struct Step {
+    projected: Projected,
+    declared: Vec<String>,
+    controls: Controls,
+    live: Live,
+    guard: StepGuard,
+}
+
 impl CodexPipeProvider {
     pub fn new(pipe: Arc<CodexPipe>, settings: CodexPipeSettings) -> Self {
-        let endpoint = EndpointKey::codex_pipe(&pipe.codex_home, &settings.provider_id);
+        let endpoint = EndpointKey::codex_pipe(pipe.codex_home(), &settings.provider_id);
         Self {
             pipe,
             settings,
@@ -256,7 +196,7 @@ impl CodexPipeProvider {
         ImageTokenProfile::OpenAiResponses
     }
 
-    fn plan(&self) -> RequestPlan<'_> {
+    pub(crate) fn plan(&self) -> RequestPlan<'_> {
         let settings = &self.settings;
         RequestPlan {
             model: &settings.model,
@@ -284,15 +224,15 @@ impl CodexPipeProvider {
         project::project(request, &self.plan())
     }
 
-    fn thread_start(&self, projected: Projected, cwd: PathBuf) -> ThreadStart {
+    fn thread_start(&self, projected: &Projected, cwd: PathBuf) -> ThreadStart {
         let settings = &self.settings;
         ThreadStart {
             model: settings.model.clone(),
             model_provider: settings.provider_id.clone(),
             cwd,
-            base_instructions: projected.base_instructions,
+            base_instructions: projected.base_instructions.clone(),
             service_tier: settings.service_tier.clone(),
-            tools: projected.tools,
+            tools: projected.tools.clone(),
             config: ThreadConfig {
                 model_catalog: Some(settings.catalog.path().to_owned()),
                 reasoning_effort: settings.effort.clone(),
@@ -304,14 +244,46 @@ impl CodexPipeProvider {
         }
     }
 
-    /// Runs one step (CP §4.5): `thread/start` with Quip's prompt and tools
-    /// and the overrides, the checks on its answer, the history injected in
-    /// frames of at most 8 MiB, the wait, at most [`ECHO_WAIT`], for the echo
-    /// of the last injected item, then `turn/start` with empty input. The
-    /// returned stream holds the thread; ending or dropping it releases the
-    /// thread. A model the pure catalog doesn't list, an item over 12 MiB,
-    /// or a request over the API's input item cap fails before anything
-    /// reaches the daemon.
+    /// Everything besides the history that the thread was started with or
+    /// that shapes its requests (CP §5.1): a session continues only while
+    /// this is unchanged. The daemon's user agent stands for its version.
+    fn controls(&self, projected: &Projected, connection: &Connection) -> Controls {
+        let settings = &self.settings;
+        let fields = json!({
+            "model": settings.model,
+            "provider": settings.provider_id,
+            "built_in": settings.built_in,
+            "effort": settings.effort,
+            "summary": settings.summary,
+            "verbosity": settings.verbosity,
+            "service_tier": format!("{:?}", settings.service_tier),
+            "images": settings.images,
+            "base_instructions": projected.base_instructions,
+            "tools": projected.tools,
+            "catalog": settings.catalog.path(),
+            "disabled_mcp_servers": settings.disabled_mcp_servers,
+            "codex": connection.info().user_agent,
+        });
+        let digest = Sha256::digest(fields.to_string().as_bytes());
+        Controls(digest.iter().map(|byte| format!("{byte:02x}")).collect())
+    }
+
+    /// Runs one step (CP §4.5, §5). With a session key, the chat's parked
+    /// thread is continued when the history extends what it holds and the
+    /// controls are unchanged: new items are injected and a turn started,
+    /// or the held calls are answered, after injecting any queued messages.
+    /// Otherwise the parked thread is released and the step starts a fresh
+    /// one: `thread/start` with Quip's prompt and tools and the overrides,
+    /// the checks on its answer, a lease, the history injected in frames of
+    /// at most 8 MiB, the wait, at most [`ECHO_WAIT`], for the echo of the
+    /// last injected item, then `turn/start` with empty input. Each request
+    /// to the daemon has [`super::PipeOptions::rpc_watchdog`].
+    ///
+    /// The returned stream holds the thread. Ending it parks a session
+    /// thread for the chat's next step when it can be kept, else releases
+    /// it; dropping it releases it. A model the pure catalog doesn't list,
+    /// an item over 12 MiB, or a request over the API's input item cap
+    /// fails before anything reaches the daemon.
     ///
     /// Dropping this future releases whatever it started: a thread whose
     /// start is answered later, and a turn whose start is.
@@ -344,96 +316,298 @@ impl CodexPipeProvider {
             )
         })?;
 
-        let connection = self.pipe.connection().await.map_err(pipe_error)?;
+        let inner = &self.pipe.inner;
+        let guard = inner.begin_step();
+        let (live, _) = inner.connection().await.map_err(pipe_error)?;
+        let controls = self.controls(&projected, &live.connection);
+        let step = Step {
+            projected,
+            declared,
+            controls,
+            live,
+            guard,
+        };
+        let key = self
+            .settings
+            .session
+            .as_deref()
+            .filter(|_| inner.options.session_threads);
+        // `None` when another step of the chat holds its key: this one runs
+        // on a thread of its own.
+        let checkout = key.and_then(|key| inner.checkout(key));
+        let (busy, used) = match checkout {
+            Some((busy, Some(mut session))) => {
+                match continuation(&mut session, &step, &items) {
+                    Ok(plan) => return self.resume(step, session, plan, items, &sizes, busy).await,
+                    // Dropping the session releases its thread.
+                    Err(reason) => (Some(busy), ThreadUse::Replaced(reason)),
+                }
+            }
+            Some((busy, None)) => (Some(busy), ThreadUse::Fresh),
+            None => (None, ThreadUse::PerStep),
+        };
+        // Over the cap with every live thread busy, the step's thread is
+        // released when it ends (CP §5.5).
+        let busy = busy.filter(|_| inner.make_room());
+        let used = if busy.is_some() {
+            used
+        } else {
+            ThreadUse::PerStep
+        };
+        self.fresh(step, items, &sizes, cwd, busy, used).await
+    }
+
+    /// A step on a fresh thread.
+    async fn fresh(
+        &self,
+        step: Step,
+        items: Vec<Value>,
+        sizes: &[usize],
+        cwd: PathBuf,
+        busy: Option<Busy>,
+        used: ThreadUse,
+    ) -> Result<CodexPipeStream> {
+        let inner = &self.pipe.inner;
+        let live = &step.live;
+        let connection = &live.connection;
+        let rpc = inner.options.rpc_watchdog;
         let (chunk_bytes, cap) = project::limits_for(connection.max_outbound_frame());
-        let chunks = project::chunk(items, &sizes, chunk_bytes, cap)?;
+        let history = busy.is_some().then(|| items.clone());
+        let chunks = project::chunk(items, sizes, chunk_bytes, cap)?;
         let expected = Expected {
             model: &self.settings.model,
             provider: &self.settings.provider_id,
             effort: self.settings.effort.as_deref(),
             service_tier: &self.settings.service_tier,
             cwd: &cwd,
-            codex_home: &self.pipe.codex_home,
+            codex_home: self.pipe.codex_home(),
         };
-        let params = self.thread_start(projected, cwd.clone());
-        let (started, mut route) = connection.thread_start(params).await.map_err(pipe_error)?;
-        // On every failure below, dropping `route` releases the thread.
+        let params = self.thread_start(&step.projected, cwd.clone());
+        let (started, route) = watch(
+            connection,
+            rpc,
+            "thread/start request",
+            connection.thread_start(params),
+        )
+        .await
+        .map_err(pipe_error)?;
+        // On a failure before the lease, dropping `route` releases the
+        // thread; after it, dropping the live thread does.
         if let Err(what) = check_started(&started, &expected) {
             return Err(stream::purity(what));
         }
-        let thread_id = started.thread_id.clone();
-        let injected = chunks.iter().map(Vec::len).sum();
-        let last = chunks.last().and_then(|chunk| chunk.last()).map(echo_key);
-        for chunk in chunks {
-            connection
-                .inject_items(&thread_id, chunk)
-                .await
-                .map_err(pipe_error)?;
-        }
-        let (queued, echoes) = preflight(&mut route, injected, last).await?;
-        let turn_id = connection
-            .turn_start(&thread_id)
-            .await
-            .map_err(pipe_error)?;
+        let lease = inner
+            .leases()
+            .and_then(|leases| leases.write(&live.socket, &started.thread_id, live.epoch))
+            .map_err(|_| {
+                ModelError::new(
+                    ErrorKind::Unsupported,
+                    "Quip couldn't write the Codex pipe's thread lease in its state directory",
+                )
+            })?;
+        let mut thread = pipe::live_thread(inner, live, route, lease);
+        let (queued, echoes) = inject(&mut thread, chunks, rpc).await?;
+        let turn_id = start_turn(&mut thread, rpc).await?;
+        let ending = match (busy, history) {
+            (Some(busy), Some(history)) => Ending::Park(Box::new(Park {
+                busy,
+                provider: self.clone(),
+                controls: step.controls.clone(),
+                epoch: live.epoch,
+                history,
+            })),
+            _ => Ending::Release,
+        };
+        Ok(self.started(
+            step,
+            thread,
+            turn_id,
+            queued,
+            echoes,
+            Vec::new(),
+            ending,
+            used,
+        ))
+    }
+
+    /// A step on the chat's session thread, by `plan`.
+    async fn resume(
+        &self,
+        step: Step,
+        session: Session,
+        plan: Plan,
+        items: Vec<Value>,
+        sizes: &[usize],
+        busy: Busy,
+    ) -> Result<CodexPipeStream> {
+        let rpc = self.pipe.inner.options.rpc_watchdog;
+        let Session {
+            mut thread,
+            mirror,
+            turn,
+            epoch,
+            ..
+        } = session;
+        let held = mirror.len();
+        let (chunk_bytes, cap) = project::limits_for(thread.connection().max_outbound_frame());
+        let (turn_id, queued, echoes, expected) = match (plan, turn) {
+            (Plan::Inject(new), TurnState::Idle) => {
+                let chunks = project::chunk(new, &sizes[held..], chunk_bytes, cap)?;
+                let (queued, echoes) = inject(&mut thread, chunks, rpc).await?;
+                let turn_id = start_turn(&mut thread, rpc).await?;
+                (turn_id, queued, echoes, Vec::new())
+            }
+            (Plan::Answer { steering, answers }, TurnState::Held { turn_id, .. }) => {
+                // Queued on the open turn: Codex records them after the
+                // outputs, when it samples (CP §5.3).
+                let steered = steering.len();
+                let chunks =
+                    project::chunk(steering, &sizes[items.len() - steered..], chunk_bytes, cap)?;
+                let connection = Arc::clone(thread.connection());
+                for chunk in chunks {
+                    watch(
+                        &connection,
+                        rpc,
+                        "thread/inject_items request",
+                        connection.inject_items(thread.thread_id(), chunk),
+                    )
+                    .await
+                    .map_err(pipe_error)?;
+                }
+                for (call, answer) in &answers {
+                    connection
+                        .answer_tool_call(&call.request_id, answer)
+                        .map_err(pipe_error)?;
+                }
+                // Codex's copies of the outputs and the queued messages.
+                (turn_id, VecDeque::new(), 0, items[held..].to_vec())
+            }
+            // `plan` matches the turn's state.
+            _ => return Err(stream::purity("a session thread in an unexpected state")),
+        };
+        let ending = Ending::Park(Box::new(Park {
+            busy,
+            provider: self.clone(),
+            controls: step.controls.clone(),
+            epoch,
+            history: items,
+        }));
+        Ok(self.started(
+            step,
+            thread,
+            turn_id,
+            queued,
+            echoes,
+            expected,
+            ending,
+            ThreadUse::Continued,
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn started(
+        &self,
+        step: Step,
+        thread: LiveThread,
+        turn_id: TurnId,
+        queued: VecDeque<ThreadEvent>,
+        echoes: usize,
+        expected: Vec<Value>,
+        ending: Ending,
+        used: ThreadUse,
+    ) -> CodexPipeStream {
         let mapper = EventMapper::new(
             &self.settings.model,
             self.endpoint.clone(),
             self.settings.limits.clone(),
         );
-        Ok(CodexPipeStream::new(
-            connection,
-            route,
+        CodexPipeStream::new(StepSetup {
+            thread,
             turn_id,
             mapper,
-            self.settings.limits.clone(),
+            limits: self.settings.limits.clone(),
             queued,
             echoes,
-            declared,
-        ))
+            declared: step.declared,
+            expected,
+            idle: self.settings.stream_idle,
+            ending,
+            step: step.guard,
+            used,
+        })
     }
 }
 
-/// What identifies the echo of a history item: its type, role, call id and
-/// text, none of which Codex's normalizations change (CP §6.2: ids are
-/// added, reasoning gains null fields, images are refitted).
-#[derive(Debug, PartialEq, Eq)]
-struct EchoKey {
-    kind: Option<String>,
-    role: Option<String>,
-    call_id: Option<String>,
-    text: String,
+/// How the chat's parked session continues with the history `items`, or
+/// why it can't (CP §5.2): the connection it was started on must still be
+/// the pipe's, the controls unchanged, nothing must have happened on the
+/// thread while it waited, and the history must extend what it holds.
+fn continuation(
+    session: &mut Session,
+    step: &Step,
+    items: &[Value],
+) -> std::result::Result<Plan, &'static str> {
+    if session.epoch != step.live.epoch {
+        return Err("the connection to Codex's daemon was reopened");
+    }
+    if session.controls != step.controls {
+        return Err("the model, prompt, tools or settings changed");
+    }
+    session.thread.drain_parked()?;
+    match plan(&session.mirror, &session.turn, items) {
+        Plan::Fresh(reason) => Err(reason),
+        plan => Ok(plan),
+    }
 }
 
-fn echo_key(item: &Value) -> EchoKey {
-    let field = |name: &str| item.get(name).and_then(Value::as_str).map(str::to_owned);
-    let text = match item.get("content") {
-        Some(Value::String(text)) => text.clone(),
-        Some(Value::Array(parts)) => parts
-            .iter()
-            .filter_map(|part| part.get("text").and_then(Value::as_str))
-            .collect::<Vec<_>>()
-            .join("\n"),
-        _ => String::new(),
-    };
-    EchoKey {
-        kind: field("type"),
-        role: field("role"),
-        call_id: field("call_id"),
-        text,
+/// Injects `chunks` in order and waits for their echoes ([`preflight`]).
+async fn inject(
+    thread: &mut LiveThread,
+    chunks: Vec<Vec<Value>>,
+    rpc: Duration,
+) -> Result<(VecDeque<ThreadEvent>, usize)> {
+    let connection = Arc::clone(thread.connection());
+    let injected = chunks.iter().map(Vec::len).sum();
+    let last = chunks.last().and_then(|chunk| chunk.last()).map(echo_key);
+    for chunk in chunks {
+        watch(
+            &connection,
+            rpc,
+            "thread/inject_items request",
+            connection.inject_items(thread.thread_id(), chunk),
+        )
+        .await
+        .map_err(pipe_error)?;
     }
+    preflight(thread.route(), injected, last).await
+}
+
+/// `turn/start` on `thread`, recorded in its lease.
+async fn start_turn(thread: &mut LiveThread, rpc: Duration) -> Result<TurnId> {
+    let connection = Arc::clone(thread.connection());
+    let turn_id = watch(
+        &connection,
+        rpc,
+        "turn/start request",
+        connection.turn_start(thread.thread_id()),
+    )
+    .await
+    .map_err(pipe_error)?;
+    thread.set_turn(Some(turn_id.clone()));
+    Ok(turn_id)
 }
 
 /// What the thread reports between the last inject answer and
 /// `turn/start` (CP §4.5 step 3, §12.1). Codex echoes the thread's scaffold
 /// and then each injected item, in order, with turn ids starting
-/// [`super::ECHO_TURN_PREFIX`]; the scaffold's size depends on the model, so the step
-/// waits, at most [`ECHO_WAIT`], for an echo of the last injected item
-/// (`last`, by [`echo_key`]) once at least `injected` echoes have arrived.
-/// An MCP server that reports starting for the thread meanwhile would put
-/// its tools in the request, so it fails the step as impure, as does a wait
-/// that runs out (CP §12.4). Returns the other events, for the stream, and
-/// the echo count. Comparing the echoes with what was injected is milestone
-/// C2's audit.
+/// [`super::ECHO_TURN_PREFIX`]; the scaffold's size depends on the model,
+/// so the step waits, at most [`ECHO_WAIT`], for an echo of the last
+/// injected item (`last`, by [`echo_key`]) once at least `injected` echoes
+/// have arrived. An MCP server that reports starting for the thread
+/// meanwhile would put its tools in the request, so it fails the step as
+/// impure, as does a wait that runs out (CP §12.4). Returns the other
+/// events, for the stream, and the echo count. Comparing the echoes with
+/// what was injected is milestone C2's audit.
 ///
 /// A server whose status arrives only after `turn/start` still costs the
 /// request: the stream fails the step as impure once it sees the status.
@@ -818,32 +992,6 @@ mod tests {
             .unwrap()
             .write(directory)
             .unwrap()
-    }
-
-    /// The echo of an injected item matches it whatever ids or null
-    /// reasoning fields Codex added, and a scaffold item never matches a
-    /// history item it merely resembles.
-    #[test]
-    fn echo_keys_ignore_codex_normalizations() {
-        use serde_json::json;
-        let user = json!({"type": "message", "role": "user",
-                          "content": [{"type": "input_text", "text": "hi"},
-                                      {"type": "input_image", "image_url": "data:image/png;base64,AA", "detail": "high"}]});
-        let echo = json!({"type": "message", "id": "msg_x", "role": "user",
-                          "content": [{"type": "input_text", "text": "hi"},
-                                      {"type": "input_image", "image_url": "data:image/png;base64,BB"}]});
-        assert_eq!(echo_key(&user), echo_key(&echo));
-        let agents = json!({"type": "message", "role": "user",
-                            "content": [{"type": "input_text", "text": "# AGENTS.md instructions"}]});
-        assert_ne!(echo_key(&user), echo_key(&agents));
-        let output = json!({"type": "function_call_output", "call_id": "call_1", "output": "ok"});
-        let other = json!({"type": "function_call_output", "call_id": "call_2", "output": "ok",
-                           "id": "fco_x"});
-        assert_ne!(echo_key(&output), echo_key(&other));
-        let reasoning = json!({"type": "reasoning", "summary": []});
-        let normalized = json!({"type": "reasoning", "summary": [], "content": null,
-                                "encrypted_content": null, "id": "rs_x"});
-        assert_eq!(echo_key(&reasoning), echo_key(&normalized));
     }
 
     #[test]

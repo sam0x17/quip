@@ -1773,36 +1773,84 @@ login, logout, resume, fork or compaction, or the daemon's shutdown path.
 No test touches a real `CODEX_HOME` or `/tmp/codex-daemon-<uid>`.
 
 `quip-models`' `wire::codex_pipe` is the transport's model provider
-(`ModelProvider::CodexPipe`), which nothing routes to yet. It runs one model
-step on a fresh ephemeral thread: `thread/start` with Quip's system prompt,
-its tools in the `quip` namespace, the per-thread overrides, the pure catalog
-(required: a model it doesn't list is refused before anything is sent) and an
-empty working directory under `$QUIP_STATE/codex-pipe/neutral`; the checks on
-the answer; the history injected in frames of at most 8 MiB, with items over
-12 MiB refused before anything is sent; a wait of at most 5 s for the echo of
-the last injected item, during which an MCP server starting for the thread
-fails the step; and `turn/start` with empty input. Tool calls return to Quip's
-loop with their `item/tool/call` requests held, never answered, and the end of
-the step releases the thread, which interrupts the held turn. Any sign that
+(`ModelProvider::CodexPipe`), which nothing routes to yet. A `CodexPipe` owns
+one `CODEX_HOME`'s connection, its session threads and its leases; providers
+for that home share it. A fresh thread gets `thread/start` with Quip's system
+prompt, its tools in the `quip` namespace, the per-thread overrides, the pure
+catalog (required: a model it doesn't list is refused before anything is
+sent) and an empty working directory under `$QUIP_STATE/codex-pipe/neutral`;
+the checks on the answer; a lease; the history injected in frames of at most
+8 MiB, with items over 12 MiB refused before anything is sent; a wait of at
+most 5 s for the echo of the last injected item (Codex numbers the echo turns
+`auto-compact-0`, `-1`, … per inject), during which an MCP server starting for
+the thread fails the step; and `turn/start` with empty input. Tool calls
+return to Quip's loop with their `item/tool/call` requests held. Any sign that
 Codex sampled again on the turn after the response completed ends the step at
-once and is recorded (`sampled_again`). Its tests
-(`crates/quip-models/tests/codex_pipe.rs`) drive `quip-fake-codex-appserver`,
-a binary of the crate that only the test-only `fake-codex-appserver` feature
-builds, so they run under `--all-features`. The fake binds its socket as a
-0.175 daemon does, under a temporary stand-in for `/tmp`, and records as
-violations whatever Codex would refuse or the pipe must never send: a method
-outside the allowlist, a `jsonrpc` field, a refreshing `account/read`, a
-missing or changed override (`model_catalog_json` among them), a custom
-provider with its retries on, an impure catalog or one without the thread's
-model, input on `turn/start`. It counts the answers to held calls and the
-calls Codex would execute itself, which it answers itself and then samples
-again, as Codex does, and plays scripted responses (`text`, `reasoning`,
-`tool_calls`, `codex_tool`, `undeclared_tool`, `mixed_undeclared_tool`,
-`follow_up`, `follow_up_retry`, `upstream_unauthorized`, `config_error`,
-`thread_start_drift`, `mcp_startup_status`, `mcp_startup_late`,
-`mcp_startup_after_turn`, `no_echoes`) instead of calling an upstream. The
-error scenarios put fake credentials in Codex's error text, which no Quip
-error may carry. `QUIP_UPDATE_GOLDENS=1` rewrites the `thread/start` golden in
+once and is recorded (`sampled_again`).
+
+With a session key in `CodexPipeSettings::session` (a chat and branch), the
+step's thread is parked when it ends, if it holds exactly what Quip would send
+a fresh one: no request or record Quip didn't expect, and Codex's output
+items equal, as the model sees them (`model_view`), to Quip's replay of the
+response. The chat's next step continues it when the controls digest (model,
+provider, effort, summary, verbosity, tier, images, prompt, tools, catalog,
+disabled MCP servers and the daemon's user agent) and the connection are
+unchanged and the projected history is what the thread holds plus new items:
+new messages are injected and a turn started; outputs for exactly the held
+calls, in order, are sent as the answers, after injecting any user or
+developer messages that follow them, which Codex queues on the open turn and
+records after the outputs (D5). Anything else releases the thread and starts
+a fresh one (`ThreadUse::Replaced` says why). Without a key, with
+`PipeOptions::session_threads` off, or when every one of the
+`max_live_threads` (4) is busy, the step's thread is released when it ends.
+Over the cap, the least recently used idle session goes first, then the oldest
+held one; a parked session unused for `idle_ttl` (10 min) is released, and
+once nothing lives the connection closes after `connection_idle` (60 s), by a
+background task holding only a weak reference to the pipe. Releasing a thread
+interrupts its open turn, waits at most `cancel_wait` (2 s) for the turn to
+end, then unsubscribes and deletes the lease; a turn that didn't end, or a
+connection that failed, keeps the lease. A cancel or a dropped stream releases
+the thread. Every daemon request has `rpc_watchdog` (10 s), after which the
+connection is closed at once, and the stream fails a step whose events stop
+for `stream_idle` (the direct path's 300 s). Leases are owner-only JSON files
+in `$QUIP_STATE/codex-pipe/leases/` (mode 0700) naming the home's key, the
+socket, the thread, its open turn and the connection's epoch; each pipe holds
+an exclusive `flock` on its own file in `leases/owners/`, so a lease whose
+owner's lock can be taken belongs to a dead Quip. On every new connection,
+before any step uses it, the sweep sends `turn/interrupt` for the lease's
+turn and `thread/unsubscribe` for each lease of this home that a dead owner
+left or that this pipe kept from an earlier connection, and deletes it; Codex
+errors for unknown threads count as done. `CodexPipe::sweep` runs it on
+demand and `has_leftovers` checks for leftovers without creating anything.
+
+Its tests (`crates/quip-models/tests/codex_pipe.rs` for steps,
+`codex_pipe_sessions.rs` for sessions, cancel, watchdogs, the cap, the TTL,
+leases and the sweep, with the harness in `tests/support/codex_fake.rs`) drive
+`quip-fake-codex-appserver`, a binary of the crate that only the test-only
+`fake-codex-appserver` feature builds, so they run under `--all-features`. The
+fake binds its socket as a 0.175 daemon does, under a temporary stand-in for
+`/tmp`, and records as violations whatever Codex would refuse or the pipe must
+never send: a method outside the allowlist, a `jsonrpc` field, a refreshing
+`account/read`, a missing or changed override (`model_catalog_json` among
+them), a custom provider with its retries on, an impure catalog or one
+without the thread's model, input on `turn/start`. It counts the answers to
+held calls and the calls Codex would execute itself, which it answers itself
+and then samples again, as Codex does; it queues items injected during a
+turn, reports every item it records on a turn, and unloads a thread once
+nobody subscribes and no turn runs, on unsubscribe, at turn end or when its
+subscriber disconnects, while a busy thread stays loaded. It plays scripted
+responses (`text`, `reasoning`, `tool_calls`, `codex_tool`,
+`undeclared_tool`, `mixed_undeclared_tool`, `follow_up`, `follow_up_retry`,
+`upstream_unauthorized`, `config_error`, `thread_start_drift`,
+`mcp_startup_status`, `mcp_startup_late`, `mcp_startup_after_turn`,
+`no_echoes`, `slow_inject`, `unresponsive_turn_start`, `stall`, `silent`,
+`slow_interrupt`) instead of calling an upstream, and closes every connection
+on `drop`. The crash test runs this test binary's ignored `crash_child` as a
+child process, kills it with `SIGKILL` while it holds a held session thread
+and an unleased idle thread, and checks that the idle thread unloaded with
+the connection and that a new pipe's sweep releases the busy one. The error
+scenarios put fake credentials in Codex's error text, which no Quip error may
+carry. `QUIP_UPDATE_GOLDENS=1` rewrites the `thread/start` golden in
 `tests/fixtures/external/codex_pipe/`.
 
 ### Provider commands

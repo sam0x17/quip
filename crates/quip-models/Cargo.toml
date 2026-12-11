@@ -29,6 +29,11 @@ name = "codex_pipe"
 path = "tests/codex_pipe.rs"
 required-features = ["fake-codex-appserver"]
 
+[[test]]
+name = "codex_pipe_sessions"
+path = "tests/codex_pipe_sessions.rs"
+required-features = ["fake-codex-appserver"]
+
 [dependencies]
 quip-types.workspace = true
 quip-external-config = { workspace = true, features = ["credentials"] }

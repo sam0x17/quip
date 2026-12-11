@@ -12,7 +12,7 @@
 //! record, image fitting, the orphan guard) is milestone C2's.
 
 use crate::{
-    CompletionRequest, ErrorKind, ModelError, Result,
+    AssistantPart, CompletionRequest, ErrorKind, ModelError, RequestMessage, Result,
     wire::{
         ids::wire_tool_name,
         responses::request::{RequestPlan, build},
@@ -65,7 +65,45 @@ pub fn project(request: &CompletionRequest, plan: &RequestPlan<'_>) -> Result<Pr
         Some(Value::Array(items)) => items,
         _ => Vec::new(),
     };
-    for item in &mut items {
+    namespace_calls(&mut items);
+    let tools = ToolNamespace::new(request.tools.iter().map(|tool| DynamicTool {
+        name: tool.name.clone(),
+        description: tool.description.clone(),
+        input_schema: tool.parameters.clone(),
+    }))
+    .map_err(|error| ModelError::new(ErrorKind::InvalidRequest, error.to_string()))?;
+    Ok(Projected {
+        base_instructions,
+        items,
+        tools,
+    })
+}
+
+/// A response's parts as the next step's history replays them: the items
+/// [`project`] makes of an assistant message with `parts`. What a session
+/// thread holds grows by these when a response completes (CP §5.1).
+pub fn project_response(parts: &[AssistantPart], plan: &RequestPlan<'_>) -> Result<Vec<Value>> {
+    let request = CompletionRequest {
+        messages: vec![RequestMessage::Assistant {
+            parts: parts.to_vec(),
+        }],
+        ..CompletionRequest::default()
+    };
+    let mut items = match build(&request, plan)?.body {
+        Value::Object(mut body) => match body.remove("input") {
+            Some(Value::Array(items)) => items,
+            _ => Vec::new(),
+        },
+        _ => Vec::new(),
+    };
+    namespace_calls(&mut items);
+    Ok(items)
+}
+
+/// Gives each `function_call` the `quip` namespace and its tool name as the
+/// pipe sends it.
+fn namespace_calls(items: &mut [Value]) {
+    for item in items {
         let Some(item) = item.as_object_mut() else {
             continue;
         };
@@ -80,17 +118,6 @@ pub fn project(request: &CompletionRequest, plan: &RequestPlan<'_>) -> Result<Pr
         item.insert("name".into(), Value::String(name));
         item.insert("namespace".into(), Value::String(NAMESPACE.into()));
     }
-    let tools = ToolNamespace::new(request.tools.iter().map(|tool| DynamicTool {
-        name: tool.name.clone(),
-        description: tool.description.clone(),
-        input_schema: tool.parameters.clone(),
-    }))
-    .map_err(|error| ModelError::new(ErrorKind::InvalidRequest, error.to_string()))?;
-    Ok(Projected {
-        base_instructions,
-        items,
-        tools,
-    })
 }
 
 /// A tool name in history as the pipe sends it: the Responses history name
@@ -302,6 +329,45 @@ mod tests {
             .map(|tool| tool.name.as_str())
             .collect();
         assert_eq!(names, ["read", "mcp-docs__search"]);
+    }
+
+    /// What a session thread's mirror gains for a response is exactly what
+    /// the next step's projection of the same history holds there.
+    #[test]
+    fn a_response_replays_as_the_next_steps_projection_holds_it() {
+        let endpoint = EndpointKey::codex_pipe(Path::new("/nonexistent-home"), "gw");
+        let limits = StreamLimits::default();
+        let plan = plan(&endpoint, &limits);
+        let parts = vec![
+            AssistantPart::thinking("unsealed, not replayed"),
+            AssistantPart::text("Searching."),
+            AssistantPart::tool_call(ToolCall {
+                id: "call_1".into(),
+                name: "mcp__docs__search".into(),
+                arguments: json!({"q": "x"}),
+            }),
+        ];
+        let replay = project_response(&parts, &plan).unwrap();
+        let history = CompletionRequest {
+            messages: vec![
+                RequestMessage::system("You are Quip."),
+                RequestMessage::user("hi"),
+                RequestMessage::Assistant {
+                    parts: parts.clone(),
+                },
+                RequestMessage::Tool {
+                    call_id: "call_1".into(),
+                    content: "found".into(),
+                    images: Vec::new(),
+                },
+            ],
+            tools: vec![tool("mcp__docs__search")],
+            ..CompletionRequest::default()
+        };
+        let projected = project(&history, &plan).unwrap();
+        assert_eq!(projected.items[1..3], replay[..]);
+        assert_eq!(replay[1]["namespace"], "quip");
+        assert_eq!(replay[1]["name"], "mcp-docs__search");
     }
 
     #[test]

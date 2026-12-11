@@ -17,28 +17,48 @@
 //! requests are held, never answered, and the thread is released when the
 //! step ends.
 //!
-//! This is milestone C1's first half: per-step threads (CP §5.5). Session
-//! threads, cancel with its wait, watchdogs, leases and the sweep are the
-//! second half; the projection profile, the error mapping, the echo audit
-//! and calibration are C2's; selection and the surfaces C3's.
+//! A chat keeps its thread between steps (CP §5): its next step continues
+//! the thread when the history only grew and nothing else changed, by
+//! injecting the new items and starting a turn, or by answering the held
+//! calls, after injecting any message the user queued meanwhile. Anything
+//! else releases the thread and starts a fresh one. A pipe keeps at most
+//! [`MAX_LIVE_THREADS`] session threads, releases one unused for
+//! [`IDLE_TTL`], and runs a step on a thread released when it ends when
+//! session threads are off, the step has no chat key, or every live thread
+//! is busy (CP §5.5). Each request to the daemon has a watchdog, and so has
+//! the stream; a cancel interrupts the turn. Every live thread has a lease
+//! in Quip's state directory, and the sweep releases the threads a crashed
+//! Quip or a lost connection left behind (CP §14.2).
+//!
+//! This is milestone C1. The projection profile, the error mapping, the echo
+//! audit and calibration are C2's; selection and the surfaces C3's.
 
 mod catalog;
+mod lease;
+mod pipe;
 mod project;
 mod provider;
+mod session;
 mod stream;
 
 pub use catalog::{
     CatalogFile, PURE_CONTEXT_WINDOW, PURE_TRUNCATION_BYTES, PureCatalog, pure_entry,
 };
+pub use lease::{LEASE_DIR, LeaseRecord, has_leftovers};
+pub use pipe::{CodexPipe, SweepReport};
 pub use project::{
     CHUNK_BYTES, INJECT_ENVELOPE_BYTES, ITEM_TOO_LARGE, MAX_ITEM_BYTES, Projected, check_items,
-    chunk, history_name, limits_for, measure, project,
+    chunk, history_name, limits_for, measure, project, project_response,
 };
 pub use provider::{
-    BUILT_IN_PROVIDERS, CodexPipe, CodexPipeProvider, CodexPipeSettings, ECHO_WAIT, Expected,
+    BUILT_IN_PROVIDERS, CodexPipeProvider, CodexPipeSettings, ECHO_WAIT, Expected,
     GLOBAL_INSTRUCTIONS, check_started,
 };
 pub use quip_codex_pipe::ServiceTier;
+pub use session::{
+    CANCEL_WAIT, CONNECTION_IDLE, IDLE_TTL, MAX_LIVE_THREADS, PipeOptions, RPC_WATCHDOG,
+};
 pub use stream::{
-    CodexPipeStream, ECHO_TURN_PREFIX, HeldCall, PURITY, SETTLE, foreign_name, is_echo_turn,
+    CodexPipeStream, ECHO_TURN_PREFIX, HeldCall, PURITY, SETTLE, ThreadUse, foreign_name,
+    is_echo_turn,
 };

@@ -15,8 +15,10 @@
 //! path `/` only, with the 16 MiB frame limit it advertises.
 //!
 //! Standard input is its control channel: `dump` writes the record to
-//! `--record` (atomically) and prints `dumped`; end of input stops it and
-//! removes the socket and the link, so it never outlives the test.
+//! `--record` (atomically) and prints `dumped`; `drop` closes every
+//! connection, as a daemon restart would, and prints `dropped`; end of
+//! input stops it and removes the socket and the link, so it never outlives
+//! the test.
 //!
 //! It speaks the observable 0.175.0 protocol for the pipe's methods and
 //! records what Codex's own checks would refuse, and what the pipe must
@@ -30,15 +32,28 @@
 //! overrides of a built-in provider. It applies CP §6.2's normalizations to
 //! injected items, echoes the scaffold and every injected item with turn id
 //! `auto-compact-<n>`, numbered per thread from 0 for each
-//! `thread/inject_items`, builds each model request as scaffold plus history,
-//! records it in place of sending it upstream, and plays the scenario's
-//! response. Tool calls become `item/tool/call` requests that it holds
-//! until answered or interrupted; it counts the answers, and counts as
+//! `thread/inject_items`, builds each model request as scaffold plus
+//! history, records it in place of sending it upstream, and plays the
+//! scenario's response. Tool calls become `item/tool/call` requests that it
+//! holds until answered or interrupted; it counts the answers, and counts as
 //! executed by Codex every call that names no declared dynamic tool, which
 //! it answers itself, as Codex does. Like Codex, it samples again within the
 //! turn once every call has an output and none is held, or after a response
-//! that ends with `end_turn: false`.
+//! that ends with `end_turn: false`. Items injected while a turn runs are
+//! queued, as Codex queues pending input (`core/src/session/inject.rs`),
+//! and recorded after the held calls' outputs when the turn samples again;
+//! every item it records on a turn, outputs and queued items included, it
+//! reports as `rawResponseItem/completed` on that turn, as Codex's
+//! `record_conversation_items` does.
 //! Notifications honour each connection's opt-outs by exact name.
+//!
+//! A thread unloads once nobody subscribes to it and no turn runs, as
+//! `thread_unload_delay_secs = 0` makes 0.175.0 do: on `thread/unsubscribe`,
+//! when its turn ends, and when its subscriber disconnects
+//! (`app-server/src/request_processors/thread_lifecycle.rs`, and Codex's test
+//! `websocket_disconnect_keeps_last_subscribed_thread_loaded_until_idle_timeout`).
+//! A thread with a turn running stays loaded until the turn is interrupted
+//! (CP §14.2, K9).
 
 mod scenario;
 
@@ -238,6 +253,15 @@ async fn main() {
                 println!("dumped");
                 std::io::stdout().flush().unwrap();
             }
+            "drop" => {
+                let state = lock(&state);
+                for client in state.clients.iter().flatten() {
+                    let _ = client.sender.send(Message::Close(None));
+                }
+                drop(state);
+                println!("dropped");
+                std::io::stdout().flush().unwrap();
+            }
             "exit" => break,
             _ => {}
         }
@@ -272,6 +296,8 @@ struct Turn {
     pending: Vec<(i64, String)>,
     /// Answers received for the held calls, as output items.
     outputs: Vec<Value>,
+    /// Items injected while the turn ran, recorded when it samples again.
+    queued: Vec<Value>,
 }
 
 struct Thread {
@@ -294,6 +320,8 @@ struct Later {
     delay: Duration,
     thread_id: String,
     notifications: Vec<(&'static str, Value)>,
+    /// A turn whose interrupt settles only now.
+    interrupt: Option<String>,
 }
 
 struct State {
@@ -329,6 +357,7 @@ impl State {
         record.insert("codex_tool_executions".into(), json!(0));
         record.insert("threads_started".into(), json!(0));
         record.insert("connections".into(), json!(0));
+        record.insert("disconnects".into(), json!(0));
         Self {
             scenario: args.scenario,
             home: args.home.clone(),
@@ -477,9 +506,12 @@ async fn serve(stream: UnixStream, state: Arc<Mutex<State>>) {
             let state = Arc::clone(&state);
             tokio::spawn(async move {
                 tokio::time::sleep(later.delay).await;
-                let state = lock(&state);
+                let mut state = lock(&state);
                 for (method, params) in later.notifications {
                     state.notify_thread(&later.thread_id, method, params);
+                }
+                if let Some(turn_id) = later.interrupt {
+                    settle_interrupt(&mut state, &later.thread_id, &turn_id);
                 }
             });
         }
@@ -490,6 +522,7 @@ async fn serve(stream: UnixStream, state: Arc<Mutex<State>>) {
     if let Some(slot) = state.clients.get_mut(index) {
         *slot = None;
     }
+    state.bump("disconnects");
     let ids: Vec<String> = state.threads.keys().cloned().collect();
     for id in ids {
         if let Some(thread) = state.threads.get_mut(&id) {
@@ -914,8 +947,18 @@ fn inject(state: &mut State, client: usize, id: &Value, params: &Value, bytes: u
         .into_iter()
         .map(|item| normalize(state, item))
         .collect();
+    if state.scenario == Scenario::SlowInject {
+        // Never answered: the pipe's watchdog closes the connection.
+        return;
+    }
     state.reply(client, id, json!({}));
     let thread = state.threads.get_mut(&thread_id).expect("checked above");
+    if let Some(turn) = thread.turn.as_mut() {
+        // Pending input for the running turn: recorded, and reported, when
+        // it samples again.
+        turn.queued.extend(items);
+        return;
+    }
     let echo_turn = format!("{ECHO_TURN_PREFIX}{}", thread.injects);
     thread.injects += 1;
     let mut echoes = Vec::new();
@@ -946,6 +989,7 @@ fn inject(state: &mut State, client: usize, id: &Value, params: &Value, bytes: u
                 delay: Duration::from_millis(300),
                 thread_id,
                 notifications,
+                interrupt: None,
             });
         }
         _ => {
@@ -968,6 +1012,9 @@ fn turn_start(state: &mut State, client: usize, id: &Value, params: &Value) {
         state.violation("turn/start input");
     }
     let thread_id = params["threadId"].as_str().unwrap_or_default().to_owned();
+    if state.scenario == Scenario::UnresponsiveTurnStart {
+        return;
+    }
     match state.threads.get(&thread_id) {
         None => {
             state.refuse(client, id, -32600, "thread not found");
@@ -986,6 +1033,7 @@ fn turn_start(state: &mut State, client: usize, id: &Value, params: &Value) {
             id: turn_id.clone(),
             pending: Vec::new(),
             outputs: Vec::new(),
+            queued: Vec::new(),
         });
     }
     let turn = json!({"id": turn_id, "items": [], "status": "inProgress", "error": null});
@@ -1112,6 +1160,7 @@ fn sample(state: &mut State, thread_id: &str) {
         return;
     }
     let response = state.scenario.respond(number, &declared, state.next_turn);
+    let stalls = response.stalls;
     let follow_up = response.follow_up;
     let mut calls = Vec::new();
     for output in response.outputs {
@@ -1154,6 +1203,10 @@ fn sample(state: &mut State, thread_id: &str) {
                 );
             }
         }
+    }
+    if stalls {
+        // The upstream stops sending: the turn stays open.
+        return;
     }
     let usage = response.usage;
     state.notify_thread(
@@ -1292,18 +1345,28 @@ fn answer(state: &mut State, id: &Value, frame: &Value) {
         return;
     };
     if complete {
-        let outputs = state
+        // The outputs, then the input queued meanwhile, recorded and
+        // reported on the turn before it samples again.
+        let (turn_id, records) = state
             .threads
             .get_mut(&thread_id)
             .and_then(|thread| thread.turn.as_mut())
-            .map(|turn| std::mem::take(&mut turn.outputs))
+            .map(|turn| {
+                let mut records = std::mem::take(&mut turn.outputs);
+                records.append(&mut turn.queued);
+                (turn.id.clone(), records)
+            })
             .unwrap_or_default();
-        let outputs: Vec<Value> = outputs
-            .into_iter()
-            .map(|item| normalize(state, item))
-            .collect();
-        if let Some(thread) = state.threads.get_mut(&thread_id) {
-            thread.history.extend(outputs);
+        for record in records {
+            let record = normalize(state, record);
+            if let Some(thread) = state.threads.get_mut(&thread_id) {
+                thread.history.push(record.clone());
+            }
+            state.notify_thread(
+                &thread_id,
+                "rawResponseItem/completed",
+                json!({"turnId": turn_id, "item": record}),
+            );
         }
         sample(state, &thread_id);
     }
@@ -1314,6 +1377,24 @@ fn interrupt(state: &mut State, client: usize, id: &Value, params: &Value) {
     let turn_id = params["turnId"].as_str().unwrap_or_default().to_owned();
     state.push("interrupts", json!({"thread": thread_id, "turn": turn_id}));
     state.reply(client, id, json!({}));
+    if state.scenario == Scenario::SlowInterrupt {
+        // The turn ends only after the pipe stopped waiting for it.
+        state.later.push(Later {
+            delay: Duration::from_millis(1500),
+            thread_id,
+            notifications: Vec::new(),
+            interrupt: Some(turn_id),
+        });
+        return;
+    }
+    settle_interrupt(state, &thread_id, &turn_id);
+}
+
+/// Ends an interrupted turn: Codex settles the held calls itself, records
+/// their outputs and the abort marker, and samples nothing more.
+fn settle_interrupt(state: &mut State, thread_id: &str, turn_id: &str) {
+    let thread_id = thread_id.to_owned();
+    let turn_id = turn_id.to_owned();
     let pending = match state
         .threads
         .get_mut(&thread_id)
@@ -1322,8 +1403,6 @@ fn interrupt(state: &mut State, client: usize, id: &Value, params: &Value) {
         Some(turn) if turn.id == turn_id => std::mem::take(&mut turn.pending),
         _ => return,
     };
-    // Codex settles the held calls itself, records their outputs and the
-    // abort marker, and samples nothing more.
     let mut records = Vec::new();
     for (request, call_id) in pending {
         state.notify_thread(

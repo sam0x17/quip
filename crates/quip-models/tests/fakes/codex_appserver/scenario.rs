@@ -49,6 +49,18 @@ pub enum Scenario {
     McpStartupAfterTurn,
     /// `thread/inject_items` answers but echoes nothing.
     NoEchoes,
+    /// `thread/inject_items` is never answered.
+    SlowInject,
+    /// `turn/start` is never answered.
+    UnresponsiveTurnStart,
+    /// The response streams one delta, then nothing more: the upstream
+    /// stalls with the turn open.
+    Stall,
+    /// The turn starts, then nothing streams.
+    Silent,
+    /// As `Stall`, and an interrupt settles the turn only 1.5 s after its
+    /// answer.
+    SlowInterrupt,
 }
 
 impl Scenario {
@@ -69,6 +81,11 @@ impl Scenario {
             "mcp_startup_late" => Self::McpStartupLate,
             "mcp_startup_after_turn" => Self::McpStartupAfterTurn,
             "no_echoes" => Self::NoEchoes,
+            "slow_inject" => Self::SlowInject,
+            "unresponsive_turn_start" => Self::UnresponsiveTurnStart,
+            "stall" => Self::Stall,
+            "silent" => Self::Silent,
+            "slow_interrupt" => Self::SlowInterrupt,
             _ => return None,
         })
     }
@@ -158,6 +175,14 @@ impl Scenario {
             (Self::FollowUp | Self::FollowUpRetry, _) => {
                 response.text(&format!("msg_fake_{tag}_{number}"), &["Unasked."]);
             }
+            (Self::Stall | Self::SlowInterrupt, _) => {
+                response.outputs.push(Output::AgentDelta {
+                    item: format!("msg_fake_{tag}_{number}"),
+                    delta: "Partial".into(),
+                });
+                response.stalls = true;
+            }
+            (Self::Silent, _) => response.stalls = true,
             _ => response.text(
                 &format!("msg_fake_{tag}_{number}"),
                 &["Hello", " from Codex."],
@@ -204,6 +229,8 @@ pub struct Response {
     pub usage: Value,
     /// `end_turn: false`: Codex samples again once the response completes.
     pub follow_up: bool,
+    /// The response never completes.
+    pub stalls: bool,
 }
 
 impl Default for Response {
@@ -211,6 +238,7 @@ impl Default for Response {
         Self {
             outputs: Vec::new(),
             follow_up: false,
+            stalls: false,
             usage: json!({"totalTokens": 140, "inputTokens": 120, "cachedInputTokens": 64,
                           "outputTokens": 20, "reasoningOutputTokens": 5}),
         }

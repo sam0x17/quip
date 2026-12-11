@@ -17,19 +17,27 @@
 //! | `rawResponseItem/completed`, a `function_call` | `output_item.added` and `output_item.done` with the arguments, the `quip` name decoded |
 //! | `rawResponse/completed` | `response.completed` with the usage |
 //!
-//! Items Codex records itself, such as a cancelled call's output or the
-//! `<turn_aborted>` marker, are not model output and are skipped. Items whose
-//! turn id starts with `auto-compact-` are the pre-flight echoes of what Quip
-//! injected (CP §12.1, milestone C2's audit); they are counted and skipped.
+//! Items Codex records itself, such as a call's output or the
+//! `<turn_aborted>` marker, are not model output and are skipped: those the
+//! step expects, Codex's copies of the outputs and queued messages it sent
+//! on a held thread, are checked off, and any other makes the thread unfit
+//! to keep. Items whose turn id starts with `auto-compact-` are the
+//! pre-flight echoes of what Quip injected (CP §12.1, milestone C2's audit);
+//! they are counted and skipped.
 //!
 //! **Tool calls.** The calls come from the raw `function_call` items. Each
 //! `item/tool/call` request that follows is only the handle Codex waits on
 //! for the answer: the step holds it and never answers it (CP §7). Once the
 //! response is complete the step waits, at most [`SETTLE`], for a handle per
 //! call to a tool Quip declared, or for `turn/completed` when there are no
-//! calls, then ends and releases the thread: its open turn is interrupted,
-//! which makes Codex settle the held calls itself without sampling again,
-//! and the thread is unsubscribed. A call outside the `quip` namespace means
+//! calls, then ends. A session step parks the thread for the chat's next
+//! step, which answers the held calls (CP §5), when the thread holds exactly
+//! what Quip would send a fresh one: no request Codex made on its own, no
+//! record Quip didn't expect, and Codex's output items equal, as the model
+//! sees them, to Quip's replay of the response. Otherwise, and in per-step
+//! mode, the thread is released: its open turn is interrupted, which makes
+//! Codex settle the held calls itself without sampling again, and the
+//! thread is unsubscribed. A call outside the `quip` namespace means
 //! the purity controls failed; it reaches Quip's loop as an unknown tool and
 //! is counted ([`CodexPipeStream::foreign_calls`]). A `quip` call to a tool
 //! Quip never declared reaches the loop under its own name, which the loop
@@ -47,7 +55,18 @@
 //! or a handle for a call the response didn't make, ends the step at once
 //! with the first response, and is recorded
 //! ([`CodexPipeStream::sampled_again`]).
+//!
+//! **Watchdog.** After `turn/start`, or after the last answer, the first
+//! event must arrive within the step's idle budget, and so must each next
+//! one, as on the direct path (CP §8.2); otherwise the step fails and the
+//! thread is released.
 
+use super::{
+    pipe::{Busy, StepGuard},
+    project,
+    provider::CodexPipeProvider,
+    session::{Controls, EchoKey, LiveThread, Session, TurnState, echo_key, model_view},
+};
 use crate::{
     AssistantResponse, ErrorKind, ModelError, ModelEvent, PartialResponse, Result, StreamLimits,
     TransientCause,
@@ -55,15 +74,14 @@ use crate::{
     wire::{ids::wire_tool_name, responses::sse::EventMapper},
 };
 use quip_codex_pipe::{
-    CloseReason, Connection, RequestId, ThreadEvent, ThreadEvents, ThreadId, ThreadNotification,
-    TokenUsage, ToolCall as HandleCall, TurnError, TurnId, TurnStatus, daemon_text,
+    CloseReason, RequestId, ThreadEvent, ThreadId, ThreadNotification, TokenUsage,
+    ToolCall as HandleCall, TurnError, TurnId, TurnStatus, daemon_text,
     tools::{NAMESPACE, decode_name},
 };
 use serde_json::{Map, Value, json};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     fmt,
-    sync::Arc,
     time::Duration,
 };
 use tokio::time::Instant;
@@ -118,6 +136,8 @@ pub(crate) struct Adapter {
     calls: Vec<String>,
     foreign: usize,
     undeclared: usize,
+    /// The model's output items exactly as Codex reported them, in order.
+    outputs: Vec<Value>,
 }
 
 impl Adapter {
@@ -131,6 +151,7 @@ impl Adapter {
             calls: Vec::new(),
             foreign: 0,
             undeclared: 0,
+            outputs: Vec::new(),
         }
     }
 
@@ -200,6 +221,9 @@ impl Adapter {
             return Vec::new();
         };
         let kind = object.get("type").and_then(Value::as_str).unwrap_or("");
+        if matches!(kind, "message" | "reasoning" | "function_call") && !is_codex_record(item) {
+            self.outputs.push(item.clone());
+        }
         match kind {
             "message" if object.get("role").and_then(Value::as_str) == Some("assistant") => {
                 self.done(object, Kind::Message)
@@ -308,16 +332,71 @@ enum State {
     Done,
 }
 
+/// How a step used a thread (CP §5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThreadUse {
+    /// A fresh thread, released when the step ends (CP §5.5).
+    PerStep,
+    /// A fresh session thread: the chat had none.
+    Fresh,
+    /// A fresh session thread in place of the chat's, released for this
+    /// reason.
+    Replaced(&'static str),
+    /// The chat's session thread, continued.
+    Continued,
+}
+
+/// What happens to the thread when the step ends.
+pub(crate) enum Ending {
+    /// Released: a per-step thread.
+    Release,
+    /// Parked for the chat's next step, when it can be kept.
+    Park(Box<Park>),
+}
+
+/// What parking a session thread needs.
+pub(crate) struct Park {
+    /// The chat's key.
+    pub(crate) busy: Busy,
+    /// The provider, to project the response as Quip will replay it.
+    pub(crate) provider: CodexPipeProvider,
+    pub(crate) controls: Controls,
+    pub(crate) epoch: u64,
+    /// The step's projected history: what the thread holds before the
+    /// response.
+    pub(crate) history: Vec<Value>,
+}
+
+/// What a step's stream starts from.
+pub(crate) struct StepSetup {
+    pub(crate) thread: LiveThread,
+    pub(crate) turn_id: TurnId,
+    pub(crate) mapper: EventMapper,
+    pub(crate) limits: StreamLimits,
+    /// Events read before the stream started, handled first.
+    pub(crate) queued: VecDeque<ThreadEvent>,
+    pub(crate) echoes: usize,
+    pub(crate) declared: Vec<String>,
+    /// Items Quip sent whose copies Codex records on the step's turn: the
+    /// outputs and queued messages of a held thread's answers.
+    pub(crate) expected: Vec<Value>,
+    /// The watchdog's budget for the first event and between events.
+    pub(crate) idle: Duration,
+    pub(crate) ending: Ending,
+    pub(crate) step: StepGuard,
+    pub(crate) used: ThreadUse,
+}
+
 /// One pipe step. Partial output stays readable after a failure; only
 /// [`Self::result`] is executable.
 ///
-/// Dropping it, or ending it, releases the thread: the open turn is
-/// interrupted and the thread unsubscribed, so held calls are never answered
-/// and Codex settles them without sampling again.
+/// Ending it parks its thread for the chat's next step, when it is a
+/// session step whose thread can be kept, or releases it. Dropping it, or a
+/// failure, releases it: the open turn is interrupted and the thread
+/// unsubscribed, so held calls are never answered and Codex settles them
+/// without sampling again.
 pub struct CodexPipeStream {
-    /// Kept so the connection outlives the step.
-    _connection: Arc<Connection>,
-    route: Option<ThreadEvents>,
+    thread: Option<LiveThread>,
     thread_id: ThreadId,
     turn_id: TurnId,
     adapter: Adapter,
@@ -334,6 +413,15 @@ pub struct CodexPipeStream {
     held: Vec<HeldCall>,
     echoes: usize,
     sampled_again: bool,
+    expected: Vec<EchoKey>,
+    unexpected: usize,
+    turn_status: Option<TurnStatus>,
+    thread_closed: bool,
+    idle: Duration,
+    ending: Ending,
+    used: ThreadUse,
+    parked: bool,
+    _step: StepGuard,
 }
 
 impl fmt::Debug for CodexPipeStream {
@@ -341,6 +429,7 @@ impl fmt::Debug for CodexPipeStream {
         f.debug_struct("CodexPipeStream")
             .field("thread", &self.thread_id)
             .field("turn", &self.turn_id)
+            .field("used", &self.used)
             .field("complete", &self.result.is_some())
             .field("failed", &self.failure.is_some())
             .field("held", &self.held.len())
@@ -349,23 +438,24 @@ impl fmt::Debug for CodexPipeStream {
 }
 
 impl CodexPipeStream {
-    /// The stream of the turn `turn_id` on `route`'s thread, for a request
-    /// that declared the tools `declared`.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn new(
-        connection: Arc<Connection>,
-        route: ThreadEvents,
-        turn_id: TurnId,
-        mapper: EventMapper,
-        limits: StreamLimits,
-        queued: VecDeque<ThreadEvent>,
-        echoes: usize,
-        declared: impl IntoIterator<Item = String>,
-    ) -> Self {
+    pub(crate) fn new(setup: StepSetup) -> Self {
+        let StepSetup {
+            thread,
+            turn_id,
+            mapper,
+            limits,
+            queued,
+            echoes,
+            declared,
+            expected,
+            idle,
+            ending,
+            step,
+            used,
+        } = setup;
         Self {
-            _connection: connection,
-            thread_id: route.thread_id().clone(),
-            route: Some(route),
+            thread_id: thread.thread_id().clone(),
+            thread: Some(thread),
             turn_id,
             adapter: Adapter::new(declared),
             mapper,
@@ -380,6 +470,15 @@ impl CodexPipeStream {
             held: Vec::new(),
             echoes,
             sampled_again: false,
+            expected: expected.iter().map(echo_key).collect(),
+            unexpected: 0,
+            turn_status: None,
+            thread_closed: false,
+            idle,
+            ending,
+            used,
+            parked: false,
+            _step: step,
         }
     }
 
@@ -391,6 +490,17 @@ impl CodexPipeStream {
     /// The step's turn.
     pub fn turn_id(&self) -> &TurnId {
         &self.turn_id
+    }
+
+    /// How the step used a thread.
+    pub fn thread_use(&self) -> ThreadUse {
+        self.used
+    }
+
+    /// Whether the step ended by parking its thread for the chat's next
+    /// step.
+    pub fn parked(&self) -> bool {
+        self.parked
     }
 
     /// The held `item/tool/call` requests of the response's calls, in the
@@ -425,6 +535,12 @@ impl CodexPipeStream {
         self.echoes
     }
 
+    /// How many items Codex recorded on the step's turn that the step
+    /// didn't send, such as an output for a call Codex answered itself.
+    pub fn unexpected_records(&self) -> usize {
+        self.unexpected
+    }
+
     pub fn partial(&self) -> &PartialResponse {
         self.mapper.partial()
     }
@@ -457,7 +573,7 @@ impl CodexPipeStream {
     }
 
     /// Records a cancellation, keeps the partial output and releases the
-    /// thread.
+    /// thread: its turn is interrupted (CP §8.3).
     pub fn cancel(&mut self) {
         if self.result.is_none() && self.failure.is_none() {
             self.fail(ModelError::new(
@@ -468,22 +584,99 @@ impl CodexPipeStream {
     }
 
     fn fail(&mut self, error: ModelError) {
-        self.route = None;
+        // Dropping the thread releases it; dropping the ending frees the
+        // chat's key.
+        self.thread = None;
+        self.ending = Ending::Release;
         self.queued.clear();
         self.events.clear();
         self.state = State::Done;
         self.failure = Some(error);
     }
 
-    /// Ends the step with `response` and releases the thread. Only the
+    /// Ends the step with `response`: parks the thread when the step is a
+    /// session step and the thread can be kept, else releases it. Only the
     /// handles of the response's own calls stay held.
     fn finish(&mut self, response: AssistantResponse) {
-        self.route = None;
         self.queued.clear();
         self.state = State::Done;
         let calls = &self.adapter.calls;
         self.held.retain(|held| calls.contains(&held.call_id));
+        let thread = self.thread.take();
+        let ending = std::mem::replace(&mut self.ending, Ending::Release);
+        if let (Some(mut thread), Ending::Park(park)) = (thread, ending)
+            && let Some((replay, turn)) = self.keepable(&response, &park)
+        {
+            let Park {
+                busy,
+                controls,
+                epoch,
+                history,
+                ..
+            } = *park;
+            if busy.current(epoch) {
+                if turn == TurnState::Idle {
+                    thread.set_turn(None);
+                }
+                busy.park(Session {
+                    thread,
+                    epoch,
+                    controls,
+                    mirror: [history, replay].concat(),
+                    turn,
+                    last_used: Instant::now(),
+                });
+                self.parked = true;
+            }
+        }
         self.result = Some(response);
+    }
+
+    /// Whether the thread holds exactly what a fresh one would be sent for
+    /// the history plus `response`, and in what state its turn is: the
+    /// response as Quip replays it, and the turn. `None` when it doesn't,
+    /// or when the turn is in no state to continue.
+    fn keepable(
+        &self,
+        response: &AssistantResponse,
+        park: &Park,
+    ) -> Option<(Vec<Value>, TurnState)> {
+        if self.sampled_again
+            || self.adapter.foreign > 0
+            || self.adapter.undeclared > 0
+            || self.unexpected > 0
+            || self.thread_closed
+        {
+            return None;
+        }
+        let replay = project::project_response(&response.parts, &park.provider.plan()).ok()?;
+        let held: Vec<Value> = self.adapter.outputs.iter().map(model_view).collect();
+        let sent: Vec<Value> = replay.iter().map(model_view).collect();
+        if held != sent {
+            return None;
+        }
+        let turn = if response.tool_calls.is_empty() {
+            if self.turn_status != Some(TurnStatus::Completed) {
+                return None;
+            }
+            TurnState::Idle
+        } else {
+            let calls = response
+                .tool_calls
+                .iter()
+                .map(|call| {
+                    self.held
+                        .iter()
+                        .find(|held| held.call_id == call.id)
+                        .cloned()
+                })
+                .collect::<Option<Vec<_>>>()?;
+            TurnState::Held {
+                turn_id: self.turn_id.clone(),
+                calls,
+            }
+        };
+        Some((replay, turn))
     }
 
     pub async fn next_event(&mut self) -> Result<Option<ModelEvent>> {
@@ -504,21 +697,25 @@ impl CodexPipeStream {
             let event = match self.queued.pop_front() {
                 Some(event) => Some(event),
                 None => {
-                    let Some(route) = self.route.as_mut() else {
+                    let Some(thread) = self.thread.as_mut() else {
                         self.fail(closed(false));
                         continue;
                     };
-                    match &self.state {
-                        State::Settling { deadline, .. } => {
-                            match tokio::time::timeout_at(*deadline, route.recv()).await {
-                                Ok(event) => event,
-                                Err(_) => {
-                                    self.settle_now();
-                                    continue;
-                                }
-                            }
+                    let deadline = match &self.state {
+                        State::Settling { deadline, .. } => *deadline,
+                        _ => Instant::now() + self.idle,
+                    };
+                    match tokio::time::timeout_at(deadline, thread.route().recv()).await {
+                        Ok(event) => event,
+                        Err(_) if matches!(self.state, State::Settling { .. }) => {
+                            self.settle_now();
+                            continue;
                         }
-                        _ => route.recv().await,
+                        Err(_) => {
+                            let started = self.mapper.has_output();
+                            self.fail(idle_timeout(self.idle, started));
+                            continue;
+                        }
                     }
                 }
             };
@@ -526,6 +723,7 @@ impl CodexPipeStream {
                 Some(event) => self.handle(event),
                 None => {
                     if matches!(self.state, State::Settling { .. }) {
+                        self.thread_closed = true;
                         self.settle_now();
                     } else {
                         let started = self.mapper.has_output();
@@ -548,6 +746,7 @@ impl CodexPipeStream {
         match event {
             ThreadEvent::Closed(reason) => {
                 if matches!(self.state, State::Settling { .. }) {
+                    self.thread_closed = true;
                     self.settle_now();
                 } else {
                     let started = self.mapper.has_output();
@@ -591,6 +790,26 @@ impl CodexPipeStream {
         *turn_id == self.turn_id
     }
 
+    /// One of Codex's own records on the step's turn: checked off when the
+    /// step expects it, else counted.
+    fn record(&mut self, item: &Value) {
+        let key = echo_key(item);
+        match self.expected.iter().position(|expected| *expected == key) {
+            Some(index) => {
+                self.expected.remove(index);
+            }
+            None => self.unexpected += 1,
+        }
+    }
+
+    /// The turn ended: nothing is left to interrupt.
+    fn turn_ended(&mut self, status: TurnStatus) {
+        self.turn_status = Some(status);
+        if let Some(thread) = self.thread.as_mut() {
+            thread.turn_ended();
+        }
+    }
+
     fn notification(&mut self, note: ThreadNotification) {
         if matches!(self.state, State::Settling { .. }) {
             self.settling(note);
@@ -615,6 +834,10 @@ impl CodexPipeStream {
                 ..
             } if self.ours(&turn_id) => self.adapter.reasoning_delta(&item_id, &delta),
             ThreadNotification::RawItemCompleted { turn_id, item } if self.ours(&turn_id) => {
+                if is_codex_record(&item) {
+                    self.record(&item);
+                    return;
+                }
                 self.adapter.raw_item(&item)
             }
             ThreadNotification::RawResponseCompleted { turn_id, usage, .. }
@@ -627,6 +850,7 @@ impl CodexPipeStream {
                 status,
                 error,
             } if turn_id == self.turn_id => {
+                self.turn_ended(status);
                 self.turn_completed(status, error);
                 return;
             }
@@ -693,13 +917,24 @@ impl CodexPipeStream {
             | ThreadNotification::RawResponseCompleted { turn_id, .. }
             | ThreadNotification::Error { turn_id, .. } => self.ours(&turn_id),
             ThreadNotification::RawItemCompleted { turn_id, item } => {
-                self.ours(&turn_id) && !is_codex_record(&item)
+                if !self.ours(&turn_id) {
+                    false
+                } else if is_codex_record(&item) {
+                    self.record(&item);
+                    false
+                } else {
+                    true
+                }
             }
-            ThreadNotification::TurnCompleted { turn_id, .. } if turn_id == self.turn_id => {
+            ThreadNotification::TurnCompleted {
+                turn_id, status, ..
+            } if turn_id == self.turn_id => {
+                self.turn_ended(status);
                 self.settle_now();
                 return;
             }
             ThreadNotification::ThreadClosed => {
+                self.thread_closed = true;
                 self.settle_now();
                 return;
             }
@@ -788,6 +1023,23 @@ pub(crate) fn closed(started: bool) -> ModelError {
         } else {
             TransientCause::Connect
         },
+    )
+}
+
+/// The step's watchdog fired: no event for the step within `idle` (CP
+/// §8.2), as the direct path's idle timeout.
+fn idle_timeout(idle: Duration, started: bool) -> ModelError {
+    ModelError::transient(
+        if started {
+            ErrorKind::UncertainResponse
+        } else {
+            ErrorKind::Transport
+        },
+        format!(
+            "Codex's daemon sent nothing for the step within {}s",
+            idle.as_secs()
+        ),
+        TransientCause::Timeout,
     )
 }
 

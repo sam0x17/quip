@@ -1,254 +1,27 @@
 //! The codex-pipe provider against `quip-fake-codex-appserver` (CP §4.2-§4.5,
 //! §7, §8.1, §19.1): one model step on a fresh ephemeral thread, with the
 //! `thread/start` golden, inject chunking and the item cap, held calls, and
-//! the purity checks.
+//! the purity checks. `codex_pipe_sessions` covers session threads, cancel,
+//! the watchdogs, the leases and the sweep.
 //!
-//! The fake binds its socket under a temporary stand-in for `/tmp`, so no
-//! test touches the real `/tmp/codex-daemon-<uid>`, a real `CODEX_HOME` or
-//! a real daemon. The golden lives in `tests/fixtures/external/codex_pipe/`;
-//! run with `QUIP_UPDATE_GOLDENS=1` to rewrite it after an intended change.
+//! The golden lives in `tests/fixtures/external/codex_pipe/`; run with
+//! `QUIP_UPDATE_GOLDENS=1` to rewrite it after an intended change.
 
-use quip_codex_pipe::socket::{self, TrustedSocket};
+#[path = "support/codex_fake.rs"]
+mod codex_fake;
+
+use codex_fake::*;
 use quip_models::{
-    AssistantPart, BlockKind, CompletionRequest, ErrorKind, FinishReason, ModelError, ModelEvent,
-    ModelProvider, RequestMessage, ToolCall,
+    AssistantPart, BlockKind, ErrorKind, FinishReason, ModelError, ModelEvent, ModelProvider,
+    RequestMessage, ToolCall,
     wire::codex_pipe::{
-        CHUNK_BYTES, CodexPipe, CodexPipeProvider, CodexPipeSettings, CodexPipeStream, ECHO_WAIT,
-        INJECT_ENVELOPE_BYTES, ITEM_TOO_LARGE, PURITY, PureCatalog, SETTLE, foreign_name,
+        CHUNK_BYTES, CodexPipeSettings, ECHO_WAIT, INJECT_ENVELOPE_BYTES, ITEM_TOO_LARGE, PURITY,
+        PureCatalog, SETTLE, foreign_name,
     },
 };
-use quip_types::{SealFamily, SealKind, ToolDefinition};
+use quip_types::{SealFamily, SealKind};
 use serde_json::{Value, json};
-use std::{
-    io::{BufRead, BufReader, Write},
-    os::unix::fs::PermissionsExt,
-    path::{Path, PathBuf},
-    process::{Child, ChildStdin, ChildStdout, Command, Stdio},
-    sync::Arc,
-    time::{Duration, Instant},
-};
-
-const MODEL: &str = "gpt-test";
-const PROVIDER: &str = "gw";
-const VERSION: &str = "0.1.0-test";
-
-/// A running fake daemon in its own temporary layout: `home` is its
-/// `CODEX_HOME` and `state` Quip's `$QUIP_STATE/codex-pipe`, in one
-/// directory; `root` is the stand-in for `/tmp`.
-struct Fake {
-    child: Child,
-    stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
-    directory: tempfile::TempDir,
-    root: tempfile::TempDir,
-}
-
-impl Fake {
-    fn start(scenario: &str) -> Self {
-        let directory = tempfile::tempdir().unwrap();
-        for name in ["home", "state"] {
-            std::fs::create_dir_all(directory.path().join(name)).unwrap();
-        }
-        // Short: socket paths must fit `sun_path`, and the daemon's name for
-        // its socket is 64 characters long.
-        let root = tempfile::Builder::new()
-            .prefix("q")
-            .rand_bytes(4)
-            .tempdir_in("/tmp")
-            .unwrap();
-        let mut child = Command::new(env!("CARGO_BIN_EXE_quip-fake-codex-appserver"))
-            .arg("--home")
-            .arg(directory.path().join("home"))
-            .arg("--root")
-            .arg(root.path())
-            .arg("--record")
-            .arg(directory.path().join("record.json"))
-            .arg("--scenario")
-            .arg(scenario)
-            .env_remove("CODEX_HOME")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let stdin = child.stdin.take().unwrap();
-        let mut stdout = BufReader::new(child.stdout.take().unwrap());
-        let mut line = String::new();
-        stdout.read_line(&mut line).unwrap();
-        assert_eq!(line.trim(), "ready", "the fake daemon didn't start");
-        Self {
-            child,
-            stdin,
-            stdout,
-            directory,
-            root,
-        }
-    }
-
-    fn home(&self) -> PathBuf {
-        self.directory.path().join("home")
-    }
-
-    fn state(&self) -> PathBuf {
-        self.directory.path().join("state")
-    }
-
-    /// The fake's socket, verified as the pipe verifies the real one, under
-    /// the stand-in root.
-    fn socket(&self) -> TrustedSocket {
-        let uid = rustix::process::geteuid().as_raw();
-        socket::verify_in(&self.home(), self.root.path(), uid).unwrap()
-    }
-
-    fn pipe(&self) -> Arc<CodexPipe> {
-        Arc::new(CodexPipe::with_socket(
-            self.home(),
-            self.state(),
-            self.socket(),
-            VERSION,
-        ))
-    }
-
-    fn provider(&self, settings: CodexPipeSettings) -> CodexPipeProvider {
-        CodexPipeProvider::new(self.pipe(), settings)
-    }
-
-    /// Settings for [`MODEL`] on `provider_id`, with a pure catalog for it
-    /// written under the state directory, as every pipe step needs.
-    fn settings(&self, provider_id: &str) -> CodexPipeSettings {
-        let source = json!({"models": [{"slug": MODEL, "context_window": 272000}]});
-        let catalog = PureCatalog::build(source.to_string().as_bytes(), &[MODEL])
-            .unwrap()
-            .write(&self.state().join("catalog"))
-            .unwrap();
-        CodexPipeSettings::new(MODEL, provider_id, catalog)
-    }
-
-    /// What the fake saw so far.
-    fn record(&mut self) -> Value {
-        writeln!(self.stdin, "dump").unwrap();
-        self.stdin.flush().unwrap();
-        let mut line = String::new();
-        self.stdout.read_line(&mut line).unwrap();
-        assert_eq!(line.trim(), "dumped");
-        let bytes = std::fs::read(self.directory.path().join("record.json")).unwrap();
-        serde_json::from_slice(&bytes).unwrap()
-    }
-
-    /// The record once `ready` holds for it; the release of a thread runs
-    /// after the step returns.
-    async fn record_when(&mut self, ready: impl Fn(&Value) -> bool) -> Value {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            let record = self.record();
-            if ready(&record) {
-                return record;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "the fake never reached the expected state: {}",
-                summary(&record)
-            );
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    }
-
-    /// The record once every thread is released and unloaded.
-    async fn released(&mut self, threads: usize) -> Value {
-        self.record_when(|record| {
-            len(record, "unsubscribes") >= threads && len(record, "loaded_threads") == 0
-        })
-        .await
-    }
-}
-
-impl Drop for Fake {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-/// The record without the large parts, for failure messages.
-fn summary(record: &Value) -> Value {
-    let mut summary = record.clone();
-    for key in ["frames", "requests"] {
-        summary[key] = json!(len(record, key));
-    }
-    summary
-}
-
-fn len(record: &Value, key: &str) -> usize {
-    record[key].as_array().map_or(0, Vec::len)
-}
-
-fn no_violations(record: &Value) {
-    assert_eq!(record["violations"], json!([]), "{}", summary(record));
-    assert_eq!(record["codex_tool_executions"], 0, "{}", summary(record));
-}
-
-fn frames<'a>(record: &'a Value, method: &str) -> Vec<&'a Value> {
-    record["frames"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|frame| frame["method"] == method)
-        .collect()
-}
-
-fn tool(name: &str) -> ToolDefinition {
-    ToolDefinition {
-        name: name.into(),
-        description: format!("The {name} tool."),
-        parameters: json!({
-            "type": "object",
-            "properties": {"n": {"type": "integer"}},
-            "required": ["n"],
-        }),
-    }
-}
-
-fn request(messages: Vec<RequestMessage>, tools: &[&str]) -> CompletionRequest {
-    CompletionRequest {
-        messages,
-        tools: tools.iter().map(|name| tool(name)).collect(),
-        ..CompletionRequest::default()
-    }
-}
-
-fn hello() -> CompletionRequest {
-    request(
-        vec![
-            RequestMessage::system("You are Quip."),
-            RequestMessage::user("hi"),
-        ],
-        &["read"],
-    )
-}
-
-async fn drain(stream: &mut CodexPipeStream) -> (Vec<ModelEvent>, Option<ModelError>) {
-    let mut events = Vec::new();
-    loop {
-        match stream.next_event().await {
-            Ok(Some(event)) => events.push(event),
-            Ok(None) => return (events, None),
-            Err(error) => return (events, Some(error)),
-        }
-    }
-}
-
-fn texts(events: &[ModelEvent]) -> Vec<&str> {
-    events
-        .iter()
-        .filter_map(|event| match event {
-            ModelEvent::Text(text) => Some(text.as_str()),
-            _ => None,
-        })
-        .collect()
-}
-
-fn input_text(item: &Value) -> Option<&str> {
-    item["content"][0]["text"].as_str()
-}
+use std::{os::unix::fs::PermissionsExt, path::Path, time::Instant};
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_text_step_streams_and_completes_on_one_connection() {
@@ -1019,7 +792,7 @@ fn the_pipe_provider_names_nothing_outside_the_client() {
         }
         scanned += 1;
     }
-    assert!(scanned >= 5, "{scanned}");
+    assert!(scanned >= 8, "{scanned}");
 }
 
 /// Compares `actual` with the golden `name`, or rewrites the golden under
