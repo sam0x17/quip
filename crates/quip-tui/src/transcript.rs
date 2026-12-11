@@ -489,6 +489,19 @@ impl Transcript {
         self.push_notice(NoticeContent::Error(safe_text(&message)));
     }
 
+    /// An error shown ahead of the chat's history, as Pi shows a startup error before the
+    /// messages it renders after it.
+    pub(crate) fn add_error_before_history(&mut self, message: String) {
+        self.cached_width = None;
+        if self.notices.len() == 32 {
+            self.notices.pop_front();
+        }
+        self.notices.push_back(Notice {
+            after: None,
+            content: NoticeContent::Error(safe_text(&message)),
+        });
+    }
+
     /// Panel lines are untrusted display text; each is sanitized and kept on one row.
     pub(crate) fn add_panel(&mut self, label: &str, title: &str, lines: &[String]) {
         self.push_notice(NoticeContent::Panel(Panel {

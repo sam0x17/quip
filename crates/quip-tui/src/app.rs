@@ -503,6 +503,10 @@ struct App {
     /// The theme setting, the loaded themes and the terminal's color reports, which together
     /// decide the styles drawn.
     theme: ThemeController,
+    /// Errors raised while the picker hides the transcript, such as the startup theme fallback.
+    /// Opening a chat clears the transcript's notices, so these are shown after that, ahead of
+    /// the chat's history, where Pi shows them after its own picker.
+    held_errors: Vec<String>,
     /// Whether the terminal renders 24-bit color.
     truecolor: bool,
     /// Pi's keybinding actions and their keys. Key handling and the header's
@@ -590,6 +594,7 @@ impl Default for App {
             flashes: Vec::new(),
             copy_flash: false,
             theme: ThemeController::default(),
+            held_errors: Vec::new(),
             truecolor: false,
             // `run` replaces this with the detected platform's keymap before the first frame.
             keymap: Keymap::defaults(Platform::default()),
@@ -626,7 +631,12 @@ impl App {
     /// load, and redraw the transcript with it.
     fn apply_theme(&mut self) {
         if let Some(notice) = self.theme.apply() {
-            self.transcript.add_error(format!("Error: {notice}"));
+            let error = format!("Error: {notice}");
+            if self.screen == Screen::Picker {
+                self.held_errors.push(error);
+            } else {
+                self.transcript.add_error(error);
+            }
         }
         self.update_theme();
     }
@@ -969,6 +979,9 @@ impl App {
                 self.agent = None;
                 self.mailbox = None;
                 self.transcript.replace(&nodes);
+                for error in std::mem::take(&mut self.held_errors) {
+                    self.transcript.add_error_before_history(error);
+                }
                 self.reset_selection();
                 self.nodes = nodes;
                 self.preview = None;
@@ -3873,6 +3886,36 @@ mod tests {
         let mut app = attached();
         app.apply_theme();
         assert!(!drawn_screen(&mut app, 100, 20).contains("Error:"));
+    }
+
+    #[test]
+    fn a_theme_error_raised_over_the_picker_shows_in_the_chat_it_opens() {
+        // `quip resume` starts on the picker, which hides the transcript, and opening a chat
+        // clears the transcript's notices. Pi runs its picker first and shows the error after.
+        let existing = attached();
+        let nodes = vec![message(&existing, Role::User, "Prompt about opal")];
+        let mut app = App {
+            screen: Screen::Picker,
+            ..App::default()
+        };
+        app.theme = ThemeController::new(Registry::default(), Some("absent".into()), None, None);
+        app.apply_theme();
+        assert_eq!(app.theme.active(), "system");
+        app.update(Update::Attached {
+            ephemeral: false,
+            session: Box::new(existing.session.clone().unwrap()),
+            branch: existing.branch.clone().unwrap(),
+            nodes,
+            run: None,
+        });
+        let shown = drawn_screen(&mut app, 100, 30);
+        let error = shown
+            .find(" Error: Failed to load theme \"absent\": Theme not found: absent")
+            .unwrap_or_else(|| panic!("{shown}"));
+        assert!(shown.contains(" Fell back to the system theme."), "{shown}");
+        // As in Pi, the error comes before the chat's history.
+        assert!(error < shown.find("Prompt about opal").unwrap(), "{shown}");
+        assert!(app.held_errors.is_empty());
     }
 
     #[test]
