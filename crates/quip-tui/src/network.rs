@@ -595,6 +595,7 @@ pub(crate) async fn work(
     updates: mpsc::Sender<Update>,
 ) {
     let Launch { mode, setup } = launch;
+    let approve = setup.approve;
     let mut worker = Worker {
         paths,
         launch_setup: (setup != PreparedSetup::default()).then_some(setup),
@@ -636,7 +637,7 @@ pub(crate) async fn work(
         patches: Default::default(),
         agent_names: Default::default(),
         directory: Default::default(),
-        trust: Default::default(),
+        trust: trust::State::new(approve),
     };
     let initial = match mode {
         LaunchMode::New {
@@ -2018,7 +2019,15 @@ impl Worker {
         // Before the chat is shown, so its first chat model state already
         // has the flags' model and level. They stay until the chat is shown:
         // a bind that fails first applies them again when it is retried.
-        let setup_error = match self.launch_setup.clone() {
+        // `--approve` and `--no-approve` apply to every chat the client
+        // opens, before its trust is read.
+        let setup = self.launch_setup.clone().or_else(|| {
+            self.trust.approve().map(|approve| PreparedSetup {
+                approve: Some(approve),
+                ..PreparedSetup::default()
+            })
+        });
+        let setup_error = match setup {
             Some(setup) => self.apply_launch_setup(id, &setup).await.err(),
             None => None,
         };

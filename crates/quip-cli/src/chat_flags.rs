@@ -47,15 +47,15 @@ pub struct ChatFlags {
         overrides_with = "list_models"
     )]
     pub list_models: Option<Option<String>>,
-    /// Start the folder's current project MCP servers and extensions in the
+    /// Start the folder's current project MCP servers and extensions in each
     /// chat this command opens; the chat keeps this decision
     // Approves them as "this session only" does, for each chat the process
-    // opens; the terminal client applies it to the first chat it opens.
+    // opens, the terminal client's included.
     // Prompts, context files and skills load whatever the decision. The
     // later of the two flags wins.
     #[arg(short = 'a', long, overrides_with_all = ["approve", "no_approve"])]
     pub approve: bool,
-    /// Start none of the folder's project MCP servers and extensions in the
+    /// Start none of the folder's project MCP servers and extensions in each
     /// chat this command opens; the chat keeps this decision
     #[arg(long, overrides_with_all = ["approve", "no_approve"])]
     pub no_approve: bool,

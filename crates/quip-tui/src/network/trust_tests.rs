@@ -1,9 +1,9 @@
 //! Project trust in the worker: the attach that waits at the question, the
 //! one-second reads while it waits, choices for resources that changed,
-//! `/trust` and `/reload`'s question.
+//! `/trust`, `/reload`'s question and the launch flags for every chat.
 
 use super::*;
-use crate::network::trust::{CHANGED, CHILD, Choice, Read, UNAVAILABLE};
+use crate::network::trust::{CHANGED, CHILD, Choice, Read, State, UNAVAILABLE};
 
 type Stream = BufReader<tokio::net::UnixStream>;
 
@@ -490,6 +490,59 @@ async fn escape_shows_the_chat_and_the_same_resources_are_not_asked_about_again(
     })
     .await
     .expect("the attaches must finish within the timeout");
+}
+
+#[tokio::test]
+async fn the_approve_flags_apply_to_every_chat_the_client_opens() {
+    for approve in [true, false] {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (_directory, paths, listener) = fixture();
+            let (session, branch) = session();
+            let id = session.id;
+            let grant = if approve {
+                ProjectTrustChoice::TrustSession
+            } else {
+                ProjectTrustChoice::UntrustSession
+            };
+            let server = tokio::spawn(async move {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut stream = BufReader::new(socket);
+                for _ in 0..2 {
+                    bind(&mut stream, &session).await;
+                    let read = expect_read(&mut stream, id).await;
+                    reply(&mut stream, &read, trust(waiting(id, "sha256:one"))).await;
+                    let save = expect_save(&mut stream, id, grant, "sha256:one").await;
+                    let mut granted = decided(id, approve);
+                    granted.saved = None;
+                    granted.session_grant = Some(approve);
+                    reply(&mut stream, &save, trust(granted.clone())).await;
+                    let read = expect_read(&mut stream, id).await;
+                    reply(&mut stream, &read, trust(granted)).await;
+                    answer_shown(&mut stream, id, &branch).await;
+                }
+                listener
+            });
+            let (mut worker, mut rx) = trust_worker(paths);
+            worker.trust = State::new(Some(approve));
+            worker.launch_setup = Some(PreparedSetup {
+                approve: Some(approve),
+                ..PreparedSetup::default()
+            });
+            worker.attach(id).await.unwrap();
+            assert!(worker.launch_setup.is_none());
+            worker.attach(id).await.unwrap();
+            let _listener = server.await.unwrap();
+            let updates = drain(&mut rx);
+            assert!(questions(&updates).is_empty());
+            assert_eq!(shown(&updates), 2);
+            assert_eq!(
+                reads(&updates),
+                [(Read::Attached, approve), (Read::Attached, approve)]
+            );
+        })
+        .await
+        .expect("both chats must open within the timeout");
+    }
 }
 
 #[tokio::test]

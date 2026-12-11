@@ -131,9 +131,9 @@ journal format or the library APIs.
   `[Resource diagnostics]`.
   [Project trust](https://github.com/sam0x17/quip/blob/main/docs/development.md#project-trust)
 - `-a`/`--approve` and `--no-approve` (`-na`) start or ignore a folder's
-  project MCP servers and extensions in the chat a command opens, and the
-  chat keeps that decision. The terminal client applies them to the first
-  chat it opens. Without them, print mode says on stderr when a folder's
+  project MCP servers and extensions in each chat a command opens, and the
+  chat keeps that decision. The terminal client applies them to every chat
+  it opens. Without them, print mode says on stderr when a folder's
   resources are ignored because it is not trusted or because they changed.
   [Project trust](https://github.com/sam0x17/quip/blob/main/docs/development.md#project-trust)
 - Typing `/env ` offers `refresh`, and Tab completes it.

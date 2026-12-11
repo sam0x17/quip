@@ -58,6 +58,9 @@ pub(crate) struct Choice {
 /// The worker's project trust state.
 #[derive(Default)]
 pub(super) struct State {
+    /// The process's `--approve` (`true`) or `--no-approve` (`false`),
+    /// applied to every chat the client opens.
+    approve: Option<bool>,
     question: Option<Question>,
     /// Questions cancelled on this client, by chat and manifest digest,
     /// which are not asked again.
@@ -65,6 +68,17 @@ pub(super) struct State {
 }
 
 impl State {
+    pub(super) fn new(approve: Option<bool>) -> Self {
+        Self {
+            approve,
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn approve(&self) -> Option<bool> {
+        self.approve
+    }
+
     /// Whether an attach waits for the user's answer.
     pub(super) fn holds_attach(&self) -> bool {
         self.question
