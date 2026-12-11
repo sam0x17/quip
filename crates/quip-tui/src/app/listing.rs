@@ -90,9 +90,11 @@ impl App {
         // Found as the daemon finds it, from this terminal's environment,
         // which the chat's snapshot captured.
         let agent = crate::presentation::compat_agent_dir(|name| std::env::var_os(name));
+        let trust = self.trust_lines();
         let listing = Listing {
             inventory: &self.resources,
             extension_issues: &self.extension_issues,
+            trust: &trust,
             client: &self.client_resources,
             cwd: self
                 .session
@@ -133,6 +135,7 @@ struct Drawn {
     agent: Option<PathBuf>,
     quiet: bool,
     extension_issues: Vec<String>,
+    trust: Vec<String>,
     client: ClientResources,
     inventory: ResourceInventory,
 }
@@ -149,6 +152,7 @@ impl ListingCache {
                 && drawn.agent.as_deref() == listing.agent
                 && drawn.quiet == listing.quiet
                 && drawn.extension_issues == listing.extension_issues
+                && drawn.trust == listing.trust
                 && drawn.client == *listing.client
                 && drawn.inventory == *listing.inventory
         });
@@ -163,6 +167,7 @@ impl ListingCache {
                 agent: listing.agent.map(Path::to_path_buf),
                 quiet: listing.quiet,
                 extension_issues: listing.extension_issues.to_vec(),
+                trust: listing.trust.to_vec(),
                 client: listing.client.clone(),
                 inventory: listing.inventory.clone(),
             });
@@ -180,6 +185,10 @@ struct Listing<'a> {
     inventory: &'a ResourceInventory,
     /// Sanitized extension diagnostics, which carry no path or severity.
     extension_issues: &'a [String],
+    /// The project resources that do not start and the folder's trust
+    /// problems, which `[Resource diagnostics]` lists after the context
+    /// files' warnings.
+    trust: &'a [String],
     client: &'a ClientResources,
     /// The chat's working directory: `[Context]` shows paths relative to it,
     /// and from a daemon that sends no template groups, templates under its
@@ -356,7 +365,10 @@ impl Listing<'_> {
                     self.plain(&inventory.diagnostics)
                 } else {
                     sources.diagnostics(inventory.context_diagnostics.iter())
-                },
+                }
+                .into_iter()
+                .chain(self.plain(self.trust))
+                .collect(),
             ),
         ] {
             if !lines.is_empty() {

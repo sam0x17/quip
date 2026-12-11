@@ -1263,6 +1263,55 @@ extensions are ignored. Run quip trust status.` when some of a trusted
 folder's resources are new or changed. A daemon without project trust gets
 neither line.
 
+The terminal shows a chat only after its folder's trust is settled. Once it
+binds a chat, the client reads the chat's trust, waiting up to 10 seconds,
+and when resources wait for a decision it asks `Trust project folder?` with
+the folder, `This allows Quip to start project MCP servers and execute
+project extensions.`, up to eight of the new, changed and invalid resources,
+such as `new      MCP server notes: ./server.sh --stdio`, and the reference
+agent's choices: Trust, Trust parent folder, left out at `/`, Trust (this
+session only), Do not trust, and Do not trust (this session only). Before
+any chat is shown, the question is the whole screen; in a chat it takes the
+editor's place above the footer. It asks for chats opened with `/new`,
+`/resume`, `/fork` or the picker too, and after `/reload` finds resources
+waiting. It takes every key: Up or `k`, Down or `j`, Enter, and Escape or
+Ctrl+C, which never leaves the client. In a chat, Ctrl+O still toggles the
+tool display. Escape saves nothing: the chat is shown with only the
+resources already approved started, and this terminal does not ask again
+about the same resources in that chat. A launch prompt and a pending tree
+change wait for the answer. While the question is open the client reads the
+folder again every second. A decision saved elsewhere, such as with `quip
+trust allow`, closes it with `Trust decision saved elsewhere: trusted.` or
+`untrusted.`, and a folder whose path or resources changed is drawn again. A
+choice for resources that changed after they were shown is refused, and the
+question is drawn again with `Project resources changed; review them
+again.`; after a lost connection the folder is read again before anything is
+saved. A daemon without project trust, or one that does not answer in time,
+shows the chat without asking.
+
+`/trust` shows the folder, its saved decision (`none`, `trusted (<path>)`,
+`untrusted (<path>)`, or either with `inherited from <path>`), whether the
+chat trusts it now, and any resources pending review, then the choices
+without the session-only ones, marking the saved one with `✓` and starting
+on it. Enter saves the choice, which the chat applies at once, and reports
+`Saved trust decision: trusted.` or `untrusted.`; Escape closes it. In a
+child agent's chat it says `Child agents use the root chat's project
+trust.`, and with a daemon without project trust `Project trust is
+unavailable from this daemon. Run quip restart after updating.`
+
+When a chat is shown in a folder whose valid resources do not start, a
+warning line follows its messages, after a blank row when the chat has any:
+`This project is not trusted. Project MCP servers and extensions are
+ignored. Use /trust to save a trust decision.`, or for a trusted folder with
+new or changed resources, `Project resources changed since they were
+trusted. New or changed MCP servers and extensions are ignored. Use /trust
+to review them.` When a turn ends the client reads the folder again, and
+resources that changed during it add the second line, once for each set of
+resources. The startup listing's `[Resource diagnostics]` names each project
+resource that does not start, as `.quip/mcp.json notes: ignored until
+trusted (/trust)` or with the reason it can never start, then the folder's
+scan diagnostics and why saved decisions cannot be read.
+
 ### Native extensions
 
 A native extension is an executable that adds model tools, slash commands, and

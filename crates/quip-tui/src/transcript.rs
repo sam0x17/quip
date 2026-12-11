@@ -472,6 +472,9 @@ enum NoticeContent {
     Status(String),
     Error(String),
     Warning(String),
+    /// A line in the warning color without the `Warning: ` prefix, as the
+    /// reference agent draws its project trust warning.
+    TrustWarning(String),
     Panel(Panel),
     /// Whether the fullscreen keys apply.
     Hotkeys(bool),
@@ -1163,6 +1166,12 @@ impl Transcript {
         self.push_notice(NoticeContent::Warning(safe_text(&message)));
     }
 
+    /// The reference agent's project trust warning: a line in the warning
+    /// color, after a blank row only when something comes before it.
+    pub(crate) fn add_trust_warning(&mut self, message: String) {
+        self.push_notice(NoticeContent::TrustWarning(safe_text(&message)));
+    }
+
     /// Removes the warning lines [`Transcript::add_warning`] added for
     /// `message`.
     pub(crate) fn remove_warning(&mut self, message: &str) {
@@ -1211,7 +1220,9 @@ impl Transcript {
     /// Draws the notices `shown` picks, in the order they arrived.
     fn render_notices(&self, rows: &mut Rows, width: u16, shown: impl Fn(&Notice) -> bool) {
         for notice in self.notices.iter().filter(|notice| shown(notice)) {
-            rows.push(Line::raw(""));
+            if rows.pushed > 0 || !matches!(notice.content, NoticeContent::TrustWarning(_)) {
+                rows.push(Line::raw(""));
+            }
             // These are drawn as a `Text` component, which wraps at word boundaries, so a
             // URL or config key stays on one row when it fits.
             match &notice.content {
@@ -1224,6 +1235,9 @@ impl Transcript {
                 NoticeContent::Warning(message) => {
                     let message = format!("Warning: {message}");
                     rows.padded(&message, width, rows.theme.warning, Style::default(), true);
+                }
+                NoticeContent::TrustWarning(message) => {
+                    rows.padded(message, width, rows.theme.warning, Style::default(), true);
                 }
                 NoticeContent::Panel(panel) => {
                     let (card, text) = (rows.theme.custom, rows.theme.custom_text);

@@ -179,6 +179,7 @@ fn listing<'a>(
     Listing {
         inventory,
         extension_issues: issues,
+        trust: &[],
         client,
         cwd: Some(Path::new(CWD)),
         home: Some(Path::new(HOME)),
@@ -282,6 +283,7 @@ fn wrapping_keeps_empty_rows_and_breaks_around_cjk() {
         Listing {
             inventory,
             extension_issues: &[],
+            trust: &[],
             client: &NO_CLIENT,
             cwd: Some(Path::new("/w")),
             home: Some(Path::new(HOME)),
@@ -310,6 +312,7 @@ fn wrapping_keeps_empty_rows_and_breaks_around_cjk() {
     let rows = Listing {
         inventory: &inventory,
         extension_issues: &[],
+        trust: &[],
         client: &NO_CLIENT,
         cwd: Some(Path::new("/w")),
         home: Some(Path::new(HOME)),
@@ -417,6 +420,46 @@ fn quip_sections_follow_the_daemon_diagnostics_in_order() {
     assert_eq!(lines[heading].spans[0].style, role("warning"));
     assert_eq!(lines[heading + 1].spans[0].style, role("error"));
     assert_eq!(lines[heading + 2].spans[0].style, role("error"));
+}
+
+/// Project resources that do not start, the folder's own problems and an
+/// unreadable trust store follow the context files' warnings.
+#[test]
+fn resource_diagnostics_name_the_project_resources_that_do_not_start() {
+    let inventory = ResourceInventory {
+        context_diagnostics: vec![diagnostic(
+            DiagnosticSeverity::Warning,
+            Some("/home/u/proj/AGENTS.md"),
+            "resource exceeds its byte limit",
+        )],
+        ..Default::default()
+    };
+    let trust = [
+        ".quip/mcp.json notes: ignored until trusted (/trust)".to_owned(),
+        ".quip/mcp.json docs: define authenticated servers in ~/.quip/settings.toml".to_owned(),
+        "saved trust decisions cannot be read: fixture".to_owned(),
+    ];
+    for expanded in [false, true] {
+        let listing = Listing {
+            trust: &trust,
+            ..listing(&inventory, &[], &NO_CLIENT)
+        };
+        let rows = listing.rows(100, expanded);
+        assert_eq!(
+            text(&rows),
+            [
+                "[Resource diagnostics]",
+                "  ~/proj/AGENTS.md",
+                "    resource exceeds its byte limit",
+                "  .quip/mcp.json notes: ignored until trusted (/trust)",
+                "  .quip/mcp.json docs: define authenticated servers in ~/.quip/settings.toml",
+                "  saved trust decisions cannot be read: fixture",
+                "",
+            ]
+        );
+        assert_eq!(rows[0].spans[0].style, role("warning"));
+        assert_eq!(rows[3].spans[0].style, role("warning"));
+    }
 }
 
 #[test]
@@ -840,6 +883,7 @@ fn listing_follows_the_header_and_ctrl_o() {
     let path = Listing {
         inventory: &app.resources,
         extension_issues: &[],
+        trust: &[],
         client: &NO_CLIENT,
         cwd: None,
         home: std::env::var_os("HOME")

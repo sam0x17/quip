@@ -79,8 +79,11 @@ impl App {
             }
             return false;
         }
-        // The missing-directory question takes every other key before search
-        // and pause (env-robustness 4.5).
+        // The project trust dialogs, and the missing-directory question,
+        // take every other key before search and pause (env-robustness 4.5).
+        if self.trust_open() {
+            return self.trust_key(key, actions);
+        }
         if self.directory_prompt.is_some() {
             return self.directory_key(key, ctrl_c, actions);
         }

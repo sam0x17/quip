@@ -123,6 +123,13 @@ journal format or the library APIs.
   environment of its latest chat, and `allow` asks on a terminal or takes the
   reviewed `--digest` or `--yes`.
   [Project trust](https://github.com/sam0x17/quip/blob/main/docs/development.md#project-trust)
+- The terminal asks whether to trust a chat folder's project MCP servers and
+  extensions before it shows the chat, listing the new, changed and invalid
+  ones, and asks again after `/reload` finds new ones. `/trust` reviews and
+  saves the folder's decision. A chat whose project resources do not start
+  shows a warning line, and the startup listing names them under
+  `[Resource diagnostics]`.
+  [Project trust](https://github.com/sam0x17/quip/blob/main/docs/development.md#project-trust)
 - `-a`/`--approve` and `--no-approve` (`-na`) start or ignore a folder's
   project MCP servers and extensions in the chat a command opens, and the
   chat keeps that decision. The terminal client applies them to the first

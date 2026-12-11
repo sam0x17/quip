@@ -1,0 +1,818 @@
+//! The reference agent 1.8.0's startup trust dialog (`project-trust.js`
+//! through `extension-selector.js`), its `trust-selector.js` and its
+//! `renderProjectTrustWarningIfNeeded`, with Quip's resource lines.
+
+use super::*;
+use crate::app::tests::{attached, key, running};
+use crossterm::event::{KeyCode, KeyModifiers};
+use quip_types::{
+    ChangedPart, DecisionSource, DefaultProjectTrust, FolderDecision, ProjectResourceKind, Run,
+    SavedTrustDecision, TrustPromptReason,
+};
+use ratatui::{Terminal, backend::TestBackend};
+
+fn resource(
+    kind: ProjectResourceKind,
+    name: &str,
+    source: &str,
+    summary: &str,
+    state: ResourceTrustState,
+) -> ProjectResourceInfo {
+    let prefix = match kind {
+        ProjectResourceKind::Extension => "extension",
+        _ => "mcp",
+    };
+    ProjectResourceInfo {
+        id: format!("{prefix}/{name}"),
+        kind,
+        name: name.into(),
+        source: source.into(),
+        summary: summary.into(),
+        state,
+        admitted: false,
+    }
+}
+
+/// A first-seen folder with a new server, a changed extension and a server
+/// that can never start.
+fn view(session_id: SessionId) -> ProjectTrustView {
+    ProjectTrustView {
+        session_id,
+        root: "/work/foo".into(),
+        parent: Some("/work".into()),
+        saved: None,
+        session_grant: None,
+        folder: FolderDecision {
+            trusted: false,
+            source: DecisionSource::Undecided,
+        },
+        effective_trusted: false,
+        child_of: None,
+        policy: DefaultProjectTrust::Ask,
+        prompt: Some(TrustPromptReason::FirstSeen),
+        manifest_digest: "sha256:one".into(),
+        resources: vec![
+            resource(
+                ProjectResourceKind::McpStdio,
+                "notes",
+                ".quip/mcp.json",
+                "./server.sh --stdio",
+                ResourceTrustState::New,
+            ),
+            resource(
+                ProjectResourceKind::Extension,
+                "lint",
+                ".quip/extensions/lint",
+                ".quip/extensions/lint",
+                ResourceTrustState::Changed {
+                    parts: vec![ChangedPart::Executable],
+                },
+            ),
+            resource(
+                ProjectResourceKind::McpHttp,
+                "docs",
+                ".quip/mcp.json",
+                "https://host/mcp",
+                ResourceTrustState::Invalid {
+                    reason: "define authenticated servers in ~/.quip/settings.toml".into(),
+                },
+            ),
+        ],
+        omitted_resources: 0,
+        diagnostics: Vec::new(),
+        store_problem: None,
+    }
+}
+
+/// The folder trusted, with `lint` approved and `notes` new since.
+fn changed_view(session_id: SessionId) -> ProjectTrustView {
+    let mut view = view(session_id);
+    view.saved = Some(SavedTrustDecision {
+        path: view.root.clone(),
+        trusted: true,
+        inherited: false,
+    });
+    view.folder = FolderDecision {
+        trusted: true,
+        source: DecisionSource::Record {
+            path: view.root.clone(),
+        },
+    };
+    view.effective_trusted = true;
+    view.prompt = Some(TrustPromptReason::Changed);
+    view.manifest_digest = "sha256:two".into();
+    view.resources[1].state = ResourceTrustState::Approved;
+    view.resources[1].admitted = true;
+    view
+}
+
+fn text(lines: &[Line<'_>]) -> Vec<String> {
+    lines
+        .iter()
+        .map(|line| line.to_string().trim_end().to_owned())
+        .collect()
+}
+
+fn screen(app: &mut App, width: u16, height: u16) -> Vec<String> {
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+    terminal.draw(|frame| app.draw(frame)).unwrap();
+    let buffer = terminal.backend().buffer();
+    (0..height)
+        .map(|y| {
+            (0..width)
+                .map(|x| buffer[(x, y)].symbol())
+                .collect::<String>()
+                .trim_end()
+                .to_owned()
+        })
+        .collect()
+}
+
+fn rule(width: usize) -> String {
+    "─".repeat(width)
+}
+
+fn press(app: &mut App, code: KeyCode, actions: &mpsc::Sender<Action>) -> bool {
+    app.key(key(code, KeyModifiers::NONE), actions)
+}
+
+fn choice(action: Action) -> Choice {
+    match action {
+        Action::TrustChoice(choice) => *choice,
+        _ => panic!("expected a trust choice"),
+    }
+}
+
+/// The question's rows at 80 columns, as `project-trust.js` asks through
+/// the extension selector.
+fn question_rows() -> Vec<String> {
+    [
+        rule(80).as_str(),
+        "",
+        " Trust project folder?",
+        " /work/foo",
+        "",
+        " This allows Quip to start project MCP servers and execute project extensions.",
+        "",
+        " new      MCP server notes: ./server.sh --stdio",
+        " changed  extension lint: .quip/extensions/lint",
+        " invalid  MCP server docs: define authenticated servers in",
+        " ~/.quip/settings.toml",
+        "",
+        " → Trust",
+        "   Trust parent folder (/work)",
+        "   Trust (this session only)",
+        "   Do not trust",
+        "   Do not trust (this session only)",
+        "",
+        " ↑↓ navigate  enter select  escape/ctrl+c cancel",
+        "",
+        rule(80).as_str(),
+    ]
+    .map(str::to_owned)
+    .to_vec()
+}
+
+#[test]
+fn before_any_chat_the_question_is_the_whole_screen() {
+    let mut app = App::default();
+    let id = SessionId::new();
+    app.update(Update::TrustQuestion {
+        view: Box::new(view(id)),
+        status: None,
+    });
+    assert!(app.trust_startup());
+    let mut expected = question_rows();
+    expected.extend(std::iter::repeat_n(String::new(), 4));
+    assert_eq!(screen(&mut app, 80, 25), expected);
+
+    // Text wraps at word boundaries with one column of padding.
+    assert_eq!(
+        text(&app.trust_rows(40).unwrap()),
+        [
+            rule(40).as_str(),
+            "",
+            " Trust project folder?",
+            " /work/foo",
+            "",
+            " This allows Quip to start project MCP",
+            " servers and execute project",
+            " extensions.",
+            "",
+            " new      MCP server notes: ./server.sh",
+            " --stdio",
+            " changed  extension lint:",
+            " .quip/extensions/lint",
+            " invalid  MCP server docs: define",
+            " authenticated servers in",
+            " ~/.quip/settings.toml",
+            "",
+            " → Trust",
+            "   Trust parent folder (/work)",
+            "   Trust (this session only)",
+            "   Do not trust",
+            "   Do not trust (this session only)",
+            "",
+            " ↑↓ navigate  enter select",
+            " escape/ctrl+c cancel",
+            "",
+            rule(40).as_str(),
+        ]
+    );
+
+    // A refused choice shows why below the dialog.
+    app.update(Update::TrustQuestion {
+        view: Box::new(view(id)),
+        status: Some("fixture refusal".into()),
+    });
+    let rows = screen(&mut app, 80, 25);
+    assert_eq!(rows[..21], question_rows()[..]);
+    assert_eq!(rows[21], " fixture refusal");
+
+    // The chat shown closes it.
+    app.update(Update::TrustAnswered(id));
+    assert!(!app.trust_open());
+}
+
+#[test]
+fn the_question_leaves_out_the_parent_at_the_root_and_shows_at_most_eight_resources() {
+    let mut app = App::default();
+    let id = SessionId::new();
+    let mut view = view(id);
+    view.root = "/".into();
+    view.parent = None;
+    let new = view.resources[0].clone();
+    view.resources = (0..10)
+        .map(|index| ProjectResourceInfo {
+            id: format!("mcp/s{index}"),
+            name: format!("s{index}"),
+            ..new.clone()
+        })
+        .collect();
+    view.omitted_resources = 3;
+    app.update(Update::TrustQuestion {
+        view: Box::new(view),
+        status: None,
+    });
+    let rows = text(&app.trust_rows(80).unwrap());
+    assert_eq!(
+        rows[7..21],
+        [
+            " new      MCP server s0: ./server.sh --stdio",
+            " new      MCP server s1: ./server.sh --stdio",
+            " new      MCP server s2: ./server.sh --stdio",
+            " new      MCP server s3: ./server.sh --stdio",
+            " new      MCP server s4: ./server.sh --stdio",
+            " new      MCP server s5: ./server.sh --stdio",
+            " new      MCP server s6: ./server.sh --stdio",
+            " new      MCP server s7: ./server.sh --stdio",
+            " … and 5 more. Run quip trust status for the full list.",
+            "",
+            " → Trust",
+            "   Trust (this session only)",
+            "   Do not trust",
+            "   Do not trust (this session only)",
+        ]
+    );
+}
+
+#[test]
+fn the_question_takes_every_key_and_sends_the_choice_for_what_it_shows() {
+    let mut app = App {
+        fullscreen: true,
+        ..App::default()
+    };
+    let id = SessionId::new();
+    let (tx, mut rx) = mpsc::channel(8);
+    app.update(Update::TrustQuestion {
+        view: Box::new(view(id)),
+        status: None,
+    });
+    // Up stops at the first option; Down, `j` and `k` move.
+    press(&mut app, KeyCode::Up, &tx);
+    press(&mut app, KeyCode::Down, &tx);
+    press(&mut app, KeyCode::Char('j'), &tx);
+    press(&mut app, KeyCode::Char('k'), &tx);
+    press(&mut app, KeyCode::Char('j'), &tx);
+    // Typed text, paste, the search toggle and Ctrl+O do nothing.
+    press(&mut app, KeyCode::Char('x'), &tx);
+    app.key(
+        key(
+            KeyCode::Char('f'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        ),
+        &tx,
+    );
+    app.key(key(KeyCode::Char('f'), KeyModifiers::CONTROL), &tx);
+    let tools = app.tools;
+    app.key(key(KeyCode::Char('o'), KeyModifiers::CONTROL), &tx);
+    assert_eq!(app.tools, tools);
+    assert!(app.search.is_none());
+    assert!(app.editor.is_empty());
+    assert!(rx.try_recv().is_err());
+    assert_eq!(
+        text(&app.trust_rows(80).unwrap())[12..17],
+        [
+            "   Trust",
+            "   Trust parent folder (/work)",
+            " → Trust (this session only)",
+            "   Do not trust",
+            "   Do not trust (this session only)",
+        ]
+    );
+
+    assert!(!press(&mut app, KeyCode::Enter, &tx));
+    assert_eq!(
+        choice(rx.try_recv().unwrap()),
+        Choice {
+            session_id: id,
+            choice: ProjectTrustChoice::TrustSession,
+            root: "/work/foo".into(),
+            digest: "sha256:one".into(),
+        }
+    );
+    // Until the worker answers, keys wait.
+    press(&mut app, KeyCode::Down, &tx);
+    press(&mut app, KeyCode::Enter, &tx);
+    press(&mut app, KeyCode::Esc, &tx);
+    assert!(rx.try_recv().is_err());
+    assert!(app.trust_open());
+
+    // Drawn again for resources that changed: the selection stays.
+    let mut changed = changed_view(id);
+    changed.saved = None;
+    app.update(Update::TrustQuestion {
+        view: Box::new(changed),
+        status: Some(crate::network::trust::CHANGED.into()),
+    });
+    assert_eq!(app.status, "Project resources changed; review them again.");
+    press(&mut app, KeyCode::Down, &tx);
+    press(&mut app, KeyCode::Enter, &tx);
+    assert_eq!(
+        choice(rx.try_recv().unwrap()),
+        Choice {
+            session_id: id,
+            choice: ProjectTrustChoice::Untrust,
+            root: "/work/foo".into(),
+            digest: "sha256:two".into(),
+        }
+    );
+}
+
+#[test]
+fn escape_or_ctrl_c_at_the_question_saves_nothing_and_never_exits() {
+    for cancel in [
+        key(KeyCode::Esc, KeyModifiers::NONE),
+        key(KeyCode::Char('c'), KeyModifiers::CONTROL),
+    ] {
+        let mut app = App::default();
+        let id = SessionId::new();
+        let (tx, mut rx) = mpsc::channel(8);
+        app.update(Update::TrustQuestion {
+            view: Box::new(view(id)),
+            status: None,
+        });
+        assert!(!app.key(cancel, &tx), "{cancel:?} exited");
+        match rx.try_recv().unwrap() {
+            Action::TrustCancel { session_id, digest } => {
+                assert_eq!((session_id, digest.as_str()), (id, "sha256:one"));
+            }
+            _ => panic!("expected a cancel"),
+        }
+        // A second Ctrl+C waits for the chat as well.
+        assert!(!app.key(cancel, &tx));
+        assert!(rx.try_recv().is_err());
+    }
+}
+
+#[test]
+fn in_a_chat_the_question_takes_the_editors_place_above_the_footer() {
+    let mut app = attached();
+    let id = app.session.as_ref().unwrap().id;
+    let (tx, mut rx) = mpsc::channel(8);
+    app.editor.set_text("my draft").unwrap();
+    app.update(Update::TrustQuestion {
+        view: Box::new(view(id)),
+        status: None,
+    });
+    assert!(!app.trust_startup());
+    let rows = screen(&mut app, 80, 40);
+    let top = rows.iter().position(|row| *row == rule(80)).unwrap();
+    assert_eq!(rows[top - 1], "");
+    assert_eq!(rows[top..top + 21], question_rows()[..]);
+    assert_eq!(
+        rows[top + 21..],
+        [
+            "/project with spaces • A chat",
+            "?/0                                                                     no-model"
+        ]
+    );
+    assert!(!rows.iter().any(|row| row.contains("my draft")));
+    // Ctrl+O still reaches the tool output, as in the reference selector.
+    let tools = app.tools;
+    app.key(key(KeyCode::Char('o'), KeyModifiers::CONTROL), &tx);
+    assert_ne!(app.tools, tools);
+    assert!(rx.try_recv().is_err());
+    app.update(Update::TrustAnswered(id));
+    assert!(!app.trust_open());
+    assert_eq!(app.editor.text(), "my draft");
+}
+
+#[test]
+fn trust_opens_the_dialog_on_the_saved_decision() {
+    let mut app = attached();
+    let id = app.session.as_ref().unwrap().id;
+    let (tx, mut rx) = mpsc::channel(8);
+    app.editor.set_text("/trust").unwrap();
+    press(&mut app, KeyCode::Enter, &tx);
+    assert!(matches!(rx.try_recv(), Ok(Action::OpenTrust(session_id)) if session_id == id));
+    assert!(!app.trust_open());
+
+    let mut inherited = changed_view(id);
+    inherited.saved = Some(SavedTrustDecision {
+        path: "/work".into(),
+        trusted: true,
+        inherited: true,
+    });
+    app.update(Update::TrustDialog {
+        view: Box::new(inherited),
+        status: None,
+    });
+    assert_eq!(
+        text(&app.trust_rows(80).unwrap()),
+        [
+            rule(80).as_str(),
+            "",
+            " Project trust",
+            " /work/foo",
+            "",
+            " Saved decision: trusted (inherited from /work)",
+            " Current session: trusted",
+            " Pending review: 1 new or changed resource",
+            " new      MCP server notes: ./server.sh --stdio",
+            "",
+            "     Trust",
+            " → ✓ Trust parent folder (/work)",
+            "     Do not trust",
+            "",
+            " ↑↓ navigate  enter save  escape/ctrl+c cancel",
+            "",
+            rule(80).as_str(),
+        ]
+    );
+    assert_eq!(
+        text(&app.trust_rows(40).unwrap())[4..9],
+        [
+            "",
+            " Saved decision: trusted (inherited",
+            " from /work)",
+            " Current session: trusted",
+            " Pending review: 1 new or changed",
+        ]
+    );
+    // Escape closes it with no status.
+    press(&mut app, KeyCode::Esc, &tx);
+    assert!(!app.trust_open());
+    assert_eq!(app.status, "");
+    assert!(rx.try_recv().is_err());
+
+    // A saved decision for the folder itself; nothing pending.
+    let mut saved = view(id);
+    saved.saved = Some(SavedTrustDecision {
+        path: "/work/foo".into(),
+        trusted: false,
+        inherited: false,
+    });
+    saved.prompt = None;
+    saved.resources.truncate(1);
+    saved.resources[0].state = ResourceTrustState::Disabled;
+    app.update(Update::TrustDialog {
+        view: Box::new(saved),
+        status: None,
+    });
+    let rows = text(&app.trust_rows(80).unwrap());
+    assert_eq!(
+        rows[5..12],
+        [
+            " Saved decision: untrusted (/work/foo)",
+            " Current session: untrusted",
+            "",
+            "     Trust",
+            "     Trust parent folder (/work)",
+            " → ✓ Do not trust",
+            "",
+        ]
+    );
+    press(&mut app, KeyCode::Up, &tx);
+    press(&mut app, KeyCode::Up, &tx);
+    press(&mut app, KeyCode::Enter, &tx);
+    assert!(!app.trust_open());
+    assert_eq!(
+        choice(rx.try_recv().unwrap()),
+        Choice {
+            session_id: id,
+            choice: ProjectTrustChoice::Trust,
+            root: "/work/foo".into(),
+            digest: "sha256:one".into(),
+        }
+    );
+    app.update(Update::TrustSaved {
+        session_id: id,
+        trusted: true,
+    });
+    assert_eq!(app.status, "Saved trust decision: trusted.");
+    app.update(Update::TrustSaved {
+        session_id: id,
+        trusted: false,
+    });
+    assert_eq!(app.status, "Saved trust decision: untrusted.");
+
+    // With no saved decision the selection starts on Trust.
+    app.update(Update::TrustDialog {
+        view: Box::new(view(id)),
+        status: None,
+    });
+    assert_eq!(
+        text(&app.trust_rows(80).unwrap())[5..12],
+        [
+            " Saved decision: none",
+            " Current session: untrusted",
+            " Pending review: 2 new or changed resources",
+            " new      MCP server notes: ./server.sh --stdio",
+            " changed  extension lint: .quip/extensions/lint",
+            "",
+            " →   Trust",
+        ]
+    );
+}
+
+#[test]
+fn trust_says_why_it_has_no_dialog() {
+    let (tx, mut rx) = mpsc::channel(8);
+    let mut app = App::default();
+    assert!(!app.open_trust(&tx));
+    assert_eq!(app.status, "Open a chat before using /trust.");
+
+    let mut app = attached();
+    if let Some(session) = app.session.as_mut() {
+        session.root_id = SessionId::new();
+    }
+    app.editor.set_text("/trust").unwrap();
+    press(&mut app, KeyCode::Enter, &tx);
+    assert_eq!(
+        app.status,
+        "Child agents use the root chat's project trust."
+    );
+    assert!(rx.try_recv().is_err());
+    assert!(!app.trust_open());
+
+    // A dialog read for a chat no longer shown is not opened.
+    let mut app = attached();
+    app.update(Update::TrustDialog {
+        view: Box::new(view(SessionId::new())),
+        status: None,
+    });
+    assert!(!app.trust_open());
+}
+
+/// The transcript's rows, after the startup header.
+fn transcript(app: &mut App) -> Vec<String> {
+    let rows = text(&app.inline_document(100, 40));
+    let start = rows
+        .iter()
+        .position(|row| row.contains("Ask it how to use or"))
+        .expect("the startup header");
+    rows[start + 1..]
+        .iter()
+        .take_while(|row| !row.starts_with('─'))
+        .cloned()
+        .collect()
+}
+
+/// The rows `update` adds to the document.
+fn added(app: &mut App, update: Update) -> Vec<String> {
+    let before = text(&app.inline_document(100, 60));
+    app.update(update);
+    let after = text(&app.inline_document(100, 60));
+    let first = before
+        .iter()
+        .zip(&after)
+        .position(|(before, after)| before != after)
+        .unwrap_or(before.len());
+    after[first..first + after.len().saturating_sub(before.len())].to_vec()
+}
+
+#[test]
+fn a_shown_chat_warns_once_about_resources_that_do_not_start() {
+    let untrusted = |id| {
+        let mut view = view(id);
+        view.prompt = None;
+        view
+    };
+    // An empty chat gets the line with no blank row before it. The listing
+    // already names the resources.
+    let mut app = attached();
+    let id = app.session.as_ref().unwrap().id;
+    app.update(Update::Trust {
+        view: Box::new(untrusted(id)),
+        read: Read::Saved,
+    });
+    assert_eq!(
+        added(
+            &mut app,
+            Update::Trust {
+                view: Box::new(untrusted(id)),
+                read: Read::Attached,
+            },
+        ),
+        [
+            " This project is not trusted. Project MCP servers and extensions are ignored. Use /trust to save a",
+            " trust decision.",
+        ]
+    );
+
+    // Only invalid resources: nothing that trust would start, no line.
+    let mut app = attached();
+    let id = app.session.as_ref().unwrap().id;
+    let mut invalid = untrusted(id);
+    invalid.resources.drain(..2);
+    app.update(Update::Trust {
+        view: Box::new(invalid.clone()),
+        read: Read::Saved,
+    });
+    assert!(
+        added(
+            &mut app,
+            Update::Trust {
+                view: Box::new(invalid),
+                read: Read::Attached,
+            },
+        )
+        .is_empty()
+    );
+
+    // A chat with content gets a blank row before the line.
+    let mut app = attached();
+    let id = app.session.as_ref().unwrap().id;
+    app.transcript.add_notice("Earlier output".into(), true);
+    let mut trusted = changed_view(id);
+    trusted.prompt = None;
+    app.update(Update::Trust {
+        view: Box::new(trusted.clone()),
+        read: Read::Saved,
+    });
+    assert_eq!(
+        added(
+            &mut app,
+            Update::Trust {
+                view: Box::new(trusted.clone()),
+                read: Read::Attached,
+            },
+        )
+        .len(),
+        3
+    );
+    let rows = transcript(&mut app);
+    let line = rows
+        .iter()
+        .position(|row| row.contains("Project resources changed since"))
+        .unwrap();
+    assert_eq!(
+        rows[line - 2..line + 2],
+        [
+            " Earlier output",
+            "",
+            " Project resources changed since they were trusted. New or changed MCP servers and extensions are",
+            " ignored. Use /trust to review them.",
+        ]
+    );
+    let count = |app: &mut App| {
+        transcript(app)
+            .iter()
+            .filter(|row| row.contains("Project resources changed since"))
+            .count()
+    };
+    assert_eq!(count(&mut app), 1);
+
+    // A run that ends reads the folder again; the line is added once for
+    // each set of resources.
+    let (tx, mut rx) = mpsc::channel(8);
+    let run = |app: &mut App, tx: &mpsc::Sender<Action>| {
+        let mut running: Run = running(app);
+        app.update(Update::Run(Some(running.clone())));
+        running.state = RunState::Completed;
+        app.update(Update::Run(Some(running)));
+        app.send_trust_reads(tx);
+    };
+    run(&mut app, &tx);
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(Action::ReadTrust { session_id, read: Read::RunEnded }) if session_id == id
+    ));
+    app.update(Update::Trust {
+        view: Box::new(trusted.clone()),
+        read: Read::RunEnded,
+    });
+    assert_eq!(count(&mut app), 1, "the same resources warned again");
+    let mut more = trusted.clone();
+    more.manifest_digest = "sha256:three".into();
+    app.update(Update::Trust {
+        view: Box::new(more.clone()),
+        read: Read::RunEnded,
+    });
+    assert_eq!(count(&mut app), 2);
+    app.update(Update::Trust {
+        view: Box::new(more),
+        read: Read::RunEnded,
+    });
+    assert_eq!(count(&mut app), 2);
+    // After a run the untrusted line is not repeated.
+    let mut untrusted = untrusted(id);
+    untrusted.manifest_digest = "sha256:four".into();
+    app.update(Update::Trust {
+        view: Box::new(untrusted),
+        read: Read::RunEnded,
+    });
+    assert!(
+        !transcript(&mut app)
+            .iter()
+            .any(|row| row.contains("This project is not trusted."))
+    );
+    // A read for another chat changes nothing.
+    let mut other = trusted;
+    other.session_id = SessionId::new();
+    other.manifest_digest = "sha256:five".into();
+    app.update(Update::Trust {
+        view: Box::new(other),
+        read: Read::RunEnded,
+    });
+    assert_eq!(count(&mut app), 2);
+    // No run, no read.
+    app.send_trust_reads(&tx);
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn a_reload_reads_trust_for_the_chat_still_shown() {
+    let mut app = attached();
+    let id = app.session.as_ref().unwrap().id;
+    let (tx, mut rx) = mpsc::channel(1);
+    app.trust_reloaded(id);
+    // A full queue keeps the read for the next update.
+    tx.try_send(Action::Picker).unwrap();
+    app.send_trust_reads(&tx);
+    assert!(matches!(rx.try_recv(), Ok(Action::Picker)));
+    app.send_trust_reads(&tx);
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(Action::ReadTrust { session_id, read: Read::Reloaded }) if session_id == id
+    ));
+    app.send_trust_reads(&tx);
+    assert!(rx.try_recv().is_err());
+    // A read for a chat no longer shown is dropped.
+    app.trust_reloaded(SessionId::new());
+    app.send_trust_reads(&tx);
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn the_listing_names_project_resources_that_do_not_start() {
+    let mut app = attached();
+    let id = app.session.as_ref().unwrap().id;
+    assert!(app.trust_lines().is_empty());
+    let mut view = changed_view(id);
+    view.diagnostics = vec![".quip/mcp.json: server \"old\" has no command".into()];
+    view.store_problem = Some("saved trust decisions cannot be read: fixture".into());
+    app.update(Update::Trust {
+        view: Box::new(view),
+        read: Read::Saved,
+    });
+    assert_eq!(
+        app.trust_lines(),
+        [
+            ".quip/mcp.json notes: ignored until trusted (/trust)",
+            ".quip/mcp.json docs: define authenticated servers in ~/.quip/settings.toml",
+            ".quip/mcp.json: server \"old\" has no command",
+            "saved trust decisions cannot be read: fixture",
+        ]
+    );
+    // A saved decision's read adds no warning line.
+    assert!(
+        !transcript(&mut app)
+            .iter()
+            .any(|row| row.contains("Project resources changed"))
+    );
+    // The listing shows them under its diagnostics.
+    app.toggle_tool_output();
+    let rows = text(&app.inline_document(100, 60));
+    let heading = rows
+        .iter()
+        .position(|row| row.contains("[Resource diagnostics]"))
+        .unwrap_or_else(|| panic!("{rows:#?}"));
+    assert!(
+        rows[heading..]
+            .iter()
+            .any(|row| row.contains(".quip/mcp.json notes: ignored until trusted (/trust)")),
+        "{rows:#?}"
+    );
+}

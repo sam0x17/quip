@@ -16,6 +16,7 @@ mod resources;
 mod shell;
 mod summaries;
 mod tree;
+pub(crate) mod trust;
 
 pub(crate) use directory::{DirectoryChoice, DirectoryQuestion, Refused, asks_at_launch};
 pub(crate) use environment::{EnvironmentReport, SnapshotState};
@@ -211,6 +212,22 @@ pub(crate) enum Action {
     ShowEnvironment(SessionId),
     /// `/env refresh`: bind the chat to this client's environment.
     RefreshEnvironment(SessionId),
+    /// A project trust choice from the question or `/trust`.
+    TrustChoice(Box<trust::Choice>),
+    /// Escape at the trust question for these resources: nothing is saved,
+    /// the chat is shown, and this client does not ask about them again.
+    TrustCancel {
+        session_id: SessionId,
+        digest: String,
+    },
+    /// `/trust`: read the chat's project trust for its dialog.
+    OpenTrust(SessionId),
+    /// Read the attached chat's project trust again, after a run ended or
+    /// `/reload`.
+    ReadTrust {
+        session_id: SessionId,
+        read: trust::Read,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -415,6 +432,30 @@ pub(crate) enum Update {
     Environment(Box<EnvironmentReport>),
     /// `/env refresh` committed; the status says when it applies.
     EnvironmentRefreshed(String),
+    /// The chat's folder has project resources waiting for a decision: ask,
+    /// or draw the question again for a folder or resources that changed.
+    /// `status` says why it is drawn again.
+    TrustQuestion {
+        view: Box<ProjectTrustView>,
+        status: Option<String>,
+    },
+    /// The trust question for this chat closed.
+    TrustAnswered(SessionId),
+    /// `/trust`'s dialog, or the dialog again after a refused choice.
+    TrustDialog {
+        view: Box<ProjectTrustView>,
+        status: Option<String>,
+    },
+    /// A `/trust` choice was saved.
+    TrustSaved {
+        session_id: SessionId,
+        trusted: bool,
+    },
+    /// The chat's project trust, read for `read`.
+    Trust {
+        view: Box<ProjectTrustView>,
+        read: trust::Read,
+    },
 }
 
 /// A verified import waiting for the user's choice of directory. The daemon
@@ -595,6 +636,7 @@ pub(crate) async fn work(
         patches: Default::default(),
         agent_names: Default::default(),
         directory: Default::default(),
+        trust: Default::default(),
     };
     let initial = match mode {
         LaunchMode::New {
@@ -684,6 +726,7 @@ struct Worker {
     patches: patches::Patches,
     agent_names: names::Names,
     directory: directory::State,
+    trust: trust::State,
 }
 
 /// The directory upstream offers for an import whose recorded one is missing.
@@ -1076,6 +1119,22 @@ impl Worker {
             self.refresh_extension_commands(session_id);
             return Ok(());
         }
+        // Project trust answers its question while the attach waits for it.
+        match action {
+            Action::TrustChoice(choice) => return self.trust_choice(*choice).await,
+            Action::TrustCancel { session_id, digest } => {
+                return self.trust_cancel(session_id, digest).await;
+            }
+            Action::OpenTrust(session_id) => {
+                self.open_trust(session_id).await;
+                return Ok(());
+            }
+            Action::ReadTrust { session_id, read } => {
+                self.reread_trust(session_id, read).await;
+                return Ok(());
+            }
+            _ => {}
+        }
         let model_session = match &action {
             Action::ReadChatModels(session_id) => Some(*session_id),
             Action::SetChatModels(update) => Some(update.session_id),
@@ -1352,7 +1411,13 @@ impl Worker {
             }
             Action::SummarizeBranch(request) => self.start_branch_summary(request).await?,
             Action::Compact(request) => self.start_compaction(request).await?,
-            Action::RunShell(_) | Action::CancelShell { .. } | Action::CancelSummary(_) => {
+            Action::RunShell(_)
+            | Action::CancelShell { .. }
+            | Action::CancelSummary(_)
+            | Action::TrustChoice(_)
+            | Action::TrustCancel { .. }
+            | Action::OpenTrust(_)
+            | Action::ReadTrust { .. } => {
                 unreachable!("handled before action admission")
             }
             Action::Submit {
@@ -1957,6 +2022,33 @@ impl Worker {
             Some(setup) => self.apply_launch_setup(id, &setup).await.err(),
             None => None,
         };
+        let held = trust::Held {
+            session,
+            ephemeral,
+            setup_error,
+        };
+        let Some((held, view)) = self.trust_gate(held).await else {
+            return Ok(());
+        };
+        self.finish_attach(held, view, None).await
+    }
+
+    /// Shows a bound chat whose trust step passed: its history, then its
+    /// models, resources and extension commands, then the deferred tree
+    /// change and launch prompt. `view` gives the chat's trust warnings,
+    /// and `status` follows them.
+    async fn finish_attach(
+        &mut self,
+        held: trust::Held,
+        view: Option<ProjectTrustView>,
+        status: Option<String>,
+    ) -> Result<(), TuiError> {
+        let trust::Held {
+            session,
+            ephemeral,
+            setup_error,
+        } = held;
+        let id = session.id;
         self.leave_extension_command(Some(id));
         self.leave_mcp(Some(id));
         let branch = self.branch(session.active_branch).await?;
@@ -2004,6 +2096,16 @@ impl Worker {
                 }
                 None => self.error(error, None).await,
             }
+        }
+        if let Some(view) = view {
+            self.emit(Update::Trust {
+                view: Box::new(view),
+                read: trust::Read::Attached,
+            })
+            .await;
+        }
+        if let Some(status) = status {
+            self.emit(Update::Status(status)).await;
         }
         self.chat_model_state = None;
         self.chat_models(id, None, false).await;
@@ -2151,6 +2253,7 @@ impl Worker {
         self.tool_summaries.forget();
         self.patches.forget();
         self.agent_names.forget();
+        self.forget_trust(id);
         if self.pending_attach == Some(id) {
             self.pending_attach = None;
         }
@@ -2182,6 +2285,10 @@ impl Worker {
     }
 
     async fn refresh(&mut self) -> Result<(), TuiError> {
+        // An attach waiting at the trust question shows nothing yet.
+        if self.trust.holds_attach() {
+            return self.poll_trust().await;
+        }
         if let Some(id) = self.pending_attach {
             return self.attach(id).await;
         }
@@ -2270,6 +2377,8 @@ impl Worker {
         }
         self.retry_summaries().await;
         self.refresh_mailbox(session.id).await;
+        // `/reload`'s question reads the folder again while it waits.
+        self.poll_trust().await?;
         if self.goal_refresh.is_some_and(|at| Instant::now() >= at) {
             self.refresh_goal_card(session.id).await;
             self.refresh_agent_card(&session).await;

@@ -2,7 +2,8 @@
 //! menu (`extensions/mcp/ui.js`), the reference TUI's `SelectList`, and the
 //! extension `Selector` (`modes/interactive/components/extension-selector.js`),
 //! which also asks Quip's own questions: `/import`'s confirmation, the missing
-//! working directory choice and `/mcp reconnect`'s server choice. Rendering is
+//! working directory choice, `/mcp reconnect`'s server choice and the project
+//! trust question, and handles the `/trust` dialog's keys. Rendering is
 //! pure; the caller owns the dock and routes keys here. The upstream MIT
 //! notice is the license file in this crate's `src` directory.
 
@@ -61,7 +62,7 @@ impl Hint {
 /// Hints joined by `separator`. The reference agent wraps the hints of a frame
 /// footer in `dim`, but each hint resets the foreground, so separators keep the
 /// default color.
-fn hint_spans(hints: &[Hint], separator: &str) -> Vec<Span<'static>> {
+pub(super) fn hint_spans(hints: &[Hint], separator: &str) -> Vec<Span<'static>> {
     let mut spans = Vec::new();
     for (index, hint) in hints.iter().enumerate() {
         if index > 0 {
@@ -639,15 +640,14 @@ impl Selector {
     /// The reference agent's `opts.description`: a blank row and this text,
     /// wrapped, between the title and the options. An empty description shows
     /// nothing.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "kept for the questions that reuse the selector, such as the trust prompt"
-        )
-    )]
     pub(crate) fn with_description(mut self, description: impl Into<String>) -> Self {
         self.description = description.into();
+        self
+    }
+
+    /// Starts on the option at `index`, clamped to the options.
+    pub(crate) fn with_selected(mut self, index: usize) -> Self {
+        self.selected = index.min(self.options.len().saturating_sub(1));
         self
     }
 
