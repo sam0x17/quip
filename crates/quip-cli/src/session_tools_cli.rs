@@ -53,18 +53,19 @@ pub struct ToolsArgs {
     )]
     pub exclude_tools: Option<String>,
     /// Disable all tools by default (built-in and extension).
-    #[arg(long = "no-tools")]
+    #[arg(long = "no-tools", overrides_with = "no_tools")]
     pub no_tools: bool,
     /// Disable built-in tools by default but keep extension/custom tools enabled.
-    #[arg(long = "no-builtin-tools")]
+    #[arg(long = "no-builtin-tools", overrides_with = "no_builtin_tools")]
     pub no_builtin_tools: bool,
     /// Disable MCP servers and their tools.
-    #[arg(long = "no-mcp")]
+    #[arg(long = "no-mcp", overrides_with = "no_mcp")]
     pub no_mcp: bool,
     /// Clear the chat's saved selection, so only its ancestors' and the
     /// settings limit its tools.
     #[arg(
         long,
+        overrides_with = "reset",
         conflicts_with_all = ["tools", "exclude_tools", "no_tools", "no_builtin_tools", "no_mcp"]
     )]
     pub reset: bool,
@@ -273,6 +274,28 @@ mod tests {
             assert_eq!(error.to_string(), problem);
             assert_eq!(crate::exit::code_for(error.as_ref()), ExitCode::Usage);
         }
+    }
+
+    /// Like a repeated list, a repeated switch is accepted, and it counts
+    /// once.
+    #[test]
+    fn a_repeated_switch_is_accepted() {
+        assert_eq!(
+            flags(&["--no-mcp", "--no-tools", "--no-mcp", "--no-tools"]),
+            Some(ToolFlags {
+                no_tools: Some(NoTools::All),
+                no_mcp: true,
+                ..ToolFlags::default()
+            })
+        );
+        assert_eq!(
+            flags(&["--no-builtin-tools", "--no-builtin-tools"]),
+            Some(ToolFlags {
+                no_tools: Some(NoTools::Builtin),
+                ..ToolFlags::default()
+            })
+        );
+        assert_eq!(flags(&["--reset", "--reset"]), Some(ToolFlags::default()));
     }
 
     #[test]

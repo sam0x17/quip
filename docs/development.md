@@ -807,7 +807,8 @@ Without options it prints the chat's own flags with the revision a change
 expects, and the flags each ancestor saved, parent first, which cap the chat
 too. `--tools` (or `-t`), `--exclude-tools`, `--no-tools`,
 `--no-builtin-tools` and `--no-mcp` replace the whole selection, so an option
-left out is cleared, and the last of a repeated list wins. The command reads
+left out is cleared, the last of a repeated list wins, and a repeated switch
+counts once. The command reads
 the revision, then sends the change; when another client changed the
 selection in between, it reads it again and sends the change once more, and a
 second such change exits 3 with `quip: conflict: chat tool settings changed`.
