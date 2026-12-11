@@ -480,6 +480,41 @@ async fn writes_run_one_at_a_time_and_a_newer_change_replaces_a_queued_one() {
     );
 }
 
+/// Quitting waits for the writes still running or queued, so changes made
+/// just before quitting are saved; a write that does not finish holds the
+/// exit only until the limit.
+#[tokio::test]
+async fn quitting_waits_for_the_writes_not_finished() {
+    let (mut app, host, release) = opened(true, Vec::new());
+    let (actions, _) = mpsc::channel(4);
+    for setting in [
+        Setting::EditorPadding,
+        Setting::AutocompleteMaxVisible,
+        Setting::HideThinking,
+        Setting::QuietStartup,
+    ] {
+        select(&mut app, setting, &actions);
+        press(&mut app, KeyCode::Enter, &actions);
+    }
+    press(&mut app, KeyCode::Esc, &actions);
+    app.finish_pi_writes(&actions, Duration::from_millis(20))
+        .await;
+    assert!(app.pi_settings.saving());
+    assert_eq!(host.writes(), [recorded("ui.editor_padding_x", "0", "1")]);
+    release.send(true).unwrap();
+    app.finish_pi_settings(&actions).await;
+    assert!(!app.pi_settings.saving());
+    assert_eq!(
+        host.writes(),
+        [
+            recorded("ui.autocomplete_max_visible", "5", "7"),
+            recorded("appearance.hide_thinking", "false", "true"),
+            recorded("ui.quiet_startup", "false", "true"),
+        ]
+    );
+    assert_eq!(app.preferences.ui.editor_padding_x, 1);
+}
+
 /// A refused write restores the value its key showed before the first
 /// change not yet saved, here and in the list, and drops the key's queued
 /// write; the status says why.

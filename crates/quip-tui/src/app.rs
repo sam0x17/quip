@@ -300,6 +300,7 @@ pub(crate) async fn run(
         }
         dirty |= app.switch_pi_layout(&mut terminal, &mut layout, &mut terminal_mode)?;
     }
+    app.finish_pi_settings(&actions).await;
     app.logo_frame = 0;
     let size = terminal.terminal.size()?;
     terminal.finish(

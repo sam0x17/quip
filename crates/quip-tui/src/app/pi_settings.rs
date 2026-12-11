@@ -17,7 +17,10 @@ use quip_types::{
     DoubleEscapeAction, PiThinkingLevel, QuietStartup, ReasoningLevel, TreeFilterMode, TuiMode,
 };
 use ratatui::text::{Line, Span};
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::{
+    collections::{BTreeMap, HashMap, VecDeque},
+    time::Duration,
+};
 use tokio::sync::{mpsc, oneshot};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
@@ -35,6 +38,8 @@ const MAX_VISIBLE: usize = 10;
 /// Pi pads labels to the widest one, up to this many columns.
 const MAX_LABEL_WIDTH: usize = 36;
 const CHANGED_ELSEWHERE: &str = "Settings changed elsewhere. Reopen /pi-settings.";
+/// How long quitting waits for the saves not finished yet.
+const EXIT_WAIT: Duration = Duration::from_secs(5);
 const OVERLAYS_OPEN: &str = "Close active overlays before changing TUI mode";
 
 /// One row of the list, in Pi's order. Pi's other rows join at their
@@ -1076,24 +1081,51 @@ impl App {
         writes.running = Some(Running { write, result });
     }
 
-    /// Takes a finished save. A refused one restores the value the key
-    /// showed before its first unsaved change, in the panel and in this
-    /// terminal, and the status says why; a saved one says nothing, as Pi
-    /// says nothing.
+    /// Takes a finished save, as [`App::pi_write_finished`] describes.
     pub(super) fn poll_pi_settings(&mut self, actions: &mpsc::Sender<Action>) -> bool {
-        let writes = &mut self.pi_settings.writes;
-        let Some(running) = &mut writes.running else {
+        let Some(running) = &mut self.pi_settings.writes.running else {
             return false;
         };
         let outcome = match running.result.try_recv() {
             Ok(outcome) => outcome,
             Err(oneshot::error::TryRecvError::Empty) => return false,
-            Err(oneshot::error::TryRecvError::Closed) => Err(PreferenceRefusal::Failed(
-                "the settings write stopped".into(),
-            )),
+            Err(oneshot::error::TryRecvError::Closed) => Err(write_stopped()),
         };
+        self.pi_write_finished(outcome, actions);
+        true
+    }
+
+    /// Waits for the saves still running or queued when the terminal
+    /// quits, for at most [`EXIT_WAIT`], so a change made just before
+    /// quitting is kept, as Pi's synchronous writes keep it.
+    pub(super) async fn finish_pi_settings(&mut self, actions: &mpsc::Sender<Action>) {
+        self.finish_pi_writes(actions, EXIT_WAIT).await;
+    }
+
+    async fn finish_pi_writes(&mut self, actions: &mpsc::Sender<Action>, limit: Duration) {
+        let deadline = tokio::time::Instant::now() + limit;
+        while let Some(running) = &mut self.pi_settings.writes.running {
+            let outcome = match tokio::time::timeout_at(deadline, &mut running.result).await {
+                Ok(Ok(outcome)) => outcome,
+                Ok(Err(_)) => Err(write_stopped()),
+                Err(_) => return,
+            };
+            self.pi_write_finished(outcome, actions);
+        }
+    }
+
+    /// Ends the running save with its outcome and starts the next one. A
+    /// refused save restores the value the key showed before its first
+    /// unsaved change, in the panel and in this terminal, and the status
+    /// says why; a saved one says nothing, as Pi says nothing.
+    fn pi_write_finished(
+        &mut self,
+        outcome: Result<(), PreferenceRefusal>,
+        actions: &mpsc::Sender<Action>,
+    ) {
+        let writes = &mut self.pi_settings.writes;
         let Some(Running { write, .. }) = writes.running.take() else {
-            return false;
+            return;
         };
         match outcome {
             Ok(()) => {
@@ -1139,8 +1171,11 @@ impl App {
             }
         }
         self.start_pi_write();
-        true
     }
+}
+
+fn write_stopped() -> PreferenceRefusal {
+    PreferenceRefusal::Failed("the settings write stopped".into())
 }
 
 mod levels;
