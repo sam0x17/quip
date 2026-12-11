@@ -19,6 +19,7 @@ include = [
     # run in CI, not from the package.
     "!tests/external_export.rs",
     "!tests/foreign_import.rs",
+    "!tests/read_pages.rs",
     "!tests/session_transfer.rs",
     "!tests/turn_execution.rs",
     "!tests/turn_execution/**",
@@ -74,10 +75,10 @@ quip-test-support = { path = "../quip-test-support" }
 quip-types = { workspace = true, features = ["fault-injection"] }
 tempfile.workspace = true
 
-# Runs a real shell, whose helpers re-execute this binary, so it has no harness.
+# Runs real shells, whose helpers re-execute this binary, so it has no harness.
 [[test]]
-name = "bash_timeout"
-path = "tests/bash_timeout.rs"
+name = "real_shell"
+path = "tests/real_shell.rs"
 harness = false
 required-features = ["server"]
 

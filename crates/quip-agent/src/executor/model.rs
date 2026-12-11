@@ -61,9 +61,12 @@ impl Executor {
         }
     }
 
+    /// Summarize older context into a checkpoint. `fixed` is the fixed
+    /// prompt of the request that needs the room; where the engine counts
+    /// tokens, the plan uses its count instead of the estimate in `costs`.
     pub(super) async fn compact(
         &self,
-        (lease, provider): (RunLease, &OpenAiProvider),
+        (lease, provider, fixed): (RunLease, &OpenAiProvider, &FixedPrompt),
         loaded: &LoadedContext,
         policy: CompactionPolicy,
         costs: &ContextCosts,
@@ -71,6 +74,22 @@ impl Executor {
         (cancellation, revoked): (&Cancellation, Option<&Cancellation>),
     ) -> Result<Compacted, ExecutorError> {
         let span = perf::span(perf::Kind::Compaction);
+        let mut costs = costs.clone();
+        if self.fixed_counts.get(fixed).is_none() {
+            match self
+                .count_fixed(provider, fixed, (cancellation, revoked))
+                .await
+            {
+                FixedCount::Counted(tokens) => {
+                    costs.fixed = costs.fixed.with_counted_prompt(tokens);
+                }
+                FixedCount::Unavailable => {}
+                FixedCount::Cancelled => {
+                    return Err(ExecutorError::Invariant("compaction cancelled".into()));
+                }
+                FixedCount::Revoked => return Err(ExecutorError::EngineDisabled),
+            }
+        }
         // The notes follow the summary in every later request, so the plan
         // makes room for them as it does for the system prompt.
         let notes = self
@@ -78,7 +97,6 @@ impl Executor {
             .controller_notes(loaded.branch.session_id)
             .await?
             .unwrap_or_default();
-        let mut costs = costs.clone();
         costs.fixed.other = costs
             .fixed
             .other

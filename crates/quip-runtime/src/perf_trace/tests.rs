@@ -342,10 +342,10 @@ async fn a_client_round_trip_records_sizes_and_times_without_content() {
         let response = ServerResponse {
             version: request.version,
             request_id: request.request_id,
-            result: Err(ProtocolError {
-                code: ErrorCode::InvalidRequest,
-                message: format!("refused {MARKER}"),
-            }),
+            result: Err(ProtocolError::new(
+                ErrorCode::InvalidRequest,
+                format!("refused {MARKER}"),
+            )),
         };
         let encoded = framing::encode_frame(&response).unwrap();
         framing::write_encoded(stream.get_mut(), &encoded)

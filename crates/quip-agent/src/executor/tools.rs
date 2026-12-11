@@ -1,4 +1,5 @@
 use super::coordinated::{ModelTool, preserve_wait_marker, refusal, wait_registered};
+use super::refusal::{Dispatch, answer_run_refusal};
 use super::*;
 
 #[derive(Default)]
@@ -16,7 +17,7 @@ impl Executor {
         branch: &mut Branch,
         call: (String, String, serde_json::Value),
         existing: Option<&ToolInvocation>,
-        cancellation: Cancellation,
+        (cancellation, stop): (Cancellation, &Cancellation),
         answer: Option<AnswerTools>,
         progress: &mut Progress,
     ) -> Result<Option<TurnOutcome>, ExecutorError> {
@@ -80,6 +81,48 @@ impl Executor {
                 .await
                 .map(Some);
         }
+        // Decided before the start, so a refused call never reaches the
+        // dispatch boundary: it settles from prepared, and a crash first
+        // leaves it prepared, to be decided again. An answer run's own
+        // limits come first and keep their text. A call that only the
+        // settings can decide while they cannot be read neither starts nor
+        // is refused until they read again.
+        if let Some(tools) = answer
+            && !answer_permits(tools, &name, &arguments)
+        {
+            let refused = answer_run_refusal(answer_refusal(tools));
+            self.settle(lease, branch, tool.id, bridge::tool_outcome(refused))
+                .await?;
+            return Ok(None);
+        }
+        loop {
+            let Some(decided) = self
+                .check_before_start(&name, &arguments, &cancellation)
+                .await?
+            else {
+                return self
+                    .pause(lease, "turn cancelled before tool dispatch")
+                    .await
+                    .map(Some);
+            };
+            match decided {
+                Dispatch::Run => break,
+                Dispatch::Refuse(result) => {
+                    self.settle(lease, branch, tool.id, bridge::tool_outcome(result))
+                        .await?;
+                    return Ok(None);
+                }
+                // Nothing has started, so a boundary pause ends the wait.
+                Dispatch::Hold { keys, .. } => {
+                    if let Some(outcome) = self
+                        .hold(lease, keys, (&cancellation, Some(stop), None), progress)
+                        .await?
+                    {
+                        return Ok(Some(outcome));
+                    }
+                }
+            }
+        }
         let Some(started) = self
             .dispatch_command(lease, Command::StartTool { lease, id: tool.id })
             .await?
@@ -118,14 +161,25 @@ impl Executor {
         let worker = tokio::task::spawn_blocking(move || {
             handle.block_on(handoff.scope(move || async move {
                 let execute_span = perf::span(perf::Kind::ToolExecute);
-                let result = if let Some(tools) = answer
+                // Again, for a change in the moment since the check above.
+                // An answer run's own limits come first, as they did there.
+                let refused = if let Some(tools) = answer
                     && !answer_permits(tools, &name, &arguments)
                 {
-                    Err(ToolError::Refused(answer_refusal(tools)))
-                } else if !owner.tool_permitted(&name, owner.current_permissions()) {
-                    Err(ToolError::Refused(format!(
-                        "Tool {name} exceeds this agent's permissions."
-                    )))
+                    Some(answer_run_refusal(answer_refusal(tools)))
+                } else {
+                    match owner.dispatch_check(&name, &arguments) {
+                        Dispatch::Run => None,
+                        Dispatch::Refuse(result) => Some(result),
+                        Dispatch::Hold { capability, keys } => Some(permission_refusal(
+                            &name,
+                            capability,
+                            &Cause::SettingsUnreadable(keys),
+                        )),
+                    }
+                };
+                let result = if let Some(refused) = refused {
+                    Ok(refused)
                 } else if let Some(model_tool) = ModelTool::named(&name) {
                     owner
                         .coordinated_call(
@@ -263,9 +317,7 @@ impl Executor {
             let source =
                 self.blobs
                     .put(bytes.as_slice(), "application/json", bytes.len() as u64)?;
-            let mut details = serde_json::json!({"details_blob": source});
-            preserve_wait_marker(&outcome.structured_content, &mut details);
-            outcome.structured_content = details;
+            outcome.structured_content = moved_details(&outcome.structured_content, source);
         }
         let result = self
             .command(Command::SettleToolAndAppend {
@@ -388,6 +440,50 @@ impl Executor {
         }
         Ok(result)
     }
+}
+
+/// Structured content too large for the journal record moves to a blob.
+/// The record keeps the wait marker and the small facts clients draw the
+/// call from, which the journal's tool summaries read: display facts, the
+/// exit code, wall time, uncertainty, whether Quip stopped the command at
+/// its timeout or output limit, and the status and job of a command that
+/// moved into a background job.
+fn moved_details(structured: &serde_json::Value, source: BlobRef) -> serde_json::Value {
+    /// The longest string fact kept; a job ID is 36 bytes.
+    const MAX_FACT_BYTES: usize = 64;
+    let mut details = serde_json::json!({"details_blob": source});
+    preserve_wait_marker(structured, &mut details);
+    for key in [
+        "exit_code",
+        "wall_time_seconds",
+        "outcome_unknown",
+        "timed_out",
+        "output_limit",
+    ] {
+        if let Some(value) = structured
+            .get(key)
+            .filter(|value| value.is_number() || value.is_boolean())
+        {
+            details[key] = value.clone();
+        }
+    }
+    for key in ["status", "job"] {
+        if let Some(value) = structured.get(key).filter(|value| {
+            value
+                .as_str()
+                .is_some_and(|text| text.len() <= MAX_FACT_BYTES)
+        }) {
+            details[key] = value.clone();
+        }
+    }
+    if let Some(display) = structured
+        .get("display")
+        .filter(|display| display.is_object())
+        .filter(|display| serialized_size(display, MAX_TOOL_DISPLAY_BYTES).is_some())
+    {
+        details["display"] = display.clone();
+    }
+    details
 }
 
 struct ToolDropGuard(Cancellation);
@@ -521,5 +617,79 @@ pub fn tool_effect(name: &str) -> EffectKind {
         "write" | "edit" | "agent_spawn" | "agent_send" | "agent_wait" | "agent_interrupt"
         | "agent_follow_up" | "git_integrate" | "git_worktree" => EffectKind::Mutating,
         _ => EffectKind::Unknown,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn moved_details_keep_small_facts_beside_the_blob() {
+        let source = BlobRef {
+            sha256: "0".repeat(64),
+            byte_length: 40_000,
+            media_type: "application/json".into(),
+        };
+        let structured = json!({
+            "patch": "x".repeat(40_000),
+            "exit_code": 1,
+            "wall_time_seconds": 3.25,
+            "outcome_unknown": false,
+            "timed_out": true,
+            "output_limit": false,
+            "agent_wait_registered": true,
+            "display": {"lines": 61, "added": 6, "removed": 4, "hunks": 2, "created": true},
+        });
+        assert_eq!(
+            moved_details(&structured, source.clone()),
+            json!({
+                "details_blob": source,
+                "agent_wait_registered": true,
+                "exit_code": 1,
+                "wall_time_seconds": 3.25,
+                "outcome_unknown": false,
+                "timed_out": true,
+                "output_limit": false,
+                "display": {"lines": 61, "added": 6, "removed": 4, "hunks": 2, "created": true},
+            })
+        );
+        // A command that moved into a background job keeps its status and
+        // job, so its summary still says it is running.
+        let job = "0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b";
+        let detached = json!({
+            "status": "detached",
+            "job": job,
+            "pid": 4242,
+            "output_so_far": "x".repeat(40_000),
+            "outcome_unknown": false,
+        });
+        assert_eq!(
+            moved_details(&detached, source.clone()),
+            json!({
+                "details_blob": source,
+                "status": "detached",
+                "job": job,
+                "outcome_unknown": false,
+            })
+        );
+        let oversized = json!({
+            "exit_code": "1",
+            "outcome_unknown": null,
+            "timed_out": "yes",
+            "output_limit": [true],
+            "status": "x".repeat(65),
+            "job": 7,
+            "display": {"note": "x".repeat(MAX_TOOL_DISPLAY_BYTES)},
+        });
+        assert_eq!(
+            moved_details(&oversized, source.clone()),
+            json!({"details_blob": source})
+        );
+        assert_eq!(
+            moved_details(&json!({"display": [1]}), source.clone()),
+            json!({"details_blob": source})
+        );
     }
 }

@@ -1,24 +1,40 @@
-//! A real `bash` call through the daemon. The shell's process gate and guard
-//! re-execute the current binary, so this target has no test harness: its
-//! `main` serves those helper roles before running the test.
+//! Real shell commands through the daemon: a model's `bash` call and a
+//! user's `!` command. The shell's process gate and guard re-execute the
+//! current binary, so this target has no test harness: its `main` serves
+//! those helper roles before running the tests. A target with a harness
+//! cannot serve them; its shells fail before their commands start.
 
-use quip_runtime::{Client, EnvironmentStore, ExecutionConfig, RuntimePaths, serve_with_executor};
+use quip_runtime::{
+    Client, EnvironmentStore, ExecutionConfig, RuntimeError, RuntimePaths, serve_with_executor,
+};
 use quip_types::*;
 use serde_json::{Value, json};
 use std::{
     ffi::OsString,
     fs,
     os::unix::fs::{DirBuilderExt, PermissionsExt},
+    pin::Pin,
     time::Duration,
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
     sync::oneshot,
+    task::JoinHandle,
     time::{sleep, timeout},
 };
 
-const NAME: &str = "root_continues_after_a_bash_timeout";
+type Test = fn() -> Pin<Box<dyn Future<Output = ()>>>;
+
+/// The tests, run one after another, each on its own runtime.
+const TESTS: [(&str, Test); 2] = [
+    ("root_continues_after_a_bash_timeout", || {
+        Box::pin(root_continues_after_a_bash_timeout())
+    }),
+    ("deleting_a_chat_is_refused_while_it_runs_a_shell", || {
+        Box::pin(deleting_a_chat_is_refused_while_it_runs_a_shell())
+    }),
+];
 
 fn main() {
     let mut args = std::env::args().skip(1);
@@ -29,22 +45,27 @@ fn main() {
         _ => {}
     }
     let (list, selected) = selection(std::env::args().skip(1));
+    let tests = TESTS.iter().filter(|(name, _)| selected(name));
     if list {
-        if selected {
-            println!("{NAME}: test");
+        for (name, _) in tests {
+            println!("{name}: test");
         }
         return;
     }
-    if !selected {
-        println!("test result: ok. 0 passed; 0 failed; 1 filtered out");
-        return;
+    let mut passed = 0;
+    for (name, test) in tests {
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(test());
+        println!("test {name} ... ok");
+        passed += 1;
     }
-    tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .unwrap()
-        .block_on(root_continues_after_a_bash_timeout());
-    println!("test {NAME} ... ok");
+    println!(
+        "test result: ok. {passed} passed; 0 failed; {} filtered out",
+        TESTS.len() - passed
+    );
 }
 
 /// The libtest options whose value follows as a separate argument.
@@ -57,10 +78,10 @@ const VALUED: [&str; 6] = [
     "-Z",
 ];
 
-/// Read libtest arguments as the harness would: whether to list, and whether
-/// this one test is selected by the filters, `--skip`, `--exact` and
-/// `--ignored`. Option values are not filters.
-fn selection(args: impl IntoIterator<Item = String>) -> (bool, bool) {
+/// Read libtest arguments as the harness would: whether to list, and which
+/// tests the filters, `--skip`, `--exact` and `--ignored` select. Option
+/// values are not filters.
+fn selection(args: impl IntoIterator<Item = String>) -> (bool, impl Fn(&str) -> bool) {
     let (mut list, mut exact, mut ignored) = (false, false, false);
     let (mut filters, mut skips) = (Vec::new(), Vec::new());
     let mut args = args.into_iter();
@@ -81,16 +102,18 @@ fn selection(args: impl IntoIterator<Item = String>) -> (bool, bool) {
             _ => filters.push(arg),
         }
     }
-    let matches = |pattern: &String| {
-        if exact {
-            NAME == pattern
-        } else {
-            NAME.contains(pattern.as_str())
-        }
+    let selected = move |name: &str| {
+        let matches = |pattern: &String| {
+            if exact {
+                name == pattern
+            } else {
+                name.contains(pattern.as_str())
+            }
+        };
+        !ignored
+            && (filters.is_empty() || filters.iter().any(matches))
+            && !skips.iter().any(matches)
     };
-    let selected = !ignored
-        && (filters.is_empty() || filters.iter().any(matches))
-        && !skips.iter().any(matches);
     (list, selected)
 }
 
@@ -145,9 +168,25 @@ async fn reply(stream: &mut TcpStream, delta: Value, finish: &str) {
     bounded(stream.shutdown()).await.unwrap();
 }
 
-async fn root_continues_after_a_bash_timeout() {
+/// What stops a fixture daemon and removes its directories.
+struct Daemon {
+    _directory: tempfile::TempDir,
+    shutdown: oneshot::Sender<()>,
+    server: JoinHandle<Result<(), RuntimeError>>,
+}
+
+impl Daemon {
+    async fn stop(self) {
+        self.shutdown.send(()).unwrap();
+        bounded(self.server).await.unwrap().unwrap();
+    }
+}
+
+/// Starts a daemon whose shell helpers are this binary, with a fake model
+/// endpoint and one chat.
+async fn start() -> (Daemon, TcpListener, Client, Session) {
     let directory = tempfile::Builder::new()
-        .prefix("quip-bash-timeout-")
+        .prefix("quip-real-shell-")
         .tempdir_in("/tmp")
         .unwrap();
     fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700)).unwrap();
@@ -202,7 +241,7 @@ async fn root_continues_after_a_bash_timeout() {
             branch_id: BranchId::new(),
             parent_id: None,
             cwd: cwd.to_str().unwrap().into(),
-            name: "bash timeout fixture".into(),
+            name: "real shell fixture".into(),
             environment: Some(environment),
         }))),
     )
@@ -213,6 +252,16 @@ async fn root_continues_after_a_bash_timeout() {
     let CommandResult::Session(session) = created.result else {
         panic!("expected a session");
     };
+    let daemon = Daemon {
+        _directory: directory,
+        shutdown,
+        server,
+    };
+    (daemon, listener, client, session)
+}
+
+async fn root_continues_after_a_bash_timeout() {
+    let (daemon, listener, mut client, session) = start().await;
     let run_id = RunId::new();
     ask(
         &mut client,
@@ -223,6 +272,7 @@ async fn root_continues_after_a_bash_timeout() {
             expected_revision: 0,
             user_node_id: NodeId::new(),
             message: Message::text(Role::User, "Run the slow check."),
+            supersede: None,
         }))),
     )
     .await;
@@ -285,6 +335,101 @@ async fn root_continues_after_a_bash_timeout() {
     assert_eq!(outcome.structured_content["timed_out"], true);
     assert_eq!(outcome.structured_content["outcome_unknown"], false);
     drop(client);
-    shutdown.send(()).unwrap();
-    bounded(server).await.unwrap().unwrap();
+    daemon.stop().await;
+}
+
+/// Sends `ArchiveSession` for the chat at its current revision.
+async fn archive(client: &mut Client, session: &Session) -> Result<ServerResult, RuntimeError> {
+    let ServerResult::Session(current) = ask(
+        client,
+        ClientAction::GetSession {
+            session_id: session.id,
+        },
+    )
+    .await
+    else {
+        panic!("expected session");
+    };
+    let archive = CommandRequest::new(Command::ArchiveSession {
+        session_id: session.id,
+        expected_revision: current.metadata_revision,
+    });
+    bounded(client.request(ClientAction::Execute(Box::new(archive)))).await
+}
+
+async fn user_shell(client: &mut Client, action: UserShellAction) -> UserShellRecord {
+    match ask(client, ClientAction::UserShell(Box::new(action))).await {
+        ServerResult::UserShell(Some(record)) => *record,
+        other => panic!("expected a shell record, got {other:?}"),
+    }
+}
+
+/// Inspects a `!` command until `until` accepts its record.
+async fn inspect_until(
+    client: &mut Client,
+    scope: UserShellScope,
+    id: CommandId,
+    until: impl Fn(&UserShellRecord) -> bool,
+) -> UserShellRecord {
+    bounded(async {
+        loop {
+            let record = user_shell(client, UserShellAction::Inspect { scope, id }).await;
+            if until(&record) {
+                break record;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+}
+
+/// A `!` command holds its chat until it ends.
+async fn deleting_a_chat_is_refused_while_it_runs_a_shell() {
+    let (daemon, _listener, mut client, session) = start().await;
+    let shell = UserShellRequest {
+        id: CommandId::new(),
+        session_id: session.id,
+        branch_id: session.active_branch,
+        command: "echo started; sleep 30".into(),
+        exclude_from_context: true,
+    };
+    let (scope, id) = (shell.scope(), shell.id);
+    let started = user_shell(&mut client, UserShellAction::Start(shell)).await;
+    assert_eq!(started.status, UserShellStatus::Running, "{started:?}");
+    // Until the command prints, only the shell's helpers have started, and a
+    // shell whose helpers fail also holds the chat for that moment.
+    let running = inspect_until(&mut client, scope, id, |shell| {
+        shell.status != UserShellStatus::Running || shell.output.contains("started")
+    })
+    .await;
+    assert_eq!(running.status, UserShellStatus::Running, "{running:?}");
+
+    let refused = archive(&mut client, &session).await;
+    let shell = user_shell(&mut client, UserShellAction::Inspect { scope, id }).await;
+    assert!(
+        matches!(
+            &refused,
+            Err(RuntimeError::Remote(ProtocolError { code: ErrorCode::Busy, message, .. }))
+                if message.contains("A shell command in this chat is still running")
+        ),
+        "{refused:?}\nshell: {shell:?}"
+    );
+    assert_eq!(shell.status, UserShellStatus::Running, "{shell:?}");
+
+    user_shell(&mut client, UserShellAction::Cancel { scope, id }).await;
+    let ended = inspect_until(&mut client, scope, id, |shell| {
+        shell.status != UserShellStatus::Running
+    })
+    .await;
+    assert_eq!(ended.status, UserShellStatus::Cancelled, "{ended:?}");
+    let deleted = archive(&mut client, &session).await;
+    let Ok(ServerResult::Command(deleted)) = deleted else {
+        panic!("expected the chat to be deleted: {deleted:?}");
+    };
+    let CommandResult::Session(deleted) = deleted.result else {
+        panic!("expected the deleted chat");
+    };
+    assert!(deleted.archived);
+    drop(client);
+    daemon.stop().await;
 }

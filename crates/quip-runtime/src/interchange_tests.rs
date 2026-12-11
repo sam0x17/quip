@@ -38,8 +38,9 @@ impl Fixture {
         });
         let services = TransferServices {
             database,
+            state: state.clone(),
             staging: crate::transfer::prepare_staging(&state).unwrap(),
-            journal: JournalHandle(sender, None),
+            journal: JournalHandle::new(sender),
             blobs: Arc::new(BlobStore::open(state.join("blobs")).unwrap()),
             ephemeral: EphemeralChats::default(),
             permits: Arc::new(tokio::sync::Semaphore::new(2)),
@@ -356,6 +357,41 @@ async fn a_commit_reuses_its_inspection_and_a_repeat_creates_nothing() {
     assert_eq!(opened.session.id, receipt.session.id);
     assert_eq!(opened.session.cwd, WORK);
     assert_eq!(fixture.conversions(), 1, "nothing was converted again");
+}
+
+#[tokio::test]
+async fn a_commit_whose_snapshot_disappeared_is_refused_before_it_stores_anything() {
+    let fixture = Fixture::new();
+    let bytes = claude_bundle(&claude_lines(&conversation()), &[]);
+    let environment = fixture.environment(&[("PATH", "/usr/bin")]);
+    let mut transfer = Transfer::default();
+    fixture.upload(&mut transfer, &bytes).await;
+    let preview = fixture
+        .inspect(&mut transfer, inspect_at(WORK, Some(environment)))
+        .await
+        .unwrap();
+    std::fs::remove_file(
+        fixture
+            .state
+            .join("environments")
+            .join(format!("{environment}.json")),
+    )
+    .unwrap();
+    let error = fixture
+        .commit(&mut transfer, commit_for(&preview, Some(environment)))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::InvalidRequest);
+    assert_eq!(
+        error.message,
+        "the captured environment snapshot disappeared or is not a private file of this user; capture the environment again and retry"
+    );
+    assert!(
+        fixture
+            .call(|store| store.list_sessions(10))
+            .await
+            .is_empty()
+    );
 }
 
 #[tokio::test]

@@ -1,6 +1,7 @@
 //! System theme contrast rules from Pi 1.8.0 (see crate's PI-LICENSE).
 
 use super::{Reports, Rgb, display_color, oklab};
+use crate::theme::Appearance;
 use ratatui::style::{Color, Modifier, Style};
 
 pub(super) type Styles = [Style; ROLE_COUNT];
@@ -260,7 +261,7 @@ macro_rules! system_roles {
             Count,
         }
 
-        const ROLE_COUNT: usize = Token::Count as usize;
+        pub(super) const ROLE_COUNT: usize = Token::Count as usize;
         const ROLES: [Role; ROLE_COUNT - 1] = [
             $(Role::new($family, $slot, $effect, $rules),)+
         ];
@@ -595,16 +596,34 @@ impl TerminalTheme {
 
 const MIN_CONTRAST: f64 = 4.5;
 
-pub(super) fn solve(reports: &Reports, truecolor: bool) -> Option<Styles> {
+/// Pi's `terminalAppearance`: whether the reported background is a dark or light terminal's.
+/// `None` until the terminal reports its background.
+pub(super) fn terminal_appearance(reports: &Reports) -> Option<Appearance> {
     let background = reports.background?;
-    let foreground = reports.foreground;
+    Some(if is_dark(background, reports.foreground) {
+        Appearance::Dark
+    } else {
+        Appearance::Light
+    })
+}
+
+/// A foreground clearly lighter than the background marks a dark terminal, and a clearly darker
+/// one a light terminal, when text of that kind would be readable. Otherwise the background is
+/// dark when white text contrasts with it at least as well as black text.
+fn is_dark(background: Rgb, foreground: Option<Rgb>) -> bool {
     let white = contrast([255; 3], background);
     let black = contrast([0; 3], background);
-    let preferred = foreground
+    foreground
         .map(|color| lab_lightness(color) - lab_lightness(background))
         .filter(|difference| difference.abs() > 0.05)
         .map(|difference| difference > 0.0)
-        .filter(|dark| if *dark { white } else { black } >= MIN_CONTRAST);
+        .filter(|dark| if *dark { white } else { black } >= MIN_CONTRAST)
+        .unwrap_or(white >= black)
+}
+
+pub(super) fn solve(reports: &Reports, truecolor: bool) -> Option<Styles> {
+    let background = reports.background?;
+    let foreground = reports.foreground;
     let palette = if reports.palette.iter().all(Option::is_some) {
         Some(
             reports
@@ -618,7 +637,7 @@ pub(super) fn solve(reports: &Reports, truecolor: bool) -> Option<Styles> {
         background,
         foreground,
         palette,
-        dark: preferred.unwrap_or(white >= black),
+        dark: is_dark(background, foreground),
     }
     .styles(truecolor)
 }

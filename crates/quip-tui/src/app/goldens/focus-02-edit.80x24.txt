@@ -1,0 +1,24 @@
+ Edited src/calc.py (+6 -4)                                                    │
+                                                                               │
+ Adding edge-case tests.                                                       │
+                                                                               │
+ Created tests/test_edge.py (32 lines)                                         │
+                                                                               │
+ Re-running the suite.                                                         │
+                                                                               │
+ Ran sleep 3; python3 tests/run_tests.py && python3 tests/tes… (62 lines, 3.1s)█
+                                                                               █
+ Thinking...                                                                   █
+                                                                               █
+ Fixed both bugs in src/calc.py and added edge-case tests.                     █
+                                                                               █
+ What was wrong                                                                │
+                                                                               │
+ 1. mean truncated. It used floor division (//), so mean([1, 2]) returned 1    │
+    instead of 1.5.   ↓ Jump to latest message · Ctrl+End                      │
+
+────────────────────────────────────────────────────────────────────────────────
+
+────────────────────────────────────────────────────────────────────────────────
+/work/fixture/project (main)
+↑12k ↓384 0.2%/1.0M (auto)                                    local-qwen4 • high

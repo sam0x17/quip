@@ -1,7 +1,26 @@
 use crate::*;
 
 pub(super) fn apply(c: &Connection, command: &Command, now: TimestampMs) -> Result<CommandResult> {
-    apply_with_waiting(c, command, now, false)
+    apply_with_waiting(c, None, command, now, false)
+}
+
+/// Apply the command of a journal request. Only this entry point can take a
+/// schema step, because only a request carries the journal path for its backup.
+pub(super) fn apply_request(
+    tx: &rusqlite::Transaction<'_>,
+    path: Option<&Path>,
+    command: &Command,
+    now: TimestampMs,
+) -> Result<CommandResult> {
+    apply_with_waiting(tx, Some(schema::Steps::new(tx, path)), command, now, false)
+}
+
+/// The steps of a command that writes records older builds cannot read. An
+/// internal caller has no journal path, so it cannot apply such a command.
+fn request_steps(steps: Option<schema::Steps<'_>>) -> Result<schema::Steps<'_>> {
+    steps.ok_or_else(|| {
+        StoreError::Invalid("this command takes a schema step and must be a journal request".into())
+    })
 }
 
 pub(super) struct SessionCreation<'a> {
@@ -30,11 +49,7 @@ pub(super) fn create_session(
     } = creation;
     unused(c, "sessions", &id.to_string())?;
     unused(c, "branches", &branch_id.to_string())?;
-    if !Path::new(cwd).is_absolute() || cwd.len() > 16_384 || cwd.contains('\0') {
-        return Err(StoreError::Invalid(
-            "session cwd must be an absolute bounded path".into(),
-        ));
-    }
+    check_cwd(cwd)?;
     validate_name(name, true)?;
     let root_id = match parent_id {
         Some(parent) => writable_session(c, parent)?.root_id,
@@ -53,6 +68,7 @@ pub(super) fn create_session(
         created_at: now,
         updated_at: now,
         archived: false,
+        binding: None,
     };
     let branch = Branch {
         id: branch_id,
@@ -74,6 +90,7 @@ pub(super) fn create_session(
 
 fn apply_with_waiting(
     c: &Connection,
+    steps: Option<schema::Steps<'_>>,
     command: &Command,
     now: TimestampMs,
     allow_waiting_append: bool,
@@ -125,11 +142,23 @@ fn apply_with_waiting(
         Command::ArchiveSession {
             session_id,
             expected_revision,
-        } => archive::archive(c, *session_id, *expected_revision, now),
+        } => archive::archive(
+            c,
+            request_steps(steps)?,
+            *session_id,
+            *expected_revision,
+            now,
+        ),
         Command::UnarchiveSession {
             session_id,
             expected_revision,
-        } => archive::unarchive(c, *session_id, *expected_revision, now),
+        } => archive::unarchive(
+            c,
+            request_steps(steps)?,
+            *session_id,
+            *expected_revision,
+            now,
+        ),
         Command::AppendNode {
             session_id,
             branch_id,
@@ -315,6 +344,38 @@ fn apply_with_waiting(
             revision(active.context_revision, *expected_context_revision)?;
             session_tree::set_label(c, &session, &active, *node_id, label.as_deref(), now)
         }
+        Command::RefreshSessionEnvironment {
+            session_id,
+            expected_revision,
+            environment,
+            cwd,
+            descendants,
+        } => environment_binding::refresh(
+            c,
+            request_steps(steps)?,
+            environment_binding::Refresh {
+                session_id: *session_id,
+                expected_revision: *expected_revision,
+                environment: *environment,
+                cwd: cwd.as_deref(),
+                descendants: *descendants,
+            },
+            now,
+        ),
+        Command::SetSessionCwdOverride {
+            session_id,
+            expected_revision,
+            cwd,
+            descendants,
+        } => environment_binding::set_cwd_override(
+            c,
+            request_steps(steps)?,
+            *session_id,
+            *expected_revision,
+            cwd.as_deref(),
+            *descendants,
+            now,
+        ),
         Command::ForkSession {
             source_session_id,
             expected_revision,
@@ -322,12 +383,26 @@ fn apply_with_waiting(
             target,
             id,
             branch_id,
+            cwd,
+            environment,
         } => {
             let source = writable_session(c, *source_session_id)?;
             revision(source.metadata_revision, *expected_revision)?;
             let active = own_branch(c, *source_session_id, source.active_branch)?;
             revision(active.context_revision, *expected_context_revision)?;
-            session_tree::fork(c, &source, &active, *target, *id, *branch_id, now)
+            session_tree::fork(
+                c,
+                session_tree::Fork {
+                    source: &source,
+                    active: &active,
+                    target: *target,
+                    id: *id,
+                    branch_id: *branch_id,
+                    cwd: cwd.as_deref(),
+                    environment: *environment,
+                },
+                now,
+            )
         }
         Command::BeginTurn {
             id,
@@ -336,7 +411,13 @@ fn apply_with_waiting(
             expected_revision,
             user_node_id,
             message,
+            supersede,
         } => {
+            if supersede.is_some() {
+                return Err(StoreError::Invalid(
+                    "starting a turn in place of a paused one is not supported yet; use /run-resume".into(),
+                ));
+            }
             if message.role != Role::User
                 || message.tool_call_id.is_some()
                 || message.content.iter().any(|block| {
@@ -583,6 +664,12 @@ fn apply_with_waiting(
                     tool.state = ToolState::Settled;
                     tool.outcome = Some(outcome.clone());
                 }
+                // A refusal decided before the start settles the call
+                // directly, so a crash never leaves it started.
+                ToolState::Prepared if outcome.not_started() => {
+                    tool.state = ToolState::Settled;
+                    tool.outcome = Some(outcome.clone());
+                }
                 ToolState::Settled if tool.outcome.as_ref() == Some(outcome) => {}
                 ToolState::Settled => {
                     return Err(StoreError::Conflict(
@@ -590,7 +677,8 @@ fn apply_with_waiting(
                     ));
                 }
                 _ => return Err(StoreError::Conflict(
-                    "only a started invocation can settle; unknown effects require reconciliation"
+                    "only a started invocation, or a prepared one refused before it started, can \
+                     settle; unknown effects require reconciliation"
                         .into(),
                 )),
             }
@@ -628,6 +716,7 @@ fn apply_with_waiting(
             };
             let result = apply_with_waiting(
                 c,
+                None,
                 &Command::AppendNode {
                     session_id: run.session_id,
                     branch_id: run.branch_id,
@@ -908,6 +997,17 @@ fn insert_run(
     )?;
     emit(c, session_id, Event::RunChanged(run.clone()), now)?;
     Ok(run)
+}
+
+/// The syntax every stored or override directory must have. Whether it
+/// exists is the runtime's check, made before it sends the command.
+pub(super) fn check_cwd(cwd: &str) -> Result<()> {
+    if !Path::new(cwd).is_absolute() || cwd.len() > 16_384 || cwd.contains('\0') {
+        return Err(StoreError::Invalid(
+            "session cwd must be an absolute bounded path".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Move a run to `state` with `SetRunState` semantics: the pause and stop

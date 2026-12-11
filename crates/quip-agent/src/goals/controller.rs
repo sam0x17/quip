@@ -90,6 +90,35 @@ impl Goal {
             .map(|item| item.id)
     }
 
+    /// The retry state that settling the attempt under `lease` with
+    /// `directive` would leave its item in, when that counts as an attempt
+    /// without progress, or `None` when it would not count. The runtime
+    /// asks before it settles, so that an attempt a missing permission held
+    /// back can block on that permission instead of being charged.
+    pub fn unchanged_charge(
+        &self,
+        lease: RunLease,
+        progress: &ProgressSnapshot,
+        directive: &AttemptDirective,
+        now: TimestampMs,
+    ) -> Result<Option<WorkRetry>, GoalError> {
+        let attempt = self
+            .attempt
+            .as_ref()
+            .filter(|attempt| attempt.lease == lease)
+            .ok_or(GoalError::StaleLease)?;
+        check_criteria_revision(self.criteria.revision, progress.criteria_revision)?;
+        let item = self.item(attempt.item)?;
+        if progress.delta_from(&attempt.progress)?.has_progress()
+            || progress.delta_from(&item.progress)?.has_progress()
+        {
+            return Ok(None);
+        }
+        let now = now.max(attempt.started_at);
+        let (verdict, _) = self.verdict(attempt, directive.clone(), now)?;
+        Ok(attempt.unchanged_retry(&item.retry, &verdict, now))
+    }
+
     /// The runtime persists this result together with any run or mailbox
     /// mutation that supplied its evidence. An error leaves this record intact.
     pub fn apply(
@@ -383,7 +412,6 @@ impl Goal {
         let now = now.max(attempt.started_at);
         let (verdict, availability) = self.verdict(attempt, directive, now)?;
         let start = self.attempt.take().expect("validated active attempt");
-        let mail = start.mail;
         let item = self
             .work
             .get_mut(&start.item)
@@ -393,14 +421,9 @@ impl Goal {
                 delta: current_delta,
             });
         } else if !delta.has_progress()
-            && matches!(
-                verdict,
-                AttemptVerdict::Continue
-                    | AttemptVerdict::BlockProposalRejected { .. }
-                    | AttemptVerdict::CompletionRejected { .. }
-            )
+            && let Some(retry) = start.unchanged_retry(&item.retry, &verdict, now)
         {
-            item.retry.unchanged_attempt(mail, now);
+            item.retry = retry;
         }
         if let Some(availability) = availability {
             item.availability = availability;
@@ -543,12 +566,29 @@ impl Goal {
                     block: GoalBlock::NoProgress { item },
                 },
             ) => Some(*item),
+            // The user may retry work that waits for a permission as it is.
+            (
+                None,
+                GoalStatus::Blocked {
+                    block:
+                        GoalBlock::Work {
+                            item,
+                            reason: BlockReason::Permission { .. },
+                        },
+                },
+            ) => Some(*item),
             _ => None,
         };
         if let Some(id) = retry_item {
             let item = self.item_mut(id)?;
             match &item.availability {
                 WorkAvailability::Ready => item.retry.reset(WorkReset::UserRecovery),
+                WorkAvailability::Blocked {
+                    reason: BlockReason::Permission { .. },
+                } => {
+                    item.availability = WorkAvailability::Ready;
+                    item.retry.reset(WorkReset::UserRecovery);
+                }
                 WorkAvailability::Blocked { reason } => {
                     return Err(GoalError::RecoveryBlocked(reason.clone()));
                 }
@@ -687,6 +727,31 @@ impl Goal {
             return Err(GoalError::ActiveAttempt);
         }
         Ok(())
+    }
+}
+
+impl AttemptStart {
+    /// The retry state that settling this attempt without progress, with
+    /// `verdict`, leaves its item's `retry` in, or `None` when such an
+    /// attempt is not charged. Settling charges here and `unchanged_charge`
+    /// predicts the charge here, so the two always agree.
+    fn unchanged_retry(
+        &self,
+        retry: &WorkRetry,
+        verdict: &AttemptVerdict,
+        now: TimestampMs,
+    ) -> Option<WorkRetry> {
+        matches!(
+            verdict,
+            AttemptVerdict::Continue
+                | AttemptVerdict::BlockProposalRejected { .. }
+                | AttemptVerdict::CompletionRejected { .. }
+        )
+        .then(|| {
+            let mut retry = retry.clone();
+            retry.unchanged_attempt(self.mail, now);
+            retry
+        })
     }
 }
 

@@ -1,0 +1,24 @@
+
+
+ Plan the migration, take 2.
+
+
+ ⏺ Plan not approved: keep planning
+
+
+ Plan the migration, take 3.
+
+
+ ⏺ Plan declined
+
+
+ Plan the migration, take 4.
+
+
+ ⏺ Plan not shown: no client was attached to approve it.
+
+────────────────────────────────────────────────────────────────────────────────
+
+────────────────────────────────────────────────────────────────────────────────
+/work/fixture/project (main)
+0.0%/1.0M (auto)                                              local-qwen4 • high

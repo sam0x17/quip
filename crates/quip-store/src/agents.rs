@@ -237,6 +237,10 @@ pub struct AgentPolicy {
     pub max_fan_out: NonZeroU16,
     pub max_depth: NonZeroU16,
     pub max_pending_mail: NonZeroU16,
+    /// The settings ceiling, which the runtime applies to every agent live.
+    /// It only decides whether a child may be started at all: a child's
+    /// stored permissions are bounded by its parent's, or by full access
+    /// under a root chat, so a later widening reaches it.
     pub root_permissions: AgentPermissions,
     pub model: String,
     /// Whether the engine admits new turns. Mail to an idle recipient is
@@ -727,6 +731,18 @@ fn spawn(
     if !active_schema {
         schema::activate_agents(tx, path)?;
     }
+    // A child working in its parent's directory also runs where the parent
+    // does; a worktree child has a directory of its own.
+    if matches!(
+        spec.workspace,
+        AgentWorkspace::Research | AgentWorkspace::Shared
+    ) && let Some(cwd_override) = parent
+        .binding
+        .as_ref()
+        .and_then(|binding| binding.cwd_override.as_deref())
+    {
+        environment_binding::inherit_override(tx, path, spec.id, parent.id, cwd_override, now)?;
+    }
     let agent = AgentRecord {
         id: spec.id,
         parent_id: parent.id,
@@ -807,7 +823,7 @@ fn check_spawn(
             agent.permissions,
             agent.model.as_str(),
         ),
-        None if parent.parent_id.is_none() => (1, policy.root_permissions, policy.model.as_str()),
+        None if parent.parent_id.is_none() => (1, AgentPermissions::FULL, policy.model.as_str()),
         None => {
             return Err(StoreError::Invalid(
                 "delegation requires a registered parent or a root chat".into(),
@@ -821,13 +837,16 @@ fn check_spawn(
             policy.max_depth.get()
         )));
     }
-    if !inherited.spawn
-        || !policy.root_permissions.spawn
-        || !inherited.allows(spec.permissions)
-        || !policy.root_permissions.allows(spec.permissions)
-    {
+    // The child's cap is bounded by its parent's, never by the settings,
+    // which limit every agent live; they only decide whether one may start.
+    if !inherited.spawn || !inherited.allows(spec.permissions) {
         return Err(StoreError::Invalid(
-            "child permissions must be within the parent and root policy".into(),
+            "child permissions must be within the parent's".into(),
+        ));
+    }
+    if !policy.root_permissions.spawn {
+        return Err(StoreError::Invalid(
+            "sub-agents are turned off in the agent permissions".into(),
         ));
     }
     if spec.permissions.shell && spec.permissions.files != AgentFileAccess::ReadWrite {
@@ -1151,7 +1170,11 @@ fn cancel_family(
     }
 }
 
-fn put_agent(connection: &Connection, child: &mut AgentRecord, now: TimestampMs) -> Result<()> {
+pub(super) fn put_agent(
+    connection: &Connection,
+    child: &mut AgentRecord,
+    now: TimestampMs,
+) -> Result<()> {
     child.revision = increment(child.revision)?;
     child.updated_at = child.updated_at.max(now);
     connection.execute(

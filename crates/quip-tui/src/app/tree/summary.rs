@@ -342,7 +342,10 @@ impl App {
     }
 }
 
-pub(in crate::app) fn progress_row(spinner: char, message: &'static str) -> Line<'static> {
+pub(in crate::app) fn progress_row(
+    spinner: char,
+    message: impl Into<std::borrow::Cow<'static, str>>,
+) -> Line<'static> {
     Line::from(vec![
         Span::raw(" "),
         Span::styled(spinner.to_string(), role("accent")),

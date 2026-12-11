@@ -69,9 +69,17 @@ cargo install --locked quip-cli && quip setup --linux-candidate
 
 Setup installs a private llama.cpp CUDA environment and a systemd user service. The default Q3_K_M weights and F16 projector total 30.6 GB. The candidate defaults to 32,768 context tokens, 1,024 output tokens and one inference slot. After the idle timeout, Quip unloads the model so its llama.cpp process exits and frees the GPU. The next request loads it again. systemd stops the service at logout unless user lingering is on. Setup and `quip doctor` report it and print `loginctl enable-linger`; Quip never enables it. On December 9, 2026, both Q3_K_M variants passed agent, vision, reasoning, long-context and idle-unload checks on an RTX 4090 at up to 184,320 context tokens. Quip cannot yet detect when llama.cpp quietly moves tensors to the CPU, so the Linux catalog entry stays unqualified. [RTX 4090 qualification](https://github.com/sam0x17/quip/blob/main/docs/linux-feasibility.md#rtx-4090-qualification)
 
+### When Hugging Face is unavailable
+
+Models download from Hugging Face. If Hugging Face cannot be reached or refuses the download, `quip setup` and `quip model download` can continue from the [Pirate Face](https://pirateface.co) BitTorrent swarm. Quip shows a notice first, because trackers, DHT nodes and peers can see your IP address and which model you download, and on a terminal it waits five seconds so Ctrl-C can stop it. Every file must match the SHA-256 Quip pins before it is installed, and Quip stops sharing each torrent once all of its files are verified. Not every model is mirrored, and the swarm may have no seeders. To turn the fallback off, run `quip settings set pirate_face_fallback false`. [Model downloads and the Pirate Face fallback](https://github.com/sam0x17/quip/blob/main/docs/development.md#model-downloads-and-the-pirate-face-fallback)
+
 ### An existing endpoint
 
 On x86_64 Linux or an Apple Silicon Mac, the daemon can use an existing Qwen-compatible chat-completions endpoint instead of a managed model. `quip daemon run --endpoint URL` starts a foreground daemon. For a persistent service, save the execution profile with `quip settings`, then run `quip daemon install` and `quip daemon start`. The [development guide](https://github.com/sam0x17/quip/blob/main/docs/development.md#development-chats) covers endpoint options and isolated state directories.
+
+### Updates
+
+A crates.io install checks for new releases when you open a terminal chat, in the background and at most once a day. It requests `https://index.crates.io/qu/ip/quip-cli` and sends only `User-Agent: quip/<version>` and the cache tag crates.io returned last time. When a newer release exists, the next chat asks whether to update now, ask again next time, or skip that version. **Update now** runs `cargo install --locked quip-cli@<version>`, restarts the daemon once no turn is active, and opens the chat on the new version. Turn the check off with **Automatic Quip updates** in `/settings` or `QUIP_NO_UPDATE_CHECK=1`; it is also off when `CI` is set. [Update check design](https://github.com/sam0x17/quip/blob/main/docs/update-check.md)
 
 ### Follow main
 
@@ -81,7 +89,7 @@ To track the latest development build instead of crates.io releases, install fro
 cargo install --locked --git https://github.com/sam0x17/quip quip-cli && quip setup
 ```
 
-The Git install checks for updates when you open a terminal chat. Use `quip update --wait` to check immediately, or turn off **Automatic Quip updates** in `/settings`. Installs pinned to a tag, commit or another branch keep their selected source. A crates.io install does not update itself.
+The Git install checks for updates when you open a terminal chat. Use `quip update --wait` to check immediately, or turn off **Automatic Quip updates** in `/settings`. Installs pinned to a tag, commit or another branch keep their selected source.
 
 ## Quick start
 
@@ -113,7 +121,7 @@ While a turn runs, Enter steers after its current tool group, Alt+Enter queues a
 
 Use `/goal` to start or inspect ongoing work and `/agents` to see delegated tasks or send a reply. Coding agents use separate Git worktrees by default.
 
-Open **Agent permissions and coordination** in `/settings` to change file, shell, browser, and subagent access for all chats. Saved permissions take effect on the next tool call. The same panel sets the maximum number of active children per agent (default 4), the maximum nesting depth (default 2), and the workspace for new subagents.
+Agents have full access by default. `/permissions` switches all chats between the `full`, `no-shell` and `read-only` presets, as `quip settings permissions` does from a shell, and **Agent permissions and coordination** in `/settings` sets file, shell, browser, and subagent access one by one. A change needs no restart. It reaches running chats, goals and subagents at their next tool call and their next model request, which offers only the tools the permissions allow; a tool that has already started is not stopped. The same panel sets the maximum number of active children per agent (default 4), the maximum nesting depth (default 2), and the workspace for new subagents. [Agent permissions](https://github.com/sam0x17/quip/blob/main/docs/development.md#agent-permissions)
 
 ### Models and context
 

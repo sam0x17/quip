@@ -37,7 +37,10 @@ workspace = true
 quip-types.workspace = true
 quip-runtime = { workspace = true, features = ["client", "server"] }
 quip-tools = { workspace = true, features = ["native"] }
-quip-models.workspace = true
+quip-models = { workspace = true, features = ["mirror"] }
+# Installs ring as the process-default TLS provider. The mirror's BitTorrent
+# client also compiles aws-lc-rs, and with two providers rustls cannot pick one.
+rustls = { version = "0.23.48", default-features = false, features = ["ring", "std"] }
 quip-tui.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -46,12 +49,16 @@ tokio = { workspace = true, features = ["process", "fs"] }
 clap.workspace = true
 base64 = "0.22.1"
 indicatif = "0.18.6"
+reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls"] }
 rustix.workspace = true
+semver = "1.0.28"
 shell-words = "1.1.1"
 tempfile.workspace = true
 time = { workspace = true, features = ["local-offset"] }
 
 [dev-dependencies]
+# The mirror's loopback fixtures, for the model download tests.
+quip-models = { workspace = true, features = ["mirror", "test-fixtures"] }
 quip-external-session.workspace = true
 quip-store.workspace = true
 # Bounded child processes for the fault plan tests, which the package leaves out.
@@ -59,4 +66,4 @@ quip-test-support = { path = "../quip-test-support" }
 rusqlite.workspace = true
 ruzstd = "0.9.1"
 # Pseudo-terminals for tests that start the CLI as a terminal client.
-rustix = { workspace = true, features = ["fs", "pty"] }
+rustix = { workspace = true, features = ["fs", "pty", "termios"] }

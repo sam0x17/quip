@@ -552,7 +552,7 @@ async fn after_attach(
             for update in 1..=PREVIEW_UPDATES {
                 // Built as it arrives, as a decoded response is: only the
                 // update the client is drawing is alive.
-                let (text, thinking) = stream.update(update);
+                let streamed = stream.update(update);
                 chat.preview(TurnPreview {
                     lease: RunLease {
                         run_id: run.id,
@@ -561,11 +561,14 @@ async fn after_attach(
                     stream_id: "quip-perf".into(),
                     revision: update as u64,
                     phase: TurnPhase::Generating,
-                    text,
-                    thinking,
+                    text: streamed.text,
+                    thinking: streamed.thinking,
                     tools: Vec::new(),
                     usage: Default::default(),
-                    truncated: false,
+                    truncated: streamed.text_offset != 0 || streamed.thinking_offset != 0,
+                    text_offset: streamed.text_offset,
+                    thinking_offset: streamed.thinking_offset,
+                    settings_keys: None,
                 });
                 chat.draw();
             }
@@ -599,6 +602,15 @@ struct PreviewStream {
     source: String,
 }
 
+/// One update of a [`PreviewStream`]: the tails of its text and reasoning,
+/// and how many bytes each tail leaves out at its front.
+struct Streamed {
+    text: String,
+    thinking: String,
+    text_offset: u64,
+    thinking_offset: u64,
+}
+
 impl PreviewStream {
     const TAIL: usize = 16 * 1024;
     const STEP: usize = 64;
@@ -613,7 +625,7 @@ impl PreviewStream {
     }
 
     /// Update `update` (from 1): its text and its reasoning.
-    fn update(&self, update: usize) -> (String, String) {
+    fn update(&self, update: usize) -> Streamed {
         let source = self.source.as_str();
         let cut = |end: usize| {
             let mut end = end.min(source.len());
@@ -631,10 +643,14 @@ impl PreviewStream {
         };
         let thinking_end = cut(update.min(PREVIEW_UPDATES / 4) * Self::STEP);
         let text_end = cut(update * Self::STEP).max(thinking_end);
-        (
-            tail(&source[thinking_end..text_end]),
-            tail(&source[..thinking_end]),
-        )
+        let text = tail(&source[thinking_end..text_end]);
+        let thinking = tail(&source[..thinking_end]);
+        Streamed {
+            text_offset: (text_end - thinking_end - text.len()) as u64,
+            thinking_offset: (thinking_end - thinking.len()) as u64,
+            text,
+            thinking,
+        }
     }
 }
 
@@ -1051,15 +1067,27 @@ mod tests {
     #[test]
     fn the_preview_stream_ends_with_16_kib_tails() {
         let stream = PreviewStream::new();
-        let (text, thinking) = stream.update(PREVIEW_UPDATES);
-        assert_eq!(text.len(), 16 * 1024);
-        assert!(thinking.len() <= 16 * 1024 && !thinking.is_empty());
-        let (text, thinking) = stream.update(1);
-        assert!(thinking.len() <= 64 && text.is_empty());
-        // Reasoning stops growing after the first quarter; text then grows.
+        let last = stream.update(PREVIEW_UPDATES);
+        assert_eq!(last.text.len(), 16 * 1024);
+        assert!(last.thinking.len() <= 16 * 1024 && !last.thinking.is_empty());
+        // Each offset counts the bytes streamed before its tail: the
+        // reasoning streamed for the first quarter of the updates.
         let quarter = PREVIEW_UPDATES / 4;
-        assert_eq!(stream.update(quarter).1, stream.update(quarter + 1).1);
-        assert!(stream.update(quarter + 1).0.len() > stream.update(quarter).0.len());
+        let reasoning = last.thinking_offset as usize + last.thinking.len();
+        assert!(last.text_offset > 0 && last.thinking_offset > 0);
+        assert!(
+            (quarter * PreviewStream::STEP - 3..=quarter * PreviewStream::STEP)
+                .contains(&reasoning)
+        );
+        let first = stream.update(1);
+        assert!(first.thinking.len() <= 64 && first.text.is_empty());
+        assert_eq!((first.text_offset, first.thinking_offset), (0, 0));
+        // Reasoning stops growing after the first quarter; text then grows.
+        assert_eq!(
+            stream.update(quarter).thinking,
+            stream.update(quarter + 1).thinking
+        );
+        assert!(stream.update(quarter + 1).text.len() > stream.update(quarter).text.len());
         assert!(appended_answer().ends_with(APPEND_MARKER));
         assert!(appended_answer().len() < 16 * 1024);
     }

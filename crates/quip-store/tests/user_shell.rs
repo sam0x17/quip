@@ -45,6 +45,7 @@ fn result(request: &UserShellRequest, output: &str) -> UserShellRecord {
         output: output.into(),
         truncated: false,
         artifact: None,
+        output_offset: 0,
     }
 }
 
@@ -104,6 +105,7 @@ fn start_turn(store: &mut Store, scope: UserShellScope) -> Run {
             expected_revision: rev,
             user_node_id: NodeId::new(),
             message: Message::text(Role::User, "hello"),
+            supersede: None,
         },
     )
 }

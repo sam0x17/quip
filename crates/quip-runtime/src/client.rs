@@ -190,6 +190,23 @@ pub async fn proxy_rpc(
     Ok(())
 }
 
+/// How a daemon on protocol 3 or later begins its answer to a request whose
+/// action it cannot decode.
+const UNREADABLE_REQUEST: &str = "the daemon cannot read this request";
+
+/// Whether the daemon refused a request without reading it: it speaks
+/// another protocol version, or it cannot decode the action, as a daemon
+/// built before or after this client. Such a refusal comes before the daemon
+/// looks the command up, so it says nothing about an earlier send of the same
+/// command, which a daemon on another build may have committed.
+pub fn refused_unread(error: &ProtocolError) -> bool {
+    match error.code {
+        ErrorCode::VersionMismatch => true,
+        ErrorCode::InvalidRequest => error.message.starts_with(UNREADABLE_REQUEST),
+        _ => false,
+    }
+}
+
 /// A daemon older than this client answers its requests with a version
 /// mismatch that does not say what to do; the usual cause is a daemon still
 /// running from before an update, which `quip restart` replaces.
@@ -223,13 +240,13 @@ mod tests {
             let response = ServerResponse {
                 version: daemon_version,
                 request_id: request.request_id,
-                result: Err(ProtocolError {
-                    code: ErrorCode::VersionMismatch,
-                    message: format!(
+                result: Err(ProtocolError::new(
+                    ErrorCode::VersionMismatch,
+                    format!(
                         "protocol {} is unsupported; daemon uses {daemon_version}; upgrade client/daemon together",
                         request.version
                     ),
-                }),
+                )),
             };
             framing::write_frame(stream.get_mut(), &response)
                 .await
@@ -254,5 +271,34 @@ mod tests {
         // A newer daemon cannot be fixed by restarting it.
         let newer = mismatch(PROTOCOL_VERSION + 1).await;
         assert!(!newer.to_string().contains("quip restart"), "{newer}");
+    }
+
+    #[test]
+    fn only_a_request_the_daemon_could_not_read_is_refused_unread() {
+        let unread = |code, message: &str| refused_unread(&ProtocolError::new(code, message));
+        assert!(unread(
+            ErrorCode::VersionMismatch,
+            "protocol 9 is unsupported"
+        ));
+        assert!(unread(
+            ErrorCode::InvalidRequest,
+            "the daemon cannot read this request (unknown variant); if Quip was updated, run `quip restart` so the daemon matches this client"
+        ));
+        // A check the daemon made after reading the request.
+        assert!(!unread(
+            ErrorCode::InvalidRequest,
+            "the working directory must be an existing directory named by its canonical path"
+        ));
+        for code in [
+            ErrorCode::NotFound,
+            ErrorCode::Conflict,
+            ErrorCode::Busy,
+            ErrorCode::Internal,
+        ] {
+            assert!(
+                !unread(code, "the daemon cannot read this request"),
+                "{code:?}"
+            );
+        }
     }
 }

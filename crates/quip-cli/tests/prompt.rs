@@ -49,6 +49,7 @@ fn prompt_uses_branch_revision_and_returns_after_durable_acceptance() {
                     created_at: 1,
                     updated_at: 1,
                     archived: false,
+                    binding: None,
                 },
             },
         );

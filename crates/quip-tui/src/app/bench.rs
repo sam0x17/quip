@@ -8,22 +8,25 @@
 //! for each update the worker delivers, calling [`Hooks`] around the attach
 //! so a caller can bracket it, for example with allocation counters.
 //!
-//! `HeadlessChat::apply` and [`HeadlessChat::draw`] repeat what `app::run`
-//! does with an update and on a draw tick, and the methods that build
-//! `network::Update`s list every field. A change to those steps or to the
-//! update types must be made here as well, or the benchmarks and allocation
-//! probes measure a frame the client no longer draws.
+//! `HeadlessChat::apply` and [`HeadlessChat::draw`] call the steps `app::run`
+//! takes with an update and on a draw tick (`App::worker_update` and
+//! `App::draw_tick`), so a change to those steps reaches the benchmarks too.
+//! The methods that build `network::Update`s list every field; a change to
+//! the update types must be made here as well, or the benchmarks and
+//! allocation probes measure a frame the client no longer draws.
 
-use super::{App, Screen, scroll::Scroll, search::Search, tree};
+use super::{App, Screen, frame_trace::Frames, scroll::Scroll, search::Search, tree};
 use crate::{
     LaunchMode, TerminalMode, TuiError,
     network::{self, Action, PickerRow, Update},
+    terminal::Inline,
+    transcript::AgentNames,
 };
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use quip_runtime::{Client, RuntimePaths};
 use quip_types::{
     Branch, ClientAction, ConversationNode, Run, ServerResult, Session, SessionId, SessionTreePage,
-    TurnPreview,
+    ToolSummary, TurnPreview,
 };
 use ratatui::{Terminal, backend::TestBackend, text::Line};
 use std::time::{Duration, Instant};
@@ -166,6 +169,11 @@ pub struct HeadlessChat {
     /// The previous inline frame, which the next one is compared with.
     inline: Vec<Line<'static>>,
     inline_width: u16,
+    /// What a terminal in regular mode keeps of the inline frames, written
+    /// to nowhere: how many of the document's last rows are on the screen.
+    inline_screen: Inline,
+    /// The run loop's frame records, which an untraced client skips.
+    trace: Frames,
     actions: mpsc::Sender<Action>,
     /// Actions sent while no worker runs, dropped after each event.
     unhandled: Option<mpsc::Receiver<Action>>,
@@ -206,6 +214,8 @@ impl HeadlessChat {
             chat_layout: layout,
             inline: Vec::new(),
             inline_width: 0,
+            inline_screen: Inline::default(),
+            trace: Frames::new(None),
             actions,
             unhandled: Some(unhandled),
             updates: None,
@@ -224,23 +234,41 @@ impl HeadlessChat {
         self.frames
     }
 
-    /// Shows `session` with `nodes` (oldest first), as an attach does.
-    pub fn attach(&mut self, session: Session, branch: Branch, nodes: Vec<ConversationNode>) {
+    /// Shows `session` with `nodes` (oldest first), as an attach does, with
+    /// the display facts the daemon gives for their tool calls (`summaries`,
+    /// oldest call first). No agent names are known.
+    pub fn attach(
+        &mut self,
+        session: Session,
+        branch: Branch,
+        nodes: Vec<ConversationNode>,
+        summaries: Vec<ToolSummary>,
+    ) {
         self.apply(Update::Attached {
             ephemeral: false,
             session: Box::new(session),
             branch,
             nodes,
             run: None,
+            summaries,
+            names: AgentNames::new(),
         });
     }
 
-    /// Replaces the history window, as the worker does after a commit.
-    pub fn history(&mut self, branch: Branch, nodes: Vec<ConversationNode>) {
+    /// Replaces the history window, as the worker does after a commit, with
+    /// the display facts of its tool calls.
+    pub fn history(
+        &mut self,
+        branch: Branch,
+        nodes: Vec<ConversationNode>,
+        summaries: Vec<ToolSummary>,
+    ) {
         self.apply(Update::History {
             branch,
             nodes,
             older: false,
+            summaries,
+            names: AgentNames::new(),
         });
     }
 
@@ -356,27 +384,48 @@ impl HeadlessChat {
             self.layout = self.chat_layout;
             self.app.fullscreen = self.layout == TerminalMode::Fullscreen;
         }
-        self.app.update(update);
-        self.app.apply_requested_chat_model(&self.actions);
+        self.app.worker_update(update, &self.actions);
         self.drain_unhandled();
     }
 
-    /// Draws one frame, as `app::run`'s draw tick does: the fullscreen view,
-    /// or the inline document compared with the previous one.
+    /// Draws one frame, as `app::run`'s draw tick does when a frame is due:
+    /// the fullscreen view, or the inline document compared with the
+    /// previous one and written to a terminal that keeps nothing.
     pub fn draw(&mut self) {
         let (width, height) = self.size();
-        if self.layout == TerminalMode::Regular {
-            let lines = self.app.inline_document(width, height);
-            if width != self.inline_width || lines != self.inline {
-                self.inline = lines;
-                self.inline_width = width;
+        let Self {
+            app,
+            terminal,
+            layout,
+            inline,
+            inline_width,
+            inline_screen,
+            trace,
+            actions,
+            ..
+        } = self;
+        let drawn = app.draw_tick(actions, trace, true, |app, trace, dirty| {
+            if *layout == TerminalMode::Regular {
+                let size = ratatui::layout::Size::new(width, height);
+                trace.draw_inline(app, size, dirty, |lines| {
+                    if width != *inline_width || lines != *inline {
+                        inline.clone_from(&lines);
+                        *inline_width = width;
+                    }
+                    inline_screen.draw(&mut std::io::sink(), width, height, lines)?;
+                    Ok(inline_screen.on_screen())
+                })
+            } else {
+                trace
+                    .draw(terminal, app, dirty)
+                    .unwrap_or_else(|never| match never {});
+                Ok(())
             }
-        } else {
-            let app = &mut self.app;
-            self.terminal
-                .draw(|frame| app.draw(frame))
-                .unwrap_or_else(|never| match never {});
+        });
+        if let Err(error) = drawn {
+            unreachable!("a headless frame writes to nowhere: {error}");
         }
+        self.drain_unhandled();
         self.frames += 1;
     }
 
@@ -614,6 +663,7 @@ mod tests {
                 cwd: "/headless project".into(),
                 name: name.into(),
                 environment: None,
+                binding: None,
                 active_branch: branch,
                 metadata_revision: 1,
                 created_at: 1,
@@ -657,7 +707,12 @@ mod tests {
     fn attached(width: u16, height: u16, marker: &str) -> (HeadlessChat, Branch) {
         let mut chat = HeadlessChat::new(width, height);
         let (session, branch) = session("Headless");
-        chat.attach(session, branch.clone(), nodes(&branch, 30, marker));
+        chat.attach(
+            session,
+            branch.clone(),
+            nodes(&branch, 30, marker),
+            Vec::new(),
+        );
         chat.draw();
         (chat, branch)
     }
@@ -675,7 +730,7 @@ mod tests {
         assert!(chat.screen_contains("MARKER-ONE"));
 
         // A commit replaces the window; the new answer is drawn.
-        chat.history(branch.clone(), nodes(&branch, 31, "MARKER-TWO"));
+        chat.history(branch.clone(), nodes(&branch, 31, "MARKER-TWO"), Vec::new());
         chat.draw();
         assert!(chat.screen_contains("MARKER-TWO"), "{}", chat.screen());
 
@@ -704,12 +759,16 @@ mod tests {
             branch: branch.clone(),
             nodes: attached.clone(),
             run: None,
+            summaries: Vec::new(),
+            names: AgentNames::new(),
         });
         assert_eq!((marks.nodes, marks.node_bytes), (10, bytes));
         marks.count(&Update::History {
             branch,
             nodes: attached[..4].to_vec(),
             older: true,
+            summaries: Vec::new(),
+            names: AgentNames::new(),
         });
         marks.count(&Update::Run(None));
         assert_eq!(marks.nodes, 14);
@@ -745,6 +804,9 @@ mod tests {
             tools: Vec::new(),
             usage: Default::default(),
             truncated: false,
+            text_offset: 0,
+            thinking_offset: 0,
+            settings_keys: None,
         });
         chat.draw();
         assert!(chat.screen_contains("STREAMED-WORDS"), "{}", chat.screen());
@@ -754,7 +816,12 @@ mod tests {
     fn regular_mode_draws_the_inline_document() {
         let mut chat = HeadlessChat::with_layout(90, 20, TerminalMode::Regular);
         let (session, branch) = session("Inline");
-        chat.attach(session, branch.clone(), nodes(&branch, 4, "INLINE-END"));
+        chat.attach(
+            session,
+            branch.clone(),
+            nodes(&branch, 4, "INLINE-END"),
+            Vec::new(),
+        );
         let (rows, changed) = chat.inline_document();
         assert!(rows > 0 && changed);
         chat.draw();

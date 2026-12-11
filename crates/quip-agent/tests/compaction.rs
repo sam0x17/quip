@@ -327,8 +327,18 @@ fn per_chat_ceilings_only_lower_the_configured_window() {
 fn ceiling_shortfalls_name_the_smallest_ceiling_that_holds_fixed_costs() {
     use quip_agent::compaction::{FixedContextCosts, MINIMUM_CONTEXT_CEILING, smallest_ceiling};
     assert_eq!(MINIMUM_CONTEXT_CEILING, 16_384);
-    assert_eq!(smallest_ceiling(10_000, 1_048_576, 32_768), 16_384);
-    assert_eq!(smallest_ceiling(13_000, 1_048_576, 32_768), 32_768);
+    // A ceiling holds fixed costs that leave its summary room, an empty
+    // checkpoint and one initial summary response, below the trigger: 4,252
+    // tokens with the Mac profile's output limit, so 16K holds 8,036.
+    let small = CompactionPolicy::for_capacity(16_384, 32_768).unwrap();
+    assert_eq!(
+        (small.trigger_tokens(), small.summary_room()),
+        (12_288, 4_252)
+    );
+    assert!(small.holds_fixed(8_036));
+    assert!(!small.holds_fixed(8_037));
+    assert_eq!(smallest_ceiling(8_036, 1_048_576, 32_768), 16_384);
+    assert_eq!(smallest_ceiling(8_037, 1_048_576, 32_768), 32_768);
     assert_eq!(smallest_ceiling(40_000, 1_048_576, 32_768), 65_536);
     // Without a smaller fit, only the maximum remains.
     assert_eq!(smallest_ceiling(30_000, 32_768, 32_768), 32_768);
@@ -344,28 +354,102 @@ fn ceiling_shortfalls_name_the_smallest_ceiling_that_holds_fixed_costs() {
     };
     assert_eq!(chat.trigger_tokens(), 12_288);
     assert_eq!(
-        chat.ceiling_shortfall(maximum, fixed(4_000, 8_288, 0)),
+        chat.ceiling_shortfall(maximum, fixed(4_000, 4_036, 0)),
         None
     );
     // Images leave with the messages that carry them, so they do not count.
     assert_eq!(
-        chat.ceiling_shortfall(maximum, fixed(4_000, 6_000, 50_000)),
+        chat.ceiling_shortfall(maximum, fixed(4_000, 4_000, 50_000)),
         None
     );
+    // Fixed costs at the trigger leave no room for the summary.
     assert_eq!(
-        chat.ceiling_shortfall(maximum, fixed(6_000, 8_000, 0))
+        chat.ceiling_shortfall(maximum, fixed(4_000, 8_288, 0))
             .as_deref(),
         Some(
             "the chat's 16384-token context ceiling cannot hold its system prompt and tool \
-             schemas (about 14000 tokens) below the compaction trigger; choose 32768 tokens or \
-             more in /model"
+             schemas (about 12288 tokens) and a summary below the compaction trigger; choose \
+             32768 tokens or more in /model"
         )
     );
-    // The daemon's own window is not a chat choice; it compacts as before.
+    // The daemon's own window refuses them too, naming a window that holds
+    // them, instead of failing to compact in the middle of a turn.
     assert_eq!(
-        maximum.ceiling_shortfall(maximum, fixed(900_000, 100_000, 0)),
-        None
+        maximum
+            .ceiling_shortfall(maximum, fixed(900_000, 100_000, 0))
+            .as_deref(),
+        Some(
+            "the 1048576-token context cannot hold the system prompt and tool schemas (about \
+             1000000 tokens) and a summary below its 983040-token compaction trigger; raise the \
+             context to 2097152 tokens or more"
+        )
     );
+    // So does a lowered ceiling whose configured window cannot hold them.
+    let linux = CompactionPolicy::for_capacity(32_768, 1_024).unwrap();
+    let lowered = linux.with_ceiling(Some(16_384)).unwrap();
+    assert!(
+        lowered
+            .ceiling_shortfall(linux, fixed(20_000, 10_000, 0))
+            .unwrap()
+            .starts_with("the 16384-token context cannot hold"),
+    );
+    // The Linux preset holds Quip's prompt and every tool with the browser.
+    assert_eq!(linux.ceiling_shortfall(linux, fixed(600, 10_500, 0)), None);
+}
+
+#[test]
+fn fixed_prompt_estimates_use_the_qwen_calibration() {
+    use quip_agent::context::SystemState;
+    let system = |content: &str, sections: Vec<(String, String)>| SystemState {
+        content: content.into(),
+        sections,
+        tools: Vec::new(),
+    };
+    // Other bytes cost 2/5 of a token, plus 32 for the system message.
+    let prose = FixedContextCosts::from_system(&system(&"a".repeat(1_000), Vec::new()), 0, 0);
+    assert_eq!(prose.system_prompt, 400 + 32);
+    // Qwen gives every digit its own token.
+    let digits = FixedContextCosts::from_system(&system(&"7".repeat(1_000), Vec::new()), 0, 0);
+    assert_eq!(digits.system_prompt, 1_000 + 32);
+    // Each section adds the blank line that joins it.
+    let sections =
+        FixedContextCosts::from_system(&system("", vec![("custom".into(), "b".repeat(498))]), 0, 0);
+    assert_eq!(sections.system_prompt, 200 + 32);
+    // A tool costs its name, description, 64 bytes of wrapper and its
+    // parameters as compact JSON: 96 bytes here, one of them a digit.
+    let tool = ToolDefinition {
+        name: "read".into(),
+        description: "Read file 2".into(),
+        parameters: serde_json::json!({"type": "object"}),
+    };
+    assert_eq!(tool_schema_tokens([&tool]), 1 + 38);
+    let with_tool = FixedContextCosts::from_system(
+        &SystemState {
+            tools: vec![tool.clone(), tool],
+            ..SystemState::default()
+        },
+        0,
+        0,
+    );
+    assert_eq!(with_tool.tool_schemas, 2 * 39);
+    // The engine's count replaces both, split in proportion to the estimate.
+    let counted = FixedContextCosts {
+        system_prompt: 300,
+        tool_schemas: 700,
+        images: 5,
+        other: 7,
+    }
+    .with_counted_prompt(501);
+    assert_eq!(
+        (
+            counted.system_prompt,
+            counted.tool_schemas,
+            counted.images,
+            counted.other
+        ),
+        (151, 350, 5, 7)
+    );
+    assert_eq!(counted.prompt_and_tools(), 501);
 }
 
 #[test]
@@ -383,7 +467,7 @@ fn estimates_label_their_method_and_include_all_fixed_costs() {
     });
     let fixed = FixedContextCosts::from_system(&projection.system, 4_096, 800);
     assert!(fixed.system_prompt > 32);
-    assert!(fixed.tool_schemas > 64);
+    assert!(fixed.tool_schemas > 32);
     assert_eq!(fixed.images, 4_096);
     let plan = plan_compaction(
         &projection,

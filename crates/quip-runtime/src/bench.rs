@@ -5,7 +5,7 @@
 
 use crate::{
     Result, RuntimeError,
-    journal::{Job, JournalHandle},
+    journal::{Job, JournalHandle, run_jobs},
 };
 use quip_agent::executor::Journal;
 use quip_store::Store;
@@ -31,9 +31,12 @@ impl JournalThread {
 /// Opens the store at `database` on a dedicated thread, recovers interrupted
 /// work, and returns the journal the executor would use, built as the daemon
 /// builds it: the same bounded queue of 64 jobs to a thread named
-/// `quip-journal` that runs each job against the store in turn.
+/// `quip-journal` that runs each job against the store in turn and publishes
+/// its commits to the journal's commit bus before the next.
 pub fn journal(database: &Path) -> Result<(Arc<dyn Journal>, JournalThread)> {
     let (sender, mut receiver) = mpsc::channel::<Job>(64);
+    let handle = JournalHandle::new(sender);
+    let commits = handle.2.clone();
     let (ready, opened) = std::sync::mpsc::sync_channel(1);
     let database = database.to_path_buf();
     let worker = std::thread::Builder::new()
@@ -45,6 +48,7 @@ pub fn journal(database: &Path) -> Result<(Arc<dyn Journal>, JournalThread)> {
             });
             let mut store = match store {
                 Ok(store) => {
+                    commits.publish(&store);
                     let _ = ready.send(Ok(()));
                     store
                 }
@@ -53,12 +57,10 @@ pub fn journal(database: &Path) -> Result<(Arc<dyn Journal>, JournalThread)> {
                     return;
                 }
             };
-            while let Some(work) = receiver.blocking_recv() {
-                work(&mut store);
-            }
+            run_jobs(&mut store, &mut receiver, &commits);
         })?;
     let failure = match opened.recv() {
-        Ok(Ok(())) => return Ok((JournalHandle(sender, None).shared(), JournalThread(worker))),
+        Ok(Ok(())) => return Ok((handle.shared(), JournalThread(worker))),
         Ok(Err(error)) => RuntimeError::State(error),
         Err(_) => RuntimeError::WorkerStopped,
     };

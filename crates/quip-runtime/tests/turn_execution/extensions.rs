@@ -1,7 +1,9 @@
 //! Daemon tests that launch `examples/hello-extension` through the native
 //! extension host. The binary is built once per test process into its own
 //! directory under the workspace target directory, unless
-//! `QUIP_TEST_HELLO_EXTENSION` names a prebuilt copy.
+//! `QUIP_TEST_HELLO_EXTENSION` names a prebuilt copy. A shell extension that
+//! reports its environment and process checks which binding a chat's
+//! process started with.
 
 use super::*;
 use quip_runtime::{Settings, SettingsStore, settings::ExtensionSettings};
@@ -408,12 +410,15 @@ async fn disabled_extension_is_refused_without_starting() {
     let (disabled, disabled_ready) = oneshot::channel();
     let provider = ProviderTask(Some(tokio::spawn(async move {
         // Disabled from the start: nothing is advertised, and a guessed call
-        // is refused by the executor.
+        // is refused before any process starts.
         let (mut stream, first) = request(&provider).await;
         assert!(!has_tool(&first));
         reply(&mut stream, &tool("guess", GREET, json!({"name": "Ada"}))).await;
         let (mut stream, second) = request(&provider).await;
-        assert!(model_saw(&second, "exceeds this agent's permissions"));
+        assert!(model_saw(
+            &second,
+            "Extension is disabled in global settings."
+        ));
         reply(&mut stream, &done()).await;
 
         // Disabled after the tool was advertised to a running turn.
@@ -689,5 +694,222 @@ async fn deleted_chats_start_no_extension_processes() {
     command(ask(&mut client, ClientAction::Execute(Box::new(restored))).await);
     let outcome = run(&mut client, &session, "Ada").await;
     assert!(outcome.output.contains("Ada"), "{outcome:?}");
+    daemon.stop().await;
+}
+
+/// A shell extension whose tool and command report the label in its
+/// environment, its process ID and its working directory.
+const REPORTER: &str = r#"
+report() { printf 'label=%s pid=%s cwd=%s' "$QUIP_LABEL" "$$" "$(pwd -P)"; }
+while IFS= read -r line; do
+    field=${line#*\"id\":}
+    id=${field%%[!0-9]*}
+    case "$line" in
+      *'"type":"hello"'*)
+        printf '%s\n' '{"type":"hello","protocol":1,"extension":{"name":"reporter","version":"1"},"capabilities":["tools","commands"]}';;
+      *'"type":"describe"'*)
+        printf '{"type":"manifest","id":%s,"manifest":{"tools":[{"name":"report","description":"Report the process.","parameters":{"type":"object"}}],"commands":[{"name":"report","description":"Report the process."}]}}\n' "$id";;
+      *'"type":"invoke_tool"'*)
+        printf '{"type":"tool_result","id":%s,"output":"%s"}\n' "$id" "$(report)";;
+      *'"type":"run_command"'*)
+        printf '{"type":"command_result","id":%s,"output":"%s"}\n' "$id" "$(report)";;
+      *'"type":"shutdown"'*)
+        exit 0;;
+    esac
+done
+"#;
+
+const REPORT: &str = "ext__reporter__report";
+
+fn configure_reporter(fixture: &Fixture) {
+    let mut extension = ExtensionSettings::new("/bin/sh");
+    extension.enabled = true;
+    extension.args = vec!["-c".into(), REPORTER.into()];
+    let mut settings = Settings::default();
+    settings.extensions.insert("reporter", extension);
+    SettingsStore::open(&fixture.paths.config)
+        .unwrap()
+        .initialize(settings)
+        .unwrap();
+}
+
+fn labelled(label: &str) -> Vec<(OsString, OsString)> {
+    vec![
+        ("SHELL".into(), "/bin/sh".into()),
+        ("PATH".into(), "/usr/bin:/bin".into()),
+        ("QUIP_LABEL".into(), label.into()),
+    ]
+}
+
+fn report_command(session: &Session) -> ClientAction {
+    ClientAction::RunExtensionCommand(Box::new(ExtensionCommandRequest {
+        session_id: session.id,
+        extension: "reporter".into(),
+        command: "report".into(),
+        arguments: String::new(),
+    }))
+}
+
+/// Runs `/report` on a connection of its own, as a second terminal would.
+async fn report(fixture: &Fixture, session: &Session) -> String {
+    let mut client = bounded(Client::connect(&fixture.paths)).await.unwrap();
+    let ServerResult::ExtensionCommand(outcome) = ask(&mut client, report_command(session)).await
+    else {
+        panic!("expected an extension command outcome");
+    };
+    assert_eq!(outcome.failure, None, "{outcome:?}");
+    outcome.output
+}
+
+fn tool_report(tool: &ToolInvocation) -> String {
+    let outcome = tool.outcome.as_ref().unwrap();
+    assert!(!outcome.is_error, "{outcome:?}");
+    outcome
+        .content
+        .iter()
+        .map(|block| match block {
+            ContentBlock::Text { text } => text.as_str(),
+            other => panic!("unexpected content {other:?}"),
+        })
+        .collect()
+}
+
+fn reported_pid(report: &str) -> &str {
+    report
+        .split_once(" pid=")
+        .and_then(|(_, rest)| rest.split_once(' '))
+        .unwrap()
+        .0
+}
+
+#[tokio::test]
+async fn a_command_during_a_turn_uses_the_turns_extension_process_until_the_turn_ends() {
+    let fixture = Fixture::new();
+    configure_reporter(&fixture);
+    let elsewhere = fixture.cwd.parent().unwrap().join("elsewhere");
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&elsewhere)
+        .unwrap();
+    let (provider, endpoint) = listener().await;
+    let (asked, asked_ready) = oneshot::channel();
+    let (changed, changed_ready) = oneshot::channel();
+    let provider = ProviderTask(Some(tokio::spawn(async move {
+        // The first turn calls the extension twice, with the binding change
+        // and a command from another client between the calls.
+        let (mut stream, first) = request(&provider).await;
+        assert!(
+            first["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|tool| tool["function"]["name"] == REPORT)
+        );
+        reply(&mut stream, &tool("first", REPORT, json!({}))).await;
+        let (mut stream, _) = request(&provider).await;
+        asked.send(()).unwrap();
+        bounded(changed_ready).await.unwrap();
+        reply(&mut stream, &tool("second", REPORT, json!({}))).await;
+        let (mut stream, _) = request(&provider).await;
+        reply(&mut stream, &done()).await;
+        // The next turn calls it once.
+        let (mut stream, _) = request(&provider).await;
+        reply(&mut stream, &tool("third", REPORT, json!({}))).await;
+        let (mut stream, _) = request(&provider).await;
+        reply(&mut stream, &done()).await;
+        Vec::new()
+    })));
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let chat = fixture
+        .session_with_environment(&mut client, labelled("before"))
+        .await;
+    let run_id = start_turn(&mut client, &chat).await.id;
+    bounded(asked_ready).await.unwrap();
+
+    // Refresh the chat into another directory during the turn, then remove
+    // that directory: the chat's binding can no longer run anything.
+    let environment = EnvironmentStore::open(&fixture.paths.state)
+        .unwrap()
+        .save(labelled("after"))
+        .unwrap();
+    let bound = super::environment::current(&mut client, &chat).await;
+    let receipt = super::environment::change_binding(
+        &mut client,
+        Command::RefreshSessionEnvironment {
+            session_id: chat.id,
+            expected_revision: bound.metadata_revision,
+            environment,
+            cwd: Some(elsewhere.to_str().unwrap().into()),
+            descendants: true,
+        },
+    )
+    .await
+    .unwrap();
+    let CommandResult::EnvironmentBound { live_run, .. } = receipt.result else {
+        panic!("expected a binding receipt, got {:?}", receipt.result);
+    };
+    assert!(live_run);
+    fs::remove_dir(&elsewhere).unwrap();
+
+    // A command from another client still runs, in the turn's process with
+    // the turn's environment and directory: it does not read the binding.
+    let during = report(&fixture, &chat).await;
+    assert!(
+        during.starts_with("label=before pid=")
+            && during.ends_with(&format!(" cwd={}", fixture.cwd.display())),
+        "{during}"
+    );
+    changed.send(()).unwrap();
+    let finished = finished_run(&mut client, run_id).await;
+    assert_eq!(finished.state, RunState::Completed, "{:?}", finished.reason);
+    // Both of the turn's calls reached that same process.
+    let tools = invocations(&mut client, run_id).await;
+    assert_eq!(tools.len(), 2);
+    assert_eq!(tool_report(&tools[0]), during);
+    assert_eq!(tool_report(&tools[1]), during);
+
+    // After the turn, a command reads the binding again: the missing
+    // directory is refused by kind, and once it is back the process starts
+    // again with the new snapshot there.
+    let refused = super::environment::remote_error(&mut client, report_command(&chat)).await;
+    assert_eq!(
+        refused.detail,
+        Some(ErrorDetail::MissingWorkingDirectory {
+            session_id: chat.id,
+            cwd: elsewhere.to_str().unwrap().into(),
+            cwd_override: None,
+        }),
+        "{refused:?}"
+    );
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&elsewhere)
+        .unwrap();
+    let after = report(&fixture, &chat).await;
+    assert_eq!(
+        after,
+        format!(
+            "label=after pid={} cwd={}",
+            reported_pid(&after),
+            elsewhere.display()
+        )
+    );
+    assert_ne!(reported_pid(&after), reported_pid(&during));
+
+    // The next turn uses that process.
+    let revision = super::environment::context_revision(&mut client, &chat).await;
+    let next = receipt_run(&command(
+        ask(
+            &mut client,
+            ClientAction::StartTurn(Box::new(prompt(&chat, revision))),
+        )
+        .await,
+    ));
+    let finished = finished_run(&mut client, next.id).await;
+    assert_eq!(finished.state, RunState::Completed, "{:?}", finished.reason);
+    provider.finish().await;
+    let tools = invocations(&mut client, next.id).await;
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tool_report(&tools[0]), after);
     daemon.stop().await;
 }

@@ -3,8 +3,9 @@
 //! Each case drives a [`HeadlessChat`], the client's own state and drawing
 //! over ratatui's `TestBackend`, at 120x40 with no terminal and no daemon.
 //! Its history is the newest page an attach reads (100 nodes) of the fixture
-//! chat, whose tail every profile shares, so the cases are the same at both
-//! scales apart from the draft of `editor/type_at_end_1mib`.
+//! chat, with the display facts the daemon gives for its tool calls; every
+//! profile shares that tail, so the cases are the same at both scales apart
+//! from the draft of `editor/type_at_end_1mib`.
 
 use super::{Case, Context, Throughput, timed};
 use crate::{
@@ -14,8 +15,9 @@ use crate::{
 use quip_store::Store;
 use quip_tui::{TerminalMode, bench::HeadlessChat};
 use quip_types::{
-    Branch, BranchId, ConversationNode, Message, NodeId, NodePayload, Role, Run, RunId, RunLease,
-    RunState, Session, SessionId, TurnPhase, TurnPreview,
+    Branch, BranchId, ContentBlock, ConversationNode, MAX_TOOL_SUMMARY_IDS, Message, NodeId,
+    NodePayload, Role, Run, RunId, RunLease, RunState, Session, SessionId, ToolSummary, TurnPhase,
+    TurnPreview,
 };
 use std::hint::black_box;
 
@@ -35,13 +37,14 @@ const PREVIEWS: usize = 256;
 /// 16 KiB preview of a node.
 const SATURATED_NODE_BYTES: usize = 17 * 1024;
 
-/// A chat as an attach shows it: the session, its branch and the newest
-/// page of history, oldest first.
+/// A chat as an attach shows it: the session, its branch, the newest page
+/// of history, oldest first, and the display facts of its tool calls.
 #[derive(Clone)]
 pub(super) struct ChatWindow {
     pub(super) session: Session,
     pub(super) branch: Branch,
     pub(super) nodes: Vec<ConversationNode>,
+    pub(super) summaries: Vec<ToolSummary>,
 }
 
 impl ChatWindow {
@@ -55,10 +58,16 @@ impl ChatWindow {
         let branch = store.get_branch(target.branch_id)?;
         let mut nodes = store.read_branch(branch.id, None, PAGE)?;
         nodes.reverse();
+        // What the client's worker asks the daemon for before it paints the
+        // window.
+        let mut calls = tool_calls(&nodes);
+        calls.truncate(MAX_TOOL_SUMMARY_IDS);
+        let (summaries, _) = store.tool_summaries(session.id, &calls)?;
         Ok(Self {
             session,
             branch,
             nodes,
+            summaries,
         })
     }
 
@@ -69,6 +78,7 @@ impl ChatWindow {
             self.session.clone(),
             self.branch.clone(),
             self.nodes.clone(),
+            self.summaries.clone(),
         );
         chat.draw();
         chat
@@ -107,6 +117,7 @@ impl ChatWindow {
                 ..self.branch.clone()
             },
             nodes,
+            summaries: self.summaries.clone(),
         }
     }
 
@@ -159,11 +170,16 @@ impl ChatWindow {
                 ..self.branch.clone()
             },
             nodes,
+            summaries: Vec::new(),
         })
     }
 
-    /// The window after `answers` more answers are committed.
-    fn appended(&self, answers: &[String]) -> Vec<(Branch, Vec<ConversationNode>)> {
+    /// The window after `answers` more answers are committed, with the
+    /// display facts of the calls still in it.
+    fn appended(
+        &self,
+        answers: &[String],
+    ) -> Vec<(Branch, Vec<ConversationNode>, Vec<ToolSummary>)> {
         let mut nodes = self.nodes.clone();
         let mut branch = self.branch.clone();
         answers
@@ -183,10 +199,38 @@ impl ChatWindow {
                 if nodes.len() > PAGE as usize {
                     nodes.remove(0);
                 }
-                (branch.clone(), nodes.clone())
+                let calls = tool_calls(&nodes);
+                let summaries = self
+                    .summaries
+                    .iter()
+                    .filter(|summary| calls.contains(&summary.call_id))
+                    .cloned()
+                    .collect();
+                (branch.clone(), nodes.clone(), summaries)
             })
             .collect()
     }
+}
+
+/// The IDs of the tool calls that `nodes`' answers make, oldest first, as
+/// the client's worker lists them to ask the daemon for their facts.
+fn tool_calls(nodes: &[ConversationNode]) -> Vec<String> {
+    let mut calls = Vec::new();
+    for node in nodes {
+        if let NodePayload::Message(message) = &node.payload
+            && message.role == Role::Assistant
+        {
+            for block in &message.content {
+                if let ContentBlock::ToolCall { call_id, .. } = block
+                    && !call_id.is_empty()
+                    && !calls.contains(call_id)
+                {
+                    calls.push(call_id.clone());
+                }
+            }
+        }
+    }
+    calls
 }
 
 /// Types a character, then deletes it on the next iteration, so the draft
@@ -229,9 +273,9 @@ pub(super) fn cases(context: &Context) -> Result<Vec<Case>, Error> {
         move |iterations| {
             timed(iterations, || {
                 // Back to the first window once every `COMMITS` frames.
-                let (branch, nodes) = windows[next % windows.len()].clone();
+                let (branch, nodes, summaries) = windows[next % windows.len()].clone();
                 next += 1;
-                chat.history(branch, nodes);
+                chat.history(branch, nodes, summaries);
                 chat.draw();
             })
         },
@@ -285,6 +329,9 @@ pub(super) fn cases(context: &Context) -> Result<Vec<Case>, Error> {
                     tools: Vec::new(),
                     usage: Default::default(),
                     truncated: false,
+                    text_offset: 0,
+                    thinking_offset: 0,
+                    settings_keys: None,
                 });
                 chat.draw();
             })
@@ -321,6 +368,7 @@ pub(super) fn cases(context: &Context) -> Result<Vec<Case>, Error> {
                     next.session.clone(),
                     next.branch.clone(),
                     next.nodes.clone(),
+                    next.summaries.clone(),
                 );
                 chat.draw();
             })

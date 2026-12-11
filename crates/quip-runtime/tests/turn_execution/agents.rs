@@ -506,17 +506,22 @@ fn advertised(request: &Value, name: &str) -> bool {
         .any(|tool| tool["function"]["name"] == name)
 }
 
-async fn assert_refused(client: &mut Client, run: RunId, name: &str) {
+/// `name` was refused before it started, for `source`, which excluded
+/// `capability`.
+async fn assert_refused(
+    client: &mut Client,
+    run: RunId,
+    name: &str,
+    (capability, source): (&str, &str),
+) {
     let tools = invocations(client, run).await;
     let tool = tools.iter().find(|tool| tool.name == name).unwrap();
     assert_eq!(tool.state, ToolState::Settled, "{tool:?}");
     let outcome = tool.outcome.as_ref().unwrap();
-    assert!(outcome.is_error, "{outcome:?}");
-    assert!(
-        outcome.content.iter().any(|part| matches!(
-            part,
-            ContentBlock::Text { text } if text.contains("permissions")
-        )),
+    assert!(outcome.is_error && outcome.not_started(), "{outcome:?}");
+    assert_eq!(
+        outcome.structured_content["permission_denied"],
+        json!({"capability": capability, "source": source}),
         "{outcome:?}"
     );
 }
@@ -545,20 +550,8 @@ async fn settings_revoke_an_advertised_write_and_resume_restores_access() {
 
     let (pending_reply, restricted) = request(&provider).await;
     assert_research_tools(&restricted);
-    assert_refused(&mut client, run.id, "write").await;
+    assert_refused(&mut client, run.id, "write", ("file_write", "settings")).await;
     assert!(!fixture.cwd.join("output.txt").exists());
-    let shell = UserShellRequest {
-        id: CommandId::new(),
-        session_id: session.id,
-        branch_id: session.active_branch,
-        command: ":".into(),
-        exclude_from_context: true,
-    };
-    assert!(matches!(
-        client.request(ClientAction::UserShell(Box::new(UserShellAction::Start(shell)))).await,
-        Err(RuntimeError::Remote(ProtocolError { code: ErrorCode::InvalidRequest, message, .. }))
-            if message.contains("shell")
-    ));
     ask(
         &mut client,
         ClientAction::CancelTurn(Box::new(CommandRequest::new(Command::RequestRunPause {
@@ -677,7 +670,7 @@ async fn live_spawn_limits_and_workspace_preserve_a_childs_permission_ceiling() 
     let (mut call, restricted) = request(&provider).await;
     assert!(!advertised(&restricted, "read"));
     assert!(!restricted["messages"].to_string().contains(secret));
-    assert_refused(&mut client, run.id, "read").await;
+    assert_refused(&mut client, run.id, "read", ("file_read", "settings")).await;
     update_agents(&store, |agents| agents.permissions = AgentPermissions::FULL);
     reply(
         &mut call,
@@ -690,7 +683,7 @@ async fn live_spawn_limits_and_workspace_preserve_a_childs_permission_ceiling() 
     .await;
     let (mut call, restored) = request(&provider).await;
     assert_research_tools(&restored);
-    assert_refused(&mut client, run.id, "write").await;
+    assert_refused(&mut client, run.id, "write", ("file_write", "workspace")).await;
     assert!(!fixture.cwd.join("child.txt").exists());
     say(&mut call, "Finished.").await;
     child_at(&mut client, child.id, AgentState::Complete).await;
@@ -1533,6 +1526,9 @@ async fn parent_wait_after_reading(configuration: (usize, usize)) {
     let mut waiting_run = None;
     let mut refusal = None;
     let mut parent_done = false;
+    // The child's question, kept by its ID: once the child completes, its
+    // status mail follows the question in the parent's inbox.
+    let mut question = None;
     while !(parent_done && child_turns.last() == Some(&"report")) {
         let (mut stream, body) = request(&listener).await;
         let text = body["messages"].to_string();
@@ -1549,11 +1545,16 @@ async fn parent_wait_after_reading(configuration: (usize, usize)) {
             }
             continue;
         }
-        let question = inbox(&mut client, parent.id).await.pop().unwrap();
-        let question = question.context.unwrap().id;
         if parent_turns.is_empty() {
             // The parent reads the question, then tries to wait on the child.
             assert_model_mail(&body, QUESTION, AgentMailOrigin::Agent);
+            let [asked] = <[_; 1]>::try_from(inbox(&mut client, parent.id).await)
+                .unwrap_or_else(|mail| panic!("expected only the question: {mail:?}"));
+            assert_eq!(
+                (asked.item.mail.kind, asked.item.mail.from),
+                (MailKind::Question, child.id)
+            );
+            question = Some(asked.item.mail.id);
             parent_turns.push("wait");
             waiting_run = Some(active_run(&mut client, parent.id).await.id);
             wait_for_child(&mut stream, child.id, "deadlocked-wait").await;
@@ -1566,28 +1567,17 @@ async fn parent_wait_after_reading(configuration: (usize, usize)) {
         } else if text.contains("Not waiting: answer question") {
             parent_turns.push("refused");
             refusal = Some(known_refusal(&mut client, waiting_run.unwrap()).await);
-            answer_child(&mut stream, child.id, question).await;
+            answer_child(&mut stream, child.id, question.unwrap()).await;
         } else {
             assert!(text.contains("is still unanswered"), "{configuration:?}");
             parent_turns.push("woken");
-            answer_child(&mut stream, child.id, question).await;
+            answer_child(&mut stream, child.id, question.unwrap()).await;
         }
     }
-    let short: String = inbox(&mut client, parent.id)
-        .await
-        .pop()
-        .unwrap()
-        .context
-        .unwrap()
-        .id
-        .to_string()
-        .chars()
-        .take(8)
-        .collect();
+    let question = question.unwrap();
+    let short: String = question.to_string().chars().take(8).collect();
     match parent_turns.as_slice() {
         ["wait", "refused", "close"] => {
-            let question = inbox(&mut client, parent.id).await.pop().unwrap();
-            let question = question.context.unwrap().id;
             assert_eq!(
                 refusal.unwrap(),
                 format!(

@@ -375,6 +375,7 @@ mod tests {
                 created_at: 1,
                 updated_at: 1,
                 archived: false,
+                binding: None,
             },
             run: None,
             goal: None,

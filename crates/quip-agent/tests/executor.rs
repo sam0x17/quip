@@ -33,6 +33,9 @@ use tokio::{
 #[path = "executor_skills/mod.rs"]
 mod skill_execution;
 
+#[path = "executor_permissions/mod.rs"]
+mod permission_execution;
+
 #[path = "executor_prompts/mod.rs"]
 mod prompt_execution;
 
@@ -50,6 +53,9 @@ mod retry_execution;
 
 #[path = "executor_perf/mod.rs"]
 mod perf_execution;
+
+#[path = "executor_budget/mod.rs"]
+mod budget_execution;
 
 struct MemoryJournal {
     store: Mutex<Store>,
@@ -486,10 +492,13 @@ impl Fixture {
             mcp: None,
             extensions: None,
             permissions: None,
+            research_workspace: false,
             permission_ceiling: None,
+            quip_paths: None,
             coordinated: None,
             retry_policy: None,
             retry_clock: None,
+            fixed_counts: Default::default(),
         };
         Self {
             root,
@@ -775,6 +784,8 @@ async fn user_shell_context_survives_resume_and_fork_without_private_results() {
                     target: SessionForkTarget::ActiveLeaf,
                     id: session_id,
                     branch_id,
+                    cwd: None,
+                    environment: None,
                 }),
                 1_003,
             )
@@ -796,6 +807,7 @@ async fn user_shell_context_survives_resume_and_fork_without_private_results() {
                     expected_revision: fork.context_revision,
                     user_node_id: NodeId::new(),
                     message: Message::text(Role::User, "Continue from this fork."),
+                    supersede: None,
                 }),
                 1_004,
             )
@@ -924,6 +936,80 @@ async fn tool_round_trip_persists_file_effects_results_and_final_answer() {
             .unwrap()
             .contains("The file contains saved λ.")
     );
+}
+
+impl Fixture {
+    /// Give the chat a directory override, as Pi's "Continue in" does, and
+    /// return the override directory.
+    fn override_directory(&self) -> std::path::PathBuf {
+        let moved = self.root.path().join("moved");
+        std::fs::create_dir(&moved).unwrap();
+        let moved = std::fs::canonicalize(moved).unwrap();
+        let mut store = self.journal.store.lock().unwrap();
+        let session = store.get_session(self.run.session_id).unwrap();
+        store
+            .execute(
+                &CommandRequest::new(Command::SetSessionCwdOverride {
+                    session_id: session.id,
+                    expected_revision: session.metadata_revision,
+                    cwd: Some(moved.to_string_lossy().into_owned()),
+                    descendants: false,
+                }),
+                1_000,
+            )
+            .unwrap();
+        moved
+    }
+}
+
+#[tokio::test]
+async fn a_turn_runs_in_the_directory_override_while_the_stored_cwd_stays() {
+    let server = FakeServer::start(vec![
+        tool_reply(
+            "write-1",
+            "write",
+            json!({"path":"result.txt","content":"moved\n"}),
+        ),
+        answer("Saved."),
+    ])
+    .await;
+    let mut fixture = Fixture::new(server.endpoint.clone());
+    let moved = fixture.override_directory();
+    fixture.executor.tool_context.cwd = moved.clone();
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(10),
+        fixture
+            .executor
+            .execute(fixture.run.lease(), Cancellation::new()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(matches!(outcome, TurnOutcome::Completed), "{outcome:?}");
+    assert_eq!(std::fs::read(moved.join("result.txt")).unwrap(), b"moved\n");
+    assert!(!fixture.root.path().join("result.txt").exists());
+    server.finish().await;
+
+    // A turn prepared for the stored directory after an override was set
+    // blocks instead of writing there.
+    let server = FakeServer::start(Vec::new()).await;
+    let fixture = Fixture::new(server.endpoint.clone());
+    fixture.override_directory();
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(10),
+        fixture
+            .executor
+            .execute(fixture.run.lease(), Cancellation::new()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(
+        matches!(&outcome, TurnOutcome::Blocked { reason } if reason == "session branch or captured working directory changed"),
+        "{outcome:?}"
+    );
+    assert_eq!(fixture.saved_run().state, RunState::Blocked);
+    assert!(server.finish().await.is_empty());
 }
 
 #[tokio::test]
@@ -1269,6 +1355,99 @@ async fn repeated_provider_tool_ids_receive_distinct_durable_invocations() {
     assert_eq!(server.finish().await.len(), 3);
 }
 
+#[tokio::test]
+async fn moved_edit_details_keep_their_display_facts_beside_the_blob() {
+    let original = (0..1500)
+        .map(|index| format!("original line {index:04} with padding\n"))
+        .collect::<String>();
+    let revised = original.replace("original", "replaced");
+    let server = FakeServer::start(vec![
+        tool_reply(
+            "edit-1",
+            "edit",
+            json!({"path":"large.txt","edits":[{"oldText":original,"newText":revised}]}),
+        ),
+        answer("Edited."),
+    ])
+    .await;
+    let fixture = Fixture::new(server.endpoint.clone());
+    std::fs::write(fixture.root.path().join("large.txt"), &original).unwrap();
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(10),
+        fixture
+            .executor
+            .execute(fixture.run.lease(), Cancellation::new()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(matches!(outcome, TurnOutcome::Completed));
+    let tools = fixture.tools();
+    let details = &tools[0].outcome.as_ref().unwrap().structured_content;
+    assert_eq!(
+        details["display"],
+        json!({
+            "added": 1500,
+            "removed": 1500,
+            "hunks": 1,
+            "file_lines": 1500,
+            "final_newline": true
+        })
+    );
+    let reference: BlobRef = serde_json::from_value(details["details_blob"].clone()).unwrap();
+    assert!(details.get("patch").is_none());
+    let moved: Value = serde_json::from_slice(
+        &fixture
+            .executor
+            .blobs
+            .read_range(&reference, 0, reference.byte_length as usize)
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(moved["display"], details["display"]);
+    let shown = DiffStat::of_patch(moved["patch"].as_str().unwrap());
+    assert!(shown.added + shown.removed < 3000, "{shown:?}");
+    server.finish().await;
+}
+
+#[tokio::test]
+async fn a_failed_shell_call_settles_with_its_exit_code_wall_time_and_line_count() {
+    let server = FakeServer::start(vec![
+        tool_reply("shell-1", "bash", json!({"command":"run the checks"})),
+        answer("The checks failed."),
+    ])
+    .await;
+    let mut fixture = Fixture::new(server.endpoint.clone());
+    let helper = fixture.root.path().join("test-exec-helper");
+    // EOF on stdin grants the command; this helper stands in for the shell.
+    std::fs::write(
+        &helper,
+        "#!/bin/sh\n/bin/cat >/dev/null\nprintf 'one\\ntwo\\n56 checks, 4 failed'\nexit 1\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+    fixture.executor.tool_context.exec_helper = helper;
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(10),
+        fixture
+            .executor
+            .execute(fixture.run.lease(), Cancellation::new()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(matches!(outcome, TurnOutcome::Completed));
+    let tools = fixture.tools();
+    let outcome = tools[0].outcome.as_ref().unwrap();
+    assert!(outcome.is_error);
+    let details = &outcome.structured_content;
+    assert_eq!(details["exit_code"], 1);
+    assert_eq!(details["outcome_unknown"], false);
+    assert!(details["wall_time_seconds"].as_f64().unwrap() >= 0.0);
+    assert_eq!(details["display"], json!({"lines": 3}));
+    server.finish().await;
+}
+
 async fn wait_for_file(path: &std::path::Path) {
     tokio::time::timeout(Duration::from_secs(5), async {
         while !path.exists() {
@@ -1574,9 +1753,10 @@ async fn per_chat_context_ceiling_compacts_at_its_lower_trigger() {
 async fn a_chat_ceiling_too_small_for_the_fixed_prompt_blocks_with_a_larger_choice() {
     let server = FakeServer::start(Vec::new()).await;
     let mut fixture = Fixture::new(server.endpoint.clone());
-    // About 18K estimated tokens of instructions: more than a 16K ceiling
-    // leaves before compaction, and compaction cannot remove them.
-    fixture.executor.custom_system_prompt = "Keep this project rule. ".repeat(667);
+    // About 11K estimated tokens of instructions and tools: more than a 16K
+    // ceiling leaves for them and a summary before compaction, and
+    // compaction cannot remove them.
+    fixture.executor.custom_system_prompt = "Keep this project rule. ".repeat(1_000);
     fixture.executor.inference_router = Some(Arc::new(CeilingRouter {
         provider: fixture.executor.provider.clone(),
         ceiling: Some(16_384),
@@ -1598,9 +1778,11 @@ async fn a_chat_ceiling_too_small_for_the_fixed_prompt_blocks_with_a_larger_choi
         "{reason}"
     );
     assert!(
-        reason.ends_with("choose 32768 tokens or more in /model"),
+        reason.contains("choose 32768 tokens or more in /model"),
         "{reason}"
     );
+    // The endpoint has no tokenizer, so the costs are estimates.
+    assert!(reason.ends_with("Quip counts them exactly"), "{reason}");
     assert_eq!(fixture.saved_run().state, RunState::Blocked);
     assert!(
         fixture
@@ -2018,12 +2200,19 @@ async fn observer_receives_bounded_utf8_snapshots_before_partial_tools_can_execu
                 assert!(snapshot.thinking.len() <= PREVIEW_THINKING_BYTES);
                 assert!(text.ends_with(&snapshot.text));
                 assert!(thinking.ends_with(&snapshot.thinking));
+                // Each offset counts exactly the bytes its tail dropped.
+                assert_eq!(&text[snapshot.text_offset as usize..], snapshot.text);
+                assert_eq!(
+                    &thinking[snapshot.thinking_offset as usize..],
+                    snapshot.thinking
+                );
                 assert!(!snapshot.text.contains('\u{fffd}'));
                 assert!(!snapshot.thinking.contains('\u{fffd}'));
                 for tool in &snapshot.tools {
                     assert_eq!(tool.name, "write");
                     assert!(tool.arguments.len() <= PREVIEW_ARGUMENT_BYTES);
                     assert!(arguments.ends_with(&tool.arguments));
+                    assert_eq!(&arguments[tool.arguments_offset as usize..], tool.arguments);
                     assert!(!tool.arguments.contains('\u{fffd}'));
                     assert!(serde_json::from_str::<Value>(&tool.arguments).is_err());
                 }
@@ -2109,6 +2298,92 @@ async fn observer_revisions_increase_across_capacity_recovery_and_terminal_state
         assert_eq!(terminal.snapshot.text, "Completed after recovery.");
     }
     assert_eq!(server.finish().await.len(), 3);
+}
+
+/// What the journal held when the executor published each snapshot.
+struct CommittedBefore {
+    journal: Arc<MemoryJournal>,
+    branch: BranchId,
+    seen: Mutex<Vec<(TurnPreview, usize, usize)>>,
+}
+
+impl TurnObserver for CommittedBefore {
+    fn observe(&self, snapshot: &TurnPreview) {
+        // A test observer may wait: the executor holds no journal lock here.
+        let history = self
+            .journal
+            .store
+            .lock()
+            .unwrap()
+            .read_branch(self.branch, None, 100)
+            .unwrap();
+        let count = |role| {
+            history
+                .iter()
+                .filter(|node| matches!(&node.payload, NodePayload::Message(message) if message.role == role))
+                .count()
+        };
+        self.seen.lock().unwrap().push((
+            snapshot.clone(),
+            count(Role::Assistant),
+            count(Role::Tool),
+        ));
+    }
+}
+
+/// The session RPC's long-poll reads a run's preview before the journal and
+/// relies on this order: a stream's message, and the results of its tool
+/// calls, are committed before the next stream's first snapshot.
+#[tokio::test]
+async fn each_streams_message_and_tool_results_are_committed_before_the_next_stream_begins() {
+    let server = FakeServer::start(vec![
+        tool_reply(
+            "write-1",
+            "write",
+            json!({"path":"ordered.txt","content":"first\n"}),
+        ),
+        tool_reply("read-1", "read", json!({"path":"ordered.txt"})),
+        answer("Read it back."),
+    ])
+    .await;
+    let mut fixture = Fixture::new(server.endpoint.clone());
+    let observer = Arc::new(CommittedBefore {
+        journal: fixture.journal.clone(),
+        branch: fixture.run.branch_id,
+        seen: Mutex::new(Vec::new()),
+    });
+    fixture.executor.observer = Some(observer.clone());
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(10),
+        fixture
+            .executor
+            .execute(fixture.run.lease(), Cancellation::new()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(matches!(outcome, TurnOutcome::Completed));
+    assert_eq!(server.finish().await.len(), 3);
+    let seen = observer.seen.lock().unwrap();
+    let mut streams: Vec<&str> = Vec::new();
+    for (snapshot, assistants, results) in seen.iter() {
+        if snapshot.phase == TurnPhase::Generating
+            && !streams.contains(&snapshot.stream_id.as_str())
+        {
+            // Every earlier stream's message and its one tool result.
+            let earlier = streams.len();
+            assert!(
+                *assistants >= earlier && *results >= earlier,
+                "stream {earlier} began with {assistants} messages and {results} results"
+            );
+            streams.push(&snapshot.stream_id);
+        }
+        if snapshot.phase == TurnPhase::ExecutingTool {
+            // A tool runs only once the message that called it is saved.
+            assert_eq!(*assistants, streams.len());
+        }
+    }
+    assert_eq!(streams.len(), 3);
 }
 
 #[tokio::test]

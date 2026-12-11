@@ -1,12 +1,22 @@
 //! The UI owns this client worker; accepted inference remains in the daemon.
 
 mod agents;
+pub(crate) mod binding;
+mod clipboard;
+mod directory;
+mod environment;
 mod extensions;
 mod goals;
+mod images;
+mod names;
+mod patches;
 mod picker;
 mod shell;
+mod summaries;
 mod tree;
 
+pub(crate) use directory::{DirectoryChoice, DirectoryQuestion, Refused, asks_at_launch};
+pub(crate) use environment::{EnvironmentReport, SnapshotState};
 pub(crate) use picker::PickerRow;
 
 use crate::{Launch, LaunchMode, TuiError, goal};
@@ -36,6 +46,9 @@ pub(crate) enum Action {
     Picker,
     CheckEphemeral,
     ReloadResources(SessionId),
+    /// Lists the chat's extension commands again after the agent permissions
+    /// changed, without reloading them.
+    RefreshExtensionCommands(SessionId),
     /// Runs on a separate connection; the outcome arrives as an update.
     RunExtensionCommand(ExtensionCommandRequest),
     /// Closes the running command's connection, which cancels it.
@@ -111,6 +124,9 @@ pub(crate) enum Action {
         session: Session,
         action: crate::agents::Action,
         draft: String,
+        /// The settings' agent permissions, read for a list when it was
+        /// asked for, so it shows what each child can use now.
+        ceiling: Option<AgentPermissions>,
     },
     Pause(RunLease),
     Resume(Run),
@@ -133,6 +149,32 @@ pub(crate) enum Action {
     CommitImport,
     /// Discard the staged import.
     CancelImport,
+    /// Fetch these edit patches of the attached chat, in this order,
+    /// instead of any asked for before.
+    ToolPatches {
+        session_id: SessionId,
+        tool_ids: Vec<ToolInvocationId>,
+        /// The serial of the last patch the terminal took in. A listed
+        /// patch answered at or before it was dropped from the cache and is
+        /// wanted again.
+        seen: u64,
+    },
+    /// Read the dimensions of tool-result images from their stored headers.
+    /// The reads run beside a pending chat command.
+    ImageDimensions(Vec<BlobRef>),
+    /// Copy text the client already holds, such as a fullscreen mouse
+    /// selection. It needs no daemon, so it runs beside a pending command.
+    CopyText(String),
+    /// The user's choice for a chat whose directory is missing. Cancel is
+    /// handled by the UI alone.
+    AnswerDirectory {
+        question: Box<DirectoryQuestion>,
+        choice: DirectoryChoice,
+    },
+    /// `/env`: compare the chat's snapshot with this client's environment.
+    ShowEnvironment(SessionId),
+    /// `/env refresh`: bind the chat to this client's environment.
+    RefreshEnvironment(SessionId),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -159,12 +201,36 @@ pub(crate) enum Update {
         branch: Branch,
         nodes: Vec<ConversationNode>,
         run: Option<Run>,
+        /// Every display fact known for the calls in `nodes`.
+        summaries: Vec<ToolSummary>,
+        /// The names of the agents `nodes` refer to.
+        names: crate::transcript::AgentNames,
     },
     History {
         branch: Branch,
         nodes: Vec<ConversationNode>,
         older: bool,
+        /// Every display fact known for the calls in `nodes`.
+        summaries: Vec<ToolSummary>,
+        /// The names of the agents `nodes` refer to.
+        names: crate::transcript::AgentNames,
     },
+    /// Display facts that changed for calls already painted.
+    ToolSummaries(Vec<ToolSummary>),
+    /// An edit's patch, converted for display. `None`: the daemon has none.
+    ToolPatch {
+        tool_id: ToolInvocationId,
+        view: Option<std::sync::Arc<crate::transcript::DiffView>>,
+        /// Counts the patch task's answers, this one included.
+        serial: u64,
+    },
+    /// The daemon could not send this patch; it is not asked for again
+    /// until the worker reconnects.
+    ToolPatchFailed(ToolInvocationId),
+    /// Whether the daemon can send patches; it is too old when it cannot.
+    /// `true` after a reconnection also means patches that failed are worth
+    /// asking for again.
+    ToolPatchSupport(bool),
     Session(Session),
     Renamed(Session),
     Deleted(Session),
@@ -185,6 +251,11 @@ pub(crate) enum Update {
     ExtensionCommands {
         session_id: SessionId,
         /// `Err` means the client could not ask the daemon.
+        result: Result<ExtensionCommandList, String>,
+    },
+    /// The chat's commands, listed again after the agent permissions changed.
+    ExtensionCommandsRefreshed {
+        session_id: SessionId,
         result: Result<ExtensionCommandList, String>,
     },
     ExtensionCommand {
@@ -217,7 +288,12 @@ pub(crate) enum Update {
         mutation: TreeMutation,
         draft: Option<String>,
     },
-    Clipboard(String),
+    /// A copy of chat text finished. `copied` is set when the text reached
+    /// the clipboard; `message` reports the outcome either way.
+    Clipboard {
+        message: String,
+        copied: bool,
+    },
     Shell(Box<UserShellRecord>),
     ShellProblem {
         request: UserShellRequest,
@@ -267,6 +343,28 @@ pub(crate) enum Update {
         recorded: String,
         fallback: String,
     },
+    /// Image dimensions by SHA-256. `None` means the header named none, the
+    /// daemon refused the read, or the read lost its connection three times in
+    /// a row. Images a lost connection left come in a later update, once the
+    /// worker reaches the daemon again.
+    ImageDimensions(Vec<(String, Option<quip_types::image::ImageDimensions>)>),
+    /// A [`Action::CopyText`] finished, with the clipboard's error if it failed.
+    Copied(Result<(), String>),
+    /// A chat about to be shown has no directory to run in. It is shown
+    /// only after the user's choice.
+    DirectoryMissing(Box<DirectoryQuestion>),
+    /// Pi's status line after the chat a choice opened is shown.
+    StatusNotice(String),
+    /// No choice could be made. In a chat the message is the status; at
+    /// launch the client exits 1 and prints it in red, as Pi does.
+    DirectoryFailed {
+        message: String,
+        startup: bool,
+    },
+    /// What `/env` shows.
+    Environment(Box<EnvironmentReport>),
+    /// `/env refresh` committed; the status says when it applies.
+    EnvironmentRefreshed(String),
 }
 
 /// A verified import waiting for the user's choice of directory. The daemon
@@ -321,6 +419,8 @@ enum After {
         remaining: VecDeque<PromptUpload>,
         submit: Box<Pending>,
     },
+    Directory(Box<directory::Step>),
+    Refresh(Box<environment::Refresh>),
 }
 
 impl Pending {
@@ -377,6 +477,7 @@ fn start_pending(session: Session, branch: Branch, message: Message, draft: Stri
             expected_revision: branch.context_revision,
             user_node_id: NodeId::new(),
             message,
+            supersede: None,
         }))),
         after: After::Submit { draft },
     }
@@ -419,9 +520,15 @@ pub(crate) async fn work(
         deferred_tree: None,
         summary: None,
         shell: None,
+        unread_images: Default::default(),
+        clipboard: Default::default(),
         extensions: Default::default(),
         viewing_older: false,
         staged_import: None,
+        tool_summaries: Default::default(),
+        patches: Default::default(),
+        agent_names: Default::default(),
+        directory: Default::default(),
     };
     let initial = match mode {
         LaunchMode::New {
@@ -457,7 +564,11 @@ pub(crate) async fn work(
                 } else {
                     worker.refresh().await
                 };
-                if result.is_ok() { worker.poll_shell().await } else { result }
+                let result = if result.is_ok() { worker.poll_shell().await } else { result };
+                if result.is_ok() {
+                    worker.retry_image_dimensions().await;
+                }
+                result
             },
         };
         if let Err(error) = result {
@@ -496,9 +607,15 @@ struct Worker {
     deferred_tree: Option<(SessionId, TreeMutation, Option<String>)>,
     summary: Option<tree::SummaryJob>,
     shell: Option<shell::Job>,
+    unread_images: images::Unread,
+    clipboard: clipboard::Queue,
     extensions: extensions::Tasks,
     viewing_older: bool,
     staged_import: Option<StagedImport>,
+    tool_summaries: summaries::Summaries,
+    patches: patches::Patches,
+    agent_names: names::Names,
+    directory: directory::State,
 }
 
 /// The directory Pi offers for an import whose recorded one is missing.
@@ -558,6 +675,10 @@ impl Worker {
                 }
             }
             self.client = Some(client);
+            self.patches.reconnected();
+            if self.tool_summaries.reconnected() {
+                self.emit(Update::ToolPatchSupport(true)).await;
+            }
         }
         let result = exchange(self.client.as_mut().expect("connected"), action).await;
         if result.as_ref().is_err_and(|error| {
@@ -780,9 +901,26 @@ impl Worker {
         if let Action::CancelSummary(id) = action {
             return self.cancel_summary(id).await;
         }
+        if let Action::ToolPatches {
+            session_id,
+            tool_ids,
+            seen,
+        } = action
+        {
+            self.want_patches(session_id, tool_ids, seen);
+            return Ok(());
+        }
         if let Action::CancelImport = action {
             // Closing the transfer connection discards the staged file.
             self.staged_import = None;
+            return Ok(());
+        }
+        if let Action::ImageDimensions(sources) = action {
+            self.image_dimensions(sources).await;
+            return Ok(());
+        }
+        if let Action::CopyText(text) = action {
+            self.copy_selection(text).await;
             return Ok(());
         }
         // Extension commands use their own connections and never wait for a
@@ -793,6 +931,10 @@ impl Worker {
         }
         if let Action::CancelExtensionCommand(session_id) = action {
             self.cancel_extension_command(session_id).await;
+            return Ok(());
+        }
+        if let Action::RefreshExtensionCommands(session_id) = action {
+            self.refresh_extension_commands(session_id);
             return Ok(());
         }
         let model_session = match &action {
@@ -851,6 +993,13 @@ impl Worker {
                 self.finish_pending().await?;
             }
             Action::Attach(id) => self.attach(id).await?,
+            Action::AnswerDirectory { question, choice } => {
+                self.answer_directory(*question, choice).await?;
+            }
+            Action::ShowEnvironment(session_id) => self.show_environment(session_id).await?,
+            Action::RefreshEnvironment(session_id) => {
+                self.refresh_environment(session_id).await?;
+            }
             Action::Export {
                 session_id,
                 path,
@@ -945,12 +1094,18 @@ impl Worker {
                     .await;
                 }
             },
-            Action::CancelImport => unreachable!("handled before action admission"),
+            Action::CancelImport
+            | Action::ToolPatches { .. }
+            | Action::ImageDimensions(_)
+            | Action::CopyText(_) => {
+                unreachable!("handled before action admission")
+            }
             Action::Picker => self.picker().await?,
             Action::ReadChatModels(_)
             | Action::SetChatModels(_)
             | Action::RunExtensionCommand(_)
-            | Action::CancelExtensionCommand(_) => {
+            | Action::CancelExtensionCommand(_)
+            | Action::RefreshExtensionCommands(_) => {
                 unreachable!("handled before action admission")
             }
             Action::ReloadResources(id) => {
@@ -1224,6 +1379,7 @@ impl Worker {
                 session,
                 action,
                 draft,
+                ceiling,
             } => {
                 if self
                     .attached
@@ -1237,7 +1393,9 @@ impl Worker {
                         Some(draft),
                     )
                     .await;
-                } else if let Err(error) = self.agent_activity(session, action, &draft).await {
+                } else if let Err(error) =
+                    self.agent_activity(session, action, &draft, ceiling).await
+                {
                     self.error(error, Some(draft)).await;
                 }
             }
@@ -1270,10 +1428,17 @@ impl Worker {
                             .await;
                     } else {
                         self.viewing_older = true;
+                        let summaries = self.summaries_for(branch.session_id, &nodes).await;
+                        let names = match self.attached.clone() {
+                            Some(session) => self.names_for(&session, &nodes).await,
+                            None => Default::default(),
+                        };
                         self.emit(Update::History {
                             branch,
                             nodes,
                             older: true,
+                            summaries,
+                            names,
                         })
                         .await;
                     }
@@ -1289,6 +1454,11 @@ impl Worker {
     }
 
     async fn send_pending(&mut self, pending: &Pending) -> Result<ServerResult, TuiError> {
+        // The chat shown may be ephemeral, and its connection reaches only it.
+        if matches!(pending.after, After::Directory(_)) && self.private_scope.is_some() {
+            let mut client = connect(&self.paths).await?;
+            return exchange(&mut client, pending.action.clone()).await;
+        }
         let row = match &pending.after {
             After::Rename {
                 session_id,
@@ -1313,10 +1483,10 @@ impl Worker {
             let bound = exchange(&mut client, ClientAction::BindSession { session_id }).await?;
             if !matches!(bound, ServerResult::BoundSession { session, ephemeral: actual } if session.id == session_id && actual == ephemeral)
             {
-                return Err(ProtocolError {
-                    code: ErrorCode::NotFound,
-                    message: "Selected session is unavailable.".into(),
-                }
+                return Err(ProtocolError::new(
+                    ErrorCode::NotFound,
+                    "Selected session is unavailable.",
+                )
                 .into());
             }
             return exchange(&mut client, pending.action.clone()).await;
@@ -1348,6 +1518,26 @@ impl Worker {
                     || (matches!(pending.after, After::Delete { .. })
                         && !transient_busy(&error)) =>
             {
+                if let After::Directory(step) = pending.after {
+                    // A retry commits again through this function.
+                    return Box::pin(self.directory_refused(*step, error)).await;
+                }
+                if let After::Refresh(refresh) = pending.after {
+                    return Box::pin(self.refresh_refused(*refresh, error)).await;
+                }
+                let refused = match (&pending.after, &pending.action) {
+                    (After::Submit { draft }, _) => Some(Refused::Turn(draft.clone())),
+                    (After::RunControl, ClientAction::ResumeTurn(_)) => Some(Refused::RunResume),
+                    _ => None,
+                };
+                if let Some(refused) = refused
+                    && let Some(question) =
+                        directory::refused_question(&error, self.private_scope.is_some(), refused)
+                {
+                    self.emit(Update::DirectoryMissing(Box::new(question)))
+                        .await;
+                    return Ok(());
+                }
                 if let After::Delete { session, .. } = pending.after {
                     // An ephemeral chat refuses rebinding once deleted, so a
                     // retry after a lost receipt learns the outcome this way.
@@ -1368,7 +1558,10 @@ impl Worker {
                     return Ok(());
                 }
                 let draft = pending.rejected_draft();
-                self.error(error.into(), draft).await;
+                match environment::unavailable(&error) {
+                    Some(message) => self.emit(Update::Error { message, draft }).await,
+                    None => self.error(error.into(), draft).await,
+                }
                 return Ok(());
             }
             Err(error) => {
@@ -1377,6 +1570,12 @@ impl Worker {
                 | After::QueueInput { uncertain, .. } = &mut pending.after
                 {
                     *uncertain = true;
+                }
+                if let After::Directory(step) = &mut pending.after {
+                    step.went_unanswered();
+                }
+                if let After::Refresh(refresh) = &mut pending.after {
+                    refresh.went_unanswered();
                 }
                 let status = match (&pending.after, &error) {
                     (After::Delete { .. }, TuiError::Runtime(RuntimeError::Remote(error)))
@@ -1522,6 +1721,8 @@ impl Worker {
                 self.emit(Update::RestoredInputs(items)).await;
                 self.refresh().await?;
             }
+            (After::Directory(step), result) => self.directory_done(*step, result).await?,
+            (After::Refresh(refresh), result) => self.refresh_done(*refresh, result).await?,
             _ => {
                 return Err(TuiError::Message(
                     "daemon receipt does not match the requested operation".into(),
@@ -1575,8 +1776,13 @@ impl Worker {
 
     async fn attach(&mut self, id: SessionId) -> Result<(), TuiError> {
         self.pending_attach = Some(id);
+        let leaving_private = self.private_scope.is_some_and(|scope| scope != id);
+        if leaving_private && !self.directory_ready_before_bind(id).await {
+            self.pending_attach = None;
+            return Ok(());
+        }
         let response = self.ask(ClientAction::BindSession { session_id: id }).await;
-        let (session, ephemeral) = match response {
+        let (mut session, ephemeral) = match response {
             Ok(ServerResult::BoundSession { session, ephemeral }) if session.id == id => {
                 (session, ephemeral)
             }
@@ -1602,6 +1808,10 @@ impl Worker {
             self.pending_attach = None;
             return Err(TuiError::Message("ephemeral session is unavailable".into()));
         }
+        if !ephemeral && !leaving_private && !self.directory_ready(&mut session).await {
+            self.pending_attach = None;
+            return Ok(());
+        }
         self.private_scope = ephemeral.then_some(id);
         // Before the chat is shown, so its first chat model state already
         // has the flags' model and level. They stay until the chat is shown:
@@ -1623,6 +1833,8 @@ impl Worker {
         self.preview = None;
         self.viewing_older = false;
         self.refresh_runs().await?;
+        let summaries = self.summaries_for(id, &nodes).await;
+        let names = self.names_for(&session, &nodes).await;
         self.pending_attach = None;
         self.launch_setup = None;
         self.emit(Update::Attached {
@@ -1631,8 +1843,16 @@ impl Worker {
             branch,
             nodes,
             run: self.run.clone(),
+            summaries,
+            names,
         })
         .await;
+        self.directory_shown(id).await;
+        if !ephemeral
+            && let Some(warning) = environment::attach_warning(&self.paths.state, &session)
+        {
+            self.emit(Update::Status(warning.into())).await;
+        }
         if let Some(error) = setup_error {
             // As in Pi, the launch message goes only to the model the flags
             // chose. When they did not apply, it waits in the editor.
@@ -1789,6 +2009,9 @@ impl Worker {
         self.input_queue = None;
         self.shell = None;
         self.viewing_older = false;
+        self.tool_summaries.forget();
+        self.patches.forget();
+        self.agent_names.forget();
         if self.pending_attach == Some(id) {
             self.pending_attach = None;
         }
@@ -1859,10 +2082,14 @@ impl Worker {
         {
             if !self.viewing_older {
                 let nodes = self.history(branch.id, None).await?;
+                let summaries = self.summaries_for(session.id, &nodes).await;
+                let names = self.names_for(&session, &nodes).await;
                 self.emit(Update::History {
                     branch: branch.clone(),
                     nodes,
                     older: false,
+                    summaries,
+                    names,
                 })
                 .await;
             }
@@ -1902,6 +2129,7 @@ impl Worker {
                 self.emit(Update::Preview(preview)).await;
             }
         }
+        self.retry_summaries().await;
         self.refresh_mailbox(session.id).await;
         if self.goal_refresh.is_some_and(|at| Instant::now() >= at) {
             self.refresh_goal_card(session.id).await;

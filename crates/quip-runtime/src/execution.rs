@@ -3,6 +3,7 @@
 mod agents;
 mod branch_summary;
 mod chat_models;
+pub(crate) mod environment;
 mod extension_commands;
 pub(crate) mod goals;
 mod jobs;
@@ -293,6 +294,8 @@ struct ActiveRun {
     generation_stop: Cancellation,
     task: Id,
     goal: Option<GoalId>,
+    /// For a goal attempt, the settings ceiling its checks last read.
+    last_ceiling: Option<Arc<goals::LastCeiling>>,
 }
 
 struct PreparedExecution {
@@ -315,6 +318,9 @@ struct TurnSettings {
 
 pub(crate) struct Supervisor {
     resource_config_dir: PathBuf,
+    /// The settings and state directories and the Lightpanda program a
+    /// restricted agent may not write.
+    protected_paths: quip_agent::executor::QuipPaths,
     /// The daemon's directories, canonical, which a `quip` run by a chat's
     /// processes connects to.
     quip_paths: RuntimePaths,
@@ -337,10 +343,22 @@ pub(crate) struct Supervisor {
     /// Rebuilt when the turn settings' generation changes, because the custom
     /// prompt counts toward the smallest usable ceiling.
     context_choices: std::sync::Mutex<Option<(u64, chat_models::ContextChoices)>>,
+    /// The engine's counts of fixed prompts, kept across turns so each is
+    /// counted once.
+    fixed_counts: quip_agent::executor::FixedPromptCounts,
     browsers: Option<Browsers>,
     mcp: McpServers,
     extensions: Extensions,
+    /// Notified when a turn adds a chat to the MCP or extension table.
+    tool_signal: Arc<tokio::sync::Notify>,
     coordination: Arc<agents::Coordination>,
+    /// Set while a scheduler held back a turn because the agent settings
+    /// cannot be read, until the daemon's watch finds them readable.
+    settings_watch: bool,
+    /// While goal work waits for a permission, what the last check of that
+    /// work read of the settings. A change at the watch's tick checks the
+    /// work again.
+    permission_watch: Option<goals::PermissionWatch>,
     jobs: Arc<jobs::JobMonitor>,
     stopping: bool,
     active: HashMap<RunId, ActiveRun>,
@@ -350,6 +368,9 @@ pub(crate) struct Supervisor {
     /// When the next agent notice is due: a wait timeout, a cycle notice or
     /// a reminder.
     agent_notice_at: Option<TimestampMs>,
+    /// When goals blocked on their chat's directory or snapshot next check
+    /// whether it came back; `None` while no such goal is known.
+    binding_recheck_at: Option<TimestampMs>,
     tasks: JoinSet<(RunLease, std::result::Result<(), String>)>,
     branch_summaries: branch_summary::BranchSummaries,
     user_shells: user_shell::UserShells,
@@ -389,6 +410,12 @@ impl Supervisor {
                 .map_err(|error| RuntimeError::State(error.to_string()))?,
         );
         let tools = Arc::new(NativeTools::new());
+        let tool_signal = Arc::new(tokio::sync::Notify::new());
+        // One set of settings readers, so every check knows what the others
+        // last found, starting from the settings the daemon started with.
+        let settings = crate::SettingsStore::open(&paths.config)
+            .map_err(|error| RuntimeError::State(error.to_string()))?;
+        settings.start_with(config.agents);
         let builtin_skills = std::sync::OnceLock::new();
         if config.skill_settings.enabled && config.skill_settings.builtin {
             let _ = builtin_skills.set(write_builtin_skills(&paths.state));
@@ -399,9 +426,20 @@ impl Supervisor {
             paths,
             tools.clone(),
             &config,
-        )?);
+            &settings,
+        ));
         Ok(Self {
             resource_config_dir: paths.config.clone(),
+            protected_paths: quip_agent::executor::QuipPaths {
+                config: paths.config.clone(),
+                state: paths.state.clone(),
+                worktrees: agents::workspace::worktrees(&paths.state),
+                programs: config
+                    .lightpanda
+                    .iter()
+                    .map(|browser| browser.executable.clone())
+                    .collect(),
+            },
             // `new` resolves the existing directories to canonical paths.
             quip_paths: RuntimePaths::new(&paths.state, &paths.config)?,
             state_dir: paths.state.clone(),
@@ -416,25 +454,36 @@ impl Supervisor {
                 Arc::new(StoredArtifacts(blobs.clone())),
             ),
             coordination,
+            settings_watch: false,
+            permission_watch: None,
             blobs,
             stopping: false,
             admission: Arc::new(Semaphore::new(config.inference_slots)),
             preparation_admission: Arc::new(Semaphore::new(4)),
             live_settings,
             context_choices: std::sync::Mutex::new(None),
+            fixed_counts: Default::default(),
             browsers: config
                 .lightpanda
                 .clone()
-                .map(|browser| Browsers::new(browser, paths, config.agents_from_settings))
+                .map(|browser| {
+                    Browsers::new(browser, settings.clone(), config.agents_from_settings)
+                })
                 .transpose()?,
-            mcp: McpServers::new(paths, config.agents_from_settings)?,
-            extensions: Extensions::new(paths, config.agents_from_settings)?,
+            mcp: McpServers::new(
+                settings.clone(),
+                config.agents_from_settings,
+                tool_signal.clone(),
+            ),
+            extensions: Extensions::new(settings, config.agents_from_settings, tool_signal.clone()),
+            tool_signal,
             config,
             journal,
             active: HashMap::new(),
             goal_wake_at: None,
             agent_wake_at: None,
             agent_notice_at: None,
+            binding_recheck_at: None,
             tasks: JoinSet::new(),
             branch_summaries: branch_summary::BranchSummaries::default(),
             user_shells: Default::default(),
@@ -471,12 +520,68 @@ impl Supervisor {
             || self.extensions.has_chats()
     }
 
+    /// Notified when a turn adds a chat to the MCP or extension table, from
+    /// its own task, so the daemon evaluates [`Supervisor::has_tool_sessions`]
+    /// again.
+    pub fn tool_signal(&self) -> Arc<tokio::sync::Notify> {
+        self.tool_signal.clone()
+    }
+
     pub fn reap_tool_sessions(&mut self) {
         if let Some(browsers) = &mut self.browsers {
             browsers.reap_idle();
         }
         self.mcp.reap();
         self.extensions.reap();
+    }
+
+    /// Whether the agent settings cannot be read, so the schedulers start
+    /// no turn. Arms the daemon's settings watch while they cannot.
+    fn settings_held(&mut self) -> bool {
+        let held = matches!(
+            self.coordination.ceiling(),
+            quip_agent::executor::Ceiling::Held { .. }
+        );
+        self.settings_watch |= held;
+        held
+    }
+
+    /// Reports the keys that hold turns while the agent settings cannot be
+    /// read, for the status of a goal whose work waits.
+    pub fn settings_hold(&self) -> goals::SettingsHold {
+        let coordination = self.coordination.clone();
+        Arc::new(move || match coordination.ceiling() {
+            quip_agent::executor::Ceiling::Held { keys } => Some(keys),
+            _ => None,
+        })
+    }
+
+    /// Whether the daemon should watch the settings for the schedulers or
+    /// for goal work that waits for a permission.
+    pub fn watching_settings(&self) -> bool {
+        self.settings_watch || self.permission_watch.is_some()
+    }
+
+    /// Runs every 500 ms while the settings watch is armed. Once the agent
+    /// settings read again, both schedulers run, so the turns they held
+    /// back start. Once the settings file, or the permissions it reads as,
+    /// change while goal work waits for a permission, that work is checked
+    /// again.
+    pub async fn watch_settings(&mut self) -> Result<()> {
+        if self.settings_watch
+            && !matches!(
+                self.coordination.ceiling(),
+                quip_agent::executor::Ceiling::Held { .. }
+            )
+        {
+            self.settings_watch = false;
+            self.notify_agent_scheduler();
+            self.goal_wake_at = Some(crate::now_ms());
+        }
+        if self.permission_settings_changed() {
+            self.wake_permission_goals().await?;
+        }
+        Ok(())
     }
 
     pub fn cancel_all(&self) {
@@ -579,9 +684,14 @@ impl Supervisor {
         } else {
             self.previews.finish(lease);
         }
+        let last = run.last_ceiling.as_ref().and_then(|ceiling| ceiling.get());
         self.active.remove(&id);
-        if let Some(goal) = goal {
-            self.settle_goal(goal, lease).await?;
+        // Work that now waits for a permission the user granted during the
+        // attempt is readied at once.
+        if let Some(goal) = goal
+            && self.settle_goal(goal, lease, last).await?
+        {
+            self.wake_permission_goals().await?;
         }
         if coordinated_turn {
             self.finish_agent_turn(id, self.stopping).await?;
@@ -647,6 +757,7 @@ impl Supervisor {
                 .await
                 .map(|job| ServerResult::Jobs(vec![job]))
                 .map_err(|error| protocol(ErrorCode::InvalidRequest, error.to_string())),
+            ClientAction::SessionEnvironment(request) => self.change_binding(*request).await,
             _ => Err(protocol(
                 ErrorCode::InvalidRequest,
                 "unsupported execution control",
@@ -902,19 +1013,18 @@ impl Supervisor {
         session: Session,
         ephemeral: Option<Arc<EphemeralChat>>,
     ) -> std::result::Result<PreparedExecution, ProtocolError> {
+        // A chat runs with its own snapshot or not at all: the daemon's
+        // environment is never used in its place.
         let (environment, blobs) = match &ephemeral {
             Some(chat) => (chat.environment.clone(), chat.blobs.clone()),
             None => {
                 let id = session.environment.ok_or_else(|| {
-                    protocol(
-                        ErrorCode::InvalidRequest,
-                        "session has no captured environment; create it with this client",
-                    )
+                    environment::unavailable(&session, EnvironmentProblem::NotBound)
                 })?;
                 (
-                    self.environments
-                        .load(id)
-                        .map_err(|error| protocol(ErrorCode::InvalidRequest, error.to_string()))?,
+                    self.environments.load(id).map_err(|error| {
+                        environment::unavailable(&session, EnvironmentStore::problem(&error))
+                    })?,
                     self.blobs.clone(),
                 )
             }
@@ -939,14 +1049,17 @@ impl Supervisor {
             .map(|(_, value)| PathBuf::from(value))
             .unwrap_or_else(|| PathBuf::from("/bin/sh"));
         if !shell.is_absolute() || !shell.is_file() {
-            return Err(protocol(
-                ErrorCode::InvalidRequest,
-                "captured SHELL must be an existing absolute file",
-            ));
+            return Err(environment::invalid_shell(&session, ephemeral.is_some()));
+        }
+        // An override chosen for a missing stored directory moves execution
+        // only; the stored `cwd` stays the chat's identity.
+        let cwd = PathBuf::from(session.effective_cwd());
+        if !cwd.is_absolute() || !cwd.is_dir() {
+            return Err(environment::missing_directory(&session));
         }
         let session_id = session.id.to_string();
         let mut tool_context = ToolContext {
-            cwd: PathBuf::from(session.cwd),
+            cwd,
             shell,
             exec_helper: self.config.exec_helper.clone(),
             environment,
@@ -1022,22 +1135,32 @@ impl Supervisor {
             ));
         }
         let goal_id = goal.as_ref().map(|(id, _)| *id);
+        // What a goal attempt's checks last read decides whether the
+        // settings held it back when it settles.
+        let last_ceiling = goal_id.map(|_| Arc::new(goals::LastCeiling::default()));
         let prompt = match (goal.map(|(_, prompt)| prompt), wake_prompt) {
             (Some(goal), Some(wake)) => Some(format!("{goal}\n\n{wake}")),
             (goal, wake) => goal.or(wake),
         };
         let lease = run.lease();
-        // Only roots receive these adapters. Discovery and dispatch both require full access.
+        // Only roots receive these adapters, even with nothing enabled, so a
+        // server or extension enabled later reaches the turn's next request.
+        // Discovery and dispatch both require full access.
         let (mcp, extensions) = if root_session {
             (
-                self.mcp.for_turn(
+                Some(self.mcp.for_turn(
                     run.session_id,
                     lease,
                     &tool_context.environment,
                     ephemeral.is_some(),
-                ),
-                self.extensions
-                    .for_turn(run.session_id, lease, &tool_context, ephemeral.is_some()),
+                )),
+                Some(self.extensions.for_turn(
+                    run.session_id,
+                    lease,
+                    &tool_context.cwd,
+                    &tool_context.environment,
+                    ephemeral.is_some(),
+                )),
             )
         } else {
             (None, None)
@@ -1046,6 +1169,9 @@ impl Supervisor {
         let permissions = child
             .as_ref()
             .map_or(AgentPermissions::FULL, |child| child.permissions);
+        let research_workspace = child
+            .as_ref()
+            .is_some_and(|child| child.workspace == AgentWorkspace::Research);
         let coordination = self.coordination.clone();
         // A coordinated child's durable mailbox and worktree belong to a persistent chat.
         let coordinated = ephemeral
@@ -1087,7 +1213,18 @@ impl Supervisor {
             observer: Some(previews.begin(lease)),
             skill_catalog: None,
             permissions: Some(permissions),
-            permission_ceiling: Some(Arc::new(move || coordination.settings().permissions)),
+            research_workspace,
+            permission_ceiling: Some({
+                let last = last_ceiling.clone();
+                Arc::new(move || {
+                    let ceiling = coordination.ceiling();
+                    if let Some(last) = &last {
+                        last.record(&ceiling);
+                    }
+                    ceiling
+                })
+            }),
+            quip_paths: Some(self.protected_paths.clone()),
             coordinated,
             browser: self
                 .browsers
@@ -1098,6 +1235,7 @@ impl Supervisor {
             // Daemon retries stay off until retry settings are wired in.
             retry_policy: None,
             retry_clock: None,
+            fixed_counts: self.fixed_counts.clone(),
         };
         let settings = turn.skill_settings;
         let limits = self.config.skill_limits.clone();
@@ -1181,6 +1319,7 @@ impl Supervisor {
                 generation_stop,
                 task: task.id(),
                 goal: goal_id,
+                last_ceiling,
             },
         );
     }
@@ -1272,10 +1411,7 @@ impl ProcessObserver for UnboundProcess {
 }
 
 pub(crate) fn protocol(code: ErrorCode, message: impl Into<String>) -> ProtocolError {
-    ProtocolError {
-        code,
-        message: message.into(),
-    }
+    ProtocolError::new(code, message)
 }
 
 pub(crate) fn store_error(error: quip_store::StoreError) -> ProtocolError {

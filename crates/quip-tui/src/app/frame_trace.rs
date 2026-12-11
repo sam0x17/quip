@@ -14,10 +14,10 @@
 //! method returns at once, and a frame draws exactly what it drew before.
 
 use super::App;
-use crate::{TuiError, terminal::TerminalGuard, transcript::Transcript};
+use crate::{TuiError, transcript::Transcript};
 use crossterm::event::Event;
 use quip_runtime::perf_trace::{self, Record, Trace};
-use ratatui::{Terminal, backend::Backend, layout::Size};
+use ratatui::{Terminal, backend::Backend, layout::Size, text::Line};
 use std::time::Instant;
 
 /// What made a frame due.
@@ -192,17 +192,20 @@ impl Frames {
     }
 
     /// Draws the regular-mode view of a terminal of `size` as one frame;
-    /// `dirty` is whether one was due.
+    /// `dirty` is whether one was due. `write` puts the document on the
+    /// terminal and returns how many of its last rows are on the screen.
     pub(super) fn draw_inline(
         &mut self,
-        terminal: &mut TerminalGuard,
         app: &mut App,
         size: Size,
         dirty: bool,
+        write: impl FnOnce(Vec<Line<'static>>) -> Result<usize, TuiError>,
     ) -> Result<(), TuiError> {
         let mut frame = self.begin(dirty);
         let document = frame.build(|| app.inline_document(size.width, size.height));
-        terminal.draw_inline(size.width, size.height, document)?;
+        let length = document.len();
+        let on_screen = write(document)?;
+        app.inline_drawn(size.width, length - on_screen);
         self.end(frame, &app.transcript, app.logo_visible);
         Ok(())
     }

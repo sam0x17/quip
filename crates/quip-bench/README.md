@@ -178,11 +178,13 @@ Quip activates journal schema steps when a command first needs them, and
 each activation backs up and checks the whole journal. So that this never
 happens to a run's copy inside a measurement, every fixture journal is at
 `SCHEMA_VERSION`. Every profile gets `StoreSink::activate_schema` first: it
-creates a chat that lists nowhere, starts one child agent under it, which
-takes the journal through every step, the foreign import ledger and the agent
-communication steps included, and archives the chat, which cancels the child
-before any turn. A later step that an agent spawn does not activate fails the
-build until `activate_schema` covers it.
+creates a chat that lists nowhere and starts one child agent under it, which
+takes the journal through the foreign import ledger and the agent
+communication steps. It then clears the chat's directory override, which
+takes the environment binding step that only a refresh or an override takes
+and binds the chat to the directory it records, and archives the chat, which
+cancels the child before any turn. A later step that none of these commands
+activates fails the build until `activate_schema` covers it.
 `manifest.journal_user_version` records the step. In a release build on an
 M-series Mac, `long` builds in about half a second (15 MB of journal), `xl`
 in about 3 s (130 MB) and `host-heavy` in about 30-45 s (490 MB).

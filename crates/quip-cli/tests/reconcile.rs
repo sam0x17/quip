@@ -132,6 +132,7 @@ fn chat_with_an_unknown_effect(state: &Path, cwd: &Path) -> (Session, Run, ToolI
             expected_revision: revision,
             user_node_id: NodeId::new(),
             message: Message::text(Role::User, "Build the project."),
+            supersede: None,
         },
     ) else {
         panic!("expected a run");
@@ -246,6 +247,7 @@ fn chat_with_a_job(state: &Path, cwd: &Path, process: ProcessIdentity) -> (Sessi
             expected_revision: revision,
             user_node_id: NodeId::new(),
             message: Message::text(Role::User, "Build the project."),
+            supersede: None,
         },
     ) else {
         panic!("expected a run");

@@ -1,6 +1,6 @@
 use super::{ArtifactSink, Cancellation, ToolContext, ToolLimits};
 use crate::{ToolError, ToolResult};
-use quip_types::{BlobRef, ContentBlock};
+use quip_types::{BlobRef, ContentBlock, ToolDisplay};
 use serde_json::Value;
 use std::{
     collections::VecDeque,
@@ -53,6 +53,11 @@ pub(crate) fn resolve_path(context: &ToolContext, path: &str) -> Result<PathBuf,
     })
 }
 
+/// The `display` object of a result's structured content.
+pub(crate) fn display(facts: ToolDisplay) -> Value {
+    serde_json::to_value(facts).unwrap_or_default()
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum DisplayMode {
     Head,
@@ -72,6 +77,8 @@ pub(crate) struct OutputCapture {
     mode: DisplayMode,
     limits: ToolLimits,
     bytes: u64,
+    newlines: u64,
+    ends_line: bool,
     limited: bool,
     utf8: Utf8Validation,
 }
@@ -89,6 +96,8 @@ impl OutputCapture {
             mode,
             limits: context.limits.clone(),
             bytes: 0,
+            newlines: 0,
+            ends_line: true,
             limited: false,
             utf8: Utf8Validation::default(),
         })
@@ -107,6 +116,10 @@ impl OutputCapture {
         }
         self.utf8.push(kept);
         self.bytes += count as u64;
+        if let Some(&last) = kept.last() {
+            self.newlines += kept.iter().filter(|&&byte| byte == b'\n').count() as u64;
+            self.ends_line = last == b'\n';
+        }
         match self.mode {
             DisplayMode::Head => {
                 let remaining = self
@@ -140,6 +153,10 @@ impl OutputCapture {
 
     pub(crate) fn captured_bytes(&self) -> u64 {
         self.bytes
+    }
+    /// Lines in everything captured so far, counting a final unterminated one.
+    pub(crate) fn captured_lines(&self) -> u64 {
+        self.newlines + u64::from(!self.ends_line)
     }
     pub(crate) fn is_limited(&self) -> bool {
         self.limited

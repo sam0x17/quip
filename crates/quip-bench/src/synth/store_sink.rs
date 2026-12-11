@@ -19,7 +19,7 @@ use std::{collections::HashMap, ffi::OsString, path::PathBuf};
 /// Changes whenever [`StoreSink`] writes the same history differently: the
 /// commands it issues, their IDs (`COMMAND_SEED`) or what it adds beside
 /// the history. Fixture keys include it.
-pub const SINK_VERSION: u32 = 3;
+pub const SINK_VERSION: u32 = 4;
 /// Seeds the command IDs, so a rebuilt journal has the same receipts.
 const COMMAND_SEED: u64 = 0xc0aa_a11d;
 /// Seeds the IDs of the chat [`StoreSink::activate_schema`] archives.
@@ -104,15 +104,18 @@ impl<'a> StoreSink<'a> {
         self.commands
     }
 
-    /// Creates a chat, starts a child agent under it and archives both,
-    /// before any history, so the journal activates its lazily added schema
-    /// steps while it is nearly empty and a daemon never migrates a copy of
-    /// it. The first agent takes the journal through every step, the foreign
-    /// import ledger and the agent communication steps included; archiving
-    /// the chat cancels the child before any turn, so nothing is left to run.
-    /// The fixture builder checks that the journal reached `SCHEMA_VERSION`.
-    /// The chat is a minute older than every generated one, lists nowhere and
-    /// records a directory outside the project.
+    /// Creates a chat, starts a child agent under it, clears the chat's
+    /// directory override and archives both, before any history, so the
+    /// journal activates its lazily added schema steps while it is nearly
+    /// empty and a daemon never migrates a copy of it. The first agent takes
+    /// the journal through the foreign import ledger and the agent
+    /// communication steps; only an environment refresh or a directory
+    /// override takes the environment binding step, and clearing an override
+    /// the chat never had binds it to the directory it already records.
+    /// Archiving the chat cancels the child before any turn, so nothing is
+    /// left to run. The fixture builder checks that the journal reached
+    /// `SCHEMA_VERSION`. The chat is a minute older than every generated one,
+    /// lists nowhere and records a directory outside the project.
     pub fn activate_schema(&mut self) -> Result<(), Error> {
         let mut clock = IdClock::new(EPOCH_MS - 60_000, SplitMix64::new(SCHEMA_CHAT_SEED));
         let id = SessionId(clock.uuid());
@@ -162,6 +165,21 @@ impl<'a> StoreSink<'a> {
             return Err(mismatch("the agent spawn returned another result".into()));
         }
         // The spawn changed the chat's metadata revision.
+        let expected_revision = self.store.get_session(id)?.metadata_revision;
+        let command = Command::SetSessionCwdOverride {
+            session_id: id,
+            expected_revision,
+            cwd: None,
+            descendants: false,
+        };
+        if !matches!(
+            self.execute(command, clock.tick())?,
+            CommandResult::EnvironmentBound { .. }
+        ) {
+            return Err(mismatch(
+                "SetSessionCwdOverride returned another result".into(),
+            ));
+        }
         let expected_revision = self.store.get_session(id)?.metadata_revision;
         let command = Command::ArchiveSession {
             session_id: id,
@@ -539,7 +557,8 @@ mod tests {
             journal.locations.clone(),
         );
         sink.activate_schema().unwrap();
-        assert_eq!(sink.commands(), 3);
+        // The chat, the agent, the cleared override and the archive.
+        assert_eq!(sink.commands(), 4);
         let listed = journal.store.list_sessions(10).unwrap();
         assert!(
             listed.is_empty(),

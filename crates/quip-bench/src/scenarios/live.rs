@@ -1579,6 +1579,7 @@ fn start_turn(bench: &Bench, session_id: SessionId) -> Result<RunId, Error> {
             expected_revision: branch.context_revision,
             user_node_id: NodeId::new(),
             message: Message::text(Role::User, PROMPT),
+            supersede: None,
         },
     ))))?;
     match reply {

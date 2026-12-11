@@ -487,6 +487,68 @@ async fn pi_sessions_import_once_and_invalid_files_create_nothing() {
     assert!(fixture.staged().is_empty());
 }
 
+#[tokio::test]
+async fn a_new_import_whose_snapshot_disappeared_is_refused_before_it_commits() {
+    let fixture = Fixture::new();
+    let (daemon, mut client) = fixture.start().await;
+    let chat = chat_with_secret_environment(&fixture, &mut client).await;
+    let native = fixture.directory.path().join("chat.jsonl");
+    bounded(export_session(
+        &mut client,
+        chat.id,
+        SessionExportFormat::Jsonl,
+        &native,
+    ))
+    .await
+    .unwrap();
+    let pi =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/pi/branches-v3.input.jsonl");
+    let work = fixture.work();
+    let store = EnvironmentStore::open(&fixture.paths.state).unwrap();
+    for source in [&native, &pi] {
+        let before = sessions(&mut client).await;
+        let gone = store
+            .save([(OsString::from("PATH"), OsString::from("/bin"))])
+            .unwrap();
+        fs::remove_file(
+            fixture
+                .paths
+                .state
+                .join(format!("environments/{gone}.json")),
+        )
+        .unwrap();
+        let preview = bounded(stage_import(&mut client, source)).await.unwrap();
+        assert_eq!(preview.existing, None);
+        let refused = bounded(client.request(ClientAction::SessionTransfer(Box::new(
+            SessionTransferAction::Commit {
+                environment: Some(gone),
+                cwd: Some(work.to_str().unwrap().into()),
+            },
+        ))))
+        .await;
+        assert!(
+            matches!(&refused, Err(RuntimeError::Remote(error))
+                if error.code == ErrorCode::InvalidRequest
+                    && error.message == "the captured environment snapshot disappeared or is not a private file of this user; capture the environment again and retry"),
+            "{refused:?}"
+        );
+        assert_eq!(sessions(&mut client).await, before);
+        // The staged file stays, and a fresh capture commits it.
+        let receipt = bounded(commit_import(
+            &mut client,
+            &fixture.paths,
+            &preview,
+            Some(&work),
+        ))
+        .await
+        .unwrap();
+        assert!(receipt.applied, "{}", source.display());
+        assert_eq!(sessions(&mut client).await, before + 1);
+    }
+    daemon.stop().await;
+    assert!(fixture.staged().is_empty());
+}
+
 /// Wait for the daemon to discard staged files after a connection closes.
 async fn no_staged_files(fixture: &Fixture) {
     bounded(async {
