@@ -3702,8 +3702,9 @@ requesting cancellation.
 
 Use `quip --ephemeral` (or `--no-session`) for an interactive chat or
 `quip --ephemeral --print 'task'` for one answer. Either spelling refuses
-`--resume`, `--continue` and `--session`, instead of letting one of them win. The daemon keeps the transcript, attachments, environment, and tool
-output in memory. Closing the terminal detaches it. While work runs, select the
+`--resume`, `--continue` and `--session`, instead of letting one of them win.
+The daemon keeps the transcript, attachments, environment, and tool output in
+memory. Closing the terminal detaches it. While work runs, select the
 entry marked ephemeral in `quip resume`. The entry disappears when the work
 ends. An attached terminal can still read the answer and submit another turn.
 Restarting the daemon discards these chats.
