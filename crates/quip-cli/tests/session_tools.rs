@@ -119,13 +119,12 @@ impl Fixture {
         self.quip(&arguments)
     }
 
+    /// The chat's tool state, which the command prints as it is, without
+    /// the result envelope.
     fn show(&self, id: SessionId) -> ChatToolsState {
         let output = self.tools(id, &[]);
         assert!(output.status.success(), "{output:?}");
-        match serde_json::from_slice(&output.stdout).unwrap() {
-            ServerResult::ChatTools(state) => state,
-            other => panic!("expected a chat's tool state, got {other:?}"),
-        }
+        serde_json::from_slice(&output.stdout).unwrap()
     }
 
     /// Replaces the chat's selection and returns the saved record.

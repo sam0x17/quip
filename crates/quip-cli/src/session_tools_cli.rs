@@ -148,10 +148,7 @@ pub async fn run(paths: &RuntimePaths, args: ToolsArgs) -> Result<()> {
     }
     let Some(flags) = flags else {
         let state = read(&mut client, args.id).await?;
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&ServerResult::ChatTools(state))?
-        );
+        println!("{}", serde_json::to_string_pretty(&state)?);
         return Ok(());
     };
     let mut retried = false;
