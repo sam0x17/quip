@@ -366,7 +366,9 @@ const AGENT_INSTRUCTION_DIRECTORIES: [&str; 3] =
 /// Whether a path is an instruction source for agents: an `AGENTS.md` or
 /// `CLAUDE.md`, a file in another agent's skill or command directory, or a
 /// file that Quip's loaders read as a prompt template, a system prompt file
-/// or a skill. Paths are compared as [`comparable`] writes them.
+/// or a skill. Paths are compared with `.`, `..` and repeated slashes
+/// resolved, and in ASCII lower case, as a case-insensitive file system
+/// opens them.
 pub fn instruction_path(path: &str) -> bool {
     let path = comparable(path);
     matches!(
