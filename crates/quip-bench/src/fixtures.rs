@@ -110,6 +110,15 @@ const GIT_IDENTITY: [(&str, &str); 6] = [
     ("GIT_COMMITTER_DATE", "2026-01-01T00:00:00Z"),
 ];
 
+/// The template repository's settings, which its copies keep. A commit
+/// otherwise starts Git's automatic maintenance (`git maintenance run
+/// --auto --detach`, or `git gc --auto` before Git 2.29), which outlives
+/// the commit and, from Git 2.55, holds `objects/maintenance.lock` until it
+/// finishes. A copy of the template that lists the lock and opens it after
+/// it is gone fails, as fixture builds on hosted macOS runners did. No Git
+/// command in the template or a copy leaves work running behind it.
+const GIT_CONFIG: [(&str, &str); 2] = [("maintenance.auto", "false"), ("gc.auto", "0")];
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Manifest {
     pub format: String,
@@ -551,7 +560,7 @@ fn template_digest() -> String {
             hasher.update(part);
         }
     }
-    for (name, value) in GIT_IDENTITY {
+    for (name, value) in GIT_IDENTITY.iter().chain(&GIT_CONFIG) {
         hasher.update(name.as_bytes());
         hasher.update(value.as_bytes());
     }
@@ -565,6 +574,9 @@ fn write_template(template: &Path) -> Result<(), Error> {
         fs::write(path, contents)?;
     }
     git(template, &["init", "--quiet", "--initial-branch=main"])?;
+    for (name, value) in GIT_CONFIG {
+        git(template, &["config", name, value])?;
+    }
     git(template, &["add", "--all"])?;
     git(
         template,
@@ -581,6 +593,21 @@ fn write_template(template: &Path) -> Result<(), Error> {
 
 /// Runs Git with no user or system configuration and a fixed identity.
 fn git(directory: &Path, arguments: &[&str]) -> Result<(), Error> {
+    let output = git_command(directory, arguments)
+        .output()
+        .map_err(|error| Error::Fixture(format!("cannot run git: {error}")))?;
+    if !output.status.success() {
+        return Err(Error::Fixture(format!(
+            "git {} failed: {}",
+            arguments.join(" "),
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    Ok(())
+}
+
+/// The command [`git`] runs.
+fn git_command(directory: &Path, arguments: &[&str]) -> Command {
     let mut command = Command::new("git");
     command
         .current_dir(directory)
@@ -600,17 +627,7 @@ fn git(directory: &Path, arguments: &[&str]) -> Result<(), Error> {
     for (name, value) in GIT_IDENTITY {
         command.env(name, value);
     }
-    let output = command
-        .output()
-        .map_err(|error| Error::Fixture(format!("cannot run git: {error}")))?;
-    if !output.status.success() {
-        return Err(Error::Fixture(format!(
-            "git {} failed: {}",
-            arguments.join(" "),
-            String::from_utf8_lossy(&output.stderr).trim()
-        )));
-    }
-    Ok(())
+    command
 }
 
 fn reset_project(template: &Path, locations: &Locations) -> Result<(), Error> {
@@ -700,6 +717,33 @@ mod tests {
         }
         assert_eq!(cache.key_for(&summary, None), key);
         assert_ne!(cache.key_for(&summary, Some(32_768)), key);
+    }
+
+    #[test]
+    fn git_commands_in_the_template_and_its_copies_leave_nothing_running() {
+        let root = tempfile::tempdir().unwrap();
+        let template = root.path().join(TEMPLATE);
+        write_template(&template).unwrap();
+        let copy = root.path().join("copy");
+        copy_tree(&template, &copy).unwrap();
+        for directory in [&template, &copy] {
+            // Git traces each command it starts, the maintenance a commit
+            // starts included.
+            let output = git_command(
+                directory,
+                &["commit", "--allow-empty", "--quiet", "--message", "Again"],
+            )
+            .env("GIT_TRACE", "1")
+            .output()
+            .unwrap();
+            let trace = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{trace}");
+            assert!(trace.contains("trace: built-in: git commit"), "{trace}");
+            for background in ["maintenance run", "gc --auto"] {
+                assert!(!trace.contains(background), "{trace}");
+            }
+            assert!(!directory.join(".git/objects/maintenance.lock").exists());
+        }
     }
 
     #[test]

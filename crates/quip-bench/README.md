@@ -168,7 +168,11 @@ place. Concurrent builders in threads
 or processes produce one fixture. The returned `Fixture` holds the lock
 shared until it is dropped; `reset_cwd` takes it exclusively while it
 recreates the project directory from the template, so a run starts from the
-same files and Git state. It computes that directory from the cache root and
+same files and Git state. The template's repository turns off Git's
+automatic maintenance (`maintenance.auto`, `gc.auto`): a commit would start
+it detached, and from Git 2.55 it holds `objects/maintenance.lock` while it
+runs, so a copy of the template could list the lock and then fail to open
+it. It computes that directory from the cache root and
 key, never from the manifest, and asks the guard before removing it. `copy_state(destination)` copies the journal, blobs
 and snapshots into an empty state directory for one run and marks it as the
 harness's. A fixture never contains `binding.json`; the run's daemon writes
