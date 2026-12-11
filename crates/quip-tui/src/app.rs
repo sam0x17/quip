@@ -298,16 +298,7 @@ pub(crate) async fn run(
             }
             dirty = true;
         }
-        // `/pi-settings` switched the layout, as Pi's `switchTuiMode` does.
-        if let Some(mode) = app.pi_settings.take_layout()
-            && mode != layout
-        {
-            terminal.switch_layout(mode)?;
-            layout = mode;
-            terminal_mode = mode;
-            app.fullscreen = mode == TerminalMode::Fullscreen;
-            dirty = true;
-        }
+        dirty |= app.switch_pi_layout(&mut terminal, &mut layout, &mut terminal_mode)?;
     }
     app.logo_frame = 0;
     let size = terminal.terminal.size()?;

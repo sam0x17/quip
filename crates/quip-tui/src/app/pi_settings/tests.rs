@@ -210,6 +210,26 @@ fn the_list_draws_pi_rows_with_the_value_column_at_36() {
     assert_eq!(lines[15].style, role("dim"));
 }
 
+/// The list takes the editor's place: a blank row and the list between two
+/// rules. The footer's two rows follow, which places the search cursor and
+/// the rows the mouse finds.
+#[test]
+fn the_dock_puts_the_list_between_two_rules() {
+    let (mut app, _, _) = opened(false, Vec::new());
+    let (dock, cursor) = app.pi_settings_dock(100, 32).unwrap();
+    let text: Vec<String> = dock.iter().map(ToString::to_string).collect();
+    let rule = "─".repeat(100);
+    assert_eq!(text[..2], [String::new(), rule.clone()]);
+    assert_eq!(text[2..text.len() - 1], rows(&mut app, 100));
+    assert_eq!(text.last(), Some(&rule));
+    assert_eq!(dock[1].style, role("border"));
+    assert_eq!(cursor, Some((2, 2)));
+    let origin = 32 - dock.len() as i64;
+    assert_eq!(app.pi_settings.panel.as_ref().unwrap().origin, origin);
+    assert_eq!(app.pi_settings_dock(100, 40).unwrap().0.len(), dock.len());
+    assert_eq!(app.pi_settings.panel.as_ref().unwrap().origin, origin + 8);
+}
+
 /// The rows show the saved values, Hide thinking what the transcript shows,
 /// TUI mode the live layout, and the per-model row Pi's summary.
 #[test]

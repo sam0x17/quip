@@ -6,9 +6,10 @@
 
 use super::{Action, App, keys};
 use crate::{
-    TerminalMode,
+    TerminalMode, TuiError,
     editor::Editor,
     settings::{PreferenceRefusal, Snapshot},
+    terminal::TerminalGuard,
     transcript::safe_text,
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
@@ -840,6 +841,46 @@ impl App {
             .panel
             .as_mut()
             .map(|panel| panel.rows(width))
+    }
+
+    /// The open list in place of the editor, as Pi's settings selector
+    /// replaces it: a blank row and the list between two rules, for the
+    /// footer to follow, and the search cursor on the screen.
+    pub(super) fn pi_settings_dock(&mut self, width: u16, height: u16) -> Option<Rows> {
+        let (body, cursor) = self.pi_settings_rows(width)?;
+        let rule = Line::styled("─".repeat(usize::from(width)), role("border"));
+        let mut dock = vec![Line::raw(""), rule.clone()];
+        dock.extend(body);
+        dock.push(rule);
+        // As for the settings modal: two rows precede the list, and the
+        // footer's two rows follow the dock.
+        if let Some(panel) = &mut self.pi_settings.panel {
+            panel.origin = i64::from(height) - dock.len() as i64;
+        }
+        Some((
+            dock,
+            cursor.map(|(column, row)| (column, row.saturating_add(2))),
+        ))
+    }
+
+    /// Switches the terminal to the layout the TUI mode row chose, as Pi's
+    /// `switchTuiMode` does. `layout` is the terminal's layout, and
+    /// `chat_layout` the one a chat attached later keeps. Returns whether
+    /// the screen needs drawing.
+    pub(super) fn switch_pi_layout(
+        &mut self,
+        terminal: &mut TerminalGuard,
+        layout: &mut TerminalMode,
+        chat_layout: &mut TerminalMode,
+    ) -> Result<bool, TuiError> {
+        let Some(mode) = self.pi_settings.take_layout().filter(|mode| mode != layout) else {
+            return Ok(false);
+        };
+        terminal.switch_layout(mode)?;
+        *layout = mode;
+        *chat_layout = mode;
+        self.fullscreen = mode == TerminalMode::Fullscreen;
+        Ok(true)
     }
 
     /// Carries out what a key or click asks, except a level chosen in the

@@ -264,22 +264,13 @@ impl App {
                 cursor: cursor.map(|(column, row)| (column, row.saturating_add(2))),
             };
         }
-        if let Some((body, cursor)) = self.pi_settings_rows(width) {
-            let border = role("border");
-            let mut dock = vec![Line::raw(""), rule(width, border)];
-            dock.extend(body);
-            dock.push(rule(width, border));
-            // As for the settings modal: two rows precede the list, and the
-            // footer's two rows follow the dock.
-            if let Some(panel) = &mut self.pi_settings.panel {
-                panel.origin = i64::from(height) - dock.len() as i64;
-            }
+        if let Some((mut dock, cursor)) = self.pi_settings_dock(width, height) {
             dock.extend(self.footer(width));
             return Surface {
                 document,
                 prompts,
                 dock,
-                cursor: cursor.map(|(column, row)| (column, row.saturating_add(2))),
+                cursor,
             };
         }
 
