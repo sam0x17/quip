@@ -5,6 +5,9 @@
 mod support;
 
 use std::collections::HashSet;
+use std::future::Future;
+use std::pin::Pin;
+use std::task::Poll;
 use std::time::Duration;
 
 use quip_codex_pipe::tools::{DynamicTool, ToolNamespace, decode_name};
@@ -21,6 +24,15 @@ const WAIT: Duration = Duration::from_secs(10);
 
 async fn connect(fake: &FakeDaemon) -> Connection {
     fake.connect(ConnectOptions::new("0.1.0")).await.unwrap()
+}
+
+/// Polls a request once, so that its frame goes out, and hands it back.
+async fn poll_once<F: Future>(future: &mut Pin<Box<F>>) {
+    std::future::poll_fn(|context| {
+        assert!(future.as_mut().poll(context).is_pending(), "still waiting");
+        Poll::Ready(())
+    })
+    .await;
 }
 
 /// Makes sure the client has read every frame the fake sent before now, and
@@ -649,6 +661,145 @@ async fn a_tool_call_nobody_can_take_interrupts_its_turn_instead_of_an_answer() 
         "{seen:?}"
     );
     assert!(fake.violations().is_empty(), "{:?}", fake.violations());
+}
+
+#[tokio::test]
+async fn dropping_a_threads_events_interrupts_its_turn_and_unsubscribes() {
+    let fake = FakeDaemon::start(Script::default()).await;
+    let connection = connect(&fake).await;
+    let (started, route) = connection.thread_start(start_params()).await.unwrap();
+    connection.turn_start(&started.thread_id).await.unwrap();
+    drop(route);
+    round_trip(&connection).await;
+    let releases: Vec<Value> = fake
+        .frames()
+        .into_iter()
+        .filter(|frame| {
+            frame["method"] == "turn/interrupt" || frame["method"] == "thread/unsubscribe"
+        })
+        .map(|frame| json!([frame["method"], frame["params"]]))
+        .collect();
+    assert_eq!(
+        releases,
+        [
+            json!(["turn/interrupt", {"threadId": "thr-1", "turnId": "turn-1"}]),
+            json!(["thread/unsubscribe", {"threadId": "thr-1"}]),
+        ]
+    );
+
+    // An explicit unsubscribe releases the thread: its drop sends nothing.
+    let (second, route) = connection.thread_start(start_params()).await.unwrap();
+    connection
+        .thread_unsubscribe(&second.thread_id)
+        .await
+        .unwrap();
+    drop(route);
+    round_trip(&connection).await;
+    let unsubscribes: Vec<Value> = frames_named(&fake, "thread/unsubscribe")
+        .into_iter()
+        .map(|frame| frame["params"].clone())
+        .collect();
+    assert_eq!(
+        unsubscribes,
+        [json!({"threadId": "thr-1"}), json!({"threadId": "thr-2"})]
+    );
+    assert_eq!(frames_named(&fake, "turn/interrupt").len(), 1);
+}
+
+#[tokio::test]
+async fn a_thread_start_dropped_after_its_answer_is_unsubscribed() {
+    let fake = FakeDaemon::start(Script::default()).await;
+    let connection = connect(&fake).await;
+    let mut start = Box::pin(connection.thread_start(start_params()));
+    poll_once(&mut start).await;
+    // The fake answers in order, so this returns after the client has read
+    // the thread/start answer and handed the route to the waiting future.
+    round_trip(&connection).await;
+    assert!(frames_named(&fake, "thread/unsubscribe").is_empty());
+    drop(start);
+    let unsubscribe = fake
+        .wait_frame(|frame| frame["method"] == "thread/unsubscribe")
+        .await;
+    assert_eq!(unsubscribe["params"], json!({"threadId": "thr-1"}));
+
+    // A call that still arrives for the thread is never declined.
+    fake.request(
+        json!(50),
+        "item/tool/call",
+        json!({"threadId": "thr-1", "turnId": "turn-9", "callId": "c", "tool": "read"}),
+    );
+    round_trip(&connection).await;
+    assert!(answers_to(&fake, &json!(50)).is_empty());
+    assert_eq!(frames_named(&fake, "turn/interrupt").len(), 1);
+}
+
+#[tokio::test]
+async fn a_thread_start_answer_that_does_not_parse_is_unsubscribed() {
+    let fake = FakeDaemon::start(Script {
+        bare_thread_start: true,
+        ..Script::default()
+    })
+    .await;
+    let connection = connect(&fake).await;
+    let error = connection.thread_start(start_params()).await.unwrap_err();
+    assert!(
+        matches!(
+            error,
+            Error::Malformed {
+                method: "thread/start",
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+    let unsubscribe = fake
+        .wait_frame(|frame| frame["method"] == "thread/unsubscribe")
+        .await;
+    assert_eq!(unsubscribe["params"], json!({"threadId": "thr-1"}));
+}
+
+#[tokio::test]
+async fn an_abandoned_turn_start_is_interrupted_when_its_answer_arrives() {
+    let fake = FakeDaemon::start(Script::default()).await;
+    let connection = connect(&fake).await;
+    let (started, mut route) = connection.thread_start(start_params()).await.unwrap();
+    let mut turn = Box::pin(connection.turn_start(&started.thread_id));
+    poll_once(&mut turn).await;
+    drop(turn);
+    let interrupt = fake
+        .wait_frame(|frame| frame["method"] == "turn/interrupt")
+        .await;
+    assert_eq!(
+        interrupt["params"],
+        json!({"threadId": "thr-1", "turnId": "turn-1"})
+    );
+    assert!(matches!(
+        next(&mut route).await,
+        ThreadEvent::Notification(ThreadNotification::TurnStarted { .. })
+    ));
+    assert!(matches!(
+        next(&mut route).await,
+        ThreadEvent::Notification(ThreadNotification::TurnCompleted { .. })
+    ));
+
+    // So is one whose thread was released before the answer.
+    let (second, route) = connection.thread_start(start_params()).await.unwrap();
+    let mut turn = Box::pin(connection.turn_start(&second.thread_id));
+    poll_once(&mut turn).await;
+    drop(route);
+    assert_eq!(turn.await.unwrap(), TurnId::new("turn-2"));
+    round_trip(&connection).await;
+    let interrupts: Vec<Value> = frames_named(&fake, "turn/interrupt")
+        .into_iter()
+        .map(|frame| frame["params"].clone())
+        .collect();
+    assert_eq!(
+        interrupts,
+        [
+            json!({"threadId": "thr-1", "turnId": "turn-1"}),
+            json!({"threadId": "thr-2", "turnId": "turn-2"}),
+        ]
+    );
 }
 
 #[tokio::test]

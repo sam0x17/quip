@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
@@ -15,7 +15,8 @@ use crate::MAX_FRAME_BYTES;
 use crate::account::{AccountSummary, ProviderList};
 use crate::error::{CloseReason, Error};
 use crate::messages::{
-    self, ConnectionEvent, Routed, ServerInfo, ThreadEvent, ThreadStarted, UnsubscribeStatus,
+    self, ConnectionEvent, Routed, ServerInfo, ThreadEvent, ThreadNotification, ThreadStarted,
+    UnsubscribeStatus,
 };
 use crate::methods::{INITIALIZED, OPTED_OUT_NOTIFICATIONS, Request, ThreadStart, ToolCallAnswer};
 use crate::rpc::{self, Inbound, RequestId, ThreadId, TurnId};
@@ -81,10 +82,20 @@ impl std::fmt::Debug for Connection {
 }
 
 /// A thread's events, in the order the daemon sent them.
+///
+/// It owns the thread. Dropping it releases the thread, as an abandoned
+/// `thread/start` is released: the turn the router knows to be running is
+/// interrupted and the thread unsubscribed, unless
+/// [`Connection::thread_unsubscribe`] released it first or the connection is
+/// gone. A tool call that still arrives for the thread is never answered
+/// (CP §15.2); its turn is interrupted instead.
 #[derive(Debug)]
 pub struct ThreadEvents {
     thread_id: ThreadId,
     receiver: mpsc::UnboundedReceiver<ThreadEvent>,
+    /// The connection, for the release on drop. Empty when the router
+    /// releases the thread itself.
+    shared: Weak<Shared>,
 }
 
 impl ThreadEvents {
@@ -92,14 +103,22 @@ impl ThreadEvents {
         &self.thread_id
     }
 
-    /// The next event; `None` once the connection is gone and every event
-    /// has been read.
+    /// The next event; `None` once the thread is released or the connection
+    /// is gone, and every event has been read.
     pub async fn recv(&mut self) -> Option<ThreadEvent> {
         self.receiver.recv().await
     }
 
     pub fn try_recv(&mut self) -> Option<ThreadEvent> {
         self.receiver.try_recv().ok()
+    }
+}
+
+impl Drop for ThreadEvents {
+    fn drop(&mut self) {
+        if let Some(shared) = self.shared.upgrade() {
+            shared.release(&self.thread_id);
+        }
     }
 }
 
@@ -133,6 +152,8 @@ struct Reply {
 
 struct Pending {
     method: &'static str,
+    /// The thread a `turn/start` starts its turn on.
+    thread: Option<ThreadId>,
     /// `None` once the caller stopped waiting, and for the router's own
     /// requests.
     reply: Option<oneshot::Sender<Result<Reply, Error>>>,
@@ -142,6 +163,8 @@ struct Pending {
 struct Thread {
     /// `None` once the thread is released.
     route: Option<mpsc::UnboundedSender<ThreadEvent>>,
+    /// The turn running on it, as far as the router has seen.
+    turn: Option<TurnId>,
 }
 
 struct Shared {
@@ -295,18 +318,20 @@ impl Connection {
     }
 
     /// `thread/start`, with the thread's events routed from the moment the
-    /// daemon answers. If the caller stops waiting first, the thread is
-    /// unsubscribed as soon as the answer arrives.
+    /// daemon answers. If the caller stops waiting first, or the answer
+    /// names a thread but doesn't otherwise parse, the thread is released at
+    /// once.
     pub async fn thread_start(
         &self,
         params: ThreadStart,
     ) -> Result<(ThreadStarted, ThreadEvents), Error> {
-        let reply = self.call(Request::ThreadStart(Box::new(params))).await?;
-        let started = ThreadStarted::parse(&reply.result)?;
-        let route = reply.route.ok_or(Error::Malformed {
+        let mut reply = self.call(Request::ThreadStart(Box::new(params))).await?;
+        // Dropped on the error below, which releases the thread.
+        let route = reply.route.take().ok_or(Error::Malformed {
             method: "thread/start",
             detail: "no thread id".into(),
         })?;
+        let started = ThreadStarted::parse(&reply.result)?;
         Ok((started, route))
     }
 
@@ -322,6 +347,10 @@ impl Connection {
     }
 
     /// `turn/start` with empty input. Returns the turn's id.
+    ///
+    /// If the caller stops waiting after the request went out, or the thread
+    /// is released before the answer, the turn is interrupted as soon as the
+    /// answer names it, so that nothing samples for nobody.
     pub async fn turn_start(&self, thread_id: &ThreadId) -> Result<TurnId, Error> {
         let reply = self
             .call(Request::TurnStart {
@@ -346,13 +375,15 @@ impl Connection {
     }
 
     /// `thread/unsubscribe`. The thread's route closes first, so nothing more
-    /// arrives on it.
+    /// arrives on it, and the thread counts as released: dropping its
+    /// [`ThreadEvents`] afterwards sends nothing.
     pub async fn thread_unsubscribe(
         &self,
         thread_id: &ThreadId,
     ) -> Result<UnsubscribeStatus, Error> {
         if let Some(thread) = self.shared.lock().threads.get_mut(thread_id) {
             thread.route = None;
+            thread.turn = None;
         }
         let reply = self
             .call(Request::ThreadUnsubscribe {
@@ -396,6 +427,10 @@ impl Connection {
 
     async fn call(&self, request: Request) -> Result<Reply, Error> {
         let method = request.method();
+        let thread = match &request {
+            Request::TurnStart { thread_id } => Some(thread_id.clone()),
+            _ => None,
+        };
         let id = {
             let mut state = self.shared.lock();
             if let Some(reason) = state.closed {
@@ -423,6 +458,7 @@ impl Connection {
                 id,
                 Pending {
                     method,
+                    thread,
                     reply: Some(sender),
                 },
             );
@@ -508,15 +544,13 @@ async fn read_loop(mut stream: Stream, shared: Arc<Shared>) {
 }
 
 impl Shared {
-    fn dispatch(&self, text: &str) {
+    fn dispatch(self: &Arc<Self>, text: &str) {
         match Inbound::parse(text) {
             Some(Inbound::Response { id, outcome }) => self.answer(id, outcome),
             Some(Inbound::Request { id, method, params }) => self.serve(id, &method, params),
             Some(Inbound::Notification { method, params }) => {
                 match messages::notification(&method, params) {
-                    Some(Routed::Thread(thread_id, note)) => {
-                        self.route(thread_id, ThreadEvent::Notification(note))
-                    }
+                    Some(Routed::Thread(thread_id, note)) => self.route(thread_id, note),
                     Some(Routed::Connection(event)) => self.lock().event(event),
                     None => {}
                 }
@@ -525,7 +559,7 @@ impl Shared {
         }
     }
 
-    fn answer(&self, id: RequestId, outcome: Result<Option<&RawValue>, rpc::WireError>) {
+    fn answer(self: &Arc<Self>, id: RequestId, outcome: Result<Option<&RawValue>, rpc::WireError>) {
         let RequestId::Integer(id) = id else {
             return;
         };
@@ -533,10 +567,6 @@ impl Shared {
         let Some(pending) = state.pending.remove(&id) else {
             return;
         };
-        let starts_thread = pending.method == "thread/start";
-        if starts_thread {
-            state.starts_pending -= 1;
-        }
         let result = match outcome {
             Ok(result) => Ok(result.map_or_else(
                 || RawValue::from_string("null".into()).expect("null is JSON"),
@@ -544,56 +574,118 @@ impl Shared {
             )),
             Err(error) => Err(Error::rpc(pending.method, error.code, &error.message)),
         };
-        let thread_id = match (&result, starts_thread) {
-            (Ok(result), true) => ThreadStarted::thread_id(result),
-            _ => None,
-        };
-        match (pending.reply, thread_id) {
-            (Some(reply), Some(thread_id)) => {
-                let (sender, receiver) = mpsc::unbounded_channel();
-                let early = std::mem::take(&mut state.early);
-                for (event_thread, event) in early {
-                    if event_thread == thread_id {
-                        let _ = sender.send(event);
-                    } else if state.starts_pending > 0 {
-                        state.early.push((event_thread, event));
-                    }
-                }
-                state.threads.insert(
-                    thread_id.clone(),
-                    Thread {
-                        route: Some(sender),
-                    },
-                );
-                let route = ThreadEvents {
-                    thread_id: thread_id.clone(),
-                    receiver,
-                };
-                let result = result.map(|result| Reply {
-                    result,
-                    route: Some(route),
-                });
-                if let Err(Ok(_)) = reply.send(result) {
-                    // The caller went away between the two locks.
-                    self.unsubscribe(&mut state, thread_id);
+        match pending.method {
+            "thread/start" => {
+                state.starts_pending -= 1;
+                self.thread_started(&mut state, pending.reply, result);
+                if state.starts_pending == 0 {
+                    state.early.clear();
                 }
             }
-            (Some(reply), None) => {
+            "turn/start" => self.turn_started(&mut state, pending.thread, pending.reply, result),
+            _ => {
+                if let Some(reply) = pending.reply {
+                    let _ = reply.send(result.map(|result| Reply {
+                        result,
+                        route: None,
+                    }));
+                }
+            }
+        }
+    }
+
+    /// `thread/start`'s answer: the thread's route, handed to the caller, or
+    /// released at once when nobody waits for it.
+    fn thread_started(
+        self: &Arc<Self>,
+        state: &mut State,
+        reply: Option<oneshot::Sender<Result<Reply, Error>>>,
+        result: Result<Box<RawValue>, Error>,
+    ) {
+        let thread_id = result.as_deref().ok().and_then(ThreadStarted::thread_id);
+        let Some(thread_id) = thread_id else {
+            if let Some(reply) = reply {
                 let _ = reply.send(result.map(|result| Reply {
                     result,
                     route: None,
                 }));
             }
-            (None, Some(thread_id)) => {
-                state
-                    .threads
-                    .insert(thread_id.clone(), Thread { route: None });
-                self.unsubscribe(&mut state, thread_id);
+            return;
+        };
+        let (sender, receiver) = mpsc::unbounded_channel();
+        for (event_thread, event) in std::mem::take(&mut state.early) {
+            if event_thread == thread_id {
+                let _ = sender.send(event);
+            } else if state.starts_pending > 0 {
+                state.early.push((event_thread, event));
             }
-            (None, None) => {}
         }
-        if state.starts_pending == 0 {
-            state.early.clear();
+        state.threads.insert(
+            thread_id.clone(),
+            Thread {
+                route: Some(sender),
+                turn: None,
+            },
+        );
+        let Some(reply) = reply else {
+            self.release_locked(state, &thread_id);
+            return;
+        };
+        let route = ThreadEvents {
+            thread_id: thread_id.clone(),
+            receiver,
+            shared: Arc::downgrade(self),
+        };
+        let result = result.map(|result| Reply {
+            result,
+            route: Some(route),
+        });
+        if let Err(Ok(mut lost)) = reply.send(result) {
+            // The caller went away between the two locks. The route's own
+            // release would take the lock this holds, so it releases here.
+            if let Some(route) = lost.route.as_mut() {
+                route.shared = Weak::new();
+            }
+            drop(lost);
+            self.release_locked(state, &thread_id);
+        }
+    }
+
+    /// `turn/start`'s answer. A turn whose caller stopped waiting, or whose
+    /// thread is released, is interrupted: nobody would read it or stop it.
+    fn turn_started(
+        &self,
+        state: &mut State,
+        thread: Option<ThreadId>,
+        reply: Option<oneshot::Sender<Result<Reply, Error>>>,
+        result: Result<Box<RawValue>, Error>,
+    ) {
+        let turn = match (thread, &result) {
+            (Some(thread_id), Ok(result)) => messages::turn_started(result)
+                .ok()
+                .map(|turn_id| (thread_id, turn_id)),
+            _ => None,
+        };
+        let delivered = reply.is_some_and(|reply| {
+            reply
+                .send(result.map(|result| Reply {
+                    result,
+                    route: None,
+                }))
+                .is_ok()
+        });
+        let Some((thread_id, turn_id)) = turn else {
+            return;
+        };
+        let listened = match state.threads.get_mut(&thread_id) {
+            Some(thread) if thread.route.is_some() => {
+                thread.turn = Some(turn_id.clone());
+                true
+            }
+            _ => false,
+        };
+        if !delivered || !listened {
+            self.fire(state, Request::TurnInterrupt { thread_id, turn_id });
         }
     }
 
@@ -642,27 +734,67 @@ impl Shared {
         });
     }
 
-    fn route(&self, thread_id: ThreadId, event: ThreadEvent) {
+    fn route(&self, thread_id: ThreadId, note: ThreadNotification) {
         let mut state = self.lock();
         if let Some(thread) = state.threads.get_mut(&thread_id) {
-            if let Some(route) = &thread.route
-                && route.send(event).is_err()
-            {
+            let Some(route) = &thread.route else {
+                return;
+            };
+            match &note {
+                ThreadNotification::TurnStarted { turn_id } => thread.turn = Some(turn_id.clone()),
+                ThreadNotification::TurnCompleted { turn_id, .. }
+                    if thread.turn.as_ref() == Some(turn_id) =>
+                {
+                    thread.turn = None;
+                }
+                _ => {}
+            }
+            if route.send(ThreadEvent::Notification(note)).is_err() {
                 thread.route = None;
             }
             return;
         }
         if state.starts_pending > 0 && state.early.len() < EARLY_EVENTS {
-            state.early.push((thread_id, event));
+            state
+                .early
+                .push((thread_id, ThreadEvent::Notification(note)));
         }
     }
 
-    /// Unsubscribes a thread nobody waits for any more.
-    fn unsubscribe(&self, state: &mut State, thread_id: ThreadId) {
-        if let Some(thread) = state.threads.get_mut(&thread_id) {
-            thread.route = None;
+    /// Releases a thread whose [`ThreadEvents`] was dropped.
+    fn release(&self, thread_id: &ThreadId) {
+        let mut state = self.lock();
+        self.release_locked(&mut state, thread_id);
+    }
+
+    /// CP §14.1's release without waiting: interrupt the open turn, then
+    /// unsubscribe. Nothing once the thread is released or the connection
+    /// closed.
+    fn release_locked(&self, state: &mut State, thread_id: &ThreadId) {
+        if state.closed.is_some() {
+            return;
         }
-        self.fire(state, Request::ThreadUnsubscribe { thread_id });
+        let Some(thread) = state.threads.get_mut(thread_id) else {
+            return;
+        };
+        if thread.route.take().is_none() {
+            return;
+        }
+        if let Some(turn_id) = thread.turn.take() {
+            self.fire(
+                state,
+                Request::TurnInterrupt {
+                    thread_id: thread_id.clone(),
+                    turn_id,
+                },
+            );
+        }
+        self.fire(
+            state,
+            Request::ThreadUnsubscribe {
+                thread_id: thread_id.clone(),
+            },
+        );
     }
 
     /// Sends one of the router's own requests. Its answer is dropped.
@@ -679,6 +811,7 @@ impl Shared {
             id,
             Pending {
                 method: request.method(),
+                thread: None,
                 reply: None,
             },
         );
@@ -700,6 +833,7 @@ impl Shared {
             if let Some(route) = thread.route.take() {
                 let _ = route.send(ThreadEvent::Closed(reason));
             }
+            thread.turn = None;
         }
         state.early.clear();
         state.starts_pending = 0;

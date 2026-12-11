@@ -38,9 +38,11 @@ attaches to the one already running for a `CODEX_HOME`.
   every connection and takes the first answer, so the client leaves the rest
   for the client that owns them. A tool call nobody can take, on a released
   thread or with parameters that don't parse, gets its turn interrupted
-  rather than an answer, which would make Codex sample again. A thread
-  whose start nobody waits for any more is unsubscribed when the answer
-  arrives.
+  rather than an answer, which would make Codex sample again. Dropping a
+  thread's events releases the thread: its open turn is interrupted and the
+  thread unsubscribed. The same happens to a thread whose start nobody waits
+  for or whose start answer doesn't parse, and a turn whose start nobody
+  waits for is interrupted.
   Connection-wide notifications (`account/updated`,
   `account/rateLimits/updated`) go to the connection's events. `initialize`
   opts out of the lifecycle broadcasts about every thread in the daemon,

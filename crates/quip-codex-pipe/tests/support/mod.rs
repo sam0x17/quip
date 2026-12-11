@@ -54,6 +54,9 @@ pub struct Script {
     pub early_startup_notice: bool,
     /// A method to answer with a JSON-RPC error, and the error.
     pub refuse: Option<(&'static str, i64, String)>,
+    /// Whether `thread/start` answers with the new thread's id alone, as a
+    /// later Codex might, instead of 0.175.0's whole answer.
+    pub bare_thread_start: bool,
 }
 
 impl Default for Script {
@@ -67,6 +70,7 @@ impl Default for Script {
             thread_start_delay: Duration::ZERO,
             early_startup_notice: false,
             refuse: None,
+            bare_thread_start: false,
         }
     }
 }
@@ -459,6 +463,10 @@ async fn handle(
                         json!({"threadId": thread, "name": "docs", "status": "starting"}),
                     );
                 }
+            }
+            if script.bare_thread_start {
+                reply(json!({"thread": {"id": format!("thr-{number}")}}));
+                return;
             }
             reply(json!({
                 "thread": {"id": format!("thr-{number}"), "ephemeral": true, "preview": "",

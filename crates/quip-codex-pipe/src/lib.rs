@@ -25,7 +25,8 @@
 //!   threads is ever answered: Codex sends some requests to every connection
 //!   and takes the first answer. Other requests on Quip's threads are
 //!   declined, and a tool call nobody can take gets its turn interrupted
-//!   instead of an answer, which would make Codex sample again.
+//!   instead of an answer, which would make Codex sample again. Dropping a
+//!   thread's [`ThreadEvents`] releases the thread.
 //! - **Privacy.** `account/read` keeps the account's type and plan alone,
 //!   `modelProvider/list` keeps ids, names and kinds, and parse errors carry
 //!   positions, never the text that failed. Nothing here logs.
