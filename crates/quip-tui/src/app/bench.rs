@@ -10,7 +10,8 @@
 //!
 //! `HeadlessChat::apply` and [`HeadlessChat::draw`] call the steps `app::run`
 //! takes with an update and on a draw tick (`App::worker_update` and
-//! `App::draw_tick`), so a change to those steps reaches the benchmarks too.
+//! `App::draw_tick`, in `app/steps.rs`), so a change to those steps reaches
+//! the benchmarks too.
 //! The methods that build `network::Update`s list every field; a change to
 //! the update types must be made here as well, or the benchmarks and
 //! allocation probes measure a frame the client no longer draws.
@@ -19,7 +20,7 @@ use super::{App, Screen, frame_trace::Frames, scroll::Scroll, search::Search, tr
 use crate::{
     LaunchMode, TerminalMode, TuiError,
     network::{self, Action, PickerRow, Update},
-    terminal::Inline,
+    terminal::{Inline, InlinePlan},
     transcript::AgentNames,
 };
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
@@ -166,11 +167,9 @@ pub struct HeadlessChat {
     layout: TerminalMode,
     /// The layout once a chat is attached.
     chat_layout: TerminalMode,
-    /// The previous inline frame, which the next one is compared with.
-    inline: Vec<Line<'static>>,
-    inline_width: u16,
     /// What a terminal in regular mode keeps of the inline frames, written
-    /// to nowhere: how many of the document's last rows are on the screen.
+    /// to nowhere: the last document, which the next frame is planned
+    /// against, and how many of its last rows are on the screen.
     inline_screen: Inline,
     /// The run loop's frame records, which an untraced client skips.
     trace: Frames,
@@ -212,8 +211,6 @@ impl HeadlessChat {
             terminal,
             layout,
             chat_layout: layout,
-            inline: Vec::new(),
-            inline_width: 0,
             inline_screen: Inline::default(),
             trace: Frames::new(None),
             actions,
@@ -397,8 +394,6 @@ impl HeadlessChat {
             app,
             terminal,
             layout,
-            inline,
-            inline_width,
             inline_screen,
             trace,
             actions,
@@ -408,10 +403,6 @@ impl HeadlessChat {
             if *layout == TerminalMode::Regular {
                 let size = ratatui::layout::Size::new(width, height);
                 trace.draw_inline(app, size, dirty, |lines| {
-                    if width != *inline_width || lines != *inline {
-                        inline.clone_from(&lines);
-                        *inline_width = width;
-                    }
                     inline_screen.draw(&mut std::io::sink(), width, height, lines)?;
                     Ok(inline_screen.on_screen())
                 })
@@ -430,11 +421,12 @@ impl HeadlessChat {
     }
 
     /// The inline document of the current state, as regular mode builds it
-    /// each frame, and whether it differs from the one drawn before.
+    /// each frame, and whether a terminal that shows the one drawn before
+    /// would change, as regular mode plans it.
     pub fn inline_document(&mut self) -> (usize, bool) {
         let (width, height) = self.size();
         let lines = self.app.inline_document(width, height);
-        let changed = width != self.inline_width || lines != self.inline;
+        let changed = self.inline_screen.plan(width, height, &lines) != InlinePlan::Unchanged;
         (lines.len(), changed)
     }
 
@@ -448,8 +440,9 @@ impl HeadlessChat {
     pub fn screen(&self) -> String {
         if self.layout == TerminalMode::Regular {
             let (_, height) = self.size();
-            let from = self.inline.len().saturating_sub(usize::from(height));
-            return lines_text(&self.inline[from..]);
+            let document = self.inline_screen.document();
+            let from = document.len().saturating_sub(usize::from(height));
+            return lines_text(&document[from..]);
         }
         let buffer = self.terminal.backend().buffer();
         let mut text = String::new();

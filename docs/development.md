@@ -4643,9 +4643,9 @@ terminal client's own state and drawing over ratatui's `TestBackend`, and
 drawing a frame for each update and calling hooks just before the worker
 binds the chat and after each frame. It handles an update and draws a frame
 through the same two `App` methods as the terminal client's run loop
-(`worker_update` and `draw_tick`), so a step added there reaches the
-benchmarks too; in regular mode it writes each frame to a terminal state
-that discards the output. The feature adds no dependency, so the TUI
+(`worker_update` and `draw_tick`, in `app/steps.rs`), so a step added there
+reaches the benchmarks too; in regular mode it writes each frame to a
+terminal state that discards the output and keeps the last document. The feature adds no dependency, so the TUI
 boundary is unchanged; only `quip-bench` turns it on.
 
 `quip-perf __alloc-probe <SCENARIO> --state-dir <DIR> --config-dir <DIR>

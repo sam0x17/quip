@@ -128,6 +128,13 @@ impl Inline {
         self.on_screen
     }
 
+    /// The document as of the last update, which the next is planned
+    /// against: what the headless client in `bench` shows.
+    #[cfg(feature = "bench")]
+    pub(crate) fn document(&self) -> &[Line<'static>] {
+        &self.previous
+    }
+
     /// How many of the document's last rows `plan` leaves on the screen.
     fn on_screen_after(&self, plan: &InlinePlan, height: u16, length: usize) -> usize {
         let fits = usize::from(height.saturating_sub(1));

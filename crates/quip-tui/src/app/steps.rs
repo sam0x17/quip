@@ -1,0 +1,57 @@
+//! The run loop's steps for an update from the network worker and for a
+//! draw tick. `app::run` and the headless client in `bench` both take them,
+//! so the benchmarks see the state the client draws and measure the frames
+//! it draws, and a change to either step reaches both.
+
+use super::{
+    App,
+    frame_trace::{Cause, Frames},
+};
+use crate::{
+    TuiError,
+    network::{Action, Update},
+};
+use tokio::sync::mpsc;
+
+impl App {
+    /// What the client does with an update from its network worker once the
+    /// layout is set.
+    pub(super) fn worker_update(&mut self, update: Update, actions: &mpsc::Sender<Action>) {
+        self.update(update);
+        self.apply_requested_chat_model(actions);
+        self.poll_prefetch();
+        self.sync_patches(actions);
+        self.read_image_dimensions(actions);
+    }
+
+    /// A draw tick after its terminal events and palette reports: the checks
+    /// of what changes without an event, then, when a frame is due (`dirty`)
+    /// or work under way animates, the frame that `draw` puts on the terminal
+    /// and the patches it shows. No frame is due afterwards.
+    pub(super) fn draw_tick(
+        &mut self,
+        actions: &mpsc::Sender<Action>,
+        frames: &mut Frames,
+        mut dirty: bool,
+        draw: impl FnOnce(&mut Self, &mut Frames, bool) -> Result<(), TuiError>,
+    ) -> Result<(), TuiError> {
+        frames.receive(Cause::Settings, dirty);
+        dirty |= self.poll_settings(actions);
+        frames.receive(Cause::Flash, dirty);
+        dirty |= self.poll_flash();
+        // Patches that arrived, or their deadline, release a waiting change.
+        frames.receive(Cause::Update, dirty);
+        dirty |= self.poll_prefetch();
+        if dirty
+            || self.is_working()
+            || self.running_shell().is_some()
+            || self.branch_summary_working()
+            || self.compaction.is_some()
+        {
+            draw(self, frames, dirty)?;
+            // What is on screen decides which patches come first.
+            self.sync_patches(actions);
+        }
+        Ok(())
+    }
+}
