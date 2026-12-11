@@ -45,8 +45,8 @@ RUST_SITE = re.compile(
 ALLOWED = {
     "crates/quip-types/src/compat.rs": {
         _(NAME.upper(), "_CODING_AGENT_DIR"): (1, "Variable another coding agent reads for its configuration directory; Quip reads it to find that directory."),
-        _(".", NAME, "/agent"): (1, "That agent's default configuration directory under the home directory; a diagnostic about a file in it gives the file's path as it is on disk."),
-        _('"', ".", NAME, '"'): (1, "That agent's project configuration directory, read for prompts and system files; a diagnostic about a file in it gives the file's path as it is on disk."),
+        _(".", NAME, "/agent"): (1, "That agent's default configuration directory under the home directory; text a user sees names a file in it as compatible agent directory/<path>."),
+        _('"', ".", NAME, '"'): (1, "That agent's project configuration directory, read for prompts, system files, skills and MCP servers; text a user sees names a file in it as legacy project directory/<path>."),
     },
     "crates/quip-types/src/message.rs": {
         _(NAME, "-v3"): (1, "The source_format journals keep for entries imported from version 3 session files."),
@@ -79,11 +79,11 @@ ALLOWED = {
         _("'", NAME.capitalize(), " import "): (2, "Shipped migration: trigger messages stored in existing journals' schema; only an internal error raises one, and trigger_message replaces it."),
     },
     "crates/quip-runtime/src/migration.rs": {
-        _(".local/share/qwen-", NAME): (1, "Runtime directory the earlier install wrote; the inventory reports the user's paths under it as they are on disk."),
-        _('".qwen-', NAME, '"'): (1, "Configuration directory the earlier install wrote; the inventory reports the user's paths under it as they are on disk."),
+        _(".local/share/qwen-", NAME): (1, "Runtime directory the earlier install wrote; text a user sees names a path in it as earlier install runtime/<path>."),
+        _('".qwen-', NAME, '"'): (1, "Configuration directory the earlier install wrote; text a user sees names a path in it as earlier install configuration/<path>."),
         _("QWEN_", NAME.upper(), "_HOME"): (1, "Variable the earlier launcher read for its runtime directory."),
         _("QWEN_", NAME.upper(), "_CONFIG_HOME"): (1, "Variable the earlier launcher read for its configuration directory."),
-        _('"', NAME, '"'): (1, "Agent folder inside the earlier install's runtime directory; the inventory reports the user's paths under it as they are on disk."),
+        _('"', NAME, '"'): (1, "Agent folder inside the earlier install's runtime directory; text a user sees names a path in it as earlier install/<path>."),
         _("qwen-", NAME, ":"): (1, "Source identity prefix that import journals hold; shown_source_identity replaces it before anything shows an identity."),
         _("strapon:qwen-", NAME, "-source:v1"): (1, "Hash domain of stored source identities."),
         _(NAME, "-file:"): (1, "Source identity prefix of client-sent session files that journals hold; shown_source_identity replaces it before anything shows an identity."),

@@ -53,6 +53,13 @@ fn inventory_uses_only_the_source_and_reports_metadata() {
     assert_eq!(report["sessions"][0]["entries"], 1);
     assert_eq!(report["settings"].as_array().unwrap().len(), 1);
     assert!(!stdout.contains("synthetic private"));
+    // Paths in the earlier install show by label, never as they are on disk.
+    assert_eq!(report["runtime"], "earlier install runtime");
+    assert_eq!(
+        report["settings"][0]["path"],
+        "earlier install configuration/settings.toml"
+    );
+    assert_no_location(&stdout, temp.path());
     assert!(!destination.exists());
     assert_eq!(fs::read_to_string(session).unwrap(), original);
     assert_eq!(
@@ -103,6 +110,11 @@ fn setup_preview_reads_previous_settings_without_a_runtime_or_destination() {
         original.len()
     );
     assert_eq!(review["inventory"]["sessions"], json!([]));
+    assert_eq!(
+        review["inventory"]["settings"][0]["path"],
+        "earlier install configuration/settings.toml"
+    );
+    assert_no_location(&stdout, temp.path());
     assert!(!stdout.contains("local private prompt"));
     assert!(!stdout.contains("local secret"));
     assert_eq!(fs::read(preferences).unwrap(), original);
@@ -176,6 +188,11 @@ fn setup_preview_names_mapped_agent_preferences_and_the_values_quip_cannot_take(
         ])
     );
     assert!(!stdout.contains("local private"));
+    assert_eq!(
+        review["inventory"]["settings"][0]["path"],
+        "earlier install/settings.json"
+    );
+    assert_no_location(&stdout, temp.path());
     assert_eq!(fs::read_to_string(&agent).unwrap(), original);
     for path in [&state, &quip_config, &config] {
         assert!(!path.exists());
@@ -300,6 +317,13 @@ fn cli_imports_binds_and_exports_a_reviewed_session() {
         );
     }
     assert_eq!(fs::read(source_path).unwrap(), original.as_bytes());
+}
+
+/// `text` names no path under `root`, as given or with links resolved.
+fn assert_no_location(text: &str, root: &Path) {
+    for location in [root.to_owned(), root.canonicalize().unwrap()] {
+        assert!(!text.contains(location.to_str().unwrap()), "{text}");
+    }
 }
 
 fn checked(command: &mut Command) -> Vec<u8> {

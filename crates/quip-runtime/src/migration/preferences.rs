@@ -102,7 +102,7 @@ impl LegacySource {
             let kind = reviewed.kind;
             let bytes = self.capture_settings(reviewed)?;
             let text = std::str::from_utf8(&bytes).map_err(|_| InventoryError::Source {
-                path: reviewed.path.clone(),
+                path: reviewed.kind.shown_path().into(),
                 problem: SourceProblem::InvalidUtf8,
             })?;
             match kind {
@@ -199,10 +199,10 @@ impl LegacyPreferences {
     pub fn verify_sources(&self, source: &LegacySource) -> Result<(), SettingsImportError> {
         let runtime = &self.review.inventory.runtime;
         if canonical_future(&source.runtime)? != *runtime {
-            return Err(changed_source(runtime).into());
+            return Err(source.relabel(changed_source(runtime)).into());
         }
         if canonical_future(&source.config)? != self.source_config {
-            return Err(changed_source(&self.source_config).into());
+            return Err(source.relabel(changed_source(&self.source_config)).into());
         }
         for reviewed in &self.review.inventory.settings {
             source.capture_settings(reviewed)?;

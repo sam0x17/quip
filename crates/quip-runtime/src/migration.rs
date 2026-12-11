@@ -35,8 +35,8 @@ const MAX_SETTINGS_FILE: usize = 8 * 1024 * 1024;
 
 // Names the earlier install wrote, and identities that journals keep. Inventory
 // and import read them as they are. Quip shows a source identity with another
-// prefix (`shown_source_identity`), and reports paths under the earlier
-// install's directories as they are on disk, since they name the user's files.
+// prefix (`shown_source_identity`), and a path under the earlier install's
+// directories by that directory's label (`LegacySource::shown_path`).
 /// The earlier install's runtime directory, under the home directory.
 const RUNTIME_DIR: &str = ".local/share/qwen-pi";
 /// The earlier install's configuration directory, under the home directory.
@@ -51,6 +51,15 @@ const CONFIG_VAR: &str = "QWEN_PI_CONFIG_HOME";
 /// The runtime directory's agent folder, which holds `sessions` and
 /// `settings.json`.
 pub const AGENT_DIR: &str = "pi";
+/// How text a user sees names the runtime's [`AGENT_DIR`] folder, as in
+/// `earlier install/settings.json`.
+pub const AGENT_LABEL: &str = "earlier install";
+/// How text a user sees names the earlier install's runtime directory, as in
+/// `earlier install runtime/models/<directory>`.
+pub const RUNTIME_LABEL: &str = "earlier install runtime";
+/// How text a user sees names the earlier install's configuration directory,
+/// as in `earlier install configuration/settings.toml`.
+pub const CONFIG_LABEL: &str = "earlier install configuration";
 /// The start of a reviewed session's source identity.
 pub(crate) const SOURCE_PREFIX: &str = "qwen-pi:";
 /// Hashed first into a reviewed session's source identity.
@@ -85,6 +94,11 @@ pub fn stored_source_identity(identity: &str) -> String {
                 .map(|rest| format!("{stored}{rest}"))
         })
         .unwrap_or_else(|| identity.to_owned())
+}
+
+/// The runtime's label in place of its path.
+fn serialize_runtime<S: serde::Serializer>(_: &Path, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(RUNTIME_LABEL)
 }
 
 fn serialize_source_identity<S: serde::Serializer>(
@@ -128,9 +142,12 @@ impl Default for InventoryLimits {
     }
 }
 
+/// What inventory found. Its JSON shows the runtime and each settings file
+/// and model directory by label (see [`LegacySource::shown_path`]); session
+/// paths are relative to the sessions folder, as `import-session` takes them.
 #[derive(Clone, Debug, Serialize)]
 pub struct ImportInventory {
-    #[serde(serialize_with = "serialize_path")]
+    #[serde(serialize_with = "serialize_runtime")]
     pub runtime: PathBuf,
     /// Relative paths are rooted at `sessions` in the runtime's [`AGENT_DIR`].
     pub sessions: Vec<SessionSource>,
@@ -177,12 +194,29 @@ pub struct RejectedSession {
     pub problem: SourceProblem,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug)]
 pub struct SettingsSource {
-    #[serde(serialize_with = "serialize_path")]
+    /// The file on disk. JSON shows [`SettingsSourceKind::shown_path`].
     pub path: PathBuf,
     pub kind: SettingsSourceKind,
     pub snapshot: Result<SourceDigest, SourceProblem>,
+}
+
+impl Serialize for SettingsSource {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct Shown<'a> {
+            path: String,
+            kind: SettingsSourceKind,
+            snapshot: &'a Result<SourceDigest, SourceProblem>,
+        }
+        Shown {
+            path: self.kind.shown_path(),
+            kind: self.kind,
+            snapshot: &self.snapshot,
+        }
+        .serialize(serializer)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -202,6 +236,17 @@ impl SettingsSourceKind {
             Self::Agent => "settings.json",
         }
     }
+
+    /// The settings file of this kind as text a user sees names it:
+    /// `earlier install configuration/settings.toml` or
+    /// `earlier install/settings.json`.
+    pub fn shown_path(self) -> String {
+        let label = match self {
+            Self::Launcher => CONFIG_LABEL,
+            Self::Agent => AGENT_LABEL,
+        };
+        format!("{label}/{}", self.file_name())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -210,11 +255,41 @@ pub struct SourceDigest {
     pub sha256: String,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug)]
 pub struct ExistingModel {
     pub id: &'static str,
-    #[serde(serialize_with = "serialize_path")]
+    /// The directory on disk, with links resolved. JSON shows
+    /// [`ExistingModel::shown_directory`] as `directory`.
     pub canonical_directory: PathBuf,
+}
+
+impl ExistingModel {
+    /// Where inventory found the model, as text a user sees names it:
+    /// `earlier install runtime/models/<directory>`, with the catalog's
+    /// directory name, before links are resolved.
+    pub fn shown_directory(&self) -> String {
+        let directory = MODEL_CATALOG
+            .iter()
+            .find(|entry| entry.id == self.id)
+            .and_then(|entry| entry.mac_artifact.directory)
+            .unwrap_or(self.id);
+        format!("{RUNTIME_LABEL}/models/{directory}")
+    }
+}
+
+impl Serialize for ExistingModel {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct Shown {
+            id: &'static str,
+            directory: String,
+        }
+        Shown {
+            id: self.id,
+            directory: self.shown_directory(),
+        }
+        .serialize(serializer)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, thiserror::Error)]
@@ -238,6 +313,9 @@ pub enum SourceProblem {
     InvalidIdentity,
 }
 
+/// A failed read of the earlier install. `path` is a session path relative to
+/// the sessions folder, or a path in one of the earlier install's
+/// directories, which [`LegacySource`] gives by label before returning it.
 #[derive(Debug, thiserror::Error)]
 pub enum InventoryError {
     #[error("could not access migration source {path:?}: {error}")]
@@ -281,7 +359,54 @@ impl LegacySource {
         })
     }
 
+    /// A path as text a user sees shows it: in the runtime's [`AGENT_DIR`]
+    /// folder, the runtime or the configuration directory, given either as
+    /// located or with links resolved, by that directory's label and the
+    /// rest of the path, such as `earlier install/sessions`. Any other path,
+    /// such as a session path relative to the sessions folder, is unchanged.
+    pub fn shown_path(&self, path: &Path) -> String {
+        let mut roots = Vec::new();
+        for (directory, label) in [(&self.runtime, RUNTIME_LABEL), (&self.config, CONFIG_LABEL)] {
+            for root in [directory.clone()]
+                .into_iter()
+                .chain(canonical_future(directory).ok())
+            {
+                if label == RUNTIME_LABEL {
+                    roots.push((root.join(AGENT_DIR), AGENT_LABEL));
+                }
+                roots.push((root, label));
+            }
+        }
+        // A directory inside another is named by its own label.
+        roots.sort_by_key(|(root, _)| std::cmp::Reverse(root.components().count()));
+        let roots: Vec<(&Path, &str)> = roots
+            .iter()
+            .map(|(root, label)| (root.as_path(), *label))
+            .collect();
+        quip_types::compat::labeled(path, &roots).unwrap_or_else(|| path.display().to_string())
+    }
+
+    /// `error` with its path shown by [`LegacySource::shown_path`].
+    pub(crate) fn relabel(&self, error: InventoryError) -> InventoryError {
+        match error {
+            InventoryError::Io { path, error } => InventoryError::Io {
+                path: self.shown_path(&path).into(),
+                error,
+            },
+            InventoryError::Source { path, problem } => InventoryError::Source {
+                path: self.shown_path(&path).into(),
+                problem,
+            },
+            error => error,
+        }
+    }
+
     pub fn inventory(&self, limits: InventoryLimits) -> Result<ImportInventory, InventoryError> {
+        self.read_inventory(limits)
+            .map_err(|error| self.relabel(error))
+    }
+
+    fn read_inventory(&self, limits: InventoryLimits) -> Result<ImportInventory, InventoryError> {
         let runtime = access(&self.runtime, canonical_future(&self.runtime))?;
         let mut remaining_names = limits.max_directory_entries;
         let mut remaining_bytes = limits.max_total_bytes;
@@ -377,15 +502,20 @@ impl LegacySource {
 
     /// Find the same model candidates as inventory without reading chat files.
     pub fn model_candidates(&self) -> Result<Vec<ExistingModel>, InventoryError> {
-        let root = match fs::canonicalize(&self.runtime) {
-            Ok(root) => root,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(error) => return access(&self.runtime, Err(error)),
-        };
-        existing_models(&root)
+        match fs::canonicalize(&self.runtime) {
+            Ok(root) => existing_models(&root),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(error) => access(&self.runtime, Err(error)),
+        }
+        .map_err(|error| self.relabel(error))
     }
 
     fn capture_settings(&self, reviewed: &SettingsSource) -> Result<Vec<u8>, InventoryError> {
+        self.read_settings(reviewed)
+            .map_err(|error| self.relabel(error))
+    }
+
+    fn read_settings(&self, reviewed: &SettingsSource) -> Result<Vec<u8>, InventoryError> {
         let (parent, name, directory) = match reviewed.kind {
             SettingsSourceKind::Launcher => {
                 let config = canonicalize(&self.config)?;
@@ -461,6 +591,15 @@ impl LegacySource {
     }
 
     fn snapshot_session(
+        &self,
+        path: &Path,
+        limits: LegacyImportLimits,
+    ) -> Result<(PathBuf, Vec<u8>), InventoryError> {
+        self.read_session(path, limits)
+            .map_err(|error| self.relabel(error))
+    }
+
+    fn read_session(
         &self,
         path: &Path,
         limits: LegacyImportLimits,

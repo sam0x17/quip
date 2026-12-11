@@ -541,7 +541,11 @@ async fn prepare_model(
     check_model_destination(settings, config, model.id, &destination)?;
     let manifest = platform_manifest(model)?;
     if let Ok(ready) = platform_weights::verified_model_path(config, model.id, &destination) {
-        eprintln!("Using verified model files in {}", ready.display());
+        // A location saved by an earlier setup can be in the earlier install.
+        eprintln!(
+            "Using verified model files in {}",
+            source.shown_path(&ready)
+        );
         return Ok(None);
     }
 
@@ -554,20 +558,18 @@ async fn prepare_model(
         };
         if let Some(legacy) = candidates.into_iter().find(|entry| entry.id == model.id) {
             check_model_destination(settings, config, model.id, &legacy.canonical_directory)?;
+            let shown = legacy.shown_directory();
             match verify_model(
                 config,
                 model,
-                &legacy.canonical_directory,
+                (&legacy.canonical_directory, &shown),
                 manifest.total_bytes(),
                 token,
             )
             .await
             {
                 Ok(directory) => {
-                    eprintln!(
-                        "Using verified model files from your previous setup in {}",
-                        directory.display()
-                    );
+                    eprintln!("Using verified model files from your previous setup in {shown}");
                     return Ok(Some(directory));
                 }
                 Err(error) if token.is_cancelled() => return Err(error),
@@ -605,7 +607,15 @@ async fn prepare_model(
         let fetch = ModelFetch::for_settings(settings, model, &manifest, &destination);
         asset_download::run_model_fetch(fetch, token).await?;
     }
-    verify_model(config, model, &destination, manifest.total_bytes(), token).await?;
+    let shown = destination.display().to_string();
+    verify_model(
+        config,
+        model,
+        (&destination, &shown),
+        manifest.total_bytes(),
+        token,
+    )
+    .await?;
     Ok(None)
 }
 

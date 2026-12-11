@@ -254,6 +254,85 @@ fn inventory_ignores_external_trees_and_masks_parser_and_settings_contents() {
             "inventory leaked {private_value}"
         );
     }
+
+    // The report names the earlier install's directories by label, and never
+    // shows where they are.
+    let shown: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(shown["runtime"], "earlier install runtime");
+    assert_eq!(
+        shown["settings"][0]["path"],
+        "earlier install/settings.json"
+    );
+    assert_eq!(
+        shown["settings"][1]["path"],
+        "earlier install configuration/settings.toml"
+    );
+    assert_eq!(
+        shown["models"],
+        json!([{
+            "id": model.id,
+            "directory": format!(
+                "earlier install runtime/models/{}",
+                model.mac_artifact.directory.unwrap()
+            ),
+        }])
+    );
+    for location in [temp.path().to_owned(), temp.path().canonicalize().unwrap()] {
+        assert!(!json.contains(location.to_str().unwrap()), "{json}");
+    }
+}
+
+/// Errors name a directory of the earlier install by its label, whether the
+/// source gives it as located or through a link.
+#[test]
+fn inventory_errors_name_the_earlier_install_by_label() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = source(temp.path());
+    let sessions = source.runtime.join(AGENT_DIR).join("sessions");
+    for name in ["a.jsonl", "b.jsonl", "c.jsonl"] {
+        fs::write(sessions.join(name), "x").unwrap();
+    }
+    let alias = temp.path().join("previous-runtime");
+    symlink(&source.runtime, &alias).unwrap();
+    let limits = InventoryLimits {
+        max_directory_entries: 3,
+        ..InventoryLimits::default()
+    };
+    for runtime in [source.runtime.clone(), alias] {
+        let source = LegacySource {
+            runtime,
+            config: source.config.clone(),
+        };
+        let error = source.inventory(limits).unwrap_err();
+        assert!(matches!(error, InventoryError::Io { .. }), "{error:?}");
+        assert_eq!(
+            error.to_string(),
+            "could not access migration source \"earlier install/sessions\": \
+             migration directory entry limit exceeded"
+        );
+    }
+
+    fs::write(source.config.join("settings.toml"), "lightpanda = false").unwrap();
+    let reviewed = source.inventory(InventoryLimits::default()).unwrap();
+    fs::write(source.config.join("settings.toml"), "lightpanda = true").unwrap();
+    let error = source.review_preferences(reviewed).err().unwrap();
+    assert_eq!(
+        error.to_string(),
+        "could not capture migration source \"earlier install configuration/settings.toml\": \
+         source file changed or disappeared"
+    );
+    assert_eq!(
+        source.shown_path(&source.config.canonicalize().unwrap().join("a/b")),
+        "earlier install configuration/a/b"
+    );
+    assert_eq!(
+        source.shown_path(&source.runtime.join("models")),
+        "earlier install runtime/models"
+    );
+    assert_eq!(
+        source.shown_path(Path::new("project/a.jsonl")),
+        "project/a.jsonl"
+    );
 }
 
 #[test]

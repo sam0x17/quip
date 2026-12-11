@@ -67,7 +67,7 @@ impl LegacySource {
             config: canonical_future(&self.config)?,
         };
         if source.runtime != inventory.runtime {
-            return Err(changed_source(&self.runtime).into());
+            return Err(self.relabel(changed_source(&self.runtime)).into());
         }
         let by_path: BTreeMap<&Path, _> = inventory
             .sessions
