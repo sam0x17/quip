@@ -97,7 +97,7 @@ pub(crate) async fn run(
             ..
         }
     );
-    let standalone_picker = matches!(launch.mode, LaunchMode::Resume { session: None });
+    let standalone_picker = matches!(launch.mode, LaunchMode::Resume { session: None, .. });
     let mut layout = if standalone_picker || directory_question {
         TerminalMode::Regular
     } else {
@@ -2317,7 +2317,11 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let paths =
             RuntimePaths::new(root.path().join("state"), root.path().join("config")).unwrap();
-        let error = crate::run(paths, crate::LaunchMode::Resume { session: None })
+        let mode = crate::LaunchMode::Resume {
+            session: None,
+            initial_prompt: None,
+        };
+        let error = crate::run(paths, mode)
             .await
             .expect_err("no daemon is running");
         assert!(matches!(error, TuiError::Unreachable(_)), "{error}");

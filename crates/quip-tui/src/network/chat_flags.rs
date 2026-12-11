@@ -158,6 +158,12 @@ impl ChatFlags {
         }
     }
 
+    /// Whether the chat the user opens next is the launch chat: a choice in
+    /// the startup picker before any chat was shown.
+    pub(super) fn opens_launch_chat(&self) -> bool {
+        self.target == Some(Target::Launch) && self.choice_is_launch
+    }
+
     /// The user chose to open the chat `id`: `/resume`, a picker choice, or
     /// the chat `/fork`, `/clone` or `/import` made. A choice in the startup
     /// picker is the launch chat.

@@ -981,20 +981,16 @@ async fn run_chat(
             cwd: process_cwd()?,
             initial_prompt: explicit_prompt,
         },
-        ChatTarget::Resume(session) => {
-            if explicit_prompt.is_some() {
-                return Err("enter a prompt after attaching, or use --print with --session".into());
-            }
-            quip_tui::LaunchMode::Resume { session }
-        }
-        ChatTarget::Continue => {
-            if explicit_prompt.is_some() {
-                return Err("enter a prompt after attaching, or use --print --continue".into());
-            }
-            quip_tui::LaunchMode::Continue {
-                cwd: process_cwd()?,
-            }
-        }
+        // The prompt goes to the chat once it is shown and the chat flags
+        // have applied; with the picker, to the chat chosen there.
+        ChatTarget::Resume(session) => quip_tui::LaunchMode::Resume {
+            session,
+            initial_prompt: explicit_prompt,
+        },
+        ChatTarget::Continue => quip_tui::LaunchMode::Continue {
+            cwd: process_cwd()?,
+            initial_prompt: explicit_prompt,
+        },
     };
     update_cli::on_launch(&paths);
     if let Some(code) = release_update::before_chat(&paths, updated).await {

@@ -244,7 +244,10 @@ pub(super) fn fallback_directory(
 /// picker, and enters fullscreen only once a chat is shown. A chat that
 /// cannot be read in time launches as usual, and the worker still asks.
 pub(crate) async fn asks_at_launch(client: &mut Client, mode: &LaunchMode) -> bool {
-    let LaunchMode::Resume { session: Some(id) } = mode else {
+    let LaunchMode::Resume {
+        session: Some(id), ..
+    } = mode
+    else {
         return false;
     };
     match tokio::time::timeout(
@@ -625,6 +628,13 @@ impl Worker {
         };
         self.directory.notice = (!question.startup).then_some((id, notice));
         self.chat_flags.replaced(question.session_id, id);
+        // The command line's prompt for the chat goes to the one that
+        // replaced it.
+        if let Some((owner, _)) = &mut self.deferred_prompt
+            && *owner == question.session_id
+        {
+            *owner = id;
+        }
         self.attach(id).await
     }
 

@@ -1,0 +1,442 @@
+//! The prompt a command line gives with `--continue`, `--session` or
+//! `--resume` goes to the chat the launch opens once it is shown and the
+//! chat flags have applied, as typed there; the startup picker's choice gets
+//! it, and no later chat does.
+
+use super::*;
+
+const MODEL: &str = "qwen4-standard";
+
+fn hello() -> UserPrompt {
+    UserPrompt::from("hello")
+}
+
+fn hello_message() -> Message {
+    Message::text(Role::User, "hello")
+}
+
+/// `--model qwen4-standard --no-tools`.
+fn model_and_no_tools() -> PreparedSetup {
+    PreparedSetup {
+        models: chat_setup::ModelChoice {
+            model: Some(MODEL.into()),
+            thinking: None,
+            scope: None,
+        },
+        name: None,
+        tools: Some(no_tools()),
+    }
+}
+
+/// A terminal client launched against the fixture daemon.
+struct Launched {
+    actions: Option<mpsc::Sender<Action>>,
+    updates: mpsc::Receiver<Update>,
+    client: tokio::task::JoinHandle<()>,
+    /// Every update received so far.
+    received: Vec<Update>,
+}
+
+fn launch(paths: RuntimePaths, mode: LaunchMode, setup: PreparedSetup) -> Launched {
+    let (actions, receiver) = mpsc::channel(8);
+    let (updates, rx) = mpsc::channel(256);
+    let client = tokio::spawn(work(
+        paths,
+        Launch {
+            mode,
+            setup,
+            warnings: Vec::new(),
+        },
+        receiver,
+        updates,
+    ));
+    Launched {
+        actions: Some(actions),
+        updates: rx,
+        client,
+        received: Vec::new(),
+    }
+}
+
+impl Launched {
+    /// Waits for the first update after those received that `done` accepts
+    /// and returns it.
+    async fn until(&mut self, done: impl Fn(&Update) -> bool) -> &Update {
+        loop {
+            let update = self.updates.recv().await.expect("the client stopped");
+            let found = done(&update);
+            self.received.push(update);
+            if found {
+                return self.received.last().unwrap();
+            }
+        }
+    }
+
+    async fn send(&self, action: Action) {
+        self.actions.as_ref().unwrap().send(action).await.unwrap();
+    }
+
+    /// Stops the client and returns every update it sent.
+    async fn stop(mut self) -> Vec<Update> {
+        self.actions = None;
+        (&mut self.client).await.unwrap();
+        self.received.extend(drain(&mut self.updates));
+        self.received
+    }
+}
+
+fn started(update: &Update) -> bool {
+    matches!(update, Update::Run(Some(_)))
+}
+
+fn errors(updates: &[Update]) -> Vec<(&str, Option<&str>)> {
+    updates
+        .iter()
+        .filter_map(|update| match update {
+            Update::Error { message, draft } => Some((message.as_str(), draft.as_deref())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Where each request about the chat `id` came, by what it asked.
+fn position(seen: &[ClientAction], id: SessionId, step: &str) -> usize {
+    seen.iter()
+        .position(|action| match action {
+            ClientAction::BindSession { session_id } => step == "bind" && *session_id == id,
+            ClientAction::Execute(command) => {
+                step == "tools"
+                    && matches!(&command.command, Command::SetChatTools { session_id, .. } if *session_id == id)
+            }
+            ClientAction::SetChatModels(update) => step == "model" && update.session_id == id,
+            ClientAction::StartTurn(command) => {
+                step == "turn"
+                    && matches!(&command.command, Command::BeginTurn { session_id, .. } if *session_id == id)
+            }
+            _ => false,
+        })
+        .unwrap_or_else(|| panic!("no {step} request for the chat"))
+}
+
+/// `quip -c hello` and `quip --session ID hello` send the prompt to that
+/// chat as a new turn, only after the chat is shown with the tool selection
+/// and model the flags give it.
+#[tokio::test]
+async fn continue_and_session_send_the_prompt_after_the_chat_flags_apply() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        for continued in [true, false] {
+            let (directory, paths, listener) = fixture();
+            let here = canonical(directory.path());
+            let (chat, branch) = new_chat(SessionId::new(), BranchId::new(), &here, "last");
+            let other = new_chat(SessionId::new(), BranchId::new(), "/", "elsewhere");
+            let id = chat.id;
+            let daemon = SharedDaemon::default();
+            {
+                let mut daemon = daemon.lock().unwrap();
+                daemon.chats = vec![other, (chat, branch)];
+                daemon.accept_turns = true;
+            }
+            let mut seen = serve_directory(listener, daemon.clone());
+            let mode = if continued {
+                LaunchMode::Continue {
+                    cwd: directory.path().to_owned(),
+                    initial_prompt: Some(hello()),
+                }
+            } else {
+                LaunchMode::Resume {
+                    session: Some(id),
+                    initial_prompt: Some(hello()),
+                }
+            };
+            let mut client = launch(paths, mode, model_and_no_tools());
+            client.until(started).await;
+            let updates = client.stop().await;
+            assert!(errors(&updates).is_empty(), "{:?}", errors(&updates));
+            let shown_at = updates
+                .iter()
+                .position(
+                    |update| matches!(update, Update::Attached { session, .. } if session.id == id),
+                )
+                .expect("the chat is shown");
+            assert!(shown_at < updates.iter().position(started).unwrap());
+            let seen = drain_seen(&mut seen);
+            let bind = position(&seen, id, "bind");
+            let tools = position(&seen, id, "tools");
+            let model = position(&seen, id, "model");
+            let turn = position(&seen, id, "turn");
+            assert!(bind < tools && tools < model && model < turn, "{seen:?}");
+            let daemon = daemon.lock().unwrap();
+            assert_eq!(daemon.turns, [(id, hello_message())]);
+            assert!(daemon.tools.contains(&(id, no_tools())));
+            assert_eq!(
+                daemon.model_changes,
+                [(id, ChatModelChange::Model(MODEL.into()))]
+            );
+        }
+    })
+    .await
+    .unwrap();
+}
+
+/// `quip -c hello` in a directory without a chat creates one there with the
+/// flags' tool selection and sends the prompt to it.
+#[tokio::test]
+async fn continue_without_a_chat_creates_one_and_sends_the_prompt() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let (directory, paths, listener) = fixture();
+        let elsewhere = new_chat(SessionId::new(), BranchId::new(), "/", "elsewhere");
+        let daemon = SharedDaemon::default();
+        {
+            let mut daemon = daemon.lock().unwrap();
+            daemon.chats = vec![elsewhere];
+            daemon.accept_turns = true;
+        }
+        let _seen = serve_directory(listener, daemon.clone());
+        let mode = LaunchMode::Continue {
+            cwd: directory.path().to_owned(),
+            initial_prompt: Some(hello()),
+        };
+        let mut client = launch(paths, mode, model_and_no_tools());
+        client.until(started).await;
+        let updates = client.stop().await;
+        assert!(errors(&updates).is_empty(), "{:?}", errors(&updates));
+        let daemon = daemon.lock().unwrap();
+        let (created, _) = daemon.chats.last().unwrap();
+        assert_eq!(created.cwd, canonical(directory.path()));
+        assert_eq!(daemon.turns, [(created.id, hello_message())]);
+        assert!(daemon.tools.contains(&(created.id, no_tools())));
+    })
+    .await
+    .unwrap();
+}
+
+/// `quip -r hello` sends the prompt to the chat chosen in the startup
+/// picker, also after a choice that could not be opened, and not to a chat
+/// opened later. The picker's search field never gets it.
+#[tokio::test]
+async fn the_startup_picker_choice_gets_the_prompt() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let (_directory, paths, listener) = fixture();
+        let chosen = new_chat(SessionId::new(), BranchId::new(), "/", "chosen");
+        let later = new_chat(SessionId::new(), BranchId::new(), "/", "later");
+        let (chosen_id, later_id) = (chosen.0.id, later.0.id);
+        let daemon = SharedDaemon::default();
+        {
+            let mut daemon = daemon.lock().unwrap();
+            daemon.chats = vec![chosen, later];
+            daemon.accept_turns = true;
+        }
+        let _seen = serve_directory(listener, daemon.clone());
+        let mode = LaunchMode::Resume {
+            session: None,
+            initial_prompt: Some(hello()),
+        };
+        let mut client = launch(paths, mode, PreparedSetup::default());
+        // The fixture serves no ephemeral chats, so loading the picker fails.
+        client
+            .until(|update| matches!(update, Update::Error { .. }))
+            .await;
+        client.send(Action::Attach(SessionId::new())).await;
+        client
+            .until(|update| matches!(update, Update::Error { .. }))
+            .await;
+        client.send(Action::Attach(chosen_id)).await;
+        client.until(started).await;
+        client.send(Action::Attach(later_id)).await;
+        client
+            .until(|update| matches!(update, Update::Attached { session, .. } if session.id == later_id))
+            .await;
+        let updates = client.stop().await;
+        for (message, draft) in errors(&updates) {
+            assert_eq!(draft, None, "{message}");
+        }
+        assert_eq!(daemon.lock().unwrap().turns, [(chosen_id, hello_message())]);
+    })
+    .await
+    .unwrap();
+}
+
+/// A chat with a turn it has not finished cannot start another, so the
+/// prompt waits in the editor and the status says why, as when it is typed
+/// there.
+#[tokio::test]
+async fn a_chat_with_an_unfinished_turn_keeps_the_prompt_in_the_editor() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        for (state, pause_requested, status) in [
+            (RunState::Paused, false, LAUNCH_PROMPT_WHILE_UNFINISHED),
+            (RunState::Running, true, LAUNCH_PROMPT_WHILE_UNFINISHED),
+            (RunState::Running, false, LAUNCH_PROMPT_WHILE_WORKING),
+        ] {
+            let (_directory, paths, listener) = fixture();
+            let (chat, branch) = new_chat(SessionId::new(), BranchId::new(), "/", "busy");
+            let id = chat.id;
+            let daemon = SharedDaemon::default();
+            {
+                let mut daemon = daemon.lock().unwrap();
+                daemon.runs = vec![Run {
+                    id: RunId::new(),
+                    session_id: id,
+                    branch_id: branch.id,
+                    epoch: 1,
+                    state,
+                    reason: None,
+                    pause_requested,
+                    pause_reason: None,
+                    final_response: None,
+                    model_retry: None,
+                }];
+                daemon.chats = vec![(chat, branch)];
+                daemon.accept_turns = true;
+            }
+            let mut seen = serve_directory(listener, daemon.clone());
+            let mode = LaunchMode::Resume {
+                session: Some(id),
+                initial_prompt: Some(hello()),
+            };
+            let mut client = launch(paths, mode, PreparedSetup::default());
+            client
+                .until(|update| matches!(update, Update::Error { .. }))
+                .await;
+            let updates = client.stop().await;
+            assert_eq!(errors(&updates), [(status, Some("hello"))], "{state:?}");
+            assert!(shown(&updates).is_some());
+            assert!(
+                !drain_seen(&mut seen)
+                    .iter()
+                    .any(|action| matches!(action, ClientAction::StartTurn(_)))
+            );
+            assert!(daemon.lock().unwrap().turns.is_empty());
+        }
+    })
+    .await
+    .unwrap();
+}
+
+/// In a sub-agent's chat the prompt is guidance from the user, as typed
+/// text there is, not a turn of its own.
+#[tokio::test]
+async fn a_sub_agent_chat_gets_the_prompt_as_guidance() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let (_directory, paths, listener) = fixture();
+        let parent = new_chat(SessionId::new(), BranchId::new(), "/", "parent");
+        let parent_id = parent.0.id;
+        let (mut child, branch) = new_chat(SessionId::new(), BranchId::new(), "/", "Builder");
+        child.parent_id = Some(parent_id);
+        child.root_id = parent_id;
+        let child_id = child.id;
+        let mut record = child_record(parent_id, AgentState::Running);
+        record.id = child_id;
+        let daemon = SharedDaemon::default();
+        {
+            let mut daemon = daemon.lock().unwrap();
+            daemon.chats = vec![parent, (child, branch)];
+            daemon.agents = vec![record];
+            daemon.accept_turns = true;
+        }
+        let _seen = serve_directory(listener, daemon.clone());
+        let mode = LaunchMode::Resume {
+            session: Some(child_id),
+            initial_prompt: Some(hello()),
+        };
+        let mut client = launch(paths, mode, PreparedSetup::default());
+        let notice = client
+            .until(|update| matches!(update, Update::AgentNotice(_)))
+            .await;
+        let Update::AgentNotice(notice) = notice else {
+            unreachable!()
+        };
+        assert_eq!(notice, "Sent to Builder.");
+        let updates = client.stop().await;
+        assert!(errors(&updates).is_empty(), "{:?}", errors(&updates));
+        let daemon = daemon.lock().unwrap();
+        assert!(daemon.turns.is_empty());
+        let [(from, args)] = daemon.mail.as_slice() else {
+            panic!("expected one mail: {:?}", daemon.mail);
+        };
+        assert_eq!(*from, parent_id);
+        assert_eq!(args.recipient, Some(child_id));
+        assert_eq!(args.kind, MailKind::Update);
+        assert_eq!(args.body, "hello");
+    })
+    .await
+    .unwrap();
+}
+
+/// When the chat `--session` names has lost its directory and the user
+/// forks it into this one, the fork gets the prompt.
+#[tokio::test]
+async fn the_fork_a_missing_directory_makes_gets_the_prompt() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let (directory, paths, listener) = fixture();
+        let gone_path = directory.path().join("gone").display().to_string();
+        let (gone, branch) = new_chat(SessionId::new(), BranchId::new(), &gone_path, "old work");
+        let gone_id = gone.id;
+        let daemon = SharedDaemon::default();
+        {
+            let mut daemon = daemon.lock().unwrap();
+            daemon.chats = vec![(gone, branch)];
+            daemon.accept_turns = true;
+        }
+        let _seen = serve_directory(listener, daemon.clone());
+        let mode = LaunchMode::Resume {
+            session: Some(gone_id),
+            initial_prompt: Some(hello()),
+        };
+        let mut client = launch(paths, mode, PreparedSetup::default());
+        client
+            .until(|update| matches!(update, Update::DirectoryMissing(_)))
+            .await;
+        let Some(Update::DirectoryMissing(question)) = client.received.pop() else {
+            unreachable!()
+        };
+        client
+            .send(Action::AnswerDirectory {
+                question,
+                choice: DirectoryChoice::Fork,
+            })
+            .await;
+        client.until(started).await;
+        let updates = client.stop().await;
+        assert!(errors(&updates).is_empty(), "{:?}", errors(&updates));
+        let daemon = daemon.lock().unwrap();
+        let (fork, _) = daemon.chats.last().unwrap();
+        assert_ne!(fork.id, gone_id);
+        assert_eq!(daemon.turns, [(fork.id, hello_message())]);
+    })
+    .await
+    .unwrap();
+}
+
+/// A prompt whose chat cannot be opened returns to the editor with the
+/// reason, rather than being lost.
+#[tokio::test]
+async fn a_prompt_for_a_chat_that_cannot_be_opened_returns_to_the_editor() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let (_directory, paths, listener) = fixture();
+        let (mut chat, branch) = new_chat(SessionId::new(), BranchId::new(), "/", "deleted");
+        chat.archived = true;
+        let id = chat.id;
+        let daemon = SharedDaemon::default();
+        {
+            let mut daemon = daemon.lock().unwrap();
+            daemon.chats = vec![(chat, branch)];
+            daemon.accept_turns = true;
+        }
+        let _seen = serve_directory(listener, daemon.clone());
+        let mode = LaunchMode::Resume {
+            session: Some(id),
+            initial_prompt: Some(hello()),
+        };
+        let mut client = launch(paths, mode, PreparedSetup::default());
+        client
+            .until(|update| matches!(update, Update::Error { .. }))
+            .await;
+        let updates = client.stop().await;
+        let refusal =
+            format!("This chat was deleted. Restore it with quip session unarchive {id}.");
+        assert_eq!(errors(&updates), [(refusal.as_str(), Some("hello"))]);
+        assert!(daemon.lock().unwrap().turns.is_empty());
+    })
+    .await
+    .unwrap();
+}

@@ -712,7 +712,10 @@ async fn warnings_from_resolving_the_flags_follow_the_launch_chat_only() {
         let client = tokio::spawn(work(
             paths,
             Launch {
-                mode: LaunchMode::Resume { session: Some(id) },
+                mode: LaunchMode::Resume {
+                    session: Some(id),
+                    initial_prompt: None,
+                },
                 setup: PreparedSetup::default(),
                 warnings: vec![RESOLVED.into()],
             },
@@ -801,6 +804,7 @@ async fn a_chat_opened_after_the_launch_chat_could_not_be_opened_gets_no_name() 
     tokio::time::timeout(Duration::from_secs(10), async {
         let gone = LaunchMode::Resume {
             session: Some(SessionId::new()),
+            initial_prompt: None,
         };
         let (updates, _, daemon, other) =
             after_a_refused_launch(gone.clone(), |_, other| vec![Action::Attach(other)]).await;
@@ -841,7 +845,10 @@ async fn a_chat_opened_after_the_launch_chat_could_not_be_opened_gets_no_name() 
 #[tokio::test]
 async fn a_startup_picker_choice_after_one_that_could_not_be_opened_is_the_launch_chat() {
     tokio::time::timeout(Duration::from_secs(10), async {
-        let picker = LaunchMode::Resume { session: None };
+        let picker = LaunchMode::Resume {
+            session: None,
+            initial_prompt: None,
+        };
         let (updates, _, daemon, other) = after_a_refused_launch(picker, |_, other| {
             vec![Action::Attach(SessionId::new()), Action::Attach(other)]
         })

@@ -33,6 +33,13 @@ use tokio::sync::mpsc;
 
 const GOAL_REFRESH_INTERVAL: Duration = Duration::from_secs(2);
 const TRANSFER_TIMEOUT: Duration = Duration::from_secs(600);
+/// The status when the command line's prompt finds its chat paused or
+/// blocked mid-turn, as when the same prompt is typed there.
+const LAUNCH_PROMPT_WHILE_UNFINISHED: &str =
+    "Use /run-resume to continue the unfinished turn. Your draft is preserved.";
+/// The status when the command line's prompt finds its chat working on a
+/// turn that another client or a goal started.
+const LAUNCH_PROMPT_WHILE_WORKING: &str = "This chat is still working on a turn. Your prompt is in the editor: send it to steer the turn, or queue it as a follow-up.";
 
 pub(crate) enum Action {
     New {
@@ -497,7 +504,7 @@ pub(crate) async fn work(
         setup,
         warnings,
     } = launch;
-    let picker = matches!(mode, LaunchMode::Resume { session: None });
+    let picker = matches!(mode, LaunchMode::Resume { session: None, .. });
     let mut worker = Worker {
         paths,
         chat_flags: chat_flags::ChatFlags::launch(setup, warnings),
@@ -524,6 +531,7 @@ pub(crate) async fn work(
         pending: None,
         pending_attach: None,
         deferred_prompt: None,
+        launch_prompt: None,
         launch_prefix: None,
         deferred_tree: None,
         summary: None,
@@ -551,13 +559,43 @@ pub(crate) async fn work(
                 })
                 .await
         }
-        LaunchMode::Resume { session: Some(id) } => worker.attach(id).await,
-        LaunchMode::Resume { session: None } => worker.picker().await,
-        LaunchMode::Continue { cwd } => worker.continue_at(cwd).await,
+        LaunchMode::Resume {
+            session: Some(id),
+            initial_prompt,
+        } => {
+            worker.deferred_prompt = initial_prompt.map(|prompt| (id, prompt));
+            worker.attach(id).await
+        }
+        LaunchMode::Resume {
+            session: None,
+            initial_prompt,
+        } => {
+            worker.launch_prompt = initial_prompt;
+            worker.picker().await
+        }
+        LaunchMode::Continue {
+            cwd,
+            initial_prompt,
+        } => {
+            worker.launch_prompt = initial_prompt;
+            worker.continue_at(cwd).await
+        }
     };
     worker.chat_flags.launch_step_done(picker);
     if let Err(error) = initial {
-        worker.error(error, None).await;
+        // A launch prompt that no chat will get returns to the editor. The
+        // startup picker keeps its prompt for the chat chosen there, and a
+        // chat whose bind is retried still gets it.
+        let draft = if picker || worker.pending_attach.is_some() {
+            None
+        } else {
+            worker
+                .launch_prompt
+                .take()
+                .or_else(|| worker.deferred_prompt.take().map(|(_, prompt)| prompt))
+                .map(|prompt| prompt.text)
+        };
+        worker.error(error, draft).await;
     }
     let mut tick = tokio::time::interval(Duration::from_millis(250));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -611,6 +649,10 @@ struct Worker {
     pending: Option<Pending>,
     pending_attach: Option<SessionId>,
     deferred_prompt: Option<(SessionId, UserPrompt)>,
+    /// The command line's prompt while the launch has yet to find its chat:
+    /// the chat `--continue` finds, or the one chosen in the startup picker,
+    /// which keeps it until a chat is shown, since a choice can fail.
+    launch_prompt: Option<UserPrompt>,
     /// CLI file wrappers can precede a slash template in the recovered editor draft.
     launch_prefix: Option<(SessionId, String)>,
     deferred_tree: Option<(SessionId, TreeMutation, Option<String>)>,
@@ -1019,6 +1061,12 @@ impl Worker {
             // `/resume ID` or a picker choice.
             Action::Attach(id) => {
                 self.chat_flags.chosen(id);
+                // The startup picker's choice gets the command line's prompt.
+                if self.chat_flags.opens_launch_chat()
+                    && let Some(prompt) = &self.launch_prompt
+                {
+                    self.deferred_prompt = Some((id, prompt.clone()));
+                }
                 self.attach(id).await?;
             }
             Action::AnswerDirectory { question, choice } => {
@@ -1877,6 +1925,8 @@ impl Worker {
         let names = self.names_for(&session, &nodes).await;
         self.pending_attach = None;
         let warnings = self.chat_flags.shown(id);
+        // The launch has its chat now.
+        self.launch_prompt = None;
         self.emit(Update::Attached {
             ephemeral,
             session: Box::new(session.clone()),
@@ -1949,21 +1999,54 @@ impl Worker {
             && let Some((_, prompt)) = self.deferred_prompt.take()
         {
             self.stage_launch_prompt(id, &prompt).await;
-            let result = self
-                .expand_template(id, session.active_branch, &prompt, false)
-                .await
-                .and_then(|expanded| {
-                    prompt_pending(
-                        session,
-                        self.branch.clone().expect("attached branch"),
-                        &prompt,
-                        expanded.as_deref(),
-                    )
-                });
-            match result {
-                Ok(pending) => self.pending = Some(pending),
-                Err(error) => self.error(error, Some(prompt.text)).await,
+            self.send_launch_prompt(session, prompt).await?;
+        }
+        Ok(())
+    }
+
+    /// Sends the command line's prompt to the chat just shown, as if it was
+    /// typed there: to a sub-agent's chat as guidance, and to any other
+    /// chat as a new turn. A chat with a turn it has not finished cannot
+    /// start one, so the prompt waits in the editor, with the reason in the
+    /// status.
+    async fn send_launch_prompt(
+        &mut self,
+        session: Session,
+        prompt: UserPrompt,
+    ) -> Result<(), TuiError> {
+        let agent = self.agent_card.is_some();
+        if !agent && let Some(run) = self.run.as_ref().filter(|run| !run.state.is_terminal()) {
+            let working = matches!(run.state, RunState::Running | RunState::Waiting);
+            let message = if working && !run.pause_requested {
+                LAUNCH_PROMPT_WHILE_WORKING
+            } else {
+                LAUNCH_PROMPT_WHILE_UNFINISHED
+            };
+            self.emit(Update::Error {
+                message: message.into(),
+                draft: Some(prompt.text),
+            })
+            .await;
+            return Ok(());
+        }
+        let expanded = match self
+            .expand_template(session.id, session.active_branch, &prompt, false)
+            .await
+        {
+            Ok(expanded) => expanded,
+            Err(error) => {
+                self.error(error, Some(prompt.text)).await;
+                return Ok(());
             }
+        };
+        if agent {
+            // Sending guidance finishes its command, which can attach again.
+            return Box::pin(self.attach_agent_guidance(&session, prompt, expanded)).await;
+        }
+        let branch = self.branch.clone().expect("attached branch");
+        match prompt_pending(session, branch, &prompt, expanded.as_deref()) {
+            Ok(pending) => self.pending = Some(pending),
+            Err(error) => self.error(error, Some(prompt.text)).await,
         }
         Ok(())
     }
@@ -2199,20 +2282,25 @@ impl Worker {
             _ => Err(TuiError::Message("unexpected sessions response".into())),
         }
     }
+    /// Opens the most recent root chat in `cwd`, or creates one there, with
+    /// the launch prompt.
     async fn continue_at(&mut self, cwd: PathBuf) -> Result<(), TuiError> {
         let cwd = std::fs::canonicalize(cwd)?;
         let mut before = None;
         loop {
             let page = self.sessions(before).await?;
             if page.is_empty() {
-                return self.handle(Action::New { cwd, prompt: None }).await;
+                let prompt = self.launch_prompt.take();
+                return self.handle(Action::New { cwd, prompt }).await;
             }
             if let Some(session) = page.iter().find(|session| {
                 !session.archived
                     && session.parent_id.is_none()
                     && std::path::Path::new(&session.cwd) == cwd
             }) {
-                return self.attach(session.id).await;
+                let id = session.id;
+                self.deferred_prompt = self.launch_prompt.take().map(|prompt| (id, prompt));
+                return self.attach(id).await;
             }
             before = page.last().map(|session| SessionCursor {
                 updated_at: session.updated_at,

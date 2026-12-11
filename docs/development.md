@@ -118,10 +118,18 @@ Each line is a separate way to open a chat. `resume` opens the cross-project
 picker or attaches directly by ID. `continue` selects the most recently updated,
 nonarchived root chat for the current directory. `--resume` (or `-r`),
 `--continue` (or `-c`), and `--session SESSION_ID` provide equivalent
-top-level aliases. Attaching to an existing chat does not generate a turn.
-Enter a prompt after attaching. A repeated option of the chat command, such as
-`-p`, `--json`, `--session`, `--tui-mode` or a chat flag, is not an error:
-its last occurrence wins.
+top-level aliases. Attaching to an existing chat does not generate a turn
+unless the command line gives a prompt. `-c 'Run the tests again'` or
+`--session SESSION_ID 'Run the tests again'` sends the prompt, with any
+`@file` attachments, to that chat once it is shown and the chat flags have
+applied, and `-r 'Run the tests again'` sends it to the chat chosen in the
+picker. With `-c` in a directory that has no chat yet, the new chat gets it.
+The prompt goes as if typed in the chat: a sub-agent's chat gets it as
+guidance, and a chat with a turn it has not finished keeps it in the editor
+and says why in the status line. When the chat cannot be opened, the prompt
+returns to the editor. A repeated option of the chat command, such as `-p`,
+`--json`, `--session`, `--tui-mode` or a chat flag, is not an error: its last
+occurrence wins.
 
 New installations store state in `~/.local/share/quip` and settings in
 `~/.quip/settings.toml`. An existing Strapon preview keeps its original state

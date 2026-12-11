@@ -59,6 +59,7 @@ fn worker(paths: RuntimePaths) -> Worker {
         pending: None,
         pending_attach: None,
         deferred_prompt: None,
+        launch_prompt: None,
         launch_prefix: None,
         deferred_tree: None,
         summary: None,
@@ -3931,7 +3932,10 @@ async fn a_chat_opened_without_launch_flags_names_the_selection_it_keeps() {
         let client = tokio::spawn(work(
             paths,
             Launch {
-                mode: LaunchMode::Resume { session: Some(id) },
+                mode: LaunchMode::Resume {
+                    session: Some(id),
+                    initial_prompt: None,
+                },
                 setup: PreparedSetup::default(),
                 warnings: Vec::new(),
             },
@@ -4526,6 +4530,9 @@ mod patches;
 #[path = "network/chat_flags_tests.rs"]
 mod chat_flags_tests;
 
+#[path = "network/launch_prompt_tests.rs"]
+mod launch_prompt_tests;
+
 /// The chats a fake daemon serves while a missing directory is answered or
 /// the chat flags apply, and the refusals it gives the next commands, in
 /// order.
@@ -4549,6 +4556,16 @@ struct DirectoryDaemon {
     models_refusal: Option<ProtocolError>,
     /// Each rename, in order.
     renames: Vec<(SessionId, String)>,
+    /// Whether a turn starts. Otherwise a prompt is refused as unknown.
+    accept_turns: bool,
+    /// Each turn started, by chat, with its user message.
+    turns: Vec<(SessionId, Message)>,
+    /// The chats' unfinished runs; the other chats have none.
+    runs: Vec<Run>,
+    /// Sub-agent records, by their chats' IDs.
+    agents: Vec<AgentRecord>,
+    /// Each mail the user sent, by the chat it was sent from.
+    mail: Vec<(SessionId, AgentSendArgs)>,
 }
 
 type SharedDaemon = std::sync::Arc<std::sync::Mutex<DirectoryDaemon>>;
@@ -4605,7 +4622,36 @@ impl DirectoryDaemon {
                 .map(|(_, branch)| ServerResult::Branch(branch.clone()))
                 .ok_or_else(missing),
             ClientAction::ReadBranch { .. } => Ok(ServerResult::Nodes(Vec::new())),
-            ClientAction::GetActiveRun { .. } => Ok(ServerResult::ActiveRun(None)),
+            // Every chat, on the first page.
+            ClientAction::ListSessionPage { before, .. } => Ok(ServerResult::Sessions(
+                before
+                    .is_none()
+                    .then(|| self.chats.iter().map(|(session, _)| session.clone()))
+                    .into_iter()
+                    .flatten()
+                    .collect(),
+            )),
+            ClientAction::GetActiveRun { session_id } => Ok(ServerResult::ActiveRun(
+                self.runs
+                    .iter()
+                    .find(|run| run.session_id == *session_id)
+                    .cloned(),
+            )),
+            ClientAction::GetTurnPreview { .. } => Ok(ServerResult::TurnPreview(None)),
+            ClientAction::GetAgent { agent_id } => self
+                .agents
+                .iter()
+                .find(|agent| agent.id == *agent_id)
+                .map(|agent| ServerResult::Agent(Box::new(agent.clone())))
+                .ok_or_else(missing),
+            ClientAction::AgentCommand(request) => {
+                let AgentUserCommand::Send(args) = &request.command else {
+                    return Err(missing());
+                };
+                self.mail.push((request.session_id, (**args).clone()));
+                let to = args.recipient.ok_or_else(missing)?;
+                Ok(mail_receipt(request, to, None, "Sent."))
+            }
             ClientAction::GetQueuedInputs { .. } => Ok(ServerResult::QueuedInputs(Vec::new())),
             ClientAction::GetSessionResources { .. } => {
                 Ok(ServerResult::SessionResources(Default::default()))
@@ -4725,6 +4771,35 @@ impl DirectoryDaemon {
                         live_run: false,
                     },
                 ))
+            }
+            ClientAction::StartTurn(command) if self.accept_turns => {
+                if let Some(refusal) = self.refusals.pop_front() {
+                    return Err(refusal);
+                }
+                let Command::BeginTurn {
+                    id,
+                    session_id,
+                    branch_id,
+                    message,
+                    ..
+                } = &command.command
+                else {
+                    return Err(missing());
+                };
+                self.turns.push((*session_id, message.clone()));
+                let run = Run {
+                    id: *id,
+                    session_id: *session_id,
+                    branch_id: *branch_id,
+                    epoch: 1,
+                    state: RunState::Running,
+                    reason: None,
+                    pause_requested: false,
+                    pause_reason: None,
+                    final_response: None,
+                    model_retry: None,
+                };
+                Ok(command_receipt(command, CommandResult::Run(run)))
             }
             ClientAction::StartTurn(_)
             | ClientAction::ResumeTurn(_)
@@ -5437,14 +5512,25 @@ async fn only_a_launch_into_a_chat_whose_directory_is_gone_draws_in_place() {
         let case = directory_case(true).await;
         let shown_chat = case.daemon.lock().unwrap().chats[1].0.id;
         let mut client = Client::connect(&case.worker.paths).await.unwrap();
-        let resume = |id| LaunchMode::Resume { session: Some(id) };
+        let resume = |id| LaunchMode::Resume {
+            session: Some(id),
+            initial_prompt: None,
+        };
         assert!(asks_at_launch(&mut client, &resume(case.gone.id)).await);
         assert!(!asks_at_launch(&mut client, &resume(shown_chat)).await);
         // An unknown chat, the picker and the other launches start as usual.
         assert!(!asks_at_launch(&mut client, &resume(SessionId::new())).await);
-        assert!(!asks_at_launch(&mut client, &LaunchMode::Resume { session: None }).await);
+        let picker = LaunchMode::Resume {
+            session: None,
+            initial_prompt: None,
+        };
+        assert!(!asks_at_launch(&mut client, &picker).await);
         let cwd = std::env::current_dir().unwrap();
-        assert!(!asks_at_launch(&mut client, &LaunchMode::Continue { cwd: cwd.clone() }).await);
+        let continued = LaunchMode::Continue {
+            cwd: cwd.clone(),
+            initial_prompt: None,
+        };
+        assert!(!asks_at_launch(&mut client, &continued).await);
         assert!(
             !asks_at_launch(
                 &mut client,

@@ -27,6 +27,10 @@ use quip_runtime::{RuntimePaths, chat_setup::PreparedSetup};
 use quip_types::SessionId;
 use std::{path::PathBuf, sync::Arc};
 
+/// The chat a terminal client opens first. A launch's `initial_prompt` goes
+/// to that chat once it is shown and the chat flags have applied, as if it
+/// was typed there: the new chat, the chat `--session` names or
+/// `--continue` finds, or the chat chosen in the startup picker.
 #[derive(Clone, Debug)]
 pub enum LaunchMode {
     New {
@@ -34,11 +38,16 @@ pub enum LaunchMode {
         cwd: PathBuf,
         initial_prompt: Option<quip_runtime::prompt::UserPrompt>,
     },
+    /// The chat `session` names, or the startup picker without one.
     Resume {
         session: Option<SessionId>,
+        initial_prompt: Option<quip_runtime::prompt::UserPrompt>,
     },
+    /// The most recent root chat in `cwd`, or a new chat there when it has
+    /// none.
     Continue {
         cwd: PathBuf,
+        initial_prompt: Option<quip_runtime::prompt::UserPrompt>,
     },
 }
 
