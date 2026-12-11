@@ -77,11 +77,14 @@ packages the crate; CI refuses any other dependency on one.
 ## Before a release
 
 1. The owner has approved this version.
-2. The Checks workflow passed on every job for the `main` commit being
-   released:
+2. The Checks workflow passed on every job, macOS included, for the `main`
+   commit being released. Pushes run only the Linux jobs, so start a run by
+   hand for that commit, which runs both platforms, and wait for it:
 
    ```sh
-   gh run list --repo sam0x17/quip --workflow checks.yml --branch main --limit 1
+   gh workflow run checks.yml --repo sam0x17/quip --ref main
+   gh run list --repo sam0x17/quip --workflow checks.yml --branch main \
+     --event workflow_dispatch --limit 1
    ```
 
 3. You are on a clean checkout of that commit, and the owner has run
@@ -112,8 +115,9 @@ packages the crate; CI refuses any other dependency on one.
    copies it into the GitHub release, where relative links do not resolve.
 
 3. **Commit and check.** Commit both as `Release X.Y.Z`, push it to `main`,
-   and wait for the Checks workflow to pass. Then rehearse the packages and the
-   upload:
+   start the Checks workflow by hand for it as in step 2 of the list above,
+   and wait for every job, macOS included, to pass. Then rehearse the
+   packages and the upload:
 
    ```sh
    python3 scripts/rehearse-packages.py

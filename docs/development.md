@@ -7410,8 +7410,9 @@ re-exports it as `quip_agent::secrets` for imports and exports.
 
 ## CI and packaging
 
-[Checks](../.github/workflows/checks.yml) runs on macOS 15 ARM64 and Ubuntu 24.04
-x86_64 with Rust 1.100.0 and 1.89.0. It verifies the runner architecture, builds
+[Checks](../.github/workflows/checks.yml) runs on Ubuntu 24.04 x86_64 with Rust
+1.100.0 and 1.89.0 for every push and pull request, and also on macOS 15 ARM64
+when started by hand (see below). It verifies the runner architecture, builds
 and tests the workspace, checks the client and SDK configurations, builds the
 example extension with only the SDK, builds the TUI in isolation with its
 normal/build/development dependency boundary enforced, and runs the reference
@@ -7428,10 +7429,21 @@ Formatting,
 Clippy, and rustdoc use the development compiler. The small dependency and
 package inspectors and the reference name check use the hosted runner's
 Python 3 standard library.
-A second job, `perf-smoke`, runs on both platforms with Rust 1.100.0. It
+A second job, `perf-smoke`, runs with Rust 1.100.0 on the same platforms. It
 builds `quip` and `quip-perf` in debug and runs `quip-perf smoke --check`,
 then uploads the run directory even when the job fails (see
 [Performance](#performance)).
+
+Hosted macOS runners are costly, so the macOS jobs never run on their own.
+Starting the workflow by hand runs both platforms:
+
+```sh
+gh workflow run checks.yml --repo sam0x17/quip --ref BRANCH
+gh workflow run checks.yml --repo sam0x17/quip --ref BRANCH -f macos=false  # Linux only
+```
+
+Test macOS changes on a Mac before pushing them, and start a macOS run before
+a release.
 
 The Pirate Face swarm client (`librqbit` with `rust-tls`) brings `aws-lc-rs`,
 whose `aws-lc-sys` 0.47.0 compiles AWS-LC from C. It picks its `cc` builder
