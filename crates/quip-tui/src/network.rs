@@ -552,16 +552,37 @@ async fn connect(paths: &RuntimePaths) -> Result<Client, TuiError> {
     )
 }
 
+/// How long the worker's connection waits for most replies. A reply that
+/// takes longer drops the connection, and with it an ephemeral chat that no
+/// running work holds.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
+
 async fn exchange(client: &mut Client, action: ClientAction) -> Result<ServerResult, TuiError> {
-    Ok(
-        tokio::time::timeout(Duration::from_secs(2), client.request(action))
-            .await
-            .map_err(|_| TuiError::Message("daemon response timed out; reconnecting".into()))??,
-    )
+    exchange_within(client, action, REQUEST_TIMEOUT).await
+}
+
+async fn exchange_within(
+    client: &mut Client,
+    action: ClientAction,
+    limit: Duration,
+) -> Result<ServerResult, TuiError> {
+    Ok(tokio::time::timeout(limit, client.request(action))
+        .await
+        .map_err(|_| TuiError::Message("daemon response timed out; reconnecting".into()))??)
 }
 
 impl Worker {
     async fn ask(&mut self, action: ClientAction) -> Result<ServerResult, TuiError> {
+        self.ask_within(action, REQUEST_TIMEOUT).await
+    }
+
+    /// Asks on the worker's own connection, waiting up to `limit` for the
+    /// reply instead of the usual two seconds.
+    async fn ask_within(
+        &mut self,
+        action: ClientAction,
+        limit: Duration,
+    ) -> Result<ServerResult, TuiError> {
         let scope_change = matches!(
             action,
             ClientAction::OpenEphemeral { .. } | ClientAction::BindSession { .. }
@@ -579,7 +600,7 @@ impl Worker {
             }
             self.client = Some(client);
         }
-        let result = exchange(self.client.as_mut().expect("connected"), action).await;
+        let result = exchange_within(self.client.as_mut().expect("connected"), action, limit).await;
         if result.as_ref().is_err_and(|error| {
             scope_change || !matches!(error, TuiError::Runtime(RuntimeError::Remote(_)))
         }) {
@@ -984,7 +1005,7 @@ impl Worker {
                     .as_ref()
                     .is_some_and(|session| session.id == id)
                 {
-                    self.read_resources(id, true);
+                    self.read_resources(id, true).await;
                     self.list_extension_commands(id, true);
                 }
             }
@@ -1653,7 +1674,7 @@ impl Worker {
         .await;
         self.chat_model_state = None;
         self.chat_models(id, None, false).await;
-        self.read_resources(id, false);
+        self.read_resources(id, false).await;
         self.list_extension_commands(id, false);
         self.mcp_attached(id);
         self.input_queue = None;

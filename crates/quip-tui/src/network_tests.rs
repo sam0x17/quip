@@ -1568,8 +1568,82 @@ async fn extension_commands_bind_their_own_connection_and_refuse_a_changed_chat(
     .unwrap();
 }
 
+/// Each request a fake daemon received, by the connection it came on, the
+/// first accepted being 0.
+type Seen = mpsc::UnboundedReceiver<(usize, ClientAction)>;
+
+/// A daemon that answers a chat's inventory after 2.5 seconds, past the
+/// worker's two-second request cycle. Like the real daemon with an idle
+/// ephemeral chat, it binds the chat only on the first connection, which
+/// opened it.
+fn serve_slow_inventory(
+    listener: UnixListener,
+    session: &Session,
+    ephemeral: bool,
+    inventory: &ResourceInventory,
+) -> (tokio::task::JoinHandle<()>, Seen) {
+    let (seen, requests) = mpsc::unbounded_channel();
+    let (session, inventory) = (session.clone(), inventory.clone());
+    let id = session.id;
+    let server = tokio::spawn(async move {
+        for connection in 0usize..16 {
+            let (socket, _) = listener.accept().await.unwrap();
+            let (session, inventory, seen) = (session.clone(), inventory.clone(), seen.clone());
+            tokio::spawn(async move {
+                let mut stream = BufReader::new(socket);
+                loop {
+                    let mut line = String::new();
+                    if stream.read_line(&mut line).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let request: ClientRequest = serde_json::from_str(&line).unwrap();
+                    let _ = seen.send((connection, request.action.clone()));
+                    let result = match &request.action {
+                        ClientAction::BindSession { session_id }
+                            if *session_id == id && connection == 0 =>
+                        {
+                            Ok(ServerResult::BoundSession {
+                                session: session.clone(),
+                                ephemeral,
+                            })
+                        }
+                        ClientAction::BindSession { session_id } => Err(ProtocolError {
+                            code: ErrorCode::NotFound,
+                            message: format!("session {session_id} was not found"),
+                        }),
+                        ClientAction::GetActiveRun { .. } => Ok(ServerResult::ActiveRun(None)),
+                        ClientAction::GetSessionResources { session_id } if *session_id == id => {
+                            tokio::time::sleep(Duration::from_millis(2500)).await;
+                            Ok(ServerResult::SessionResources(inventory.clone()))
+                        }
+                        other => panic!("unexpected request {other:?}"),
+                    };
+                    let response = ServerResponse {
+                        version: PROTOCOL_VERSION,
+                        request_id: request.request_id,
+                        result,
+                    };
+                    let mut bytes = serde_json::to_vec(&response).unwrap();
+                    bytes.push(b'\n');
+                    // A replaced read has closed its connection.
+                    let _ = stream.get_mut().write_all(&bytes).await;
+                }
+            });
+        }
+    });
+    (server, requests)
+}
+
+fn drain(requests: &mut Seen) -> Vec<(usize, ClientAction)> {
+    let mut seen = Vec::new();
+    while let Ok(request) = requests.try_recv() {
+        seen.push(request);
+    }
+    seen
+}
+
 #[tokio::test]
-async fn a_slow_inventory_arrives_on_its_own_bound_connection_and_the_chat_stays_bound() {
+async fn a_slow_inventory_arrives_on_its_own_connection_while_the_worker_keeps_answering() {
     tokio::time::timeout(Duration::from_secs(10), async {
         let (_directory, paths, listener) = fixture();
         let (session, _) = session();
@@ -1578,65 +1652,18 @@ async fn a_slow_inventory_arrives_on_its_own_bound_connection_and_the_chat_stays
             instructions: vec!["/project/AGENTS.md".into()],
             ..Default::default()
         };
-        // Each request, by the connection it came on.
-        let (seen, mut requests) = mpsc::unbounded_channel();
-        let server = {
-            let (session, inventory) = (session.clone(), inventory.clone());
-            tokio::spawn(async move {
-                for connection in 0usize..16 {
-                    let (socket, _) = listener.accept().await.unwrap();
-                    let (session, inventory, seen) =
-                        (session.clone(), inventory.clone(), seen.clone());
-                    tokio::spawn(async move {
-                        let mut stream = BufReader::new(socket);
-                        loop {
-                            let mut line = String::new();
-                            if stream.read_line(&mut line).await.unwrap_or(0) == 0 {
-                                return;
-                            }
-                            let request: ClientRequest = serde_json::from_str(&line).unwrap();
-                            let _ = seen.send((connection, request.action.clone()));
-                            let result = match &request.action {
-                                ClientAction::BindSession { session_id } if *session_id == id => {
-                                    ServerResult::BoundSession {
-                                        session: session.clone(),
-                                        ephemeral: true,
-                                    }
-                                }
-                                ClientAction::GetActiveRun { .. } => ServerResult::ActiveRun(None),
-                                // Past the worker's two-second request cycle.
-                                ClientAction::GetSessionResources { session_id } if *session_id == id => {
-                                    tokio::time::sleep(Duration::from_millis(2500)).await;
-                                    ServerResult::SessionResources(inventory.clone())
-                                }
-                                other => panic!("unexpected request {other:?}"),
-                            };
-                            let response = ServerResponse {
-                                version: PROTOCOL_VERSION,
-                                request_id: request.request_id,
-                                result: Ok(result),
-                            };
-                            let mut bytes = serde_json::to_vec(&response).unwrap();
-                            bytes.push(b'\n');
-                            // A replaced read has closed its connection.
-                            let _ = stream.get_mut().write_all(&bytes).await;
-                        }
-                    });
-                }
-            })
-        };
+        let (server, mut requests) = serve_slow_inventory(listener, &session, false, &inventory);
         let mut worker = worker(paths);
         let (updates, mut rx) = mpsc::channel(8);
         worker.updates = updates;
         worker.attached = Some(session.clone());
-        worker.private_scope = Some(id);
         let active_run = ClientAction::GetActiveRun { session_id: id };
         assert!(matches!(worker.ask(active_run.clone()).await, Ok(ServerResult::ActiveRun(None))));
 
         // A `/reload` read replaced by an attach read still reports the reload.
         let started = Instant::now();
-        worker.read_resources(id, true);
-        worker.read_resources(id, false);
+        worker.read_resources(id, true).await;
+        worker.read_resources(id, false).await;
         // The worker keeps answering while the inventory is read.
         assert!(matches!(worker.ask(active_run.clone()).await, Ok(ServerResult::ActiveRun(None))));
         assert!(matches!(
@@ -1651,33 +1678,82 @@ async fn a_slow_inventory_arrives_on_its_own_bound_connection_and_the_chat_stays
         assert!(rx.try_recv().is_err());
         server.abort();
 
-        let mut seen = Vec::new();
-        while let Ok(request) = requests.try_recv() {
-            seen.push(request);
-        }
-        // The worker's connection bound the chat once and was never dropped.
+        let seen = drain(&mut requests);
         let worker_requests: Vec<_> = seen.iter().filter(|(connection, _)| *connection == 0).collect();
-        assert_eq!(worker_requests.len(), 4, "{seen:?}");
-        assert!(matches!(worker_requests[0].1, ClientAction::BindSession { .. }));
-        assert!(worker_requests[1..].iter().all(
+        assert_eq!(worker_requests.len(), 3, "{seen:?}");
+        assert!(worker_requests.iter().all(
             |(_, action)| matches!(action, ClientAction::GetActiveRun { session_id } if *session_id == id)
         ));
-        // Each read bound its own connection before asking.
-        let reads: std::collections::BTreeSet<_> = seen
-            .iter()
-            .map(|(connection, _)| *connection)
-            .filter(|connection| *connection > 0)
-            .collect();
+        // Each read asked on a connection of its own, without binding.
+        let reads: Vec<_> = seen.iter().filter(|(connection, _)| *connection > 0).collect();
         assert!(!reads.is_empty());
-        for connection in reads {
-            let actions: Vec<_> = seen
-                .iter()
-                .filter(|(index, _)| *index == connection)
-                .map(|(_, action)| action)
-                .collect();
-            assert!(matches!(actions[0], ClientAction::BindSession { session_id } if *session_id == id), "{seen:?}");
-            assert!(matches!(actions[1..], [] | [ClientAction::GetSessionResources { .. }]), "{seen:?}");
-        }
+        assert!(reads.iter().all(
+            |(_, action)| matches!(action, ClientAction::GetSessionResources { session_id } if *session_id == id)
+        ), "{seen:?}");
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_slow_ephemeral_inventory_arrives_on_the_connection_that_keeps_the_chat_bound() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let (_directory, paths, listener) = fixture();
+        let (session, _) = session();
+        let id = session.id;
+        let inventory = ResourceInventory {
+            instructions: vec!["/project/AGENTS.md".into()],
+            ..Default::default()
+        };
+        let (server, mut requests) = serve_slow_inventory(listener, &session, true, &inventory);
+        let mut worker = worker(paths);
+        let (updates, mut rx) = mpsc::channel(8);
+        worker.updates = updates;
+        worker.attached = Some(session.clone());
+        worker.private_scope = Some(id);
+        let active_run = ClientAction::GetActiveRun { session_id: id };
+        assert!(matches!(
+            worker.ask(active_run.clone()).await,
+            Ok(ServerResult::ActiveRun(None))
+        ));
+
+        // The read waits past the worker's usual two seconds without
+        // dropping the connection that keeps the chat.
+        let started = Instant::now();
+        worker.read_resources(id, true).await;
+        assert!(started.elapsed() >= Duration::from_secs(2));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Update::Resources { session_id, inventory: received, reloaded: true })
+                if session_id == id && received == inventory
+        ));
+        assert!(matches!(
+            worker.ask(active_run).await,
+            Ok(ServerResult::ActiveRun(None))
+        ));
+        server.abort();
+
+        // One connection, bound once, carried everything.
+        let seen = drain(&mut requests);
+        let actions: Vec<_> = seen
+            .iter()
+            .map(|(connection, action)| {
+                assert_eq!(*connection, 0, "{seen:?}");
+                action
+            })
+            .collect();
+        assert!(
+            matches!(
+                actions[..],
+                [
+                    ClientAction::BindSession { session_id: bound },
+                    ClientAction::GetActiveRun { .. },
+                    ClientAction::GetSessionResources { session_id: read },
+                    ClientAction::GetActiveRun { .. },
+                ] if *bound == id && *read == id
+            ),
+            "{seen:?}"
+        );
     })
     .await
     .unwrap();
