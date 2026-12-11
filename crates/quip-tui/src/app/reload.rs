@@ -215,14 +215,15 @@ impl App {
     }
 
     /// Finishes the reload once both halves arrived. A reload whose chat is no longer the
-    /// attached one ends without a message, as Pi's ends with its session. Returns whether
-    /// the screen changed.
+    /// attached one ends without a message, as Pi's ends with its session, and so does one
+    /// started without a chat once a chat opened, whose notices and listing it must not touch.
+    /// Returns whether the screen changed.
     pub(super) fn poll_reload(&mut self) -> bool {
         let attached = self.session.as_ref().map(|session| session.id);
         let Some(reload) = self.reload.as_mut() else {
             return false;
         };
-        if reload.session_id.is_some() && reload.session_id != attached {
+        if reload.session_id != attached {
             self.reload = None;
             if self.status == RELOADING {
                 self.status.clear();

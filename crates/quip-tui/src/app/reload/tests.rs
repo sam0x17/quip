@@ -462,6 +462,33 @@ fn a_reload_of_a_chat_left_meanwhile_ends_without_a_message() {
     assert!(lines(&mut app).is_empty());
 }
 
+#[test]
+fn a_reload_without_a_chat_ends_without_a_message_once_a_chat_opens() {
+    let config = tempfile::tempdir().unwrap();
+    let (tx, mut rx) = mpsc::channel(4);
+    let mut app = App::default();
+    let exit = exit_keys(&app);
+    reload(&mut app, &tx);
+    assert!(rx.try_recv().is_err());
+    let (sender, receiver) = oneshot::channel();
+    app.reload.as_mut().unwrap().client = Client::Reading(receiver);
+    std::fs::write(
+        config.path().join("keybindings.json"),
+        r#"{"app.exit": "ctrl+q"}"#,
+    )
+    .unwrap();
+    // A chat opens, with a notice of its own, before the terminal's files are read.
+    let chat = attached();
+    app.session = chat.session.clone();
+    app.transcript.add_notice("Chat notice".into(), false);
+    assert!(sender.send(client_load(config.path(), None)).is_ok());
+    assert!(app.poll_reload());
+    assert!(!app.reloading());
+    assert_eq!(app.status, "");
+    assert_eq!(lines(&mut app), ["Chat notice"]);
+    assert_eq!(exit_keys(&app), exit);
+}
+
 #[tokio::test]
 async fn apply_saved_settings_reloads_as_reload_does() {
     let (tx, mut rx) = mpsc::channel(4);

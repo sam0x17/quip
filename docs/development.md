@@ -2141,7 +2141,9 @@ so a Ctrl-T choice stays, as it does in Pi, whose Ctrl-T saves it; the Ctrl-O
 choice stays too. One line then reads `Reloaded keybindings, extensions,
 skills, prompts, themes, and context files`. With no chat open, only the
 terminal's files reload and the line reads `Reloaded keybindings and themes`;
-Pi always has a session, so this case is Quip's. While a response streams,
+Pi always has a session, so this case is Quip's. A reload ends without a
+message and changes nothing when its chat is left before it finishes, or, for
+one started with no chat open, when a chat opens. While a response streams,
 `/reload` answers `Warning: Wait for the current response to finish before
 reloading.`, and while compaction or a branch summary runs, `Warning: Wait for
 compaction to finish before reloading.`, and nothing reloads.
