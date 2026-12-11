@@ -1,7 +1,7 @@
 //! The `/probe` modal: the plan of a hardware capacity probe, its live
 //! progress and its result, drawn with the settings dialog's select list,
 //! hints and checkboxes and the tree's loader row, so keys and theming
-//! match Pi's dialogs. Every request goes to the daemon over the runtime
+//! match the reference agent's dialogs. Every request goes to the daemon over the runtime
 //! client: the daemon owns the engine and runs the probe.
 //!
 //! Escape hides a running probe's modal; the footer keeps `probe NN%`

@@ -852,7 +852,7 @@ fn capacity_is_read_again_when_model_opens_and_after_a_settings_save() {
 }
 
 /// Escape stops a running `!` command before it dismisses the banner, as
-/// Pi's abort comes first.
+/// the reference agent's abort comes first.
 #[test]
 fn escape_cancels_a_running_shell_command_before_the_banner() {
     let mut app = attached();

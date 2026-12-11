@@ -6,7 +6,8 @@
 //!
 //! - [`MacSampler`]: the probe engine's footprint and lifetime maximum
 //!   through `proc_pid_rusage`, `kern.memorystatus_level`, `vm.swapusage`,
-//!   and the status of another local oMLX backend such as qwen-pi's.
+//!   and the status of another local oMLX backend, such as the legacy Qwen
+//!   harness's.
 //! - [`LinuxSampler`]: the selected GPU's free memory, utilization and
 //!   compute processes through a [`GpuInventory`](crate::capacity::host::GpuInventory),
 //!   `/proc/meminfo`, memory pressure, `/proc/vmstat` swap counters, and the

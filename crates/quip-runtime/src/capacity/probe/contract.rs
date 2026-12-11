@@ -118,7 +118,7 @@ impl fmt::Display for Reading {
             Self::FreeLevel => "the free memory level",
             Self::Swap => "swap use",
             Self::Footprint => "the probe engine's memory footprint",
-            Self::Neighbor => "the qwen-pi backend's status",
+            Self::Neighbor => "the legacy Qwen backend's status",
             Self::GpuProcesses => "the GPU's compute processes",
             Self::GpuMemory => "the GPU's free memory",
             Self::GpuUtilization => "the GPU's utilization",

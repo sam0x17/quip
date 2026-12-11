@@ -286,8 +286,8 @@ impl App {
             KeyCode::Esc if self.extension_running.is_some() => {
                 self.cancel_extension_command(actions);
             }
-            // The banner takes an Escape nothing above wants, as Pi's
-            // aborts come first.
+            // The banner takes an Escape nothing above wants, as the
+            // reference agent's aborts come first.
             KeyCode::Esc if self.probe.banner.is_some() && self.editor.text().is_empty() => {
                 self.probe.dismiss_banner();
             }

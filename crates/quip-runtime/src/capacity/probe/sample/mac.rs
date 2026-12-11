@@ -11,8 +11,8 @@ use std::{sync::Arc, time::Duration};
 /// microseconds.
 pub const MAC_SAMPLE_INTERVAL: Duration = Duration::from_millis(250);
 
-/// Another oMLX backend on this Mac that Quip does not own, such as
-/// qwen-pi's service on port 8000 before Quip took it over. Its model and
+/// Another oMLX backend on this Mac that Quip does not own, such as the
+/// legacy Qwen harness's service on port 8000 before Quip took it over. Its model and
 /// requests take memory the probe would otherwise count as its own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Neighbor {
@@ -68,13 +68,15 @@ impl std::fmt::Display for Neighbor {
                 };
                 write!(
                     formatter,
-                    "the qwen-pi backend has {} loaded, {} loading and {} active or queued",
+                    "the legacy Qwen backend has {} loaded, {} loading and {} active or queued",
                     plural(loaded_models.into(), "model"),
                     plural(loading_models.into(), "model"),
                     plural(requests, "request")
                 )
             }
-            Self::Unreadable => formatter.write_str("the qwen-pi backend's status is unreadable"),
+            Self::Unreadable => {
+                formatter.write_str("the legacy Qwen backend's status is unreadable")
+            }
         }
     }
 }
@@ -84,8 +86,8 @@ pub trait NeighborStatus: Send + Sync {
     fn status(&self) -> Neighbor;
 }
 
-/// No neighbouring backend: qwen-pi is not installed, or Quip took over its
-/// service.
+/// No neighbouring backend: the legacy Qwen harness is not installed, or
+/// Quip took over its service.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct NoNeighbor;
 

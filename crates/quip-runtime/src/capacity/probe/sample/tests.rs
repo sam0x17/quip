@@ -442,8 +442,8 @@ fn a_mac_sample_reads_the_free_level_swap_and_engine_footprint_through_the_reade
     assert_eq!(neighbor.loaded_models(), 1);
     assert_eq!(
         neighbor.to_string(),
-        "the qwen-pi backend has 1 model loaded, 0 models loading and 2 requests active or \
-         queued"
+        "the legacy Qwen backend has 1 model loaded, 0 models loading and 2 requests active \
+         or queued"
     );
 }
 

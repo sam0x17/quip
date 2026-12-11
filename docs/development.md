@@ -1021,7 +1021,8 @@ action (below), as `quip probe` and `quip setup` do:
 - Samplers that read the host while a probe measures. A Mac sample, every
   250 ms, has the free level (`kern.memorystatus_level`), swap use, the
   probe engine's footprint and lifetime peak from `proc_pid_rusage`, and the
-  status of another local oMLX backend such as qwen-pi's, through a reader
+  status of another local oMLX backend, such as the legacy Qwen harness's,
+  through a reader
   the probe supplies. A Linux sample, every second, has the selected GPU's
   free memory, utilization and compute processes from `nvidia-smi`, split
   into the probe router's process group and every other process,

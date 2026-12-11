@@ -112,7 +112,8 @@ fn a_mac_start_gate_passes_and_each_condition_fails_in_isolation() {
         gate(&|sample| sample.free_percent = Some(49)),
         Err(vec![GateFailure::FreeMemory { percent: 49 }])
     );
-    // qwen-pi idle with its model loaded passes; a request or a load fails.
+    // The legacy Qwen backend idle with its model loaded passes; a request or
+    // a load fails.
     let idle = Neighbor::Running {
         loaded_models: 1,
         loading_models: 0,
@@ -382,8 +383,8 @@ fn a_refused_gate_lists_every_condition_once_with_its_worst_value() {
     );
     assert_eq!(
         refused.to_string(),
-        "41% of memory is free; the probe needs 50%; Quip could not read the qwen-pi backend's \
-         status; Quip could not read swap use"
+        "41% of memory is free; the probe needs 50%; Quip could not read the legacy Qwen \
+         backend's status; Quip could not read swap use"
     );
 }
 
@@ -702,8 +703,8 @@ fn a_mac_step_aborts_on_swap_growth_over_1_gib_or_a_neighbor_loading_a_model() {
         };
         judge(sample)
     };
-    // A request to qwen-pi's loaded model is not a load; the free level
-    // judges its memory.
+    // A request to the legacy Qwen backend's loaded model is not a load; the
+    // free level judges its memory.
     let mut baseline = mac_sample(0.0, 70, 2 * GIB);
     baseline.neighbor = Neighbor::Running {
         loaded_models: 1,
