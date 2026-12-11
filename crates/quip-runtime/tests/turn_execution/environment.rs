@@ -743,8 +743,9 @@ async fn a_root_its_child_woke_while_its_directory_was_missing_runs_after_an_ove
     )
     .await
     .unwrap();
+    // Agent comms delivers the child's result to the root as status mail.
     let (call, body) = request(&listener).await;
-    let woken = format!("The awaited child {child} is now Complete.");
+    let woken = format!("completed its assignment. Summary: {RESULT}");
     assert!(body["messages"].to_string().contains(&woken), "{body}");
     // The request belongs to the root's new turn.
     live_turn(&mut client, root.id).await;
