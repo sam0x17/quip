@@ -6972,7 +6972,8 @@ of 132 s, and the `quip-models` tests run about 75 s longer, mostly the swarm
 tests one after another.
 
 Every crate under `crates/` is published to crates.io except the test
-harnesses `quip-test-support` and `quip-bench`; they and the example under
+harnesses `quip-test-support` and `quip-bench` and the prompt-injection
+evaluation harness `quip-inject-eval`; they and the example under
 `examples/` set `publish = false`. [Releasing](releasing.md) describes the
 procedure. CI inspects resolved package metadata, including the crates.io
 description, documentation link, keywords and categories, checks version
@@ -7520,9 +7521,15 @@ the daemon's own journal worker (`quip_runtime::bench::journal`, behind
 `quip-runtime`'s `bench` feature) loads the target branch, the request is
 prepared, and the context plus fixed costs must stay 2% below the compaction
 trigger of the window the scenario passes, or the build fails naming the
-profile, seed, check and shortfall. The fixed profiles default to the synthetic
-model's 1,048,576 tokens; `active@N` runs at a live chat's ceiling, so it needs
-`FixtureCache::fixture_at` with that window, which is part of the key. The
+profile, seed, check and shortfall. The check measures the unmarked request:
+it prepares it without the delimiters that `[security]`'s default
+`untrusted_content = "mark"` puts around data, and the fixture's system prompt
+has no `untrusted_data` section, so the margin does not include the default
+defenses' overhead: at seed 1, about 8% more nominal tokens for `tail`, and
+0.6% more for `long-active` plus 659 for the section. The fixed profiles
+default to the synthetic model's 1,048,576 tokens; `active@N` runs at a live
+chat's ceiling, so it needs `FixtureCache::fixture_at` with that window, which
+is part of the key. The
 default cache is `.local/perf/fixtures` in the
 checkout, which Git ignores; tests build fixtures in temporary directories
 instead. `guard::Guard` refuses every live and legacy state and config
