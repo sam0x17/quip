@@ -144,6 +144,10 @@ journal format or the library APIs.
   resumed. Goal and sub-agent turns, and turns on another branch, still keep
   their queue, and a queue too large for the editor stays queued.
   [Terminal controls](https://github.com/sam0x17/quip/blob/main/docs/development.md#terminal-controls)
+- In fullscreen, Ctrl+Shift+F no longer opens transcript search over a
+  question, the rename or delete dialog, a settings, model or permissions
+  panel, or the tree, so Escape closes what is on screen instead of a search
+  opened over it.
 - A sub-agent whose directory or environment snapshot cannot be used pauses
   instead of failing, and its parent gets one message with the fix. It
   resumes on its own after a refresh or directory override, or within 30

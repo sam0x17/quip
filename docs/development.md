@@ -3427,22 +3427,23 @@ Escape during a turn, or `/pause`, pauses it first, so it takes no more
 queued input. Once the daemon accepts the pause, the client takes the
 branch's queue, all of it or none, and puts it in the editor above the draft:
 steering messages, then follow-ups, then the draft, joined by blank lines. A
-draft of only whitespace gives way to the queue. No status is shown, and the
+draft of only whitespace gives way to the queue. Each message comes back as it
+was typed, so a prompt template call stays the call, where the reference agent
+puts back the text the template expanded to. No status is shown, and the
 pending lines and their Alt+Up hint go. Once the turn has stopped, Enter
 sends the text as a new turn in place of it, as described below, unless the
 turn left a tool call unsettled. This happens only for a root chat's turn on
 the branch shown that no goal holds: a goal's turn, a sub-agent's and one on
 another branch only pause, and keep their queue for when they go on, where
 Alt+Up still takes it. So does any turn in the moment after a chat is shown,
-before the client has read whether a goal holds it. When the daemon refuses the take, as when the queue
-would not fit the editor beside the draft, every message stays queued and goes
-to the turn that comes next on the branch. The status then gives the daemon's
-reason, as in
+before the client has read whether a goal holds it. When the daemon refuses
+the take, as when the queue would not fit the editor beside the draft, every
+message stays queued and goes to the turn that comes next on the branch. The
+status then gives the daemon's reason, as in
 `Queued messages stay queued: the queued messages exceed the remaining editor space.`
-A daemon that
-stops answering gets the same take again once the client reconnects, so a
-queue it took is never lost. `quip run cancel`, another client's pause and a
-daemon stop leave the queue where it is.
+A daemon that stops answering gets the same take again once the client
+reconnects, so a queue it took is never lost. `quip run cancel`, another
+client's pause and a daemon stop leave the queue where it is.
 
 Enter in a chat whose turn the user paused, or a restart or an internal error
 interrupted, starts a new turn in place of that one, as a turn starts after an
