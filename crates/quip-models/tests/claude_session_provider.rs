@@ -17,6 +17,7 @@ use quip_external_config::{
             AuthPlan, BaseUrl, Billing, ClaudeEndpoint, Credential, Origin, TransportEnv,
         },
         env::EnvSource,
+        knobs::EffortKnob,
         models::{ModelSource, ResolvedClaudeModel},
     },
     command::CredentialValue,
@@ -28,7 +29,9 @@ use quip_models::{
     external::http::EndpointKey,
     wire::{
         anthropic::{
-            AnthropicProvider, AnthropicSettings, error::ProviderScrub, model::ModelTraits,
+            AnthropicProvider, AnthropicSettings,
+            error::ProviderScrub,
+            model::{ModelTraits, ThinkingDisplay},
         },
         claude_session::{
             ClaudeSessionHost, ClaudeSessionProvider, ClaudeSessionSettings, ClaudeSessionStream,
@@ -880,6 +883,68 @@ async fn the_same_response_maps_to_the_same_events_as_the_direct_path() {
     }
     assert_eq!(rig.fake.remaining(), 0);
     assert_eq!(rig.fake.requests().len(), 6, "one request per step");
+    rig.no_steps_left().await;
+}
+
+/// The effort and the thinking display reach the request as on the direct
+/// path: the chat's effort, else `CLAUDE_CODE_EFFORT_LEVEL`'s, which at
+/// `auto` sends none, else the model's default, and
+/// `[providers.claude] thinking_display`.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_effort_knob_and_thinking_display_are_the_direct_paths() {
+    let rig = Rig::new().await;
+    let direct_fake = FakeAnthropic::start().await;
+    let high = || Some(EffortKnob::Level("high".into()));
+    let cases = [
+        (None, high(), ThinkingDisplay::Omitted),
+        (None, Some(EffortKnob::Auto), ThinkingDisplay::Summarized),
+        (Some("low"), high(), ThinkingDisplay::Summarized),
+        (
+            Some("low"),
+            Some(EffortKnob::Auto),
+            ThinkingDisplay::Omitted,
+        ),
+        (None, None, ThinkingDisplay::Summarized),
+    ];
+    for (index, (effort, knob, display)) in cases.into_iter().enumerate() {
+        let case = format!("{effort:?} {knob:?} {display:?}");
+        let mut settings = AnthropicSettings::new(MODEL, traits());
+        settings.cache = None;
+        settings.effort = effort.map(str::to_owned);
+        settings.effort_knob = knob.clone();
+        settings.display = display;
+        let direct = AnthropicProvider::new(endpoint(&direct_fake.base_url()), settings).unwrap();
+        let provider = rig.provider_with("text", |settings| {
+            settings.effort = effort.map(str::to_owned);
+            settings.effort_knob = knob.clone();
+            settings.display = display;
+        });
+        direct_fake.push(anthropic::text(MODEL, "Nine."));
+        rig.fake.push(anthropic::text(MODEL, "Nine."));
+        direct_step(&direct).await.1.unwrap();
+        step_ok(&provider, conversation()).await;
+        let direct_body = direct_fake.requests()[index].json();
+        let body = rig.fake.requests()[index].json();
+        assert_eq!(
+            body["output_config"], direct_body["output_config"],
+            "{case}"
+        );
+        assert_eq!(
+            body["thinking"]["display"], direct_body["thinking"]["display"],
+            "{case}"
+        );
+        assert_eq!(body["thinking"]["display"], display.as_str(), "{case}");
+    }
+    let bodies: Vec<Value> = rig
+        .fake
+        .requests()
+        .iter()
+        .map(|request| request.json())
+        .collect();
+    assert_eq!(bodies[0]["output_config"], json!({"effort": "high"}));
+    assert_eq!(bodies[1]["output_config"], Value::Null, "auto sends none");
+    assert_eq!(bodies[2]["output_config"], json!({"effort": "low"}));
+    assert_eq!(bodies[3]["output_config"], json!({"effort": "low"}));
     rig.no_steps_left().await;
 }
 

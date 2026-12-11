@@ -27,13 +27,16 @@ use crate::{
         UNKNOWN_API_WINDOW,
         error::ProviderScrub,
         memory::SealMemory,
-        model::{ModelTraits, Thinking},
+        model::{ModelTraits, Thinking, ThinkingDisplay},
         sse::EventMapper,
     },
 };
 use quip_external_config::{
     EnvView,
-    claude::{knobs::request_max_tokens, transport::SettingSources},
+    claude::{
+        knobs::{EffortKnob, request_max_tokens},
+        transport::SettingSources,
+    },
 };
 use quip_external_session::claude::write::AttachmentLine;
 use std::{fmt, io, path::PathBuf, sync::Arc, time::Duration};
@@ -47,6 +50,12 @@ pub struct ClaudeSessionSettings {
     pub traits: ModelTraits,
     /// The chat's effort, if it chose one.
     pub effort: Option<String>,
+    /// `CLAUDE_CODE_EFFORT_LEVEL`, `None` when unset: the effort without a
+    /// chat choice, as on the direct path. The step itself always gets
+    /// `auto`, so this reaches Claude Code as `output_config.effort`.
+    pub effort_knob: Option<EffortKnob>,
+    /// `[providers.claude] thinking_display`, as `--thinking-display`.
+    pub display: ThinkingDisplay,
     /// `CLAUDE_CODE_MAX_OUTPUT_TOKENS` from the snapshot, capping the
     /// model's maximum.
     pub max_output_tokens: Option<u64>,
@@ -106,6 +115,8 @@ impl ClaudeSessionSettings {
             model: model.into(),
             traits,
             effort: None,
+            effort_knob: None,
+            display: ThinkingDisplay::Summarized,
             max_output_tokens: None,
             api_window: None,
             program: program.into(),
@@ -133,6 +144,8 @@ impl fmt::Debug for ClaudeSessionSettings {
         f.debug_struct("ClaudeSessionSettings")
             .field("model", &self.model)
             .field("effort", &self.effort)
+            .field("effort_knob", &self.effort_knob)
+            .field("display", &self.display)
             .field("program", &self.program)
             .field("profile", &self.profile)
             .field("setting_sources", &self.setting_sources)
@@ -220,13 +233,15 @@ impl ClaudeSessionProvider {
         request_max_tokens(self.output_limit(), window, input_tokens).max(1)
     }
 
-    /// The step's controls (CT §9): the chat's effort where the model
-    /// takes one, and the request's output limit capped by the model's.
+    /// The step's controls (CT §9), as on the direct path: the chat's
+    /// effort, else `CLAUDE_CODE_EFFORT_LEVEL`'s, else the model's default,
+    /// where the model takes one; the request's output limit capped by the
+    /// model's; and the thinking display.
     pub fn controls(&self, request: &CompletionRequest) -> Controls {
-        let effort = match self
-            .settings
+        let settings = &self.settings;
+        let effort = match settings
             .traits
-            .thinking(self.settings.effort.as_deref(), None)
+            .thinking(settings.effort.as_deref(), settings.effort_knob.as_ref())
         {
             Thinking::Adaptive { effort } => effort,
             Thinking::Off | Thinking::Budget { .. } => None,
@@ -239,6 +254,7 @@ impl ClaudeSessionProvider {
         Controls {
             effort,
             max_output_tokens: u32::try_from(tokens).unwrap_or(u32::MAX),
+            thinking_display: settings.display,
         }
     }
 

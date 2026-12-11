@@ -292,6 +292,7 @@ impl ClaudeSessionHost {
             system_file: &system_file,
             debug_file: &debug_file,
             model: launch.model,
+            thinking_display: launch.controls.thinking_display,
             setting_sources: launch.setting_sources,
             audit: launch.audit,
         });
@@ -984,7 +985,10 @@ pub(crate) fn start_identity(_pid: u32) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::wire::claude_session::step::{STATE_DIR, testing::Layout};
+    use crate::wire::{
+        anthropic::model::ThinkingDisplay,
+        claude_session::step::{STATE_DIR, testing::Layout},
+    };
     use quip_external_config::scrub::REDACTED;
     use std::fs;
 
@@ -1267,6 +1271,7 @@ mod tests {
         let controls = Controls {
             effort: Some("xhigh".into()),
             max_output_tokens: 31_999,
+            thinking_display: ThinkingDisplay::Omitted,
         };
         let profiles = [
             (Profile::UserConfig, SettingSources::None, Audit::Records),

@@ -15,11 +15,14 @@ use quip_external_session::claude::write::{
     AssistantBlock, Entry, Entrypoint, LineIds, RenderedSession, SessionHeader, SingleText,
     StopReason, UserBlock, render,
 };
-use quip_models::wire::claude_session::{
-    Audit, CALIBRATION_API_KEY, ClaudeSessionHost, Controls, KillReason, Launch, LaunchError,
-    Limits, PID_FILE, Profile, StepArgs, StepError, StepProcess, SweepReport, args,
-    control_variables, find_claude, has_leftovers, is_removed,
-    protocol::{self, McpReply, McpServer},
+use quip_models::wire::{
+    anthropic::model::ThinkingDisplay,
+    claude_session::{
+        Audit, CALIBRATION_API_KEY, ClaudeSessionHost, Controls, KillReason, Launch, LaunchError,
+        Limits, PID_FILE, Profile, StepArgs, StepError, StepProcess, SweepReport, args,
+        control_variables, find_claude, has_leftovers, is_removed,
+        protocol::{self, McpReply, McpServer},
+    },
 };
 use serde_json::{Value, json};
 use std::{
@@ -239,6 +242,7 @@ fn controls() -> Controls {
     Controls {
         effort: Some("low".into()),
         max_output_tokens: 4096,
+        ..Controls::default()
     }
 }
 
@@ -535,6 +539,7 @@ async fn a_step_runs_the_designs_command_and_leaves_nothing() {
         system_file: &step.join("system.txt"),
         debug_file: &step.join("debug.log"),
         model: MODEL,
+        thinking_display: ThinkingDisplay::Summarized,
         setting_sources: SettingSources::None,
         audit: Audit::Records,
     });

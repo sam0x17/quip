@@ -8,6 +8,7 @@
 //! `claude` only through the environment it inherits from the chat's
 //! snapshot, never through a file or an argument Quip writes.
 
+use crate::wire::anthropic::model::ThinkingDisplay;
 use quip_external_config::{EnvView, claude::transport::SettingSources};
 use serde_json::{Map, Value, json};
 use std::{
@@ -97,15 +98,19 @@ pub enum Profile {
     },
 }
 
-/// The per-request controls that reach Claude Code through variables (CT
-/// §5.3, §9).
+/// The per-request controls (CT §5.3, §9): the effort and the output limit
+/// reach Claude Code through variables, the thinking display as
+/// `--thinking-display`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Controls {
-    /// The chat's effort, sent as `output_config.effort`. `None` sends no
-    /// effort.
+    /// The effort sent as `output_config.effort`: the chat's, else
+    /// `CLAUDE_CODE_EFFORT_LEVEL`'s, else the model's default, as on the
+    /// direct path. `None` sends no effort.
     pub effort: Option<String>,
     /// EP §5.7's `request_output_tokens`, Claude Code's `max_tokens`.
     pub max_output_tokens: u32,
+    /// `[providers.claude] thinking_display`, as on the direct path.
+    pub thinking_display: ThinkingDisplay,
 }
 
 /// The step's control variables (CT §5.3), in a fixed order. They go both
@@ -262,6 +267,7 @@ pub struct StepArgs<'a> {
     pub debug_file: &'a Path,
     /// The exact wire id, never an alias.
     pub model: &'a str,
+    pub thinking_display: ThinkingDisplay,
     pub setting_sources: SettingSources,
     pub audit: Audit,
 }
@@ -307,7 +313,7 @@ pub fn args(step: &StepArgs<'_>) -> Vec<OsString> {
         "--model".as_ref(),
         step.model.as_ref(),
         "--thinking-display".as_ref(),
-        "summarized".as_ref(),
+        step.thinking_display.as_str().as_ref(),
         "--disable-slash-commands".as_ref(),
     ]);
     if step.audit == Audit::DebugLog {
@@ -350,6 +356,7 @@ pub(crate) const FIXED_ARGUMENTS: &[&str] = &[
     "--model",
     "--thinking-display",
     "summarized",
+    "omitted",
     "--disable-slash-commands",
     "--no-session-persistence",
     "--debug-file",
@@ -385,6 +392,7 @@ mod tests {
             system_file: Path::new("/s/claude-session/run/i/step-1/system.txt"),
             debug_file: Path::new("/s/claude-session/run/i/step-1/debug.log"),
             model: "claude-opus-5-5",
+            thinking_display: ThinkingDisplay::Summarized,
             setting_sources: sources,
             audit,
         }
@@ -436,6 +444,8 @@ mod tests {
         );
     }
 
+    /// User settings, the debug log and the thinking display change only
+    /// their own flags.
     #[test]
     fn user_sources_and_the_debug_log_change_only_their_flags() {
         let records = args(&step_args(Audit::Records, SettingSources::None));
@@ -449,6 +459,20 @@ mod tests {
         let mut expected = records.clone();
         expected[at] = "user".into();
         assert_eq!(user, expected);
+
+        let omitted = args(&StepArgs {
+            thinking_display: ThinkingDisplay::Omitted,
+            ..step_args(Audit::Records, SettingSources::None)
+        });
+        let at = records
+            .iter()
+            .position(|arg| arg == "--thinking-display")
+            .unwrap()
+            + 1;
+        assert_eq!(records[at], "summarized");
+        let mut expected = records.clone();
+        expected[at] = "omitted".into();
+        assert_eq!(omitted, expected);
 
         let debug = args(&step_args(Audit::DebugLog, SettingSources::None));
         assert_eq!(debug[..records.len()], records[..]);
@@ -468,6 +492,7 @@ mod tests {
         let controls = Controls {
             effort: Some("high".into()),
             max_output_tokens: 32_000,
+            ..Controls::default()
         };
         let variables = control_variables(&controls, Path::new("/step/cc-tmp"));
         let rendered: Vec<String> = variables
@@ -552,6 +577,7 @@ mod tests {
             &Controls {
                 effort: Some("low".into()),
                 max_output_tokens: 4096,
+                ..Controls::default()
             },
             Path::new("/state/claude-session/run/i/step-1/cc-tmp"),
         )
