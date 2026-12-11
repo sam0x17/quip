@@ -59,39 +59,47 @@ impl GpuState {
 }
 
 impl NvidiaGpu {
-    /// The GPU the system's `nvidia-smi` reports that `options` select, the
-    /// same options setup's eligibility check used.
-    pub(super) fn select(options: EligibilityOptions) -> Result<Self, LlamaError> {
-        Self::select_from(Arc::new(NvidiaSmi::system()), options)
+    /// The GPU the system's `nvidia-smi` reports that `options` and the
+    /// saved `choice` select, with the options setup's eligibility check
+    /// used.
+    pub(super) fn select(
+        options: EligibilityOptions,
+        choice: &GpuChoice,
+    ) -> Result<Self, LlamaError> {
+        Self::select_from(Arc::new(NvidiaSmi::system()), options, choice)
     }
 
-    /// The one GPU the engine launches on in `inventory` with `options`:
-    /// [`GpuSelection::legacy`](crate::capacity::host::GpuSelection::legacy)
-    /// from [`GpuRequirements::select_all`](crate::capacity::host::GpuRequirements::select_all),
-    /// the one eligibility checks. It reads no best-effort details, which
-    /// the legacy pick ignores. Later readings use the same inventory.
-    ///
-    /// Without the details, the selection's used GPUs can include one the
-    /// check excludes for MIG mode or a Prohibited compute mode, so an
-    /// engine that launches on the first used GPU, rather than the legacy
-    /// pick, must read the details first. When they cannot be read, it
-    /// keeps the legacy pick and the check's notice that says so.
+    /// The one GPU the engine launches on in `inventory` with `options` and
+    /// `choice`: the first used GPU of
+    /// [`GpuRequirements::select_all`](crate::capacity::host::GpuRequirements::select_all),
+    /// which is the GPU eligibility checks, read with the best-effort
+    /// details, so a GPU in MIG mode or a Prohibited compute mode is never
+    /// chosen. When the details cannot be read, the selection ignores them,
+    /// as the check does with its notice that says so; the first used GPU is
+    /// then the legacy pick whenever `choice` includes it. Later readings
+    /// use the same inventory.
     pub(super) fn select_from(
         inventory: Arc<dyn GpuInventory>,
         options: EligibilityOptions,
+        choice: &GpuChoice,
     ) -> Result<Self, LlamaError> {
         let devices = inventory
             .devices()
             .map_err(|_| LlamaError::GpuUnavailable)?;
-        let selection = LLAMA_GPU.select_all(&devices, None, options, &GpuChoice::All);
-        let device = selection
-            .legacy_device()
-            .ok_or(LlamaError::GpuUnavailable)?;
+        let details = inventory.details().ok();
+        let selection = LLAMA_GPU.select_all(&devices, details.as_deref(), options, choice);
+        let Some(first) = selection.launched().first() else {
+            return Err(selection.unusable_choice(choice).map_or(
+                LlamaError::GpuUnavailable,
+                LlamaError::ChosenGpusUnavailable,
+            ));
+        };
+        let device = &first.device;
         Ok(Self {
             uuid: device.uuid.clone(),
             driver: device.driver.clone().ok_or(LlamaError::GpuUnavailable)?,
             total_mib: device.memory_total_mib,
-            qualified: LLAMA_GPU.is_qualified_model(&device.name),
+            qualified: !first.unqualified,
             inventory,
         })
     }
@@ -373,7 +381,12 @@ mod tests {
             ],
             ..FakeGpus::default()
         };
-        let gpu = NvidiaGpu::select_from(Arc::new(gpus), EligibilityOptions::default()).unwrap();
+        let gpu = NvidiaGpu::select_from(
+            Arc::new(gpus),
+            EligibilityOptions::default(),
+            &GpuChoice::All,
+        )
+        .unwrap();
         assert_eq!((gpu.uuid(), gpu.driver()), (SELECTED, "580.95.05"));
         assert!(gpu.qualified());
         let ada = FakeGpus {
@@ -388,13 +401,13 @@ mod tests {
         };
         let ada = Arc::new(ada);
         assert!(matches!(
-            NvidiaGpu::select_from(ada.clone(), EligibilityOptions::default()),
+            NvidiaGpu::select_from(ada.clone(), EligibilityOptions::default(), &GpuChoice::All),
             Err(LlamaError::GpuUnavailable)
         ));
         let allowed = EligibilityOptions {
             allow_unqualified_gpu: true,
         };
-        let gpu = NvidiaGpu::select_from(ada, allowed).unwrap();
+        let gpu = NvidiaGpu::select_from(ada, allowed, &GpuChoice::All).unwrap();
         assert_eq!(gpu.uuid(), OTHER);
         assert!(!gpu.qualified());
         let none = FakeGpus {
@@ -408,7 +421,11 @@ mod tests {
             ..FakeGpus::default()
         };
         assert!(matches!(
-            NvidiaGpu::select_from(Arc::new(none), EligibilityOptions::default()),
+            NvidiaGpu::select_from(
+                Arc::new(none),
+                EligibilityOptions::default(),
+                &GpuChoice::All
+            ),
             Err(LlamaError::GpuUnavailable)
         ));
         let failing = FakeGpus {
@@ -416,7 +433,11 @@ mod tests {
             ..FakeGpus::default()
         };
         assert!(matches!(
-            NvidiaGpu::select_from(Arc::new(failing), EligibilityOptions::default()),
+            NvidiaGpu::select_from(
+                Arc::new(failing),
+                EligibilityOptions::default(),
+                &GpuChoice::All
+            ),
             Err(LlamaError::GpuUnavailable)
         ));
     }
@@ -479,12 +500,13 @@ mod tests {
                     details: Some(Vec::new()),
                     ..FakeGpus::default()
                 };
-                let checked = Eligibility::llama(&host, &inventory(), options)
+                let checked = Eligibility::llama(&host, &inventory(), options, &GpuChoice::All)
                     .gpu
                     .map(|gpu| gpu.device.uuid);
-                let launched = NvidiaGpu::select_from(Arc::new(inventory()), options)
-                    .ok()
-                    .map(|gpu| gpu.uuid);
+                let launched =
+                    NvidiaGpu::select_from(Arc::new(inventory()), options, &GpuChoice::All)
+                        .ok()
+                        .map(|gpu| gpu.uuid);
                 assert_eq!(checked, launched, "{devices:?} {options:?}");
                 assert_eq!(launched.as_deref(), expected, "{devices:?} {options:?}");
             }
@@ -492,17 +514,15 @@ mod tests {
     }
 
     #[test]
-    fn the_engine_launches_on_the_legacy_pick_whatever_the_details_say() {
+    fn the_engine_and_the_check_agree_on_the_first_used_gpu_when_the_legacy_one_runs_mig() {
         use crate::capacity::host::{
             Eligibility, GpuChoice, HostFacts, LinuxFacts, PlatformFacts, gpu::tests::details,
         };
         use inventory::ComputeMode;
         let rtx_4090 = |uuid| device(uuid, "NVIDIA GeForce RTX 4090", "8.9", 24_564, "595.91.07");
         // The legacy pick is in MIG mode, which only the best-effort details
-        // show. The engine reads none and launches on it, as it always has,
-        // so the check refuses the host though the other GPU could be used.
-        // Its selection's first used GPU is the MIG one, not the check's:
-        // the engine must read the details before it launches on that one.
+        // show. The engine reads them, as the check does, so both use the
+        // other GPU, the first used one.
         let inventory = || FakeGpus {
             devices: vec![rtx_4090(OTHER), rtx_4090(SELECTED)],
             details: Some(vec![
@@ -512,8 +532,8 @@ mod tests {
             ..FakeGpus::default()
         };
         let options = EligibilityOptions::default();
-        let gpu = NvidiaGpu::select_from(Arc::new(inventory()), options).unwrap();
-        assert_eq!(gpu.uuid(), SELECTED);
+        let gpu = NvidiaGpu::select_from(Arc::new(inventory()), options, &GpuChoice::All).unwrap();
+        assert_eq!(gpu.uuid(), OTHER);
         let host = HostFacts {
             os: "linux".into(),
             arch: "x86_64".into(),
@@ -522,18 +542,54 @@ mod tests {
                 ..LinuxFacts::default()
             }),
         };
-        let checked = Eligibility::llama(&host, &inventory(), options);
-        assert_eq!(checked.gpu, None);
+        let checked = Eligibility::llama(&host, &inventory(), options, &GpuChoice::All);
+        assert_eq!(checked.gpu.as_ref().unwrap().device.uuid, OTHER);
         let selection = checked.gpus.unwrap();
         assert_eq!(selection.legacy.as_deref(), Some(SELECTED));
         assert_eq!(selection.used[0].device.uuid, OTHER);
-        let devices = inventory().devices;
-        let engine = LLAMA_GPU.select_all(&devices, None, options, &GpuChoice::All);
-        assert_eq!(engine.legacy, selection.legacy);
-        assert_eq!(engine.used[0].device.uuid, SELECTED);
-        let details = inventory().details.unwrap();
-        let read = LLAMA_GPU.select_all(&devices, Some(&details), options, &GpuChoice::All);
-        assert_eq!(read.used, selection.used);
+        assert_eq!(selection.launched()[0].device.uuid, gpu.uuid());
+        // Without the details the engine falls back to today's pick.
+        let unread = || FakeGpus {
+            details: None,
+            ..inventory()
+        };
+        let gpu = NvidiaGpu::select_from(Arc::new(unread()), options, &GpuChoice::All).unwrap();
+        assert_eq!(gpu.uuid(), SELECTED);
+    }
+
+    #[test]
+    fn the_engine_launches_on_a_chosen_gpu_and_refuses_a_choice_it_cannot_use() {
+        use crate::capacity::host::GpuChoice;
+        let rtx_4090 = |uuid| device(uuid, "NVIDIA GeForce RTX 4090", "8.9", 24_564, "595.91.07");
+        let inventory = || {
+            Arc::new(FakeGpus {
+                devices: vec![rtx_4090(OTHER), rtx_4090(SELECTED)],
+                details: Some(Vec::new()),
+                ..FakeGpus::default()
+            })
+        };
+        let options = EligibilityOptions::default();
+        let all = NvidiaGpu::select_from(inventory(), options, &GpuChoice::All).unwrap();
+        assert_eq!(all.uuid(), SELECTED);
+        // A choice without the legacy pick launches on the GPU it names.
+        let other = GpuChoice::listed([OTHER.to_owned()]);
+        let gpu = NvidiaGpu::select_from(inventory(), options, &other).unwrap();
+        assert_eq!(gpu.uuid(), OTHER);
+        // A choice the driver no longer lists is refused by name.
+        let gone = GpuChoice::listed(["GPU-ffffffff-0000-0000-0000-000000000000".to_owned()]);
+        match NvidiaGpu::select_from(inventory(), options, &gone) {
+            Err(LlamaError::ChosenGpusUnavailable(text)) => {
+                assert!(
+                    text.starts_with("none of the GPUs in capacity.gpus"),
+                    "{text}"
+                );
+                assert!(
+                    text.contains("is not listed by the NVIDIA driver"),
+                    "{text}"
+                );
+            }
+            other => panic!("unexpected {:?}", other.map(|gpu| gpu.uuid)),
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -585,7 +641,12 @@ mod tests {
             ],
             ..FakeGpus::default()
         };
-        let gpu = NvidiaGpu::select_from(Arc::new(gpus), EligibilityOptions::default()).unwrap();
+        let gpu = NvidiaGpu::select_from(
+            Arc::new(gpus),
+            EligibilityOptions::default(),
+            &GpuChoice::All,
+        )
+        .unwrap();
         let state = gpu.state(group).unwrap();
         assert_eq!(state.free_mib, 1_104);
         assert_eq!(state.worker_mib(ours), Some(22_944));
@@ -612,8 +673,12 @@ mod tests {
             }],
             ..FakeGpus::default()
         };
-        let gpu =
-            NvidiaGpu::select_from(Arc::new(unreported), EligibilityOptions::default()).unwrap();
+        let gpu = NvidiaGpu::select_from(
+            Arc::new(unreported),
+            EligibilityOptions::default(),
+            &GpuChoice::All,
+        )
+        .unwrap();
         assert_eq!(
             gpu.state(group).unwrap_err(),
             "could not verify NVIDIA GPU admission"

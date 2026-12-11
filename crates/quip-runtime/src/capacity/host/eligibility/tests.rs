@@ -59,6 +59,7 @@ fn every_unmet_linux_requirement_is_listed_with_required_and_found_values() {
             "560.35.03",
         )]),
         EligibilityOptions::default(),
+        &GpuChoice::All,
     );
     eligibility.require_disk(
         "Q3_K_M weights",
@@ -148,6 +149,7 @@ fn each_gpu_shortfall_names_the_field_that_falls_short() {
             &qualification_host(),
             &gpus(vec![device]),
             EligibilityOptions::default(),
+            &GpuChoice::All,
         );
         assert_eq!(eligibility.unmet.len(), 1);
         let line = eligibility.unmet[0].line();
@@ -170,14 +172,30 @@ fn mig_and_a_prohibited_compute_mode_are_unmet_and_an_exclusive_or_display_gpu_i
             &qualification_host(),
             &inventory,
             EligibilityOptions::default(),
+            &GpuChoice::All,
         )
     };
-    // The engine uses the lowest UUID, so a usable second GPU does not help
-    // when the first one is in MIG mode or allows no CUDA context.
+    // The engine reads the details too, so it uses the second GPU when the
+    // first one is in MIG mode.
     let mig = check(inventory(
         details(FIRST, ComputeMode::Default, Some(true), false),
         details(SECOND, ComputeMode::Default, None, false),
     ));
+    assert!(mig.is_eligible());
+    assert_eq!(mig.gpu.unwrap().device.uuid, SECOND);
+    assert_eq!(
+        mig.notices,
+        ["Quip uses one GPU, GPU-00000002…; multi-GPU instances are not supported yet."]
+    );
+    // Alone, such a GPU leaves the requirement it misses unmet.
+    let alone = |details: GpuDetails| {
+        check(FakeGpus {
+            devices: vec![device(FIRST, RTX_4090, "8.9", 24_564, "595.91.07")],
+            details: Some(vec![details]),
+            ..FakeGpus::default()
+        })
+    };
+    let mig = alone(details(FIRST, ComputeMode::Default, Some(true), false));
     assert_eq!(mig.gpu, None);
     assert_eq!(
         mig.unmet[0].line(),
@@ -185,15 +203,24 @@ fn mig_and_a_prohibited_compute_mode_are_unmet_and_an_exclusive_or_display_gpu_i
          newer, MIG disabled); found NVIDIA GeForce RTX 4090 (compute 8.9, 24,564 MiB, driver \
          595.91.07, MIG enabled)"
     );
-    let prohibited = check(inventory(
-        details(FIRST, ComputeMode::Prohibited, Some(true), false),
-        details(SECOND, ComputeMode::Default, None, false),
-    ));
+    let prohibited = alone(details(FIRST, ComputeMode::Prohibited, Some(true), false));
     assert_eq!(
         prohibited.unmet[0].line(),
         "NVIDIA GPU: need an RTX 4090 (compute 8.9, at least 24,000 MiB, driver 570.124.06 or \
          newer, MIG disabled, a compute mode that allows CUDA); found NVIDIA GeForce RTX 4090 \
          (compute 8.9, 24,564 MiB, driver 595.91.07, MIG enabled, compute mode Prohibited)"
+    );
+    // When no GPU can run the model, every GPU is listed.
+    let neither = check(inventory(
+        details(FIRST, ComputeMode::Default, Some(true), false),
+        details(SECOND, ComputeMode::Prohibited, None, false),
+    ));
+    assert_eq!(
+        neither.unmet[0].line(),
+        "NVIDIA GPU: need an RTX 4090 (compute 8.9, at least 24,000 MiB, driver 570.124.06 or \
+         newer, MIG disabled, a compute mode that allows CUDA); found NVIDIA GeForce RTX 4090 \
+         (compute 8.9, 24,564 MiB, driver 595.91.07, MIG enabled); NVIDIA GeForce RTX 4090 \
+         (compute 8.9, 24,564 MiB, driver 595.91.07, compute mode Prohibited)"
     );
     // The second GPU's details do not matter.
     let second = check(inventory(
@@ -223,6 +250,7 @@ fn mig_and_a_prohibited_compute_mode_are_unmet_and_an_exclusive_or_display_gpu_i
         &qualification_host(),
         &inventory,
         EligibilityOptions::default(),
+        &GpuChoice::All,
     )
     .into_result()
     .unwrap();
@@ -250,6 +278,7 @@ fn a_failing_detail_query_leaves_the_device_query_and_eligibility_intact() {
         &qualification_host(),
         &inventory,
         EligibilityOptions::default(),
+        &GpuChoice::All,
     );
     assert!(eligibility.is_eligible());
     let gpu = eligibility.gpu.as_ref().unwrap();
@@ -278,6 +307,7 @@ fn a_failing_detail_query_leaves_the_device_query_and_eligibility_intact() {
         &qualification_host(),
         &inventory,
         EligibilityOptions::default(),
+        &GpuChoice::All,
     );
     assert!(eligibility.is_eligible() && eligibility.notices.is_empty());
 }
@@ -292,6 +322,7 @@ fn an_unreadable_or_empty_gpu_inventory_is_unmet_with_the_reason() {
         &qualification_host(),
         &missing,
         EligibilityOptions::default(),
+        &GpuChoice::All,
     )
     .unmet
     .iter()
@@ -312,6 +343,7 @@ fn an_unreadable_or_empty_gpu_inventory_is_unmet_with_the_reason() {
         &qualification_host(),
         &hanging,
         EligibilityOptions::default(),
+        &GpuChoice::All,
     )
     .unmet[0]
         .line();
@@ -323,6 +355,7 @@ fn an_unreadable_or_empty_gpu_inventory_is_unmet_with_the_reason() {
         &qualification_host(),
         &gpus(vec![]),
         EligibilityOptions::default(),
+        &GpuChoice::All,
     )
     .unmet[0]
         .line();
@@ -342,6 +375,7 @@ fn an_unqualified_gpu_is_refused_by_default_and_marked_when_allowed() {
         &qualification_host(),
         &gpus(vec![ada.clone()]),
         EligibilityOptions::default(),
+        &GpuChoice::All,
     );
     // The refusal names the GPU the option would accept.
     assert_eq!(
@@ -365,6 +399,7 @@ fn an_unqualified_gpu_is_refused_by_default_and_marked_when_allowed() {
         EligibilityOptions {
             allow_unqualified_gpu: true,
         },
+        &GpuChoice::All,
     )
     .into_result()
     .unwrap();
@@ -392,6 +427,7 @@ fn an_unqualified_gpu_is_refused_by_default_and_marked_when_allowed() {
         EligibilityOptions {
             allow_unqualified_gpu: true,
         },
+        &GpuChoice::All,
     );
     assert!(!refused.is_eligible());
     assert!(!refused.unmet[0].line().contains("qualified model"));
@@ -405,6 +441,7 @@ fn an_unqualified_gpu_is_refused_by_default_and_marked_when_allowed() {
         EligibilityOptions {
             allow_unqualified_gpu: true,
         },
+        &GpuChoice::All,
     );
     let gpu = chosen.gpu.as_ref().unwrap();
     assert_eq!((&gpu.device, gpu.unqualified), (&qualified, false));
@@ -424,6 +461,7 @@ fn the_lowest_qualified_uuid_is_selected_as_the_engine_selects_it() {
         &qualification_host(),
         &inventory,
         EligibilityOptions::default(),
+        &GpuChoice::All,
     );
     assert_eq!(eligibility.gpu.unwrap().device.uuid, FIRST);
 }
@@ -435,7 +473,12 @@ fn another_platform_is_named_without_probing_linux_hardware() {
         devices_error: Some(io::ErrorKind::Other),
         ..FakeGpus::default()
     };
-    let eligibility = Eligibility::llama(&mac, &unreachable, EligibilityOptions::default());
+    let eligibility = Eligibility::llama(
+        &mac,
+        &unreachable,
+        EligibilityOptions::default(),
+        &GpuChoice::All,
+    );
     assert_eq!(
         eligibility
             .unmet
@@ -449,11 +492,16 @@ fn another_platform_is_named_without_probing_linux_hardware() {
         arch: "aarch64".into(),
         ..linux_host(32 << 20)
     };
-    let lines: Vec<String> = Eligibility::llama(&arm, &gpus(vec![]), EligibilityOptions::default())
-        .unmet
-        .iter()
-        .map(Requirement::line)
-        .collect();
+    let lines: Vec<String> = Eligibility::llama(
+        &arm,
+        &gpus(vec![]),
+        EligibilityOptions::default(),
+        &GpuChoice::All,
+    )
+    .unmet
+    .iter()
+    .map(Requirement::line)
+    .collect();
     assert_eq!(lines.len(), 3, "{lines:?}");
     assert_eq!(lines[0], "Platform: need x86_64 Linux; found linux aarch64");
     assert_eq!(lines[1], "System RAM: need at least 60 GiB; found 32 GiB");
@@ -878,8 +926,9 @@ fn every_gpu_is_labelled_by_its_index_and_the_start_of_its_uuid() {
 
 #[test]
 fn eligibility_lists_every_gpu_and_keeps_its_one_gpu_check_and_notices() {
-    // Two eligible RTX 4090s: the check covers the legacy pick, as the
-    // engine still launches on it alone, and the notice is today's.
+    // Two eligible RTX 4090s: the check covers the first used GPU, the
+    // legacy pick, as the engine still launches on it alone, and the
+    // notice is today's.
     let inventory = FakeGpus {
         devices: vec![rtx_4090(SECOND), rtx_4090(FIRST)],
         details: Some(vec![indexed(SECOND, 0), indexed(FIRST, 1)]),
@@ -889,6 +938,7 @@ fn eligibility_lists_every_gpu_and_keeps_its_one_gpu_check_and_notices() {
         &qualification_host(),
         &inventory,
         EligibilityOptions::default(),
+        &GpuChoice::All,
     );
     assert!(eligibility.is_eligible());
     assert_eq!(eligibility.gpu.as_ref().unwrap().device.uuid, FIRST);
@@ -901,8 +951,8 @@ fn eligibility_lists_every_gpu_and_keeps_its_one_gpu_check_and_notices() {
     assert_eq!(gpus.legacy.as_deref(), Some(FIRST));
     assert_eq!(gpus.used[1].label(), "GPU 0 (GPU-00000002…)");
 
-    // When the legacy pick is in MIG mode, the host stays ineligible with
-    // today's line, though the other 4090 could be used.
+    // When the legacy pick is in MIG mode, the check and the engine use
+    // the other 4090, the first used GPU.
     let inventory = FakeGpus {
         devices: vec![rtx_4090(FIRST), rtx_4090(SECOND)],
         details: Some(vec![
@@ -915,10 +965,14 @@ fn eligibility_lists_every_gpu_and_keeps_its_one_gpu_check_and_notices() {
         &qualification_host(),
         &inventory,
         EligibilityOptions::default(),
+        &GpuChoice::All,
     );
-    assert_eq!(mig.gpu, None);
-    assert!(mig.unmet[0].line().ends_with("595.91.07, MIG enabled)"));
-    assert!(mig.notices.is_empty());
+    assert!(mig.is_eligible());
+    assert_eq!(mig.gpu.as_ref().unwrap().device.uuid, SECOND);
+    assert_eq!(
+        mig.notices,
+        ["Quip uses one GPU, GPU-00000002…; multi-GPU instances are not supported yet."]
+    );
     let gpus = mig.gpus.as_ref().unwrap();
     assert_eq!(used(gpus), [SECOND]);
     assert_eq!(excluded(gpus), [(FIRST, MIG)]);
@@ -928,6 +982,7 @@ fn eligibility_lists_every_gpu_and_keeps_its_one_gpu_check_and_notices() {
         &qualification_host(),
         &gpus_with_details(vec![rtx_4090(FIRST)]),
         EligibilityOptions::default(),
+        &GpuChoice::All,
     );
     assert!(single.notices.is_empty());
     let gpus = single.gpus.unwrap();
@@ -942,7 +997,8 @@ fn eligibility_lists_every_gpu_and_keeps_its_one_gpu_check_and_notices() {
         Eligibility::llama(
             &qualification_host(),
             &unreadable,
-            EligibilityOptions::default()
+            EligibilityOptions::default(),
+            &GpuChoice::All
         )
         .gpus,
         None
@@ -950,7 +1006,13 @@ fn eligibility_lists_every_gpu_and_keeps_its_one_gpu_check_and_notices() {
     let mac = mac_host("aarch64", 137_438_953_472, "27.2.1", false);
     assert_eq!(Eligibility::omlx(&mac).gpus, None);
     assert_eq!(
-        Eligibility::llama(&mac, &unreadable, EligibilityOptions::default()).gpus,
+        Eligibility::llama(
+            &mac,
+            &unreadable,
+            EligibilityOptions::default(),
+            &GpuChoice::All
+        )
+        .gpus,
         None
     );
     // A failing detail query keeps the selection by the device query.
@@ -959,7 +1021,7 @@ fn eligibility_lists_every_gpu_and_keeps_its_one_gpu_check_and_notices() {
         details: None,
         ..FakeGpus::default()
     };
-    let gpus = Eligibility::llama(&qualification_host(), &failing, ALLOWED)
+    let gpus = Eligibility::llama(&qualification_host(), &failing, ALLOWED, &GpuChoice::All)
         .gpus
         .unwrap();
     assert_eq!(used(&gpus), [FIRST, SECOND]);

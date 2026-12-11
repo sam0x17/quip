@@ -314,9 +314,9 @@ to an apply class:
 |---|---|---|
 | `client` | `auto_update`, `external_editor`, `[appearance]`, `[ui]`, `theme_paths` | In the terminal that saved it; other terminals when they start, and for the theme, `theme_paths` and Show thinking also at `/reload`. Terminals read `[ui]` when they start, and `/settings` applies a change of `[ui]` or `appearance.hide_thinking` at once in the terminal that makes it |
 | `immediate` | `[agents.permissions]`, `lightpanda`, `default_project_trust` | At the daemon's next check: the next tool call and the tool list of the next model request, also in running chats and for a request already waiting for an inference slot, and `default_project_trust` at the next project-trust read. A goal blocked on a permission resumes when it is granted |
-| `next_use` | the rest of `[agents]` (with its own row for `[agents.mail]`), `[mcp]`, `[extensions]`, `prompt_paths`, `pirate_face_fallback`, `[goals]`, `[images]` except `auto_resize`, `[providers]` | The next time the daemon uses it, such as before a tool call, the next mail decision or, for `[images]`, a model request; `pirate_face_fallback` at the start of the next model download; `[goals]` at the next daemon start's goal recovery, with no restart reported as pending; a chat reads `[providers]` again at each model request, so turning a provider off stops a running turn at its next request |
+| `next_use` | the rest of `[agents]` (with its own row for `[agents.mail]`), `[mcp]`, `[extensions]`, `prompt_paths`, `pirate_face_fallback`, `[goals]`, `[images]` except `auto_resize`, `[providers]`, `capacity.gpus` | The next time the daemon uses it, such as before a tool call, the next mail decision or, for `[images]`, a model request; `pirate_face_fallback` at the start of the next model download; `[goals]` at the next daemon start's goal recovery, with no restart reported as pending; a chat reads `[providers]` again at each model request, so turning a provider off stops a running turn at its next request; `capacity.gpus` at the next engine launch: an engine start, `quip engine restart`, or the relaunch after a probe |
 | `next_turn` | `system_prompt`, `[skills]`, `[context]`, `[thinking]` | When the next turn starts; a running turn keeps its prompt, skills, compaction policy and thinking levels |
-| `next_daemon_start` | `[execution]`, `[capacity]`, `[model_storage]`, `lightpanda_executable`, `lightpanda_idle_timeout_seconds` | When the daemon next starts |
+| `next_daemon_start` | `[execution]`, `[capacity]` except `gpus`, `[model_storage]`, `lightpanda_executable`, `lightpanda_idle_timeout_seconds` | When the daemon next starts |
 | `unused` | `images.auto_resize` | Saved; nothing reads it yet |
 
 Each edit prints a receipt with the new `desired_stamp`, an `activation` naming
@@ -894,10 +894,11 @@ run until it ends and prints the context and instances before and after:
 
 Capacity settings live in a `[capacity]` table, written only when a value
 differs from its default; builds before it refuse a file that has the table,
-so remove it before rolling back. `quip daemon rollback` says so after it
-restores the registration, naming the `quip settings set` commands that
-return each key to its default, which removes the table. `quip settings set`
-changes both keys:
+so remove it before rolling back. Builds from before `gpus` refuse that key
+too, so remove it, or set it to `all`, before rolling back to one of them.
+`quip daemon rollback` says so after it restores the registration, naming
+the `quip settings set` commands that return each key to its default, which
+removes the table. `quip settings set` changes every key:
 
 - `auto_probe = "prompt" | "idle" | "off"`, default `"prompt"`. Under
   `prompt` a missing or stale receipt is said in doctor, `quip status`, the
@@ -927,6 +928,21 @@ changes both keys:
   the ceiling entirely on the GPU whatever the setting says, so the preset
   digest that names a receipt's backend build leaves it out, and changing it
   keeps the receipt.
+- `gpus`, managed llama.cpp on Linux: the GPUs the model may use. Left out,
+  or `"all"`, it is every GPU that can run the model, including one added
+  later; otherwise it is a list of 1 to 16 NVIDIA GPU UUIDs in lowercase,
+  such as `["GPU-e97ced9a-8975-3c69-2ee4-b5506c58b591"]`, which need not be
+  installed now. A file with an empty list, an entry that is not such a
+  UUID, a repeated entry or more than 16 entries is refused with a message
+  that names the key and never the value. Each engine launch reads it, so a
+  change applies at the next engine start, `quip engine restart` or a
+  probe's relaunch, without a daemon restart. If the settings file cannot be
+  read at a launch, the engine keeps the choice it read last and logs
+  `capacity.gpus could not be read (…); the engine keeps the previous GPU
+  choice.` This release still runs the model on one GPU: the first chosen
+  GPU that can run it, in CUDA order (qualified models first, then each by
+  ascending UUID), which is the GPU earlier releases chose whenever that GPU
+  is chosen.
 
 The daemon keeps the engine's capacity health in
 `capacity/health-<backend>-<model>.json`, for the receipt the engine runs

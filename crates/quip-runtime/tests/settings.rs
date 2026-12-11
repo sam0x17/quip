@@ -603,7 +603,7 @@ fn the_unqualified_gpu_choice_is_saved_only_when_set() {
 /// another mode.
 #[test]
 fn the_capacity_table_round_trips_and_is_omitted_at_its_defaults() {
-    use quip_runtime::CapacitySettings;
+    use quip_runtime::{CapacitySettings, capacity::host::GpuChoice};
     use quip_types::AutoProbe;
     let defaults = Settings::default().to_toml().unwrap();
     assert!(!defaults.contains("[capacity]"), "{defaults}");
@@ -619,18 +619,21 @@ fn the_capacity_table_round_trips_and_is_omitted_at_its_defaults() {
         CapacitySettings {
             auto_probe: AutoProbe::Idle,
             allow_partial_offload: false,
+            gpus: GpuChoice::All,
         },
         CapacitySettings {
             auto_probe: AutoProbe::Off,
             allow_partial_offload: true,
+            gpus: GpuChoice::All,
         },
         CapacitySettings {
             auto_probe: AutoProbe::Prompt,
             allow_partial_offload: true,
+            gpus: GpuChoice::All,
         },
     ] {
         let encoded = Settings {
-            capacity,
+            capacity: capacity.clone(),
             ..Settings::default()
         }
         .to_toml()
@@ -664,6 +667,73 @@ fn the_capacity_table_round_trips_and_is_omitted_at_its_defaults() {
     assert!(matches!(
         Settings::from_toml(&unknown_key),
         Err(SettingsError::UnknownSetting(name)) if name == "probe_interval"
+    ));
+}
+
+/// `capacity.gpus` is left out at its default, every eligible GPU, so a file
+/// without it stays byte for byte as it was; `"all"` reads as that default
+/// and a list reads as the GPUs it names. A value the key does not take is
+/// refused with a message that names the key and never the value.
+#[test]
+fn the_gpu_choice_is_omitted_for_all_and_refused_by_name_when_malformed() {
+    use quip_runtime::capacity::host::GpuChoice;
+    const FIRST: &str = "GPU-e97ced9a-8975-3c69-2ee4-b5506c58b591";
+    const SECOND: &str = "GPU-f3a81c52-1d2e-4f7a-9c11-2e5d6f708192";
+    let defaults = Settings::default().to_toml().unwrap();
+    let auto = format!("{defaults}\n[capacity]\nauto_probe = \"idle\"\n");
+    let settings = Settings::from_toml(&auto).unwrap();
+    assert_eq!(settings.capacity.gpus, GpuChoice::All);
+    assert!(!settings.to_toml().unwrap().contains("gpus"));
+    let all = format!("{defaults}\n[capacity]\ngpus = \"all\"\n");
+    assert_eq!(Settings::from_toml(&all).unwrap(), Settings::default());
+
+    let listed = format!("{defaults}\n[capacity]\ngpus = [\"{FIRST}\", \"{SECOND}\"]\n");
+    let settings = Settings::from_toml(&listed).unwrap();
+    assert_eq!(
+        settings.capacity.gpus,
+        GpuChoice::Listed(vec![FIRST.into(), SECOND.into()])
+    );
+    let written = settings.to_toml().unwrap();
+    assert!(
+        written.contains(&format!(
+            "[capacity]\ngpus = [\n    \"{FIRST}\",\n    \"{SECOND}\",\n]\n"
+        )),
+        "{written}"
+    );
+    assert_eq!(Settings::from_toml(&written).unwrap(), settings);
+
+    for (value, expected) in [
+        (
+            "\"every\"",
+            "capacity.gpus must be \"all\" or a list of GPU UUIDs",
+        ),
+        ("3", "capacity.gpus must be \"all\" or a list of GPU UUIDs"),
+        (
+            "[]",
+            "capacity.gpus must name at least one GPU, or be \"all\"",
+        ),
+        (
+            "[\"GPU-0b3c\"]",
+            "capacity.gpus entries must be NVIDIA GPU UUIDs such as \
+             GPU-xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx",
+        ),
+        (
+            &format!("[\"{FIRST}\", \"{FIRST}\"]"),
+            "capacity.gpus lists a GPU more than once",
+        ),
+    ] {
+        let document = format!("{defaults}\n[capacity]\ngpus = {value}\n");
+        match Settings::from_toml(&document) {
+            Err(SettingsError::Invalid(message)) => assert_eq!(message, expected, "{value}"),
+            other => panic!("{value}: {other:?}"),
+        }
+    }
+    // A list built in code is checked when it is written.
+    let mut settings = Settings::default();
+    settings.capacity.gpus = GpuChoice::Listed(Vec::new());
+    assert!(matches!(
+        settings.to_toml(),
+        Err(SettingsError::Invalid(message)) if message.contains("at least one GPU")
     ));
 }
 

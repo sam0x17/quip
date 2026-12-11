@@ -128,7 +128,7 @@ impl EnginePlan {
     }
 
     /// The `[capacity]` settings the engine launched with.
-    pub(crate) fn capacity_settings(&self) -> crate::settings::CapacitySettings {
+    pub(crate) fn capacity_settings(&self) -> &crate::settings::CapacitySettings {
         match self {
             Self::Omlx(plan) => plan.capacity_settings(),
             Self::Llama(plan) => plan.capacity_settings(),

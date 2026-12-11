@@ -174,9 +174,10 @@ pub async fn run(paths: RuntimePaths, action: DaemonAction) -> Result<()> {
 
 /// What a rollback should say about saved settings that a build from before
 /// them refuses: a `[capacity]` table, which is written only when a value
-/// differs from its default, with the commands that remove it.
+/// differs from its default, with the commands that remove it. Builds from
+/// before `capacity.gpus` also refuse that key alone.
 fn rollback_notice(settings: &Settings) -> Option<String> {
-    let capacity = settings.capacity;
+    let capacity = &settings.capacity;
     let mut commands = Vec::new();
     if !capacity.auto_probe.is_prompt() {
         commands.push("`quip settings set capacity.auto_probe prompt`");
@@ -184,13 +185,19 @@ fn rollback_notice(settings: &Settings) -> Option<String> {
     if capacity.allow_partial_offload {
         commands.push("`quip settings set capacity.allow_partial_offload false`");
     }
+    let gpus = !capacity.gpus.is_all();
+    if gpus {
+        commands.push("`quip settings set capacity.gpus all`");
+    }
     if commands.is_empty() {
         return None;
     }
     Some(format!(
-        "settings.toml has a [capacity] table, which builds from before the table refuse to \
-         read. If the restored registration runs such a build, its daemon will not start until \
-         the table is gone; running {} removes it.",
+        "settings.toml has a [capacity] table{}, which builds from before the table{} refuse \
+         to read. If the restored registration runs such a build, its daemon will not start \
+         until the table is gone; running {} removes it.",
+        if gpus { " with capacity.gpus" } else { "" },
+        if gpus { " or that key" } else { "" },
         commands.join(" and ")
     ))
 }
@@ -507,6 +514,18 @@ mod tests {
             "running `quip settings set capacity.auto_probe prompt` and `quip settings set \
              capacity.allow_partial_offload false` removes it."
         ));
+        // A GPU choice alone is refused by builds from before that key too.
+        let mut settings = Settings::default();
+        settings.capacity.gpus = quip_runtime::capacity::host::GpuChoice::listed([
+            "GPU-e97ced9a-8975-3c69-2ee4-b5506c58b591",
+        ]);
+        assert_eq!(
+            rollback_notice(&settings).unwrap(),
+            "settings.toml has a [capacity] table with capacity.gpus, which builds from before \
+             the table or that key refuse to read. If the restored registration runs such a \
+             build, its daemon will not start until the table is gone; running `quip settings \
+             set capacity.gpus all` removes it."
+        );
     }
 
     #[test]

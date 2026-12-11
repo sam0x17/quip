@@ -4,7 +4,10 @@ use quip_runtime::{
     AppliedSettings, AppliedState, Client, CredentialMode, ExecutionSettings, RuntimeError,
     RuntimePaths, Settings, SettingsError, SettingsSnapshot, SettingsStamp, SettingsStore,
     applied_state,
-    capacity::{grouped, host::Eligibility},
+    capacity::{
+        grouped,
+        host::{Eligibility, GpuChoice},
+    },
     engine::{
         EngineIntent, INVALID_ENGINE_INTENT,
         omlx::{OmlxError, provision},
@@ -139,14 +142,20 @@ pub(crate) async fn run(
         checks: Vec::new(),
     };
     report.record("version", Status::Ok, build.to_string());
-    // The GPU options of the configured profile, so doctor checks the GPU
-    // the engine would select; settings doctor cannot read check the default.
-    let gpu = SettingsStore::open(&paths.config)
+    // The GPU options and choice of the configured profile, so doctor
+    // checks the GPU the engine would select; settings doctor cannot read
+    // check the defaults.
+    let (gpu, choice) = SettingsStore::open(&paths.config)
         .ok()
         .and_then(|store| store.load().ok())
-        .map(|snapshot| snapshot.settings.execution.gpu_options())
+        .map(|snapshot| {
+            (
+                snapshot.settings.execution.gpu_options(),
+                snapshot.settings.capacity.gpus.clone(),
+            )
+        })
         .unwrap_or_default();
-    let (status, detail) = tokio::task::spawn_blocking(move || host_check(gpu)).await?;
+    let (status, detail) = tokio::task::spawn_blocking(move || host_check(gpu, &choice)).await?;
     report.record("managed_backend_host", status, detail);
     check_tools(&mut report, &executable);
     let (daemon, service) = tokio::join!(
@@ -210,7 +219,10 @@ pub(crate) async fn run(
 
 /// Whether this host meets the managed backend's requirements. On Linux it
 /// runs the bounded `nvidia-smi` queries, so it runs off the async runtime.
-fn host_check(gpu: quip_runtime::capacity::host::EligibilityOptions) -> (Status, String) {
+fn host_check(
+    gpu: quip_runtime::capacity::host::EligibilityOptions,
+    choice: &GpuChoice,
+) -> (Status, String) {
     if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
         match provision::probe_host() {
             Ok(host) => (
@@ -229,7 +241,7 @@ fn host_check(gpu: quip_runtime::capacity::host::EligibilityOptions) -> (Status,
     } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
         (
             Status::Notice,
-            candidate_host_detail(&quip_runtime::engine::candidate_host(gpu)),
+            candidate_host_detail(&quip_runtime::engine::candidate_host(gpu, choice)),
         )
     } else {
         (
@@ -2052,6 +2064,7 @@ mod tests {
                 &linux_host(memory_total_kib),
                 &DisplayGpu,
                 EligibilityOptions::default(),
+                &GpuChoice::All,
             ))
         };
         let notices = "The GPU is in Exclusive_Process compute mode, so Quip's llama.cpp worker \

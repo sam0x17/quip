@@ -19,7 +19,7 @@ pub use probe::{
 };
 
 use crate::capacity::{
-    host::EligibilityOptions,
+    host::{EligibilityOptions, GpuChoice},
     plan::{OverheadEstimate, VramModel},
 };
 use fs2::FileExt;
@@ -82,6 +82,9 @@ pub struct LlamaConfig {
     pub working_directory: PathBuf,
     /// Which GPU the router may load on, from the profile's settings.
     pub gpu: EligibilityOptions,
+    /// The GPUs `[capacity] gpus` lets the router load on, read for this
+    /// launch.
+    pub gpu_choice: GpuChoice,
     /// `[capacity] allow_partial_offload`: llama.cpp fits the model to the
     /// free GPU memory, putting what does not fit on the CPU, and a load
     /// that does so is kept with a notice instead of unloaded.
@@ -151,15 +154,15 @@ enum Launch {
 }
 
 impl GpuDevice {
-    /// The GPU of this host that `options` select, which full offload uses:
-    /// one GPU, the legacy pick of
+    /// The GPU of this host that `options` and `choice` select, which full
+    /// offload uses: one GPU, the first used GPU of
     /// [`GpuRequirements::select_all`](crate::capacity::host::GpuRequirements::select_all),
     /// for production and probe routers alike.
-    async fn select(options: EligibilityOptions) -> Result<Self, LlamaError> {
+    async fn select(options: EligibilityOptions, choice: GpuChoice) -> Result<Self, LlamaError> {
         if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
             return Err(LlamaError::UnsupportedPlatform);
         }
-        let gpu = tokio::task::spawn_blocking(move || gpu::NvidiaGpu::select(options))
+        let gpu = tokio::task::spawn_blocking(move || gpu::NvidiaGpu::select(options, &choice))
             .await
             .map_err(|_| LlamaError::GpuUnavailable)??;
         let gpu = Arc::new(gpu);
@@ -173,11 +176,14 @@ impl GpuDevice {
     }
 }
 
-/// The GPU a probe router loads on with `options`: its UUID, which the
-/// probe's sampler watches, and whether it is a qualified model, which the
-/// receipt's method records.
-pub(crate) async fn probe_gpu(options: EligibilityOptions) -> Result<(String, bool), LlamaError> {
-    let device = GpuDevice::select(options).await?;
+/// The GPU a probe router loads on with `options` and `choice`: its UUID,
+/// which the probe's sampler watches, and whether it is a qualified model,
+/// which the receipt's method records.
+pub(crate) async fn probe_gpu(
+    options: EligibilityOptions,
+    choice: GpuChoice,
+) -> Result<(String, bool), LlamaError> {
+    let device = GpuDevice::select(options, choice).await?;
     Ok((device.uuid, device.qualified))
 }
 
@@ -216,6 +222,11 @@ pub enum LlamaError {
         "no supported RTX 4090 found (compute 8.9, at least 24,000 MiB, driver 570.124.06 or newer)"
     )]
     GpuUnavailable,
+    /// The GPUs `capacity.gpus` lists cannot run the model, while the driver
+    /// lists others: the text of
+    /// [`GpuSelection::unusable_choice`](crate::capacity::host::GpuSelection::unusable_choice).
+    #[error("{0}")]
+    ChosenGpusUnavailable(String),
     #[error("llama.cpp exited while starting")]
     StartupExit,
     #[error("timed out waiting for the managed llama.cpp router to start")]
@@ -326,7 +337,7 @@ impl Router {
 
 impl LlamaEngine {
     pub async fn start(config: LlamaConfig) -> Result<Self, LlamaError> {
-        let device = GpuDevice::select(config.gpu).await?;
+        let device = GpuDevice::select(config.gpu, config.gpu_choice.clone()).await?;
         Self::launch(config, Some(device)).await
     }
 

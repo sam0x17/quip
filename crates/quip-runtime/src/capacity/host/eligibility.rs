@@ -4,6 +4,7 @@
 //! A host that is eligible but busy, such as one whose GPU another job is
 //! using, is not ineligible: admission waits for it instead.
 
+pub use super::choice::GpuChoice;
 use super::{
     HostFacts,
     gpu::{ComputeMode, GpuDetails, GpuDevice, GpuInventory, driver_version},
@@ -249,31 +250,6 @@ pub struct EligibilityOptions {
     pub allow_unqualified_gpu: bool,
 }
 
-/// Which of the eligible GPUs managed llama.cpp may use.
-///
-/// The `[capacity] gpus` setting reads into this type, from `"all"` or a
-/// list of UUIDs. It has no serde or validation yet: the setting adds them
-/// to this type, wherever it then lives, rather than defining a second one.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub enum GpuChoice {
-    /// Every eligible GPU, including one added later.
-    #[default]
-    All,
-    /// Only the GPUs with these UUIDs, which need not be listed now.
-    Listed(Vec<String>),
-}
-
-impl GpuChoice {
-    /// Whether the choice includes the GPU with `uuid`. UUIDs compare
-    /// without regard to case.
-    pub fn includes(&self, uuid: &str) -> bool {
-        match self {
-            Self::All => true,
-            Self::Listed(uuids) => uuids.iter().any(|listed| listed.eq_ignore_ascii_case(uuid)),
-        }
-    }
-}
-
 /// Every GPU the driver lists, sorted by [`GpuRequirements::select_all`]
 /// into the ones managed llama.cpp may use and the others.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -294,6 +270,40 @@ pub struct GpuSelection {
 }
 
 impl GpuSelection {
+    /// The GPUs the engine launches on: the first used GPU, because this
+    /// build runs the model on one GPU. It is the legacy pick whenever that
+    /// GPU is used.
+    pub fn launched(&self) -> &[SelectedGpu] {
+        &self.used[..self.used.len().min(1)]
+    }
+
+    /// Why `choice` leaves managed llama.cpp no GPU while the driver lists
+    /// some, such as `none of the GPUs in capacity.gpus can run managed
+    /// llama.cpp: GPU 0 (GPU-e97ced9a…): MIG enabled; GPU-0b3c56a1… is not
+    /// listed by the NVIDIA driver`. `None` when a GPU is used, when the
+    /// choice is every GPU, or when the driver lists none.
+    pub fn unusable_choice(&self, choice: &GpuChoice) -> Option<String> {
+        if !self.used.is_empty() || self.listed == 0 || choice.is_all() {
+            return None;
+        }
+        let reasons: Vec<String> = self
+            .excluded
+            .iter()
+            .filter(|gpu| choice.includes(&gpu.device.uuid))
+            .map(|gpu| format!("{}: {}", gpu.label(), gpu.reason.text()))
+            .chain(self.missing.iter().map(|uuid| {
+                format!(
+                    "{} is not listed by the NVIDIA driver",
+                    HostFact::short_gpu_uuid(uuid)
+                )
+            }))
+            .collect();
+        Some(format!(
+            "none of the GPUs in capacity.gpus can run managed llama.cpp: {}",
+            reasons.join("; ")
+        ))
+    }
+
     /// The device of [`GpuSelection::legacy`].
     pub fn legacy_device(&self) -> Option<&GpuDevice> {
         let uuid = self.legacy.as_deref()?;
@@ -362,7 +372,8 @@ pub struct Eligibility {
     pub machine: Machine,
     /// Every requirement the host does not meet.
     pub unmet: Vec<Requirement>,
-    /// The GPU managed llama.cpp would use: [`GpuSelection::legacy`]'s.
+    /// The GPU managed llama.cpp would use: the first of
+    /// [`GpuSelection::used`].
     pub gpu: Option<SelectedGpu>,
     /// Every GPU the driver lists, sorted into those managed llama.cpp may
     /// use and the others with their reasons; `None` when the GPUs were
@@ -412,6 +423,9 @@ pub enum Requirement {
         need: GpuRequirements,
         found: GpuFound,
     },
+    /// The GPUs `capacity.gpus` lists cannot run the model, while the
+    /// driver lists others: the text of [`GpuSelection::unusable_choice`].
+    ChosenGpus(String),
     Disk {
         /// What needs the space, such as `Q3_K_M weights`.
         purpose: String,
@@ -573,6 +587,7 @@ impl Requirement {
                     need.describe(&shortfalls)
                 )
             }
+            Self::ChosenGpus(reason) => format!("NVIDIA GPU: {reason}"),
             Self::Disk {
                 purpose,
                 directory,
@@ -655,10 +670,15 @@ impl Eligibility {
 
     /// Managed llama.cpp: x86_64 Linux, 60 GiB of system RAM and an NVIDIA
     /// GPU that meets [`LLAMA_GPU`]. It checks the GPU the engine would use,
-    /// [`GpuSelection::legacy`] from [`GpuRequirements::select_all`] with
-    /// the same `options`, and lists every GPU with its reason in
-    /// [`Eligibility::gpus`].
-    pub fn llama(facts: &HostFacts, gpus: &dyn GpuInventory, options: EligibilityOptions) -> Self {
+    /// the first used GPU of [`GpuRequirements::select_all`] with the same
+    /// `options` and the saved `choice`, and lists every GPU with its
+    /// reason in [`Eligibility::gpus`].
+    pub fn llama(
+        facts: &HostFacts,
+        gpus: &dyn GpuInventory,
+        options: EligibilityOptions,
+        choice: &GpuChoice,
+    ) -> Self {
         let mut eligibility = Self {
             machine: Machine::Other,
             unmet: Vec::new(),
@@ -682,11 +702,16 @@ impl Eligibility {
                 found_bytes: memory,
             });
         }
-        eligibility.check_gpu(gpus, options);
+        eligibility.check_gpu(gpus, options, choice);
         eligibility
     }
 
-    fn check_gpu(&mut self, gpus: &dyn GpuInventory, options: EligibilityOptions) {
+    fn check_gpu(
+        &mut self,
+        gpus: &dyn GpuInventory,
+        options: EligibilityOptions,
+        choice: &GpuChoice,
+    ) {
         let need = LLAMA_GPU;
         let devices = match gpus.devices() {
             Ok(devices) => devices,
@@ -715,39 +740,34 @@ impl Eligibility {
                 None
             }
         };
-        let selection = need.select_all(&devices, details.as_deref(), options, &GpuChoice::All);
-        let engine_uuid = selection.legacy.clone();
+        let selection = need.select_all(&devices, details.as_deref(), options, choice);
+        let unusable = selection.unusable_choice(choice);
+        let selected = selection.used.first().cloned();
         self.gpus = Some(selection);
-        let verdicts: Vec<GpuVerdict> = devices
-            .into_iter()
-            .map(|device| {
-                let details = details
-                    .iter()
-                    .flatten()
-                    .find(|details| details.uuid == device.uuid)
-                    .cloned();
-                need.verdict(device, details)
-            })
-            .collect();
-        let selected = engine_uuid
-            .and_then(|uuid| verdicts.iter().find(|verdict| verdict.device.uuid == uuid));
         let Some(selected) = selected else {
-            self.unmet.push(Requirement::Gpu {
-                need,
-                found: GpuFound::Devices(verdicts),
+            self.unmet.push(match unusable {
+                Some(reason) => Requirement::ChosenGpus(reason),
+                None => Requirement::Gpu {
+                    need,
+                    found: GpuFound::Devices(
+                        devices
+                            .into_iter()
+                            .map(|device| {
+                                let details = details
+                                    .iter()
+                                    .flatten()
+                                    .find(|details| details.uuid == device.uuid)
+                                    .cloned();
+                                need.verdict(device, details)
+                            })
+                            .collect(),
+                    ),
+                },
             });
             return;
         };
-        if !selected.eligible() {
-            // Only the GPU the engine would use matters.
-            self.unmet.push(Requirement::Gpu {
-                need,
-                found: GpuFound::Devices(vec![selected.clone()]),
-            });
-            return;
-        }
         let device = &selected.device;
-        if !selected.qualified_model {
+        if selected.unqualified {
             self.notices.push(format!(
                 "The {} is not a qualified GPU. Quip uses it because unqualified GPUs are \
                  allowed, and marks its measurements as unqualified.",
@@ -770,17 +790,13 @@ impl Eligibility {
                 );
             }
         }
-        if verdicts.len() > 1 {
+        if devices.len() > 1 {
             self.notices.push(format!(
                 "Quip uses one GPU, {}; multi-GPU instances are not supported yet.",
                 crate::capacity::HostFact::display_value("gpu.0.uuid", &device.uuid)
             ));
         }
-        self.gpu = Some(SelectedGpu {
-            device: selected.device.clone(),
-            details: selected.details.clone(),
-            unqualified: !selected.qualified_model,
-        });
+        self.gpu = Some(selected);
     }
 
     /// Add a disk requirement: `purpose` needs `need_bytes` in `directory`,

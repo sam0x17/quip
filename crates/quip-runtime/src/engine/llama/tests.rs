@@ -39,6 +39,7 @@ pub(super) fn fixture(root: &Path) -> LlamaConfig {
         backend: "fixture-backend".into(),
         working_directory: directory(&state.join("generation-1")),
         gpu: Default::default(),
+        gpu_choice: Default::default(),
         allow_partial_offload: false,
         health: None,
     }

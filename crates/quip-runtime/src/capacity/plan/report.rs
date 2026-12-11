@@ -817,7 +817,12 @@ fn llama_plan(context: &PlanContext<'_>, managed: &ManagedLlamaSettings) -> Opti
         report.as_ref(),
         &context.facts.fingerprint_facts(),
     );
-    let eligibility = Eligibility::llama(context.facts, context.gpus, context.options);
+    let eligibility = Eligibility::llama(
+        context.facts,
+        context.gpus,
+        context.options,
+        &context.settings.capacity.gpus,
+    );
     let mut notes = Vec::new();
     let uuid = eligibility.gpu.as_ref().map(|gpu| gpu.device.uuid.clone());
     let free_mib = uuid

@@ -13,13 +13,13 @@ use crate::{
     capacity::{
         AppliedCapacity, CapacityTarget, ContextCapacity,
         health::HealthMonitor,
-        host::{Eligibility, EligibilityOptions, HostFacts, NvidiaSmi, ReadHostFacts},
+        host::{Eligibility, EligibilityOptions, GpuChoice, HostFacts, NvidiaSmi, ReadHostFacts},
         plan::OverheadEstimate,
     },
     execution::BackendModels,
     settings::{
         ExecutionSettings, ManagedLlamaSettings, Settings, SettingsError, SettingsResult,
-        filesystem::Directory,
+        SettingsStore, filesystem::Directory,
     },
 };
 use quip_models::{
@@ -28,11 +28,48 @@ use quip_models::{
 };
 use std::{
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex, PoisonError},
 };
 
 /// The provisioned CUDA environments, under the state directory.
 const ENVIRONMENTS: &str = "llama-environments";
+
+/// Reads `[capacity] gpus` at each launch, so a saved change applies at the
+/// next engine launch without a daemon restart. A settings file that cannot
+/// be read, or holds an invalid value, keeps the last choice read and logs
+/// why; one that is missing keeps it quietly.
+pub(crate) struct GpuChoiceReader {
+    store: Option<SettingsStore>,
+    last: Mutex<GpuChoice>,
+}
+
+impl GpuChoiceReader {
+    /// A reader of the settings in `store`, which starts from `initial`, the
+    /// choice the daemon started with.
+    fn new(store: Option<SettingsStore>, initial: GpuChoice) -> Self {
+        Self {
+            store,
+            last: Mutex::new(initial),
+        }
+    }
+
+    /// The saved choice, or the last one read when the file cannot be read.
+    /// While the file is unchanged this costs a few metadata calls.
+    pub(crate) fn read(&self) -> GpuChoice {
+        let mut last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(store) = &self.store {
+            match store.load_cached() {
+                Ok(snapshot) => *last = snapshot.settings.capacity.gpus.clone(),
+                Err(SettingsError::Missing) => {}
+                Err(error) => eprintln!(
+                    "quip: capacity.gpus could not be read ({error}); the engine keeps the \
+                     previous GPU choice."
+                ),
+            }
+        }
+        last.clone()
+    }
+}
 
 pub struct ManagedLlamaPlan {
     settings: Settings,
@@ -50,6 +87,8 @@ pub struct ManagedLlamaPlan {
     host: ReadHostFacts,
     /// Where production loads report placements that were not full.
     health: Option<Arc<HealthMonitor>>,
+    /// Reads `[capacity] gpus` at each launch.
+    gpu_choice: Arc<GpuChoiceReader>,
     /// Starts production routers in place of [`LlamaEngine::start`], which
     /// needs the GPU.
     #[cfg(test)]
@@ -77,7 +116,7 @@ impl ManagedLlamaPlan {
         let ExecutionSettings::ManagedLlamaCpp(managed) = &settings.execution else {
             return Ok(None);
         };
-        let host = check_candidate_host(managed.gpu_options())
+        let host = check_candidate_host(managed.gpu_options(), &settings.capacity.gpus)
             .map_err(|error| SettingsError::ManagedLlama(error.to_string()))?;
         settings.validate()?;
         if !exec_helper.is_absolute() || !exec_helper.is_file() {
@@ -100,6 +139,10 @@ impl ManagedLlamaPlan {
             host_notices: host.notices,
             host: std::sync::Arc::new(HostFacts::detect),
             health: None,
+            gpu_choice: Arc::new(GpuChoiceReader::new(
+                SettingsStore::open(&paths.config).ok(),
+                settings.capacity.gpus.clone(),
+            )),
             #[cfg(test)]
             launch: None,
         };
@@ -167,8 +210,8 @@ impl ManagedLlamaPlan {
     }
 
     /// The `[capacity]` settings the plan was built with.
-    pub(crate) fn capacity_settings(&self) -> crate::settings::CapacitySettings {
-        self.settings.capacity
+    pub(crate) fn capacity_settings(&self) -> &crate::settings::CapacitySettings {
+        &self.settings.capacity
     }
 
     /// Report production loads that are not entirely on the GPU to
@@ -182,21 +225,23 @@ impl ManagedLlamaPlan {
         self.managed.gpu_options()
     }
 
-    /// The GPU a probe router loads on, chosen with the options the
-    /// production routers use: its UUID and whether it is a qualified model.
+    /// The GPU a probe router loads on, chosen with the options and the
+    /// saved GPU choice the production routers use: its UUID and whether it
+    /// is a qualified model.
     pub(crate) async fn probe_gpu(&self) -> Result<(String, bool), LlamaError> {
         self.probe_gpu_with(llama::probe_gpu).await
     }
 
-    /// [`Self::probe_gpu`], with `select` choosing the GPU for the options.
+    /// [`Self::probe_gpu`], with `select` choosing the GPU for the options
+    /// and the choice.
     async fn probe_gpu_with<Selected>(
         &self,
-        select: impl FnOnce(EligibilityOptions) -> Selected,
+        select: impl FnOnce(EligibilityOptions, GpuChoice) -> Selected,
     ) -> Result<(String, bool), LlamaError>
     where
         Selected: Future<Output = Result<(String, bool), LlamaError>>,
     {
-        select(self.gpu_options()).await
+        select(self.gpu_options(), self.gpu_choice.read()).await
     }
 
     /// The weights and projector files a probe load reads.
@@ -277,6 +322,7 @@ impl ManagedLlamaPlan {
             backend: linux_provision::environment_identity(),
             working_directory: work,
             gpu: self.gpu_options(),
+            gpu_choice: self.gpu_choice.read(),
             allow_partial_offload: self.settings.capacity.allow_partial_offload,
             health: self.health.clone(),
         }
@@ -440,17 +486,20 @@ pub fn runs_managed_llama(state_dir: &Path, pid: u32) -> bool {
 
 /// This host against the RTX 4090 qualification profile: x86_64 Linux,
 /// 60 GiB of system RAM and a qualified GPU, or with `options` any GPU that
-/// meets the requirements, with every unmet requirement and every notice,
-/// such as a GPU that drives a display.
-pub fn candidate_host(options: EligibilityOptions) -> Eligibility {
-    Eligibility::llama(&HostFacts::detect(), &NvidiaSmi::system(), options)
+/// meets the requirements, among those `choice` includes, with every unmet
+/// requirement and every notice, such as a GPU that drives a display.
+pub fn candidate_host(options: EligibilityOptions, choice: &GpuChoice) -> Eligibility {
+    Eligibility::llama(&HostFacts::detect(), &NvidiaSmi::system(), options, choice)
 }
 
 /// Check the RTX 4090 qualification profile before downloads. The eligible
 /// outcome carries the notices for the caller to show; the error lists every
 /// unmet requirement with the required and found values.
-pub fn check_candidate_host(options: EligibilityOptions) -> std::io::Result<Eligibility> {
-    candidate_host(options)
+pub fn check_candidate_host(
+    options: EligibilityOptions,
+    choice: &GpuChoice,
+) -> std::io::Result<Eligibility> {
+    candidate_host(options, choice)
         .into_result()
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::Unsupported, error))
 }
@@ -487,6 +536,7 @@ impl ManagedLlamaPlan {
             host_notices: Vec::new(),
             host: std::sync::Arc::new(HostFacts::detect),
             health: None,
+            gpu_choice: Arc::new(GpuChoiceReader::new(None, GpuChoice::All)),
             launch: None,
         };
         (plan, settings)
@@ -503,6 +553,12 @@ impl ManagedLlamaPlan {
     #[cfg(target_os = "linux")]
     pub(crate) fn with_capacity(mut self, capacity: crate::settings::CapacitySettings) -> Self {
         self.settings.capacity = capacity;
+        self
+    }
+
+    /// The plan reading `[capacity] gpus` with `reader`.
+    pub(crate) fn with_gpu_choice(mut self, reader: GpuChoiceReader) -> Self {
+        self.gpu_choice = Arc::new(reader);
         self
     }
 }
@@ -694,13 +750,74 @@ mod tests {
             );
             assert_eq!(config.gpu.allow_unqualified_gpu, allow_unqualified_gpu);
             let (_, qualified) = plan
-                .probe_gpu_with(|options| async move {
+                .probe_gpu_with(|options, _| async move {
                     Ok(("GPU-1".to_owned(), !options.allow_unqualified_gpu))
                 })
                 .await
                 .unwrap();
             assert_eq!(qualified, !allow_unqualified_gpu);
         }
+    }
+
+    /// Each launch reads `capacity.gpus` from the settings file, so
+    /// production routers and the probe's GPU follow a saved change without
+    /// a daemon restart. A file that cannot be read keeps the choice read
+    /// last.
+    #[tokio::test]
+    async fn each_launch_reads_the_saved_gpu_choice_and_keeps_the_last_one_it_could_read() {
+        const FIRST: &str = "GPU-e97ced9a-8975-3c69-2ee4-b5506c58b591";
+        const SECOND: &str = "GPU-f3a81c52-1d2e-4f7a-9c11-2e5d6f708192";
+        let root = tempfile::tempdir().unwrap();
+        let runtime = private(root.path().join("runtime"));
+        let executable = runtime.join("llama-server");
+        std::fs::write(&executable, []).unwrap();
+        let (plan, settings) = fixture_plan(
+            &private(root.path().join("plan")),
+            ManagedLlamaSettings::default(),
+        );
+        let config_dir = private(root.path().join("config with spaces"));
+        let store = SettingsStore::open(&config_dir).unwrap();
+        store.initialize(settings).unwrap();
+        let plan = plan.with_gpu_choice(GpuChoiceReader::new(Some(store.clone()), GpuChoice::All));
+        let launched = |plan: &ManagedLlamaPlan, name: &str| {
+            plan.launch_config(
+                (&executable, &runtime),
+                &plan.verified_weights().unwrap(),
+                &plan.resolve(&plan.state_dir),
+                private(root.path().join(name)),
+            )
+            .gpu_choice
+        };
+        assert_eq!(launched(&plan, "first"), GpuChoice::All);
+
+        let save = |value: Option<&str>| {
+            let current = store.load().unwrap();
+            store.set(&current.stamp, "capacity.gpus", value).unwrap();
+        };
+        save(Some(&format!("[\"{SECOND}\"]")));
+        let second = GpuChoice::Listed(vec![SECOND.into()]);
+        assert_eq!(launched(&plan, "second"), second);
+        let (probed, _) = plan
+            .probe_gpu_with(|_, choice| async move { Ok((format!("{choice:?}"), true)) })
+            .await
+            .unwrap();
+        assert_eq!(probed, format!("{second:?}"));
+
+        // A hand edit the settings refuse keeps the choice read last.
+        let file = config_dir.join("settings.toml");
+        let text = std::fs::read_to_string(&file).unwrap();
+        std::fs::write(&file, text.replace(SECOND, "GPU-0b3c")).unwrap();
+        assert_eq!(launched(&plan, "invalid"), second);
+        std::fs::write(&file, text.replace(SECOND, FIRST)).unwrap();
+        assert_eq!(
+            launched(&plan, "fixed"),
+            GpuChoice::Listed(vec![FIRST.into()])
+        );
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(
+            launched(&plan, "missing"),
+            GpuChoice::Listed(vec![FIRST.into()])
+        );
     }
 
     /// Save a measurement of `tokens` for `plan`'s profile on this host.

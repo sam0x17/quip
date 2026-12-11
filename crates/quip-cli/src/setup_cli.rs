@@ -21,7 +21,7 @@ use quip_runtime::{
     RuntimeError, RuntimePaths,
     capacity::{
         grouped,
-        host::{Eligibility, EligibilityOptions, GpuInventory, HostFacts, NvidiaSmi},
+        host::{Eligibility, EligibilityOptions, GpuChoice, GpuInventory, HostFacts, NvidiaSmi},
         plan::{OverheadEstimate, ProjectorPlacement, QuantizationInputs, plan_quantization},
     },
     engine::{EngineIntent, read_engine_intent, runs_managed_llama},
@@ -196,12 +196,14 @@ pub(crate) async fn preflight(paths: &RuntimePaths, args: &SetupArgs) -> Result<
             .model_storage
             .destination(&paths.config, model.id)?;
         let (config, state) = (paths.config.clone(), paths.state.clone());
+        let choice = settings.capacity.gpus.clone();
         let plan = tokio::task::spawn_blocking(move || {
             plan_linux_setup(
                 &LinuxSetupHost {
                     facts: &HostFacts::detect(),
                     gpus: &NvidiaSmi::system(),
                     options,
+                    choice: &choice,
                     quip_process: &|pid| runs_managed_llama(&state, pid),
                 },
                 model,
@@ -242,6 +244,9 @@ struct LinuxSetupHost<'a> {
     facts: &'a HostFacts,
     gpus: &'a dyn GpuInventory,
     options: EligibilityOptions,
+    /// `[capacity] gpus` from an existing settings file; a first setup uses
+    /// every GPU.
+    choice: &'a GpuChoice,
     /// Whether a GPU compute process is Quip's own llama.cpp worker, whose
     /// memory a probe frees first, as `quip probe --plan` counts it.
     quip_process: &'a dyn Fn(u32) -> bool,
@@ -274,7 +279,7 @@ fn plan_linux_setup(
     directory: &Path,
     disk: &dyn Fn(&'static QuantTier) -> SendResult<DiskSpace>,
 ) -> SendResult<LinuxSetupPlan> {
-    let mut eligibility = Eligibility::llama(host.facts, host.gpus, host.options);
+    let mut eligibility = Eligibility::llama(host.facts, host.gpus, host.options, host.choice);
     let mut notices = Vec::new();
     let mut lines = Vec::new();
     let ladder = linux_ladder(model);
@@ -1274,6 +1279,7 @@ mod preflight_tests {
                 facts,
                 gpus,
                 options,
+                choice: &GpuChoice::All,
                 quip_process,
             },
             model,

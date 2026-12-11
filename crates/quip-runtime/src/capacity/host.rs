@@ -13,6 +13,7 @@
 //! GPU inventory from `nvidia-smi`. [`Eligibility`] checks the facts and the
 //! GPU inventory against each managed backend's requirements.
 
+pub mod choice;
 mod command;
 pub mod eligibility;
 pub mod gpu;
