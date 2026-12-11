@@ -877,8 +877,7 @@ async fn a_journal_only_daemon_lists_no_mcp_servers_and_says_why() {
     daemon.stop().await;
 }
 
-/// Until the daemon evaluates project trust, it refuses both trust requests,
-/// for a known chat or not, writes nothing and keeps serving the connection.
+/// Checks that `result` is the daemon's refusal with `code` and `text`.
 fn refused_with(result: Result<ServerResult, RuntimeError>, code: ErrorCode, text: &str) {
     assert!(
         matches!(
