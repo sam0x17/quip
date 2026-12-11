@@ -1026,8 +1026,14 @@ mod tests {
         store.initialize(Settings::default()).unwrap();
 
         // A socket left by a daemon that exited refuses connections, so no
-        // daemon is listening and the next one reads the prompt.
-        drop(std::os::unix::net::UnixListener::bind(paths.socket()).unwrap());
+        // daemon is listening and the next one reads the prompt. This one
+        // never listens. A listener closed here would keep accepting while
+        // another test's thread starts a process, which holds a copy of it
+        // until its exec.
+        tokio::net::UnixSocket::new_stream()
+            .unwrap()
+            .bind(paths.socket())
+            .unwrap();
         let mut edit = SettingsSource.open(&paths).unwrap();
         edit.draft.system_prompt = "First prompt.".into();
         assert_eq!(
