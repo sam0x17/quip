@@ -80,7 +80,7 @@ pub(crate) enum SnapshotState {
 
 /// How snapshot `environment` in state directory `state` compares with
 /// `current` by name.
-fn compare(
+pub(crate) fn compare(
     state: &Path,
     environment: Option<EnvironmentId>,
     current: Vec<(OsString, OsString)>,

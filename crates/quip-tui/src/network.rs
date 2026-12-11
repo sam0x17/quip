@@ -20,6 +20,8 @@ mod supersede;
 mod tree;
 
 pub(crate) use directory::{DirectoryChoice, DirectoryQuestion, Refused, asks_at_launch};
+#[cfg(test)]
+pub(crate) use environment::compare;
 pub(crate) use environment::{EnvironmentReport, SnapshotState};
 pub(crate) use picker::PickerRow;
 

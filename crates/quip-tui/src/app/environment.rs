@@ -258,4 +258,83 @@ mod tests {
                 .any(|row| row.trim() == "No chat attached.")
         );
     }
+
+    #[test]
+    fn env_shows_no_name_or_value_of_the_snapshot_or_this_terminal() {
+        use std::{ffi::OsString, os::unix::fs::PermissionsExt};
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let state = directory.path();
+        // Each marker is a fresh ID's 32 hexadecimal digits, in names upper
+        // case.
+        let marker = || SessionId::new().to_string().replace('-', "");
+        let (value, other, tail) = (marker(), marker(), marker());
+        let (name, added) = (marker().to_uppercase(), marker().to_uppercase());
+        let hostile = format!("\"\n }}{tail}");
+        let variables = |pairs: Vec<(String, &str)>| -> Vec<(OsString, OsString)> {
+            pairs
+                .into_iter()
+                .map(|(name, value)| (name.into(), value.into()))
+                .collect()
+        };
+        let store = quip_runtime::EnvironmentStore::open(state).unwrap();
+        let snapshot = store
+            .save(variables(vec![
+                ("QUIP_PRIVACY_MARKER".into(), &value),
+                (format!("QUIP_PRIVACY_NAME_{name}"), &value),
+                ("QUIP_PRIVACY_HOSTILE".into(), &hostile),
+            ]))
+            .unwrap();
+        // This terminal changes one value, drops the marked name and adds
+        // another.
+        let current = variables(vec![
+            ("QUIP_PRIVACY_MARKER".into(), &other),
+            (format!("QUIP_PRIVACY_ADDED_{added}"), &other),
+            ("QUIP_PRIVACY_HOSTILE".into(), &hostile),
+        ]);
+        let markers = [&value, &other, &tail, &name, &added];
+
+        let mut app = attached();
+        let (tx, _rx) = mpsc::channel(4);
+        let session = app.session.clone().unwrap();
+        let show = |app: &mut App, report: SnapshotState| {
+            enter(app, "/env", &tx);
+            app.update(Update::Environment(Box::new(
+                crate::network::EnvironmentReport {
+                    session: session.clone(),
+                    snapshot: report,
+                },
+            )));
+            let mut drawn = drawn_screen(app, 80, 40);
+            drawn.push_str(&drawn_screen(app, 30, 40));
+            drawn
+        };
+        let loaded = crate::network::compare(state, Some(snapshot), current.clone());
+        assert_eq!(
+            loaded,
+            SnapshotState::Loaded {
+                variables: 3,
+                differing: 3,
+            }
+        );
+        let drawn = show(&mut app, loaded);
+        assert!(drawn.contains("Variables: 3"), "{drawn}");
+        assert!(drawn.contains("3 variables differ"), "{drawn}");
+        // A snapshot file that holds markers but cannot be read is named as
+        // such, and none of it is shown either.
+        let path = state.join("environments").join(format!("{snapshot}.json"));
+        std::fs::write(&path, format!("{{\"{name}\": \"{value}")).unwrap();
+        let invalid = crate::network::compare(state, Some(snapshot), current);
+        assert_eq!(
+            invalid,
+            SnapshotState::Unusable(EnvironmentProblem::Invalid)
+        );
+        let drawn = format!("{drawn}{}", show(&mut app, invalid));
+        assert!(drawn.contains("snapshot invalid"), "{drawn}");
+        let compact: String = drawn.split_whitespace().collect();
+        for marker in markers {
+            assert!(!compact.contains(marker.as_str()), "{drawn}");
+        }
+        assert!(!drawn.contains("QUIP_PRIVACY"), "{drawn}");
+    }
 }
