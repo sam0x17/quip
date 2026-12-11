@@ -870,10 +870,10 @@ mod tests {
     }
 
     /// A client without a daemon lists the managed model from the settings
-    /// with the limits the daemon would give it, receipt included.
+    /// with the limits the next launch gives it, receipt included.
     #[test]
     fn the_settings_catalog_matches_the_managed_execution() {
-        use crate::capacity::{CapacityReceipt, CapacityTarget, write_receipt};
+        use crate::execution::GenerationCapacity;
         let state = tempfile::tempdir().unwrap();
         let managed = ManagedOmlxSettings::new("/opt/quip-fixture/bin/python3".into());
         let settings = Settings {
@@ -888,19 +888,25 @@ mod tests {
             exec_helper: std::env::current_exe().unwrap(),
             weights: state.path().into(),
             host_memory_bytes: 128 << 30,
+            host: Arc::new(HostFacts::detect),
         };
         let endpoint = EndpointConfig::new("http://127.0.0.1:9/v1").unwrap();
         for receipt in [None, Some(65_536)] {
             if let Some(tokens) = receipt {
-                let target = CapacityTarget::omlx(&managed).unwrap();
-                let receipt =
-                    CapacityReceipt::new(target.profile, tokens, 1_796_774_400_000, "fixture");
-                write_receipt(state.path(), &receipt).unwrap();
+                let target = plan.capacity_target().unwrap();
+                let receipt = crate::capacity::CapacityReceipt::new(
+                    target.profile,
+                    tokens,
+                    1_796_774_400_000,
+                    "fixture",
+                );
+                crate::capacity::write_receipt(state.path(), &receipt).unwrap();
             }
             let mut execution = plan.execution(endpoint.clone()).unwrap();
-            execution.apply_capacity_receipt(state.path());
+            execution.capacity = plan.resolve(state.path());
+            let generation = GenerationCapacity::new(&execution);
             let listed = settings.chat_model_catalog(state.path()).unwrap();
-            assert_eq!(listed, execution.chat_model_catalog());
+            assert_eq!(listed.models, generation.models.to_vec());
             let [model] = &listed.models[..] else {
                 panic!("one managed model");
             };
@@ -908,7 +914,13 @@ mod tests {
                 (model.id.as_str(), model.provider.as_str()),
                 (quip_models::catalog::DEFAULT_MODEL_ID, "oMLX")
             );
-            assert_eq!(model.context_tokens, receipt.unwrap_or(1_048_576));
+            // Without a measurement the launch uses the conservative
+            // fallback, below the model's 1,048,576 tokens.
+            assert_eq!(model.context_tokens, execution.capacity.limit);
+            match receipt {
+                Some(tokens) => assert_eq!(model.context_tokens, tokens),
+                None => assert!(model.context_tokens < 1_048_576),
+            }
         }
     }
 

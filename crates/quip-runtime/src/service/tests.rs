@@ -367,6 +367,7 @@ async fn a_refused_stop_names_a_turn_waiting_for_the_gpu() {
                 generation: 0,
                 admission_open: true,
                 operation: None,
+                settings: None,
             },
             reason,
         }));

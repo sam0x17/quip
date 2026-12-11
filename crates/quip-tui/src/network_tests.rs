@@ -455,6 +455,8 @@ async fn a_prompt_held_by_a_capacity_probe_says_so_and_retries_the_same_command(
                 reason: None,
                 pause_requested: false,
                 pause_reason: None,
+                final_response: None,
+                model_retry: None,
             };
             let receipt = ServerResult::Command(Box::new(CommandOutcome {
                 command_id: command.id,
@@ -2510,6 +2512,7 @@ async fn capacity_requests_go_to_the_daemon_and_a_started_run_is_followed() {
                     generation: 1,
                     admission_open: true,
                     operation: None,
+                    settings: None,
                 })),
                 Ok(capacity_status(Some(CapacityPhase::Applied))),
                 Err(ProtocolError {
@@ -2622,6 +2625,7 @@ async fn background_capacity_reads_are_throttled_and_repeated_on_a_new_connectio
                 generation: 1,
                 admission_open: true,
                 operation: None,
+                settings: None,
             }))
         };
         let busy = || {
@@ -3808,6 +3812,7 @@ fn launch_chat_models(session_id: SessionId, revision: u64) -> ChatModelState {
         context_choices: vec![4_096],
         context_reason: String::new(),
         context_hint: String::new(),
+        context_conservative: false,
         default_thinking: Some(ReasoningLevel::High),
     }
 }

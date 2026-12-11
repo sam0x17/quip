@@ -127,6 +127,7 @@ fn fake_daemon(paths: &RuntimePaths, wait: &str, cap: Option<u64>) -> thread::Jo
                     generation: 1,
                     admission_open: true,
                     operation: None,
+                    settings: None,
                 }),
                 ClientAction::GetDisplayProfile => ServerResult::DisplayProfile(None),
                 ClientAction::Engine(_) => ServerResult::Engine(EngineStatus {

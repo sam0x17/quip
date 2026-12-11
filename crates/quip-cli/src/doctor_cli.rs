@@ -1101,6 +1101,7 @@ mod tests {
         let error = store.load().unwrap_err();
         let mut report = Report {
             version: "test",
+            commit: "unknown",
             os: "linux",
             architecture: "x86_64",
             checks: Vec::new(),

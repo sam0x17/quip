@@ -347,6 +347,7 @@ mod tests {
             context_choices: vec![65_536],
             context_reason: String::new(),
             context_hint: String::new(),
+            context_conservative: false,
             default_thinking: Some(ReasoningLevel::High),
         }
     }

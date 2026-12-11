@@ -657,7 +657,6 @@ async fn read_request(stream: TcpStream) -> (TcpStream, Value) {
 struct FakeServer {
     address: std::net::SocketAddr,
     endpoint: EndpointConfig,
-    address: std::net::SocketAddr,
     sent: Arc<Notify>,
     sent_count: Arc<AtomicUsize>,
     task: JoinHandle<Vec<Value>>,
@@ -708,7 +707,6 @@ impl FakeServer {
         Self {
             address,
             endpoint,
-            address,
             sent,
             sent_count,
             task,

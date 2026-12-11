@@ -1035,47 +1035,29 @@ mod tests {
         measure(&plan, 180_224);
         assert_eq!(plan.resolve(&plan.state_dir).limit, 180_224);
     }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::capacity::{CapacityReceipt, CapacityTarget, write_receipt};
 
     /// A client without a daemon lists the managed model from the settings
-    /// with the limits the daemon would give it, receipt included.
+    /// with the limits the next launch gives it, receipt included.
     #[test]
     fn the_settings_catalog_matches_the_managed_execution() {
-        let state = tempfile::tempdir().unwrap();
+        use crate::execution::GenerationCapacity;
+        let root = tempfile::tempdir().unwrap();
         let managed = ManagedLlamaSettings {
-            context_tokens: 65_536,
-            output_tokens: 4_096,
+            context_tokens: Some(65_536),
+            output_tokens: Some(4_096),
             ..ManagedLlamaSettings::default()
         };
-        let settings = Settings {
-            execution: ExecutionSettings::ManagedLlamaCpp(managed.clone()),
-            ..Settings::default()
-        };
-        let plan = ManagedLlamaPlan {
-            settings: settings.clone(),
-            managed: managed.clone(),
-            catalog: catalog_entry(&managed.model).unwrap(),
-            config_dir: state.path().into(),
-            state_dir: state.path().into(),
-            exec_helper: std::env::current_exe().unwrap(),
-        };
+        let (plan, settings) = fixture_plan(&private(root.path().join("plan")), managed);
         let endpoint = EndpointConfig::new("http://127.0.0.1:9/v1").unwrap();
         for receipt in [None, Some(24_576)] {
             if let Some(tokens) = receipt {
-                let target = CapacityTarget::llama(&managed).unwrap();
-                let receipt =
-                    CapacityReceipt::new(target.profile, tokens, 1_796_774_400_000, "fixture");
-                write_receipt(state.path(), &receipt).unwrap();
+                measure(&plan, tokens);
             }
             let mut execution = plan.execution(endpoint.clone()).unwrap();
-            execution.apply_capacity_receipt(state.path());
-            let listed = settings.chat_model_catalog(state.path()).unwrap();
-            assert_eq!(listed, execution.chat_model_catalog());
+            execution.capacity = plan.resolve(&plan.state_dir);
+            let generation = GenerationCapacity::new(&execution);
+            let listed = settings.chat_model_catalog(&plan.state_dir).unwrap();
+            assert_eq!(listed.models, generation.models.to_vec());
             let [model] = &listed.models[..] else {
                 panic!("one managed model");
             };

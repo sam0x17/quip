@@ -1527,6 +1527,8 @@ pub(super) fn saved_modal() -> Modal {
         message: "Settings saved.".into(),
         close: true,
         profile: None,
+        saved: None,
+        appearance: None,
     });
     modal.result = Some(PendingSave {
         result,
@@ -1624,6 +1626,7 @@ mod tests {
                 Ok(Applied {
                     message: "Shared settings applied. Measuring the context.".into(),
                     profile: None,
+                    retry: None,
                 })
             })
         }

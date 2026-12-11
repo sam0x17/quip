@@ -1160,7 +1160,7 @@ async fn connect(paths: &RuntimePaths) -> Result<(Client, LifecycleStatus), Stri
 #[cfg(test)]
 mod tests {
     use super::*;
-    use quip_runtime::{AuthReference, ExternalQwenSettings, ManagedOmlxSettings};
+    use quip_runtime::{AuthReference, ExternalQwenSettings, ManagedOmlxSettings, ServeOptions};
     use std::num::NonZeroU32;
 
     #[test]
@@ -2366,13 +2366,13 @@ mod tests {
         let (root, paths) = crate::fake_daemon::paths();
         let store = SettingsStore::open(&paths.config).unwrap();
         let snapshot = store.initialize(settings).unwrap();
-        let session = EditSession {
+        let session = EditSession::new(
             paths,
             store,
-            stamp: Some(snapshot.stamp.clone()),
-            original: snapshot.settings.clone(),
-            max_instances: Some(2),
-        };
+            Some(snapshot.stamp.clone()),
+            snapshot.settings.clone(),
+            Some(2),
+        );
         (root, session, snapshot)
     }
 
@@ -2472,6 +2472,7 @@ mod tests {
                 .probe_saved(Applied {
                     message: "Settings applied.".into(),
                     profile: None,
+                    retry: None,
                 })
                 .await;
             assert_eq!(applied.message, message);
@@ -2505,6 +2506,7 @@ mod tests {
             .probe_saved(Applied {
                 message: "Settings saved. Restart the foreground daemon to apply them.".into(),
                 profile: None,
+                retry: None,
             })
             .await;
         assert_eq!(
@@ -2533,17 +2535,18 @@ mod tests {
             RuntimePaths::new(root.path().join("state"), root.path().join("config")).unwrap();
         let store = SettingsStore::open(&paths.config).unwrap();
         let snapshot = store.initialize(Settings::default()).unwrap();
-        let session = EditSession {
+        let session = EditSession::new(
             paths,
             store,
-            stamp: Some(snapshot.stamp),
-            original: snapshot.settings,
-            max_instances: Some(2),
-        };
+            Some(snapshot.stamp),
+            snapshot.settings,
+            Some(2),
+        );
         let applied = session
             .probe_saved(Applied {
                 message: "Settings saved. Restart the foreground daemon to apply them.".into(),
                 profile: None,
+                retry: None,
             })
             .await;
         assert_eq!(
