@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  A local coding agent written in Rust, with a Pi-inspired terminal interface and daemon-owned sessions.
+  A local coding agent written in Rust, with a terminal interface and daemon-owned sessions.
 </p>
 
 <p align="center">
@@ -34,7 +34,7 @@ Run `quip doctor` to check the installation.
 - **Built-in tools.** File, search and shell tools are built in, and search runs in Rust without `fd` or `ripgrep`. Each chat can have its own Lightpanda browser and the MCP servers you configure, over stdio or Streamable HTTP.
 - **Extensions and skills.** Native Rust extensions add model tools, slash commands and transcript panels. Installed Codex and Claude skills load on demand.
 - **Local inference.** Setup downloads and verifies the model. The daemon loads it on demand and unloads it after an idle timeout.
-- **Portable history.** Export chats as HTML or JSONL, import Pi sessions, and move conversations to and from Claude Code and Codex.
+- **Portable history.** Export chats as HTML or JSONL, import v3 session files from Earendil's coding agent, and move conversations to and from Claude Code and Codex.
 - **Scriptable.** `--print` and `--json` run one turn non-interactively and write plain text or JSONL events.
 
 ## Requirements
@@ -57,7 +57,7 @@ On Apple Silicon with macOS 15 or later, at least 96 GiB of unified memory, and 
 cargo install --locked quip-cli && quip setup
 ```
 
-Setup defaults to the 8-bit abliterated Qwen4 model. The download is about 62 GB. Quip can reuse verified qwen-pi weights at their existing location. The daemon loads the model on demand and unloads it after the configured idle timeout. Run `quip doctor` to check the installation.
+Setup defaults to the 8-bit abliterated Qwen4 model. The download is about 62 GB. Quip can reuse verified weights from the legacy Qwen harness at their existing location. The daemon loads the model on demand and unloads it after the configured idle timeout. Run `quip doctor` to check the installation.
 
 ### Linux
 
@@ -127,13 +127,13 @@ Agents have full access by default. `/permissions` switches all chats between th
 
 Use `/model` to change a chat's model, reasoning effort and context ceiling in one panel. `/effort` opens it on the effort row, and `/effort high` sets the level directly. Each chat uses the largest context the daemon allows unless you choose a smaller ceiling. That limit is the smallest of the model limit, the backend limit and a capacity measurement for this host, when one has been recorded. `quip doctor` reports the limit and why it has that value.
 
-At launch, `--model PATTERN`, `--provider NAME` and `--thinking LEVEL` choose the chat's model and level as Pi's flags do, before the first turn, in a new chat, `resume`, `continue` or `--print`. An unknown model prints Pi's error and exits before the chat opens. `--list-models [SEARCH]` prints Pi's model table, from the saved settings when no daemon is running. [Launch flags](https://github.com/sam0x17/quip/blob/main/docs/development.md#terminal-controls)
+At launch, `--model PATTERN`, `--provider NAME` and `--thinking LEVEL` choose the chat's model and level before the first turn, in a new chat, `resume`, `continue` or `--print`. An unknown model prints an error and exits before the chat opens. `--list-models [SEARCH]` prints a table of the available models, from the saved settings when no daemon is running. [Launch flags](https://github.com/sam0x17/quip/blob/main/docs/development.md#terminal-controls)
 
 Quip compacts context automatically as a chat fills up. In an idle chat, use `/compact` to summarize older messages now. You can tell it what to preserve, for example `/compact keep the failing tests and the attempted fixes`. The original messages and tool results stay in the transcript. A summary keeps text but not images, so automatic compaction never summarizes the message you just sent if it has images. If that message is too large to fit beside a summary, the turn stops and asks you to send fewer images.
 
 ### Export and import
 
-`/export` saves the chat as a self-contained HTML page in the working directory, with every branch, a tree of entries, rendered Markdown, and the system prompt and tools. `/export chat.jsonl` writes a file that keeps every branch and attachment but not the captured environment. `/import chat.jsonl` asks for confirmation, then opens a Quip export or a Pi v3 session as a new chat bound to the current environment. If the recorded directory does not exist here, it offers to use the current one instead. Paths accept `~/` and `file://` as in Pi. Nothing in the file runs, and importing the same file again returns the same chat. From a shell, use `quip session export ID [PATH]`, `quip session import PATH`, or `quip --export FILE` to render a session file without the daemon. [Export and import](https://github.com/sam0x17/quip/blob/main/docs/development.md#export-and-import-chats)
+`/export` saves the chat as a self-contained HTML page in the working directory, with every branch, a tree of entries, rendered Markdown, and the system prompt and tools. `/export chat.jsonl` writes a file that keeps every branch and attachment but not the captured environment. `/import chat.jsonl` asks for confirmation, then opens a Quip export or a v3 session file as a new chat bound to the current environment. If the recorded directory does not exist here, it offers to use the current one instead. Paths accept `~/` and `file://`. Nothing in the file runs, and importing the same file again returns the same chat. From a shell, use `quip session export ID [PATH]`, `quip session import PATH`, or `quip --export FILE` to render a session file without the daemon. [Export and import](https://github.com/sam0x17/quip/blob/main/docs/development.md#export-and-import-chats)
 
 ### Claude Code and Codex
 
@@ -160,7 +160,7 @@ Native extensions add model tools, slash commands, and transcript panels. Add on
 
 ## Status
 
-Quip is pre-release software. Version 0.1.0 reserves the crate names and publishes the current build; 1.0 will follow once the release gates in the [implementation plan](https://github.com/sam0x17/quip/blob/main/docs/implementation-plan.md) pass. Until then, settings, the journal format and the library APIs may change between releases. Additional Pi interface controls are under development. The macOS migration command supports explicit qwen-pi service cutover and rollback. [Implementation progress](https://github.com/sam0x17/quip/blob/main/docs/progress.md) records what has been verified so far.
+Quip is pre-release software. Version 0.1.0 reserves the crate names and publishes the current build; 1.0 will follow once the release gates in the [implementation plan](https://github.com/sam0x17/quip/blob/main/docs/implementation-plan.md) pass. Until then, settings, the journal format and the library APIs may change between releases. More terminal controls are under development. The macOS migration command supports an explicit cutover from the legacy harness's service, and rollback. [Implementation progress](https://github.com/sam0x17/quip/blob/main/docs/progress.md) records what has been verified so far.
 
 Quip uses oMLX on Apple Silicon, llama.cpp for the Linux CUDA candidate, and Lightpanda for browsing. Its pinned oMLX patch fixes a Qwen4 prefill cache leak.
 

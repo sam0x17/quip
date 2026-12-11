@@ -1,7 +1,8 @@
-The Pi compatibility behavior in this directory follows Pi 1.8.0's
-`session-manager.js`, `messages.js`, `utils/transcript.js`, and `utils/text.js`,
-verified against captured synthetic fixtures. Upstream source:
-<https://github.com/earendil-works/pi>.
+The v3 session compatibility behavior in this directory follows
+`session-manager.js`, `messages.js`, `utils/transcript.js`, and `utils/text.js`
+from version 1.8.0 of Earendil Inc.'s MIT-licensed coding agent, verified
+against captured synthetic fixtures. Upstream source:
+<https://github.com/earendil-works>.
 
 Upstream license notice:
 

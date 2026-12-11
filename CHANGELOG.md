@@ -16,10 +16,10 @@ journal format or the library APIs.
   daemon once no turn is active, then reopens the chat on the new version.
   `QUIP_NO_UPDATE_CHECK=1` or **Automatic Quip updates** in `/settings` turns
   it off.
-- Images in tool results show Pi's `[Image: [type] WxH]` line, sized from the
+- Images in tool results show an `[Image: [type] WxH]` line, sized from the
   stored image.
-- `/debug` and Shift+Ctrl+D write Pi's debug log, including the terminal
-  client's state.
+- `/debug` and Shift+Ctrl+D write a debug log of the chat's rows and loaded
+  messages, including the terminal client's state.
 - In fullscreen, dragging the mouse selects transcript text (double-click for a
   word, triple-click for a line) and copies it when the button is released.
   Ctrl+X flashes `Copied!`.
@@ -51,12 +51,12 @@ journal format or the library APIs.
   goal step, and a running turn keeps its own snapshot and directory until it
   ends, extension processes included.
   [Skills and captured environments](https://github.com/sam0x17/quip/blob/main/docs/development.md#skills-and-captured-environments)
-- When a chat's stored directory is gone, the terminal client asks Pi's
-  `Session cwd does not exist` question and offers to continue in another
+- When a chat's stored directory is gone, the terminal client shows
+  `Session cwd does not exist` and offers to continue in another
   directory, fork into it or cancel. Continue runs the chat in a directory
   override and keeps its stored directory, so the next client asks again;
   the override is cleared once the stored directory exists again. Print mode
-  stops with Pi's error, or runs in an override that exists and says so on
+  stops with an error, or runs in an override that exists and says so on
   stderr.
 - `quip env purge` deletes the snapshots that no chat names, and
   `quip env list` lists the snapshots with the chats that name each. Both work
@@ -70,15 +70,15 @@ journal format or the library APIs.
   move finished agents' worktrees. A daemon, print mode, a terminal chat and
   `quip doctor` on a moved directory print the rebind command.
   [Move a state or config directory](https://github.com/sam0x17/quip/blob/main/docs/development.md#move-a-state-or-config-directory)
-- Pi's `SYSTEM.md` and `APPEND_SYSTEM.md` files shape the system prompt. A
-  global `SYSTEM.md` in `~/.quip` or Pi's agent directory replaces Quip's
+- `SYSTEM.md` and `APPEND_SYSTEM.md` files shape the system prompt. A
+  global `SYSTEM.md` in `~/.quip` or the legacy agent directory replaces Quip's
   built-in instructions, a global `APPEND_SYSTEM.md` follows the custom
   prompt, and a project `APPEND_SYSTEM.md` comes first among the project
   instructions. A project `SYSTEM.md` only produces a diagnostic.
-- Pi's preferences apply without a restart. A turn reads `[context]`
+- The preference tables apply without a restart. A turn reads `[context]`
   (automatic compaction, the reserve and the recent tail) and `[thinking]`
   (the default level and a level per model) when it starts.
-  `[images] block_images` sends Pi's `Image reading is disabled.` in place of
+  `[images] block_images` sends `Image reading is disabled.` in place of
   images from the next model request, `[goals] resume_after_restart = false`
   pauses running and waiting goals when the daemon next starts, and terminals
   read `[ui]` when they start. Save receipts and `quip settings show --json`
@@ -97,8 +97,8 @@ journal format or the library APIs.
   [Terminal preferences](https://github.com/sam0x17/quip/blob/main/docs/development.md#terminal-preferences)
 - A chat without a thinking level of its own takes the level saved for its
   model in `[thinking.models]`, else `[thinking].default`, else the backend's
-  `high`, clamped to the model's levels as Pi clamps them, and
-  `[thinking].default` takes any of Pi's seven levels. Ctrl+S in `/thinking`
+  `high`, clamped to the levels the model offers, and
+  `[thinking].default` takes any of seven levels, from `off` to `max`. Ctrl+S in `/thinking`
   opens the default thinking level in `/settings` on the selected level, and
   `/thinking` marks the default level. Each chat's model state reports the default level it would take and
   the context policy at its own ceiling: whether compaction is automatic,
@@ -108,15 +108,18 @@ journal format or the library APIs.
 - `/settings` shows the inference backend, the context policy and its
   budgets, the default thinking level, the thinking level per model, goal
   recovery, MCP servers and extensions.
-- `quip setup --import-qwen-pi` imports Pi's thinking, compaction, terminal
-  and image preferences.
-- A failed model request shows as Pi's failed reply, with a red `Error:`
-  line, and a scheduled retry counts down in the dock as Pi's does.
+- `quip setup --import-legacy` imports the legacy harness's thinking,
+  compaction, terminal and image preferences.
+- A failed model request shows as a failed reply, with a red `Error:`
+  line, and a scheduled retry counts down in the dock.
 - With automatic compaction off, a run that outgrows the model's context
   blocks instead of compacting, and `/compact` still works.
 
 ### Changed
 
+- `quip setup --import-legacy` is the new name of the setup flag that imports
+  the legacy Qwen harness, and `quip migration export-original` the new name
+  of the command that writes an imported session's original JSONL.
 - Verified downloads (models, Lightpanda and backend files) retry DNS
   failures once and connection failures, timeouts, cut transfers and HTTP 5xx
   up to three times, and a transport error names its cause and host. Download
@@ -149,8 +152,8 @@ journal format or the library APIs.
   taking their tools away, and a key this build does not know never widens
   the permissions.
   [Problems in settings.toml](https://github.com/sam0x17/quip/blob/main/docs/development.md#problems-in-settingstoml)
-- Your own `!` and `!!` commands no longer check the agent permissions, as in
-  Pi: you are the one running them.
+- Your own `!` and `!!` commands no longer check the agent permissions: you
+  are the one running them.
 - The transcript is decluttered. A successful tool call is one collapsed row,
   such as `Edited src/x.py (+3 -1)` or `Ran <cmd> (13 lines) · exit 1`, and
   consecutive calls share a row that counts them, such as `Read 3 files, ran
@@ -209,15 +212,15 @@ records what has been verified and which release gates remain open.
 
 ### Added
 
-- The `quip` command, installed by `quip-cli`: a terminal chat that follows
-  Pi 1.8.0's layout, `quip resume` and `quip continue`, ephemeral chats, and
+- The `quip` command, installed by `quip-cli`: a terminal chat,
+  `quip resume` and `quip continue`, ephemeral chats, and
   `--print` and `--json` for scripts.
 - A daemon that owns every session in a SQLite journal. Accepted work
   continues after the client disconnects and survives a restart. `quip daemon`
   installs and controls a launchd or systemd user service.
 - Managed local inference. On Apple Silicon, `quip setup` installs oMLX and the
   8-bit abliterated Qwen4 model with verified, resumable downloads, and can
-  reuse qwen-pi weights. On Linux, `quip setup --linux-candidate` installs the
+  reuse the legacy Qwen harness's weights. On Linux, `quip setup --linux-candidate` installs the
   llama.cpp CUDA candidate for an RTX 4090. Models load on demand and unload
   after an idle timeout. `quip engine` and `quip doctor` report on both.
 - Native `read`, `write`, `edit`, `bash`, `grep`, `find` and `ls` tools, a
@@ -233,10 +236,10 @@ records what has been verified and which release gates remain open.
   Long shell commands move to background jobs when mail needs a reply.
 - Chat history controls: `/tree`, `/fork`, `/clone`, `/rename`, and `/delete`
   with archive and restore.
-- Export to HTML and JSONL, and import of Quip exports and Pi v3 sessions.
+- Export to HTML and JSONL, and import of Quip exports and v3 session files.
 - Import from and export to Claude Code sessions and Codex threads, with
   credential redaction.
-- Migration from qwen-pi: reviewed settings and chat import, and launchd
+- Migration from the legacy Qwen harness: reviewed settings and chat import, and launchd
   service cutover with rollback.
 - A Git install that follows `main` and updates itself with `quip update`.
 
