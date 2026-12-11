@@ -274,7 +274,7 @@ checkboxes set the switches one by one, each saved in `[appearance.collapse]`:
 hide_thinking = true
 
 [appearance.collapse]
-reads = true    # read, grep, find, ls, web_search, web_fetch, load_skill, agent_list, agent_result
+reads = true    # read, grep, find, ls, web_search, web_fetch, load_skill, agent_list, agent_result, agent_mail_read
 shell = true    # bash and shell, including commands that exit with a non-zero status
 changes = true  # edit and write
 other = true    # MCP, extension and any other tool
@@ -2474,10 +2474,13 @@ one row: `⏺ Sent Tester an update: <first line>`, `⏺ Asked Reviewer: …`, `
 Answered Tester: …`, `⏺ Redirected Tester: …`, `⏺ Reported the result to
 main: …`, `⏺ Wait for Tester`, `⏺ Wait for an answer (question 7f3a91c2)`, `⏺
 Paused Tester`, and `⏺ Reopened Tester: <objective>` or `⏺ Resumed Tester`.
-`agent_list` and `agent_result` fold into activity rows with the `reads`
-switch, as `Checked agents` and `Read Tester's result`; a row of several calls
-names the agent of its one result, `checked agents, read Tester's result`, and
-counts several, `read 2 agent results`. A plan from
+`agent_list`, `agent_result` and `agent_mail_read` fold into activity rows
+with the `reads` switch, as `Checked agents`, `Read Tester's result` and `Read
+mail 7f3a91c2`; a row of several calls names the agent of its one result,
+`checked agents, read Tester's result`, and counts several, `read 2 agent
+results`. A mail read names its one message by the eight characters its mail
+row shows and counts more, each message once, `read 2 messages`; its box
+names the messages and shows the text it read. A plan from
 `propose_plan` is one row that names its outcome: `⏺ Plan approved 14:03: 3
 steps · 2 sub-agents on other models (plan 7f3a91c2)`, `⏺ Plan not approved:
 keep planning`, `⏺ Plan declined`, or `⏺ Plan not shown: <reason>`; a result

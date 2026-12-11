@@ -129,7 +129,12 @@ pub(super) fn live(
         let path = &call.preview.detail;
         (changes && !path.is_empty()).then(|| path.clone())
     });
-    if kind.agent_row() || matches!(kind, ToolKind::AgentList | ToolKind::AgentResult) {
+    if kind.agent_row()
+        || matches!(
+            kind,
+            ToolKind::AgentList | ToolKind::AgentResult | ToolKind::MailRead
+        )
+    {
         let (verb, name) = agent::live_words(call);
         let mut row = match name {
             Some(name) => Row::target(&verb, Some(name)),
@@ -154,6 +159,7 @@ pub(super) fn live(
         ToolKind::Write => ("Writing", "Writing a file"),
         ToolKind::AgentList
         | ToolKind::AgentResult
+        | ToolKind::MailRead
         | ToolKind::Spawn
         | ToolKind::Agent
         | ToolKind::Plan
@@ -201,6 +207,8 @@ fn single(call: &CallView<'_>) -> Row {
             "Read {}",
             agent::result_words(call)
         ))]),
+        // Worded as a group of one: `Read mail 7f3a91c2`, `Read 2 messages`.
+        ToolKind::MailRead => Row::new(Vec::new()),
         ToolKind::Shell => {
             let mut row = Row::target("Ran", target);
             row.lines = shell_lines(call);
@@ -243,10 +251,12 @@ fn group_phrase(calls: &[CallView<'_>]) -> Vec<Phrase> {
         Skill,
         AgentList,
         AgentResult,
+        Mail,
         Other,
     }
     let mut order: Vec<(Verb, u64)> = Vec::new();
     let mut paths = HashSet::new();
+    let mut mail = HashSet::new();
     // One result read names whose it was.
     let mut result = None;
     for call in calls {
@@ -264,6 +274,7 @@ fn group_phrase(calls: &[CallView<'_>]) -> Vec<Phrase> {
                 result.get_or_insert(call);
                 Verb::AgentResult
             }
+            ToolKind::MailRead => Verb::Mail,
             ToolKind::Edit
             | ToolKind::Write
             | ToolKind::Spawn
@@ -271,13 +282,25 @@ fn group_phrase(calls: &[CallView<'_>]) -> Vec<Phrase> {
             | ToolKind::Plan
             | ToolKind::Other => Verb::Other,
         };
-        // Repeated reads of one path count once.
-        let counts = !matches!(verb, Verb::Read | Verb::Image)
-            || call.preview.detail.is_empty()
-            || paths.insert(call.preview.detail.as_str());
+        // Repeated reads of one path, or of one message, count once; a
+        // mail read counts the messages it names.
+        let counts = match verb {
+            Verb::Read | Verb::Image => u64::from(
+                call.preview.detail.is_empty() || paths.insert(call.preview.detail.as_str()),
+            ),
+            Verb::Mail => match call.agent() {
+                Some(agent::AgentCall::MailRead(ids)) if !ids.is_empty() => {
+                    let before = mail.len();
+                    mail.extend(ids.iter().copied());
+                    (mail.len() - before) as u64
+                }
+                _ => 1,
+            },
+            _ => 1,
+        };
         match order.iter_mut().find(|(seen, _)| *seen == verb) {
-            Some((_, count)) => *count += u64::from(counts),
-            None => order.push((verb, 1)),
+            Some((_, count)) => *count += counts,
+            None => order.push((verb, counts.max(1))),
         }
     }
     let mut phrase = Vec::new();
@@ -293,6 +316,7 @@ fn group_phrase(calls: &[CallView<'_>]) -> Vec<Phrase> {
             Verb::Skill => ("loaded", "skill", "skills"),
             Verb::AgentList => ("checked agents", "", ""),
             Verb::AgentResult => ("read", "agent result", "agent results"),
+            Verb::Mail => ("read", "message", "messages"),
             Verb::Other => ("called", "tool", "tools"),
         };
         let mut word = word.to_owned();
@@ -310,6 +334,11 @@ fn group_phrase(calls: &[CallView<'_>]) -> Vec<Phrase> {
                 "{word} {}",
                 agent::result_words(call)
             )));
+            continue;
+        }
+        // One message read names it, as its mail row does.
+        if let (Verb::Mail, 1, 1, Some(id)) = (verb, count, mail.len(), mail.iter().next()) {
+            phrase.push(Phrase::text(&format!("{word} mail {}", agent::short(id))));
             continue;
         }
         phrase.push(Phrase::text(&format!("{word} ")));

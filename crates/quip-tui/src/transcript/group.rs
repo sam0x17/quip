@@ -169,6 +169,8 @@ pub(super) enum ToolKind {
     Skill,
     AgentList,
     AgentResult,
+    /// `agent_mail_read`, which reads whole messages by ID.
+    MailRead,
     Shell,
     Edit,
     Write,
@@ -192,6 +194,7 @@ impl ToolKind {
             "load_skill" => Self::Skill,
             "agent_list" => Self::AgentList,
             "agent_result" => Self::AgentResult,
+            "agent_mail_read" => Self::MailRead,
             "bash" | "shell" => Self::Shell,
             "edit" => Self::Edit,
             "write" => Self::Write,
@@ -225,7 +228,8 @@ impl ToolKind {
             | Self::WebFetch
             | Self::Skill
             | Self::AgentList
-            | Self::AgentResult => Some(collapse.reads),
+            | Self::AgentResult
+            | Self::MailRead => Some(collapse.reads),
             Self::Shell => Some(collapse.shell),
             Self::Edit | Self::Write => Some(collapse.changes),
             Self::Other => Some(collapse.other),

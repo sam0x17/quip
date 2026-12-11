@@ -75,8 +75,8 @@ impl Appearance {
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Collapse {
-    /// read, grep, find, ls, web search and fetch, load_skill, agent_list
-    /// and agent_result.
+    /// read, grep, find, ls, web search and fetch, load_skill, agent_list,
+    /// agent_result and agent_mail_read.
     pub reads: bool,
     /// bash and shell, including commands that exit with a non-zero status.
     pub shell: bool,

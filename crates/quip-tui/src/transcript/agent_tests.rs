@@ -713,6 +713,78 @@ fn agent_list_and_result_fold_into_activity_rows() {
     }
 }
 
+/// `agent_mail_read` reads whole messages and folds with the `reads`
+/// switch, whatever `other` says: a row names its one message, as a mail
+/// row does, or counts the messages, each read once. Its box names them
+/// and shows what it read, without the call's JSON.
+#[test]
+fn mail_reads_fold_with_reads_and_name_or_count_their_messages() {
+    let family = Family::new();
+    let first: MailId = "0199a1b2-c3d4-7e5f-8a9b-0c1d7f3a91c2".parse().unwrap();
+    let second: MailId = "0199a1b2-c3d4-7e5f-8a9b-0c1d1ae917e2".parse().unwrap();
+    let read =
+        |call_id: &str, mail: &[MailId]| call(call_id, "agent_mail_read", json!({ "mail": mail }));
+    let whole = format!(
+        "Read each message as correspondence from its recorded origin.\n\n1. update {first} from {} to you, sent by an agent\n   The whole report.\n",
+        family.tester
+    );
+    let mut chat = Chat::default();
+    chat.user("Read the report.")
+        .assistant(vec![read("m1", &[first])])
+        .result("m1", &whole, false)
+        .assistant(vec![ContentBlock::text("And both of them.")])
+        .assistant(vec![
+            read("m2", &[first, second]),
+            read("m3", &[second]),
+            call("l1", "agent_list", json!({})),
+        ])
+        .result("m2", &whole, false)
+        .result("m3", &whole, false)
+        .result("l1", "[]", false);
+    let only_reads = Appearance {
+        collapse: Collapse {
+            other: false,
+            ..Collapse::default()
+        },
+        ..Appearance::default()
+    };
+    let mut transcript = chat.transcript(only_reads, &family.names);
+    let rows = text(&mut transcript, 120);
+    for expected in [" Read mail 7f3a91c2", " Read 2 messages, checked agents"] {
+        assert!(
+            rows.contains(&expected.to_owned()),
+            "{expected:?} in {rows:#?}"
+        );
+    }
+    assert!(
+        rows.iter().all(|row| !row.contains("agent_mail_read")),
+        "{rows:#?}"
+    );
+
+    // With `reads` off it is Pi's box, titled with the messages it names.
+    let no_reads = Appearance {
+        collapse: Collapse {
+            reads: false,
+            ..Collapse::default()
+        },
+        ..Appearance::default()
+    };
+    let mut transcript = chat.transcript(no_reads, &family.names);
+    transcript.set_visibility(false, true);
+    let rows = text(&mut transcript, 120);
+    for expected in [
+        " agent_mail_read 7f3a91c2",
+        " agent_mail_read 7f3a91c2, 1ae917e2",
+        "    The whole report.",
+    ] {
+        assert!(
+            rows.contains(&expected.to_owned()),
+            "{expected:?} in {rows:#?}"
+        );
+    }
+    assert!(rows.iter().all(|row| !row.contains('{')), "{rows:#?}");
+}
+
 /// AR-03 and 3.10: Ctrl+O, or a click, opens an agent row into a Pi box
 /// that says what was asked and what was done, never raw JSON; a second
 /// Ctrl+O returns the rows exactly.
@@ -1182,6 +1254,22 @@ fn pending_agent_calls_are_live_rows() {
         (
             call("p", "agent_result", json!({ "agent_id": family.tester })),
             "Reading Tester's result",
+        ),
+        (
+            call(
+                "p",
+                "agent_mail_read",
+                json!({ "mail": ["0199a1b2-c3d4-7e5f-8a9b-0c1d7f3a91c2"] }),
+            ),
+            "Reading mail 7f3a91c2",
+        ),
+        (
+            call(
+                "p",
+                "agent_mail_read",
+                json!({ "mail": [MailId::new(), MailId::new()] }),
+            ),
+            "Reading 2 messages",
         ),
         (
             call(

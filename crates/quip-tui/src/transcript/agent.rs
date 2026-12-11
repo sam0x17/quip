@@ -51,6 +51,9 @@ const RECEIPT_LIMIT: usize = 64 * 1024;
 const LIST_LIMIT: usize = 32;
 /// The longest objective a listed child keeps.
 const LISTED_OBJECTIVE: usize = 200;
+/// The most messages one `agent_mail_read` call names, as the daemon
+/// accepts them.
+const MAIL_READ_LIMIT: usize = 16;
 /// Line 2 of a spawn and the launch tree name this until the agents panel
 /// gives `↓` a meaning (batch TA2).
 const MANAGE: &str = "/agents to manage";
@@ -81,6 +84,8 @@ pub(super) enum AgentCall {
     },
     List,
     Result(Option<SessionId>),
+    /// `agent_mail_read`: the messages it names.
+    MailRead(Vec<MailId>),
     /// child-models' `propose_plan` (CM6).
     Plan {
         summary: String,
@@ -139,6 +144,17 @@ impl AgentCall {
             },
             "agent_list" => Self::List,
             "agent_result" => Self::Result(id("agent_id")),
+            "agent_mail_read" => Self::MailRead(
+                args.get("mail")
+                    .and_then(Value::as_array)
+                    .map(Vec::as_slice)
+                    .unwrap_or_default()
+                    .iter()
+                    .take(MAIL_READ_LIMIT)
+                    .filter_map(Value::as_str)
+                    .filter_map(|id| id.parse().ok())
+                    .collect(),
+            ),
             "propose_plan" => {
                 let list = |key: &str| {
                     args.get(key)
@@ -197,6 +213,7 @@ impl AgentCall {
             } => text(name) + objective.len() + text(model) + text(workspace) + 16,
             Self::Send { body, .. } => body.len() + 64,
             Self::FollowUp { objective, .. } => objective.len() + 32,
+            Self::MailRead(mail) => 16 * mail.len() + 16,
             Self::Plan {
                 summary,
                 steps,
@@ -1191,6 +1208,11 @@ pub(super) fn live_words(call: &CallView<'_>) -> (String, Option<String>) {
         Some(AgentCall::FollowUp { agent, .. }) => named("Reopening", agent),
         Some(AgentCall::List) => ("Checking agents".into(), None),
         Some(AgentCall::Result(id)) => (format!("Reading {}'s result", name(names, *id)), None),
+        Some(AgentCall::MailRead(mail)) => match mail.as_slice() {
+            [one] => ("Reading mail".into(), Some(short(one))),
+            [] => ("Reading mail".into(), None),
+            many => (format!("Reading {} messages", many.len()), None),
+        },
         Some(AgentCall::Plan { .. }) => ("Proposing a plan".into(), None),
         None => (format!("Calling {}", call.name), None),
     }
@@ -1237,6 +1259,10 @@ pub(super) fn title(call: &CallView<'_>) -> (String, String) {
             steps, children, ..
         }) => (
             plan_facts(steps.len(), plan_agents(children, call.spawner)),
+            String::new(),
+        ),
+        Some(AgentCall::MailRead(mail)) => (
+            mail.iter().map(short).collect::<Vec<_>>().join(", "),
             String::new(),
         ),
         Some(AgentCall::List) | None => (String::new(), String::new()),
@@ -1433,6 +1459,8 @@ pub(super) fn details(call: &CallView<'_>) -> (Vec<String>, Vec<String>) {
                 }
             }
         }
+        // The messages it read are its stored text, below.
+        Some(AgentCall::MailRead(_)) => {}
         Some(AgentCall::Plan {
             summary,
             steps,
