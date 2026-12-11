@@ -1,7 +1,11 @@
 //! Running one credential command.
 
 use super::{CommandKind, CommandSpec, MAX_CREDENTIAL_BYTES, MAX_STDERR_BYTES};
-use crate::{Secret, scrub::Scrubber, spawn::find_program};
+use crate::{
+    Secret,
+    scrub::Scrubber,
+    spawn::{find_program, spawn_retrying_busy},
+};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use rustix::process::{Pid, Signal, kill_process_group};
 use std::{
@@ -170,7 +174,8 @@ pub fn run(spec: &CommandSpec) -> Result<Secret, CommandFailure> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0);
-    let mut child = command.spawn().map_err(|error| {
+    // As for the CLIs, a start that finds the executable busy is tried again.
+    let mut child = spawn_retrying_busy(&mut command).map_err(|error| {
         let kind = match error.kind() {
             io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied => FailureKind::NotFound,
             kind => FailureKind::Start(kind),

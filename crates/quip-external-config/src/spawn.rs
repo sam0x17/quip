@@ -452,7 +452,8 @@ fn scrubbed_stderr(bytes: &[u8], cut: bool, env: &EnvView, scrubber: &Scrubber<'
 const BUSY_ATTEMPTS: u64 = 5;
 
 /// Starts `command`, retrying a busy executable after 10, 20, 30 and 40 ms.
-fn spawn(command: &mut Command) -> io::Result<Child> {
+/// The credential command runner starts its commands this way too.
+pub(crate) fn spawn_retrying_busy(command: &mut Command) -> io::Result<Child> {
     let mut attempt = 1;
     loop {
         match command.spawn() {
@@ -529,7 +530,8 @@ fn run_process(
     max_stdout: usize,
     keep_stderr: usize,
 ) -> Result<Finished, SpawnError> {
-    let mut child = spawn(command).map_err(|error| SpawnError::Start(error.kind()))?;
+    let mut child =
+        spawn_retrying_busy(command).map_err(|error| SpawnError::Start(error.kind()))?;
     let Some(mut stdout) = child.stdout.take() else {
         let _ = child.kill();
         let _ = child.wait();
