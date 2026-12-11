@@ -4683,14 +4683,15 @@ python3 -I .local/verification/quip-cli-flags-pty.py target/debug/quip
 ```
 
 It checks that `--models 'nomatch*'` shows its warning after the header, with a
-blank row before it, in the warning color; that `--model nosuch` writes only
-its error, to stderr, and exits 1 without entering the alternate screen; that
-`--thinking bogus` warns on stderr and the chat still starts; that with
+blank row before it, in the dark theme's warning color; that `--model nosuch`
+writes only its error, to stderr, and exits 1 without entering the alternate
+screen, in red when stderr is the terminal; that `--thinking bogus` warns on
+stderr and the chat still starts; that with
 `--models alpha-coder:high,beta-coder` Ctrl+P keeps the level on the model
 without one and applies `high` on returning to the other, after Shift+Tab
 changed it; that `-c hello` sends `hello` to the chat in the directory; that
-`--tools read` gives the chat `/new` creates a request offering only `read` and
-`load_skill`; that `--fork PREFIX --name copy` run from another directory shows
+`--tools read` saves the chat `/new` creates with `--tools read` and gives it a
+request offering only `read` and `load_skill`; that `--fork PREFIX --name copy` run from another directory shows
 the copied history under the new name and runs the copy there; and that
 `--session ID` on a chat saved with `-nt` shows the warning that it keeps its
 selection, and with `-xt foo` the warning that replaces it. When the reference
