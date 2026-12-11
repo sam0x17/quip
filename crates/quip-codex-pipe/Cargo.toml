@@ -43,6 +43,19 @@ tokio-tungstenite = { version = "=0.30.0", default-features = false, features = 
 # `socket::verify_in`, for tests that lay out a daemon directory of their own.
 test-support = []
 
+# The tests that reach a fake daemon under a stand-in for `/tmp` need
+# `socket::verify_in`. A dependency of the crate on itself would turn the
+# feature on instead, but the package could then not be published before it
+# exists on crates.io.
+[[test]]
+name = "connection"
+path = "tests/connection.rs"
+required-features = ["test-support"]
+
+[[test]]
+name = "socket_trust"
+path = "tests/socket_trust.rs"
+required-features = ["test-support"]
+
 [dev-dependencies]
-quip-codex-pipe = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true

@@ -1,5 +1,9 @@
 # quip-codex-pipe
 
+> Part of [Quip](https://github.com/sam0x17/quip), a local coding agent. To install Quip, run
+> `cargo install --locked quip-cli`. This crate serves Quip's own crates, and
+> its API may change in any 0.x release.
+
 The client the codex-pipe transport uses to reach the user's own Codex
 app-server daemon. Quip never starts, stops or reconfigures the daemon; it
 attaches to the one already running for a `CODEX_HOME`.

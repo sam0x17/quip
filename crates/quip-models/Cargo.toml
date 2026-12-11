@@ -15,7 +15,9 @@ include = [
     "src/**",
     "tests/**",
     # Tests that share quip-external-config's test support need the
-    # workspace; they run in CI, not from the package.
+    # workspace, and the Codex pipe tests load their fake daemon's client
+    # from tests/support, which stays out with it; they run in CI, not from
+    # the package.
     "!tests/anthropic_provider.rs",
     "!tests/claude_session_gate.rs",
     "!tests/claude_session_process.rs",

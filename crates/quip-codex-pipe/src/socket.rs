@@ -76,7 +76,7 @@ pub fn verify(codex_home: &Path) -> Result<TrustedSocket, Error> {
 /// [`verify`] with the shared daemon directory under `temporary_root`
 /// instead of `/tmp`, and for the user `uid`, so that tests never touch the
 /// real `/tmp/codex-daemon-<uid>`. Only the `test-support` feature, which
-/// the crate's own tests turn on, has it.
+/// the crate's connection and socket tests require, has it.
 #[cfg(feature = "test-support")]
 pub fn verify_in(
     codex_home: &Path,

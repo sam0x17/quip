@@ -16,7 +16,7 @@ follows `main` and is not affected by releases.
 ## What is published
 
 Every crate in the workspace shares one version, and a release publishes the
-eleven crates below together, dependencies first. `cargo publish --workspace`
+twelve crates below together, dependencies first. `cargo publish --workspace`
 works out this order itself:
 
 | Order | Crate | Workspace dependencies |
@@ -26,16 +26,17 @@ works out this order itself:
 | 3 | `quip-external-session` | none |
 | 4 | `quip-external-config` | `quip-types`, `quip-secrets` |
 | 5 | `quip-store` | `quip-types` |
-| 6 | `quip-models` | `quip-types`, `quip-external-config`, `quip-secrets` |
-| 7 | `quip-tools` | `quip-types` |
-| 8 | `quip-agent` | `quip-types`, `quip-external-session`, `quip-secrets`, `quip-store`, `quip-models`, `quip-tools`; for tests, `quip-external-config` |
-| 9 | `quip-runtime` | every crate above |
-| 10 | `quip-tui` | `quip-types`, `quip-runtime` |
-| 11 | `quip-cli` | `quip-types`, `quip-runtime`, `quip-tools`, `quip-models`, `quip-tui`; for tests, `quip-external-session` and `quip-store` |
+| 6 | `quip-codex-pipe` | `quip-external-config` |
+| 7 | `quip-models` | `quip-types`, `quip-external-config`, `quip-secrets`, `quip-external-session`, `quip-codex-pipe` |
+| 8 | `quip-tools` | `quip-types` |
+| 9 | `quip-agent` | `quip-types`, `quip-external-session`, `quip-secrets`, `quip-store`, `quip-models`, `quip-tools`; for tests, `quip-external-config` |
+| 10 | `quip-runtime` | every crate above except `quip-codex-pipe`, which it reaches through `quip-models` |
+| 11 | `quip-tui` | `quip-types`, `quip-runtime` |
+| 12 | `quip-cli` | `quip-types`, `quip-runtime`, `quip-tools`, `quip-models`, `quip-tui`; for tests, `quip-external-session` and `quip-store` |
 
 The crates in rows 1 to 3 have no workspace dependencies and can go in any
-order among themselves, as can rows 4, 5 and 7. `quip-models` (row 6) needs
-`quip-external-config`.
+order among themselves, as can rows 4, 5 and 8. `quip-codex-pipe` (row 6)
+needs `quip-external-config`, and `quip-models` (row 7) needs both.
 
 `quip-cli` builds the `quip` command, which is the whole product: the daemon,
 the terminal client and the exec helper are the same binary, and setup
@@ -161,7 +162,7 @@ packages the crate; CI refuses any other dependency on one.
    ```
 
    `cargo info quip-NAME@X.Y.Z` shows whether a crate's version is in the
-   index. Repeat until all eleven crates are published.
+   index. Repeat until all twelve crates are published.
 
 5. **Tag.** Tag the commit that was published and push the tag:
 

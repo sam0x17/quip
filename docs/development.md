@@ -4734,7 +4734,9 @@ before any cut. The crate caps the
 frames compile out of every binary that links it. Its tests
 (`crates/quip-codex-pipe/tests/`) run a fake daemon under a temporary
 stand-in for `/tmp` (through `socket::verify_in`, which only the crate's
-`test-support` feature has) that answers and filters notifications as 0.175
+`test-support` feature has, so its connection and socket tests require that
+feature, which `--all-features` turns on) that answers and filters
+notifications as 0.175
 does and checks Codex's tool-name rules, the socket checks against wrong
 links, owners, modes and targets (the chown cases need root, so they run
 only in a Linux container as root), and a scan of the crate's source for

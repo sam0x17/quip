@@ -3088,7 +3088,6 @@ version = "0.1.0"
 dependencies = [
  "futures-util",
  "log",
- "quip-codex-pipe",
  "quip-external-config",
  "rustix",
  "serde",
