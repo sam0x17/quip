@@ -1215,7 +1215,8 @@ the one discovery found, so a skill reached through a symbolic link takes
 the link's name rather than its target's, as in Pi. Hidden entries and `node_modules` are skipped. `.gitignore`,
 `.ignore` and `.fdignore` files in the root and below it hide what they
 match, without regard to case, with each file's patterns prefixed by its
-directory's path as Pi prefixes them. An ignore file over 64 KiB, or one past
+directory's path as Pi prefixes them. As in Pi, an ignore file that cannot
+be read adds no rules and no warning. An ignore file over 64 KiB, or one past
 4,096 patterns in a root, leaves its directory out with a warning. The
 additional, Codex, Claude and plugin roots find only `SKILL.md` files and
 also skip `target`, `venv` and `__pycache__`. Project roots may use at most a

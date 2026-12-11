@@ -2,7 +2,7 @@
 //! while it collects a skill root (`addIgnoreRules` and
 //! `prefixIgnorePattern` in `dist/core/package-manager.js`).
 
-use super::{SkillError, files};
+use super::files;
 use ignore::{
     Match,
     gitignore::{Gitignore, GitignoreBuilder},
@@ -39,10 +39,11 @@ impl IgnoreRules {
     }
 
     /// Adds the rules in `directory`'s ignore files. An invalid pattern is
-    /// skipped with a warning. `Err` names a file whose rules could not be
-    /// read: one that could not be opened, is over 64 KiB, or would pass the
-    /// walk's 4096 patterns. The caller then leaves the directory out rather
-    /// than collect what its rules may hide.
+    /// skipped with a warning, and a file that cannot be read adds no rules,
+    /// as in Pi. `Err` names a file whose rules could not all be kept: one
+    /// over 64 KiB, or one that would pass the walk's 4096 patterns. The
+    /// caller then leaves the directory out rather than collect what its
+    /// rules may hide.
     pub fn enter(
         &mut self,
         directory: &Path,
@@ -107,20 +108,20 @@ impl IgnoreRules {
 }
 
 /// An ignore file's text, as Node's UTF-8 decoder reads it. `None` when there
-/// is no such file or it is not a regular file, which Pi passes over.
+/// is no such file, it is not a regular file or it cannot be read, all of
+/// which Pi's `addIgnoreRules` passes over without a diagnostic.
 fn read(path: &Path) -> Result<Option<String>, String> {
-    let file = match files::open(path) {
-        Ok(file) => file,
-        Err(SkillError::Io(std::io::ErrorKind::NotFound)) | Err(SkillError::Invalid(_)) => {
-            return Ok(None);
-        }
-        Err(error) => return Err(error.to_string()),
+    let Ok(file) = files::open(path) else {
+        return Ok(None);
     };
     let mut bytes = Vec::new();
-    (&file)
+    if (&file)
         .take(MAX_IGNORE_FILE_BYTES as u64 + 1)
         .read_to_end(&mut bytes)
-        .map_err(|error| SkillError::from(error).to_string())?;
+        .is_err()
+    {
+        return Ok(None);
+    }
     if bytes.len() > MAX_IGNORE_FILE_BYTES {
         return Err("skill ignore file exceeds its byte limit".into());
     }

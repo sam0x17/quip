@@ -465,8 +465,28 @@ fn ignore_files_hide_skills_as_pi_reads_them() {
     assert!(catalog.diagnostics.is_empty(), "{:?}", catalog.diagnostics);
 }
 
+// Pi 1.8.0's `collectSkillEntries` and `loadSkills` find `team-a` with no
+// diagnostic for this tree under Node.
 #[test]
-fn an_unreadable_ignore_file_leaves_its_directory_out_with_a_warning() {
+fn an_ignore_file_that_cannot_be_read_is_passed_over_as_pi_passes_over_it() {
+    use std::os::unix::fs::PermissionsExt;
+    let roots = Roots::new();
+    let root = roots.home.join(".agents/skills");
+    roots.skill(root.join("team/a/SKILL.md"), "team-a");
+    let ignore = root.join("team/.gitignore");
+    write(&ignore, "a/\n");
+    fs::set_permissions(&ignore, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::read(&ignore).is_ok() {
+        // Permissions do not stop this user, such as root, from reading it.
+        return;
+    }
+    let catalog = roots.catalog(&SkillSettings::default());
+    assert_eq!(names(&catalog), ["team-a"]);
+    assert!(catalog.diagnostics.is_empty(), "{:?}", catalog.diagnostics);
+}
+
+#[test]
+fn an_oversized_ignore_file_leaves_its_directory_out_with_a_warning() {
     let roots = Roots::new();
     let root = roots.cwd.join(".agents/skills");
     roots.skill(root.join("open/SKILL.md"), "open");
