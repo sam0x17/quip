@@ -94,7 +94,10 @@ its ancestors. Each ancestor's selection is a ceiling for its descendants, and
 settings exclusions apply to every chat. A child always keeps the agent tools
 that reach its parent, and `load_skill` follows `read` and `bash`. Names match
 as in Pi: an entry is an exact name, or a pattern in which `*` matches any run
-of characters.
+of characters. `ClientAction::GetChatTools` answers with a `ChatToolsState`:
+the chat's own `ToolFlagRecord`, whose revision `SetChatTools` expects, and the
+saved flags of each ancestor, the parent first and `None` for one without a
+selection.
 
 `Session::binding` records the revision, time and source of a chat's
 environment snapshot. After Pi's "Continue in", it also holds a `cwd_override`

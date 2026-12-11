@@ -27,15 +27,30 @@ impl Store {
     /// on a journal below the tool flag step, because whether a chat is a
     /// child and which level is its root depend on its ancestry.
     pub fn tool_flag_chain(&self, id: SessionId) -> Result<Vec<Option<ToolFlags>>> {
-        let mut chain = Vec::new();
-        for level in ancestry(&self.connection, id)? {
-            let flags = match level.record {
-                Some(record) => Some(decode(&record)?.flags),
-                None => None,
-            };
-            chain.push(flags.filter(|flags| !flags.is_default()));
-        }
-        Ok(chain)
+        ancestry(&self.connection, id)?
+            .iter()
+            .map(Level::flags)
+            .collect()
+    }
+
+    /// A chat's own tool flag record and its ancestors' flags, the parent
+    /// first and the root last, read in one query. An archived chat is read
+    /// too; only a change refuses it.
+    pub fn chat_tools(&self, id: SessionId) -> Result<ChatToolsState> {
+        let levels = ancestry(&self.connection, id)?;
+        let (own, ancestors) = levels
+            .split_first()
+            .expect("an ancestry lists the chat itself");
+        Ok(ChatToolsState {
+            session_id: id,
+            record: own
+                .record
+                .as_deref()
+                .map(decode)
+                .transpose()?
+                .unwrap_or_default(),
+            ancestors: ancestors.iter().map(Level::flags).collect::<Result<_>>()?,
+        })
     }
 }
 
@@ -137,6 +152,17 @@ pub(super) fn check_nesting(c: &Connection, parent: SessionId) -> Result<()> {
 struct Level {
     parent: Option<String>,
     record: Option<String>,
+}
+
+impl Level {
+    /// The level's saved flags, or `None` when they are default.
+    fn flags(&self) -> Result<Option<ToolFlags>> {
+        let flags = match &self.record {
+            Some(record) => Some(decode(record)?.flags),
+            None => None,
+        };
+        Ok(flags.filter(|flags| !flags.is_default()))
+    }
 }
 
 /// The chat and its ancestors, the chat first, each with its saved record.

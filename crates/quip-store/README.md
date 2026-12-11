@@ -191,7 +191,9 @@ chat first, in one recursive query of at most 17 levels; a level without
 saved flags is `None`, and every level is listed even on a journal that never
 saved any. Agent trees stop at that depth, and creating any other chat that
 would sit more than 17 levels deep, root included, is refused, so the bound
-holds.
+holds. `chat_tools` reads, in the same query, a chat's own record with its
+revision and the flags of each ancestor, the parent first; it reads a deleted
+chat too, which only a change refuses.
 
 The first non-default flags take the tool flag schema step, 18, after a
 backup, with any earlier step the journal lacks, so older builds refuse the

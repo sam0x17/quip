@@ -1053,3 +1053,135 @@ async fn a_chats_tool_flags_are_saved_through_the_journal() {
     drop((client, other));
     daemon.stop().await;
 }
+
+async fn chat_tools(client: &mut Client, session_id: SessionId) -> ChatToolsState {
+    match ask(client, ClientAction::GetChatTools { session_id }).await {
+        ServerResult::ChatTools(state) => {
+            assert_eq!(state.session_id, session_id);
+            state
+        }
+        other => panic!("expected a chat's tool state, got {other:?}"),
+    }
+}
+
+async fn refusal(client: &mut Client, action: ClientAction) -> ProtocolError {
+    match bounded(client.request(action)).await {
+        Err(RuntimeError::Remote(error)) => error,
+        other => panic!("expected a protocol error, got {other:?}"),
+    }
+}
+
+/// A journal-only daemon reads a chat's saved selection with the revision a
+/// change expects and the selections of the ancestors that cap it, from the
+/// journal the connection is bound to. A deleted chat is read but not
+/// changed.
+#[tokio::test]
+async fn a_chats_tool_selection_is_read_from_the_journal_it_lives_in() {
+    let fixture = Fixture::new();
+    let (daemon, mut client) = fixture.start().await;
+    let mut create = fixture.create(None);
+    if let Command::CreateSession { tools, .. } = &mut create.command {
+        *tools = Some(tool_flags(&["read", "bash"]));
+    }
+    let root = session(&execute(&mut client, &create).await);
+    let mut create = fixture.create(None);
+    if let Command::CreateSession { parent_id, .. } = &mut create.command {
+        *parent_id = Some(root.id);
+    }
+    let child = session(&execute(&mut client, &create).await);
+
+    assert_eq!(
+        chat_tools(&mut client, child.id).await,
+        ChatToolsState {
+            session_id: child.id,
+            record: ToolFlagRecord::default(),
+            ancestors: vec![Some(tool_flags(&["read", "bash"]))],
+        }
+    );
+    let excluded = ToolFlags {
+        exclude: vec!["bash".into()],
+        ..ToolFlags::default()
+    };
+    let saved =
+        tools_record(&execute(&mut client, &set_tools(child.id, 0, excluded.clone())).await);
+    let state = chat_tools(&mut client, child.id).await;
+    assert_eq!(state.record, saved);
+    assert_eq!(state.record.flags, excluded);
+    assert_eq!(state.record.revision, 1);
+    assert_eq!(
+        chat_tools(&mut client, root.id).await,
+        ChatToolsState {
+            session_id: root.id,
+            record: ToolFlagRecord {
+                revision: 0,
+                flags: tool_flags(&["read", "bash"]),
+            },
+            ancestors: Vec::new(),
+        }
+    );
+    let error = refusal(
+        &mut client,
+        ClientAction::GetChatTools {
+            session_id: SessionId::new(),
+        },
+    )
+    .await;
+    assert_eq!(error.code, ErrorCode::NotFound);
+
+    // A temporary chat's selection is in its memory journal, which only the
+    // connection bound to it reads.
+    let mut temporary_create = fixture.create(None);
+    if let Command::CreateSession { tools, .. } = &mut temporary_create.command {
+        *tools = Some(ToolFlags {
+            no_tools: Some(NoTools::All),
+            ..ToolFlags::default()
+        });
+    }
+    let mut bound = bounded(Client::connect(&fixture.paths)).await.unwrap();
+    let temporary = match ask(
+        &mut bound,
+        ClientAction::OpenEphemeral {
+            request: Box::new(temporary_create),
+            environment: InlineEnvironment(String::new()),
+        },
+    )
+    .await
+    {
+        ServerResult::Command(outcome) => session(&outcome),
+        other => panic!("expected a temporary chat, got {other:?}"),
+    };
+    let state = chat_tools(&mut bound, temporary.id).await;
+    assert_eq!(state.record.flags.no_tools, Some(NoTools::All));
+    assert_eq!(state.record.revision, 0);
+    assert!(state.ancestors.is_empty());
+    let cleared = tools_record(
+        &execute(
+            &mut bound,
+            &set_tools(temporary.id, 0, ToolFlags::default()),
+        )
+        .await,
+    );
+    assert_eq!(chat_tools(&mut bound, temporary.id).await.record, cleared);
+    for (connection, other) in [(&mut client, temporary.id), (&mut bound, root.id)] {
+        let error = refusal(connection, ClientAction::GetChatTools { session_id: other }).await;
+        assert_eq!(error.code, ErrorCode::NotFound, "{error:?}");
+    }
+
+    let archive = CommandRequest::new(Command::ArchiveSession {
+        session_id: root.id,
+        expected_revision: root.metadata_revision,
+    });
+    assert!(session(&execute(&mut client, &archive).await).archived);
+    let state = chat_tools(&mut client, child.id).await;
+    assert_eq!(state.record, saved);
+    let error = refusal(
+        &mut client,
+        ClientAction::Execute(Box::new(set_tools(child.id, 1, ToolFlags::default()))),
+    )
+    .await;
+    assert_eq!(error.code, ErrorCode::InvalidRequest);
+    assert_eq!(error.message, "invalid operation: chat is archived");
+    assert_eq!(chat_tools(&mut client, child.id).await.record, saved);
+    drop((client, bound));
+    daemon.stop().await;
+}

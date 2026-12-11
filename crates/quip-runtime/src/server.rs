@@ -1435,6 +1435,9 @@ fn dispatch(
         ClientAction::GetSession { session_id } => {
             ServerResult::Session(store.get_session(session_id)?)
         }
+        ClientAction::GetChatTools { session_id } => {
+            ServerResult::ChatTools(store.chat_tools(session_id)?)
+        }
         ClientAction::GetBranch { branch_id } => ServerResult::Branch(store.get_branch(branch_id)?),
         ClientAction::ReadBranch {
             branch_id,

@@ -679,6 +679,14 @@ pub enum ClientAction {
     /// They belong to the persistent store, so a connection bound to an
     /// ephemeral chat reaches them too.
     Environments(EnvironmentAction),
+    // cli-flags
+    /// A chat's saved tool selection and its ancestors', as the daemon
+    /// reads them at the chat's next check. A journal read: a daemon without
+    /// a model answers it, and a connection bound to an ephemeral chat reads
+    /// that chat's journal. Change the selection with `SetChatTools`.
+    GetChatTools {
+        session_id: SessionId,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -786,6 +794,8 @@ pub enum ServerResult {
     // env-robustness
     EnvironmentPurge(PurgeReport),
     EnvironmentList(EnvironmentPage),
+    // cli-flags
+    ChatTools(ChatToolsState),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
@@ -942,3 +952,18 @@ pub enum EnvironmentProblem {
 // env-robustness
 mod environments;
 pub use environments::*;
+
+// cli-flags: `ClientAction::GetChatTools`.
+
+/// A chat's saved tool selection, with what caps it from above.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatToolsState {
+    pub session_id: SessionId,
+    /// The chat's own selection and its revision, which `SetChatTools`
+    /// expects. A chat that never saved one has default flags at revision 0.
+    pub record: ToolFlagRecord,
+    /// Each ancestor's saved flags, the parent first and the root last, or
+    /// `None` for an ancestor without a selection. Empty for a root chat.
+    /// Every one of them caps the chat, as do the `[tools]` settings.
+    pub ancestors: Vec<Option<ToolFlags>>,
+}

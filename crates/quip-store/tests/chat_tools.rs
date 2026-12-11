@@ -462,6 +462,85 @@ fn the_chain_lists_the_chat_then_each_ancestor_to_its_root() {
     ));
 }
 
+/// The state a client reads holds the chat's own record with its revision,
+/// which a change expects, and the flags of each ancestor above it, the
+/// parent first, as the chain lists them after the chat.
+#[test]
+fn a_chats_tool_state_holds_its_own_record_and_each_ancestors_flags() {
+    let mut store = Store::in_memory().unwrap();
+    let root = create(&mut store, None, None);
+    let child = create(&mut store, Some(root.id), None);
+    let grandchild = create(&mut store, Some(child.id), None);
+    // Below the tool flag step every chat reads default flags at revision
+    // 0, and every ancestor is listed.
+    assert_eq!(
+        store.chat_tools(grandchild.id).unwrap(),
+        ChatToolsState {
+            session_id: grandchild.id,
+            record: ToolFlagRecord::default(),
+            ancestors: vec![None, None],
+        }
+    );
+
+    set(&mut store, root.id, 0, flags(&["read", "bash"]));
+    set(&mut store, grandchild.id, 0, excluding(&["grep"]));
+    let saved = set(&mut store, grandchild.id, 1, excluding(&["bash"]));
+    assert_eq!(saved.revision, 2);
+    let state = store.chat_tools(grandchild.id).unwrap();
+    assert_eq!(
+        state,
+        ChatToolsState {
+            session_id: grandchild.id,
+            record: saved,
+            ancestors: vec![None, Some(flags(&["read", "bash"]))],
+        }
+    );
+    let chain = store.tool_flag_chain(grandchild.id).unwrap();
+    assert_eq!(chain[0].as_ref(), Some(&state.record.flags));
+    assert_eq!(chain[1..], state.ancestors[..]);
+    // A root has no ancestors, and a chat whose saved flags were cleared
+    // keeps the revision they reached.
+    let cleared = set(&mut store, root.id, 1, ToolFlags::default());
+    assert_eq!(
+        store.chat_tools(root.id).unwrap(),
+        ChatToolsState {
+            session_id: root.id,
+            record: cleared,
+            ancestors: Vec::new(),
+        }
+    );
+    assert_eq!(
+        store.chat_tools(child.id).unwrap().ancestors,
+        vec![None::<ToolFlags>]
+    );
+
+    // A deleted chat is read as it is; only a change refuses it.
+    store
+        .execute(
+            &CommandRequest::new(Command::ArchiveSession {
+                session_id: root.id,
+                expected_revision: store.get_session(root.id).unwrap().metadata_revision,
+            }),
+            2,
+        )
+        .unwrap();
+    assert!(store.get_session(grandchild.id).unwrap().archived);
+    assert_eq!(
+        store.chat_tools(grandchild.id).unwrap(),
+        ChatToolsState {
+            ancestors: vec![None, None],
+            ..state
+        }
+    );
+    assert!(matches!(
+        store.chat_tools(SessionId::new()),
+        Err(StoreError::NotFound {
+            kind: "session",
+            ..
+        })
+    ));
+}
+
 #[test]
 fn a_deleted_ancestor_still_caps_its_descendants() {
     let mut store = Store::in_memory().unwrap();

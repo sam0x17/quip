@@ -72,6 +72,12 @@ daemon's models without a chat, each with the effective context ceiling, the
 request output limit and image support, and the model a chat without a saved
 model uses. A daemon without an inference backend returns an empty catalog.
 
+`GetChatTools` reads a chat's saved tool selection, with the revision that
+`SetChatTools` expects, and the selections of the ancestors that cap it. It is
+a journal read, like `GetSession`: a daemon without an inference backend
+answers it, and a connection bound to an ephemeral chat reads that chat's
+journal.
+
 Clients resolve model flags with `model_select`, a port of Pi 1.8's
 `resolveCliModel` over the daemon's catalog: an exact id without case, then a
 `provider/id` hint for a known provider, longest first, then a substring of an

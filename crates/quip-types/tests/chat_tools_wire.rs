@@ -137,3 +137,52 @@ fn flags_with_an_unknown_field_are_refused() {
         .to_string();
     assert!(error.contains("unknown field `allow_net`"), "{error}");
 }
+
+/// Reading a chat's selection is a request with a result of its own. The
+/// ancestors keep their order, the parent first, and a `null` for each one
+/// without a selection.
+#[test]
+fn a_chats_tool_state_names_its_record_and_each_ancestor() {
+    let session_id = SessionId::new();
+    let action = serde_json::to_value(ClientAction::GetChatTools { session_id }).unwrap();
+    assert_eq!(
+        action,
+        json!({"type": "get_chat_tools", "data": {"session_id": session_id}})
+    );
+    assert!(matches!(
+        serde_json::from_value::<ClientAction>(action).unwrap(),
+        ClientAction::GetChatTools { session_id: id } if id == session_id
+    ));
+
+    let state = ChatToolsState {
+        session_id,
+        record: ToolFlagRecord {
+            revision: 2,
+            flags: ToolFlags {
+                exclude: vec!["bash".into()],
+                ..ToolFlags::default()
+            },
+        },
+        ancestors: vec![
+            None,
+            Some(ToolFlags {
+                tools: Some(vec!["read".into()]),
+                ..ToolFlags::default()
+            }),
+        ],
+    };
+    round_trip(
+        &state,
+        json!({
+            "session_id": session_id,
+            "record": {"revision": 2, "flags": {"exclude": ["bash"]}},
+            "ancestors": [null, {"tools": ["read"]}],
+        }),
+    );
+    let result = serde_json::to_value(ServerResult::ChatTools(state.clone())).unwrap();
+    assert_eq!(result["type"], "chat_tools");
+    assert!(matches!(
+        serde_json::from_value::<ServerResult>(result).unwrap(),
+        ServerResult::ChatTools(read) if read == state
+    ));
+}
