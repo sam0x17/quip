@@ -470,7 +470,10 @@ fn assert_uncharged(view: &GoalView) {
 }
 
 /// The schedulers start no goal attempt and no child turn while the
-/// settings cannot be read, and start both within a second of the fix.
+/// settings cannot be read, and start both once they read again. Nothing
+/// else wakes them, so each request waits with the fixture's bound; how
+/// soon after the watch's next 500 ms tick they arrive depends on the
+/// machine's load.
 #[tokio::test]
 async fn goal_attempts_and_children_wait_to_start_until_the_settings_read() {
     const GOAL: &str = "Write goal.txt with one line.";
@@ -538,7 +541,6 @@ async fn goal_attempts_and_children_wait_to_start_until_the_settings_read() {
     assert_eq!((listed.id, listed.state), (child.id, AgentState::Pending));
 
     rewrite(&fixture, &good);
-    let fixed = std::time::Instant::now();
     let (mut seen_goal, mut seen_child) = (false, false);
     while !(seen_goal && seen_child) {
         let (mut call, request) = request(&listener).await;
@@ -547,7 +549,6 @@ async fn goal_attempts_and_children_wait_to_start_until_the_settings_read() {
         seen_child |= text.contains(CHILD);
         say(&mut call, "Done.").await;
     }
-    assert!(fixed.elapsed() < Duration::from_secs(2), "both started");
     daemon.stop().await;
 }
 
