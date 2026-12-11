@@ -4,10 +4,16 @@ use quip_runtime::{
     settings::ExtensionSettings,
 };
 
-/// The legacy harness's agent and project skill directories, paths another
-/// tool writes.
-const COMPAT_AGENT_SKILLS: &str = ".pi/agent/skills";
-const COMPAT_PROJECT_SKILLS: &str = ".pi/skills";
+/// The compatible agent directory's skills below the home directory, and
+/// the legacy project directory's skills below a chat's folder, as paths
+/// relative to those folders.
+fn compat_agent_skills(name: &str) -> String {
+    format!("{}/skills/{name}", compat::HOME_AGENT_DIR)
+}
+
+fn compat_project_skills(name: &str) -> String {
+    format!("{}/skills/{name}", compat::PROJECT_DIR)
+}
 
 fn write(path: &std::path::Path, body: &str) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -631,7 +637,7 @@ async fn the_inventory_lists_exactly_the_skills_the_next_turn_offers_the_model()
     );
     skill(
         &f.cwd,
-        &format!("{COMPAT_PROJECT_SKILLS}/review"),
+        &compat_project_skills("review"),
         "name: review\ndescription: Project",
     );
     fs::create_dir(f.cwd.join(".git")).unwrap();
@@ -740,13 +746,13 @@ async fn project_and_legacy_user_skills_are_listed_with_their_scope_and_expand()
     );
     let legacy = skill(
         &home,
-        &format!("{COMPAT_AGENT_SKILLS}/legacy"),
-        "name: legacy\ndescription: From the legacy agent directory",
+        &compat_agent_skills("legacy"),
+        "name: legacy\ndescription: From the compatible agent directory",
     );
     let edit = skill(&home, ".codex/skills/edit", "name: edit\ndescription: Edit");
     let shadowed = skill(
         &f.cwd,
-        &format!("{COMPAT_PROJECT_SKILLS}/edit"),
+        &compat_project_skills("edit"),
         "name: edit\ndescription: Project edit",
     );
     let local = skill(

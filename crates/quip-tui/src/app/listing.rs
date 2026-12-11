@@ -10,7 +10,7 @@ use super::{App, collate::locale_compare};
 use crate::transcript::safe_text;
 use quip_types::{
     DiagnosticSeverity, PromptTemplateInfo, ResourceCollision, ResourceDiagnostic,
-    ResourceInventory, ResourceScope,
+    ResourceInventory, ResourceScope, compat,
 };
 use ratatui::{
     style::Style,
@@ -34,10 +34,6 @@ use tests::role;
 mod tests;
 
 /// The roles the listing draws with.
-/// The legacy project directory's template directory, a path another tool
-/// writes.
-const COMPAT_PROJECT_PROMPTS: &str = ".pi/prompts";
-
 const ROLES: [&str; 7] = [
     "accent",
     "dim",
@@ -91,6 +87,9 @@ impl App {
         let home = std::env::var_os("HOME")
             .filter(|home| !home.is_empty())
             .map(PathBuf::from);
+        // Found as the daemon finds it, from this terminal's environment,
+        // which the chat's snapshot captured.
+        let agent = crate::presentation::compat_agent_dir(|name| std::env::var_os(name));
         let listing = Listing {
             inventory: &self.resources,
             extension_issues: &self.extension_issues,
@@ -100,6 +99,7 @@ impl App {
                 .as_ref()
                 .map(|session| Path::new(session.effective_cwd())),
             home: home.as_deref(),
+            agent: agent.as_deref(),
             quiet: self.preferences.quiet_startup != quip_types::QuietStartup::Off,
         };
         self.listing.rows(listing, width, self.tools)
@@ -130,6 +130,7 @@ struct Drawn {
     styles: [Style; ROLES.len()],
     cwd: Option<PathBuf>,
     home: Option<PathBuf>,
+    agent: Option<PathBuf>,
     quiet: bool,
     extension_issues: Vec<String>,
     client: ClientResources,
@@ -145,6 +146,7 @@ impl ListingCache {
                 && drawn.styles == styles
                 && drawn.cwd.as_deref() == listing.cwd
                 && drawn.home.as_deref() == listing.home
+                && drawn.agent.as_deref() == listing.agent
                 && drawn.quiet == listing.quiet
                 && drawn.extension_issues == listing.extension_issues
                 && drawn.client == *listing.client
@@ -158,6 +160,7 @@ impl ListingCache {
                 styles,
                 cwd: listing.cwd.map(Path::to_path_buf),
                 home: listing.home.map(Path::to_path_buf),
+                agent: listing.agent.map(Path::to_path_buf),
                 quiet: listing.quiet,
                 extension_issues: listing.extension_issues.to_vec(),
                 client: listing.client.clone(),
@@ -186,6 +189,11 @@ struct Listing<'a> {
     /// Paths under it show as `~/…`, as the reference agent's `shortenHomePath`
     /// shows them.
     home: Option<&'a Path>,
+    /// The compatible agent directory, which may be relative to the chat's
+    /// working directory. A path in it, or in the working directory's legacy
+    /// project directory, shows as that directory's label and the rest of
+    /// the path, such as `compatible agent directory/AGENTS.md`.
+    agent: Option<&'a Path>,
     /// A quiet startup, `[ui].quiet_startup` `header` or `true`, which the
     /// terminal read when it started: only the diagnostic sections show.
     quiet: bool,
@@ -330,7 +338,7 @@ impl Listing<'_> {
                 "[Prompt conflicts]",
                 sources.diagnostics(inventory.prompt_diagnostics.iter()),
             ),
-            ("[Extension issues]", plain(self.extension_issues)),
+            ("[Extension issues]", self.plain(self.extension_issues)),
             (
                 "[Theme conflicts]",
                 sources.diagnostics(client(ClientSection::ThemeConflicts)),
@@ -345,7 +353,7 @@ impl Listing<'_> {
             (
                 "[Resource diagnostics]",
                 if legacy {
-                    plain(&inventory.diagnostics)
+                    self.plain(&inventory.diagnostics)
                 } else {
                     sources.diagnostics(inventory.context_diagnostics.iter())
                 },
@@ -360,8 +368,13 @@ impl Listing<'_> {
 
     /// The reference agent's `formatDisplayPath`: a path under the home
     /// directory as `~/…`.
+    /// A path in the compatible agent directory or the legacy project
+    /// directory shows by that directory's label instead.
     fn display(&self, path: &str) -> String {
         let candidate = Path::new(path);
+        if let Some(shown) = self.labeled(candidate) {
+            return shown;
+        }
         let Some(home) = self.home.filter(|_| candidate.is_absolute()) else {
             return path.to_owned();
         };
@@ -390,6 +403,9 @@ impl Listing<'_> {
         let Some(cwd) = self.cwd else {
             return self.display(path);
         };
+        if let Some(shown) = self.labeled(Path::new(path)) {
+            return shown;
+        }
         let cwd = normalize(cwd);
         let absolute = normalize(&cwd.join(path));
         match absolute.strip_prefix(&cwd) {
@@ -397,6 +413,71 @@ impl Listing<'_> {
             Ok(rest) => rest.display().to_string(),
             Err(_) => self.display(&absolute.to_string_lossy()),
         }
+    }
+
+    /// The directories whose paths show by their labels, the compatible
+    /// agent directory first, since in the home directory it lies inside the
+    /// legacy project directory. Both are normalized, and a relative agent
+    /// directory is resolved against the working directory.
+    fn label_roots(&self) -> Vec<(PathBuf, &'static str)> {
+        let mut roots = Vec::new();
+        if let Some(agent) = self.agent {
+            let agent = match self.cwd {
+                Some(cwd) => cwd.join(agent),
+                None if agent.is_absolute() => agent.to_path_buf(),
+                None => return roots,
+            };
+            roots.push((normalize(&agent), compat::AGENT_DIR_LABEL));
+        }
+        if let Some(cwd) = self.cwd {
+            roots.push((
+                normalize(&cwd.join(compat::PROJECT_DIR)),
+                compat::PROJECT_DIR_LABEL,
+            ));
+        }
+        roots
+    }
+
+    /// `path`, resolved against the working directory, by the label of the
+    /// directory it is in, or `None` outside those directories.
+    fn labeled(&self, path: &Path) -> Option<String> {
+        let absolute = match self.cwd {
+            Some(cwd) => normalize(&cwd.join(path)),
+            None if path.is_absolute() => normalize(path),
+            None => return None,
+        };
+        let roots = self.label_roots();
+        let roots: Vec<_> = roots
+            .iter()
+            .map(|(root, label)| (root.as_path(), *label))
+            .collect();
+        compat::labeled(&absolute, &roots)
+    }
+
+    /// Text that may hold paths, with each path in a labeled directory
+    /// shown by the label.
+    fn label_text(&self, text: &str) -> String {
+        let roots = self.label_roots();
+        let roots: Vec<_> = roots
+            .iter()
+            .map(|(root, label)| (root.as_path(), *label))
+            .collect();
+        compat::label_text(text, &roots)
+    }
+
+    /// Diagnostics that are plain strings, as the reference agent draws a
+    /// diagnostic without a path. A path in them that lies in a labeled
+    /// directory shows by its label.
+    fn plain(&self, diagnostics: &[String]) -> Vec<Spans> {
+        diagnostics
+            .iter()
+            .map(|text| {
+                vec![styled(
+                    format!("  {}", self.label_text(text)),
+                    role("warning"),
+                )]
+            })
+            .collect()
     }
 
     /// A template's group, as the daemon sends it. A daemon that predates
@@ -409,16 +490,16 @@ impl Listing<'_> {
 
     /// Templates from the working directory's `.quip/prompts` and the legacy
     /// project directory's `prompts` are `project`. The others, from the Quip
-    /// config and legacy agent directories and from global `prompt_paths`,
+    /// config and compatible agent directories and from global `prompt_paths`,
     /// are `user`. A `prompt_paths` entry inside the
     /// project's prompt directories counts as `project` here, which is why a
     /// daemon sends each template's group.
     fn guessed_template_scope(&self, path: &str) -> ResourceScope {
         let parent = Path::new(path).parent();
         let project = self.cwd.is_some_and(|cwd| {
-            [".quip/prompts", COMPAT_PROJECT_PROMPTS]
+            [cwd.join(".quip"), cwd.join(compat::PROJECT_DIR)]
                 .iter()
-                .any(|directory| parent == Some(cwd.join(directory).as_path()))
+                .any(|directory| parent == Some(directory.join("prompts").as_path()))
         });
         if project {
             ResourceScope::Project
@@ -538,25 +619,17 @@ impl Sources<'_> {
                 DiagnosticSeverity::Error => "error",
                 DiagnosticSeverity::Warning => "warning",
             });
+            let message = self.listing.label_text(&diagnostic.message);
             match diagnostic.path.as_deref().filter(|path| !path.is_empty()) {
                 Some(path) => {
                     lines.push(vec![styled(format!("  {}", self.path(path)), style)]);
-                    lines.push(vec![styled(format!("    {}", diagnostic.message), style)]);
+                    lines.push(vec![styled(format!("    {message}"), style)]);
                 }
-                None => lines.push(vec![styled(format!("  {}", diagnostic.message), style)]),
+                None => lines.push(vec![styled(format!("  {message}"), style)]),
             }
         }
         lines
     }
-}
-
-/// Diagnostics that are plain strings, as the reference agent draws a
-/// diagnostic without a path.
-fn plain(diagnostics: &[String]) -> Vec<Spans> {
-    diagnostics
-        .iter()
-        .map(|text| vec![styled(format!("  {text}"), role("warning"))])
-        .collect()
 }
 
 fn styled(text: String, style: Style) -> Span<'static> {

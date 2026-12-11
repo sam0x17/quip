@@ -103,7 +103,7 @@ fn fixture() -> ResourceInventory {
         templates: vec![
             template(
                 "review",
-                &format!("/home/u/proj/{COMPAT_PROJECT_PROMPTS}/review.md"),
+                &format!("/home/u/proj/{}/prompts/review.md", compat::PROJECT_DIR),
             ),
             template("fix", "/home/u/.ag/agent/prompts/fix.md"),
             template("draft", "/home/u/proj/.quip/prompts/draft.md"),
@@ -182,6 +182,7 @@ fn listing<'a>(
         client,
         cwd: Some(Path::new(CWD)),
         home: Some(Path::new(HOME)),
+        agent: None,
         quiet: false,
     }
 }
@@ -284,6 +285,7 @@ fn wrapping_keeps_empty_rows_and_breaks_around_cjk() {
             client: &NO_CLIENT,
             cwd: Some(Path::new("/w")),
             home: Some(Path::new(HOME)),
+            agent: None,
             quiet: false,
         }
         .rows(20, false)
@@ -311,6 +313,7 @@ fn wrapping_keeps_empty_rows_and_breaks_around_cjk() {
         client: &NO_CLIENT,
         cwd: Some(Path::new("/w")),
         home: Some(Path::new(HOME)),
+        agent: None,
         quiet: false,
     }
     .rows(30, false);
@@ -485,7 +488,7 @@ fn a_template_lists_in_the_group_the_daemon_sends() {
             // From a daemon that predates the field.
             template(
                 "guessed",
-                &format!("/home/u/proj/{COMPAT_PROJECT_PROMPTS}/guessed.md"),
+                &format!("/home/u/proj/{}/prompts/guessed.md", compat::PROJECT_DIR),
             ),
         ],
         prompt_diagnostics: vec![diagnostic(
@@ -549,7 +552,7 @@ fn extensions_list_by_name_collapsed_and_by_path_expanded() {
 fn working_directory_templates_are_project_templates() {
     let inventory = ResourceInventory::default();
     let listing = listing(&inventory, &[], &NO_CLIENT);
-    let legacy = |rest: &str| format!("/home/u/proj/{COMPAT_PROJECT_PROMPTS}/{rest}");
+    let legacy = |rest: &str| format!("/home/u/proj/{}/prompts/{rest}", compat::PROJECT_DIR);
     for (path, scope) in [
         (
             "/home/u/proj/.quip/prompts/a.md".to_owned(),
@@ -843,6 +846,7 @@ fn listing_follows_the_header_and_ctrl_o() {
             .filter(|home| !home.is_empty())
             .as_deref()
             .map(Path::new),
+        agent: None,
         quiet: false,
     }
     .display("/project with spaces/AGENTS.md");
@@ -1178,3 +1182,101 @@ const EXTENSIONS_EXPANDED: Expected = &[
     &[("dim", "    /usr/bin/python3")],
     &[],
 ];
+
+/// A file in the compatible agent directory or the working directory's
+/// legacy project directory shows by that directory's label in every
+/// section, in diagnostics and in an older daemon's plain warnings.
+#[test]
+fn legacy_directories_show_by_their_labels() {
+    use ResourceScope::{Project, User};
+    let agent = Path::new(HOME).join(compat::HOME_AGENT_DIR);
+    let project = Path::new(CWD).join(compat::PROJECT_DIR);
+    let at = |root: &Path, rest: &str| root.join(rest).to_string_lossy().into_owned();
+    let inventory = ResourceInventory {
+        instructions: vec![
+            at(&agent, "AGENTS.md"),
+            at(&project, "APPEND_SYSTEM.md"),
+            at(Path::new(CWD), "AGENTS.md"),
+        ],
+        templates: vec![template("review", &at(&project, "prompts/review.md"))],
+        skills: vec![
+            skill("tidy", &at(&agent, "skills/tidy/SKILL.md"), User, None),
+            skill(
+                "local",
+                &at(&project, "skills/local/SKILL.md"),
+                Project,
+                None,
+            ),
+        ],
+        skill_diagnostics: vec![collision(
+            "tidy",
+            &at(&agent, "skills/tidy/SKILL.md"),
+            "/home/u/.claude/skills/tidy/SKILL.md",
+        )],
+        context_diagnostics: vec![diagnostic(
+            DiagnosticSeverity::Warning,
+            Some(&at(&project, "SYSTEM.md")),
+            "a project SYSTEM.md is not used; put project guidance in AGENTS.md or APPEND_SYSTEM.md",
+        )],
+        ..Default::default()
+    };
+    let shown = |inventory: &ResourceInventory, expanded| {
+        let listing = Listing {
+            agent: Some(&agent),
+            ..listing(inventory, &[], &NO_CLIENT)
+        };
+        text(&listing.rows(100, expanded))
+    };
+    let collapsed = shown(&inventory, false);
+    assert!(
+        collapsed.contains(
+            &"  compatible agent directory/AGENTS.md, legacy project directory/APPEND_SYSTEM.md, AGENTS.md"
+                .to_owned()
+        ),
+        "{collapsed:#?}"
+    );
+    let expanded = shown(&inventory, true);
+    for row in [
+        "  compatible agent directory/AGENTS.md",
+        "  legacy project directory/APPEND_SYSTEM.md",
+        "    compatible agent directory/skills/tidy/SKILL.md",
+        "    legacy project directory/skills/local/SKILL.md",
+        "    ✓ user compatible agent directory/skills/tidy/SKILL.md",
+        "  legacy project directory/SYSTEM.md",
+    ] {
+        assert!(expanded.contains(&row.to_owned()), "{row}\n{expanded:#?}");
+    }
+    let raw = |rows: &[String]| {
+        rows.iter()
+            .any(|row| row.contains(compat::PROJECT_DIR) || row.contains(compat::HOME_AGENT_DIR))
+    };
+    assert!(!raw(&collapsed) && !raw(&expanded), "{expanded:#?}");
+
+    // An older daemon sends its warnings as `<path>: <message>` strings.
+    let older = ResourceInventory {
+        diagnostics: vec![format!(
+            "{}: resource is not valid UTF-8",
+            at(&agent, "prompts/bad.md")
+        )],
+        ..Default::default()
+    };
+    assert_eq!(
+        shown(&older, false),
+        [
+            "[Resource diagnostics]",
+            "  compatible agent directory/prompts/bad.md: resource is not valid UTF-8",
+            "",
+        ]
+    );
+
+    // A relative agent directory is resolved against the working directory.
+    let relative = Path::new("tools/agent");
+    let listing = Listing {
+        agent: Some(relative),
+        ..listing(&inventory, &[], &NO_CLIENT)
+    };
+    assert_eq!(
+        listing.display("/home/u/proj/tools/agent/AGENTS.md"),
+        "compatible agent directory/AGENTS.md"
+    );
+}

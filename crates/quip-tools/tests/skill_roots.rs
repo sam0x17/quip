@@ -6,6 +6,9 @@ use quip_tools::skills::{
     DiscoveryLimits, Invocation, SkillCatalog, SkillCollision, SkillPaths, SkillSettings,
     SkillSource, body, discover, invocation_text,
 };
+// The legacy project directory, a path another tool writes. In the home
+// directory it holds the compatible agent directory.
+use quip_types::compat::{HOME_AGENT_DIR, PROJECT_DIR as COMPAT_PROJECT};
 use std::{
     fs,
     os::unix::fs::symlink,
@@ -14,11 +17,7 @@ use std::{
 use tempfile::TempDir;
 
 const PROJECT_LIMIT: &str = "project skill limit reached; later project skills were not loaded";
-/// The legacy project directory, a path another tool writes. In the home
-/// directory it holds the legacy agent directory, `agent`.
-const COMPAT_PROJECT: &str = ".pi";
-
-/// A home with Quip's config directory and the legacy agent directory in it,
+/// A home with Quip's config directory and the compatible agent directory in it,
 /// and a Git repository whose `packages/app` is the chat's working directory.
 struct Roots {
     _directory: TempDir,
@@ -47,7 +46,7 @@ impl Roots {
         Self {
             _directory: directory,
             config: home.join(".quip"),
-            legacy: home.join(COMPAT_PROJECT).join("agent"),
+            legacy: home.join(HOME_AGENT_DIR),
             base,
             home,
             repo,
@@ -239,7 +238,7 @@ fn the_ancestor_walk_stops_at_the_git_root_and_otherwise_reaches_the_filesystem_
 #[test]
 fn a_user_root_is_never_a_project_root() {
     let mut roots = Roots::new();
-    // The chat runs in the home directory, and the legacy agent directory is
+    // The chat runs in the home directory, and the compatible agent directory is
     // the working directory's legacy project directory.
     roots.cwd = roots.home.clone();
     roots.legacy = roots.home.join(COMPAT_PROJECT);
@@ -406,7 +405,7 @@ fn direct_roots_follow_their_collection_rules() {
 }
 
 // The reference agent 1.8.0's `collectSkillEntries` and `loadSkills` give the
-// same names, in the same order, for the legacy agent directory's root under
+// same names, in the same order, for the compatible agent directory's root under
 // Node.
 #[test]
 fn a_skill_without_a_name_is_named_after_the_directory_it_was_found_in() {

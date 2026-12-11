@@ -15,8 +15,6 @@ const PROJECT_LIMIT: &str = "project skill limit reached; later project skills w
 /// Directories, from the working directory up, whose `.agents/skills` can be
 /// project roots.
 const MAX_PROJECT_ANCESTORS: usize = 128;
-/// The legacy project directory's skill root, a path another tool writes.
-const COMPAT_PROJECT_SKILLS: &str = ".pi/skills";
 
 /// Extra paths take precedence, then the user roots, then Codex, Claude,
 /// installed Claude plugins, then the chat's project roots, so a project
@@ -228,7 +226,7 @@ impl Root {
 }
 
 /// The user roots after Quip's own: the `skills` directories of Quip's
-/// config directory and the legacy agent directory as [`Collection::Direct`]
+/// config directory and the compatible agent directory as [`Collection::Direct`]
 /// roots, then `~/.agents/skills` as an [`Collection::Agents`] root.
 fn user_roots(paths: &SkillPaths) -> Vec<Root> {
     let skills =
@@ -271,7 +269,13 @@ fn project_roots(
     }
     let mut roots = vec![
         Root::listed(cwd.join(".quip/skills"), Collection::Direct, true),
-        Root::listed(cwd.join(COMPAT_PROJECT_SKILLS), Collection::Direct, true),
+        // The legacy project directory's skill root, a path another tool
+        // writes.
+        Root::listed(
+            cwd.join(quip_types::compat::PROJECT_DIR).join("skills"),
+            Collection::Direct,
+            true,
+        ),
     ];
     for directory in ancestors {
         roots.push(Root::listed(
