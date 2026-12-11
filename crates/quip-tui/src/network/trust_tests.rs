@@ -724,3 +724,43 @@ async fn reload_asks_in_the_chat_and_a_run_only_reads() {
     .await
     .expect("the reads must answer within the timeout");
 }
+
+#[tokio::test]
+async fn a_question_closes_when_another_client_deletes_its_chat() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_directory, paths, listener) = fixture();
+        let (session, branch) = session();
+        let id = session.id;
+        let mut archived = session.clone();
+        archived.archived = true;
+        let attached = session.clone();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            let read = expect_read(&mut stream, id).await;
+            reply(&mut stream, &read, trust(waiting(id, "sha256:one"))).await;
+            let request = read_request(&mut stream).await;
+            assert!(matches!(request.action, ClientAction::GetSession { .. }));
+            reply(&mut stream, &request, ServerResult::Session(archived)).await;
+            serve_empty_picker(&listener).await;
+        });
+        let (mut worker, mut rx) = trust_worker(paths);
+        worker.attached = Some(attached);
+        worker.branch = Some(branch);
+        worker
+            .handle(Action::ReadTrust {
+                session_id: id,
+                read: Read::Reloaded,
+            })
+            .await
+            .unwrap();
+        assert_eq!(questions(&drain(&mut rx)), [("sha256:one", None)]);
+        worker.refresh().await.unwrap();
+        server.await.unwrap();
+        let updates = drain(&mut rx);
+        assert!(answered(&updates, id));
+        assert!(matches!(updates.last(), Some(Update::Picker(_))));
+    })
+    .await
+    .expect("the question must close within the timeout");
+}

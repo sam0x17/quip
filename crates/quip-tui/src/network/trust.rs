@@ -446,8 +446,9 @@ impl Worker {
         .await;
     }
 
-    /// Forgets a question for a chat that was deleted or left.
-    pub(super) fn forget_trust(&mut self, session_id: SessionId) {
+    /// Closes the question for a chat that was deleted, which nothing can
+    /// answer any more.
+    pub(super) async fn forget_trust(&mut self, session_id: SessionId) {
         if self
             .trust
             .question
@@ -455,6 +456,7 @@ impl Worker {
             .is_some_and(|question| question.view.session_id == session_id)
         {
             self.trust.question = None;
+            self.emit(Update::TrustAnswered(session_id)).await;
         }
     }
 }

@@ -2228,8 +2228,8 @@ impl Worker {
             .attached
             .as_ref()
             .is_some_and(|current| current.id == session.id || current.root_id == session.id);
-        if attached {
-            self.forget_attached();
+        if attached && let Some(id) = self.forget_attached() {
+            self.forget_trust(id).await;
         }
         self.emit(Update::Deleted(session)).await;
         if attached {
@@ -2239,12 +2239,11 @@ impl Worker {
         }
     }
 
-    /// Drop every per-chat cache after the attached chat was deleted. An
-    /// ephemeral chat also releases its private connection scope.
-    fn forget_attached(&mut self) {
-        let Some(session) = self.attached.take() else {
-            return;
-        };
+    /// Drop every per-chat cache after the attached chat was deleted, and
+    /// return the chat's id. An ephemeral chat also releases its private
+    /// connection scope.
+    fn forget_attached(&mut self) -> Option<SessionId> {
+        let session = self.attached.take()?;
         let id = session.id;
         self.leave_extension_command(None);
         self.leave_mcp(None);
@@ -2262,7 +2261,6 @@ impl Worker {
         self.tool_summaries.forget();
         self.patches.forget();
         self.agent_names.forget();
-        self.forget_trust(id);
         if self.pending_attach == Some(id) {
             self.pending_attach = None;
         }
@@ -2291,6 +2289,7 @@ impl Worker {
             self.private_scope = None;
             self.client = None;
         }
+        Some(id)
     }
 
     async fn refresh(&mut self) -> Result<(), TuiError> {
@@ -2310,7 +2309,9 @@ impl Worker {
             // The client drops an open import question, so closing the
             // transfer connection discards any file it staged.
             self.staged_import = None;
-            self.forget_attached();
+            if let Some(id) = self.forget_attached() {
+                self.forget_trust(id).await;
+            }
             self.emit(Update::Session(session)).await;
             return self.picker().await;
         }
