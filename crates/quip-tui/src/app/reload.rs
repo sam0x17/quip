@@ -10,7 +10,7 @@
 //! its warnings after a reload and the model and MCP refreshes come with mcp MR10.
 //! See ../PI-LICENSE for the upstream MIT notice.
 
-use super::App;
+use super::{App, Screen};
 use crate::{
     Presentation,
     keymap::Platform,
@@ -197,6 +197,21 @@ impl App {
     /// Whether a reload waits for its halves, which the UI tick polls.
     pub(super) fn reloading(&self) -> bool {
         self.reload.is_some()
+    }
+
+    /// Whether the reload stands in the editor's place, where Pi's box takes every key and
+    /// pasted text until the reload ends, so nothing reaches the draft or is sent meanwhile.
+    /// The status line stands in for the box until mcp MR10 draws it. The picker, the dialogs,
+    /// the model and settings panels and the tree draw before it and keep their keys.
+    pub(super) fn reload_shown(&self) -> bool {
+        self.reload.is_some()
+            && self.screen != Screen::Picker
+            && self.delete_dialog.is_none()
+            && self.rename_dialog.is_none()
+            && self.import_prompt.is_none()
+            && self.models.modal.is_none()
+            && self.settings.is_none()
+            && (self.tree.is_none() || self.branch_summary_working())
     }
 
     /// Finishes the reload once both halves arrived. A reload whose chat is no longer the

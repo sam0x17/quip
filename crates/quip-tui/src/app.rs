@@ -930,6 +930,8 @@ impl App {
                     .filter(|_| self.screen != Screen::Picker)
                 {
                     modal.paste(&text);
+                } else if self.reload_shown() {
+                    // Pi's reload box ignores it.
                 } else if let Some(tree) = &mut self.tree
                     && tree.summary_progress().is_none()
                 {

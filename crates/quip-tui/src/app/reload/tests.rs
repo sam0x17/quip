@@ -7,7 +7,7 @@ use crate::{
     settings::{Draft, Session, Snapshot},
     theme::{BUILTINS, controller::ThemeController, registry::SYSTEM},
 };
-use crossterm::event::{KeyCode, KeyModifiers};
+use crossterm::event::{Event, KeyCode, KeyModifiers};
 use quip_types::{PromptTemplateInfo, RunLease, TokenUsage, TurnPreview};
 use ratatui::style::Color;
 use std::{ffi::OsString, path::Path, time::Duration};
@@ -169,6 +169,42 @@ fn pi_refuses_while_a_response_streams_or_compaction_runs() {
     reload(&mut app, &tx);
     assert_eq!(app.editor.text(), "/reload");
     assert!(!app.reloading());
+}
+
+#[test]
+fn keys_and_pasted_text_do_nothing_while_a_reload_runs() {
+    let (tx, mut rx) = mpsc::channel(4);
+    let mut app = attached();
+    let id = app.session.as_ref().unwrap().id;
+    // The panel's row starts a reload with a draft in the editor.
+    app.editor.set_text("draft").unwrap();
+    app.reload_after_apply(&tx, "Settings saved.".into());
+    assert!(matches!(rx.try_recv().unwrap(), Action::ReloadResources(s) if s == id));
+    // Pi's reload box takes every key: a prompt typed meanwhile is neither written nor sent,
+    // and the draft stays as it was.
+    for ch in " hello".chars() {
+        app.key(key(KeyCode::Char(ch), KeyModifiers::NONE), &tx);
+    }
+    app.event(Event::Paste("pasted".into()), &tx);
+    app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+    app.key(key(KeyCode::Esc, KeyModifiers::NONE), &tx);
+    assert!(rx.try_recv().is_err());
+    assert_eq!(app.editor.text(), "draft");
+    assert!(!app.pending);
+    assert_eq!(app.status, RELOADING);
+    // One Ctrl+C clears nothing; a second one exits.
+    assert!(!app.key(key(KeyCode::Char('c'), KeyModifiers::CONTROL), &tx));
+    assert_eq!(app.editor.text(), "draft");
+    assert!(app.key(key(KeyCode::Char('c'), KeyModifiers::CONTROL), &tx));
+
+    // Once the reload ends, keys reach the editor again.
+    app.update(Update::Reloaded {
+        session_id: id,
+        result: Ok(ResourceInventory::default()),
+    });
+    assert!(app.poll_reload());
+    app.key(key(KeyCode::Char('!'), KeyModifiers::NONE), &tx);
+    assert_eq!(app.editor.text(), "draft!");
 }
 
 #[test]

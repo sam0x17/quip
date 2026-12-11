@@ -2128,7 +2128,9 @@ again and asks the terminal for its colors again. In a chat, the daemon reads
 the chat's context files and prompt templates again at the same time, and then
 restarts its extensions. While the two halves run, the status line reads Pi's
 `Reloading keybindings, extensions, skills, prompts, themes, and context
-files...`, which Pi shows in a box in the editor's place. Nothing changes until
+files...`, which Pi shows in a box in the editor's place. As with Pi's box,
+keys and pasted text do nothing meanwhile, so the draft stays as it was and
+nothing is sent, except that Ctrl+C twice still exits. Nothing changes until
 both have finished. If the daemon's half fails, the transcript shows Pi's
 `Error: Reload failed: <message>` and the terminal keeps its keymap, theme and
 settings. Otherwise, as in Pi, earlier status, warning and error lines leave
