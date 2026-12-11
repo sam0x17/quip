@@ -279,6 +279,29 @@ async fn new_switched_forked_and_cloned_chats_are_bound_after_a_resync() {
         panic!("expected the chat");
     };
     assert!(!original.archived);
+
+    // Switching to the deleted chat is refused whether it is bound or not.
+    let refusal =
+        format!("This chat was deleted. Restore it with quip session unarchive {cloned}.");
+    let response = call(
+        &mut host,
+        json!({"id": "bound", "type": "switch_session", "sessionId": cloned.to_string()}),
+    )
+    .await;
+    assert_eq!(failure(&response, "not_found"), refusal);
+    assert_eq!(state(&mut host).await.0, cloned);
+    call(
+        &mut host,
+        json!({"id": "away", "type": "switch_session", "sessionId": session.id.to_string()}),
+    )
+    .await;
+    let response = call(
+        &mut host,
+        json!({"id": "unbound", "type": "switch_session", "sessionPath": cloned.to_string()}),
+    )
+    .await;
+    assert_eq!(failure(&response, "not_found"), refusal);
+    assert_eq!(state(&mut host).await.0, session.id);
     host.close().await;
     daemon.stop().await;
 }
@@ -386,6 +409,18 @@ async fn an_ephemeral_chat_is_renamed_but_never_forked_cloned_or_exported() {
         failure(&response, "unsupported");
     }
     assert!(fs::read_dir(&fixture.cwd).unwrap().next().is_none());
+
+    // A deleted ephemeral chat stays bound, and switching to it is refused
+    // as the daemon refuses its holder, without the restore hint.
+    let response = call(&mut host, json!({"id": "delete", "type": "delete_session"})).await;
+    data(&response);
+    let response = call(
+        &mut host,
+        json!({"id": "same", "type": "switch_session", "sessionId": first.to_string()}),
+    )
+    .await;
+    assert_eq!(failure(&response, "not_found"), "This chat was deleted.");
+    assert_eq!(state(&mut host).await.0, first);
 
     // A new chat is ephemeral too, and the last one ends with its
     // connections.

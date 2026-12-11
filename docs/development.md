@@ -2526,7 +2526,9 @@ with one. `switch_session` binds a chat named by ID, in `sessionPath` or
 `sessionId`; any other `sessionPath` is a file, relative to the working
 directory, which it imports first: a Quip export or session file, or a Claude
 Code or Codex transcript through the interchange importer. Importing the same
-file again binds the chat the first import created. `fork` copies the history
+file again binds the chat the first import created. Switching to the chat
+already bound changes nothing, unless it was deleted: a deleted chat, bound or
+not, fails `not_found` with the daemon's `This chat was deleted.`. `fork` copies the history
 before a user message and answers that message's text, and `clone` copies the
 active path; both refuse an ephemeral chat as `unsupported`. The new chat gets
 the process's model flags but not its name. Commands already running finish on

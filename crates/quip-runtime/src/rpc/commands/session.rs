@@ -52,6 +52,19 @@ fn saved_only(pool: &Pool, what: &str) -> Result<(), RpcError> {
     Ok(())
 }
 
+/// The answer `BindSession` gives for a deleted chat: for an ephemeral one,
+/// as the connection holding it gets it, without the restore hint.
+fn deleted(session_id: SessionId, ephemeral: bool) -> RpcError {
+    RpcError::new(
+        RpcErrorCode::NotFound,
+        if ephemeral {
+            "This chat was deleted.".to_owned()
+        } else {
+            format!("This chat was deleted. Restore it with quip session unarchive {session_id}.")
+        },
+    )
+}
+
 /// A control connection for the next chat, opened before anything changes.
 async fn connect(shared: &Shared) -> Result<(Client, u32), RpcError> {
     pool::handshake(&shared.context.paths, shared.tuning.handshake).await
@@ -177,7 +190,19 @@ pub(super) async fn switch_session(
     data.insert("imported".into(), false.into());
     let pool = shared.pool();
     if pool.binding.session_id == id && pool.binding.check().is_ok() {
-        // The chat is bound already; nothing changes.
+        // The chat is bound already; nothing changes. A deleted one is
+        // refused as binding it again would be.
+        let mut lease = pool.general().await?;
+        let ServerResult::Session(session) = lease
+            .request(ClientAction::GetSession { session_id: id })
+            .await?
+        else {
+            return Err(unexpected("chat"));
+        };
+        drop(lease);
+        if session.archived {
+            return Err(deleted(id, pool.binding.ephemeral_chat()));
+        }
         data.insert("cancelled".into(), false.into());
         data.insert("sessionId".into(), id.to_string().into());
         return Ok(Data::Value(data.into()).into());
