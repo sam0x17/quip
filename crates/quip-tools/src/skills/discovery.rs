@@ -15,12 +15,17 @@ const PROJECT_LIMIT: &str = "project skill limit reached; later project skills w
 /// Directories, from the working directory up, whose `.agents/skills` can be
 /// project roots.
 const MAX_PROJECT_ANCESTORS: usize = 128;
+/// The bytes one discovery may read to compare a skill with a later copy of
+/// the same name. Past it, a copy counts as different and is reported.
+const MAX_COMPARED_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Extra paths take precedence, then the user roots, then Codex, Claude,
 /// installed Claude plugins, then the chat's project roots, so a project
 /// cannot shadow a user's skill, and last the skills shipped with Quip.
-/// Duplicate names and aliases keep their first entry. Results are
-/// deterministic for a stable directory tree and settings snapshot.
+/// Duplicate names and aliases keep their first entry. A later file with the
+/// same name is reported as a collision unless its bytes match the file that
+/// loaded. Results are deterministic for a stable directory tree and settings
+/// snapshot.
 pub fn discover(
     paths: &SkillPaths,
     settings: &SkillSettings,
@@ -79,6 +84,7 @@ pub fn discover_with_cancellation(
         entries: 0,
         path_bytes: 0,
         index_bytes: 2, // JSON array brackets, even for an empty catalog.
+        compared: 0,
         exhausted: false,
         project: None,
         cancellation,
@@ -329,6 +335,8 @@ struct Walker<'a> {
     entries: usize,
     path_bytes: usize,
     index_bytes: usize,
+    /// Bytes read to compare copies of a name, up to [`MAX_COMPARED_BYTES`].
+    compared: u64,
     exhausted: bool,
     /// Set while project roots are walked.
     project: Option<ProjectUse>,
@@ -355,6 +363,29 @@ impl Walker<'_> {
     fn exhaust(&mut self, path: &Path, message: &'static str) {
         self.exhausted = true;
         self.warn(path, message);
+    }
+
+    /// Whether the file at `path` holds the same bytes as the loaded skill
+    /// named `name`. The same file reached by another path never gets here,
+    /// since each file is read once. Only a copy of the same length is read,
+    /// within [`MAX_COMPARED_BYTES`] for the whole discovery, and a copy that
+    /// cannot be read counts as different.
+    fn same_as_loaded(&mut self, name: &str, path: &Path) -> bool {
+        let Some(loaded) = self.catalog.skills.iter().find(|skill| skill.name == name) else {
+            return false;
+        };
+        let length = match (fs::metadata(&loaded.path), fs::metadata(path)) {
+            (Ok(loaded), Ok(copy)) if loaded.len() == copy.len() => loaded.len(),
+            _ => return false,
+        };
+        let cost = length.saturating_mul(2);
+        if length > self.limits.max_skill_bytes as u64
+            || cost > MAX_COMPARED_BYTES.saturating_sub(self.compared)
+        {
+            return false;
+        }
+        self.compared += cost;
+        files::same_bytes(&loaded.path, path, self.limits.max_skill_bytes)
     }
 
     /// Stops the project roots, and only them.
@@ -720,11 +751,13 @@ impl Walker<'_> {
         if self.settings.disabled_skills.contains(&metadata.name) {
             return Ok(());
         }
-        if let Some(winner) = self.names.get(&metadata.name) {
-            // Shadowing a built-in skill is the intended way to replace it.
-            if *source != SkillSource::Builtin {
+        if let Some(winner) = self.names.get(&metadata.name).cloned() {
+            // Shadowing a built-in skill is the intended way to replace it,
+            // and a byte-for-byte copy of the skill that loaded, such as the
+            // same skill installed for two tools, changes nothing.
+            if *source != SkillSource::Builtin && !self.same_as_loaded(&metadata.name, &path) {
                 let collision = SkillCollision {
-                    winner: winner.clone(),
+                    winner,
                     name: metadata.name,
                 };
                 self.record(SkillDiagnostic {

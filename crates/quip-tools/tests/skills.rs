@@ -29,7 +29,11 @@ impl Fixture {
         self.directory.path()
     }
     fn skill(&self, directory: &str, name: &str) -> PathBuf {
-        self.raw(directory, &format!("---\nname: {name}\ndescription: >\n  Useful editing\n  instructions.\n---\nBODY_ONLY_SENTINEL\n"))
+        self.variant(directory, name, "BODY_ONLY_SENTINEL")
+    }
+    /// A skill named `name` with `body`, so two copies of a name can differ.
+    fn variant(&self, directory: &str, name: &str, body: &str) -> PathBuf {
+        self.raw(directory, &format!("---\nname: {name}\ndescription: >\n  Useful editing\n  instructions.\n---\n{body}\n"))
     }
     fn raw(&self, directory: &str, text: &str) -> PathBuf {
         let path = self.root().join(directory).join("SKILL.md");
@@ -155,8 +159,8 @@ fn discovery_does_not_decode_or_require_a_bounded_body() {
 fn precedence_is_explicit_then_codex_then_claude() {
     let fixture = Fixture::new();
     let codex = fixture.skill(".codex/skills/second", "writing");
-    let override_path = fixture.skill("custom/override", "writing");
-    let first = fixture.skill(".claude/skills/first", "writing");
+    let override_path = fixture.variant("custom/override", "writing", "OVERRIDE");
+    let first = fixture.variant(".claude/skills/first", "writing", "CLAUDE");
     let catalog = fixture.catalog();
     assert_eq!(catalog.skills[0].path, fs::canonicalize(&codex).unwrap());
     assert_eq!(catalog.diagnostics.len(), 1);
@@ -182,6 +186,60 @@ fn precedence_is_explicit_then_codex_then_claude() {
     );
     assert_eq!(catalog.skills[0].source, SkillSource::Additional);
     assert_eq!(catalog.diagnostics.len(), 2);
+}
+
+/// The same skill kept for Codex and for Claude, whether copied or linked,
+/// loads once from the earlier root without a warning. A copy whose text
+/// differs, even by one byte at the same length, is still a collision.
+#[test]
+fn identical_copies_of_a_skill_are_not_collisions() {
+    let fixture = Fixture::new();
+    let copied = fixture.skill(".codex/skills/copied", "copied");
+    fixture.skill(".claude/skills/copied", "copied");
+    // The same file through a linked directory and through a linked file.
+    let linked = fixture.skill(".codex/skills/linked", "linked");
+    let file = fixture.skill(".codex/skills/file", "file");
+    let claude = fixture.root().join(".claude/skills");
+    fs::create_dir_all(claude.join("file")).unwrap();
+    symlink(linked.parent().unwrap(), claude.join("linked")).unwrap();
+    symlink(&file, claude.join("file/SKILL.md")).unwrap();
+    let kept = fixture.variant(".codex/skills/edited", "edited", "BODY_ONLY_SENTINEL");
+    let edited = fixture.variant(".claude/skills/edited", "edited", "BODY_ONLY_SENTINEX");
+    assert_eq!(
+        fs::metadata(&kept).unwrap().len(),
+        fs::metadata(&edited).unwrap().len()
+    );
+
+    let catalog = fixture.catalog();
+    let loaded: Vec<_> = catalog
+        .skills
+        .iter()
+        .map(|skill| (skill.name.as_str(), skill.origin().to_owned()))
+        .collect();
+    assert_eq!(
+        loaded,
+        [
+            ("copied", copied),
+            ("edited", kept.clone()),
+            ("file", file),
+            ("linked", linked),
+        ]
+    );
+    let diagnostics: Vec<_> = catalog
+        .diagnostics
+        .iter()
+        .map(|diagnostic| (diagnostic.path.clone(), diagnostic.collision.clone()))
+        .collect();
+    assert_eq!(
+        diagnostics,
+        [(
+            edited,
+            Some(SkillCollision {
+                name: "edited".into(),
+                winner: kept,
+            })
+        )]
+    );
 }
 
 #[test]

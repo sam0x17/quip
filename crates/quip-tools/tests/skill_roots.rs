@@ -75,6 +75,18 @@ impl Roots {
         );
         path
     }
+
+    /// Writes `path` as another skill named `name`, whose text differs from
+    /// what [`skill`](Self::skill) writes, so it is a collision rather than
+    /// a copy.
+    fn rival(&self, path: impl AsRef<Path>, name: &str) -> PathBuf {
+        let path = path.as_ref().to_owned();
+        write(
+            &path,
+            &format!("---\nname: {name}\ndescription: Another {name} skill\n---\n# {name}\n"),
+        );
+        path
+    }
 }
 
 fn write(path: &Path, text: &str) {
@@ -126,8 +138,8 @@ fn user_roots_come_before_codex_and_claude_and_project_roots_come_last() {
     roots.skill(roots.repo.join(".agents/skills/e/SKILL.md"), "far");
     // Until a folder is trusted, a project cannot shadow a user's skill,
     // and a later user root cannot shadow an earlier one.
-    let shadowed = roots.skill(roots.repo.join(".agents/skills/codex/SKILL.md"), "codex");
-    let duplicate = roots.skill(roots.home.join(".agents/skills/dup/SKILL.md"), "quip-user");
+    let shadowed = roots.rival(roots.repo.join(".agents/skills/codex/SKILL.md"), "codex");
+    let duplicate = roots.rival(roots.home.join(".agents/skills/dup/SKILL.md"), "quip-user");
 
     let catalog = roots.catalog(&SkillSettings::default());
     assert_eq!(
@@ -664,7 +676,7 @@ fn only_a_skill_that_would_load_reaches_a_skill_limit() {
     // load nothing, so the project roots' share is not what stops them.
     write(&project.join("zz-notes/README.md"), "# Notes\n");
     roots.skill(project.join("zz-disabled/SKILL.md"), "off");
-    let duplicate = roots.skill(project.join("zz-dup/SKILL.md"), "p000");
+    let duplicate = roots.rival(project.join("zz-dup/SKILL.md"), "p000");
     let collision = Some(SkillCollision {
         name: "p000".into(),
         winner: project.join("s000/SKILL.md"),
@@ -709,7 +721,7 @@ fn only_a_skill_that_would_load_reaches_a_skill_limit() {
     let codex = roots.home.join(".codex/skills");
     roots.skill(codex.join("a/SKILL.md"), "a");
     roots.skill(codex.join("b/SKILL.md"), "b");
-    let duplicate = roots.skill(codex.join("c/SKILL.md"), "a");
+    let duplicate = roots.rival(codex.join("c/SKILL.md"), "a");
     let limits = DiscoveryLimits {
         max_skills: 2,
         ..DiscoveryLimits::default()

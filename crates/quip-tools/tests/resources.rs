@@ -215,6 +215,48 @@ fn project_templates_precede_global_templates_and_cli_paths_fill_missing_names()
     }
 }
 
+/// A template found again under another root, as the same file through a
+/// link or as a byte-for-byte copy, is not a collision; one whose text
+/// differs, even at the same length, still is.
+#[test]
+fn identical_copies_of_a_template_are_not_collisions() {
+    let f = Fixture::new();
+    let project = f.project.join(".quip/prompts");
+    let global = f.config.join("prompts");
+    let copied = put(project.join("copied.md"), "Review $1.");
+    put(global.join("copied.md"), "Review $1.");
+    let linked = put(project.join("linked.md"), "Linked body");
+    fs::create_dir_all(&global).unwrap();
+    symlink(&linked, global.join("linked.md")).unwrap();
+    let kept = put(project.join("edited.md"), "Edit the draft.");
+    let edited = put(global.join("edited.md"), "Edit the drafT.");
+    // A linked prompt directory finds every template in it again.
+    let extra = f.project.join("linked prompts");
+    symlink(&project, &extra).unwrap();
+
+    let inventory = f.load(&f.project, &[extra]).manifest();
+    let loaded: Vec<_> = inventory
+        .templates
+        .iter()
+        .map(|template| (template.name.as_str(), template.path.as_str()))
+        .collect();
+    assert_eq!(
+        loaded,
+        [
+            ("copied", copied.to_str().unwrap()),
+            ("edited", kept.to_str().unwrap()),
+            ("linked", linked.to_str().unwrap()),
+        ]
+    );
+    let collisions: Vec<_> = inventory
+        .prompt_diagnostics
+        .iter()
+        .map(|diagnostic| diagnostic.collision.as_ref().map(|c| c.loser_path.as_str()))
+        .collect();
+    assert_eq!(collisions, [Some(edited.to_str().unwrap())]);
+    assert_eq!(inventory.diagnostics.len(), 1);
+}
+
 #[test]
 fn a_prompt_path_inside_the_project_prompts_is_a_user_template() {
     // Discovery skips dotfiles in .quip/prompts, so this template comes

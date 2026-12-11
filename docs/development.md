@@ -6071,7 +6071,12 @@ name wins:
 
 Project skills come after the user's, so a repository cannot replace a user's
 skill of the same name; the startup listing names each such collision under
-`[Skill warnings]`. A trusted folder's project skills could come first once
+`[Skill warnings]`. A later `SKILL.md` whose bytes match the skill that
+loaded, such as one skill kept in both `~/.codex/skills` and
+`~/.claude/skills`, or the same file reached through a symbolic link, is
+passed over without a warning. Only a copy of the loaded file's length is
+read, and one discovery reads at most 16 MiB to compare copies; past that a
+copy is reported as a collision. A trusted folder's project skills could come first once
 Quip's project trust decisions reach discovery. Project roots
 hold text the model reads, so project trust does not gate them, and
 `project = false` in `[skills]` turns them off. A project root that is also a
@@ -6582,7 +6587,9 @@ enters the conversation.
 Quip looks for `*.md` directly under the working directory's `.quip/prompts`
 and the `prompts` folder of the reference agent's project folder, then under
 `prompts` in the Quip config and compatible agent directories. The first matching
-name wins. Built-in commands keep their names, including Quip's own, such as
+name wins. A later file of that name is reported as a collision unless it is
+the same file, reached through another path, or its bytes match the template
+that loaded, read within 16 MiB for one load. Built-in commands keep their names, including Quip's own, such as
 `/permissions`, `/goal` and `/agents`: a template with one of those names
 needs another name.
 For more templates, set `prompt_paths = ["~/more prompts", "review.md"]`

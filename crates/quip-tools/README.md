@@ -322,7 +322,9 @@ traversal limit, and the skill limits count only skills that load. In every
 root, a skill without a `name` takes the name of the directory discovery found
 it in, before symlinks are resolved. Duplicate names keep the earlier source,
 and a skill that shadows a built-in one is not reported; canonical inode
-identity deduplicates symlinks and hard links. Directory entries are sorted,
+identity deduplicates symlinks and hard links, and a later copy whose bytes
+match the loaded file is not reported either (only copies of the same length
+are read, within 16 MiB per discovery). Directory entries are sorted,
 hidden directories are skipped except `.system`, and traversal has depth,
 entry, directory, path-byte, skill-count, and index-byte limits. A skill
 directory stops traversal below that directory. Limits and malformed metadata

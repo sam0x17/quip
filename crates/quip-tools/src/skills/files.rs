@@ -63,6 +63,16 @@ pub(super) fn bounded_read(path: &Path, limit: usize) -> Result<Vec<u8>, SkillEr
     Ok(bytes)
 }
 
+/// Whether the files at `first` and `second` hold the same bytes. A file
+/// over `limit` bytes, or one that cannot be read or changes while it is
+/// read, counts as different.
+pub(super) fn same_bytes(first: &Path, second: &Path, limit: usize) -> bool {
+    match (bounded_read(first, limit), bounded_read(second, limit)) {
+        (Ok(first), Ok(second)) => first == second,
+        _ => false,
+    }
+}
+
 /// Reads the skill file at `path`, whose name, when its frontmatter gives
 /// none, is `fallback_name`: the name of the directory discovery found it
 /// in, which `None` reports as not UTF-8.

@@ -260,6 +260,12 @@ journal format or the library APIs.
 
 ### Changed
 
+- A skill or prompt template found again under a later root is no longer
+  reported as a name collision when its bytes match the one that loaded,
+  such as a skill kept in both `~/.codex/skills` and `~/.claude/skills`, nor
+  is a template file reached again through a link, as a skill file already
+  was not. A copy whose text differs is still reported, and the first copy
+  is still the one used.
 - `/reload` asks the daemon to reload the chat: it restarts the chat's MCP
   connections, unless a turn runs, and its extension processes, then lists
   its context files, templates, skills and extensions again and rebuilds the
