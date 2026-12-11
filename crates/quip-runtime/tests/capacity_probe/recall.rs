@@ -161,7 +161,9 @@ async fn markers_sit_at_the_filler_s_ends_and_thirds_before_the_image() {
         let share = offset as f64 / filled.len() as f64;
         assert!((share - index as f64 / 3.0).abs() < 0.01, "{share}");
     }
-    assert!(instruction.contains("markers A, B, C and D"));
+    assert!(instruction.contains("codes of markers A, B, C and D"));
+    // The request offers the tools, so the instruction rules out calling one.
+    assert!(instruction.ends_with("Answer in text; do not call a tool."));
 
     // The image is oMLX's largest, and the token count charges it as such.
     let quip_models::ImageSource::Inline { media_type, bytes } = image else {

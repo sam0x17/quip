@@ -37,9 +37,14 @@ pub const MAX_SIZING_COUNTS: u32 = 3;
 /// Characters per filler token assumed before calibration.
 const INITIAL_CHARS_PER_TOKEN: f64 = 4.0;
 const LABELS: [char; 4] = ['A', 'B', 'C', 'D'];
+/// What the model is asked after the filler and image. The request offers
+/// production's tool schemas, so the instruction rules out a tool call: on
+/// the RTX 4090, without that sentence, the model opened a tool call for 20
+/// of 20 prompts of 6,000 tokens, and only 4 of the calls held the codes.
+/// With it, 19 of 20 answered with the codes, and 4 of 4 at 179,000 tokens.
 const INSTRUCTION: &str = "On the first line, write the codes of markers A, B, C and D in that \
                            order, separated by single spaces. Then write the numbers from 1 \
-                           upward, one per line.";
+                           upward, one per line. Answer in text; do not call a tool.";
 /// Common words, mixed so the filler exercises attention on varied
 /// sequences. None can be mistaken for a marker.
 const WORDS: [&str; 64] = [
