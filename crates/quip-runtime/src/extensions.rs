@@ -1650,15 +1650,33 @@ impl ChatScope {
         };
         let entry = open.as_mut().expect("started extension");
         entry.last_used = Instant::now();
+        // A process that exited since it started is started again inside
+        // the session, which checks access once more before the command is
+        // written, so a decision revoked during that start refuses it.
         let result = entry
             .session
-            .run_command(command, arguments, cancellation)
+            .run_command(command, arguments, cancellation, || {
+                self.still_admits(&extension).is_ok()
+            })
             .await;
         entry.last_used = Instant::now();
         let running = entry.session.is_running();
         let description = entry.session.description().cloned();
         drop(open);
         match result {
+            Err(ExtensionHostError::Disabled) => {
+                let message = self
+                    .still_admits(&extension)
+                    .err()
+                    .unwrap_or_else(|| COMMAND_CHANGED.into());
+                self.record(
+                    &extension,
+                    running,
+                    Some(message.clone()),
+                    description.as_ref(),
+                );
+                outcome.failure = Some(message);
+            }
             Ok(reply) => {
                 self.record(&extension, running, None, description.as_ref());
                 outcome.output = reply.output;

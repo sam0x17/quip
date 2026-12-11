@@ -2544,7 +2544,9 @@ Running one of its commands fails with `project extension is ignored until
 trusted (/trust)`. Before each model request, command listing and command, the
 daemon scans the chat's folder again, and before each call or command is sent
 or a process starts, also after waiting for a busy process, it reads the saved
-decisions again. An executable that changed since the decision leaves the next
+decisions again. A call or command whose process exited after these checks
+starts a new one and reads the decisions once more before it is sent, so a
+decision revoked while that process started refuses it. An executable that changed since the decision leaves the next
 request's tools, its process stops within seconds, and nothing starts it again
 until a new decision covers it; one saved again with the same bytes has not
 changed, and its process keeps running. A decision saved elsewhere, such as by

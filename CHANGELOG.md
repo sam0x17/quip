@@ -288,6 +288,11 @@ journal format or the library APIs.
 
 ### Changed
 
+- `quip-tools`: `ExtensionSession::run_command` takes a `dispatch` check, as
+  `call_tool` does, which it runs before starting a process and again just
+  before it writes the command, so a process started again for the command
+  never receives it once the caller's access check fails. Callers pass
+  `|| true` to keep the old behaviour.
 - `quip mcp status NAME` prints a list of every server of that name, the
   global one and each project folder's, in place of a single server.
 - `quip extension status NAME` prints a list of every extension of that name,

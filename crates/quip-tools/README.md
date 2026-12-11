@@ -225,8 +225,12 @@ as six bytes, so a result within the output limit can still exceed a frame;
 
 With `native`, `native::extension::ExtensionSession` hosts one process.
 `start` spawns it in its own process group with a cleared environment plus the
-supplied variables and negotiates the session. Calls have the configured
-deadline. A call that times out, loses its process, or receives a malformed,
+supplied variables and negotiates the session. `call_tool` and `run_command`
+take a `dispatch` check, which they run before starting a process and again
+just before writing the request, and refuse with
+`ExtensionHostError::Disabled` when it returns false, so a process started
+again for a request never receives it once the caller's access is withdrawn.
+Calls have the configured deadline. A call that times out, loses its process, or receives a malformed,
 mismatched, or undeclared reply stops and reaps the process group and returns
 an error for which `effect_uncertain` is true. A call cancelled while its
 request is still being written is not dispatched, but the process is stopped
