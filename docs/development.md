@@ -282,7 +282,8 @@ configuration can also use `kind = "environment"` and a variable `name`.
 `settings update --stdin` for a complete TOML document,
 `settings update --system-prompt-stdin` for just the custom prompt, or
 `settings set PATH VALUE` for one setting, such as
-`settings set ui.tui_mode regular` or
+`settings set ui.tui_mode regular`, `settings set capacity.gpus 0,1`,
+`settings set capacity.gpus all` or
 `settings set 'thinking.models."qwen3.5"' low`. `PATH` is a dotted TOML key;
 quote a key that contains a dot. `VALUE` is read as a TOML literal (`false`,
 `5`, `"text"`) when the setting accepts it, and otherwise as text.
@@ -711,8 +712,9 @@ cgroup namespace, such as `docker run --memory 64g`, the container's limit sits
 at the root of the visible cgroup tree, and it counts as well.
 
 Naming the GPUs a launch uses takes `nvidia-smi`, which the terminal must not
-wait for. Each engine launch and `quip probe --plan` read the inventory with
-it and, on a host that lists more than one GPU, write `capacity/gpus.json`: owner-only, at most
+wait for. Each engine launch, `quip probe --plan` and `quip settings set
+capacity.gpus` read the inventory with it and, on a host that lists more than
+one GPU, write `capacity/gpus.json`: owner-only, at most
 16 KiB, schema 1, with the device and detail rows and the `/proc` driver
 version. Every other receipt lookup, `/settings` among them, reads only
 `/proc` and that file. A host that lists at most one GPU reads nothing more.
@@ -962,6 +964,23 @@ removes the table. `quip settings set` changes every key:
   GPU that can run it, in CUDA order (qualified models first, then each by
   ascending UUID), which is the GPU earlier releases chose whenever that GPU
   is chosen.
+
+  `quip settings set capacity.gpus` takes `all`, which removes the key as
+  `--unset` does, `nvidia-smi` indexes such as `0,1`, UUID prefixes of at
+  least 8 hexadecimal digits such as `GPU-e97ced9a`, full UUIDs, or a TOML
+  array of them, and saves the full UUIDs, lowercase and sorted. It reads the
+  GPUs with `nvidia-smi` and refuses a list on another backend or host, an
+  index or prefix that names no listed GPU, a GPU that cannot run the model,
+  such as `capacity.gpus: GPU 2 cannot run the model: compute 6.1, needs
+  8.9`, and a choice that leaves no listed GPU the model can use:
+  `capacity.gpus must include at least one GPU this host can use: GPU 0
+  (GPU-e97ced9a…) or GPU 1 (GPU-f3a81c52…)`. A full UUID the driver does not
+  list is kept beside one it does. When the GPUs cannot be listed, full UUIDs
+  are saved unchecked and an index or prefix is refused. The receipt's
+  `notes` say which GPU the engine uses from its next start and the context
+  it runs at until a probe measures the choice, whether the choice names
+  every listed GPU, so a GPU added later is left out, and which chosen GPUs
+  the driver does not list.
 
 The daemon keeps the engine's capacity health in
 `capacity/health-<backend>-<model>.json`, for the receipt the engine runs
