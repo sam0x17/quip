@@ -290,9 +290,18 @@ daemon still reads it.
 `"dark"` or `"light"`, or two names as `"light/dark"`, the first for a light
 terminal and the second for a dark one. Leaving it out means Pi's generated
 `system` theme. Only its length is checked, at most 4096 bytes without NUL, so
-a misspelled or missing theme never makes the settings unreadable; the terminal
-will fall back to `system` for a name it cannot load, as Pi does. The
-top-level `theme_paths = ["~/themes", "work/solarized.json"]` lists more Pi
+a misspelled or missing theme never makes the settings unreadable. The terminal
+applies the theme when it starts, before the first frame. For a pair it takes
+the light or dark name from the background color the terminal reports, else
+from `COLORFGBG`, else dark, and chooses again when the terminal's reply
+arrives. A name it cannot load falls back to `system` with Pi's notice:
+
+```text
+Error: Failed to load theme "solarized": Theme not found: solarized
+Fell back to the system theme.
+```
+
+The top-level `theme_paths = ["~/themes", "work/solarized.json"]` lists more Pi
 theme files or directories. Unlike Pi's `themes` setting, each entry is a plain
 path: Pi's glob entries (with `*` or `?`) and its `!pattern`, `+path` and
 `-path` overrides are not supported yet. Such an entry still loads and is kept
@@ -300,11 +309,13 @@ as written, so a list copied from Pi never makes the settings unreadable. A
 relative entry starts at the config directory, not at the chat's working
 directory as `prompt_paths` does, and a leading `~` names the home directory.
 It takes at most 128 nonempty UTF-8 paths of at most 4096 bytes each, without
-NUL. The terminal does not apply either setting yet. Neither is written at its
-default, but a `theme_paths = []` written by hand stays in the file, and saving
-it reports no change. A build from before these keys refuses a file that
-contains either key, even `theme_paths = []`, so remove them before rolling
-back to one.
+NUL. The terminal reads both keys when it starts, and the settings panel cannot
+choose a theme yet, so a change takes effect in the next terminal. Neither is
+written at its default, but a `theme_paths = []` written by hand stays in the
+file, and saving it reports no change. A build from before these keys refuses a
+file that contains either key, even `theme_paths = []`, so remove them before
+rolling back to one. [Theme files](#theme-files) describes where the terminal
+looks for themes and how it reports problems with them.
 
 `quip engine stop` stops the managed inference backend while the daemon stays
 running. The stop inhibits automatic loading across daemon restarts.
@@ -1937,8 +1948,10 @@ without a size. Images in user messages keep Quip's
 `[Image: <type>, <bytes> bytes, blob <hash>]` line, where Pi shows only the
 message text. The terminal does not draw images inline yet.
 
-Colors follow Pi's generated `system` theme. At startup the client asks the
-terminal for its foreground, background and 16 palette colors. It draws with
+Colors follow the theme that `[appearance] theme` names, or Pi's generated
+`system` theme without one. A theme file, or Pi's built-in `dark` or `light`,
+colors the first frame. For the `system` theme, the client asks the terminal at
+startup for its foreground, background and 16 palette colors. It draws with
 Pi's ANSI fallbacks until they arrive, then repaints everything, including
 saved Markdown, with colors solved from them. Transcript notices and labels
 use the theme tokens of their Pi counterparts: status and history notices,
@@ -1946,7 +1959,8 @@ truncation notes and imported-entry notes use `dim`, interrupted output `error`,
 unexecuted tool fragments `warning`, and the labels of custom messages, skills,
 panels and agent activity a bold `customMessageLabel`. As in Pi, the text of
 those cards uses `customMessageText`, but their labels and the headings, quotes
-and code in their Markdown do not. The Q logo keeps its own colors.
+and code in their Markdown do not. The Q logo keeps its own colors under every
+theme, and picks them from the background the terminal reports.
 
 | Control | Behavior |
 | --- | --- |
@@ -2194,6 +2208,45 @@ The resume picker opens on that screen
 before entering the default fullscreen chat. `quip resume` opens the All view
 when another project has a running or waiting chat. Use Tab to switch scopes.
 In-chat MCP server controls are in development.
+
+### Theme files
+
+When it starts, the terminal gathers Pi theme files in Pi's order, and the
+first file to claim a name keeps it:
+
+1. each `theme_paths` entry, in order. An entry that does not exist is skipped
+   without a note;
+2. the `.json` files in `themes` under the config directory, `~/.quip/themes`
+   by default;
+3. the `.json` files in `themes` under Pi's agent directory
+   (`PI_CODING_AGENT_DIR`, else `~/.pi/agent`).
+
+A directory loads its `.json` files in name order. It follows symlinks to
+files and skips subdirectories and names that start with a dot. A file reached
+twice loads once. A theme named `system` is ignored, because `system` always
+means Pi's generated theme, and a theme named `dark` or `light` replaces Pi's
+built-in one. A name that none of these files claims is looked up as
+`<name>.json` in the two `themes` directories, as Pi looks in its own, and a
+name found nowhere fails with Pi's `Theme not found: <name>`.
+
+When two files claim one name, or a file cannot be read or loaded, a
+`[Theme conflicts]` section follows the header, whether or not the header is
+expanded. It uses Pi's layout and colors, with paths under the home directory
+shortened to `~`:
+
+```text
+[Theme conflicts]
+  "solarized" collision:
+    ✓ user ~/work/solarized.json
+    ✗ ~/.quip/themes/solarized.json (skipped)
+  ~/.pi/agent/themes/broken.json
+    Variable reference not found: base03
+```
+
+The label after `✓` is Pi's: `user` for a `theme_paths` entry and
+`auto (user)` for a file in either `themes` directory. Escape sequences and
+other control characters are removed from theme names and paths before they
+are drawn, so a theme file cannot send them to the terminal.
 
 ### Print, piped input, and JSONL
 
@@ -2622,6 +2675,25 @@ The theme reader differs from Pi's in three ways:
   each case.
 - Quip skips theme files over 256 KiB and rejects names over 1024 bytes, which
   Pi does not.
+
+Theme discovery follows Pi 1.8.0's resource loader (`resource-loader.js` and
+`package-manager.js`), with its precedence, source labels and diagnostic text.
+It differs in these ways:
+
+- Quip also reads `themes` under its own config directory, between
+  `theme_paths` and Pi's agent directory, and looks up a theme by name there as
+  well as in Pi's directory.
+- `theme_paths` entries are plain paths, without Pi's patterns and overrides.
+- Pi searches a directory named in its `themes` setting recursively, skipping
+  `node_modules`. It also honours `.gitignore`, `.ignore` and `.fdignore` files
+  there and in its own `themes` directory. Quip reads only a directory's top
+  level and ignores those files.
+- Pi reads a directory in the order the file system returns. Quip sorts by file
+  name, so which file wins a collision does not depend on the file system.
+- One directory loads at most 256 theme files and one startup reads at most
+  4 MiB of theme files. Past either limit the rest are skipped, with a note
+  under `[Theme conflicts]` that Pi has no counterpart for. A file over 256 KiB
+  is skipped with the note `theme file exceeds 256 KiB`.
 
 The terminal's key bindings follow Pi 1.8.0's keybinding code, recorded in
 `crates/quip-tui/tests/fixtures/pi-keys.json` by the `pi-keys.mjs` script next
