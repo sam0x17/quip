@@ -30,10 +30,7 @@ async fn a_prompt_replacing_a_paused_turn_waits_for_it_and_keeps_the_draft_when_
             reply_result(
                 &mut stream,
                 &first,
-                Err(ProtocolError::new(
-                    ErrorCode::Busy,
-                    "previous executor is still finishing; retry the same command ID",
-                )),
+                Err(ProtocolError::new(ErrorCode::Busy, EXECUTOR_FINISHING)),
             )
             .await;
             let retry = read_request(&mut stream).await;
@@ -76,6 +73,73 @@ async fn a_prompt_replacing_a_paused_turn_waits_for_it_and_keeps_the_draft_when_
                 if message == LAUNCH_PROMPT_WHILE_UNFINISHED && draft == "start over λ"
         ));
         assert!(worker.pending.is_none() && worker.run.is_none());
+        server.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+/// Only the answer that names the replaced turn's finishing executor shows
+/// the waiting status: another Busy answer that asks for the same command
+/// again, such as the active-run limit, keeps the daemon's own text.
+#[tokio::test]
+async fn a_prompt_replacing_a_paused_turn_names_other_busy_answers_as_they_are() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_directory, paths, listener) = fixture();
+        let (session, branch) = session();
+        let lease = RunLease {
+            run_id: RunId::new(),
+            epoch: 3,
+        };
+        let limit = "active-run limit reached; retry the same command ID";
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            let first = read_request(&mut stream).await;
+            let ClientAction::StartTurn(sent) = &first.action else {
+                panic!("expected a turn");
+            };
+            let sent = sent.clone();
+            reply_result(
+                &mut stream,
+                &first,
+                Err(ProtocolError::new(ErrorCode::Busy, limit)),
+            )
+            .await;
+            let retry = read_request(&mut stream).await;
+            assert!(
+                matches!(&retry.action, ClientAction::StartTurn(command) if *command == sent),
+                "the retry changed the command"
+            );
+            reply_result(
+                &mut stream,
+                &retry,
+                Err(ProtocolError::new(ErrorCode::Busy, EXECUTOR_FINISHING)),
+            )
+            .await;
+        });
+        let mut worker = worker(paths);
+        let (updates, mut rx) = mpsc::channel(8);
+        worker.updates = updates;
+        worker.attached = Some(session.clone());
+        worker.branch = Some(branch.clone());
+        worker
+            .handle(Action::Submit {
+                session,
+                branch,
+                text: "start over".into(),
+                attachments: Vec::new(),
+                supersede: Some(lease),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(rx.recv().await, Some(Update::Status(status))
+            if status != supersede::WAITING && status.contains(limit)));
+        assert!(worker.pending.is_some(), "the prompt was dropped");
+        worker.finish_pending().await.unwrap();
+        assert!(matches!(rx.recv().await, Some(Update::Status(status))
+            if status == supersede::WAITING));
+        assert!(worker.pending.is_some(), "the prompt was dropped");
         server.await.unwrap();
     })
     .await

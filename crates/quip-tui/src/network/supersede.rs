@@ -4,7 +4,7 @@
 //! with `/run-resume` as the way to continue.
 
 use super::{After, Pending, Update, launch_prompt::LAUNCH_PROMPT_WHILE_UNFINISHED};
-use quip_types::{ClientAction, Command, ErrorCode, ProtocolError};
+use quip_types::{ClientAction, Command, EXECUTOR_FINISHING, ErrorCode, ProtocolError};
 
 /// The status while the replaced turn's executor finishes.
 pub(super) const WAITING: &str = "Waiting for the paused turn to stop; your prompt is sent next…";
@@ -16,6 +16,13 @@ pub(super) fn replaces(pending: &Pending) -> bool {
         ClientAction::StartTurn(request)
             if matches!(request.command, Command::BeginTurn { supersede: Some(_), .. })
     )
+}
+
+/// Whether `error` holds back a prompt that replaces a turn only until that
+/// turn's executor finishes. Other answers that ask for the same command
+/// again, such as the active-run limit, keep their own status.
+pub(super) fn waits_for_executor(pending: &Pending, error: &ProtocolError) -> bool {
+    replaces(pending) && error.code == ErrorCode::Busy && error.message == EXECUTOR_FINISHING
 }
 
 /// The update for the daemon's refusal of a prompt that replaces a turn:

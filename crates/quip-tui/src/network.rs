@@ -1680,7 +1680,7 @@ impl Worker {
                         "The daemon is busy; retrying the delete…".to_owned()
                     }
                     (After::Submit { .. }, TuiError::Runtime(RuntimeError::Remote(error)))
-                        if supersede::replaces(&pending) && transient_busy(error) =>
+                        if supersede::waits_for_executor(&pending, error) =>
                     {
                         supersede::WAITING.to_owned()
                     }
