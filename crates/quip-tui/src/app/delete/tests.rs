@@ -270,6 +270,7 @@ fn delete_refuses_arguments_missing_chats_and_owned_work() {
         output: String::new(),
         truncated: false,
         artifact: None,
+        output_offset: 0,
     });
     app.command("/delete", &tx);
     assert_eq!(app.status, SHELL_RUNNING);
@@ -322,6 +323,8 @@ fn reattaching_the_same_chat_keeps_its_running_extension_command() {
             branch: branch.clone(),
             nodes: Vec::new(),
             run: None,
+            summaries: Vec::new(),
+            names: Default::default(),
         });
     };
     app.extension_running = Some("hello".into());
@@ -358,6 +361,8 @@ fn errors_attachments_and_other_actions_close_the_dialog() {
         branch,
         nodes: Vec::new(),
         run: None,
+        summaries: Vec::new(),
+        names: Default::default(),
     });
     assert!(app.delete_dialog.is_none());
 
@@ -385,6 +390,7 @@ fn a_deleted_chat_leaves_no_state_and_its_notice_survives_the_picker() {
     app.goal = Some(GoalCard {
         objective: "goal".into(),
         status: GoalStatusKind::Paused,
+        blocked_on: None,
     });
     app.input_queue = Some((session.active_branch, Vec::new()));
     app.editor.set_text("unsent words").unwrap();
@@ -815,6 +821,8 @@ fn a_failed_picker_reload_or_attach_drops_the_delete_notice() {
         branch,
         nodes: Vec::new(),
         run: None,
+        summaries: Vec::new(),
+        names: Default::default(),
     });
     assert!(app.picker_notice.is_none());
     app.update(Update::Picker(Vec::new()));
@@ -869,6 +877,8 @@ fn an_unnamed_chat_is_named_by_its_first_prompt() {
             created_at: 1,
         }],
         run: None,
+        summaries: Vec::new(),
+        names: Default::default(),
     });
     open(&mut app, &tx);
     let text = screen(&mut app, 100, 30);

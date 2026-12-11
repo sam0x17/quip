@@ -1,6 +1,8 @@
 //! Pi 1.8.0 dialog widgets: the MCP manager's framed menu (`extensions/mcp/ui.js`),
 //! pi-tui's `SelectList`, and the extension `Selector`
-//! (`modes/interactive/components/extension-selector.js`). Rendering is pure;
+//! (`modes/interactive/components/extension-selector.js`), which Pi uses for
+//! its own questions too: `/import`'s confirmation, the missing working
+//! directory choice and `/mcp reconnect`'s server choice. Rendering is pure;
 //! the caller owns the dock and routes keys here.
 //! See ../PI-LICENSE for the upstream MIT notice.
 
@@ -603,7 +605,14 @@ pub(crate) enum SelectorKey {
 /// server choice: a `border` rule, the `accent` bold title, an optional
 /// description in `text`, up to ten options with `→ ` in `accent` before
 /// the selected one, the navigation hints and a closing rule. Up/`k` and
-/// Down/`j` stop at the ends.
+/// Down/`j` stop at the ends. Long titles and options wrap as pi-tui's
+/// `Text` wraps them, at word boundaries with one column of padding,
+/// continuing at the padding column; a line break in the title starts a new
+/// row, as in Pi's confirmations.
+///
+/// mcp-reload §3.9 specifies this selector with "no wrap", but Pi 1.8.0
+/// wraps both, as `.local/verification/env-missing-cwd-*.py` show at 50
+/// columns.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Selector {
     title: String,

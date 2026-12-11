@@ -662,6 +662,37 @@ fn unknown_settings_are_named_only_by_a_plain_key() {
     assert!(!error.to_string().contains(secret));
 }
 
+/// `[appearance.collapse]` is additive on schema 1. It is written only when a
+/// switch differs from its default, so a file whose switches all keep their
+/// defaults still reads in an older build. A file that sets one does not:
+/// that build refuses the unknown `collapse` key until the table is removed.
+#[test]
+fn transcript_switches_round_trip_and_are_written_only_when_changed() {
+    let mut settings = Settings::default();
+    assert!(settings.appearance.hide_thinking);
+    let compact = settings.to_toml().unwrap();
+    assert!(!compact.contains("appearance"), "{compact}");
+    settings.appearance = quip_types::Appearance::pi();
+    let pi = settings.to_toml().unwrap();
+    assert!(pi.contains("[appearance.collapse]"), "{pi}");
+    assert!(pi.contains("hide_thinking = false"), "{pi}");
+    assert!(pi.contains("changes = false"), "{pi}");
+    let read = Settings::from_toml(&pi).unwrap();
+    assert_eq!(read.appearance, quip_types::Appearance::pi());
+    // One switch left out keeps its default; a key no build knows is refused.
+    let base = Settings::default().to_toml().unwrap();
+    let read =
+        Settings::from_toml(&format!("{base}\n[appearance.collapse]\nshell = false\n")).unwrap();
+    assert!(!read.appearance.collapse.shell && read.appearance.collapse.reads);
+    assert!(read.appearance.hide_thinking);
+    let error = Settings::from_toml(&format!("{base}\n[appearance.collapse]\ndiffs = false\n"))
+        .unwrap_err();
+    assert!(
+        matches!(&error, SettingsError::UnknownSetting(name) if name == "diffs"),
+        "{error}"
+    );
+}
+
 #[test]
 fn unsafe_directory_permissions_are_rejected_without_chmod() {
     let fixture = Fixture::new();
@@ -794,6 +825,7 @@ fn persisted_execution_and_skill_preferences_reach_the_executor() {
     settings.skills.claude_plugins = false;
     settings.skills.user = false;
     settings.skills.project = false;
+    settings.skills.builtin = false;
     settings.skills.additional_dirs = vec![PathBuf::from("~/custom skills")];
     settings.skills.disabled_skills = vec!["disabled-skill".into()];
     let roundtrip = Settings::from_toml(&settings.to_toml().unwrap()).unwrap();
@@ -822,6 +854,7 @@ fn persisted_execution_and_skill_preferences_reach_the_executor() {
     assert!(!execution.skill_settings.claude_plugins);
     assert!(!execution.skill_settings.user);
     assert!(!execution.skill_settings.project);
+    assert!(!execution.skill_settings.builtin);
     assert_eq!(
         execution.skill_settings.additional_dirs,
         settings.skills.additional_dirs
@@ -830,6 +863,18 @@ fn persisted_execution_and_skill_preferences_reach_the_executor() {
         execution.skill_settings.disabled_skills,
         settings.skills.disabled_skills
     );
+}
+
+#[test]
+fn built_in_skills_are_on_by_default_and_written_only_when_turned_off() {
+    let defaults = Settings::default().to_toml().unwrap();
+    assert!(!defaults.contains("builtin"), "{defaults}");
+    assert!(Settings::from_toml(&defaults).unwrap().skills.builtin);
+    let mut settings = Settings::default();
+    settings.skills.builtin = false;
+    let text = settings.to_toml().unwrap();
+    assert!(text.contains("builtin = false"), "{text}");
+    assert!(!Settings::from_toml(&text).unwrap().skills.builtin);
 }
 
 #[test]

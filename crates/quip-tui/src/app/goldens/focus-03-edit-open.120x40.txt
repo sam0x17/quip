@@ -1,0 +1,40 @@
+                                                                                                                       │
+ edit src/calc.py                                                                                                      │
+                                                                                                                       │
+     ...                                                                                                               │
+  19     return a / b                                                                                                  │
+  20                                                                                                                   │
+  21                                                                                                                   │
+  22 def mean(values):                                                                                                 │
+ -23     # BUG: integer division truncates the mean                                                                    │
+ -24     return sum(values) // len(values)                                                                             │
+ +23     if not values:                                                                                                │
+ +24         raise ValueError("mean of empty sequence")                                                                █
+ +25     return sum(values) / len(values)                                                                              █
+  25                                                                                                                   █
+  26                                                                                                                   █
+  27 def round_money(x):                                                                                               █
+ -28     # BUG: rounds half down                                                                                       █
+ -29     return int(x * 100) / 100                                                                                     █
+ +29     from decimal import Decimal, ROUND_HALF_UP                                                                    █
+ +30                                                                                                                   █
+ +31     return float(Decimal(str(x)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))                               █
+  30                                                                                                                   █
+  31                                                                                                                   █
+  32 def percent(part, whole):                                                                                         █
+  33     return 100 * part / whole                                                                                     █
+     ...                                                                                                               █
+                                                                                                                       █
+                                                                                                                       │
+ Adding edge-case tests.                                                                                               │
+                                                                                                                       │
+ Created tests/test_edge.py (32 lines)                                                                                 │
+                                                                                                                       │
+ Re-running the suite.                                                                                                 │
+                                          ↓ Jump to latest message · Ctrl+End                                          │
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+/work/fixture/project (main)
+↑12k ↓384 0.2%/1.0M (auto)                                                                            local-qwen4 • high

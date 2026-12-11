@@ -154,6 +154,9 @@ pub(crate) struct SessionResources {
     paths: RuntimePaths,
     /// `None` without inference.
     turns: Option<Arc<TurnResources>>,
+    /// Kept so `prompt_paths` reads reuse the last parse. A store that could
+    /// not be opened at startup is opened again on each query.
+    settings: Option<SettingsStore>,
     admission: Arc<Semaphore>,
 }
 
@@ -162,6 +165,7 @@ impl SessionResources {
         Self {
             paths: paths.clone(),
             turns: turns.map(Arc::new),
+            settings: SettingsStore::open(&paths.config).ok(),
             admission: Arc::new(Semaphore::new(4)),
         }
     }
@@ -228,6 +232,7 @@ impl SessionResources {
             .map_err(store_error)?;
         let paths = self.paths.clone();
         let turns = self.turns.clone();
+        let store = self.settings.clone();
         let root = session.parent_id.is_none();
         let environment = chat.map(|chat| chat.environment.clone());
         preparation::readonly(
@@ -241,13 +246,13 @@ impl SessionResources {
                         .map_err(|e| e.to_string())?,
                     (None, None) => Vec::new(),
                 };
-                let cwd = Path::new(&session.cwd);
-                let settings =
-                    match SettingsStore::open(&paths.config).and_then(|store| store.load()) {
-                        Ok(snapshot) => Ok(Some(snapshot.settings)),
-                        Err(SettingsError::Missing) => Ok(None),
-                        Err(error) => Err(error.to_string()),
-                    };
+                let cwd = Path::new(session.effective_cwd());
+                let store = store.map_or_else(|| SettingsStore::open(&paths.config), Ok);
+                let settings = match store.and_then(|store| store.load_cached()) {
+                    Ok(snapshot) => Ok(Some(snapshot.settings.clone())),
+                    Err(SettingsError::Missing) => Ok(None),
+                    Err(error) => Err(error.to_string()),
+                };
                 let inventory = |settings| {
                     Inventory {
                         cwd,

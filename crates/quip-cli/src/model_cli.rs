@@ -1,16 +1,18 @@
-use crate::asset_download::{self, ProgressDisplay};
+use crate::asset_download::{self, ModelFetch, ProgressDisplay};
 use clap::{Args, Subcommand, builder::PossibleValuesParser};
 #[cfg(target_os = "linux")]
 pub(crate) use quip_models::catalog::linux_download_manifest as platform_manifest;
 #[cfg(not(target_os = "linux"))]
 pub(crate) use quip_models::catalog::mac_download_manifest as platform_manifest;
-use quip_models::catalog::{CatalogEntry, DEFAULT_MODEL_ID, MODEL_CATALOG, catalog_entry};
+use quip_models::catalog::{
+    CatalogEntry, DEFAULT_MODEL_ID, MODEL_CATALOG, PinnedArtifact, catalog_entry,
+};
 use quip_models::download::{DownloadCancellation, DownloadError};
 #[cfg(target_os = "linux")]
 pub(crate) use quip_runtime::engine::llama_weights as platform_weights;
 #[cfg(not(target_os = "linux"))]
 pub(crate) use quip_runtime::engine::omlx as platform_weights;
-use quip_runtime::settings::{SettingsError, SettingsStore};
+use quip_runtime::settings::{Settings, SettingsError, SettingsStore};
 use std::{
     fs, io,
     path::{Path, PathBuf},
@@ -19,7 +21,7 @@ use std::{
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod settings_transfer;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-pub(crate) use settings_transfer::stage_settings_model;
+pub(crate) use settings_transfer::{Stage, stage_settings_model};
 
 pub(crate) fn model_name(entry: &CatalogEntry) -> &'static str {
     if cfg!(target_os = "linux") {
@@ -29,6 +31,16 @@ pub(crate) fn model_name(entry: &CatalogEntry) -> &'static str {
         }
     } else {
         entry.name
+    }
+}
+
+/// The catalog pin of `entry` on this platform. Pirate Face is asked for its
+/// repository first when a download falls back.
+pub(crate) fn platform_source(entry: &CatalogEntry) -> &PinnedArtifact {
+    if cfg!(target_os = "linux") {
+        &entry.linux_candidate.model_artifact
+    } else {
+        &entry.mac_artifact
     }
 }
 
@@ -72,12 +84,12 @@ pub(crate) async fn run(config: &Path, action: &ModelAction) -> Result<()> {
         }
         Err(error) => return Err(error.into()),
     };
-    let destination = destination(&store, &config, model, args.destination.as_deref())?;
+    let (destination, settings) = destination(&store, &config, model, args.destination.as_deref())?;
     if platform_weights::verified_model_path(&config, model.id, &destination).is_err() {
+        let fetch = ModelFetch::for_settings(&settings, model, &manifest, &destination);
         let token = DownloadCancellation::new();
         let operation = async {
-            asset_download::run_cancellable(&manifest, &destination, model_name(model), &token)
-                .await?;
+            asset_download::run_model_fetch(fetch, &token).await?;
             verify_model(&config, model, &destination, manifest.total_bytes(), &token).await
         };
         tokio::pin!(operation);
@@ -97,12 +109,16 @@ pub(crate) async fn run(config: &Path, action: &ModelAction) -> Result<()> {
     Ok(())
 }
 
+/// The directory `model` downloads into, and the settings it was chosen
+/// under: the settings file as it is when the download starts, with any
+/// override saved into it, or the defaults without one. The download follows
+/// these settings, `pirate_face_fallback` included.
 fn destination(
     store: &SettingsStore,
     config: &Path,
     model: &CatalogEntry,
     override_path: Option<&Path>,
-) -> Result<PathBuf> {
+) -> Result<(PathBuf, Settings)> {
     let override_path = override_path.map(absolute).transpose()?;
     // An unrelated settings edit may win the first write. Re-read its fields
     // and validate the destination against the new snapshot before saving.
@@ -129,7 +145,7 @@ fn destination(
         if override_path.is_none()
             || settings.model_storage.locations.get(model.id) == Some(&selected)
         {
-            return Ok(selected);
+            return Ok((selected, settings));
         }
         settings
             .model_storage
@@ -140,7 +156,7 @@ fn destination(
             None => store.initialize(settings),
         };
         match result {
-            Ok(_) => return Ok(selected),
+            Ok(saved) => return Ok((selected, saved.settings)),
             Err(SettingsError::AlreadyExists | SettingsError::Conflict) => continue,
             Err(error) => return Err(error.into()),
         }
@@ -268,6 +284,57 @@ mod tests {
         );
     }
 
+    /// `run` builds its fetch from the settings `destination` returns, so a
+    /// stored `pirate_face_fallback = false` keeps the download off the swarm.
+    #[test]
+    fn downloads_follow_the_fallback_setting_in_the_settings_file() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().canonicalize().unwrap();
+        let config = home.join(".quip");
+        let store = SettingsStore::open(&config).unwrap();
+        let model = catalog_entry(DEFAULT_MODEL_ID).unwrap();
+        let manifest = platform_manifest(model).unwrap();
+        let fallback = |override_path: Option<&Path>| {
+            let (destination, settings) =
+                destination(&store, &config, model, override_path).unwrap();
+            let fetch = ModelFetch::for_settings(&settings, model, &manifest, &destination);
+            // Each platform falls back to the repository it downloads from.
+            assert_eq!(*fetch.source, *platform_source(model));
+            fetch.fallback
+        };
+        // No settings file yet: the default, on.
+        assert!(fallback(None));
+        assert!(!config.join("settings.toml").exists());
+        let initial = store.initialize(Settings::default()).unwrap();
+        assert!(fallback(None));
+        let document = initial.toml.replace(
+            "revision = 0\n",
+            "revision = 0\npirate_face_fallback = false\n",
+        );
+        assert!(
+            document.contains("pirate_face_fallback = false"),
+            "{document}"
+        );
+        store.update_document(&initial.stamp, &document).unwrap();
+        assert!(!fallback(None));
+        // A destination saved with the download keeps the setting off.
+        assert!(!fallback(Some(&home.join("elsewhere"))));
+        let saved = store.load().unwrap().settings;
+        assert!(!saved.pirate_face_fallback);
+        assert_eq!(
+            saved.model_storage.locations.get(model.id),
+            Some(&home.join("elsewhere"))
+        );
+        if cfg!(target_os = "linux") {
+            assert_eq!(
+                *platform_source(model),
+                model.linux_candidate.model_artifact
+            );
+        } else {
+            assert_eq!(*platform_source(model), model.mac_artifact);
+        }
+    }
+
     #[test]
     fn creates_private_model_directories_under_a_fresh_config_home() {
         let root = tempfile::tempdir().unwrap();
@@ -276,7 +343,10 @@ mod tests {
         let model = catalog_entry(DEFAULT_MODEL_ID).unwrap();
         let _lock = store.lock_model_download(model.id).unwrap();
         let expected = config.join("models").join(model.id);
-        assert_eq!(destination(&store, &config, model, None).unwrap(), expected);
+        assert_eq!(
+            destination(&store, &config, model, None).unwrap().0,
+            expected
+        );
         assert!(expected.is_dir());
         assert!(!config.join("settings.toml").exists());
     }
@@ -302,16 +372,18 @@ mod tests {
         let default = catalog_entry(DEFAULT_MODEL_ID).unwrap();
 
         assert_eq!(
-            destination(&store, &config, standard, Some(&override_path)).unwrap(),
+            destination(&store, &config, standard, Some(&override_path))
+                .unwrap()
+                .0,
             override_path,
         );
         let saved = SettingsStore::open(&config).unwrap();
         assert_eq!(
-            destination(&saved, &config, standard, None).unwrap(),
+            destination(&saved, &config, standard, None).unwrap().0,
             override_path
         );
         assert_eq!(
-            destination(&saved, &config, default, None).unwrap(),
+            destination(&saved, &config, default, None).unwrap().0,
             shared.join(default.id)
         );
         assert_eq!(

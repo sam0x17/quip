@@ -4,11 +4,15 @@
 //! checkpoint with a compare-and-swap against `source_revision`. Dropping the
 //! preparation future cancels its in-flight summary future and creates no result.
 
-use crate::context::{NativeProjection, SystemState, compaction_message, user_shell_message};
+use crate::context::{
+    NativeProjection, SystemState, compaction_message,
+    notices::{neutralize_notice_lines, split_import_notices, with_import_notices_and_end},
+    user_shell_message,
+};
 use quip_store::BlobStore;
 use quip_types::{
-    BlobRef, ContentBlock, ConversationNode, MAX_SKILL_BODY_BYTES, Message, NodeId, NodePayload,
-    Revision, Role, SystemPatch, TextBlobKind, ToolDefinition,
+    BlobRef, CheckpointNotes, ContentBlock, ConversationNode, MAX_SKILL_BODY_BYTES, Message,
+    NodeId, NodePayload, Revision, Role, SystemPatch, TextBlobKind, ToolDefinition,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -52,6 +56,93 @@ fn byte_tokens(bytes: u64) -> u64 {
     bytes.saturating_add(bytes.div_ceil(8))
 }
 
+/// Bytes of system prompt or tool schema text, with the ASCII digits among
+/// them, for [`FixedText::tokens`].
+#[derive(Clone, Copy, Default)]
+struct FixedText {
+    bytes: u64,
+    digits: u64,
+}
+
+impl FixedText {
+    fn add(&mut self, text: &str) {
+        self.bytes = self.bytes.saturating_add(text.len() as u64);
+        self.digits = self
+            .digits
+            .saturating_add(text.bytes().filter(u8::is_ascii_digit).count() as u64);
+    }
+
+    fn pad(&mut self, bytes: u64) {
+        self.bytes = self.bytes.saturating_add(bytes);
+    }
+
+    /// The estimate of the system prompt and tool schemas when the engine
+    /// does not count them. They hold Quip's instructions, skill and project
+    /// metadata and JSON schemas, not arbitrary tool output, so they are
+    /// charged with a ratio measured for Qwen's tokenizer rather than the one
+    /// token per byte (plus an eighth) that bounds any message. Qwen gives
+    /// every digit its own token, so each ASCII digit costs one token; every
+    /// other byte costs 2/5 of a token, 2.5 bytes per token.
+    ///
+    /// Measured with the Qwen4 tokenizer, whose vocabulary Qwen3.5 shares, on
+    /// the prompt as the model's chat template renders it, Quip's system
+    /// prompt takes 4.9 bytes per token, its native tool schemas 3.5 and
+    /// Lightpanda 1.0.7's 4.0. The densest single schema takes 3.2, so this
+    /// charges at least 25% more than each of them, and about half again
+    /// their total. Text dense in symbols, such as base64, can take more.
+    /// Where the engine counts tokens, a compaction, or a chat about to be
+    /// refused for these costs, counts them exactly instead.
+    fn tokens(self) -> u64 {
+        let other = self.bytes.saturating_sub(self.digits);
+        self.digits
+            .saturating_add(other.saturating_mul(2).div_ceil(5))
+    }
+}
+
+/// The estimate of `tools`' schemas in a request, as
+/// [`FixedContextCosts::tool_schemas`] charges them.
+pub fn tool_schema_tokens<'a>(tools: impl IntoIterator<Item = &'a ToolDefinition>) -> u64 {
+    tools
+        .into_iter()
+        .map(|tool| {
+            let mut text = FixedText::default();
+            text.add(&tool.name);
+            text.add(&tool.description);
+            // The JSON object that wraps the name, description and parameters.
+            text.pad(64);
+            for piece in Fragments::json(&tool.parameters) {
+                match piece {
+                    Fragment::Text(value) => text.add(&value),
+                    Fragment::Body(_) => text.pad(piece.byte_length()),
+                }
+            }
+            text.tokens()
+        })
+        .fold(0_u64, u64::saturating_add)
+}
+
+/// `part` of `whole`, rescaled so that `whole` becomes `total`.
+pub(crate) fn share(part: u64, whole: u64, total: u64) -> u64 {
+    if whole == 0 {
+        return 0;
+    }
+    u64::try_from(u128::from(part) * u128::from(total) / u128::from(whole)).unwrap_or(total)
+}
+
+/// The most UTF-8 bytes whose conservative estimate fits in `tokens`.
+pub(crate) fn bytes_within(tokens: u64) -> u64 {
+    tokens.saturating_mul(8) / 9
+}
+
+/// What controller notes add to the checkpoint message that restates them.
+pub fn notes_tokens(notes: &str) -> u64 {
+    if notes.trim().is_empty() {
+        0
+    } else {
+        estimate_text(notes.trim()).tokens.saturating_add(1)
+    }
+}
+
 pub fn estimate_text(text: &str) -> TokenEstimate {
     TokenEstimate::new(byte_tokens(text.len() as u64))
 }
@@ -77,32 +168,42 @@ impl FixedContextCosts {
             .saturating_add(self.other)
     }
 
+    /// The estimate of `system`'s prompt and tool schemas. Where the engine
+    /// counts tokens, [`Self::with_counted_prompt`] replaces it.
     pub fn from_system(system: &SystemState, image_tokens: u64, other_tokens: u64) -> Self {
-        let prompt_bytes = system.content.len() as u64
-            + system
-                .sections
-                .iter()
-                .map(|(_, value)| value.len() as u64 + 2)
-                .sum::<u64>();
-        let tools = system
-            .tools
-            .iter()
-            .map(|tool| {
-                let bytes = tool.name.len() as u64
-                    + tool.description.len() as u64
-                    + 64
-                    + Fragments::json(&tool.parameters)
-                        .map(|piece| piece.byte_length())
-                        .sum::<u64>();
-                byte_tokens(bytes)
-            })
-            .fold(0_u64, u64::saturating_add);
+        let mut prompt = FixedText::default();
+        prompt.add(&system.content);
+        for (_, value) in &system.sections {
+            // The blank line that joins each section to the prompt.
+            prompt.add(value);
+            prompt.pad(2);
+        }
         Self {
-            system_prompt: byte_tokens(prompt_bytes).saturating_add(32),
-            tool_schemas: tools,
+            // The system message's role and delimiters.
+            system_prompt: prompt.tokens().saturating_add(32),
+            tool_schemas: tool_schema_tokens(&system.tools),
             images: image_tokens,
             other: other_tokens,
         }
+    }
+
+    /// These costs with the system prompt and tool schemas replaced by
+    /// `counted`, the engine's count of both together, as a request with
+    /// them and a one-space user message renders them. The count is split
+    /// between the two in proportion to their estimates.
+    pub fn with_counted_prompt(self, counted: u64) -> Self {
+        let estimated = self.system_prompt.saturating_add(self.tool_schemas);
+        let tool_schemas = share(self.tool_schemas, estimated, counted);
+        Self {
+            system_prompt: counted.saturating_sub(tool_schemas),
+            tool_schemas,
+            ..self
+        }
+    }
+
+    /// The system prompt and tool schemas, which no compaction removes.
+    pub fn prompt_and_tools(self) -> u64 {
+        self.system_prompt.saturating_add(self.tool_schemas)
     }
 }
 
@@ -163,8 +264,12 @@ pub struct CompactionPolicy {
 /// for a conversation.
 pub const MINIMUM_CONTEXT_CEILING: u64 = 16_384;
 
+/// The largest window [`smallest_window`] considers.
+const LARGEST_WINDOW: u64 = 1 << 40;
+
 /// The smallest power of two from [`MINIMUM_CONTEXT_CEILING`] below `maximum`
-/// whose compaction trigger holds `fixed_tokens`, or `maximum` itself.
+/// that [holds](CompactionPolicy::holds_fixed) `fixed_tokens`, or `maximum`
+/// itself.
 pub fn smallest_ceiling(fixed_tokens: u64, maximum: u64, provider_max_output_tokens: u64) -> u64 {
     std::iter::successors(Some(MINIMUM_CONTEXT_CEILING), |tokens| {
         tokens.checked_mul(2)
@@ -172,9 +277,15 @@ pub fn smallest_ceiling(fixed_tokens: u64, maximum: u64, provider_max_output_tok
     .take_while(|tokens| *tokens < maximum)
     .find(|tokens| {
         CompactionPolicy::for_capacity(*tokens, provider_max_output_tokens)
-            .is_ok_and(|policy| policy.trigger_tokens() >= fixed_tokens)
+            .is_ok_and(|policy| policy.holds_fixed(fixed_tokens))
     })
     .unwrap_or(maximum)
+}
+
+/// The smallest power of two from [`MINIMUM_CONTEXT_CEILING`] whose window,
+/// whatever the configured one, holds `fixed_tokens`.
+fn smallest_window(fixed_tokens: u64, provider_max_output_tokens: u64) -> u64 {
+    smallest_ceiling(fixed_tokens, LARGEST_WINDOW, provider_max_output_tokens)
 }
 
 impl CompactionPolicy {
@@ -228,30 +339,61 @@ impl CompactionPolicy {
         }
     }
 
-    /// Explain why this per-chat policy, lowered from `maximum`, cannot hold
-    /// the fixed system prompt and tool schemas below its compaction trigger,
-    /// naming the smallest ceiling that can. Compaction never removes those
-    /// costs, so such a chat cannot run until its ceiling is raised.
+    /// Explain why this policy, possibly a chat's ceiling lowered from
+    /// `maximum`, cannot [hold](Self::holds_fixed) the fixed system prompt
+    /// and tool schemas, and name the smallest context that can: a ceiling
+    /// to choose in /model when the configured window holds them, otherwise
+    /// a larger window. Compaction never removes those costs, so such a
+    /// chat cannot run, and is refused before its request instead of
+    /// failing to compact later.
     pub fn ceiling_shortfall(self, maximum: Self, fixed: FixedContextCosts) -> Option<String> {
-        let needed = fixed.system_prompt.saturating_add(fixed.tool_schemas);
-        if self.context_window >= maximum.context_window || needed <= self.trigger_tokens() {
+        let needed = fixed.prompt_and_tools();
+        if self.holds_fixed(needed) {
             return None;
         }
-        let suggested = smallest_ceiling(
-            needed,
-            maximum.context_window,
-            maximum.provider_max_output_tokens,
-        );
+        if self.context_window < maximum.context_window && maximum.holds_fixed(needed) {
+            let suggested = smallest_ceiling(
+                needed,
+                maximum.context_window,
+                maximum.provider_max_output_tokens,
+            );
+            return Some(format!(
+                "the chat's {}-token context ceiling cannot hold its system prompt and tool \
+                 schemas (about {needed} tokens) and a summary below the compaction trigger; \
+                 choose {suggested} tokens or more in /model",
+                self.context_window
+            ));
+        }
         Some(format!(
-            "the chat's {}-token context ceiling cannot hold its system prompt and tool schemas \
-             (about {needed} tokens) below the compaction trigger; choose {suggested} tokens or \
-             more in /model",
-            self.context_window
+            "the {}-token context cannot hold the system prompt and tool schemas (about \
+             {needed} tokens) and a summary below its {}-token compaction trigger; raise the \
+             context to {} tokens or more",
+            self.context_window,
+            self.trigger_tokens(),
+            smallest_window(needed, maximum.provider_max_output_tokens)
         ))
     }
 
     pub fn trigger_tokens(self) -> u64 {
         self.context_window.saturating_sub(self.reserve_tokens)
+    }
+
+    /// What a compaction needs below the trigger besides the system prompt
+    /// and tool schemas: an empty checkpoint message and room for one
+    /// initial summary response, the least a summary is allowed to shrink
+    /// to beside a newest image prompt.
+    pub fn summary_room(self) -> u64 {
+        estimate_messages(&[compaction_message("")])
+            .tokens
+            .saturating_add(self.summary_initial_output_tokens)
+    }
+
+    /// Whether `fixed_tokens` of system prompt and tool schemas leave
+    /// [`Self::summary_room`] below the trigger, so a compaction can always
+    /// bring the context back below it. The check before each request, the
+    /// ceilings /model offers and the ceilings it suggests all use this rule.
+    pub fn holds_fixed(self, fixed_tokens: u64) -> bool {
+        fixed_tokens.saturating_add(self.summary_room()) <= self.trigger_tokens()
     }
 
     fn validate(self) -> Result<(), CompactionError> {
@@ -472,6 +614,9 @@ impl Cancellation {
 pub struct CompactionPlan<'a> {
     pub source_revision: Revision,
     pub first_kept: Option<NodeId>,
+    /// The kept agent mail node shown as excerpts, because the whole of it
+    /// does not fit.
+    pub excerpted_mail: Option<NodeId>,
     pub estimated_tokens_before: TokenEstimate,
     pub estimated_retained_tokens: TokenEstimate,
     pub fixed_costs: FixedContextCosts,
@@ -479,6 +624,8 @@ pub struct CompactionPlan<'a> {
     pub maximum_summary_tokens: u64,
     messages: &'a [Message],
     previous_summary: &'a str,
+    import_notices: Vec<String>,
+    import_end: bool,
     system_checkpoint: SystemPatch,
     blob_store: Option<&'a BlobStore>,
     instructions: Option<&'a str>,
@@ -490,6 +637,16 @@ impl<'a> CompactionPlan<'a> {
     }
     pub fn previous_summary(&self) -> &'a str {
         self.previous_summary
+    }
+    /// Import start notices the checkpoint covers; the prepared summary
+    /// starts with them verbatim.
+    pub fn import_notices(&self) -> &[String] {
+        &self.import_notices
+    }
+    /// The checkpoint also covers the import end notice, which the prepared
+    /// summary ends with.
+    pub fn import_end(&self) -> bool {
+        self.import_end
     }
     /// Deferred bodies are verified only when their source is reached. Retained
     /// messages and later chunks are not opened while constructing the plan.
@@ -509,6 +666,10 @@ pub struct PreparedCheckpoint {
     pub source_revision: Revision,
     pub first_kept: Option<NodeId>,
     pub summary: String,
+    /// What the controller restates after the summary; empty for nothing.
+    /// The plan that produced the checkpoint must have budgeted for it.
+    pub controller_notes: String,
+    pub excerpted_mail: Option<NodeId>,
     pub system_checkpoint: SystemPatch,
     pub estimated_tokens_before: TokenEstimate,
     pub summarized_bytes: u64,
@@ -520,12 +681,25 @@ impl PreparedCheckpoint {
     pub fn matches_revision(&self, current: Revision) -> bool {
         self.source_revision == current
     }
+    /// Restate `notes` after the summary. The plan must have counted
+    /// `notes_tokens(notes)` among its fixed costs.
+    #[must_use]
+    pub fn with_controller_notes(mut self, notes: String) -> Self {
+        self.controller_notes = notes;
+        self
+    }
+
     pub fn into_payload(self) -> NodePayload {
+        let notes = CheckpointNotes {
+            text: self.controller_notes,
+            excerpted_mail: self.excerpted_mail,
+        };
         NodePayload::Compaction {
             summary: self.summary,
             first_kept: self.first_kept,
             source_revision: self.source_revision,
             system_checkpoint: self.system_checkpoint,
+            controller_notes: (notes != CheckpointNotes::default()).then_some(notes),
         }
     }
 }
@@ -538,15 +712,18 @@ pub fn estimate_messages_for_context(messages: &[Message], replay_thinking: bool
     TokenEstimate::new(
         messages
             .iter()
-            .map(|message| {
-                let bytes = Fragments::messages(std::slice::from_ref(message))
-                    .with_replay_thinking(replay_thinking)
-                    .map(|piece| piece.byte_length())
-                    .fold(0_u64, u64::saturating_add);
-                byte_tokens(bytes)
-            })
+            .map(|message| byte_tokens(message_bytes(message, replay_thinking)))
             .fold(0_u64, u64::saturating_add),
     )
+}
+
+/// The bytes of one message as the estimate renders it, which every token
+/// counter in [`crate::context::counters`] starts from.
+pub fn message_bytes(message: &Message, replay_thinking: bool) -> u64 {
+    Fragments::messages(std::slice::from_ref(message))
+        .with_replay_thinking(replay_thinking)
+        .map(|piece| piece.byte_length())
+        .fold(0_u64, u64::saturating_add)
 }
 
 fn summary_fixed_tokens() -> u64 {
@@ -624,10 +801,27 @@ pub fn plan_compaction<'a>(
     if count == 0 {
         return Ok(None);
     }
+    // Start notices the checkpoint may have to keep are charged up front.
+    let all_notices: Vec<&str> = projection
+        .import_notices
+        .iter()
+        .map(|notice| notice.text.as_str())
+        .collect();
+    let notice_tokens = if all_notices.is_empty() {
+        0
+    } else {
+        estimate_text(&with_import_notices_and_end(
+            &all_notices,
+            "",
+            !projection.import_ends.is_empty(),
+        ))
+        .tokens
+    };
     let available = policy
         .trigger_tokens()
         .checked_sub(fixed.total())
         .and_then(|value| value.checked_sub(estimate_messages(&[compaction_message("")]).tokens))
+        .and_then(|value| value.checked_sub(notice_tokens))
         .ok_or(CompactionError::FixedContextTooLarge)?;
     let summary_room = policy
         .context_window
@@ -642,7 +836,9 @@ pub fn plan_compaction<'a>(
     if summary_limit == 0 {
         return Err(CompactionError::FixedContextTooLarge);
     }
-    let prior = projection.checkpoint_summary.as_deref().unwrap_or("");
+    // The summarizer sees the earlier summary without its kept notices,
+    // which the new checkpoint carries verbatim instead.
+    let prior = split_import_notices(projection.checkpoint_summary.as_deref().unwrap_or("")).body;
     // A previous summary can be larger than this profile's output limit and
     // still fit as request input. When it cannot fit, or has no later messages,
     // stream its already projected checkpoint message through bounded chunks.
@@ -701,6 +897,57 @@ pub fn plan_compaction<'a>(
             retained = candidate;
         }
     }
+    // Compaction that must make room still keeps the newest mail the model
+    // has not read: whole when it fits, otherwise as excerpts. Mail right
+    // after a carried summary keeps its place too, as when an earlier
+    // recovery kept it: the summary is summarized again instead. Mail that
+    // starts the projection is summarized as before, since a checkpoint needs
+    // something to summarize.
+    let mut excerpted_mail = None;
+    if matches!(
+        reason,
+        CompactionReason::CapacityRecovery | CompactionReason::RequestLimit
+    ) && let Some(unread) = &projection.unread_mail
+        && (unread.start > start || (carry_prior && unread.start == start))
+        && unread.start < keep
+        && unread.start + 2 <= count
+        && boundaries.contains(&unread.start)
+    {
+        let room = available.saturating_sub(summary_limit);
+        let whole = estimate(unread.start..count);
+        let shortened = unread.excerpt.as_ref().map(|excerpt| {
+            whole
+                .saturating_sub(estimate(unread.start + 1..unread.start + 2))
+                .saturating_add(
+                    estimate_messages_for_context(
+                        std::slice::from_ref(excerpt),
+                        policy.replay_thinking,
+                    )
+                    .tokens,
+                )
+        });
+        if whole <= room {
+            keep = unread.start;
+            retained = whole;
+        } else if let Some(tokens) = shortened.filter(|tokens| *tokens <= room) {
+            keep = unread.start;
+            retained = tokens;
+            excerpted_mail = Some(unread.node_id);
+        }
+        if keep == start {
+            start = 0;
+            previous_summary = "";
+        }
+    }
+    // Mail an earlier checkpoint showed as excerpts stays so while kept: the
+    // estimates above counted its excerpts.
+    let excerpted_mail = excerpted_mail.or_else(|| {
+        projection.excerpted_mail.filter(|node| {
+            ids.iter()
+                .position(|id| id == node)
+                .is_some_and(|index| index >= keep)
+        })
+    });
     if keep == start {
         if carry_prior && reason == CompactionReason::Threshold {
             // The newer tail can all remain while an older summary itself
@@ -714,9 +961,21 @@ pub fn plan_compaction<'a>(
             return Ok(None);
         }
     }
+    let import_notices: Vec<String> = projection
+        .import_notices
+        .iter()
+        .filter(|notice| notice.message_index.is_none_or(|index| index < keep))
+        .map(|notice| notice.text.clone())
+        .collect();
+    let import_end = !import_notices.is_empty()
+        && projection
+            .import_ends
+            .iter()
+            .any(|end| end.is_none_or(|index| index < keep));
     Ok(Some(CompactionPlan {
         source_revision,
         first_kept: ids.get(keep).copied(),
+        excerpted_mail,
         estimated_tokens_before: estimated,
         estimated_retained_tokens: TokenEstimate::new(retained),
         fixed_costs: fixed,
@@ -724,6 +983,8 @@ pub fn plan_compaction<'a>(
         maximum_summary_tokens: summary_limit,
         messages: &projection.messages[start..keep],
         previous_summary,
+        import_notices,
+        import_end,
         system_checkpoint: projection.system.checkpoint(),
         blob_store: None,
         instructions: None,
@@ -855,7 +1116,14 @@ pub async fn prepare_checkpoint_with_progress<P: SummaryProvider>(
         progress,
     )
     .await?;
-    let checkpoint_tokens = estimate_messages(&[compaction_message(&result.text)]).tokens;
+    // The model's text cannot pose as a kept notice: a line that starts like
+    // one is escaped before the real notices are put on top.
+    let summary = with_import_notices_and_end(
+        &plan.import_notices,
+        &neutralize_notice_lines(&result.text),
+        plan.import_end,
+    );
+    let checkpoint_tokens = estimate_messages(&[compaction_message(&summary)]).tokens;
     let checkpoint_limit = plan
         .policy
         .trigger_tokens()
@@ -871,7 +1139,9 @@ pub async fn prepare_checkpoint_with_progress<P: SummaryProvider>(
     Ok(PreparedCheckpoint {
         source_revision: plan.source_revision,
         first_kept: plan.first_kept,
-        summary: result.text,
+        summary,
+        controller_notes: String::new(),
+        excerpted_mail: plan.excerpted_mail,
         system_checkpoint: plan.system_checkpoint,
         estimated_tokens_before: plan.estimated_tokens_before,
         summarized_bytes: result.progress.summarized_bytes,

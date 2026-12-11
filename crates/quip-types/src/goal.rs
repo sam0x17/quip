@@ -155,6 +155,10 @@ pub struct GoalCard {
     /// At most 512 characters of the objective.
     pub objective: String,
     pub status: GoalStatusKind,
+    /// While the goal's work waits for a permission the settings turned
+    /// off, what it needs, such as `needs shell commands`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked_on: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

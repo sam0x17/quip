@@ -1,7 +1,7 @@
 use super::*;
 use quip_runtime::{
-    CredentialMode, ExecutionSettings, ExternalQwenSettings, Settings, SettingsStore,
-    settings::McpServerSettings,
+    AuthReference, CredentialMode, ExecutionSettings, ExternalQwenSettings, Settings,
+    SettingsStore, settings::McpServerSettings,
 };
 
 const NOTE_TOOL: &str = "mcp__notes__write_note";
@@ -307,7 +307,11 @@ async fn restricted_chat_never_starts_an_enabled_external_server() {
         assert!(!has_tool(&first));
         reply(&mut stream, &tool("refused", NOTE_TOOL, json!({}))).await;
         let (mut stream, second) = request(&provider).await;
-        assert!(model_saw(&second, "exceeds this agent's permissions"));
+        assert!(model_saw(
+            &second,
+            "MCP tools need full agent permissions in Quip settings. The user can allow everything \
+             with /permissions or in /settings, under Agent permissions and coordination."
+        ));
         reply(
             &mut stream,
             &(delta(json!({"content":"Done."}), json!("stop")) + "data: [DONE]\n\n"),
@@ -1028,6 +1032,70 @@ async fn a_stopping_daemon_answers_only_views_that_connect_nothing() {
     assert_eq!(
         row(&settled(&mut client, session.id).await, "notes").state,
         McpConnectionState::Connected
+    );
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn an_http_credential_missing_from_the_snapshot_names_the_variable_and_env_refresh() {
+    let fixture = Fixture::new();
+    let store = SettingsStore::open(&fixture.paths.config).unwrap();
+    let mut settings = Settings::default();
+    // Never contacted: the server is not connected without its credential.
+    settings.mcp.servers.insert(
+        "catalog".into(),
+        McpServerSettings::StreamableHttp {
+            enabled: true,
+            url: "http://127.0.0.1:9/mcp".into(),
+            auth: Some(AuthReference::Environment {
+                name: "QUIP_CATALOG_TOKEN".into(),
+            }),
+        },
+    );
+    store.initialize(settings).unwrap();
+    let (provider, endpoint) = listener().await;
+    let provider = ProviderTask(Some(tokio::spawn(async move {
+        let (mut stream, first) = request(&provider).await;
+        assert!(first["tools"].as_array().unwrap().iter().all(|tool| {
+            !tool["function"]["name"]
+                .as_str()
+                .unwrap()
+                .starts_with("mcp__")
+        }));
+        reply(
+            &mut stream,
+            &(delta(json!({"content":"Done."}), json!("stop")) + "data: [DONE]\n\n"),
+        )
+        .await;
+        vec![first]
+    })));
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let session = fixture
+        .session_with_environment(
+            &mut client,
+            vec![
+                ("SHELL".into(), "/bin/sh".into()),
+                ("PATH".into(), "/usr/bin:/bin".into()),
+                ("QUIP_OTHER_TOKEN".into(), "catalog-private-value".into()),
+            ],
+        )
+        .await;
+    let run = start_turn(&mut client, &session).await;
+    assert_eq!(
+        finished_run(&mut client, run.id).await.state,
+        RunState::Completed
+    );
+    let requests = provider.finish().await;
+    assert!(!requests[0].to_string().contains("catalog-private-value"));
+    let [status] = statuses(&mut client).await.try_into().unwrap();
+    assert_eq!(status.name, "catalog");
+    assert_eq!(status.connected_sessions, 0);
+    assert_eq!(
+        status.last_error.as_deref(),
+        Some(
+            "MCP server catalog: QUIP_CATALOG_TOKEN is not set in this chat's environment \
+             snapshot. Run /env refresh from a terminal that sets it."
+        )
     );
     daemon.stop().await;
 }

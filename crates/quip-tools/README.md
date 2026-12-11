@@ -1,7 +1,11 @@
 # quip-tools
 
+> Part of [Quip](https://github.com/sam0x17/quip), a local coding agent. To install Quip, run
+> `cargo install --locked quip-cli`. Native extensions build against the
+> `sdk` feature; the rest of this crate serves Quip's own crates. Its API may
+> change in any 0.x release.
+
 Native tools and shared tool result types for [Quip](https://github.com/sam0x17/quip).
-Publication is disabled while the workspace is under development.
 
 The default `native` feature implements `read`, `write`, `edit`, `bash`, `grep`,
 `find`, and `ls`. File discovery and search run in Rust and do not require fd or
@@ -153,7 +157,7 @@ output with newline-delimited JSON. The `extension` module needs the `sdk`
 feature, which `native` includes. Build an extension with only the SDK feature:
 
 ```toml
-quip-tools = { version = "0.1.0-alpha.1", default-features = false, features = ["sdk"] }
+quip-tools = { version = "0.1.0", default-features = false, features = ["sdk"] }
 ```
 
 Implement `extension::Extension` and pass it to `extension::serve`:
@@ -194,7 +198,7 @@ fn main() {
 }
 ```
 
-[`examples/hello-extension`](../../examples/hello-extension) is a complete
+[`examples/hello-extension`](https://github.com/sam0x17/quip/tree/main/examples/hello-extension) is a complete
 extension with one tool, one command, and one panel.
 
 The host starts the process in the chat's working directory with the chat's
@@ -303,9 +307,10 @@ let selected = catalog.load("fix-slop", Invocation::Model)?;
 
 Additional directories have precedence in their configured order, followed by
 the user roots (`<config>/skills`, `<pi agent>/skills`, `~/.agents/skills`),
-Codex, Claude, Claude plugins, and last the project roots
-(`<cwd>/.quip/skills`, `<cwd>/.pi/skills`, and `.agents/skills` in the working
-directory and each ancestor up to the Git root). `SkillSettings::user` and
+Codex, Claude, Claude plugins, the project roots (`<cwd>/.quip/skills`,
+`<cwd>/.pi/skills`, and `.agents/skills` in the working directory and each
+ancestor up to the Git root), and last the skills shipped with Quip
+(`SkillSource::Builtin`). `SkillSettings::user` and
 `project` turn those roots off. User and project roots use Pi's collection
 rules: Markdown files directly in a `skills` root, or below an `.agents/skills`
 root, are skills when they have a description; only hidden entries and
@@ -315,8 +320,9 @@ cannot be read and symlinks that cannot be followed are passed over without a
 diagnostic. Project roots stop at a quarter of each traversal limit, and the
 skill limits count only skills that load. In every root, a skill without a
 `name` takes the name of the directory discovery found it in, before symlinks
-are resolved. Duplicate names keep the earlier source; canonical inode identity
-deduplicates symlinks and hard links. Directory entries are sorted, hidden
+are resolved. Duplicate names keep the earlier source, and a skill that shadows a built-in
+one is not reported; canonical inode identity deduplicates symlinks and hard
+links. Directory entries are sorted, hidden
 directories are skipped except `.system`, and traversal has depth, entry,
 directory, path-byte, skill-count, and index-byte limits. A skill directory
 stops traversal below that directory. Limits and malformed metadata produce
@@ -336,8 +342,19 @@ tags, and duplicate top-level keys are rejected explicitly. `allowed-tools` and
 other informational fields never grant tool permissions. A true
 `disable-model-invocation` hides the skill from `model_index` and rejects a model
 load; an explicit user invocation can still load it. `disabled_skills` removes
-selected names entirely. The `enabled`, `codex`, `claude`, and `claude_plugins`
-settings control sources, with `claude = false` also disabling its plugins.
+selected names entirely. The `enabled`, `codex`, `claude`, `claude_plugins`, and
+`builtin` settings control sources, with `claude = false` also disabling its
+plugins.
+
+Built-in skills (`BUILTIN_SKILLS`, currently `conversation-transfer`) are
+embedded in the crate. `materialize_builtin(state)` writes each one to
+`<state>/skills/builtin/<version>/<name>/SKILL.md`, creating owner-only (0700)
+directories and a 0644 file through a temporary file and a rename. It rewrites a
+file only when its bytes differ from the embedded ones, restores loosened modes,
+and refuses directories that are symlinks or belong to another user. Pass the
+returned root as `SkillPaths::builtin` (or `with_builtin`); discovery searches it
+last, so any other skill with the same name replaces the built-in one without a
+diagnostic.
 
 The frontmatter starts and ends where Pi 1.8.0's does. After at most one byte
 order mark the first line is `---`, and the next line that starts with `---`

@@ -1,8 +1,6 @@
 #![cfg(all(feature = "client", feature = "server"))]
 
-use quip_runtime::{
-    Client, EnvironmentStore, ExecutionConfig, RuntimeError, RuntimePaths, serve_with_executor,
-};
+use quip_runtime::{Client, EnvironmentStore, ExecutionConfig, RuntimeError, RuntimePaths};
 use quip_types::*;
 use serde_json::{Value, json};
 use std::{
@@ -26,20 +24,50 @@ use tokio::{
 mod agents;
 #[path = "turn_execution/browser.rs"]
 mod browser;
+#[path = "turn_execution/builtin_skills.rs"]
+mod builtin_skills;
 #[path = "turn_execution/chat_models.rs"]
 mod chat_models;
+#[path = "turn_execution/chat_setup.rs"]
+mod chat_setup;
+#[path = "turn_execution/child_permissions.rs"]
+mod child_permissions;
+#[path = "turn_execution/environment.rs"]
+mod environment;
 #[path = "turn_execution/extensions.rs"]
 mod extensions;
 #[path = "turn_execution/goals.rs"]
 mod goals;
+#[path = "turn_execution/imports.rs"]
+mod imports;
 #[path = "turn_execution/live.rs"]
 mod live;
 #[path = "turn_execution/mcp.rs"]
 mod mcp;
+#[path = "turn_execution/permission_goals.rs"]
+mod permission_goals;
+#[path = "turn_execution/permission_notes.rs"]
+mod permission_notes;
+#[path = "turn_execution/permissions_live.rs"]
+mod permissions_live;
+#[path = "turn_execution/quip_paths.rs"]
+mod quip_paths;
+#[path = "turn_execution/refusals.rs"]
+mod refusals;
 #[path = "turn_execution/reload.rs"]
 mod reload;
 #[path = "turn_execution/resources.rs"]
 mod resources;
+#[path = "turn_execution/retry.rs"]
+mod retry;
+#[path = "turn_execution/settings.rs"]
+mod settings;
+#[path = "turn_execution/settings_reads.rs"]
+mod settings_reads;
+#[path = "turn_execution/tool_patch.rs"]
+mod tool_patch;
+#[path = "turn_execution/tool_summaries.rs"]
+mod tool_summaries;
 
 async fn bounded<T>(future: impl Future<Output = T>) -> T {
     timeout(Duration::from_secs(10), future)
@@ -81,7 +109,9 @@ impl Fixture {
             endpoint,
             "fixture-qwen",
             // These fixtures use file tools only. The helper must exist, but
-            // must never be invoked by the fake model's supplied calls.
+            // must never be invoked by the fake model's supplied calls. This
+            // binary has a harness, so it cannot serve as a shell's gate or
+            // guard; tests that run a shell are in real_shell.rs.
             std::env::current_exe().unwrap(),
             65_536,
             4096,
@@ -93,16 +123,21 @@ impl Fixture {
     }
 
     async fn start_config(&self, config: Option<ExecutionConfig>) -> (Daemon, Client) {
+        self.start_options(quip_runtime::ServeOptions {
+            execution: config,
+            ..Default::default()
+        })
+        .await
+    }
+
+    async fn start_options(&self, options: quip_runtime::ServeOptions) -> (Daemon, Client) {
         let (shutdown, receiver) = oneshot::channel();
         let paths = self.paths.clone();
         let task = tokio::spawn(async move {
             let shutdown = async {
                 let _ = receiver.await;
             };
-            match config {
-                Some(config) => serve_with_executor(paths, config, shutdown).await,
-                None => quip_runtime::serve(paths, shutdown).await,
-            }
+            quip_runtime::serve_with_options(paths, options, shutdown).await
         });
         let mut daemon = Daemon {
             shutdown: Some(shutdown),
@@ -255,6 +290,7 @@ fn prompt(session: &Session, revision: Revision) -> CommandRequest {
             Role::User,
             "Write output.txt, read it, and report the result.",
         ),
+        supersede: None,
     })
 }
 
@@ -673,6 +709,14 @@ async fn invalid_start_and_direct_actor_commands_leave_no_partial_prompt() {
             session_id: session.id,
             branch_id: session.active_branch,
         }),
+        // Only the executor may schedule or settle an automatic model retry.
+        CommandRequest::new(Command::RecordModelRetry {
+            lease: RunLease {
+                run_id: RunId::new(),
+                epoch: 1,
+            },
+            update: ModelRetryUpdate::Begin,
+        }),
     ] {
         let error = bounded(client.request(ClientAction::Execute(Box::new(command))))
             .await
@@ -902,7 +946,7 @@ fn busy(result: Result<ServerResult, RuntimeError>, expected: &str) {
     assert!(
         matches!(
             &result,
-            Err(RuntimeError::Remote(ProtocolError { code: ErrorCode::Busy, message }))
+            Err(RuntimeError::Remote(ProtocolError { code: ErrorCode::Busy, message, .. }))
                 if message.contains(expected)
         ),
         "{result:?}"
@@ -910,7 +954,7 @@ fn busy(result: Result<ServerResult, RuntimeError>, expected: &str) {
 }
 
 #[tokio::test]
-async fn deleting_a_chat_is_refused_while_it_compacts_or_runs_a_shell() {
+async fn deleting_a_chat_is_refused_while_it_compacts() {
     let (listener, endpoint) = listener().await;
     let fixture = Fixture::new();
     let (daemon, mut client) = fixture.start(&endpoint).await;
@@ -1011,40 +1055,9 @@ async fn deleting_a_chat_is_refused_while_it_compacts_or_runs_a_shell() {
     })
     .await;
 
-    // A `!` command holds the chat until it ends.
-    let shell = UserShellRequest {
-        id: CommandId::new(),
-        session_id: session.id,
-        branch_id: session.active_branch,
-        command: "sleep 30".into(),
-        exclude_from_context: true,
-    };
-    let scope = shell.scope();
-    let id = shell.id;
-    ask(
-        &mut client,
-        ClientAction::UserShell(Box::new(UserShellAction::Start(shell))),
-    )
-    .await;
-    busy(archive(&mut client, &session).await, "shell command");
-    ask(
-        &mut client,
-        ClientAction::UserShell(Box::new(UserShellAction::Cancel { scope, id })),
-    )
-    .await;
-    let deleted = bounded(async {
-        loop {
-            match archive(&mut client, &session).await {
-                Ok(result) => break command(result),
-                Err(RuntimeError::Remote(ProtocolError {
-                    code: ErrorCode::Busy,
-                    ..
-                })) => sleep(Duration::from_millis(10)).await,
-                Err(error) => panic!("unexpected delete failure: {error:?}"),
-            }
-        }
-    })
-    .await;
+    // With the summary committed, the chat can be deleted. real_shell.rs
+    // tests that a `!` command holds the chat too.
+    let deleted = command(archive(&mut client, &session).await.unwrap());
     let CommandResult::Session(deleted) = deleted.result else {
         panic!("expected the deleted chat");
     };
@@ -1087,7 +1100,7 @@ async fn deleting_a_chat_waits_for_its_turn_and_requires_an_ephemeral_binding() 
     assert!(
         matches!(
             &error,
-            RuntimeError::Remote(ProtocolError { code: ErrorCode::Busy, message })
+            RuntimeError::Remote(ProtocolError { code: ErrorCode::Busy, message, .. })
                 if message.contains("still working")
         ),
         "{error:?}"
@@ -1140,7 +1153,7 @@ async fn deleting_a_chat_waits_for_its_turn_and_requires_an_ephemeral_binding() 
     assert!(
         matches!(
             &error,
-            RuntimeError::Remote(ProtocolError { code: ErrorCode::InvalidRequest, message })
+            RuntimeError::Remote(ProtocolError { code: ErrorCode::InvalidRequest, message, .. })
                 if message.contains("bind the ephemeral session")
         ),
         "{error:?}"

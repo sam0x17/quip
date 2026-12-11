@@ -4,13 +4,10 @@
 //! upstream MIT notice.
 
 use super::{
-    Builder, ContentBlock, Kind, MAX_BLOCKS, Rows, Section, TRUNCATED, TextBlobKind, fragment,
-    sanitize,
+    Builder, ContentBlock, Item, Kind, MAX_BLOCKS, Rows, Section, TRUNCATED, TextBlobKind, Tone,
+    fragment, sanitize,
 };
-use ratatui::{
-    style::{Color, Modifier},
-    text::Span,
-};
+use ratatui::{style::Modifier, text::Span};
 
 /// What a skill card shows besides its title and body.
 #[derive(Debug)]
@@ -68,18 +65,21 @@ fn picker_prompt(blocks: &[ContentBlock]) -> String {
 /// name and the expand hint. Expanded, the label on its own line, then the
 /// name in bold and the content. The name and the content take
 /// `customMessageText` from the theme rather than from the card's rows, so
-/// they keep it where `custom` holds only the background.
+/// they keep it where `custom` holds only the background. A click on the
+/// card toggles `item`, as on Pi's.
 pub(super) fn skill_card(
     rows: &mut Rows,
     width: u16,
     section: &Section,
     card: &SkillCard,
+    item: Item,
     expanded: bool,
 ) {
     let style = rows.theme.custom;
     let text = style.patch(rows.theme.custom_text);
     let label = rows.theme.custom_label;
     rows.blank(style);
+    let start = rows.pushed;
     if !expanded {
         let spans = [
             Span::styled("[skill]", label),
@@ -110,6 +110,7 @@ pub(super) fn skill_card(
             rows.padded(note, width, text, style, true);
         }
     }
+    rows.region(start..rows.pushed, true, item, expanded);
     rows.blank(style);
 }
 
@@ -162,10 +163,10 @@ impl Builder {
             picker_prompt(blocks),
         );
         if let Some(args) = block.args {
-            self.section("", args, Kind::Markdown, Color::Reset);
+            self.section("", args, Kind::Markdown, Tone::Default);
         }
         for block in attachments() {
-            self.content(std::slice::from_ref(block), true, Color::Reset, false);
+            self.content(std::slice::from_ref(block), true, Tone::Default, false);
         }
         self.omitted |= blocks.len() > MAX_BLOCKS;
         true
@@ -206,7 +207,7 @@ impl Builder {
             Some(&reference),
             picker_prompt(blocks),
         );
-        self.content(rest, true, Color::Reset, false);
+        self.content(rest, true, Tone::Default, false);
         true
     }
 
@@ -236,7 +237,7 @@ impl Builder {
             &fragment(name),
             content,
             Kind::Skill(card),
-            Color::Reset,
+            Tone::Default,
             (limits.0.saturating_sub(prompt_bytes), limits.1),
         );
         let added = self.sections.len() > sections;

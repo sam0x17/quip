@@ -7,38 +7,73 @@ mod agent;
 mod appearance;
 mod chat_models;
 mod command;
+pub mod fuzzy;
 mod goal;
 mod ids;
+mod interchange;
 mod journal;
 mod lifecycle;
 mod live;
 mod message;
+mod preferences;
 mod protocol;
+mod retry;
+mod tool_display;
+mod tool_selection;
+mod tool_target;
 mod transfer;
 mod trust;
 
 pub mod skill_block;
 
+pub mod image;
+pub mod rpc;
+
 pub use agent::*;
-pub use appearance::Appearance;
+pub use appearance::{Appearance, Collapse, TranscriptPreset};
 pub use chat_models::*;
 pub use command::*;
 pub use goal::*;
 pub use ids::*;
+pub use interchange::*;
 pub use journal::*;
 pub use lifecycle::*;
 pub use live::*;
 pub use message::*;
+pub use preferences::*;
 pub use protocol::*;
+pub use retry::*;
+pub use tool_display::*;
+pub use tool_selection::*;
+pub use tool_target::*;
 pub use transfer::*;
 pub use trust::*;
 
 pub const JOURNAL_VERSION: u32 = 1;
 /// Version 3 added chat deletion, transfer, and extension requests and the
 /// journal events they write, which earlier clients cannot decode. Version 4
-/// added per-chat MCP views and controls and the daemon's half of `/reload`;
-/// a client relies on the handshake to know its daemon serves them.
-pub const PROTOCOL_VERSION: u32 = 4;
+/// added Claude Code and Codex imports and exports (`InspectForeign`,
+/// `CommitForeign`, `ExportExternal`, their results and the
+/// `ForeignImportPublished` event), `ListChatModels` and the `ScopedThinking`
+/// chat model change. Version 5 added agent comms: status mail, mail from
+/// Quip itself and delivery decisions, which earlier clients cannot decode
+/// either, run origins, mailbox summaries, each inbox item's state, and
+/// background jobs: `ListJobs`, `KillJob`, `ServerResult::Jobs`,
+/// `MailEvent::JobExited` and `MailEvent::JobLost`. Version 6 added the
+/// `WaitingForSettings` turn phase of a turn held while `settings.toml`
+/// cannot be read, which earlier clients cannot decode in a preview.
+/// Version 7 added environment bindings: the `SessionDirectoryChanged`
+/// journal event, which an offline rebind writes when it moves chats
+/// (env-robustness ER11), the `SessionEnvironment` refresh and override
+/// action with typed error details (ER2), and the `Environments` snapshot
+/// purge (ER8) and listing (ER9). Version 8 adds per-chat MCP views and
+/// controls (`Mcp`, `McpSession` and the inventory's server, skill and
+/// extension fields), project trust (`GetProjectTrust`, `SetProjectTrust`,
+/// `ProjectTrust` and the `source` and `project_root` of MCP servers and
+/// extensions) and the daemon's half of `/reload`
+/// (`ReloadSessionResources`, `ResourcesReloaded`); a client relies on the
+/// handshake to know its daemon serves them.
+pub const PROTOCOL_VERSION: u32 = 8;
 /// Lifecycle requests must also work while replacing the previous executable.
 pub const LIFECYCLE_PROTOCOL_VERSION: u32 = 1;
 

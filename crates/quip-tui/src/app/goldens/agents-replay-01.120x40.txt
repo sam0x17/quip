@@ -1,0 +1,40 @@
+    ├ Worker 17  Survey part 17
+    ├ Worker 18  Survey part 18
+    └ Worker 19  Survey part 19
+ ⏺ Worker 15 reported its result: Part 15 surveyed.
+ ⏺ 5 agents started (/agents to manage)
+    ├ Worker 20  Survey part 20
+    ├ Worker 21  Survey part 21
+    ├ Worker 22  Survey part 22
+    ├ Worker 23  Survey part 23
+    └ Worker 24  Survey part 24
+ ⏺ Worker 20 reported its result: Part 20 surveyed.
+ ⏺ 5 agents started (/agents to manage)
+    ├ Worker 25  Survey part 25
+    ├ Worker 26  Survey part 26
+    ├ Worker 27  Survey part 27
+    ├ Worker 28  Survey part 28
+    └ Worker 29  Survey part 29
+ ⏺ Worker 25 reported its result: Part 25 surveyed.
+ ⏺ 5 agents started (/agents to manage)
+    ├ Worker 30  Survey part 30
+    ├ Worker 31  Survey part 31
+    ├ Worker 32  Survey part 32
+    ├ Worker 33  Survey part 33
+    └ Worker 34  Survey part 34
+ ⏺ Worker 30 reported its result: Part 30 surveyed.
+ ⏺ 5 agents started (/agents to manage)
+    ├ Worker 35  Survey part 35
+    ├ Worker 36  Survey part 36
+    ├ Worker 37  Survey part 37
+    ├ Worker 38  Survey part 38
+    └ Worker 39  Survey part 39
+ ⏺ Worker 35 reported its result: Part 35 surveyed.
+ ⏺ Reopened Worker 0: Survey part 0 again with the new data.
+ ⏺ Worker 0 reported its result: Part 0 surveyed again.
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+/work/fixture/project (main)
+0.0%/1.0M (auto)                                                                                      local-qwen4 • high

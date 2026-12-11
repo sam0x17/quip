@@ -1,6 +1,10 @@
 //! Workspace operations authorized by a coordinated agent or a local user.
 
-use crate::{journal::JournalHandle, now_ms, settings::filesystem::Directory};
+use crate::{
+    journal::JournalHandle,
+    now_ms,
+    settings::filesystem::{Directory, Lock},
+};
 use quip_store::{CommandDisposition, StoreError};
 use quip_tools::{
     ToolError, ToolResult,
@@ -17,12 +21,22 @@ use quip_types::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    fs::File,
     path::{Path, PathBuf},
     sync::Arc,
 };
 
 const RECORD_LIMIT: usize = 1024 * 1024;
+
+/// Under the daemon's state, the directory of workspace receipts and, in
+/// its `worktrees`, the sub-agents' Git checkouts.
+const DIRECTORY: &str = "agent-workspaces";
+const WORKTREES: &str = "worktrees";
+
+/// The directory that holds the sub-agents' Git checkouts, one per agent,
+/// under the daemon's `state`.
+pub(in crate::execution) fn worktrees(state: &Path) -> PathBuf {
+    state.join(DIRECTORY).join(WORKTREES)
+}
 
 #[derive(Clone)]
 pub(super) struct Workspaces {
@@ -67,20 +81,15 @@ struct Receipt {
     directory: Arc<Directory>,
     filename: String,
     fingerprint: String,
-    lock: File,
-}
-
-impl Drop for Receipt {
-    fn drop(&mut self) {
-        // A child forked before this operation finished can still hold the fd.
-        let _ = fs2::FileExt::unlock(&self.lock);
-    }
+    // Unlocked when the receipt drops, even while a child forked before
+    // this operation finished still holds the descriptor.
+    _lock: Lock,
 }
 
 impl Workspaces {
     pub(super) fn new(state: &Path, journal: JournalHandle, tools: Arc<NativeTools>) -> Self {
         Self {
-            state: state.join("agent-workspaces"),
+            state: state.join(DIRECTORY),
             journal,
             tools,
         }
@@ -133,7 +142,7 @@ impl Workspaces {
         let record = match receipt.read()? {
             Some(record) => record,
             None => {
-                let root = Directory::create(&self.state.join("worktrees")).map_err(storage)?;
+                let root = Directory::create(&self.state.join(WORKTREES)).map_err(storage)?;
                 let worktree = GitWorktree {
                     directory: root.path().join(child.to_string()),
                     branch: format!("quip/{child}"),
@@ -286,7 +295,7 @@ impl Workspaces {
         self.journal
             .call(move |store| {
                 let chat = store.get_session(parent)?;
-                if chat.archived || Path::new(&chat.cwd) != cwd {
+                if chat.archived || Path::new(chat.effective_cwd()) != cwd {
                     return Err(StoreError::Conflict("parent checkout changed".into()));
                 }
                 if store.session_has_unknown_tool_effects(parent)? {
@@ -368,7 +377,7 @@ impl Receipt {
             directory: Arc::new(directory),
             filename: format!("{}.json", operation.id),
             fingerprint,
-            lock,
+            _lock: lock,
         })
     }
 
@@ -574,6 +583,7 @@ mod tests {
                 BlobStore::open(state.path().join("blobs")).unwrap(),
             ))),
             process_observer: Arc::new(crate::execution::UnboundProcess),
+            jobs: None,
         };
         let operation = WorkspaceOperation {
             session_id: SessionId::new(),
@@ -602,7 +612,7 @@ mod tests {
         let receipt = Receipt::open(root.path(), operation, &"different arguments").unwrap();
         assert!(matches!(receipt.read(), Err(ToolError::Invalid(_))));
         // A concurrently spawned child can retain this descriptor until exec.
-        let inherited = receipt.lock.try_clone().unwrap();
+        let inherited = receipt._lock.file().try_clone().unwrap();
         assert!(Receipt::open(root.path(), operation, &"create one checkout").is_err());
         drop(receipt);
         let receipt = Receipt::open(root.path(), operation, &"create one checkout").unwrap();

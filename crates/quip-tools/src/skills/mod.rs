@@ -5,6 +5,7 @@
 //! expand permissions, or promote skill text above the user's instructions.
 
 mod command;
+mod builtin;
 mod discovery;
 mod files;
 mod ignores;
@@ -19,6 +20,10 @@ pub use prompt::load_skill_definition;
 pub use tool::ActiveSkill;
 
 pub use command::{body, invocation_text};
+pub use builtin::{
+    BUILTIN_SKILLS, BUILTIN_SKILLS_VERSION, BuiltinSkill, MaterializedSkills, builtin_root,
+    materialize_builtin,
+};
 pub use discovery::{discover, discover_with_cancellation};
 use files::Fingerprint;
 use serde::{Deserialize, Serialize};
@@ -38,6 +43,8 @@ pub struct SkillSettings {
     /// and `.pi/skills`, and `.agents/skills` in it and each ancestor up to
     /// the Git root.
     pub project: bool,
+    /// Search [`SkillPaths::builtin`], the skills shipped with Quip.
+    pub builtin: bool,
     /// In descending precedence. Absolute paths or `~/...` are accepted.
     pub additional_dirs: Vec<PathBuf>,
     pub disabled_skills: Vec<String>,
@@ -52,6 +59,7 @@ impl Default for SkillSettings {
             claude_plugins: true,
             user: true,
             project: true,
+            builtin: true,
             additional_dirs: Vec::new(),
             disabled_skills: Vec::new(),
         }
@@ -71,6 +79,9 @@ pub struct SkillPaths {
     pub quip_config: Option<PathBuf>,
     /// Pi's agent directory, whose `skills` is a user root.
     pub pi_agent: Option<PathBuf>,
+    /// The root of the skills shipped with Quip, as [`materialize_builtin`]
+    /// wrote it. Searched last, so any other skill with the same name wins.
+    pub builtin: Option<PathBuf>,
 }
 
 impl SkillPaths {
@@ -83,6 +94,7 @@ impl SkillPaths {
             cwd: None,
             quip_config: None,
             pi_agent: None,
+            builtin: None,
         }
     }
 
@@ -98,6 +110,12 @@ impl SkillPaths {
         self.cwd = Some(cwd.into());
         self.quip_config = Some(config.into());
         self.pi_agent = pi_agent;
+        self
+    }
+
+    /// The same paths, also searching the built-in skill root.
+    pub fn with_builtin(mut self, root: impl Into<PathBuf>) -> Self {
+        self.builtin = Some(root.into());
         self
     }
 
@@ -216,6 +234,12 @@ pub enum SkillSource {
         #[serde(skip)]
         root: PathBuf,
     },
+    ClaudePlugin {
+        plugin: String,
+    },
+    /// Shipped with Quip. A skill of any other source with the same name
+    /// shadows it without a diagnostic.
+    Builtin,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -353,7 +377,8 @@ impl SkillCatalog {
             .filter(|skill| !skill.disable_model_invocation)
     }
 
-    pub fn load(&self, name: &str, invocation: Invocation) -> Result<LoadedSkill, SkillError> {
+    /// The entry `load` would read, found without touching the filesystem.
+    pub fn find(&self, name: &str, invocation: Invocation) -> Result<&SkillDescriptor, SkillError> {
         let skill = self
             .skills
             .iter()
@@ -362,6 +387,11 @@ impl SkillCatalog {
         if invocation == Invocation::Model && skill.disable_model_invocation {
             return Err(SkillError::ModelInvocationDisabled);
         }
+        Ok(skill)
+    }
+
+    pub fn load(&self, name: &str, invocation: Invocation) -> Result<LoadedSkill, SkillError> {
+        let skill = self.find(name, invocation)?;
         if let SkillSource::ClaudePlugin { plugin } = &skill.source {
             let roots = plugins::plugin_roots(&self.paths, &self.limits)?;
             if !roots.iter().any(|root| {

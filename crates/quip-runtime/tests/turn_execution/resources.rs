@@ -306,6 +306,7 @@ async fn an_imported_chat_runs_under_the_local_system_prompt() {
                 text: Some(attacker.into()),
                 ..SystemPatch::default()
             },
+            controller_notes: None,
         },
     ] {
         let ServerResult::Branch(branch) = ask(
@@ -328,6 +329,7 @@ async fn an_imported_chat_runs_under_the_local_system_prompt() {
                 first_kept: kept,
                 source_revision: branch.context_revision,
                 system_checkpoint,
+                controller_notes: None,
             },
             payload => payload,
         };

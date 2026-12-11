@@ -1,5 +1,6 @@
 use crate::vision::ImageTokenProfile;
 use quip_types::TokenUsage;
+pub use quip_types::TransientCause;
 use std::fmt;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -24,7 +25,13 @@ pub enum ErrorKind {
 pub struct ModelError {
     pub kind: ErrorKind,
     pub message: String,
+    /// The HTTP status of an error response, when one was received.
     pub status: Option<u16>,
+    /// Set where the failure is observed. `None` is never retried automatically.
+    pub transient: Option<TransientCause>,
+    /// The server's requested minimum delay from a delta-seconds `Retry-After`,
+    /// at most ten minutes.
+    pub retry_after_ms: Option<u64>,
 }
 
 impl ModelError {
@@ -33,7 +40,21 @@ impl ModelError {
             kind,
             message: message.into(),
             status: None,
+            transient: None,
+            retry_after_ms: None,
         }
+    }
+
+    /// A failure that repeating the same request may resolve.
+    pub fn transient(kind: ErrorKind, message: impl Into<String>, cause: TransientCause) -> Self {
+        Self {
+            transient: Some(cause),
+            ..Self::new(kind, message)
+        }
+    }
+
+    pub fn is_transient(&self) -> bool {
+        self.transient.is_some()
     }
 }
 

@@ -16,6 +16,12 @@ const MIGRATIONS: &[&str] = &[
     include_str!("pi_import/reconversion.sql"),
     include_str!("transfer/schema.sql"),
     include_str!("archive.sql"),
+    include_str!("foreign_import/schema.sql"),
+    include_str!("agents/comms.sql"),
+    include_str!("agents/waits.sql"),
+    include_str!("agents/jobs.sql"),
+    include_str!("agents/owed.sql"),
+    include_str!("environment_binding.sql"),
 ];
 pub const SCHEMA_VERSION: u32 = BASE_SCHEMA_VERSION + MIGRATIONS.len() as u32;
 pub(super) const PI_IMPORT_SCHEMA_VERSION: u32 = 2;
@@ -28,6 +34,18 @@ pub(super) const CHAT_MODELS_SCHEMA_VERSION: u32 = 8;
 pub(super) const PI_RECONVERSION_SCHEMA_VERSION: u32 = 9;
 pub(super) const SESSION_TRANSFER_SCHEMA_VERSION: u32 = 10;
 pub(super) const ARCHIVE_SCHEMA_VERSION: u32 = 11;
+pub(super) const INTERCHANGE_SCHEMA_VERSION: u32 = 12;
+pub(super) const AGENT_COMMS_SCHEMA_VERSION: u32 = 13;
+// Step 14 adds wait timeouts.
+/// Detached shell jobs.
+pub(super) const JOB_SCHEMA_VERSION: u32 = 15;
+/// Work turns that one-turn answer runs owe. Every journal with agents or
+/// jobs takes the waking-mail, wait timeout, jobs and owed-turn steps
+/// together, so agent code may rely on all of them.
+pub(super) const AGENT_OWED_TURN_SCHEMA_VERSION: u32 = 16;
+/// Each chat's environment binding: its snapshot's revision and source and
+/// its directory override.
+pub(super) const ENVIRONMENT_BINDING_SCHEMA_VERSION: u32 = 17;
 const APPLICATION_ID: u32 = 0x5354_5250;
 const FORMAT: &str = "strapon-sqlite-journal";
 
@@ -74,9 +92,27 @@ pub(super) fn version(connection: &Connection) -> Result<u32> {
     Ok(connection.pragma_query_value(None, "user_version", |r| r.get(0))?)
 }
 
-/// Initialize an empty journal or open a supported one without advancing it.
-pub(super) fn initialize(connection: &mut Connection) -> Result<()> {
-    let (tx, _) = open_base(connection, SCHEMA_VERSION)?;
+/// Initialize an empty journal or open a supported one without advancing it,
+/// except that a journal whose agents predate the later agent steps, or that
+/// took only some of them, takes the rest now: the scheduler and every agent
+/// command read their tables.
+pub(super) fn initialize(connection: &mut Connection, path: Option<&Path>) -> Result<()> {
+    let (tx, existing) = open_base(connection, SCHEMA_VERSION)?;
+    if let Some(version) = existing
+        && (AGENT_SCHEMA_VERSION..AGENT_OWED_TURN_SCHEMA_VERSION).contains(&version)
+        && (version >= AGENT_COMMS_SCHEMA_VERSION
+            || tx.query_row("SELECT EXISTS(SELECT 1 FROM agents)", [], |row| {
+                row.get::<_, bool>(0)
+            })?)
+    {
+        apply_steps(
+            &tx,
+            path,
+            version,
+            AGENT_OWED_TURN_SCHEMA_VERSION,
+            MIGRATIONS,
+        )?;
+    }
     tx.commit()?;
     Ok(())
 }
@@ -130,7 +166,7 @@ pub(super) fn activate_session_transfer(tx: &Transaction<'_>, path: Option<&Path
     )
 }
 
-pub(super) fn activate_archive(tx: &Transaction<'_>, path: Option<&Path>) -> Result<()> {
+fn activate_archive(tx: &Transaction<'_>, path: Option<&Path>) -> Result<()> {
     apply_steps(
         tx,
         path,
@@ -138,6 +174,76 @@ pub(super) fn activate_archive(tx: &Transaction<'_>, path: Option<&Path>) -> Res
         ARCHIVE_SCHEMA_VERSION,
         MIGRATIONS,
     )
+}
+
+/// The Claude Code and Codex import ledger. It is created by the first
+/// import, so a journal that never imports one stays readable by older
+/// releases.
+pub(super) fn activate_interchange(tx: &Transaction<'_>, path: Option<&Path>) -> Result<()> {
+    apply_steps(
+        tx,
+        path,
+        validate(tx, SCHEMA_VERSION)?,
+        INTERCHANGE_SCHEMA_VERSION,
+        MIGRATIONS,
+    )
+}
+
+/// Whether the journal has taken the environment-binding step, so its
+/// session records may hold a binding.
+pub(super) fn environment_binding_active(connection: &Connection) -> Result<bool> {
+    Ok(version(connection)? >= ENVIRONMENT_BINDING_SCHEMA_VERSION)
+}
+
+pub(super) fn activate_environment_binding(
+    tx: &Transaction<'_>,
+    path: Option<&Path>,
+) -> Result<()> {
+    apply_steps(
+        tx,
+        path,
+        validate(tx, SCHEMA_VERSION)?,
+        ENVIRONMENT_BINDING_SCHEMA_VERSION,
+        MIGRATIONS,
+    )
+}
+
+/// Back up the journal before an offline directory move rewrites its chats.
+/// A journal below the environment-binding step takes it, which writes the
+/// backup; one at or above it is backed up as it stands.
+pub(super) fn back_up_for_directory_move(tx: &Transaction<'_>, path: Option<&Path>) -> Result<()> {
+    let version = validate(tx, SCHEMA_VERSION)?;
+    if version < ENVIRONMENT_BINDING_SCHEMA_VERSION {
+        return activate_environment_binding(tx, path);
+    }
+    if let Some(path) = path {
+        migration::backup(path, version)?;
+    }
+    Ok(())
+}
+
+/// A request's write transaction and the journal path its schema step backs
+/// up. A command whose records older builds cannot read takes its step
+/// through this once its own checks pass, so a refused command leaves the
+/// journal at its schema and writes no backup.
+#[derive(Clone, Copy)]
+pub(super) struct Steps<'a> {
+    tx: &'a Transaction<'a>,
+    path: Option<&'a Path>,
+}
+
+impl<'a> Steps<'a> {
+    pub(super) fn new(tx: &'a Transaction<'a>, path: Option<&'a Path>) -> Self {
+        Self { tx, path }
+    }
+
+    pub(super) fn archive(self) -> Result<()> {
+        activate_archive(self.tx, self.path)
+    }
+
+    pub(super) fn environment_binding(self) -> Result<()> {
+        activate_environment_binding(self.tx, self.path)
+    }
 }
 
 pub(super) fn activate_goals(tx: &Transaction<'_>, path: Option<&Path>) -> Result<()> {
@@ -150,12 +256,27 @@ pub(super) fn activate_goals(tx: &Transaction<'_>, path: Option<&Path>) -> Resul
     )
 }
 
+/// The first agent takes the journal through waking mail, wait timeouts,
+/// jobs and owed turns as well, which every agent command and the scheduler
+/// need.
 pub(super) fn activate_agents(tx: &Transaction<'_>, path: Option<&Path>) -> Result<()> {
     apply_steps(
         tx,
         path,
         validate(tx, SCHEMA_VERSION)?,
-        AGENT_SCHEMA_VERSION,
+        AGENT_OWED_TURN_SCHEMA_VERSION,
+        MIGRATIONS,
+    )
+}
+
+/// The first detached job takes the journal through every agent step: its
+/// end reaches its chat as agent mail.
+pub(super) fn activate_jobs(tx: &Transaction<'_>, path: Option<&Path>) -> Result<()> {
+    apply_steps(
+        tx,
+        path,
+        validate(tx, SCHEMA_VERSION)?,
+        AGENT_OWED_TURN_SCHEMA_VERSION,
         MIGRATIONS,
     )
 }
@@ -261,11 +382,20 @@ fn open_base(
     };
     // Additive indexes also apply to existing v1 databases. Their ordering lets
     // cursor queries stop at the page byte limit without sorting record payloads.
+    // The mail indexes keep reply and open-question lookups, which run on every
+    // scheduler pass and turn end, from scanning the append-only mail table.
+    // Tool summaries look calls up by chat; a chat's tools since a time are a
+    // range of its UUIDv7 IDs.
     tx.execute_batch(
         "CREATE INDEX IF NOT EXISTS runs_session_id ON runs(session_id, id);
          CREATE INDEX IF NOT EXISTS runs_executing_id ON runs(id)
              WHERE state IN ('running','waiting');
-         CREATE INDEX IF NOT EXISTS tools_run_id ON tools(run_id, id);",
+         CREATE INDEX IF NOT EXISTS tools_run_id ON tools(run_id, id);
+         CREATE INDEX IF NOT EXISTS mail_reply_to ON mail(reply_to)
+             WHERE reply_to IS NOT NULL;
+         CREATE INDEX IF NOT EXISTS mail_sender ON mail(sender, recipient);
+         CREATE INDEX IF NOT EXISTS tools_session_call ON tools(session_id, call_id);
+         CREATE INDEX IF NOT EXISTS tools_session_id ON tools(session_id, id);",
     )?;
     Ok((tx, version))
 }
@@ -391,6 +521,7 @@ mod tests {
         let mut store = Store {
             connection,
             path: None,
+            limits: Default::default(),
         };
         let session_id = SessionId::new();
         let branch_id = BranchId::new();
@@ -474,6 +605,7 @@ mod tests {
         let mut store = Store {
             connection,
             path: Some(path.clone()),
+            limits: Default::default(),
         };
         let blobs = crate::BlobStore::open(directory.path().join("blobs")).unwrap();
         let create = |store: &mut Store, name: &str| {
@@ -579,15 +711,685 @@ mod tests {
         assert_eq!(again.id, imported.id);
     }
 
-    /// A refused deletion leaves the journal at its schema.
+    /// Waking mail adds journal content that older builds cannot decode, so a
+    /// journal takes migration 13 lazily: when it already has agents, as soon
+    /// as it is opened, with one backup; otherwise at its first spawn. A
+    /// journal from before the import ledger takes that step on the way.
     #[test]
-    fn a_refused_deletion_takes_no_schema_step() {
-        let mut connection = Connection::open_in_memory().unwrap();
-        let released = (PI_RECONVERSION_SCHEMA_VERSION - BASE_SCHEMA_VERSION) as usize;
-        initialize_with_migrations(&mut connection, None, &MIGRATIONS[..released]).unwrap();
+    fn opening_a_journal_with_agents_takes_the_waking_mail_step() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let journal = |name: &str, from: u32, agents: bool| {
+            let path = directory.path().join(name);
+            let mut connection = Connection::open(&path).unwrap();
+            let released = (from - BASE_SCHEMA_VERSION) as usize;
+            initialize_with_migrations(&mut connection, Some(&path), &MIGRATIONS[..released])
+                .unwrap();
+            let mut store = Store {
+                connection,
+                path: Some(path.clone()),
+                limits: Default::default(),
+            };
+            let create = |store: &mut Store, parent_id| {
+                let CommandResult::Session(session) = store
+                    .execute(
+                        &CommandRequest::new(Command::CreateSession {
+                            id: SessionId::new(),
+                            branch_id: BranchId::new(),
+                            parent_id,
+                            cwd: "/project".into(),
+                            name: "Chat".into(),
+                            environment: None,
+                        }),
+                        1,
+                    )
+                    .unwrap()
+                    .result
+                else {
+                    panic!("expected a session");
+                };
+                session
+            };
+            let root = create(&mut store, None);
+            let child = create(&mut store, Some(root.id));
+            store
+                .execute(
+                    &CommandRequest::new(Command::SendMail {
+                        mail: AgentMail {
+                            id: MailId::new(),
+                            from: root.id,
+                            to: child.id,
+                            reply_to: None,
+                            kind: MailKind::Update,
+                            body: "Read before the upgrade.".into(),
+                            attachments: Vec::new(),
+                        },
+                        lease: None,
+                    }),
+                    2,
+                )
+                .unwrap();
+            store
+                .connection
+                .execute(
+                    "UPDATE mailbox_cursors SET delivered = 1, consumed = 1 WHERE session_id = ?1",
+                    [child.id.to_string()],
+                )
+                .unwrap();
+            if agents {
+                let agent = AgentRecord {
+                    id: child.id,
+                    parent_id: root.id,
+                    root_id: root.id,
+                    branch_id: child.active_branch,
+                    parent_goal: None,
+                    depth: 1,
+                    objective: "Keep working.".into(),
+                    model: "fixture".into(),
+                    permissions: AgentPermissions::FULL,
+                    workspace: AgentWorkspace::Shared,
+                    state: AgentState::Waiting,
+                    reason: None,
+                    result: None,
+                    revision: 1,
+                    created_at: 1,
+                    updated_at: 1,
+                    assignment_event: 1,
+                    pause_cause: None,
+                };
+                store
+                    .connection
+                    .execute(
+                        "INSERT INTO agents(id, parent_id, root_id, branch_id, depth, state, revision, record)
+                         VALUES (?1, ?2, ?2, ?3, 1, 'waiting', 1, ?4)",
+                        rusqlite::params![
+                            child.id.to_string(),
+                            root.id.to_string(),
+                            child.active_branch.to_string(),
+                            serde_json::to_string(&agent).unwrap()
+                        ],
+                    )
+                    .unwrap();
+            }
+            drop(store);
+            (path, child.id)
+        };
+        let backups = |name: &str| {
+            std::fs::read_dir(directory.path())
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .filter(|file| file.starts_with(&format!("{name}.pre-v")))
+                .collect::<Vec<_>>()
+        };
+
+        for (name, from) in [
+            ("agents.sqlite3", INTERCHANGE_SCHEMA_VERSION),
+            ("older.sqlite3", ARCHIVE_SCHEMA_VERSION),
+        ] {
+            let (path, child) = journal(name, from, true);
+            let store = Store::open(&path).unwrap();
+            assert_eq!(
+                version(&store.connection).unwrap(),
+                AGENT_OWED_TURN_SCHEMA_VERSION
+            );
+            let saved = backups(name);
+            assert_eq!(saved.len(), 1, "{saved:?}");
+            assert!(
+                saved[0].starts_with(&format!("{name}.pre-v{from}-")),
+                "{saved:?}"
+            );
+            // What was consumed before the upgrade counts as read.
+            assert_eq!(store.mailbox_cursor(child).unwrap().read, 1);
+            assert_eq!(store.get_agent(child).unwrap().state, AgentState::Waiting);
+            assert!(store.agent_candidates(None, 10).unwrap().is_empty());
+            let ledger: bool = store
+                .connection
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name = 'foreign_import_sources')",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(ledger);
+            drop(store);
+            Store::open(&path).unwrap();
+            assert_eq!(backups(name), saved);
+        }
+
+        let (path, child) = journal("plain.sqlite3", INTERCHANGE_SCHEMA_VERSION, false);
+        let store = Store::open(&path).unwrap();
+        assert_eq!(
+            version(&store.connection).unwrap(),
+            INTERCHANGE_SCHEMA_VERSION
+        );
+        assert!(backups("plain.sqlite3").is_empty());
+        assert_eq!(store.mailbox_cursor(child).unwrap().read, 1);
+    }
+
+    /// A journal that took only some of the agent steps, as the builds before
+    /// the owed-turn step left it, takes the rest when it is opened, whether
+    /// or not it has agents: agent code relies on all of them.
+    #[test]
+    fn a_journal_part_way_through_the_agent_steps_takes_the_rest() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        for from in [JOB_SCHEMA_VERSION - 1, JOB_SCHEMA_VERSION] {
+            let path = directory.path().join(format!("journal-{from}.sqlite3"));
+            let mut connection = Connection::open(&path).unwrap();
+            let taken = (from - BASE_SCHEMA_VERSION) as usize;
+            initialize_with_migrations(&mut connection, Some(&path), &MIGRATIONS[..taken]).unwrap();
+            drop(connection);
+            let store = Store::open(&path).unwrap();
+            assert_eq!(
+                version(&store.connection).unwrap(),
+                AGENT_OWED_TURN_SCHEMA_VERSION
+            );
+            let owed: i64 = store
+                .connection
+                .query_row(
+                    "SELECT count(*) FROM agent_turns WHERE owes_turn = 1",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(owed, 0);
+            assert!(store.agent_candidates(None, 10).unwrap().is_empty());
+        }
+    }
+
+    /// A journal whose agents predate wait timeouts takes that step when it
+    /// is opened. Its live wait keeps going and never times out.
+    #[test]
+    fn opening_a_journal_with_agents_takes_the_wait_timeout_step() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path = directory.path().join("journal.sqlite3");
+        let mut connection = Connection::open(&path).unwrap();
+        let released = (AGENT_COMMS_SCHEMA_VERSION - BASE_SCHEMA_VERSION) as usize;
+        initialize_with_migrations(&mut connection, Some(&path), &MIGRATIONS[..released]).unwrap();
         let mut store = Store {
             connection,
-            path: None,
+            path: Some(path.clone()),
+            limits: Default::default(),
+        };
+        let mut create = |parent_id| {
+            let CommandResult::Session(session) = store
+                .execute(
+                    &CommandRequest::new(Command::CreateSession {
+                        id: SessionId::new(),
+                        branch_id: BranchId::new(),
+                        parent_id,
+                        cwd: "/project".into(),
+                        name: "Chat".into(),
+                        environment: None,
+                    }),
+                    1,
+                )
+                .unwrap()
+                .result
+            else {
+                panic!("expected a session");
+            };
+            session
+        };
+        let root = create(None);
+        let child = create(Some(root.id));
+        let agent = AgentRecord {
+            id: child.id,
+            parent_id: root.id,
+            root_id: root.id,
+            branch_id: child.active_branch,
+            parent_goal: None,
+            depth: 1,
+            objective: "Keep working.".into(),
+            model: "fixture".into(),
+            permissions: AgentPermissions::FULL,
+            workspace: AgentWorkspace::Shared,
+            state: AgentState::Running,
+            reason: None,
+            result: None,
+            revision: 1,
+            created_at: 1,
+            updated_at: 1,
+            assignment_event: 1,
+            pause_cause: None,
+        };
+        store
+            .connection
+            .execute(
+                "INSERT INTO agents(id, parent_id, root_id, branch_id, depth, state, revision, record)
+                 VALUES (?1, ?2, ?2, ?3, 1, 'running', 1, ?4)",
+                rusqlite::params![
+                    child.id.to_string(),
+                    root.id.to_string(),
+                    child.active_branch.to_string(),
+                    serde_json::to_string(&agent).unwrap()
+                ],
+            )
+            .unwrap();
+        let CommandResult::Run(run) = store
+            .execute(
+                &CommandRequest::new(Command::BeginRun {
+                    id: RunId::new(),
+                    session_id: root.id,
+                    branch_id: root.active_branch,
+                }),
+                2,
+            )
+            .unwrap()
+            .result
+        else {
+            panic!("expected a run");
+        };
+        let wait = AgentWait::Child {
+            agent_id: child.id,
+            timeout_seconds: None,
+        };
+        let invocation = ToolInvocationId::new();
+        store
+            .execute(
+                &CommandRequest::new(Command::PrepareTool {
+                    lease: run.lease(),
+                    id: invocation,
+                    call_id: "wait".into(),
+                    name: "agent_wait".into(),
+                    arguments: serde_json::to_value(wait).unwrap(),
+                    effect: EffectKind::ReadOnly,
+                }),
+                2,
+            )
+            .unwrap();
+        store
+            .connection
+            .execute(
+                "INSERT INTO agent_waits(session_id, run_id, epoch, invocation_id, dependency_id, wait, retired)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0)",
+                rusqlite::params![
+                    root.id.to_string(),
+                    run.id.to_string(),
+                    run.epoch as i64,
+                    invocation.to_string(),
+                    child.id.to_string(),
+                    serde_json::to_string(&wait).unwrap()
+                ],
+            )
+            .unwrap();
+        drop(store);
+
+        let mut store = Store::open(&path).unwrap();
+        assert_eq!(
+            version(&store.connection).unwrap(),
+            AGENT_OWED_TURN_SCHEMA_VERSION
+        );
+        let backups = std::fs::read_dir(directory.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|file| file.starts_with("journal.sqlite3.pre-v"))
+            .collect::<Vec<_>>();
+        assert_eq!(backups.len(), 1, "{backups:?}");
+        assert!(
+            backups[0].starts_with(&format!(
+                "journal.sqlite3.pre-v{AGENT_COMMS_SCHEMA_VERSION}-"
+            )),
+            "{backups:?}"
+        );
+        assert_eq!(store.agent_wait(root.id).unwrap(), Some(wait));
+        let (registered, timeout): (Option<i64>, Option<i64>) = store
+            .connection
+            .query_row(
+                "SELECT registered_at, timeout_at FROM agent_waits WHERE session_id = ?1",
+                [root.id.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((registered, timeout), (None, None));
+        assert_eq!(store.send_due_agent_notices(u64::MAX >> 2).unwrap(), None);
+        assert_eq!(store.agent_wait(root.id).unwrap(), Some(wait));
+    }
+
+    /// Mail left unread across the waking-mail upgrade keeps the rule it was
+    /// accepted under: a question, answer, redirect or result, or a reply to
+    /// a question its recipient still waits on, wakes it, and an old update
+    /// does not start a turn in a chat nobody is using.
+    #[test]
+    fn unread_mail_from_before_waking_mail_keeps_its_wake_rule() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path = directory.path().join("journal.sqlite3");
+        let mut connection = Connection::open(&path).unwrap();
+        let released = (INTERCHANGE_SCHEMA_VERSION - BASE_SCHEMA_VERSION) as usize;
+        initialize_with_migrations(&mut connection, Some(&path), &MIGRATIONS[..released]).unwrap();
+        let mut store = Store {
+            connection,
+            path: Some(path.clone()),
+            limits: Default::default(),
+        };
+        let create = |store: &mut Store, parent_id| {
+            let CommandResult::Session(session) = store
+                .execute(
+                    &CommandRequest::new(Command::CreateSession {
+                        id: SessionId::new(),
+                        branch_id: BranchId::new(),
+                        parent_id,
+                        cwd: "/project".into(),
+                        name: "Chat".into(),
+                        environment: None,
+                    }),
+                    1,
+                )
+                .unwrap()
+                .result
+            else {
+                panic!("expected a session");
+            };
+            session
+        };
+        // Typed agent mail as the previous release wrote it: no acceptance
+        // time, delivery decision or quiet flag.
+        let mail = |store: &mut Store,
+                    from: SessionId,
+                    to: SessionId,
+                    kind: MailKind,
+                    reply_to: Option<MailId>| {
+            let id = MailId::new();
+            store
+                .execute(
+                    &CommandRequest::new(Command::SendMail {
+                        mail: AgentMail {
+                            id,
+                            from,
+                            to,
+                            reply_to,
+                            kind,
+                            body: "Sent before the upgrade.".into(),
+                            attachments: Vec::new(),
+                        },
+                        lease: None,
+                    }),
+                    2,
+                )
+                .unwrap();
+            let context = AgentMailContext::new(id, id, AgentMailOrigin::Agent);
+            store
+                .connection
+                .execute(
+                    "INSERT INTO agent_mail(id, correlation_id, first_event, last_event, record)
+                     SELECT ?1, ?1, max(sequence), max(sequence), ?2 FROM events",
+                    rusqlite::params![id.to_string(), serde_json::to_string(&context).unwrap()],
+                )
+                .unwrap();
+            id
+        };
+        let agent = |store: &mut Store, child: &Session, reason: Option<&str>| {
+            let record = AgentRecord {
+                id: child.id,
+                parent_id: child.parent_id.unwrap(),
+                root_id: child.parent_id.unwrap(),
+                branch_id: child.active_branch,
+                parent_goal: None,
+                depth: 1,
+                objective: "Keep working.".into(),
+                model: "fixture".into(),
+                permissions: AgentPermissions::FULL,
+                workspace: AgentWorkspace::Shared,
+                state: AgentState::Waiting,
+                reason: reason.map(Into::into),
+                result: None,
+                revision: 1,
+                created_at: 1,
+                updated_at: 1,
+                assignment_event: 1,
+                pause_cause: None,
+            };
+            store
+                .connection
+                .execute(
+                    "INSERT INTO agents(id, parent_id, root_id, branch_id, depth, state, revision, record)
+                     VALUES (?1, ?2, ?2, ?3, 1, 'waiting', 1, ?4)",
+                    rusqlite::params![
+                        record.id.to_string(),
+                        record.parent_id.to_string(),
+                        record.branch_id.to_string(),
+                        serde_json::to_string(&record).unwrap()
+                    ],
+                )
+                .unwrap();
+        };
+        let root = create(&mut store, None);
+        let updated = create(&mut store, Some(root.id));
+        let asker = create(&mut store, Some(root.id));
+        let asked = create(&mut store, Some(root.id));
+        agent(&mut store, &updated, None);
+        agent(&mut store, &asker, Some("awaiting answer"));
+        agent(&mut store, &asked, None);
+        // The root read the asker's question and replied with an update.
+        let question = mail(&mut store, asker.id, root.id, MailKind::Question, None);
+        store
+            .connection
+            .execute(
+                "UPDATE mailbox_cursors SET delivered = 1, consumed = 1 WHERE session_id = ?1",
+                [root.id.to_string()],
+            )
+            .unwrap();
+        mail(
+            &mut store,
+            root.id,
+            asker.id,
+            MailKind::Update,
+            Some(question),
+        );
+        // Updates both ways between the root and a child, and a question to
+        // another child, are unread.
+        mail(&mut store, updated.id, root.id, MailKind::Update, None);
+        mail(&mut store, root.id, updated.id, MailKind::Update, None);
+        mail(&mut store, root.id, asked.id, MailKind::Question, None);
+        drop(store);
+
+        let store = Store::open(&path).unwrap();
+        assert_eq!(
+            version(&store.connection).unwrap(),
+            AGENT_OWED_TURN_SCHEMA_VERSION
+        );
+        let mut woken = store.agent_candidates(None, 10).unwrap();
+        woken.sort();
+        let mut expected = vec![asker.id, asked.id];
+        expected.sort();
+        assert_eq!(woken, expected);
+        assert!(!store.agent_wake_pending(updated.id).unwrap());
+        assert!(store.agent_wake_pending(asker.id).unwrap());
+    }
+
+    /// A journal at the schema chat deletion ships (11) stays there through a
+    /// fork into another directory and snapshot, a count of snapshot
+    /// references and a refused supersede. It takes the binding step on the
+    /// first directory override, with one backup, and a schema 11 build then
+    /// refuses it, without changing the file, instead of dropping the binding
+    /// from session records it rewrites.
+    #[test]
+    fn the_first_binding_change_upgrades_a_schema_11_journal_once() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path = directory.path().join("journal.sqlite3");
+        let mut connection = Connection::open(&path).unwrap();
+        let released = (ARCHIVE_SCHEMA_VERSION - BASE_SCHEMA_VERSION) as usize;
+        initialize_with_migrations(&mut connection, Some(&path), &MIGRATIONS[..released]).unwrap();
+        let mut store = Store {
+            connection,
+            path: Some(path.clone()),
+            limits: Default::default(),
+        };
+        let id = SessionId::new();
+        store
+            .execute(
+                &CommandRequest::new(Command::CreateSession {
+                    id,
+                    branch_id: BranchId::new(),
+                    parent_id: None,
+                    cwd: "/project".into(),
+                    name: "Chat".into(),
+                    environment: Some(EnvironmentId::new()),
+                }),
+                1,
+            )
+            .unwrap();
+        assert_eq!(version(&store.connection).unwrap(), ARCHIVE_SCHEMA_VERSION);
+        // A fork into another directory and snapshot writes no binding.
+        let branch = store.get_session(id).unwrap().active_branch;
+        store
+            .execute(
+                &CommandRequest::new(Command::AppendNode {
+                    session_id: id,
+                    branch_id: branch,
+                    expected_revision: 0,
+                    id: NodeId::new(),
+                    payload: NodePayload::Message(Message::text(Role::User, "copy me")),
+                    lease: None,
+                    consume_mail: None,
+                }),
+                1,
+            )
+            .unwrap();
+        store
+            .execute(
+                &CommandRequest::new(Command::ForkSession {
+                    source_session_id: id,
+                    expected_revision: 0,
+                    expected_context_revision: 1,
+                    target: SessionForkTarget::ActiveLeaf,
+                    id: SessionId::new(),
+                    branch_id: BranchId::new(),
+                    cwd: Some("/elsewhere".into()),
+                    environment: Some(EnvironmentId::new()),
+                }),
+                1,
+            )
+            .unwrap();
+        assert_eq!(version(&store.connection).unwrap(), ARCHIVE_SCHEMA_VERSION);
+        // Neither counting references nor a supersede that the store refuses
+        // takes a step.
+        assert_eq!(store.environment_references().unwrap().len(), 2);
+        let CommandResult::Run(run) = store
+            .execute(
+                &CommandRequest::new(Command::BeginRun {
+                    id: RunId::new(),
+                    session_id: id,
+                    branch_id: branch,
+                }),
+                1,
+            )
+            .unwrap()
+            .result
+        else {
+            panic!("expected a run");
+        };
+        store
+            .execute(
+                &CommandRequest::new(Command::SetRunState {
+                    lease: run.lease(),
+                    state: RunState::Paused,
+                    reason: None,
+                }),
+                1,
+            )
+            .unwrap();
+        let supersede = CommandRequest::new(Command::BeginTurn {
+            id: RunId::new(),
+            session_id: id,
+            branch_id: branch,
+            expected_revision: 1,
+            user_node_id: NodeId::new(),
+            message: Message::text(Role::User, "start over"),
+            supersede: Some(run.lease()),
+        });
+        assert!(matches!(
+            store.execute(&supersede, 1),
+            Err(StoreError::Invalid(message)) if message.contains("/run-resume")
+        ));
+        assert_eq!(version(&store.connection).unwrap(), ARCHIVE_SCHEMA_VERSION);
+        let index = |store: &Store| -> bool {
+            store
+                .connection
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_schema
+                     WHERE type = 'index' AND name = 'sessions_environment')",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        };
+        assert!(!index(&store));
+        let backups = || -> Vec<String> {
+            std::fs::read_dir(directory.path())
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .filter(|name| name.contains(".pre-v"))
+                .collect()
+        };
+        for (revision, cwd) in [(0, Some("/elsewhere")), (1, None)] {
+            store
+                .execute(
+                    &CommandRequest::new(Command::SetSessionCwdOverride {
+                        session_id: id,
+                        expected_revision: revision,
+                        cwd: cwd.map(str::to_owned),
+                        descendants: true,
+                    }),
+                    2,
+                )
+                .unwrap();
+            assert_eq!(
+                version(&store.connection).unwrap(),
+                ENVIRONMENT_BINDING_SCHEMA_VERSION
+            );
+        }
+        assert!(index(&store));
+        let saved = backups();
+        assert_eq!(saved.len(), 1, "{saved:?}");
+        assert!(
+            saved[0].starts_with("journal.sqlite3.pre-v11-"),
+            "{saved:?}"
+        );
+        let backup = read_only(&directory.path().join(&saved[0])).unwrap();
+        assert_eq!(version(&backup).unwrap(), ARCHIVE_SCHEMA_VERSION);
+        drop(backup);
+
+        // A schema 11 build checks the version through a read-only connection
+        // before it writes anything, so its refusal leaves the file as it was.
+        drop(store);
+        let bytes = std::fs::read(&path).unwrap();
+        let old_reader = read_only(&path).unwrap();
+        assert!(matches!(
+            validate(&old_reader, ARCHIVE_SCHEMA_VERSION),
+            Err(StoreError::UnsupportedSchema {
+                found: ENVIRONMENT_BINDING_SCHEMA_VERSION,
+                supported: ARCHIVE_SCHEMA_VERSION,
+            })
+        ));
+        drop(old_reader);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert_eq!(backups(), saved);
+    }
+
+    /// A refused deletion leaves the journal at its schema and writes no
+    /// backup.
+    #[test]
+    fn a_refused_deletion_takes_no_schema_step() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path = directory.path().join("journal.sqlite3");
+        let mut connection = Connection::open(&path).unwrap();
+        let released = (PI_RECONVERSION_SCHEMA_VERSION - BASE_SCHEMA_VERSION) as usize;
+        initialize_with_migrations(&mut connection, Some(&path), &MIGRATIONS[..released]).unwrap();
+        let mut store = Store {
+            connection,
+            path: Some(path),
+            limits: Default::default(),
         };
         let id = SessionId::new();
         store
@@ -619,5 +1421,11 @@ mod tests {
                 PI_RECONVERSION_SCHEMA_VERSION
             );
         }
+        let backups: Vec<_> = std::fs::read_dir(directory.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .filter(|name| name.to_string_lossy().contains(".pre-v"))
+            .collect();
+        assert!(backups.is_empty(), "{backups:?}");
     }
 }

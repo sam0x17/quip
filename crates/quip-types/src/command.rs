@@ -91,6 +91,40 @@ pub enum Command {
         target: SessionForkTarget,
         id: SessionId,
         branch_id: BranchId,
+        /// The copy's stored directory; the source's effective directory
+        /// when absent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
+        /// A snapshot for the copy; the source's when absent. Supplying one
+        /// lets an imported chat that was never bound be copied.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        environment: Option<EnvironmentId>,
+    },
+    /// Replace a chat's environment snapshot from the next execution epoch,
+    /// optionally moving its stored directory. Accepted only through the
+    /// runtime, which checks the snapshot file and directory first.
+    RefreshSessionEnvironment {
+        session_id: SessionId,
+        expected_revision: Revision,
+        environment: EnvironmentId,
+        /// Permanently rebind the stored directory; clears any override.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
+        /// Also rebind agent descendants that still share the old snapshot
+        /// and, with `cwd`, move those that share the old stored directory.
+        descendants: bool,
+    },
+    /// Run a chat in another directory while its stored one stays its
+    /// identity, as Pi's "Continue in" does. Accepted only through the runtime.
+    SetSessionCwdOverride {
+        session_id: SessionId,
+        expected_revision: Revision,
+        /// `None` clears the override.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
+        /// Give the same override to agent descendants that share the
+        /// stored directory.
+        descendants: bool,
     },
     BeginRun {
         id: RunId,
@@ -113,6 +147,11 @@ pub enum Command {
         expected_revision: Revision,
         user_node_id: NodeId,
         message: Message,
+        /// Cancel this paused or interrupted one-off run and start the turn
+        /// in its place, as Pi does after an abort. Refused until the store
+        /// implements it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        supersede: Option<RunLease>,
     },
     QueueInput {
         session_id: SessionId,
@@ -134,8 +173,17 @@ pub enum Command {
     RequestRunPause { lease: RunLease },
     /// Persist a deliberate runtime stop before cancelling its executing work.
     RequestRunStopPause { lease: RunLease },
-    /// Acquires a new fencing epoch for a paused/blocked/interrupted run.
+    /// Pause a coordinated run at its next boundary: its generation stops,
+    /// started tools finish, and no further tool starts.
+    RequestRunBoundaryPause { lease: RunLease, cause: PauseCause },
+    /// Acquires a new fencing epoch for a paused/blocked/interrupted run and
+    /// clears its automatic model-retry record.
     ResumeRun { run_id: RunId, expected_epoch: u64 },
+    /// Executor-only automatic retry of the run's failed model request.
+    RecordModelRetry {
+        lease: RunLease,
+        update: ModelRetryUpdate,
+    },
     PrepareTool {
         lease: RunLease,
         id: ToolInvocationId,
@@ -177,6 +225,19 @@ pub enum Command {
         id: ToolInvocationId,
         outcome: ToolOutcome,
     },
+    /// Give a call that an answer run will not execute a result: a call that
+    /// never started, or a placeholder for one whose outcome is unknown.
+    SettleUnrunCall {
+        lease: RunLease,
+        call_id: String,
+        name: String,
+        arguments: Value,
+        disposition: UnrunCall,
+        expected_revision: Revision,
+        node_id: NodeId,
+    },
+    /// End an answer run: restore the run it resumed, or complete it.
+    EndAnswerRun { lease: RunLease },
     SendMail {
         mail: AgentMail,
         #[serde(default)]
@@ -186,6 +247,17 @@ pub enum Command {
         session_id: SessionId,
         through: MailSequence,
     },
+}
+
+/// What an answer run records for a call it will not execute.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnrunCall {
+    /// The call never started; it is settled as not run.
+    Skipped,
+    /// The call started and its outcome is unknown; it keeps that state and
+    /// gains a placeholder result.
+    UnknownPlaceholder,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -220,4 +292,12 @@ pub enum CommandResult {
     Tool(ToolInvocation),
     Mail(MailItem),
     Mailbox(MailboxCursor),
+    /// A refresh or directory override. `descendants` lists the agent chats
+    /// that changed with it; `live_run` says whether a running or waiting
+    /// turn keeps the previous binding until it ends.
+    EnvironmentBound {
+        session: Session,
+        descendants: Vec<SessionId>,
+        live_run: bool,
+    },
 }

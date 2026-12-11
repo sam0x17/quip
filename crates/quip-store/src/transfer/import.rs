@@ -22,6 +22,10 @@ struct ImportRecord {
     imported_at: TimestampMs,
     first_event: EventSequence,
     last_event: EventSequence,
+    /// Claude Code or Codex imports the exporting journal recorded, kept as
+    /// provenance. Their sources never travel.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    foreign_imports: Vec<ForeignImportMetadata>,
 }
 
 impl Store {
@@ -86,6 +90,7 @@ impl Store {
             identity: format!("transfer:{session_id}"),
             graph: Graph::default(),
             branch_revision: None,
+            foreign: Vec::new(),
         };
         let (header, digest) = walk(reader, &mut importer)?;
         if digest != sha256 {
@@ -128,6 +133,46 @@ pub(crate) fn is_transferred_session(c: &Connection, id: SessionId) -> Result<bo
     )?)
 }
 
+/// Whether a chat was copied from a Quip export of a read-only Claude Code
+/// or Codex import. Nothing can be added to such a chat before it is
+/// exported, so all of the copy is that history and stays read-only.
+pub(crate) fn is_read_only_copy(c: &Connection, id: SessionId) -> Result<bool> {
+    if schema::version(c)? < schema::SESSION_TRANSFER_SCHEMA_VERSION {
+        return Ok(false);
+    }
+    Ok(c.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM session_imports s, json_each(s.record, '$.foreign_imports') f
+            WHERE s.session_id = ?1 AND json_extract(f.value, '$.read_only') = 1)",
+        [id.to_string()],
+        |row| row.get(0),
+    )?)
+}
+
+/// The Claude Code and Codex import records a copied chat carries, so an
+/// export of the copy carries them on.
+pub(crate) fn copied_foreign_imports(
+    c: &Connection,
+    id: SessionId,
+) -> Result<Vec<ForeignImportMetadata>> {
+    if schema::version(c)? < schema::SESSION_TRANSFER_SCHEMA_VERSION {
+        return Ok(Vec::new());
+    }
+    let record: Option<String> = c
+        .query_row(
+            "SELECT record FROM session_imports WHERE session_id = ?1",
+            [id.to_string()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(record) = record else {
+        return Ok(Vec::new());
+    };
+    check_record(&record)?;
+    let record: ImportRecord = serde_json::from_str(&record)?;
+    Ok(record.foreign_imports)
+}
+
 /// Marks where an imported file recorded a system prompt.
 pub const IMPORTED_SYSTEM_PROMPT: &str = "imported system prompt (not used)";
 
@@ -149,19 +194,47 @@ pub fn without_system_prompt(payload: NodePayload) -> NodePayload {
             summary,
             first_kept,
             source_revision,
+            controller_notes,
             ..
         } => NodePayload::Compaction {
             summary,
             first_kept,
             source_revision,
             system_checkpoint: SystemPatch::default(),
+            controller_notes,
         },
         payload => payload,
     }
 }
 
+/// The import-boundary kind is reserved for the notices Quip writes. A copied
+/// chat keeps a notice whose text is exactly one Quip writes, so its keep
+/// rule still applies; any other message of that kind is renamed.
+pub fn with_reserved_kinds(payload: NodePayload) -> NodePayload {
+    match payload {
+        NodePayload::CustomMessage {
+            kind,
+            content,
+            display,
+        } if kind == IMPORT_BOUNDARY_KIND => {
+            let genuine = matches!(content.as_slice(),
+                [ContentBlock::Text { text }] if is_import_boundary_notice(text));
+            NodePayload::CustomMessage {
+                kind: if genuine {
+                    kind
+                } else {
+                    foreign_custom_kind(kind)
+                },
+                content,
+                display,
+            }
+        }
+        payload => payload,
+    }
+}
+
 /// Content rules that native appends enforce, applied to imported records.
-pub(super) fn validate_payload(payload: &NodePayload) -> Result<()> {
+pub(crate) fn validate_payload(payload: &NodePayload) -> Result<()> {
     validate_record_size(payload)?;
     let content = match payload {
         NodePayload::Message(message) => Some(message.content.as_slice()),
@@ -191,6 +264,13 @@ pub(super) fn validate_payload(payload: &NodePayload) -> Result<()> {
             }
             _ => {}
         }
+    }
+    if let NodePayload::InterruptedAssistant {
+        failure: Some(failure),
+        ..
+    } = payload
+    {
+        crate::model_retry::validate_failure(failure)?;
     }
     if let NodePayload::InterruptedAssistant { content, .. } = payload
         && content.iter().any(|block| {
@@ -223,6 +303,7 @@ struct Importer<'a> {
     /// Checks each record against the ones before it, as inspection did.
     graph: Graph,
     branch_revision: Option<(BranchId, Revision)>,
+    foreign: Vec<ForeignImportMetadata>,
 }
 
 impl Importer<'_> {
@@ -291,6 +372,7 @@ impl Importer<'_> {
             imported_at: self.now,
             first_event: self.first_event,
             last_event,
+            foreign_imports: self.foreign,
         };
         c.execute(
             "INSERT INTO session_imports(sha256, session_id, format_version, record)
@@ -333,6 +415,7 @@ impl Visitor for Importer<'_> {
             created_at: source.created_at,
             updated_at: self.now.max(source.created_at),
             archived: false,
+            binding: None,
         };
         self.c.execute(
             "INSERT INTO sessions(id, root_id, parent_id, active_branch, metadata_revision, updated_at, archived, record)
@@ -380,7 +463,7 @@ impl Visitor for Importer<'_> {
 
     fn node(&mut self, record: NodeRecord) -> Result<()> {
         self.graph.node(&record)?;
-        let mut payload = without_system_prompt(record.payload);
+        let mut payload = with_reserved_kinds(without_system_prompt(record.payload));
         match &mut payload {
             NodePayload::ContextEdit { target, .. }
             | NodePayload::ImportedMetadata(ImportedMetadata::Label { target, .. })
@@ -506,6 +589,11 @@ impl Visitor for Importer<'_> {
                 ],
             )
             .map_err(inconsistent)?;
+        Ok(())
+    }
+
+    fn foreign_import(&mut self, record: ForeignImportMetadata) -> Result<()> {
+        self.foreign.push(record);
         Ok(())
     }
 

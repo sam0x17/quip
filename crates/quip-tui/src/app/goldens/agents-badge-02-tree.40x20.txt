@@ -1,0 +1,20 @@
+
+ Quip can explain its own features and l
+ ook up its docs. Ask it how to use or e
+ xtend Quip.
+
+
+
+ Review it on the larger model and test
+ it on yours.
+
+
+ ⏺ 2 agents started (/agents to manage)
+    ├ Reviewer  Review… · gpt-oss-120b
+    └ Tester    Run the store tests an…
+
+────────────────────────────────────────
+
+────────────────────────────────────────
+/work/fixture/project (main)
+0.0%/1.0M (auto)      local-qwen4 • high

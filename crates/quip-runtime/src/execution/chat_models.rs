@@ -1,12 +1,15 @@
 use super::*;
+use crate::capacity::CapacityTarget;
 use crate::engine::EngineRoutes;
+use crate::settings::{ExternalQwenSettings, ManagedLlamaSettings, ManagedOmlxSettings};
 use quip_agent::{
     compaction::{self, FixedContextCosts},
     context::SystemState,
     executor::{InferenceFuture, InferenceRoute, InferenceRouter, coordinated_tool_definitions},
 };
-use quip_models::catalog::{QWEN_REASONING_LEVELS, catalog_entry};
+use quip_models::catalog::{CatalogEntry, QWEN_REASONING_LEVELS, catalog_entry};
 use std::collections::HashSet;
+use std::path::Path;
 
 /// Smaller ceilings cannot hold Quip's system prompt, tool schemas and output
 /// reserve with room left for a conversation.
@@ -26,6 +29,97 @@ pub(super) fn chat_model(id: &str, provider: &str, reasoning: bool) -> ChatModel
         } else {
             Vec::new()
         },
+        ..ChatModel::default()
+    }
+}
+
+/// `model` with the effective ceiling, the request output limit and the image
+/// admission that a daemon's compaction policy and provider profile imply.
+fn with_limits(
+    model: ChatModel,
+    policy: &CompactionPolicy,
+    profile: &ProviderProfile,
+) -> ChatModel {
+    ChatModel {
+        context_tokens: policy.context_window,
+        output_tokens: u32::try_from(policy.output_tokens).unwrap_or(u32::MAX),
+        images: profile.supports_images,
+        ..model
+    }
+}
+
+/// The models one inference backend serves and the limits its settings give
+/// them, fixed before an engine starts or a credential is resolved. The
+/// daemon configures its execution from this, and a client that finds no
+/// daemon lists the same catalog from it.
+pub(crate) struct BackendModels {
+    pub(super) provider: &'static str,
+    pub(super) models: Vec<String>,
+    pub(super) profile: ProviderProfile,
+    pub(super) context_tokens: u64,
+    pub(super) output_tokens: u32,
+    pub(super) capacity_target: Option<CapacityTarget>,
+}
+
+impl BackendModels {
+    /// An endpoint Quip does not manage, with the settings' models.
+    pub(crate) fn external(external: &ExternalQwenSettings) -> Self {
+        Self {
+            provider: "OpenAI-compatible",
+            models: external.models().map(str::to_owned).collect(),
+            profile: ExecutionConfig::external_profile(&external.model),
+            context_tokens: external.context_tokens,
+            output_tokens: external.output_tokens,
+            capacity_target: Some(CapacityTarget::external(external)),
+        }
+    }
+
+    /// The managed oMLX server, with the Mac profile of `entry`.
+    pub(crate) fn omlx(managed: &ManagedOmlxSettings, entry: &CatalogEntry) -> Self {
+        let profile = entry.mac_profile;
+        Self {
+            provider: "oMLX",
+            models: vec![entry.id.to_owned()],
+            profile: ProviderProfile::qwen_omlx(profile.model_alias),
+            context_tokens: u64::from(profile.context_tokens),
+            output_tokens: profile.max_output_tokens,
+            capacity_target: CapacityTarget::omlx(managed),
+        }
+    }
+
+    /// The managed llama.cpp server, with the settings' limits.
+    pub(crate) fn llama(managed: &ManagedLlamaSettings, entry: &CatalogEntry) -> Self {
+        Self {
+            provider: "llama.cpp",
+            models: vec![entry.id.to_owned()],
+            profile: ProviderProfile::qwen_llama_cpp(entry.id),
+            context_tokens: u64::from(managed.context_tokens),
+            output_tokens: managed.output_tokens,
+            capacity_target: CapacityTarget::llama(managed),
+        }
+    }
+
+    /// The catalog a daemon serving these models lists, after it applies a
+    /// capacity receipt in `state_dir` as it does at startup.
+    pub(crate) fn catalog(&self, state_dir: &Path) -> Result<ChatModelCatalog> {
+        let mut policy =
+            CompactionPolicy::for_capacity(self.context_tokens, u64::from(self.output_tokens))
+                .map_err(|error| RuntimeError::State(error.to_string()))?;
+        if let Some(target) = &self.capacity_target {
+            policy = receipt_policy(policy, target, state_dir).0;
+        }
+        let models: Vec<ChatModel> = self
+            .models
+            .iter()
+            .map(|id| {
+                let model = chat_model(id, self.provider, self.profile.qwen_reasoning);
+                with_limits(model, &policy, &self.profile)
+            })
+            .collect();
+        Ok(ChatModelCatalog {
+            default_model: models.first().map(|model| model.id.clone()),
+            models,
+        })
     }
 }
 
@@ -39,6 +133,29 @@ impl ExecutionConfig {
             .into_iter()
             .map(|id| chat_model(id, provider, self.provider.profile().qwen_reasoning))
             .collect();
+        self.refresh_chat_model_limits();
+    }
+
+    /// Every model of one daemon shares its context policy and provider
+    /// profile, so each gets the effective ceiling, the request output limit
+    /// and the image admission they imply. Called again when a capacity
+    /// receipt lowers the ceiling.
+    pub(crate) fn refresh_chat_model_limits(&mut self) {
+        let models = self
+            .chat_models
+            .iter()
+            .map(|model| with_limits(model.clone(), &self.policy, self.provider.profile()))
+            .collect();
+        self.chat_models = models;
+    }
+
+    /// The catalog `ListChatModels` returns. The first model is the one a
+    /// chat without a saved model uses.
+    pub(crate) fn chat_model_catalog(&self) -> ChatModelCatalog {
+        ChatModelCatalog {
+            models: self.chat_models.to_vec(),
+            default_model: self.chat_models.first().map(|model| model.id.clone()),
+        }
     }
 
     /// A lower bound on the tokens every persistent chat's requests spend
@@ -47,15 +164,78 @@ impl ExecutionConfig {
     /// instructions, skill indexes, browser and MCP tools add to this per
     /// chat; a turn whose ceiling cannot hold them stops with a message
     /// naming a size that can.
-    fn fixed_context_estimate(&self, tools: &NativeTools) -> u64 {
-        let mut definitions = tools.definitions();
-        definitions.extend(coordinated_tool_definitions());
-        let system = SystemState {
-            content: self.base_system_prompt.clone(),
-            sections: vec![("custom".into(), self.custom_system_prompt.clone())],
-            tools: definitions,
-        };
-        FixedContextCosts::from_system(&system, 0, 0).total()
+    fn fixed_context_estimate(&self, tools: &NativeTools, custom_system_prompt: &str) -> u64 {
+        self.fixed_context_costs(tools, custom_system_prompt)
+            .total()
+    }
+
+    fn fixed_context_costs(
+        &self,
+        tools: &NativeTools,
+        custom_system_prompt: &str,
+    ) -> FixedContextCosts {
+        fixed_context_costs(&self.base_system_prompt, tools, custom_system_prompt)
+    }
+
+    /// What Claude Code and Codex imports are fitted to. `live` is the
+    /// daemon's saved settings, as the supervisor gets them, so an import
+    /// is fitted to the custom prompt its chat's next turn would use.
+    pub(crate) fn import_destination(
+        &self,
+        live: Option<Arc<crate::settings::LiveSettings>>,
+    ) -> ImportDestination {
+        ImportDestination {
+            policy: self.policy,
+            base_system_prompt: self.base_system_prompt.clone(),
+            custom_system_prompt: self.custom_system_prompt.clone(),
+            image_tokens: self.provider.profile().image_tokens.unknown_image_tokens(),
+            live,
+        }
+    }
+}
+
+fn fixed_context_costs(
+    base_system_prompt: &str,
+    tools: &NativeTools,
+    custom_system_prompt: &str,
+) -> FixedContextCosts {
+    let mut definitions = tools.definitions();
+    definitions.extend(coordinated_tool_definitions());
+    let system = SystemState {
+        content: base_system_prompt.to_owned(),
+        sections: vec![("custom".into(), custom_system_prompt.to_owned())],
+        tools: definitions,
+    };
+    FixedContextCosts::from_system(&system, 0, 0)
+}
+
+/// The parts of a daemon's execution settings a Claude Code or Codex import
+/// is fitted to.
+pub(crate) struct ImportDestination {
+    policy: CompactionPolicy,
+    base_system_prompt: String,
+    /// The prompt the daemon started with, used without saved settings.
+    custom_system_prompt: String,
+    image_tokens: u64,
+    live: Option<Arc<crate::settings::LiveSettings>>,
+}
+
+impl ImportDestination {
+    /// A new chat at the daemon's ceiling, with the fixed prompt and tool
+    /// costs of a turn starting now. Saved settings are read again, as a
+    /// turn reads them, so this can touch the settings file.
+    pub(crate) fn target(&self) -> crate::interchange::ImportTarget {
+        let hot = self.live.as_ref().map(|live| live.current());
+        let custom = hot
+            .as_ref()
+            .map_or(self.custom_system_prompt.as_str(), |hot| {
+                hot.custom_system_prompt.as_str()
+            });
+        crate::interchange::ImportTarget::new(
+            self.policy,
+            fixed_context_costs(&self.base_system_prompt, &NativeTools::new(), custom),
+            self.image_tokens,
+        )
     }
 }
 
@@ -70,13 +250,17 @@ pub(super) struct ContextChoices {
 }
 
 impl ContextChoices {
-    pub(super) fn new(config: &ExecutionConfig, tools: &NativeTools) -> Self {
+    pub(super) fn new(
+        config: &ExecutionConfig,
+        tools: &NativeTools,
+        custom_system_prompt: &str,
+    ) -> Self {
         let limit = config.policy.context_window;
         Self {
             limit,
             choices: context_choices(
                 limit,
-                config.fixed_context_estimate(tools),
+                config.fixed_context_estimate(tools, custom_system_prompt),
                 config.policy.provider_max_output_tokens,
             )
             .into(),
@@ -93,15 +277,15 @@ impl ContextChoices {
 }
 
 /// Powers of two from the smallest usable ceiling below `limit`, then `limit`.
-/// A ceiling is usable when the fixed request cost and the compaction policy's
-/// output reserve fit inside it.
+/// A ceiling is usable when it [holds](CompactionPolicy::holds_fixed) the
+/// fixed request cost, as a turn requires before its request.
 pub(crate) fn context_choices(limit: u64, fixed_tokens: u64, max_output_tokens: u64) -> Vec<u64> {
     let mut choices: Vec<u64> =
         std::iter::successors(Some(MINIMUM_CONTEXT_CHOICE), |tokens| tokens.checked_mul(2))
             .take_while(|tokens| *tokens < limit)
             .filter(|tokens| {
                 CompactionPolicy::for_capacity(*tokens, max_output_tokens)
-                    .is_ok_and(|policy| policy.trigger_tokens() >= fixed_tokens)
+                    .is_ok_and(|policy| policy.holds_fixed(fixed_tokens))
             })
             .collect();
     choices.push(limit);
@@ -176,11 +360,49 @@ impl ChatInference {
             .map(|_| self.context.effective(preferences.context_tokens)))
     }
 
+    /// Applies one change, or one batch, as a single revision. Scoped
+    /// thinking levels are checked against the scope that results from the
+    /// whole change; without a new map, the levels of models no longer in
+    /// scope are dropped. A scoped level is any of Pi's, kept as requested:
+    /// whoever applies it clamps it to its model, as Pi does when cycling.
     fn apply(
         &self,
         preferences: &mut ChatModelPreferences,
         change: ChatModelChange,
-        nested: bool,
+    ) -> std::result::Result<(), ProtocolError> {
+        let mut scoped_thinking = false;
+        match change {
+            ChatModelChange::Batch(changes) => {
+                if changes.is_empty() || changes.len() > MAX_CHAT_MODEL_BATCH {
+                    return Err(batch_error());
+                }
+                for change in changes {
+                    self.apply_one(preferences, change, &mut scoped_thinking)?;
+                }
+            }
+            change => self.apply_one(preferences, change, &mut scoped_thinking)?,
+        }
+        let ChatModelPreferences {
+            scoped_models,
+            scoped_thinking: levels,
+            ..
+        } = preferences;
+        if !scoped_thinking {
+            levels.retain(|id, _| scoped_models.contains(id));
+        } else if !levels.keys().all(|id| scoped_models.contains(id)) {
+            return Err(protocol(
+                ErrorCode::InvalidRequest,
+                "scoped thinking levels must name models in the chat's model scope",
+            ));
+        }
+        Ok(())
+    }
+
+    fn apply_one(
+        &self,
+        preferences: &mut ChatModelPreferences,
+        change: ChatModelChange,
+        scoped_thinking: &mut bool,
     ) -> std::result::Result<(), ProtocolError> {
         match change {
             ChatModelChange::Model(id) => {
@@ -240,20 +462,31 @@ impl ChatInference {
                 }
                 preferences.scoped_models = scope;
             }
-            ChatModelChange::Batch(changes) => {
-                if nested || changes.is_empty() || changes.len() > MAX_CHAT_MODEL_BATCH {
+            ChatModelChange::ScopedThinking(levels) => {
+                // A saved scope can name a model the daemon no longer routes.
+                if !levels
+                    .keys()
+                    .all(|id| self.models.iter().any(|model| model.id == *id))
+                {
                     return Err(protocol(
                         ErrorCode::InvalidRequest,
-                        "a chat model batch needs one to eight non-batch changes",
+                        "scoped thinking levels must name models in the chat's model scope",
                     ));
                 }
-                for change in changes {
-                    self.apply(preferences, change, true)?;
-                }
+                preferences.scoped_thinking = levels;
+                *scoped_thinking = true;
             }
+            ChatModelChange::Batch(_) => return Err(batch_error()),
         }
         Ok(())
     }
+}
+
+fn batch_error() -> ProtocolError {
+    protocol(
+        ErrorCode::InvalidRequest,
+        "a chat model batch needs one to eight non-batch changes",
+    )
 }
 
 impl InferenceRouter for ChatInference {
@@ -297,14 +530,38 @@ impl InferenceRouter for ChatInference {
 
 impl Supervisor {
     pub(super) fn chat_inference(&self, journal: &JournalHandle) -> ChatInference {
+        self.chat_inference_for(journal, &self.turn_settings())
+    }
+
+    pub(super) fn chat_inference_for(
+        &self,
+        journal: &JournalHandle,
+        turn: &TurnSettings,
+    ) -> ChatInference {
         ChatInference {
             journal: journal.clone(),
             models: self.config.chat_models.clone(),
             default_reasoning: self.config.request_options.reasoning,
-            context: self.context_choices.clone(),
+            context: self.context_choices(turn),
             provider: self.config.provider.clone(),
             admission: self.admission.clone(),
             managed: self.config.engine_routes.clone(),
+        }
+    }
+
+    fn context_choices(&self, turn: &TurnSettings) -> ContextChoices {
+        let mut cached = self
+            .context_choices
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match &*cached {
+            Some((generation, choices)) if *generation == turn.generation => choices.clone(),
+            _ => {
+                let choices =
+                    ContextChoices::new(&self.config, &self.tools, &turn.custom_system_prompt);
+                *cached = Some((turn.generation, choices.clone()));
+                choices
+            }
         }
     }
 
@@ -329,7 +586,7 @@ impl Supervisor {
             if update.expected_revision != preferences.revision {
                 return Err(protocol(ErrorCode::Conflict, "chat model settings changed"));
             }
-            models.apply(&mut preferences, update.change, false)?;
+            models.apply(&mut preferences, update.change)?;
             preferences = journal
                 .call(move |store| {
                     store.set_chat_model_preferences(session_id, preferences, crate::now_ms())
@@ -346,16 +603,24 @@ impl Supervisor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
 
     #[test]
     fn context_choices_start_at_the_usable_floor_and_end_at_the_limit() {
         assert_eq!(
-            context_choices(1_048_576, 10_000, 32_768),
+            context_choices(1_048_576, 8_000, 32_768),
             [16_384, 32_768, 65_536, 131_072, 262_144, 524_288, 1_048_576]
+        );
+        // A ceiling must hold the fixed cost beside a summary: 10,000 tokens
+        // fit 16K's 12,288-token trigger alone, but not with its 4,252
+        // tokens of summary room.
+        assert_eq!(
+            context_choices(1_048_576, 10_000, 32_768),
+            [32_768, 65_536, 131_072, 262_144, 524_288, 1_048_576]
         );
         // A limit that is not a power of two is still offered, as automatic sizing.
         assert_eq!(
-            context_choices(200_000, 10_000, 32_768),
+            context_choices(200_000, 8_000, 32_768),
             [16_384, 32_768, 65_536, 131_072, 200_000]
         );
         // 8K is never offered, even when the fixed cost would fit.
@@ -369,6 +634,202 @@ mod tests {
         assert_eq!(context_choices(8_192, 10_000, 1_024), [8_192]);
     }
 
+    /// Models with different levels, which one external endpoint cannot have.
+    fn inference(models: Vec<ChatModel>) -> ChatInference {
+        let config = ExecutionConfig::qwen(
+            "http://127.0.0.1:1/v1/chat/completions",
+            "fixture",
+            std::env::current_exe().unwrap(),
+            262_144,
+            32_768,
+        )
+        .unwrap();
+        // `apply` never reaches the journal.
+        let (sender, _) = tokio::sync::mpsc::channel(1);
+        ChatInference {
+            journal: JournalHandle::new(sender),
+            models: models.into(),
+            default_reasoning: Some(ReasoningLevel::High),
+            context: ContextChoices::new(&config, &NativeTools::new(), ""),
+            provider: config.provider.clone(),
+            admission: Arc::new(Semaphore::new(1)),
+            managed: None,
+        }
+    }
+
+    #[test]
+    fn every_backend_fills_the_catalog_limits_from_its_policy_and_profile() {
+        let endpoint = || quip_models::EndpointConfig::new("http://127.0.0.1:1/v1").unwrap();
+        let helper = std::env::current_exe().unwrap();
+        let mut omlx = ExecutionConfig::omlx_with_endpoint(
+            endpoint(),
+            "local-qwen4",
+            helper.clone(),
+            1_048_576,
+            32_768,
+        )
+        .unwrap();
+        omlx.configure_chat_models("oMLX", ["qwen4-abliterated"]);
+        let mut llama = ExecutionConfig::llama_with_endpoint(
+            endpoint(),
+            "qwen4-standard",
+            helper,
+            32_768,
+            8_192,
+        )
+        .unwrap();
+        llama.configure_chat_models("llama.cpp", ["qwen4-standard"]);
+        let catalog = omlx.chat_model_catalog();
+        assert_eq!(catalog.default_model.as_deref(), Some("qwen4-abliterated"));
+        let [model] = &catalog.models[..] else {
+            panic!("one model");
+        };
+        assert_eq!(
+            (
+                model.name.as_str(),
+                model.context_tokens,
+                model.output_tokens,
+                model.images
+            ),
+            ("Qwen4 35B A3B Uncensored (8-bit)", 1_048_576, 32_768, true)
+        );
+        let [model] = &llama.chat_model_catalog().models[..] else {
+            panic!("one model");
+        };
+        // The request output limit is an eighth of a small window, below
+        // the 8,192 the backend allows.
+        assert_eq!(
+            (model.context_tokens, model.output_tokens, model.images),
+            (32_768, 4_096, true)
+        );
+    }
+
+    #[test]
+    fn levels_are_checked_against_the_model_each_change_selects() {
+        let inference = inference(vec![
+            chat_model("qwen", "oMLX", true),
+            chat_model("plain", "OpenAI-compatible", false),
+            ChatModel {
+                thinking_levels: vec![ReasoningLevel::Off],
+                ..chat_model("off-only", "OpenAI-compatible", false)
+            },
+        ]);
+        let apply = |preferences: &ChatModelPreferences, change| {
+            let mut preferences = preferences.clone();
+            inference
+                .apply(&mut preferences, change)
+                .map(|()| preferences)
+                .map_err(|error| error.message)
+        };
+        let initial = ChatModelPreferences::default();
+        // A level is checked against the model selected before it in a batch.
+        assert_eq!(
+            apply(
+                &initial,
+                ChatModelChange::Batch(vec![
+                    ChatModelChange::Model("plain".into()),
+                    ChatModelChange::Thinking(ReasoningLevel::High),
+                ])
+            ),
+            Err("thinking level is unavailable for the current model".into())
+        );
+        let chosen = apply(
+            &initial,
+            ChatModelChange::Batch(vec![
+                ChatModelChange::Thinking(ReasoningLevel::Xhigh),
+                ChatModelChange::Model("plain".into()),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(
+            (chosen.model.as_deref(), chosen.thinking),
+            (Some("plain"), Some(ReasoningLevel::Xhigh))
+        );
+        // A scoped level is kept as Pi's requested level, even one its model
+        // lacks, because it is clamped where it applies, as in Pi.
+        let requested = BTreeMap::from([
+            ("off-only".into(), PiThinkingLevel::Max),
+            ("plain".into(), PiThinkingLevel::Medium),
+            ("qwen".into(), PiThinkingLevel::Minimal),
+        ]);
+        let every = apply(
+            &initial,
+            ChatModelChange::Batch(vec![
+                ChatModelChange::Scope(vec!["qwen".into(), "off-only".into(), "plain".into()]),
+                ChatModelChange::ScopedThinking(requested.clone()),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(every.scoped_thinking, requested);
+        let scope = ChatModelChange::Scope(vec!["qwen".into(), "off-only".into()]);
+        let scoped = apply(
+            &initial,
+            ChatModelChange::Batch(vec![
+                scope.clone(),
+                ChatModelChange::ScopedThinking(BTreeMap::from([
+                    ("off-only".into(), PiThinkingLevel::Off),
+                    ("qwen".into(), PiThinkingLevel::Low),
+                ])),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(scoped.scoped_thinking.len(), 2);
+        // A model the daemon does not route can have no level, even when a
+        // saved scope still names it.
+        let stale = ChatModelPreferences {
+            scoped_models: vec!["qwen".into(), "retired".into()],
+            ..initial.clone()
+        };
+        assert_eq!(
+            apply(
+                &stale,
+                ChatModelChange::ScopedThinking(BTreeMap::from([(
+                    "retired".into(),
+                    PiThinkingLevel::High
+                )]))
+            ),
+            Err("scoped thinking levels must name models in the chat's model scope".into())
+        );
+        // Changes that leave the scope alone keep the levels.
+        let thought = apply(&scoped, ChatModelChange::Thinking(ReasoningLevel::Off)).unwrap();
+        assert_eq!(thought.scoped_thinking, scoped.scoped_thinking);
+        // An empty scope means every model, with no per-model levels.
+        let everything = apply(&scoped, ChatModelChange::Scope(Vec::new())).unwrap();
+        assert!(everything.scoped_thinking.is_empty());
+        assert_eq!(
+            apply(
+                &scoped,
+                ChatModelChange::Batch(vec![ChatModelChange::Batch(vec![scope])])
+            ),
+            Err("a chat model batch needs one to eight non-batch changes".into())
+        );
+    }
+
+    /// At the shipped 32,768-token Linux context the byte estimate of the
+    /// prompt and tools left 5,305 usable tokens, so `quip session import`
+    /// refused every transcript. Imports are fitted with the estimate a turn
+    /// uses.
+    #[test]
+    fn imports_fit_a_32k_chat() {
+        let llama = ExecutionConfig::llama_with_endpoint(
+            quip_models::EndpointConfig::new("http://127.0.0.1:1/v1").unwrap(),
+            "qwen4-standard",
+            std::env::current_exe().unwrap(),
+            32_768,
+            1_024,
+        )
+        .unwrap();
+        let capacity = llama.import_destination(None).target().capacity;
+        assert_eq!(capacity.limit_tokens, 24_576);
+        assert_eq!(
+            capacity.overhead_tokens,
+            llama.fixed_context_estimate(&NativeTools::new(), "")
+        );
+        let usable = capacity.usable_tokens();
+        assert!(usable >= quip_types::MIN_USABLE_TOKENS, "{usable}");
+        assert!(usable > 11_000, "{usable}");
+    }
+
     #[test]
     fn the_native_prompt_and_tools_fit_the_smallest_choice() {
         let config = ExecutionConfig::qwen(
@@ -379,7 +840,7 @@ mod tests {
             32_768,
         )
         .unwrap();
-        let fixed = config.fixed_context_estimate(&NativeTools::new());
+        let fixed = config.fixed_context_estimate(&NativeTools::new(), "");
         let schemas = |tools| {
             FixedContextCosts::from_system(
                 &SystemState {
@@ -402,9 +863,10 @@ mod tests {
             fixed > native + coordinated,
             "every persistent chat carries both tool sets: {fixed}"
         );
-        // Quip's prompt and tools are about 10K tokens: 8K is never usable.
-        assert!((8_192..12_288).contains(&fixed), "{fixed}");
-        let choices = ContextChoices::new(&config, &NativeTools::new());
+        // Measured with the Qwen4 tokenizer, Quip's prompt and these tools
+        // take about 3,200 tokens; the estimate charges about half again.
+        assert!((4_000..6_000).contains(&fixed), "{fixed}");
+        let choices = ContextChoices::new(&config, &NativeTools::new(), "");
         assert_eq!(choices.choices.first(), Some(&MINIMUM_CONTEXT_CHOICE));
         assert_eq!(choices.choices.last(), Some(&1_048_576));
         assert_eq!(choices.effective(None), 1_048_576);

@@ -1,0 +1,11 @@
+{"timestamp":"2026-12-09T14:00:00.001Z","type":"session_meta","payload":{"id":"01938a40-7c1d-7e2a-b1f0-3c5d9e8f7a61","timestamp":"2026-12-09T14:00:00.001Z","cwd":"/work/demo","originator":"quip","cli_version":"0.175.0","source":"cli","model_provider":"openai","base_instructions":null,"history_mode":"legacy"}}
+{"timestamp":"2026-12-09T14:00:00.002Z","type":"event_msg","payload":{"type":"task_started","turn_id":"quip-1","started_at":1796824800,"model_context_window":null,"collaboration_mode_kind":"default"}}
+{"timestamp":"2026-12-09T14:00:00.003Z","type":"event_msg","payload":{"type":"user_message","message":"Run the tests.","local_images":[],"local_audio":[],"text_elements":[]}}
+{"timestamp":"2026-12-09T14:00:00.004Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Run the tests."}]}}
+{"timestamp":"2026-12-09T14:00:00.005Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Running them."}]}}
+{"timestamp":"2026-12-09T14:00:00.006Z","type":"event_msg","payload":{"type":"agent_message","message":"Running them.","phase":null,"memory_citation":null}}
+{"timestamp":"2026-12-09T14:00:00.007Z","type":"response_item","payload":{"type":"function_call","name":"shell","arguments":"{\"command\":[\"cargo\",\"test\"]}","call_id":"call_01"}}
+{"timestamp":"2026-12-09T14:00:00.008Z","type":"response_item","payload":{"type":"function_call_output","call_id":"call_01","output":"test result: ok"}}
+{"timestamp":"2026-12-09T14:00:00.009Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"All pass."}]}}
+{"timestamp":"2026-12-09T14:00:00.010Z","type":"event_msg","payload":{"type":"agent_message","message":"All pass.","phase":null,"memory_citation":null}}
+{"timestamp":"2026-12-09T14:00:00.011Z","type":"event_msg","payload":{"type":"task_complete","turn_id":"quip-1","last_agent_message":"All pass.","started_at":1796824800,"completed_at":1796824800}}

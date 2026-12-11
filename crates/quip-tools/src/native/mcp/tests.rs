@@ -63,6 +63,7 @@ fn tool_context() -> ToolContext {
         limits: ToolLimits::default(),
         artifacts: Arc::new(TestSink),
         process_observer: Arc::new(TestSink),
+        jobs: None,
     }
 }
 

@@ -1,0 +1,150 @@
+cursor hidden
+0 0..10 fg=#7f7f7f
+0 10..34 fg=#9d9d9d
+1 0..20 fg=#7f7f7f
+1 20..36 fg=#9d9d9d
+2 0..7 fg=#7f7f7f
+2 7..23 fg=#9d9d9d
+3 0..7 fg=#7f7f7f
+3 7..23 fg=#9d9d9d
+4 0..7 fg=#7f7f7f
+4 7..26 fg=#9d9d9d
+5 0..7 fg=#7f7f7f
+5 7..27 fg=#9d9d9d
+6 0..2 fg=#7f7f7f
+6 2..15 fg=#9d9d9d
+7 0..2 fg=#7f7f7f
+7 2..14 fg=#9d9d9d
+8 0..3 fg=#7f7f7f
+8 3..28 fg=#9d9d9d
+9 0..13 fg=#7f7f7f
+9 13..32 fg=#9d9d9d
+10 0..10 fg=#7f7f7f
+10 10..38 fg=#9d9d9d
+11 0..7 fg=#7f7f7f
+11 7..48 fg=#9d9d9d
+12 0..11 fg=#7f7f7f
+12 11..21 fg=#9d9d9d
+14 1..90 fg=#7f7f7f
+17 0..120 bg=#19294c
+18 0..120 bg=#19294c
+19 0..120 bg=#19294c
+21 0..120 bg=#3f1a3e
+22 0..1 bg=#3f1a3e
+22 1..15 fg=#e45be2 bg=#3f1a3e bold
+22 15..120 bg=#3f1a3e
+23 0..120 bg=#3f1a3e
+24 0..1 bg=#3f1a3e
+24 1..36 fg=#e45be2 bg=#3f1a3e bold
+24 36..120 bg=#3f1a3e
+25 0..120 bg=#3f1a3e
+26 0..1 bg=#3f1a3e
+26 1..31 fg=#9d9d9d bg=#3f1a3e
+26 31..120 bg=#3f1a3e
+27 0..1 bg=#3f1a3e
+27 1..17 fg=#9d9d9d bg=#3f1a3e
+27 17..120 bg=#3f1a3e
+28 0..120 bg=#3f1a3e
+30 0..120 bg=#3f1a3e
+31 0..1 bg=#3f1a3e
+31 1..15 fg=#e45be2 bg=#3f1a3e bold
+31 15..120 bg=#3f1a3e
+32 0..120 bg=#3f1a3e
+33 0..1 bg=#3f1a3e
+33 1..40 fg=#e45be2 bg=#3f1a3e bold
+33 40..120 bg=#3f1a3e
+34 0..120 bg=#3f1a3e
+35 0..1 bg=#3f1a3e
+35 1..4 fg=#e45be2 bg=#3f1a3e
+35 4..42 fg=#9d9d9d bg=#3f1a3e
+35 42..120 bg=#3f1a3e
+36 0..1 bg=#3f1a3e
+36 1..4 fg=#e45be2 bg=#3f1a3e
+36 4..42 fg=#9d9d9d bg=#3f1a3e
+36 42..120 bg=#3f1a3e
+37 0..1 bg=#3f1a3e
+37 1..4 fg=#e45be2 bg=#3f1a3e
+37 4..42 fg=#9d9d9d bg=#3f1a3e
+37 42..120 bg=#3f1a3e
+38 0..1 bg=#3f1a3e
+38 1..4 fg=#e45be2 bg=#3f1a3e
+38 4..42 fg=#9d9d9d bg=#3f1a3e
+38 42..120 bg=#3f1a3e
+39 0..1 bg=#3f1a3e
+39 1..4 fg=#e45be2 bg=#3f1a3e
+39 4..42 fg=#9d9d9d bg=#3f1a3e
+39 42..120 bg=#3f1a3e
+40 0..1 bg=#3f1a3e
+40 1..4 fg=#e45be2 bg=#3f1a3e
+40 4..42 fg=#9d9d9d bg=#3f1a3e
+40 42..120 bg=#3f1a3e
+41 0..1 bg=#3f1a3e
+41 1..4 fg=#e45be2 bg=#3f1a3e
+41 4..42 fg=#9d9d9d bg=#3f1a3e
+41 42..120 bg=#3f1a3e
+42 0..1 bg=#3f1a3e
+42 1..4 fg=#e45be2 bg=#3f1a3e
+42 4..42 fg=#9d9d9d bg=#3f1a3e
+42 42..120 bg=#3f1a3e
+43 0..1 bg=#3f1a3e
+43 1..4 fg=#e45be2 bg=#3f1a3e
+43 4..42 fg=#9d9d9d bg=#3f1a3e
+43 42..120 bg=#3f1a3e
+44 0..1 bg=#3f1a3e
+44 1..5 fg=#e45be2 bg=#3f1a3e
+44 5..44 fg=#9d9d9d bg=#3f1a3e
+44 44..120 bg=#3f1a3e
+45 0..1 bg=#3f1a3e
+45 1..5 fg=#e45be2 bg=#3f1a3e
+45 5..44 fg=#9d9d9d bg=#3f1a3e
+45 44..120 bg=#3f1a3e
+46 0..1 bg=#3f1a3e
+46 1..5 fg=#e45be2 bg=#3f1a3e
+46 5..44 fg=#9d9d9d bg=#3f1a3e
+46 44..120 bg=#3f1a3e
+47 0..120 bg=#3f1a3e
+49 0..120 bg=#3f1a3e
+50 0..1 bg=#3f1a3e
+50 1..15 fg=#e45be2 bg=#3f1a3e bold
+50 15..120 bg=#3f1a3e
+51 0..120 bg=#3f1a3e
+52 0..1 bg=#3f1a3e
+52 1..36 fg=#e45be2 bg=#3f1a3e bold
+52 36..120 bg=#3f1a3e
+53 0..120 bg=#3f1a3e
+54 0..1 bg=#3f1a3e
+54 1..38 fg=#9d9d9d bg=#3f1a3e
+54 38..120 bg=#3f1a3e
+55 0..120 bg=#3f1a3e
+57 0..120 bg=#3f1a3e
+58 0..1 bg=#3f1a3e
+58 1..15 fg=#e45be2 bg=#3f1a3e bold
+58 15..120 bg=#3f1a3e
+59 0..120 bg=#3f1a3e
+60 0..1 bg=#3f1a3e
+60 1..36 fg=#e45be2 bg=#3f1a3e bold
+60 36..120 bg=#3f1a3e
+61 0..120 bg=#3f1a3e
+62 0..1 bg=#3f1a3e
+62 1..26 fg=#9d9d9d bg=#3f1a3e
+62 26..120 bg=#3f1a3e
+63 0..120 bg=#3f1a3e
+65 0..120 bg=#3f1a3e
+66 0..1 bg=#3f1a3e
+66 1..15 fg=#e45be2 bg=#3f1a3e bold
+66 15..120 bg=#3f1a3e
+67 0..120 bg=#3f1a3e
+68 0..1 bg=#3f1a3e
+68 1..45 fg=#e45be2 bg=#3f1a3e bold
+68 45..120 bg=#3f1a3e
+69 0..120 bg=#3f1a3e
+70 0..1 bg=#3f1a3e
+70 1..30 fg=#9d9d9d bg=#3f1a3e
+70 30..120 bg=#3f1a3e
+71 0..120 bg=#3f1a3e
+73 1..22 fg=#7f7f7f
+75 0..120 fg=#d51dd4
+76 0..1 reversed
+77 0..120 fg=#d51dd4
+78 0..120 fg=#7f7f7f
+79 0..120 fg=#7f7f7f

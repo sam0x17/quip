@@ -9,38 +9,140 @@ pub(super) struct ManagerView {
     needs_reload: bool,
 }
 
+/// A service-manager client invocation for the user `uid` with `home`, with
+/// the fixed environment every Quip service command runs with.
+fn manager_command(
+    platform: ServicePlatform,
+    uid: u32,
+    home: &Path,
+    arguments: Vec<OsString>,
+) -> ManagerCommand {
+    let mut environment = vec![
+        ("HOME".into(), home.as_os_str().to_owned()),
+        ("PATH".into(), "/usr/bin:/bin:/usr/sbin:/sbin".into()),
+        ("LC_ALL".into(), "C".into()),
+    ];
+    let program = match platform {
+        ServicePlatform::Launchd => "/bin/launchctl",
+        ServicePlatform::Systemd => {
+            let runtime = format!("/run/user/{uid}");
+            environment.push(("XDG_RUNTIME_DIR".into(), runtime.clone().into()));
+            environment.push((
+                "DBUS_SESSION_BUS_ADDRESS".into(),
+                format!("unix:path={runtime}/bus").into(),
+            ));
+            "/usr/bin/systemctl"
+        }
+    };
+    ManagerCommand {
+        program: program.into(),
+        arguments,
+        environment,
+        working_directory: home.to_owned(),
+        timeout: Duration::from_secs(15),
+        max_output_bytes: 256 * 1024,
+    }
+}
+
+async fn checked_command(
+    runner: &dyn CommandRunner,
+    command: ManagerCommand,
+    operation: &'static str,
+) -> ServiceResult<()> {
+    let output = runner.run(command).await?;
+    if output.code != Some(0) {
+        return Err(ServiceError::ManagerCommand {
+            operation,
+            code: output.code,
+        });
+    }
+    Ok(())
+}
+
+/// Unload the user service `service_id` registered by `file` and delete the
+/// file, for a registration whose binding no Quip service command can reach
+/// any more. A launchd job that is not loaded is only deleted. Nothing in
+/// the service's config directory is touched.
+pub(crate) async fn remove_stale_registration(
+    runner: &dyn CommandRunner,
+    platform: ServicePlatform,
+    uid: u32,
+    home: &Path,
+    service_id: &str,
+    file: &Path,
+) -> ServiceResult<()> {
+    let command = |arguments: &[&str]| {
+        manager_command(
+            platform,
+            uid,
+            home,
+            arguments.iter().map(OsString::from).collect(),
+        )
+    };
+    match platform {
+        ServicePlatform::Launchd => {
+            let target = format!("gui/{uid}/{service_id}");
+            let output = runner.run(command(&["print", &target])).await?;
+            let loaded = match output.code {
+                Some(0) => true,
+                // A failed lookup alone does not establish absence.
+                Some(113)
+                    if utf8(&output.stderr)?
+                        .contains(&format!("Could not find service \"{service_id}\"")) =>
+                {
+                    false
+                }
+                code => {
+                    return Err(ServiceError::ManagerCommand {
+                        operation: "inspect",
+                        code,
+                    });
+                }
+            };
+            if loaded {
+                checked_command(runner, command(&["bootout", &target]), "bootout").await?;
+            }
+            delete_registration(file)
+        }
+        ServicePlatform::Systemd => {
+            let unit = format!("{service_id}.service");
+            checked_command(
+                runner,
+                command(&["--user", "disable", "--now", &unit]),
+                "disable",
+            )
+            .await?;
+            delete_registration(file)?;
+            checked_command(runner, command(&["--user", "daemon-reload"]), "reload").await
+        }
+    }
+}
+
+fn delete_registration(file: &Path) -> ServiceResult<()> {
+    match std::fs::remove_file(file) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    if let Some(parent) = file.parent() {
+        std::fs::File::open(parent)?.sync_all()?;
+    }
+    Ok(())
+}
+
 impl ServiceManager {
     async fn command(
         &self,
         layout: &Layout,
         arguments: Vec<OsString>,
     ) -> ServiceResult<CommandOutput> {
-        let mut environment = vec![
-            ("HOME".into(), layout.identity.home.clone().into_os_string()),
-            ("PATH".into(), "/usr/bin:/bin:/usr/sbin:/sbin".into()),
-            ("LC_ALL".into(), "C".into()),
-        ];
-        let program = match self.spec.platform {
-            ServicePlatform::Launchd => "/bin/launchctl",
-            ServicePlatform::Systemd => {
-                let runtime = format!("/run/user/{}", layout.identity.uid);
-                environment.push(("XDG_RUNTIME_DIR".into(), runtime.clone().into()));
-                environment.push((
-                    "DBUS_SESSION_BUS_ADDRESS".into(),
-                    format!("unix:path={runtime}/bus").into(),
-                ));
-                "/usr/bin/systemctl"
-            }
-        };
         self.runner
-            .run(ManagerCommand {
-                program: program.into(),
+            .run(manager_command(
+                self.spec.platform,
+                layout.identity.uid,
+                &layout.identity.home,
                 arguments,
-                environment,
-                working_directory: layout.identity.home.clone(),
-                timeout: Duration::from_secs(15),
-                max_output_bytes: 256 * 1024,
-            })
+            ))
             .await
     }
 
@@ -518,7 +620,7 @@ mod tests {
 
     fn layout(platform: ServicePlatform) -> Layout {
         Layout {
-            name: crate::state::InstallationName::Strapon,
+            name: crate::binding::InstallationName::Strapon,
             identity: Identity {
                 service_id: "io.strapon.daemon.fixture".into(),
                 platform,

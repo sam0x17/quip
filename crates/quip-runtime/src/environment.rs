@@ -1,10 +1,12 @@
 use crate::{Result, RuntimeError};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use quip_types::InlineEnvironment;
-use quip_types::{BranchId, ClientAction, Command, CommandRequest, EnvironmentId, SessionId};
+use quip_types::{
+    BranchId, ClientAction, Command, CommandRequest, EnvironmentId, EnvironmentProblem, SessionId,
+};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     ffi::OsString,
     fs::{self, File, OpenOptions},
     io::{Read, Write},
@@ -148,6 +150,16 @@ pub struct EnvironmentStore {
     directory: PathBuf,
 }
 
+/// Choices for a new top-level chat made before it exists.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SessionCreation {
+    /// A chat ID reserved in advance, for a client that reports it before
+    /// creating the chat. `None` picks a new one.
+    pub id: Option<SessionId>,
+    /// Applied in the same command that creates the chat. Empty for none.
+    pub name: String,
+}
+
 impl EnvironmentStore {
     pub fn open(state_directory: impl AsRef<Path>) -> Result<Self> {
         let state = fs::canonicalize(state_directory)?;
@@ -165,6 +177,18 @@ impl EnvironmentStore {
 
     /// Build a new top-level chat request with the environment of this client.
     pub fn create_session(state: &Path, cwd: &Path, ephemeral: bool) -> Result<ClientAction> {
+        Self::create_session_with(state, cwd, ephemeral, SessionCreation::default())
+    }
+
+    /// [`EnvironmentStore::create_session`] with a reserved ID or a name. The
+    /// request is idempotent by its command ID, which the caller resends on a
+    /// retry.
+    pub fn create_session_with(
+        state: &Path,
+        cwd: &Path,
+        ephemeral: bool,
+        creation: SessionCreation,
+    ) -> Result<ClientAction> {
         let cwd = fs::canonicalize(cwd)?;
         let cwd = cwd
             .to_str()
@@ -176,11 +200,11 @@ impl EnvironmentStore {
             Some(Self::open(state)?.capture_current()?)
         };
         let request = Box::new(CommandRequest::new(Command::CreateSession {
-            id: SessionId::new(),
+            id: creation.id.unwrap_or_default(),
             branch_id: BranchId::new(),
             parent_id: None,
             cwd,
-            name: String::new(),
+            name: creation.name,
             environment,
         }));
         if ephemeral {
@@ -234,6 +258,19 @@ impl EnvironmentStore {
         Ok(id)
     }
 
+    /// Removes a snapshot nothing was bound to, such as one captured for an
+    /// import the user declined. A missing snapshot is not an error.
+    pub fn discard(&self, id: EnvironmentId) -> Result<()> {
+        match fs::remove_file(self.directory.join(format!("{id}.json"))) {
+            Ok(()) => {
+                File::open(&self.directory)?.sync_all()?;
+                Ok(())
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     /// Values are for process launch only; never put them into logs or protocol results.
     pub fn load(&self, id: EnvironmentId) -> Result<Vec<(OsString, OsString)>> {
         let path = self.directory.join(format!("{id}.json"));
@@ -261,6 +298,102 @@ impl EnvironmentStore {
             .map(|(key, value)| (OsString::from_vec(key), OsString::from_vec(value)))
             .collect())
     }
+
+    /// Check, without opening it, that a snapshot is a private regular file
+    /// of this user, as [`Self::load`] requires.
+    #[cfg(feature = "server")]
+    pub(crate) fn check_file(state: &Path, id: EnvironmentId) -> Result<()> {
+        check_private(&snapshot_path(state, id), false)
+    }
+
+    /// Whether snapshot `id` is gone from the store in `state`, by the
+    /// file's metadata alone. A snapshot that exists but cannot be used is
+    /// not missing; [`Self::load`] says why it cannot.
+    pub fn is_missing(state: &Path, id: EnvironmentId) -> bool {
+        matches!(
+            fs::symlink_metadata(snapshot_path(state, id)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound
+        )
+    }
+
+    /// Compare snapshot `id` with `current`, such as this client's
+    /// environment, by variable name. Values are compared here and dropped;
+    /// the result holds names and counts only, for output this client shows
+    /// its own user.
+    pub fn diff_names(
+        &self,
+        id: EnvironmentId,
+        current: impl IntoIterator<Item = (OsString, OsString)>,
+    ) -> Result<NameDiff> {
+        Ok(NameDiff::compare(self.load(id)?, current))
+    }
+
+    /// What kept a snapshot from loading, from the error [`Self::load`]
+    /// returned. The store's messages never hold a value.
+    pub fn problem(error: &RuntimeError) -> EnvironmentProblem {
+        match error {
+            RuntimeError::Io(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                EnvironmentProblem::Missing
+            }
+            RuntimeError::State(message) if message != NOT_PRIVATE => EnvironmentProblem::Invalid,
+            _ => EnvironmentProblem::Unreadable,
+        }
+    }
+}
+
+/// How an environment differs from a snapshot, by variable name. It holds
+/// no value.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NameDiff {
+    /// The number of variables in the snapshot.
+    pub snapshot: usize,
+    /// The number of variables in the compared environment.
+    pub current: usize,
+    /// Set in the compared environment but not in the snapshot.
+    pub added: Vec<OsString>,
+    /// Set in the snapshot but not in the compared environment.
+    pub removed: Vec<OsString>,
+    /// Set in both, to different values.
+    pub changed: Vec<OsString>,
+}
+
+impl NameDiff {
+    /// Each list is sorted by the names' bytes.
+    pub fn compare(
+        snapshot: impl IntoIterator<Item = (OsString, OsString)>,
+        current: impl IntoIterator<Item = (OsString, OsString)>,
+    ) -> Self {
+        let mut before: BTreeMap<OsString, OsString> = snapshot.into_iter().collect();
+        let mut diff = Self {
+            snapshot: before.len(),
+            ..Self::default()
+        };
+        let current: BTreeMap<OsString, OsString> = current.into_iter().collect();
+        diff.current = current.len();
+        for (name, value) in current {
+            match before.remove(&name) {
+                None => diff.added.push(name),
+                Some(previous) if previous != value => diff.changed.push(name),
+                Some(_) => {}
+            }
+        }
+        diff.removed = before.into_keys().collect();
+        diff
+    }
+
+    /// The number of names added, removed or changed.
+    pub fn differing(&self) -> usize {
+        self.added.len() + self.removed.len() + self.changed.len()
+    }
+}
+
+/// The error for a snapshot file or directory that another user could read
+/// or replace.
+const NOT_PRIVATE: &str = "environment storage must be private and owned by this user";
+
+/// Where the store in state directory `state` keeps snapshot `id`.
+fn snapshot_path(state: &Path, id: EnvironmentId) -> PathBuf {
+    state.join("environments").join(format!("{id}.json"))
 }
 
 fn check_private(path: &Path, directory: bool) -> Result<()> {
@@ -270,9 +403,7 @@ fn check_private(path: &Path, directory: bool) -> Result<()> {
         || (directory && !meta.is_dir())
         || (!directory && !meta.is_file())
     {
-        return Err(RuntimeError::State(
-            "environment storage must be private and owned by this user".into(),
-        ));
+        return Err(RuntimeError::State(NOT_PRIVATE.into()));
     }
     Ok(())
 }
@@ -337,6 +468,26 @@ mod tests {
     }
 
     #[test]
+    fn only_an_absent_snapshot_file_is_missing() {
+        let directory = tempfile::tempdir().unwrap();
+        fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let state = directory.path();
+        // No store yet.
+        assert!(EnvironmentStore::is_missing(state, EnvironmentId::new()));
+        let store = EnvironmentStore::open(state).unwrap();
+        let id = store
+            .save([(OsString::from("KEY"), OsString::from("value"))])
+            .unwrap();
+        assert!(!EnvironmentStore::is_missing(state, id));
+        // A file that cannot be used still exists; a turn reports it.
+        let path = state.join("environments").join(format!("{id}.json"));
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(!EnvironmentStore::is_missing(state, id));
+        store.discard(id).unwrap();
+        assert!(EnvironmentStore::is_missing(state, id));
+    }
+
+    #[test]
     fn private_values_do_not_appear_in_parse_errors() {
         let directory = tempfile::tempdir().unwrap();
         fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700)).unwrap();
@@ -356,6 +507,79 @@ mod tests {
                 .to_string()
                 .contains("secret-marker")
         );
+    }
+
+    #[test]
+    fn name_diffs_list_sorted_names_and_never_values() {
+        let directory = tempfile::tempdir().unwrap();
+        fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let store = EnvironmentStore::open(directory.path()).unwrap();
+        let pair = |key: &[u8], value: &[u8]| {
+            (
+                OsString::from_vec(key.to_vec()),
+                OsString::from_vec(value.to_vec()),
+            )
+        };
+        let id = store
+            .save([
+                pair(b"SAME", b"secret-same"),
+                pair(b"PATH", b"/old"),
+                pair(b"GONE", b"secret-gone"),
+                pair(b"ALSO_GONE", b""),
+                pair(&[0xff, b'X'], b"raw"),
+            ])
+            .unwrap();
+        let diff = store
+            .diff_names(
+                id,
+                [
+                    pair(b"SAME", b"secret-same"),
+                    pair(b"PATH", b"/new"),
+                    pair(b"NEW", b"secret-new"),
+                    pair(b"ANOTHER", b""),
+                    pair(&[0xff, b'X'], b"changed"),
+                ],
+            )
+            .unwrap();
+        assert_eq!(
+            diff,
+            NameDiff {
+                snapshot: 5,
+                current: 5,
+                added: vec!["ANOTHER".into(), "NEW".into()],
+                removed: vec!["ALSO_GONE".into(), "GONE".into()],
+                changed: vec!["PATH".into(), OsString::from_vec(vec![0xff, b'X'])],
+            }
+        );
+        assert_eq!(diff.differing(), 6);
+        assert!(!format!("{diff:?}").contains("secret"));
+        assert_eq!(
+            store.diff_names(id, store.load(id).unwrap()).unwrap(),
+            NameDiff {
+                snapshot: 5,
+                current: 5,
+                ..NameDiff::default()
+            }
+        );
+    }
+
+    #[test]
+    fn load_failures_name_their_problem() {
+        let directory = tempfile::tempdir().unwrap();
+        fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let store = EnvironmentStore::open(directory.path()).unwrap();
+        let problem = |id| EnvironmentStore::problem(&store.load(id).unwrap_err());
+        assert_eq!(problem(EnvironmentId::new()), EnvironmentProblem::Missing);
+        let id = store.save([]).unwrap();
+        let path = directory
+            .path()
+            .join("environments")
+            .join(format!("{id}.json"));
+        fs::write(&path, b"not json").unwrap();
+        assert_eq!(problem(id), EnvironmentProblem::Invalid);
+        assert!(store.diff_names(id, []).is_err());
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(problem(id), EnvironmentProblem::Unreadable);
     }
 
     #[test]

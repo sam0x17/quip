@@ -19,10 +19,10 @@
 pub(crate) mod view;
 
 use crate::{
-    Result, RuntimeError, RuntimePaths, SettingsError, SettingsStore, browser::Browsers,
-    settings::McpServerSettings,
+    Result, RuntimeError, SettingsError, SettingsStore, browser::Browsers,
+    settings::{AgentsRead, McpServerSettings},
 };
-use quip_agent::executor::{ExternalToolFuture, ExternalTools};
+use quip_agent::executor::{Cause, ExternalToolFuture, ExternalTools, permission_refusal};
 use quip_tools::{
     ToolError, ToolResult,
     native::{
@@ -31,22 +31,23 @@ use quip_tools::{
     },
 };
 use quip_types::{
-    AgentPermissions, MAX_MCP_VIEW_TOOLS, McpConnectionState, McpServerRef, McpServerScope,
-    McpServerStatus, McpServerView, McpSessionAction, McpSessionView, McpToolView, ResourceSource,
-    RunLease, SessionId, ToolDefinition,
+    AgentCapability, AgentPermissions, MAX_MCP_VIEW_TOOLS, McpConnectionState, McpServerRef,
+    McpServerScope, McpServerStatus, McpServerView, McpSessionAction, McpSessionView, McpToolView,
+    ResourceSource, RunLease, SessionId, ToolDefinition,
 };
 use serde_json::Value;
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, hash_map::Entry},
     ffi::OsString,
+    hash::{DefaultHasher, Hash, Hasher},
     sync::{
-        Arc, Mutex as SyncMutex,
+        Arc, Mutex as SyncMutex, OnceLock,
         atomic::{AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
 use tokio::{
-    sync::{Mutex, OwnedSemaphorePermit, Semaphore, watch},
+    sync::{Mutex, Notify, OwnedSemaphorePermit, Semaphore, watch},
     task::{JoinHandle, JoinSet},
     time::timeout,
 };
@@ -62,6 +63,11 @@ const CONNECTION_LIMIT: &str = "MCP server connection limit reached";
 const DISCOVERY_TIMED_OUT: &str = "MCP tool discovery timed out";
 
 type ServerSettings = BTreeMap<String, McpServerSettings>;
+
+/// Chats that have used an enabled server or that a client connected,
+/// shared with their turns' adapters. A chat with nothing enabled has no
+/// entry, so the daemon's reap tick stays off.
+type Chats = Arc<SyncMutex<HashMap<SessionId, Arc<Chat>>>>;
 
 /// The time source for idle and retention checks. Tests drive a fake one.
 #[derive(Clone)]
@@ -101,7 +107,9 @@ pub(crate) struct McpServers {
     settings: SettingsStore,
     settings_path: String,
     agents_from_settings: bool,
-    chats: HashMap<SessionId, Arc<Chat>>,
+    chats: Chats,
+    /// Notified when a turn adds a chat, so the daemon starts its reap tick.
+    added: Arc<Notify>,
     server_admission: Arc<Semaphore>,
     /// The last attempt number given out. It increases across the daemon,
     /// so a slot created again never repeats one.
@@ -119,7 +127,7 @@ struct Chat {
     /// One slot per server the chat has used.
     slots: SyncMutex<BTreeMap<String, Arc<Slot>>>,
     health: SyncMutex<BTreeMap<String, Health>>,
-    /// Turns holding this chat's tool adapter. Their sessions stay open.
+    /// Turns whose tool adapter holds this chat. Their sessions stay open.
     turns: AtomicUsize,
 }
 
@@ -398,7 +406,13 @@ struct TurnTools {
     ephemeral: bool,
     settings: SettingsStore,
     agents_from_settings: bool,
-    chat: Arc<Chat>,
+    chats: Chats,
+    session: SessionId,
+    /// This chat's entry: the one the chat had when the turn started, or
+    /// the one added the first time a definition list finds a server
+    /// enabled.
+    chat: OnceLock<Arc<Chat>>,
+    added: Arc<Notify>,
     lease: RunLease,
     environment: Vec<(OsString, OsString)>,
     server_admission: Arc<Semaphore>,
@@ -410,94 +424,132 @@ struct TurnTools {
 
 impl Drop for TurnTools {
     fn drop(&mut self) {
-        self.chat.turns.fetch_sub(1, Ordering::AcqRel);
+        if let Some(chat) = self.chat.get() {
+            chat.turns.fetch_sub(1, Ordering::AcqRel);
+        }
     }
 }
 
 impl McpServers {
-    pub(crate) fn new(paths: &RuntimePaths, agents_from_settings: bool) -> Result<Self> {
-        Self::with_clock(paths, agents_from_settings, Clock::system(), IDLE_TIMEOUT)
+    /// `settings` are the daemon's settings readers, and `settings_path` is
+    /// the file a view names as the servers' source. `added` is notified
+    /// each time a turn adds a chat to the table.
+    pub(crate) fn new(
+        settings: SettingsStore,
+        settings_path: String,
+        agents_from_settings: bool,
+        added: Arc<Notify>,
+    ) -> Self {
+        Self::with_clock(
+            settings,
+            settings_path,
+            agents_from_settings,
+            added,
+            Clock::system(),
+            IDLE_TIMEOUT,
+        )
     }
 
     /// As `new`, with the clock and idle timeout that reaping uses.
     pub(crate) fn with_clock(
-        paths: &RuntimePaths,
+        settings: SettingsStore,
+        settings_path: String,
         agents_from_settings: bool,
+        added: Arc<Notify>,
         clock: Clock,
         idle_timeout: Duration,
-    ) -> Result<Self> {
-        let settings = SettingsStore::open(&paths.config).map_err(settings_error)?;
-        Ok(Self {
+    ) -> Self {
+        Self {
             settings,
-            settings_path: view::settings_path(paths),
+            settings_path,
             agents_from_settings,
-            chats: HashMap::new(),
+            chats: Chats::default(),
+            added,
             server_admission: Arc::new(Semaphore::new(MAX_OPEN_SERVERS)),
             last_attempt: 0,
             clock,
             idle_timeout,
             cleanup: None,
             tasks: JoinSet::new(),
-        })
-    }
-
-    pub(crate) fn for_turn(
-        &mut self,
-        session: SessionId,
-        lease: RunLease,
-        environment: &[(OsString, OsString)],
-        ephemeral: bool,
-    ) -> Option<Arc<dyn ExternalTools>> {
-        let turn = self.turn(session, lease, environment, ephemeral)?;
-        Some(Arc::new(turn))
-    }
-
-    /// The chat's adapter for one run. Returns `None` when no server is
-    /// enabled or the chat table is full.
-    fn turn(
-        &mut self,
-        session: SessionId,
-        lease: RunLease,
-        environment: &[(OsString, OsString)],
-        ephemeral: bool,
-    ) -> Option<TurnTools> {
-        if !load_servers(&self.settings)
-            .is_ok_and(|servers| servers.values().any(McpServerSettings::enabled))
-        {
-            return None;
         }
-        let chat = self.insert(session).ok()?;
-        chat.turns.fetch_add(1, Ordering::AcqRel);
-        Some(TurnTools {
+    }
+
+    /// A root chat's adapter for one turn. It has no tools while no server is
+    /// enabled, and serves one enabled later from the turn's next request.
+    pub(crate) fn for_turn(
+        &self,
+        session: SessionId,
+        lease: RunLease,
+        environment: &[(OsString, OsString)],
+        ephemeral: bool,
+    ) -> Arc<dyn ExternalTools> {
+        Arc::new(self.turn(session, lease, environment, ephemeral))
+    }
+
+    /// The chat's adapter for one run. A chat that has an entry already is
+    /// held at once, so its sessions stay open while the turn runs; any
+    /// other chat is added when the turn first finds a server enabled.
+    fn turn(
+        &self,
+        session: SessionId,
+        lease: RunLease,
+        environment: &[(OsString, OsString)],
+        ephemeral: bool,
+    ) -> TurnTools {
+        let chat = OnceLock::new();
+        let existing = self.chats().get(&session).cloned();
+        if let Some(existing) = existing {
+            existing.turns.fetch_add(1, Ordering::AcqRel);
+            let _ = chat.set(existing);
+        }
+        TurnTools {
             ephemeral,
             settings: self.settings.clone(),
             agents_from_settings: self.agents_from_settings,
+            chats: self.chats.clone(),
+            session,
             chat,
+            added: self.added.clone(),
             lease,
             environment: environment.to_vec(),
             server_admission: self.server_admission.clone(),
             clock: self.clock.clone(),
             waited: SyncMutex::default(),
-        })
+        }
+    }
+
+    fn chats(&self) -> std::sync::MutexGuard<'_, HashMap<SessionId, Arc<Chat>>> {
+        self.chats.lock().expect("MCP chats lock")
     }
 
     /// The chat's entry, added if the table has room.
     fn insert(&mut self, session: SessionId) -> std::result::Result<Arc<Chat>, &'static str> {
-        if self.chats.len() >= MAX_TRACKED_CHATS && !self.chats.contains_key(&session) {
+        let full = |chats: &HashMap<SessionId, Arc<Chat>>| {
+            chats.len() >= MAX_TRACKED_CHATS && !chats.contains_key(&session)
+        };
+        let before = full(&self.chats());
+        if before {
             self.reap();
-            if self.chats.len() >= MAX_TRACKED_CHATS {
+            let after = full(&self.chats());
+            if after {
                 return Err(view::TOO_MANY_CHATS);
             }
         }
-        Ok(self.chats.entry(session).or_default().clone())
+        Ok(self.chats().entry(session).or_default().clone())
     }
 
     pub(crate) fn has_chats(&self) -> bool {
-        !self.chats.is_empty()
+        !self.chats().is_empty()
     }
 
+    /// Each server as the file has it now: one that cannot be read is an
+    /// error that names its key, though turns keep the servers last read.
     pub(crate) fn status(&self) -> Result<Vec<McpServerStatus>> {
-        let settings = load_servers(&self.settings).map_err(settings_error)?;
+        let settings = self
+            .settings
+            .read_mcp()
+            .map(|mcp| mcp.servers)
+            .map_err(settings_error)?;
         let mut statuses = Vec::with_capacity(settings.len());
         for (name, server) in settings {
             let mut status = McpServerStatus {
@@ -511,7 +563,7 @@ impl McpServers {
             };
             let mut latest = None;
             if status.enabled {
-                for chat in self.chats.values() {
+                for chat in self.chats().values() {
                     let health = chat.health();
                     let Some(health) = health.get(&status.name).filter(|x| x.settings == server)
                     else {
@@ -541,19 +593,21 @@ impl McpServers {
         browsers: Option<&mut Browsers>,
     ) -> McpSessionView {
         let mut notices = Vec::new();
-        let (servers, lightpanda) = match self.settings.load() {
-            Ok(snapshot) => (
-                snapshot.settings.mcp.servers,
-                snapshot
-                    .settings
-                    .lightpanda_executable
-                    .map(|executable| (executable, snapshot.settings.lightpanda)),
-            ),
-            Err(SettingsError::Missing) => (ServerSettings::new(), None),
-            Err(error) => {
-                notices.push(view::cut(&format!("config: {error}"), view::MAX_TEXT_BYTES));
-                (ServerSettings::new(), None)
-            }
+        // The servers in force, which turns use: while `[mcp]` cannot be
+        // read, those last read, with the reason as a notice.
+        if let Err(error) = self.settings.read_mcp() {
+            notices.push(view::cut(&format!("config: {error}"), view::MAX_TEXT_BYTES));
+        }
+        let servers = load_servers(&self.settings).unwrap_or_default();
+        // Only a daemon started without Lightpanda reads the executable
+        // here, to name the restart it needs.
+        let lightpanda = match (&browsers, self.settings.load_cached()) {
+            (None, Ok(snapshot)) => snapshot
+                .settings
+                .lightpanda_executable
+                .clone()
+                .map(|executable| (executable, snapshot.settings.lightpanda)),
+            _ => None,
         };
         let (restriction, unavailable) = match access {
             Access::Restricted(reason) => (Some(reason.clone()), Some(reason.as_str())),
@@ -566,7 +620,7 @@ impl McpServers {
                     .err(),
             ),
         };
-        let chat = self.chats.get(&session).cloned();
+        let chat = self.chats().get(&session).cloned();
         let mut rows: Vec<_> = servers
             .iter()
             .map(|(name, settings)| self.row(chat.as_deref(), name, settings, unavailable))
@@ -622,7 +676,8 @@ impl McpServers {
     ) -> std::result::Result<(), &'static str> {
         match action {
             McpSessionAction::View { connect, keepalive } => {
-                if *keepalive && let Some(chat) = self.chats.get(&session).cloned() {
+                let existing = self.chats().get(&session).cloned();
+                if *keepalive && let Some(chat) = existing {
                     self.keepalive(&chat, servers, environment, ephemeral);
                 }
                 if *connect {
@@ -670,7 +725,8 @@ impl McpServers {
                     }
                 }
                 _ => {
-                    if let Some(chat) = self.chats.get(&session).cloned() {
+                    let existing = self.chats().get(&session).cloned();
+                    if let Some(chat) = existing {
                         self.disconnect(&chat, name);
                     }
                 }
@@ -938,11 +994,14 @@ impl McpServers {
         {
             return;
         }
-        let settings = load_servers(&self.settings).unwrap_or_default();
+        // Servers stay as they are while `[mcp]` cannot be read.
+        let Ok(settings) = load_servers(&self.settings) else {
+            return;
+        };
         let (now, idle_timeout) = (self.clock.now(), self.idle_timeout);
         let idle = |since: Instant| now.saturating_duration_since(since) >= idle_timeout;
         let mut closed = Vec::new();
-        self.chats.retain(|_, chat| {
+        self.chats().retain(|_, chat| {
             let turn_running = chat.turns.load(Ordering::Acquire) > 0;
             let mut slots = chat.slots.lock().expect("MCP slots lock");
             let mut health = chat.health.lock().expect("MCP health lock");
@@ -993,7 +1052,7 @@ impl McpServers {
     /// the server it started and records nothing, as Pi's reload closes
     /// connections still connecting. Lightpanda is left alone.
     pub(crate) fn reload_chat(&mut self, session: SessionId) -> ChatReload {
-        let Some(chat) = self.chats.get(&session).cloned() else {
+        let Some(chat) = self.chats().get(&session).cloned() else {
             return ChatReload::Restarted;
         };
         if chat.turns.load(Ordering::Acquire) > 0 {
@@ -1026,7 +1085,7 @@ impl McpServers {
     /// cannot hold up the stop.
     pub(crate) async fn shutdown(&mut self) -> Result<()> {
         self.tasks.shutdown().await;
-        let chats = std::mem::take(&mut self.chats);
+        let chats = std::mem::take(&mut *self.chats());
         let close = tokio::task::spawn_blocking(move || drop(chats));
         let previous = match self.cleanup.take() {
             Some(task) => task.await.map_err(|_| RuntimeError::WorkerStopped),
@@ -1220,6 +1279,40 @@ impl AttemptJob {
 }
 
 impl TurnTools {
+    /// This chat's entry, added to the shared table on first use and held
+    /// until the turn ends. `None` while the table is full; the daemon's
+    /// reap tick frees entries of idle chats.
+    fn chat(&self) -> Option<&Arc<Chat>> {
+        if let Some(chat) = self.chat.get() {
+            return Some(chat);
+        }
+        let chat = {
+            let mut chats = self.chats.lock().expect("MCP chats lock");
+            let full = chats.len() >= MAX_TRACKED_CHATS;
+            match chats.entry(self.session) {
+                Entry::Occupied(entry) => entry.get().clone(),
+                Entry::Vacant(_) if full => return None,
+                Entry::Vacant(entry) => {
+                    // A turn adds its chat from its own task, so this wakes
+                    // the daemon's loop to start the reap tick.
+                    self.added.notify_one();
+                    entry.insert(Arc::default()).clone()
+                }
+            }
+        };
+        Some(self.chat.get_or_init(|| {
+            chat.turns.fetch_add(1, Ordering::AcqRel);
+            chat
+        }))
+    }
+
+    /// Whether the agent permissions in force allow MCP tools, which need
+    /// full access. Settings that cannot be read leave those last in force,
+    /// so they neither offer nor withdraw a tool; a call refuses on its own.
+    fn allowed(&self) -> bool {
+        allowed(&self.settings, self.agents_from_settings)
+    }
+
     fn permission_matches(
         &self,
         name: &str,
@@ -1266,8 +1359,15 @@ impl TurnTools {
         self.waited.lock().expect("MCP wait lock")
     }
 
-    fn record(&self, name: &str, settings: &McpServerSettings, connected: bool, outcome: Outcome) {
-        self.chat.record(
+    fn record(
+        &self,
+        chat: &Chat,
+        name: &str,
+        settings: &McpServerSettings,
+        connected: bool,
+        outcome: Outcome,
+    ) {
+        chat.record(
             self.clock.now(),
             self.ephemeral,
             name,
@@ -1284,14 +1384,13 @@ impl TurnTools {
     /// records no failure.
     async fn server_definitions(
         &self,
+        chat: &Chat,
         name: &str,
         settings: &McpServerSettings,
         cancellation: &Cancellation,
     ) -> std::result::Result<Vec<ToolDefinition>, String> {
-        let endpoint = settings
-            .endpoint(&self.environment)
-            .map_err(|error| error.to_string())?;
-        let slot = self.chat.slot(name);
+        let endpoint = settings.chat_endpoint(name, &self.environment)?;
+        let slot = chat.slot(name);
         if !self.settled(name, &slot, cancellation).await {
             return Ok(Vec::new());
         }
@@ -1343,13 +1442,13 @@ impl TurnTools {
                 if !self.permission_matches(name, &entry.settings, &entry.endpoint) {
                     return Ok(Vec::new());
                 }
-                self.record(name, settings, connected, Outcome::Connected);
+                self.record(chat, name, settings, connected, Outcome::Connected);
                 let tools = tool_views(&entry.session, &definitions);
                 slot.advertise(self.lease, &definitions, tools);
                 return Ok(definitions);
             }
             Ok(Err(_)) if cancellation.is_cancelled() => {
-                self.record(name, settings, connected, Outcome::Cancelled);
+                self.record(chat, name, settings, connected, Outcome::Cancelled);
                 return Ok(Vec::new());
             }
             Ok(Err(error)) => error.to_string(),
@@ -1372,18 +1471,25 @@ impl ExternalTools for TurnTools {
     ) -> ExternalToolFuture<'a, Vec<ToolDefinition>> {
         Box::pin(async move {
             let mut definitions = Vec::new();
-            for (name, settings) in load_servers(&self.settings).unwrap_or_default() {
+            let servers = load_servers(&self.settings).unwrap_or_default();
+            if !servers.values().any(McpServerSettings::enabled) {
+                return definitions;
+            }
+            let Some(chat) = self.chat() else {
+                return definitions;
+            };
+            for (name, settings) in servers {
                 if cancellation.is_cancelled() {
                     break;
                 }
                 if settings.enabled() {
                     match self
-                        .server_definitions(&name, &settings, cancellation)
+                        .server_definitions(chat, &name, &settings, cancellation)
                         .await
                     {
                         Ok(tools) => definitions.extend(tools),
                         Err(error) => {
-                            self.record(&name, &settings, false, Outcome::Failed(error));
+                            self.record(chat, &name, &settings, false, Outcome::Failed(error));
                         }
                     }
                 }
@@ -1406,12 +1512,33 @@ impl ExternalTools for TurnTools {
             else {
                 return refusal("Unknown MCP tool.");
             };
+            if self.agents_from_settings {
+                let cause = match self.settings.load_agents() {
+                    AgentsRead::Held(keys) => Some(Cause::SettingsUnreadable(keys)),
+                    AgentsRead::Ready { tables, .. }
+                        if tables.agents.permissions != AgentPermissions::FULL =>
+                    {
+                        Some(Cause::Settings)
+                    }
+                    AgentsRead::Ready { .. } | AgentsRead::Missing => None,
+                };
+                if let Some(cause) = cause {
+                    return Ok(permission_refusal(
+                        name,
+                        AgentCapability::FullAccess,
+                        &cause,
+                    ));
+                }
+            }
             if !load_servers(&self.settings)
                 .is_ok_and(|servers| servers.get(server).is_some_and(McpServerSettings::enabled))
             {
                 return refusal("MCP server is disabled in global settings.");
             }
-            let Some(slot) = self.chat.existing_slot(server) else {
+            let Some(chat) = self.chat.get() else {
+                return refusal(NOT_ADVERTISED);
+            };
+            let Some(slot) = chat.existing_slot(server) else {
                 return refusal(NOT_ADVERTISED);
             };
             let mut open = tokio::select! {
@@ -1439,6 +1566,7 @@ impl ExternalTools for TurnTools {
             entry.last_used = self.clock.now();
             let message = result.as_ref().err().map(ToString::to_string);
             self.record(
+                chat,
                 server,
                 settings,
                 entry.session.is_connected(),
@@ -1453,10 +1581,38 @@ impl ExternalTools for TurnTools {
             }
         })
     }
+
+    /// The enabled servers' settings, while this chat may use them.
+    fn revision(&self) -> Option<u64> {
+        if !self.allowed() {
+            return None;
+        }
+        let servers = load_servers(&self.settings).ok()?;
+        let enabled: Vec<_> = servers
+            .iter()
+            .filter(|(_, server)| server.enabled())
+            .collect();
+        if enabled.is_empty() {
+            return None;
+        }
+        let mut hasher = DefaultHasher::new();
+        enabled.hash(&mut hasher);
+        Some(hasher.finish())
+    }
 }
 
-/// Whether the saved settings still enable this server as connected, and
-/// the agent permissions still allow MCP servers.
+/// Whether the agent permissions in force allow MCP tools, which need full
+/// access. They decide only for a daemon that reads its agent settings from
+/// the file. Settings that cannot be read leave those last in force.
+fn allowed(store: &SettingsStore, agents_from_settings: bool) -> bool {
+    !agents_from_settings
+        || store
+            .agents_in_force()
+            .is_ok_and(|tables| tables.agents.permissions == AgentPermissions::FULL)
+}
+
+/// Whether the servers in force still enable this server as connected, and
+/// the agent permissions in force still allow MCP servers.
 fn admitted(
     store: &SettingsStore,
     agents_from_settings: bool,
@@ -1465,13 +1621,13 @@ fn admitted(
     settings: &McpServerSettings,
     endpoint: &McpEndpoint,
 ) -> bool {
-    let Ok(snapshot) = store.load() else {
-        return false;
-    };
-    if agents_from_settings && snapshot.settings.agents.permissions != AgentPermissions::FULL {
+    if !allowed(store, agents_from_settings) {
         return false;
     }
-    snapshot.settings.mcp.servers.get(name).is_some_and(|live| {
+    let Ok(servers) = load_servers(store) else {
+        return false;
+    };
+    servers.get(name).is_some_and(|live| {
         live.enabled()
             && live == settings
             && live
@@ -1503,12 +1659,11 @@ async fn close<T: Send + 'static>(value: Option<T>) {
     }
 }
 
+/// Reads only `[mcp]`, so a problem elsewhere in the file leaves the
+/// servers as they are. While `[mcp]` cannot be read, the servers last read
+/// stay in force.
 fn load_servers(settings: &SettingsStore) -> std::result::Result<ServerSettings, SettingsError> {
-    match settings.load() {
-        Ok(snapshot) => Ok(snapshot.settings.mcp.servers),
-        Err(SettingsError::Missing) => Ok(BTreeMap::new()),
-        Err(error) => Err(error),
-    }
+    settings.load_mcp().map(|mcp| mcp.servers)
 }
 
 fn refusal(message: impl Into<String>) -> std::result::Result<ToolResult, ToolError> {

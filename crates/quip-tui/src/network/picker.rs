@@ -20,6 +20,8 @@ pub(crate) struct PickerRow {
 #[derive(Default)]
 pub(crate) struct PickerCoordination {
     pub agent: Option<AgentCard>,
+    /// Held mail, open questions, deferred wakes and mail-started turns.
+    pub mail: Option<MailBadges>,
     pub child_count: usize,
     pub active_descendants: usize,
     pub project: Option<String>,
@@ -174,6 +176,7 @@ impl Worker {
                         row.first_prompt = card.first_prompt;
                         row.message_count = card.message_count;
                         row.coordination.agent = card.agent;
+                        row.coordination.mail = card.mail;
                         continue;
                     }
                     Err(TuiError::Runtime(RuntimeError::Remote(error)))
@@ -287,6 +290,7 @@ mod tests {
             created_at: 1,
             updated_at: 1,
             archived: false,
+            binding: None,
         })
     }
 

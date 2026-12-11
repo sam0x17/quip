@@ -54,6 +54,7 @@ impl Fixture {
                     expected_revision: 0,
                     user_node_id: NodeId::new(),
                     message,
+                    supersede: None,
                 }),
                 2,
             )
@@ -433,6 +434,7 @@ fn interrupted_blob_diagnostics_stay_out_of_context_and_user_thinking_is_rejecte
                 kind: TextBlobKind::Thinking,
             }],
         ),
+        supersede: None,
     });
     assert!(matches!(
         fixture.store.execute(&rejected, 2),
@@ -453,6 +455,7 @@ fn interrupted_blob_diagnostics_stay_out_of_context_and_user_thinking_is_rejecte
             usage: None,
             reason: "cancelled".into(),
             partial_response: serde_json::Value::Null,
+            failure: None,
         },
     );
     let projection = project_native(&fixture.nodes()).unwrap();

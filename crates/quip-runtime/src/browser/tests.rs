@@ -1,5 +1,5 @@
 use super::*;
-use crate::Settings;
+use crate::{RuntimePaths, Settings};
 use quip_agent::bridge::StoredArtifacts;
 use quip_store::BlobStore;
 use quip_tools::native::{ObserverFuture, ProcessObserver, ToolLimits, browser::LIGHTPANDA_TOOLS};
@@ -78,8 +78,10 @@ done
                 BlobStore::open(root.path().join("blobs")).unwrap(),
             ))),
             process_observer: Arc::new(NoProcesses),
+            jobs: None,
         };
-        let pool = Browsers::new(config, &paths, true).unwrap();
+        let pool =
+            Browsers::new(config, SettingsStore::open(&paths.config).unwrap(), true).unwrap();
         Self {
             root,
             executable,
@@ -113,15 +115,39 @@ async fn wait_for_path(path: &Path) {
 
 #[tokio::test]
 async fn disabling_during_startup_refuses_before_browser_dispatch() {
-    check_startup_refusal(|settings| settings.lightpanda = false).await;
+    let result = check_startup_refusal(|settings| settings.lightpanda = false).await;
+    assert_eq!(
+        result.content,
+        [ContentBlock::text(
+            "Lightpanda is disabled in global settings."
+        )]
+    );
 }
 
+/// The refusal says the agent permissions turned browser tools off and
+/// how the user turns them on, and records that cause.
 #[tokio::test]
 async fn revoking_browser_permission_during_startup_refuses_before_browser_dispatch() {
-    check_startup_refusal(|settings| settings.agents.permissions.browser = false).await;
+    let result =
+        check_startup_refusal(|settings| settings.agents.permissions.browser = false).await;
+    assert_eq!(
+        result.content,
+        [ContentBlock::text(
+            "Browser tools are turned off in Quip's agent permissions. The user can turn them on \
+             at any time with /permissions or in /settings, under Agent permissions and \
+             coordination; mcp__lightpanda__search then appears in your tool list."
+        )]
+    );
+    assert_eq!(
+        result.structured_content,
+        json!({
+            "permission_denied": {"capability": "browser", "source": "settings"},
+            "not_started": true
+        })
+    );
 }
 
-async fn check_startup_refusal(edit: impl FnOnce(&mut Settings)) {
+async fn check_startup_refusal(edit: impl FnOnce(&mut Settings)) -> ToolResult {
     let mut fixture = Fixture::new();
     let browser = fixture.pool.session(SessionId::new());
     let cancellation = Cancellation::new();
@@ -141,14 +167,9 @@ async fn check_startup_refusal(edit: impl FnOnce(&mut Settings)) {
     );
     let result = result.unwrap();
     assert!(result.is_error);
-    assert_eq!(
-        result.content,
-        [ContentBlock::text(
-            "Lightpanda is disabled in global settings"
-        )]
-    );
     assert!(!fixture.marker("received").exists());
     assert!(browser.definitions(&cancellation).await.is_empty());
+    result
 }
 
 #[tokio::test]

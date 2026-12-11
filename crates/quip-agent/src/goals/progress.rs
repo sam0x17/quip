@@ -39,9 +39,22 @@ pub struct ConsumedResult {
 }
 
 /// A stable dependency identity assigned by the controller to the work item.
+///
+/// The controller's own dependencies lie below 2^62. A child's dependency is
+/// the low 64 bits of its UUIDv7 ID, which RFC 4122's variant bits place at
+/// or above 2^63, so the two ranges never meet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct DependencyId(pub u64);
+
+impl DependencyId {
+    /// The chat's working directory is missing. A change to the chat's
+    /// directory or override re-evaluates the goal.
+    pub const WORKING_DIRECTORY: Self = Self(2);
+    /// The chat's environment snapshot cannot be used. A refresh of the
+    /// chat's environment re-evaluates the goal.
+    pub const ENVIRONMENT: Self = Self(3);
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

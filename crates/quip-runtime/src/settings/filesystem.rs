@@ -5,6 +5,7 @@ use std::{
     io::{self, Read, Seek, SeekFrom, Write},
     os::unix::fs::MetadataExt,
     path::{Component, Path, PathBuf},
+    time::SystemTime,
 };
 
 const LOCK_OWNER: &[u8] = b"strapon settings lock v1\n";
@@ -14,6 +15,52 @@ const READ_FLAGS: OFlags = OFlags::RDONLY
     .union(OFlags::CLOEXEC)
     .union(OFlags::NOFOLLOW)
     .union(OFlags::NONBLOCK);
+
+/// The metadata that changes whenever a private file's bytes may have
+/// changed: an atomic replacement changes the inode, and an in-place write
+/// changes the size or a timestamp.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FileKey {
+    pub(crate) dev: u64,
+    pub(crate) ino: u64,
+    pub(crate) size: u64,
+    /// Seconds and nanoseconds since the Unix epoch.
+    pub(crate) mtime: (i64, i64),
+    pub(crate) ctime: (i64, i64),
+}
+
+impl FileKey {
+    fn of(metadata: &Metadata) -> Self {
+        Self {
+            dev: metadata.dev(),
+            ino: metadata.ino(),
+            size: metadata.len(),
+            mtime: (metadata.mtime(), metadata.mtime_nsec()),
+            ctime: (metadata.ctime(), metadata.ctime_nsec()),
+        }
+    }
+}
+
+/// An exclusive `flock` on a lock file in a [`Directory`], released when
+/// dropped.
+pub(crate) struct Lock(File);
+
+impl Lock {
+    #[cfg(test)]
+    pub(crate) fn file(&self) -> &File {
+        &self.0
+    }
+}
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        // Unlock before closing. While another thread starts a process
+        // (posix_spawn, or fork until exec), the child holds a copy of every
+        // open file description, close-on-exec ones included, so a close
+        // alone could leave the lock held for a moment.
+        let _ = fs2::FileExt::unlock(&self.0);
+    }
+}
 
 /// All children are accessed relative to this descriptor, including renames.
 pub(crate) struct Directory {
@@ -109,6 +156,11 @@ impl Directory {
         &self.path
     }
 
+    /// When a file in the directory was last created, removed or renamed.
+    pub(crate) fn modified(&self) -> SettingsResult<SystemTime> {
+        Ok(self.file.metadata()?.modified()?)
+    }
+
     fn check(&self) -> SettingsResult<()> {
         let metadata = self.file.metadata()?;
         check_private(&metadata, true)?;
@@ -138,14 +190,47 @@ impl Directory {
         Err(SettingsError::Conflict)
     }
 
-    /// The returned descriptor owns the advisory lock until it is dropped.
-    /// It blocks until the lock is free, so the daemon takes it on a
-    /// blocking thread.
-    pub(crate) fn lock(&self, name: &str) -> SettingsResult<File> {
+    /// Opens `name` once and reads it unless `reuse` accepts its metadata.
+    /// Returns `None` when the file is absent, and the key with no bytes when
+    /// `reuse` accepted it. The key always describes the returned bytes.
+    pub(crate) fn read_unless(
+        &self,
+        name: &str,
+        max: usize,
+        reuse: impl Fn(&FileKey) -> bool,
+    ) -> SettingsResult<Option<(FileKey, Option<Vec<u8>>)>> {
+        check_name(name)?;
+        for remaining in (0..=3).rev() {
+            self.check()?;
+            let file = match rustix::fs::openat(&self.file, name, READ_FLAGS, Mode::empty()) {
+                Ok(fd) => File::from(fd),
+                Err(rustix::io::Errno::NOENT) => return Ok(None),
+                Err(error) => return Err(io::Error::from(error).into()),
+            };
+            let metadata = file.metadata()?;
+            check_private(&metadata, false)?;
+            let key = FileKey::of(&metadata);
+            if reuse(&key) {
+                return Ok(Some((key, None)));
+            }
+            match read_private_keyed(file, max) {
+                Err(SettingsError::Conflict) if remaining > 0 => continue,
+                result => return result.map(|(bytes, key)| Some((key, Some(bytes)))),
+            }
+        }
+        Err(SettingsError::Conflict)
+    }
+
+    /// Take the lock file `name` exclusively, waiting while another holds
+    /// it. The lock lasts until the returned [`Lock`] is dropped. It blocks
+    /// until the lock is free, so the daemon takes it on a blocking thread.
+    pub(crate) fn lock(&self, name: &str) -> SettingsResult<Lock> {
         self.lock_with(name, fs2::FileExt::lock_exclusive)
     }
 
-    pub(crate) fn try_lock(&self, name: &str) -> SettingsResult<File> {
+    /// Take the lock file `name` exclusively, or fail with
+    /// [`io::ErrorKind::WouldBlock`] while another holds it.
+    pub(crate) fn try_lock(&self, name: &str) -> SettingsResult<Lock> {
         self.lock_with(name, fs2::FileExt::try_lock_exclusive)
     }
 
@@ -153,10 +238,10 @@ impl Directory {
         &self,
         name: &str,
         acquire: impl FnOnce(&File) -> io::Result<()>,
-    ) -> SettingsResult<File> {
+    ) -> SettingsResult<Lock> {
         self.check()?;
         check_name(name)?;
-        let mut file = File::from(
+        let file = File::from(
             rustix::fs::openat(
                 &self.file,
                 name,
@@ -171,6 +256,9 @@ impl Directory {
         );
         check_private(&file.metadata()?, false)?;
         acquire(&file)?;
+        // Every return from here on, an error too, unlocks the file.
+        let mut lock = Lock(file);
+        let file = &mut lock.0;
         self.check()?;
         let current = File::from(
             rustix::fs::openat(&self.file, name, READ_FLAGS, Mode::empty())
@@ -193,7 +281,7 @@ impl Directory {
         // Retry both barriers after an interrupted partial or complete write.
         file.sync_all()?;
         self.file.sync_all()?;
-        Ok(file)
+        Ok(lock)
     }
 
     pub(crate) fn write(
@@ -297,7 +385,11 @@ fn same_contents(first: &Metadata, second: &Metadata) -> bool {
         && first.ctime_nsec() == second.ctime_nsec()
 }
 
-fn read_private(mut file: File, max: usize) -> SettingsResult<Vec<u8>> {
+fn read_private(file: File, max: usize) -> SettingsResult<Vec<u8>> {
+    read_private_keyed(file, max).map(|(bytes, _)| bytes)
+}
+
+fn read_private_keyed(mut file: File, max: usize) -> SettingsResult<(Vec<u8>, FileKey)> {
     let before = file.metadata()?;
     check_private(&before, false)?;
     if before.len() > max as u64 {
@@ -312,7 +404,7 @@ fn read_private(mut file: File, max: usize) -> SettingsResult<Vec<u8>> {
     if bytes.len() > max || bytes.len() as u64 != before.len() || !same_contents(&before, &after) {
         return Err(SettingsError::Conflict);
     }
-    Ok(bytes)
+    Ok((bytes, FileKey::of(&before)))
 }
 
 pub(super) fn credential(path: &Path) -> SettingsResult<String> {
@@ -447,5 +539,49 @@ mod tests {
             directory.read("settings.lock", 64).unwrap().unwrap(),
             b"unrelated bytes"
         );
+    }
+
+    /// A process that another thread starts while a lock is held holds a copy
+    /// of its open file description until the process execs. A duplicate
+    /// descriptor stands in for that child's copy: dropping the lock frees
+    /// the file anyway, whether it was waited for or tried.
+    #[test]
+    fn a_dropped_lock_is_free_while_a_starting_process_shares_it() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = Directory::create(&root.path().join("private")).unwrap();
+        let take: [fn(&Directory, &str) -> SettingsResult<Lock>; 2] =
+            [Directory::lock, Directory::try_lock];
+        for take in take {
+            let lock = take(&directory, "settings.lock").unwrap();
+            assert!(matches!(
+                directory.try_lock("settings.lock"),
+                Err(SettingsError::Io(error)) if error.kind() == io::ErrorKind::WouldBlock
+            ));
+            let shared = lock.file().try_clone().unwrap();
+            drop(lock);
+            assert!(directory.try_lock("settings.lock").is_ok());
+            drop(shared);
+        }
+    }
+
+    /// The same when taking the lock fails after the flock, here because the
+    /// file holds someone else's bytes: the error leaves it unlocked.
+    #[test]
+    fn a_lock_that_fails_after_its_flock_is_free_while_a_starting_process_shares_it() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = Directory::create(&root.path().join("private")).unwrap();
+        directory
+            .write("other.lock", b"unrelated bytes", || Ok(()))
+            .unwrap();
+        let mut shared = None;
+        let taken = directory.lock_with("other.lock", |file| {
+            fs2::FileExt::try_lock_exclusive(file)?;
+            shared = Some(file.try_clone()?);
+            Ok(())
+        });
+        assert!(matches!(taken, Err(SettingsError::Invalid(_))));
+        let file = File::open(directory.path().join("other.lock")).unwrap();
+        assert!(fs2::FileExt::try_lock_exclusive(&file).is_ok());
+        drop(shared);
     }
 }
