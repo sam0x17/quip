@@ -175,6 +175,8 @@ pub(crate) struct Transcript {
     cached_width: Option<u16>,
     cached_rows: Vec<Line<'static>>,
     cached_prompts: Vec<usize>,
+    /// Full renders so far, for the performance trace's frames.
+    renders: u64,
 }
 
 impl Default for Transcript {
@@ -190,6 +192,7 @@ impl Default for Transcript {
             cached_width: None,
             cached_rows: Vec::new(),
             cached_prompts: Vec::new(),
+            renders: 0,
         }
     }
 }
@@ -540,8 +543,20 @@ impl Transcript {
             }
             (self.cached_rows, self.cached_prompts) = rows.finish_with_marks(width);
             self.cached_width = Some(width);
+            self.renders = self.renders.wrapping_add(1);
         }
         &self.cached_rows
+    }
+
+    /// How many times `rows` rendered every entry again, for the
+    /// performance trace's frames.
+    pub(crate) fn renders(&self) -> u64 {
+        self.renders
+    }
+
+    /// The rows of the last `rows` call.
+    pub(crate) fn cached_row_count(&self) -> usize {
+        self.cached_rows.len()
     }
 
     /// Rows from the last `rows` call where Pi places an OSC 133 prompt

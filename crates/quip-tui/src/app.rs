@@ -7,6 +7,7 @@ mod compaction;
 pub(crate) mod completion;
 mod delete;
 mod extensions;
+mod frame_trace;
 mod input;
 mod models;
 mod picker;
@@ -29,6 +30,7 @@ use crate::{
     transcript::{Transcript, TranscriptTheme, safe_text},
 };
 use crossterm::event::{Event, EventStream, KeyCode, KeyEventKind, KeyModifiers, MouseEventKind};
+use frame_trace::Cause;
 use futures_util::StreamExt;
 use quip_runtime::{RuntimePaths, prompt::UserPrompt};
 use quip_types::*;
@@ -52,6 +54,8 @@ pub(crate) async fn run(
     terminal_mode: TerminalMode,
     settings_source: Option<Arc<dyn crate::settings::Source>>,
 ) -> Result<(), TuiError> {
+    // Ends the trace, if QUIP_PERF_TRACE started one, however the client exits.
+    let _trace = quip_runtime::perf_trace::start("tui");
     let mut client = tokio::time::timeout(
         Duration::from_secs(2),
         quip_runtime::Client::connect(&paths),
@@ -139,12 +143,15 @@ pub(crate) async fn run(
     let mut expiry = tokio::time::interval(Duration::from_secs(1));
     expiry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut dirty = true;
+    let mut frames = frame_trace::Frames::new(quip_runtime::perf_trace::get());
+    frames.due(Cause::Resize);
     let mut paste_read: Option<attachments::Read> = None;
     'ui: loop {
         let (frame, next_logo_frame) = logo_timing(app.started.elapsed());
         if app.logo_visible && app.logo_frame != frame {
             app.logo_frame = frame;
             dirty = true;
+            frames.due(Cause::Logo);
         }
         tokio::select! {
             _ = tokio::time::sleep(next_logo_frame), if app.logo_visible => {},
@@ -155,10 +162,12 @@ pub(crate) async fn run(
                     app.complete_selection();
                 }
                 dirty = true;
+                frames.due(Cause::Update);
             }
             _ = input::Input::wait_for_close_hint(app.input.close_hint_until) => {
                 app.input.close_hint_until = None;
                 dirty = true;
+                frames.due(Cause::Tick);
             }
             result = async { paste_read.as_mut().expect("active paste").future.as_mut().await }, if paste_read.is_some() => {
                 let read = paste_read.take().expect("completed paste");
@@ -181,6 +190,7 @@ pub(crate) async fn run(
                 }
                 app.attachments.reading = false;
                 dirty = true;
+                frames.due(Cause::Paste);
             }
             _ = expiry.tick(), if app.screen == Screen::Picker && !app.pending && !app.switching && app.rows.iter().any(|row| row.ephemeral) => {
                 let _ = actions.try_send(Action::CheckEphemeral);
@@ -189,14 +199,17 @@ pub(crate) async fn run(
                 Some(Ok(event)) => {
                     let mut exit = false;
                     let changed = palette.filter(event, |event| {
+                        let cause = Cause::of(&event);
                         let (quit, redraw) = app.event(event, &actions);
                         exit |= quit;
                         dirty |= redraw;
+                        frames.due_if(redraw, cause);
                     });
                     if exit { break; }
                     if changed {
                         app.update_theme();
                         dirty = true;
+                        frames.due(Cause::Palette);
                     }
                 }
                 Some(Err(error)) => return Err(error.into()),
@@ -212,29 +225,39 @@ pub(crate) async fn run(
                     app.update(update);
                     app.apply_requested_chat_model(&actions);
                     dirty = true;
+                    frames.due(Cause::Update);
                 },
                 None => return Err(TuiError::Message("terminal client worker stopped".into())),
             },
             _ = draw.tick(), if dirty || app.is_working() || app.running_shell().is_some() || app.branch_summary_working() || app.compaction.is_some() || palette.needs_tick() || app.settings_pending() || app.picker_flash.is_some() => {
                 let mut exit = false;
                 let changed = palette.tick(|event| {
+                    let cause = Cause::of(&event);
                     let (quit, redraw) = app.event(event, &actions);
                     exit |= quit;
                     dirty |= redraw;
+                    frames.due_if(redraw, cause);
                 });
                 if exit { break; }
                 if changed {
                     app.update_theme();
                     dirty = true;
+                    frames.due(Cause::Palette);
                 }
-                dirty |= app.poll_settings(&actions);
-                dirty |= app.poll_flash();
+                let settings = app.poll_settings(&actions);
+                frames.due_if(settings, Cause::Settings);
+                let flash = app.poll_flash();
+                frames.due_if(flash, Cause::Flash);
+                dirty |= settings | flash;
                 if dirty || app.is_working() || app.running_shell().is_some() || app.branch_summary_working() || app.compaction.is_some() {
                     if layout == TerminalMode::Regular {
                         let size = terminal.terminal.size()?;
-                        terminal.draw_inline(size.width, size.height, app.inline_document(size.width, size.height))?;
+                        let mut frame = frames.begin();
+                        let document = frame.build(|| app.inline_document(size.width, size.height));
+                        terminal.draw_inline(size.width, size.height, document)?;
+                        frames.end(frame, &app.transcript, app.logo_visible);
                     } else {
-                        terminal.terminal.draw(|frame| app.draw(frame))?;
+                        frames.draw(&mut terminal.terminal, &mut app)?;
                     }
                     dirty = false;
                 }
@@ -247,11 +270,13 @@ pub(crate) async fn run(
                 && !app.input.suspend
                 && let Some(event) = app.attachments.next_event()
             {
+                let cause = Cause::of(&event);
                 let (exit, changed) = app.event(event, &actions);
                 if exit {
                     break 'ui;
                 }
                 dirty |= changed;
+                frames.due_if(changed, cause);
             }
         }
         if let Some(paste) = app.attachments.paste.take()
@@ -261,6 +286,7 @@ pub(crate) async fn run(
             app.status = "Reading attachment…".into();
             paste_read = Some(attachments::Read::start(session.id, paste));
             dirty = true;
+            frames.due(Cause::Paste);
         }
         if std::mem::take(&mut app.input.suspend) {
             app.before_terminal_stop();
@@ -270,6 +296,7 @@ pub(crate) async fn run(
             terminal = TerminalGuard::enter(layout)?;
             events = EventStream::new();
             dirty = true;
+            frames.due(Cause::Resize);
         }
         if std::mem::take(&mut app.input.edit_external) {
             match app.prepare_external_editor() {
@@ -295,6 +322,7 @@ pub(crate) async fn run(
                 Err(error) => app.notice(error),
             }
             dirty = true;
+            frames.due(Cause::Resize);
         }
     }
     app.logo_frame = 0;
