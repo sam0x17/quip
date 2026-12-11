@@ -886,12 +886,14 @@ async fn the_same_response_maps_to_the_same_events_as_the_direct_path() {
     rig.no_steps_left().await;
 }
 
-/// The effort and the thinking display reach the request as on the direct
-/// path: the chat's effort, else `CLAUDE_CODE_EFFORT_LEVEL`'s, which at
-/// `auto` sends none, else the model's default, and
-/// `[providers.claude] thinking_display`.
+/// The effort reaches the request as on the direct path: the chat's, else
+/// `CLAUDE_CODE_EFFORT_LEVEL`'s, which at `auto` sends none, else the
+/// model's default. `[providers.claude] thinking_display` reaches Claude
+/// Code: `summarized` as on the direct path, and `omitted`, "Claude Code's
+/// choice", leaves the display to Claude Code, which 2.1.341 makes
+/// `updates` where the direct path sends `omitted`.
 #[tokio::test(flavor = "multi_thread")]
-async fn the_effort_knob_and_thinking_display_are_the_direct_paths() {
+async fn the_effort_is_the_direct_paths_and_the_display_reaches_claude_code() {
     let rig = Rig::new().await;
     let direct_fake = FakeAnthropic::start().await;
     let high = || Some(EffortKnob::Level("high".into()));
@@ -929,11 +931,12 @@ async fn the_effort_knob_and_thinking_display_are_the_direct_paths() {
             body["output_config"], direct_body["output_config"],
             "{case}"
         );
-        assert_eq!(
-            body["thinking"]["display"], direct_body["thinking"]["display"],
-            "{case}"
-        );
-        assert_eq!(body["thinking"]["display"], display.as_str(), "{case}");
+        assert_eq!(direct_body["thinking"]["display"], display.as_str());
+        let chosen = match display {
+            ThinkingDisplay::Summarized => "summarized",
+            ThinkingDisplay::Omitted => "updates",
+        };
+        assert_eq!(body["thinking"]["display"], chosen, "{case}");
     }
     let bodies: Vec<Value> = rig
         .fake

@@ -31,9 +31,10 @@
 //!   Code 2.1.341 does before `system/init`; prints `system/init` naming the listed tools;
 //!   reads the user message, then makes one request to
 //!   `$ANTHROPIC_BASE_URL/v1/messages` (loopback only, or exit 96) built from
-//!   the session, the stdin message, the listed tools, the
-//!   `--thinking-display` and `CLAUDE_CODE_EXTRA_BODY`, and replays its SSE
-//!   as `stream_event` frames.
+//!   the session, the stdin message, the listed tools, the thinking display
+//!   and `CLAUDE_CODE_EXTRA_BODY`, and replays its SSE as `stream_event`
+//!   frames. As 2.1.341 does, `--thinking-display omitted` leaves the
+//!   display to Claude Code, which sends `updates`.
 //!   At each block's `content_block_stop` it prints that block as an
 //!   `assistant` frame. As Claude Code 2.1.341 does, it asks `can_use_tool`
 //!   about one call at a time, the first right after its block, the next
@@ -132,8 +133,9 @@ struct Invocation {
     /// `--debug-file`, with `audit = "debug-log"`.
     debug_file: Option<PathBuf>,
     model: String,
-    /// `--thinking-display`: `summarized` or `omitted`.
-    display: String,
+    /// The display the request asks for: `summarized`, or for
+    /// `--thinking-display omitted`, Claude Code's own `updates`.
+    display: &'static str,
 }
 
 fn fail(code: i32, message: &str) -> ! {
@@ -334,7 +336,11 @@ fn parse(args: Vec<String>) -> Result<Invocation, String> {
     Ok(Invocation {
         debug_file,
         model: values["<model>"].clone(),
-        display: values["<display>"].clone(),
+        display: if values["<display>"] == "omitted" {
+            "updates"
+        } else {
+            "summarized"
+        },
         args,
         step,
         session,
