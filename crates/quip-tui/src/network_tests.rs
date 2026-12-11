@@ -3694,7 +3694,7 @@ async fn mcp_subcommands_wait_for_the_attach_connects_and_reconnects_for_their_a
             _ => panic!("expected a view"),
         };
 
-        // A subcommand right after attaching waits for its connects, as The
+        // A subcommand right after attaching waits for its connects, as the
         // reference agent's commands wait for the startup connections.
         worker.mcp_attached(id);
         worker.mcp_command(id, McpCommand::Reconnect(None));

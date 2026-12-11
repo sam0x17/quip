@@ -118,9 +118,9 @@ pub(crate) struct SelectItem {
 impl SelectItem {
     /// Value, label and description may be untrusted, such as names and tool
     /// descriptions from an MCP server: what the list shows of them becomes
-    /// terminal-safe single lines. The value itself is kept as given. As in The
-    /// reference TUI, a label keeps its leading and trailing spaces and only
-    /// the description is trimmed.
+    /// terminal-safe single lines. The value itself is kept as given. As in
+    /// the reference TUI, a label keeps its leading and trailing spaces and
+    /// only the description is trimmed.
     pub(crate) fn new(
         value: impl Into<String>,
         label: impl AsRef<str>,
@@ -613,11 +613,11 @@ pub(crate) enum SelectorKey {
 /// Down/`j` stop at the ends. Long titles and options wrap as the reference
 /// TUI's `Text` wraps them, at word boundaries with one column of padding,
 /// continuing at the padding column; a line break in the title starts a new
-/// row's confirmations.
+/// row.
 ///
-/// mcp-reload §3.9 specifies this selector with "no wrap", but Pi 1.8.0
-/// wraps both, as `.local/verification/env-missing-cwd-*.py` show at 50
-/// columns.
+/// mcp-reload §3.9 specifies this selector with "no wrap", but the reference
+/// agent 1.8.0 wraps both, as `.local/verification/env-missing-cwd-*.py`
+/// show at 50 columns.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Selector {
     title: String,

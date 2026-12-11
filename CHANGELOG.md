@@ -112,7 +112,6 @@ journal format or the library APIs.
   transcript. It refuses while a response streams or compaction runs, and
   reports a settings file the daemon cannot read and saved settings that wait
   for a daemon restart.
-
 - Verified downloads (models, Lightpanda and backend files) retry DNS
   failures once and connection failures, timeouts, cut transfers and HTTP 5xx
   up to three times, and a transport error names its cause and host. Download

@@ -152,7 +152,7 @@ struct ArgumentMenu {
     items: Vec<SelectItem>,
 }
 
-/// A slash command and the argument text before the cursor, found as The
+/// A slash command and the argument text before the cursor, found as the
 /// reference TUI finds them: on the draft's first line, split at the first
 /// space after `/<command>`.
 pub(super) struct Arguments<'a> {
@@ -357,7 +357,7 @@ impl Menu {
     }
 
     /// Show a command's argument suggestions, selecting the item whose value
-    /// equals the argument text, or else the first that starts with it, as The
+    /// equals the argument text, or else the first that starts with it, as the
     /// reference TUI does. `None` or no items leaves the menu closed.
     pub(super) fn set_arguments(
         &mut self,
