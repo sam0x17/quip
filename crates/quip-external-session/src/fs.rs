@@ -47,11 +47,13 @@ pub fn temp_name(name: &str) -> String {
     format!(".{name}{TEMP_SUFFIX}")
 }
 
-/// Test seams: forcing the link fallback, and running code between writing
-/// the temporary file and moving it into place.
+/// Test seams: forcing the link fallback, running code after the
+/// destination was found free and before the temporary file is created, and
+/// running code between writing the temporary file and moving it into place.
 #[derive(Default)]
 struct Hooks<'a> {
     force_link: bool,
+    after_check: Option<&'a dyn Fn() -> io::Result<()>>,
     before_publish: Option<&'a dyn Fn() -> io::Result<()>>,
 }
 
@@ -68,6 +70,9 @@ fn create_new_with(dir: &Path, name: &str, bytes: &[u8], hooks: &Hooks) -> io::R
             path: destination,
             same_bytes,
         });
+    }
+    if let Some(hook) = hooks.after_check {
+        hook()?;
     }
     let temp = temp_name(name);
     let fd = match rustix::fs::openat(
@@ -280,6 +285,7 @@ mod tests {
                 let hooks = Hooks {
                     force_link,
                     before_publish: Some(&hook),
+                    ..Hooks::default()
                 };
                 let created = create_new_with(dir.path(), "a.jsonl", b"mine\n", &hooks).unwrap();
                 assert_eq!(
@@ -296,6 +302,123 @@ mod tests {
     }
 
     #[test]
+    fn a_writer_that_found_the_name_free_loses_to_one_that_published_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.jsonl");
+        for force_link in [false, true] {
+            for (theirs, same) in [(&b"mine\n"[..], true), (&b"theirs\n"[..], false)] {
+                let _ = std::fs::remove_file(&path);
+                // The other writer runs whole after this one checked the
+                // name and before it creates its temporary file.
+                let other = std::cell::RefCell::new(None);
+                let hook = || {
+                    *other.borrow_mut() = Some(create_new(dir.path(), "a.jsonl", theirs)?);
+                    Ok(())
+                };
+                let hooks = Hooks {
+                    force_link,
+                    after_check: Some(&hook),
+                    ..Hooks::default()
+                };
+                let created = create_new_with(dir.path(), "a.jsonl", b"mine\n", &hooks).unwrap();
+                assert_eq!(other.take(), Some(Created::Written { path: path.clone() }));
+                assert_eq!(
+                    created,
+                    Created::AlreadyExists {
+                        path: path.clone(),
+                        same_bytes: same
+                    }
+                );
+                assert_eq!(std::fs::read(&path).unwrap(), theirs);
+                assert_eq!(entries(dir.path()), vec!["a.jsonl"]);
+            }
+        }
+    }
+
+    #[test]
+    fn concurrent_writers_leave_one_file_and_never_replace_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let writers = 4;
+        for round in 0..64 {
+            let name = format!("r{round}.jsonl");
+            let barrier = std::sync::Barrier::new(writers);
+            let results: Vec<(Vec<u8>, io::Result<Created>)> = std::thread::scope(|scope| {
+                let handles: Vec<_> = (0..writers)
+                    .map(|writer| {
+                        // Even rounds race identical retries, odd ones
+                        // different bytes.
+                        let bytes = match round % 2 {
+                            0 => b"same\n".to_vec(),
+                            _ => format!("writer {writer}\n").into_bytes(),
+                        };
+                        let (barrier, name, dir) = (&barrier, &name, dir.path());
+                        scope.spawn(move || {
+                            barrier.wait();
+                            let result = create_new(dir, name, &bytes);
+                            (bytes, result)
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|handle| handle.join().unwrap())
+                    .collect()
+            });
+            let winners: Vec<&Vec<u8>> = results
+                .iter()
+                .filter(|(_, result)| matches!(result, Ok(Created::Written { .. })))
+                .map(|(bytes, _)| bytes)
+                .collect();
+            assert_eq!(winners.len(), 1, "round {round}: {results:?}");
+            let held = std::fs::read(dir.path().join(&name)).unwrap();
+            assert_eq!(&held, winners[0], "round {round}");
+            for (bytes, result) in &results {
+                match result {
+                    Ok(Created::Written { .. }) => {}
+                    Ok(Created::AlreadyExists { same_bytes, .. }) => {
+                        assert_eq!(*same_bytes, *bytes == held, "round {round}");
+                    }
+                    // The winner still held its temporary file: the loser
+                    // fails closed and leaves it alone.
+                    Err(error) => {
+                        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists, "{error}");
+                        assert!(error.to_string().contains(TEMP_SUFFIX), "{error}");
+                    }
+                }
+            }
+        }
+        assert!(
+            entries(dir.path())
+                .iter()
+                .all(|name| !name.ends_with(TEMP_SUFFIX))
+        );
+    }
+
+    /// The move refuses to replace on the file system the tests run on
+    /// (APFS on macOS; ext4, overlayfs or tmpfs on Linux), so `create_new`
+    /// uses it rather than the link fallback there. Point `TMPDIR` at
+    /// another mount to check that one.
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+    #[test]
+    fn the_move_refuses_to_replace_on_this_file_system() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, bytes) in [("a", "first"), ("b", "second"), ("held", "held")] {
+            std::fs::write(dir.path().join(name), bytes).unwrap();
+        }
+        let dirfd = rustix::fs::open(
+            dir.path(),
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .unwrap();
+        assert_eq!(rename_noreplace(&dirfd, "a", "new"), Ok(()));
+        assert_eq!(rename_noreplace(&dirfd, "b", "held"), Err(Errno::EXIST));
+        assert_eq!(std::fs::read(dir.path().join("new")).unwrap(), b"first");
+        assert_eq!(std::fs::read(dir.path().join("held")).unwrap(), b"held");
+        assert_eq!(entries(dir.path()), vec!["b", "held", "new"]);
+    }
+
+    #[test]
     fn the_link_fallback_writes_the_file_and_removes_the_temporary_name() {
         let dir = tempfile::tempdir().unwrap();
         let called = Cell::new(false);
@@ -306,6 +429,7 @@ mod tests {
         let hooks = Hooks {
             force_link: true,
             before_publish: Some(&hook),
+            ..Hooks::default()
         };
         let created = create_new_with(dir.path(), "b.jsonl", b"two\n", &hooks).unwrap();
         assert!(called.get());
@@ -389,8 +513,8 @@ mod tests {
             Err(io::Error::other("injected"))
         };
         let hooks = Hooks {
-            force_link: false,
             before_publish: Some(&hook),
+            ..Hooks::default()
         };
         let error = create_new_with(dir.path(), "a.jsonl", b"x", &hooks).unwrap_err();
         assert_eq!(error.to_string(), "injected");
