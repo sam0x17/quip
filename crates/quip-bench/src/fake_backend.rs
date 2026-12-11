@@ -771,9 +771,18 @@ mod tests {
         assert!(record.time_to_first_delta().unwrap() >= Duration::from_millis(80));
         assert!(record.backend_time().unwrap() >= Duration::from_millis(175));
         assert_eq!(record.backend_time(), Some(last - record.received));
-        // The client saw the tokens spread out, not all at once.
+        // The client saw the tokens spread out as the backend sent them, not
+        // all at once. Each delta is due at its offset from the headers, so a
+        // first delta that wakes late, as it may by 10 ms in a container,
+        // shortens the spread on both sides.
         assert_eq!(arrivals.len(), 20);
-        assert!(arrivals[19] - arrivals[0] >= Duration::from_millis(90));
+        let sent = record.deltas[19] - record.deltas[0];
+        assert!(sent >= Duration::from_millis(20), "{record:?}");
+        let seen = arrivals[19] - arrivals[0];
+        assert!(
+            seen + Duration::from_millis(5) >= sent,
+            "{seen:?} {record:?}"
+        );
         backend.finish().await.unwrap();
     }
 
