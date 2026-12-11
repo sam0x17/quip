@@ -1071,16 +1071,15 @@ does. Enabling Lightpanda is refused while the file names no
 Lightpanda because it started with one: the executable applies only at the next
 daemon start.
 
-The global settings file controls which MCP servers a root chat can use. Generic
-servers can run commands or modify files, so MCP tools, like extension tools,
-need full [agent permissions](#agent-permissions), and a sub-agent has no
-connection to them. A permission change reaches running chats at their next
+The global settings file controls which of its MCP servers a root chat can use.
+Generic servers can run commands or modify files, so MCP tools, like extension
+tools, need full [agent permissions](#agent-permissions), and a sub-agent has
+no connection to them. A permission change reaches running chats at their next
 tool call and model request: after a narrowing the next MCP call is refused and
 the next request drops the servers' tools, and full access offers them again
 from the next request, through the same connection while it is open. A
 narrowing does not close a connection: like any other, it closes once it has
-gone unused for 60 seconds.
-Lightpanda has its own browser permission.
+gone unused for 60 seconds. Lightpanda has its own browser permission.
 
 A project folder can define MCP servers as well, in `.quip/mcp.json` or the
 legacy project directory's `mcp.json`, and the daemon starts one only while a
@@ -1151,30 +1150,129 @@ chat must be bound first, and a stopping daemon refuses the request. The
 terminal's `/reload` sends it, and restarts the chat's extensions with the
 extension listing's own request.
 
-#### Project trust
+### Project trust
 
-The same protocol has requests to read the project trust of a chat's folder and
-to save a trust choice, for the MCP servers and extensions a project folder
-defines. They answer with the folder's decision and each resource's state
-against it, and a choice names the folder and the resources the user
-reviewed, so that it never lands on a folder the user did not see. Reading
-writes nothing. The daemon serves both, also when it started without an
-inference endpoint, hashing a project's files on its preparation workers so
-no other request waits for them. The daemon records a choice it receives as
-made in the terminal. A persistent chat's own grant, "this session only", is
-saved with the decisions and survives a restart; an ephemeral chat's stays in
-memory and goes with the chat, and only a connection bound to that chat can
-read or set it. A child agent's chat follows its root chat's decision and
-cannot choose. Prompt templates, context files and skills load whatever the
-decision, and a folder with only those is never asked about. A decision
-saved for such a folder, with `/trust` or `quip trust`, still puts its
-project skills ahead of the user's, as
-[Skills](#skills-and-captured-environments) describes.
-A daemon of the same protocol version from before project trust refuses both
-requests with `InvalidRequest`; a client learns from that refusal, not from
-the protocol version, whether its daemon serves project trust.
-[Native extensions](#native-extensions) describes how project extensions start
-once a decision admits them.
+A project folder can define programs for the chats that run in it: MCP
+servers in `.quip/mcp.json` and in the legacy project directory's
+`mcp.json`, and native extensions, each executable file directly in
+`.quip/extensions/`. Quip starts none of them until a trust decision admits
+that exact resource, and a resource added or changed after the decision waits
+for a new one. Prompt templates, context files such as `AGENTS.md`, and
+skills load whatever the decision, and a folder with only those is never
+asked about. A decision saved for such a folder, with `/trust` or `quip
+trust`, still puts its project skills ahead of the user's, as
+[Skills](#skills-and-captured-environments) describes. The legacy project
+directory's `settings.json` is not used and its TypeScript `extensions` never
+run; the startup listing notes each one that exists. A folder whose `.quip` is
+Quip's configuration directory, such as the home folder with the default
+configuration directory, defines nothing in `.quip`. Trust adds no question
+to tool calls: an admitted project server or extension runs under the same
+full-access rule as a global one, and full access does not trust a folder.
+[Configured MCP servers](#configured-mcp-servers) and
+[Native extensions](#native-extensions) describe how admitted project
+resources run.
+
+#### What a decision covers
+
+A decision approves a folder's resources as they are when it is saved. For an
+MCP server it records the definition as the file writes it, the executable
+its command leads to, by canonical path, size and SHA-256, and each project
+file its arguments name, so `node ./server.js` is approved together with
+`server.js`. For an extension it records the executable file. When any of
+these changes, the resource is `changed`, and `quip trust status` names the
+part that changed: the definition, the executable or a referenced file. Paths
+inside the project, the nearest folder at or above the chat's folder that
+holds a `.git` directory or file, are recorded relative to it, so a worktree
+checkout of the project has the same resources; paths outside it are recorded
+whole. An `env` value such as `${TOKEN}` is recorded as written, not
+expanded, so a new token value never asks again and no value from the
+environment is saved. `enabled`, `description`, `timeout`, `exposure`,
+`toolExposure` and `protocol` are not part of the definition. Every argument
+that names a regular file inside the project is recorded, data files too, so
+a server given its own database as `--db notes.db` turns `changed` whenever it
+writes to it; keep such a file outside the project.
+
+A project `mcp.json` holds an `mcpServers` object, the format Claude and
+Cursor read as well, with at most 16 servers in at most 256 KiB; a file that
+cannot be read or parsed gives one note and no servers. A server in
+`.quip/mcp.json` hides one of the same name in the legacy project directory's
+file, with a note. A stdio server gives `command`, one executable rather than
+a shell line, and may give `args`, `env`, which maps names to values in which
+`$NAME` and `${NAME}` read the chat's environment, `cwd`, relative to the
+chat's folder, and `type = "stdio"`. A leading `~/` in the command, an
+argument or `cwd` names the chat environment's `HOME`. A command with a `/`
+is found from the server's working directory. A bare name is looked up in the
+chat environment's `PATH`, never the daemon's, and only in its absolute
+directories, so an empty, `.` or relative entry cannot let a project shadow a
+system command. Either way it must lead to an executable file. An HTTP server
+gives `url`, which must use HTTPS unless it names a loopback address, and may
+give `type = "http"` or `"streamable-http"`; Quip sends it no credentials.
+`"enabled": false` leaves a server out. `exposure`, `toolExposure` and
+`protocol` are accepted with a note that Quip offers MCP tools to the model
+directly, and a `timeout` other than 60 with a note that Quip uses 60
+seconds. An entry without `command`, `url` or `type` would change a global
+server of the same name; Quip notes that this is not supported and leaves the
+global server as it is.
+
+A server is invalid, so that no decision can start it, and its line gives the
+reason, when it has `headers`, `auth` or `oauth` (`define authenticated
+servers in ~/.quip/settings.toml`); uses the SSE transport or an unknown
+`type`; has an `env` value that starts with `!`, which would run a command;
+reads a variable the chat's environment does not set, or needs a `HOME` or
+`PATH` that it lacks, for a `~/` or a bare command; has a name other than up
+to 32 letters, digits, `_` and `-` without `__` or a trailing `_`, or a
+reserved one; names a command that cannot be found or is not executable, or an
+executable over 256 MiB; or names more than 8 project files in its arguments,
+or one over 64 MiB. An extension's file name must be 1 to 32 lowercase
+letters, digits or hyphens starting with a letter or digit, because it becomes
+the `ext__<name>__` prefix of its tools. Hidden files and files without an
+execute bit are not extensions, and a `.quip/extensions/` with more than 32
+executables gives none. A folder with more than 64 valid resources can never
+be approved: those after the 64th by id are invalid with `too many project
+resources (limit 64)`, and every choice that would approve resources,
+`--approve` and `quip trust allow` included, is refused with the same text.
+
+#### How a folder's decision is chosen
+
+A chat's folder is its canonical working directory, with each component's
+on-disk case on macOS, so a subfolder of a project has a decision of its own.
+For each chat, the first of these that applies decides the folder's
+resources:
+
+1. The chat's own decision, from "this session only", `--approve` or
+   `--no-approve`, while the chat still runs in the folder it was made for.
+   A decision saved afterwards for the folder itself, from any chat or with
+   `quip trust`, replaces it. One saved afterwards for a folder above it
+   replaces it only when one of the two is untrusted, since a trusted folder
+   above approves none of this folder's resources.
+2. The decision saved for the folder: Trust, with the resources it approved,
+   or Do not trust. A folder trusted with Trust parent folder, or by a
+   baseline (below), follows the parent folder: its decision applies only
+   while the parent's own decision is trusted and applies, and no folder
+   between the two is saved as not trusted.
+3. The nearest decision a user saved for a folder above it. A trusted folder
+   above approves none of this folder's resources, so they are all new to it.
+4. Nothing, and `default_project_trust` decides.
+
+A folder decided as not trusted starts none of its resources and is never
+asked about. A trusted folder starts the resources its decision approved,
+while they stay unchanged, and asks about the new and changed ones, which do
+not start until a new decision covers them; under `default_project_trust =
+"always"` they start too, and nothing is saved. When nothing decides, `"ask"`,
+the default, asks; `"never"` starts nothing and asks nothing; and `"always"`
+starts every valid resource without asking or saving anything, so returning to
+`"ask"` asks about whatever nobody reviewed. While the saved decisions cannot
+be read and the process has never read them, `"always"` starts nothing.
+`/trust` shows `Current session: trusted` when the decision that applies is
+trusted, or when nothing decides and either `default_project_trust` is
+`"always"` or the folder has no valid resources.
+
+Trust parent folder saves the parent as trusted, keeping what an earlier
+trusted decision for the parent approved, and saves the folder as following
+it, with the folder's current resources. Revoking or denying the parent
+stops every folder that follows it, which `quip trust revoke --parent` and
+`quip trust deny --parent` count, and so does saving a folder between them as
+not trusted.
 
 When a root chat is created in a folder whose nearest saved decision trusts a
 parent folder, the daemon records the folder's current resources as approved
@@ -1184,17 +1282,84 @@ exists, while a server added to the folder later waits for a decision. A trust
 read or model request of the chat waits up to 10 seconds for that record, and
 none is written once the chat's agent has prepared a tool call, which could
 have changed the folder; if it cannot be written, the chat's trust view says
-why and the resources stay pending. Forks, imports and reloads never record one. At start
-the daemon removes saved grants of chats that no longer exist or whose folder
-changed.
+why and the resources stay pending. Forks, imports and reloads never record
+one.
+
+A child agent's chat follows its root chat's decision, is never asked about,
+and cannot choose. It may use only the resources its root chat starts, with
+the same definition and files: a child that works in the root chat's folder
+has the same resources, and a worktree child is scanned in the folder of its
+checkout that matches the root chat's folder in the project, so an unchanged
+checkout has identical resources, while one the child added or changed does
+not start, also under `"always"`. Child agents get no MCP servers or
+extensions yet, so for now this decides only what a child chat's trust view
+shows and whether its folder counts as trusted for project skills.
 
 The settings file accepts a fallback for a folder that no decision covers:
 `default_project_trust = "ask"`, the default, which the file leaves out,
-`"always"` or `"never"`. The daemon reads it at every trust check, so a change
-applies at the next model request or call. Saved decisions are kept in
-`<state>/trust/projects.json`, a private file outside the journal, so chat
-exports and imports never carry them; the legacy harness's `trust.json` and
-`defaultProjectTrust` are not imported.
+`"always"` or `"never"`. `quip settings set default_project_trust always`
+sets it from a shell, and setting `ask` removes the line. The daemon reads it
+at every trust check, so a change applies at the next model request or call.
+A build without project trust starts no project MCP servers or extensions
+and leaves `<state>/trust/` alone, but refuses a settings file that sets
+`default_project_trust`, so remove that line before rolling back to one.
+
+#### Saved decisions
+
+Saved decisions are kept in `<state>/trust/projects.json`, format version 1, a
+private file outside the journal, so chat exports and imports never carry
+them; the legacy harness's `trust.json` and `defaultProjectTrust` are not
+imported. The `trust` directory, which only its owner can open, also holds the
+`lock` that the daemon and `quip trust` take for each write. A write reads the
+file under the lock and replaces it whole. The store holds at most 2048 folder
+decisions that users saved, 2048 that follow a parent folder and 512 chat
+decisions, each approving at most 64 resources, in at most 8 MiB. A write that
+would pass a limit first removes trusted chat decisions, those of archived
+chats before the others and the least recently used first, and then folder
+decisions that follow a parent, the oldest first; each removal leaves a chat
+with its folder's decision or a question. Decisions that users saved for
+folders, and chat decisions that start nothing, are never removed, since
+removing an untrusted chat decision could let a trusted folder decision start
+what it kept off. When they alone fill the store, a save is refused with
+`trust store is full; remove decisions with quip trust revoke (see quip trust
+list)`. A chat decision lasts until it is revoked or removed or its chat is
+deleted, and archiving the chat keeps it. One made for a folder the chat no
+longer runs in, after its environment moved it, is ignored. The daemon drops
+the decisions of deleted chats and of chats whose folder changed when it
+starts and when it next saves a decision. Each write takes a revision above
+every earlier one and at least the current time in microseconds, so a decision
+saved after the file was moved aside or restored from a backup still counts as
+newer than every chat decision made before it.
+
+A store that cannot be read, is invalid, has an unknown version or is not
+private to its owner, or a `trust` directory or lock that is not private,
+never narrows anything: the daemon keeps the decisions it last read, or with
+none read applies no saved decision, and then `"always"` starts nothing.
+Every trust view and `quip doctor` say why, `quip trust list` exits 3, and
+every save is refused with `trust store is invalid; move it aside: <path>`,
+leaving the file as it is. Once it is moved aside, the next save writes a new
+one.
+
+#### Protocol requests
+
+The local protocol has a request that reads the project trust of a chat's
+folder and one that saves a trust choice. Both answer with the folder's
+decision and each resource's state against it, and a choice names the folder
+and the resources the user reviewed, so that it never lands on a folder the
+user did not see. Reading writes nothing. The daemon serves both, also when
+it started without an inference endpoint, hashing a project's files on its
+preparation workers so no other request waits for them. The daemon records a
+choice it receives as made in the terminal. A persistent chat's own grant,
+"this session only", is saved with the decisions and survives a restart; an
+ephemeral chat's stays in memory and goes with the chat, and only a
+connection bound to that chat can read or set it. A choice for a child
+agent's chat is refused with `Child agents use the root chat's project
+trust.` A daemon of the same protocol version from before project trust
+refuses both requests with `InvalidRequest`; a client learns from that
+refusal, not from the protocol version, whether its daemon serves project
+trust.
+
+#### `quip trust`
 
 `quip trust` reads and saves the same decisions from the command line, with
 or without a daemon, and prints JSON. A decision it saves is recorded as made
@@ -1246,6 +1411,8 @@ trust choice with `InvalidRequest` without sending it to the daemon. An agent
 with full access can still edit the store file, so this only keeps a model
 from deciding by accident.
 
+#### Launch flags and print mode
+
 `-a`/`--approve` and `--no-approve`, also written `-na`, decide for each chat
 the process opens with `quip`, `resume`, `continue`, `--session` or `--print`,
 as "this session only" does: `--approve` approves the folder's current
@@ -1269,6 +1436,8 @@ resources changed since they were trusted; new or changed MCP servers and
 extensions are ignored. Run quip trust status.` when some of a trusted
 folder's resources are new or changed. A daemon without project trust gets
 neither line.
+
+#### In the terminal
 
 The terminal shows a chat only after its folder's trust is settled. Once it
 binds a chat, the client reads the chat's trust, waiting up to 10 seconds,
@@ -1320,6 +1489,37 @@ resources. The startup listing's `[Resource diagnostics]` names each project
 resource that does not start, as `.quip/mcp.json notes: ignored until
 trusted (/trust)` or with the reason it can never start, then the folder's
 scan diagnostics and why saved decisions cannot be read.
+
+#### What project trust does not protect
+
+Project trust keeps a folder from starting programs that nobody reviewed. It
+does not make an approved program, or what that program does, safe, and it is
+not a sandbox: an admitted server or extension runs with your user
+permissions, as a global one does.
+
+- A decision covers the executable and the project files its arguments name,
+  not code they load later: modules a script imports, packages that `npx` or
+  `uvx` fetch, the interpreter a script's `#!` line names, or plugins. An
+  approved `node ./server.js` is `changed` when `server.js` changes, but not
+  when a module it imports does.
+- The check before each start cannot stop a file from being replaced between
+  the check and the start. A folder that nobody trusted cannot run code to
+  arrange that, and a resource already admitted could run anything anyway.
+- An executable outside the project counts as much as one inside it: when an
+  update replaces the `node` a server runs, or `/env refresh` gives the chat a
+  `PATH` that finds a different file for a bare command, the server is
+  `changed` and waits for review.
+- A moved project is a new folder with no decision of its own, while a new
+  clone at the same path with the same files keeps its approvals.
+- A model with full access is not held back by any of this. It can start a
+  project's server itself through `bash`, edit `<state>/trust/projects.json`,
+  or run `quip trust allow`, since `quip trust` and `quip rpc` refuse trust
+  changes only where `QUIP_TOOL_PROCESS` is set, and nothing sets it until
+  tool processes are marked. No model tool saves a decision, a turn that
+  agent mail starts never asks, and under `"ask"` or `"never"` a resource an
+  agent writes into the folder waits for review like any other change,
+  because a baseline is recorded only before a new chat's agent prepares its
+  first tool call.
 
 ### Native extensions
 
@@ -1378,10 +1578,10 @@ again in a moment.`
 
 In the terminal, extension commands appear in the `/` menu after built-in
 commands and prompt templates, tagged `[u]` as user-scope extension
-commands. A command whose name matches a built-in, Quip's own such as
-`/permissions` included, is skipped with the warning `Extension command
-'/NAME' conflicts with built-in interactive command. Skipping in
-autocomplete.`
+commands, a project extension's included. A command whose name matches a
+built-in, Quip's own such as `/permissions` included, is skipped with the
+warning `Extension command '/NAME' conflicts with built-in interactive
+command. Skipping in autocomplete.`
 The first extension diagnostic appears in the status line, and the startup listing shows
 them all under `[Extension issues]`. When names collide, an extension command
 runs instead of a prompt template. When two extensions declare the
