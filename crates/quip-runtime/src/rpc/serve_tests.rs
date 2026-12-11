@@ -5,11 +5,12 @@ use super::*;
 use crate::rpc::{
     input::MIN_RECORD_COST,
     pool::Binding,
-    test_daemon::{Fixture, fixture},
+    test_daemon::{Fixture, ShellFault, fixture},
 };
 use quip_types::{
-    BlobRef, BranchId, CommandId, ContentBlock, ConversationNode, MAX_BLOB_CHUNK_BYTES, Message,
-    NodeId, NodePayload, Role, TextBlobKind, UserShellRecord, UserShellRequest, UserShellStatus,
+    BlobRef, BranchId, CommandId, ContentBlock, ConversationNode, ErrorCode, MAX_BLOB_CHUNK_BYTES,
+    Message, NodeId, NodePayload, Role, TextBlobKind, UserShellRecord, UserShellRequest,
+    UserShellStatus,
 };
 use serde_json::json;
 use std::{collections::HashMap, sync::atomic::Ordering};
@@ -705,5 +706,147 @@ async fn a_slash_message_lists_the_commands_once_without_holding_up_later_change
     let refused = answers(&mut lines, 1).await;
     assert_eq!(refused[0].1["code"], "invalid_request", "{:?}", refused[0]);
     assert_eq!(fixture.daemon.listings.load(Ordering::SeqCst), 3);
+    serving.abort();
+}
+
+/// The command loop serving `fixture`'s daemon: its stdin, and its stdout
+/// after `rpc_ready`.
+async fn serving(
+    fixture: &Fixture,
+) -> (
+    DuplexStream,
+    tokio::io::Lines<BufReader<DuplexStream>>,
+    tokio::task::JoinHandle<(RpcExit, bool)>,
+) {
+    let (rpc_stdout, stdout) = tokio::io::duplex(64 * 1024);
+    let shared = shared(fixture, rpc_stdout).await;
+    let (stdin, rpc_stdin) = tokio::io::duplex(4096);
+    let (signals, receiver) = mpsc::channel(1);
+    // The loop stops when its signals end.
+    std::mem::forget(signals);
+    let serving = spawn_serve(shared, Input::new(BufReader::new(rpc_stdin)), receiver);
+    let mut lines = BufReader::new(stdout).lines();
+    lines.next_line().await.unwrap();
+    (stdin, lines, serving)
+}
+
+const QUEUE_FULL: ShellFault = ShellFault::Refuse(
+    ErrorCode::Busy,
+    "execution queue is full; retry the same command ID",
+);
+
+#[tokio::test]
+async fn bash_sends_a_start_or_poll_the_daemon_was_too_busy_for_again() {
+    let fixture = fixture();
+    fixture.daemon.shells.lock().unwrap().extend([
+        shell(UserShellStatus::Running, "one\n", 0),
+        shell(UserShellStatus::Running, "one\ntwo\n", 0),
+        shell(UserShellStatus::Completed { exit_code: 0 }, "one\ntwo\n", 0),
+    ]);
+    fixture.daemon.shell_faults.lock().unwrap().extend([
+        ("start", QUEUE_FULL),
+        ("start", ShellFault::HangUp),
+        ("inspect", QUEUE_FULL),
+        ("inspect", ShellFault::HangUp),
+        ("inspect", QUEUE_FULL),
+    ]);
+    let (mut stdin, mut lines, serving) = serving(&fixture).await;
+    send(
+        &mut stdin,
+        &[json!({"id": "b", "type": "bash", "command": "two"})],
+    )
+    .await;
+    let records = until_answer(&mut lines, "b").await;
+    assert_eq!(
+        updates(&records),
+        [("one\n".to_owned(), false), ("two\n".to_owned(), false)]
+    );
+    let answer = records.last().unwrap();
+    assert_eq!(answer["success"], true, "{answer}");
+    assert_eq!(answer["data"]["exitCode"], 0, "{answer}");
+    assert!(fixture.daemon.shell_faults.lock().unwrap().is_empty());
+    serving.abort();
+}
+
+#[tokio::test]
+async fn a_shell_that_may_have_started_is_never_answered_as_retryable() {
+    // Every start reaches the daemon, which never answers. A reused
+    // connection's first send may be sent once more on a new one.
+    let fixture = fixture();
+    fixture
+        .daemon
+        .shell_faults
+        .lock()
+        .unwrap()
+        .extend(std::iter::repeat_n(("start", ShellFault::HangUp), 10));
+    let (mut stdin, mut lines, serving) = serving(&fixture).await;
+    send(
+        &mut stdin,
+        &[json!({"id": "b", "type": "bash", "command": "git push"})],
+    )
+    .await;
+    let records = until_answer(&mut lines, "b").await;
+    let answer = records.last().unwrap();
+    assert_eq!(answer["code"], "internal", "{answer}");
+    assert_eq!(answer["retryable"], false, "{answer}");
+    assert!(
+        answer["error"]
+            .as_str()
+            .unwrap()
+            .ends_with("the quip daemon may have started the shell command; check what it did before running it again"),
+        "{answer}"
+    );
+
+    assert!(fixture.daemon.shell_actions.lock().unwrap().is_empty());
+
+    // A busy refusal started nothing, so it may be sent again; only a full
+    // queue is waited out.
+    fixture.daemon.shell_faults.lock().unwrap().clear();
+    fixture.daemon.shell_faults.lock().unwrap().push_back((
+        "start",
+        ShellFault::Refuse(ErrorCode::Busy, "daemon is busy; retry the shell command"),
+    ));
+    send(
+        &mut stdin,
+        &[json!({"id": "busy", "type": "bash", "command": "true"})],
+    )
+    .await;
+    let records = until_answer(&mut lines, "busy").await;
+    let answer = records.last().unwrap();
+    assert_eq!(answer["code"], "busy", "{answer}");
+    assert_eq!(answer["retryable"], true, "{answer}");
+    assert_eq!(answer["error"], "daemon is busy; retry the shell command");
+    assert!(fixture.daemon.shell_faults.lock().unwrap().is_empty());
+    assert!(fixture.daemon.shell_actions.lock().unwrap().is_empty());
+
+    // A poll the daemon refuses ends the records with a gap, and the shell
+    // may still run.
+    fixture
+        .daemon
+        .shells
+        .lock()
+        .unwrap()
+        .push_back(shell(UserShellStatus::Running, "partial", 0));
+    fixture.daemon.shell_faults.lock().unwrap().push_back((
+        "inspect",
+        ShellFault::Refuse(ErrorCode::Internal, "the shell's record is unreadable"),
+    ));
+    send(
+        &mut stdin,
+        &[json!({"id": "lost", "type": "bash", "command": "sleep 60"})],
+    )
+    .await;
+    let records = until_answer(&mut lines, "lost").await;
+    assert_eq!(
+        updates(&records),
+        [("partial".to_owned(), false), (String::new(), true)]
+    );
+    let answer = records.last().unwrap();
+    assert_eq!(answer["code"], "internal", "{answer}");
+    assert_eq!(answer["retryable"], false, "{answer}");
+    assert_eq!(
+        answer["error"],
+        "the shell's record is unreadable; the shell command may still be running; check what it did before running it again"
+    );
     serving.abort();
 }

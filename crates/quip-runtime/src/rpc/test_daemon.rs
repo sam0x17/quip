@@ -4,7 +4,8 @@
 //! its first chunk and never the second, durable commands once the test
 //! releases them, a shell command's records from a script, and reads of the
 //! blobs it holds, the chat's extension commands from a list, refuses
-//! anything else as not found, and counts connections and requests.
+//! anything else as not found, and counts connections and requests. Shell
+//! actions can be refused or have their connection closed unanswered.
 
 use crate::{RuntimePaths, framing};
 use quip_types::{
@@ -27,6 +28,15 @@ use tokio::{
     net::{UnixListener, UnixStream},
     sync::Notify,
 };
+
+/// What happens to the next shell action of one kind.
+#[derive(Clone, Debug)]
+pub(crate) enum ShellFault {
+    /// Refused with this code and message.
+    Refuse(ErrorCode, &'static str),
+    /// The connection closes without an answer.
+    HangUp,
+}
 
 #[derive(Clone, Default)]
 pub(crate) struct FakeDaemon {
@@ -58,6 +68,10 @@ pub(crate) struct FakeDaemon {
     pub shell_actions: Arc<Mutex<Vec<&'static str>>>,
     /// The shell command started.
     pub shell: Arc<Mutex<Option<UserShellRequest>>>,
+    /// Faults for shell actions, oldest first: an action named as the
+    /// first one is (`start`, `inspect`, `active` or `cancel`) takes it
+    /// instead of being served.
+    pub shell_faults: Arc<Mutex<VecDeque<(&'static str, ShellFault)>>>,
     /// The events `WaitEvents` pages, oldest first.
     pub events: Arc<Mutex<Vec<JournalEvent>>>,
     /// Each long-polling `WaitEvents`: the events it asked for at most and
@@ -78,6 +92,15 @@ pub(crate) struct FakeDaemon {
     /// While set, a listing is never answered, as with an extension that
     /// hangs at startup.
     pub hold_listings: Arc<AtomicBool>,
+}
+
+fn shell_action(action: &UserShellAction) -> &'static str {
+    match action {
+        UserShellAction::Start(_) => "start",
+        UserShellAction::Inspect { .. } => "inspect",
+        UserShellAction::Active(_) => "active",
+        UserShellAction::Cancel { .. } => "cancel",
+    }
 }
 
 pub(crate) fn session(id: SessionId, created_at: u64) -> Session {
@@ -103,18 +126,25 @@ impl FakeDaemon {
         self.refusals.lock().unwrap().push_back(code);
     }
 
+    /// The fault the next shell action takes, if any.
+    fn shell_fault(&self, action: &ClientAction) -> Option<ShellFault> {
+        let ClientAction::UserShell(action) = action else {
+            return None;
+        };
+        let mut faults = self.shell_faults.lock().unwrap();
+        faults
+            .front()
+            .is_some_and(|(name, _)| *name == shell_action(action))
+            .then(|| faults.pop_front().unwrap().1)
+    }
+
     /// The shell command's next record, as the script gives it.
     fn user_shell(&self, action: UserShellAction) -> Option<UserShellRecord> {
         let mut shells = self.shells.lock().unwrap();
-        let name = match &action {
-            UserShellAction::Start(request) => {
-                *self.shell.lock().unwrap() = Some(request.clone());
-                "start"
-            }
-            UserShellAction::Inspect { .. } => "inspect",
-            UserShellAction::Active(_) => "active",
-            UserShellAction::Cancel { .. } => "cancel",
-        };
+        let name = shell_action(&action);
+        if let UserShellAction::Start(request) = &action {
+            *self.shell.lock().unwrap() = Some(request.clone());
+        }
         self.shell_actions.lock().unwrap().push(name);
         let request = self.shell.lock().unwrap().clone();
         let mut record = match action {
@@ -373,11 +403,19 @@ impl FakeDaemon {
                             std::future::pending::<()>().await;
                         }
                         let request: ClientRequest = serde_json::from_slice(&frame).unwrap();
-                        // A client that hangs up while waiting for an answer
-                        // closes the connection, as the daemon notices.
-                        let result = tokio::select! {
-                            result = daemon.answer(request.action) => result,
-                            () = hung_up(stream.get_ref()) => break,
+                        let result = match daemon.shell_fault(&request.action) {
+                            Some(ShellFault::HangUp) => break,
+                            Some(ShellFault::Refuse(code, message)) => Err(ProtocolError {
+                                code,
+                                message: message.into(),
+                            }),
+                            // A client that hangs up while waiting for an
+                            // answer closes the connection, as the daemon
+                            // notices.
+                            None => tokio::select! {
+                                result = daemon.answer(request.action) => result,
+                                () = hung_up(stream.get_ref()) => break,
+                            },
                         };
                         let response = ServerResponse {
                             version: PROTOCOL_VERSION,

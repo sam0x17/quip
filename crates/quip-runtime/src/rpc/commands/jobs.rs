@@ -9,6 +9,12 @@
 //! `cancelled: true`. A command dropped without `cancel`, as when the host
 //! leaves, leaves the job running.
 //!
+//! Every request names its job, so one the daemon could not be reached
+//! for, or was too busy to take, is sent again: a poll until the daemon
+//! answers, a start a few times while the daemon's queue is full. A job
+//! that may have started never fails `retryable`, since sending the
+//! command again would start a second job.
+//!
 //! `bash` writes the shell's output as `bash_execution_update {id, delta}`
 //! records, taken exactly from the running output's byte offsets. Output
 //! that fell between two polls is skipped, and the next record says
@@ -47,8 +53,12 @@ const SHELL_POLL: Duration = Duration::from_millis(100);
 /// doubled after each failure.
 const FIRST_RETRY: Duration = Duration::from_millis(100);
 const LAST_RETRY: Duration = Duration::from_secs(2);
-/// Sends of a job's start, which holds up the changes read after it.
-const START_ATTEMPTS: usize = 5;
+/// Sends of a job's start, which holds up the changes read after it, and of
+/// a read once the job has ended.
+const ATTEMPTS: usize = 5;
+/// How the daemon ends a `busy` refusal that the same request passes once
+/// its queue has room.
+const SAME_ID_PASSES: &str = "retry the same command ID";
 
 /// The compactions this process runs, which `get_state` reports.
 #[derive(Default)]
@@ -96,40 +106,100 @@ impl Drop for Running<'_> {
     }
 }
 
-/// Whether a request may pass when sent again: the connection broke or the
-/// daemon did not answer in time.
-fn transient(error: &RpcError) -> bool {
-    matches!(
-        error.code,
-        RpcErrorCode::DaemonUnavailable | RpcErrorCode::DaemonTimeout
-    )
+/// How [`persist`] sends a request again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Resend {
+    /// A job's start, at most [`ATTEMPTS`] times: again while the daemon
+    /// cannot be reached or answers that its queue is full. Any other
+    /// `busy` refuses the job.
+    Start,
+    /// A read once the job has ended, at most [`ATTEMPTS`] times: again
+    /// while the daemon cannot be reached or is busy.
+    Read,
+    /// `Inspect` or `Cancel` of a running job, until the daemon answers:
+    /// again while it cannot be reached or is busy.
+    Poll,
 }
 
-/// Sends `action` on a general connection, again with backoff while the
-/// daemon cannot be reached, at most `attempts` times when given. Every
-/// action sent this way carries its job's ID, so a send that reached the
-/// daemon before the connection broke is answered the same way again.
+/// A request [`persist`] could not get answered.
+#[derive(Debug)]
+struct Unanswered {
+    error: RpcError,
+    /// A send may have reached the daemon, which then lost its answer.
+    maybe_sent: bool,
+}
+
+impl From<Unanswered> for RpcError {
+    fn from(unanswered: Unanswered) -> Self {
+        unanswered.error
+    }
+}
+
+/// Sends `action` on a general connection, again with backoff as `resend`
+/// allows. Every action sent this way carries its job's ID, so a send that
+/// reached the daemon before the connection broke is answered the same way
+/// again, and one the daemon refused as busy did nothing.
 async fn persist(
     pool: &Arc<Pool>,
     action: &ClientAction,
-    attempts: Option<usize>,
-) -> Result<ServerResult, RpcError> {
+    resend: Resend,
+) -> Result<ServerResult, Unanswered> {
     let mut wait = FIRST_RETRY;
     let mut attempt = 0;
+    let mut maybe_sent = false;
     loop {
         attempt += 1;
-        let answer = async {
-            let mut lease = pool.general().await?;
-            lease.request(action.clone()).await
-        }
-        .await;
-        match answer {
-            Err(error) if transient(&error) && attempts.is_none_or(|limit| attempt < limit) => {
-                tokio::time::sleep(wait).await;
-                wait = (wait * 2).min(LAST_RETRY);
+        let error = match pool.general().await {
+            // Nothing was sent, as when the daemon at its connection cap
+            // leaves the handshake unanswered.
+            Err(error) => error,
+            Ok(mut lease) => match lease.request(action.clone()).await {
+                Ok(result) => return Ok(result),
+                Err(error) => {
+                    maybe_sent |= matches!(
+                        error.code,
+                        RpcErrorCode::DaemonUnavailable | RpcErrorCode::DaemonTimeout
+                    );
+                    error
+                }
+            },
+        };
+        let again = match error.code {
+            RpcErrorCode::DaemonUnavailable | RpcErrorCode::DaemonTimeout => true,
+            RpcErrorCode::Busy => {
+                resend != Resend::Start || error.message.ends_with(SAME_ID_PASSES)
             }
-            answer => return answer,
+            _ => false,
+        };
+        if !again || (resend != Resend::Poll && attempt >= ATTEMPTS) {
+            return Err(Unanswered { error, maybe_sent });
         }
+        tokio::time::sleep(wait).await;
+        wait = (wait * 2).min(LAST_RETRY);
+    }
+}
+
+/// `error`, for a job that may have run, as an answer the host must not
+/// send again: a new command would start another job. A refusal that is
+/// not retryable keeps its code.
+fn settled(error: RpcError, note: &str) -> RpcError {
+    let code = if error.code.retryable() {
+        RpcErrorCode::Internal
+    } else {
+        error.code
+    };
+    RpcError::new(code, format!("{}; {note}", error.message))
+}
+
+/// The answer of a job's start that failed. A start the daemon may have run
+/// without its answer arriving is not retryable.
+fn unstarted(unanswered: Unanswered, note: &str) -> RpcError {
+    match unanswered {
+        Unanswered {
+            error,
+            maybe_sent: true,
+        } if error.code.retryable() => settled(error, note),
+        Unanswered { error, .. } => error,
     }
 }
 
@@ -144,7 +214,7 @@ async fn head(pool: &Arc<Pool>) -> Option<Mark> {
         preview: None,
         wait_ms: 0,
     };
-    match persist(pool, &wait, Some(START_ATTEMPTS)).await {
+    match persist(pool, &wait, Resend::Read).await {
         Ok(ServerResult::EventWait(wait)) => {
             Some(Mark::new(pool.binding.generation, wait.session_head))
         }
@@ -204,14 +274,10 @@ pub(super) async fn compact(
     let action = |action: fn(CompactionRequest) -> CompactionAction| {
         ClientAction::Compact(Box::new(action(request.clone())))
     };
-    let mut status = match persist(
-        &pool,
-        &action(CompactionAction::Start),
-        Some(START_ATTEMPTS),
-    )
-    .await
-    .and_then(compaction_status)
-    {
+    let started = persist(&pool, &action(CompactionAction::Start), Resend::Start)
+        .await
+        .map_err(|unanswered| unstarted(unanswered, COMPACTION_UNCONFIRMED));
+    let mut status = match started.and_then(compaction_status) {
         Ok(status) => status,
         Err(error) => return Err(job.failed(error).await),
     };
@@ -225,10 +291,10 @@ pub(super) async fn compact(
                 CompactionAction::Cancel
             }
         };
-        status = match persist(&pool, &action(next), None)
+        let polled = persist(&pool, &action(next), Resend::Poll)
             .await
-            .and_then(compaction_status)
-        {
+            .map_err(|unanswered| settled(unanswered.error, COMPACTION_UNFOLLOWED));
+        status = match polled.and_then(compaction_status) {
             Ok(status) => status,
             Err(error) => return Err(job.failed(error).await),
         };
@@ -258,6 +324,11 @@ pub(super) async fn compact(
     };
     Err(job.failed(error).await)
 }
+
+const COMPACTION_UNCONFIRMED: &str =
+    "the quip daemon may have started the compaction; check the chat before compacting it again";
+const COMPACTION_UNFOLLOWED: &str =
+    "the compaction may still be running; check the chat before compacting it again";
 
 fn compaction_status(result: ServerResult) -> Result<CompactionStatus, RpcError> {
     match result {
@@ -298,8 +369,15 @@ impl Compaction<'_> {
             session_id: pool.binding.session_id,
             node_id: self.node,
         };
-        let ServerResult::SessionNode(node) = persist(pool, &read, Some(START_ATTEMPTS)).await?
-        else {
+        let read = persist(pool, &read, Resend::Read)
+            .await
+            .map_err(|unanswered| {
+                settled(
+                    unanswered.error,
+                    "the compaction finished, but its summary could not be read",
+                )
+            });
+        let ServerResult::SessionNode(node) = read? else {
             return Err(unexpected("node"));
         };
         let NodePayload::Compaction {
@@ -365,7 +443,13 @@ pub(super) async fn bash(
     let (scope, id) = (shell.scope(), shell.id);
     let start = ClientAction::UserShell(Box::new(UserShellAction::Start(shell)));
     request.ticket.submit()?;
-    let mut shell = shell_record(persist(&pool, &start, Some(START_ATTEMPTS)).await?)?;
+    let started = persist(&pool, &start, Resend::Start).await;
+    let mut shell = shell_record(started.map_err(|unanswered| {
+        unstarted(
+            unanswered,
+            "the quip daemon may have started the shell command; check what it did before running it again",
+        )
+    })?)?;
     slot.leave();
     let updates = Updates {
         shared,
@@ -385,7 +469,21 @@ pub(super) async fn bash(
             }
         };
         let next = ClientAction::UserShell(Box::new(next));
-        shell = shell_record(persist(&pool, &next, None).await?)?;
+        let polled = persist(&pool, &next, Resend::Poll).await.map_err(|unanswered| {
+            settled(
+                unanswered.error,
+                "the shell command may still be running; check what it did before running it again",
+            )
+        });
+        shell = match polled.and_then(shell_record) {
+            Ok(shell) => shell,
+            Err(error) => {
+                // The records end without the rest of the output.
+                updates.write(&Update::lost()).await;
+                shared.output.fence().await;
+                return Err(error);
+            }
+        };
     }
     match streamed.finished(&shell) {
         Rest::Text(update) => {
@@ -580,7 +678,7 @@ async fn read_captured(
             reference,
             offset: at,
             bytes,
-        } = persist(pool, &read, Some(START_ATTEMPTS)).await?
+        } = persist(pool, &read, Resend::Read).await?
         else {
             return Err(unexpected("blob"));
         };
