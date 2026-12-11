@@ -35,6 +35,12 @@ fn system_text(request: &Value) -> &str {
     message["content"].as_str().unwrap()
 }
 
+/// `prompt` followed by the `untrusted_data` section, which the default
+/// `[security]` settings add after the sections these tests set.
+fn with_untrusted_section(prompt: &str) -> String {
+    format!("{prompt}\n\n{}", quip_agent::untrusted::section_text(true))
+}
+
 fn system_patches(nodes: &[ConversationNode]) -> Vec<&SystemPatch> {
     nodes
         .iter()
@@ -130,7 +136,7 @@ async fn system_files_shape_the_request_and_edits_apply_at_the_next_execution() 
         project_append.display(),
         agents.display()
     );
-    assert_eq!(system_text(&body), expected);
+    assert_eq!(system_text(&body), with_untrusted_section(&expected));
     let patches = system_patches(&nodes).len();
 
     // An edit applies at the next execution with one patch that changes only the override.
@@ -264,7 +270,10 @@ async fn the_system_file_survives_compaction() {
     .await;
     let padding = "older-turn-padding|".repeat(480);
     let before = finish_turn_with(&mut client, &listener, &session, &padding).await;
-    assert_eq!(system_text(&before), "user-system-file");
+    assert_eq!(
+        system_text(&before),
+        with_untrusted_section("user-system-file")
+    );
     finish_turn_with(&mut client, &listener, &session, "newest-turn-marker").await;
     compact(&mut client, &listener, &session, true)
         .await
@@ -285,7 +294,10 @@ async fn the_system_file_survives_compaction() {
         Some("user-system-file".into())
     )));
     let after = finish_turn_with(&mut client, &listener, &session, "after compaction").await;
-    assert_eq!(system_text(&after), "user-system-file");
+    assert_eq!(
+        system_text(&after),
+        with_untrusted_section("user-system-file")
+    );
     assert!(after.to_string().contains("Summary of the earlier turns."));
     // The unchanged override needs no new patch after the checkpoint.
     let nodes = history(&mut client, session.active_branch).await;
