@@ -3,6 +3,7 @@
 
 mod control;
 mod events;
+mod extensions;
 mod jobs;
 mod models;
 mod read;
@@ -98,9 +99,11 @@ pub(crate) fn lane(command: &str) -> Option<Lane> {
         | "cycle_model"
         | "set_thinking_level"
         | "cycle_thinking_level"
-        | "set_context_tokens" => Lane::Mutation,
+        | "set_context_tokens"
+        | "steer"
+        | "follow_up" => Lane::Mutation,
         "export_html" | "export_jsonl" => Lane::Job,
-        "compact" | "bash" => Lane::Background,
+        "compact" | "bash" | "prompt" => Lane::Background,
         _ => return None,
     })
 }
@@ -148,6 +151,8 @@ pub(crate) async fn run(
         }
         "compact" => return jobs::compact(shared, ticket, slot, record).await,
         "bash" => return jobs::bash(shared, request, slot, record).await,
+        "prompt" => return extensions::prompt(shared, slot, record).await,
+        "steer" | "follow_up" => extensions::queue(shared, command, record).await?,
         _ => read(shared, command, record).await?,
     };
     Ok(data.into())
