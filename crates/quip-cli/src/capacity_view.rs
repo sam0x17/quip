@@ -385,8 +385,9 @@ impl CapacityView {
         ))
     }
 
-    /// The JSON doctor adds to its `capacity` check.
-    pub(crate) fn json(&self) -> Value {
+    /// The JSON doctor adds to its `capacity` check. `live_cap` is the cap
+    /// the running daemon holds chats to now, if any.
+    pub(crate) fn json(&self, live_cap: Option<u64>) -> Value {
         let receipt = match &self.lookup {
             ReceiptLookup::Matched(receipt)
             | ReceiptLookup::Stale { receipt, .. }
@@ -443,9 +444,14 @@ impl CapacityView {
                     "reason": applied.reason,
                     "capacity_errors_24h": self.health.as_ref()
                         .map_or(0, |health| health.recent_errors(now)),
-                    "cap_tokens": self.health.as_ref()
+                    // The record is history: the cap its errors call for
+                    // lives in the daemon's memory until the engine
+                    // launches again, so only the daemon says whether it
+                    // holds.
+                    "recorded_cap_tokens": self.health.as_ref()
                         .and_then(|health| health.cap(now))
                         .map(|cap| cap.tokens),
+                    "cap_tokens": live_cap,
                     "degraded_loads_24h": self.health.as_ref()
                         .map_or(0, |health| health.unexplained_loads(now)),
                     "suspect": self.health.as_ref()

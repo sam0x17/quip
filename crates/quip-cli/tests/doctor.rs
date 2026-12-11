@@ -76,9 +76,16 @@ fn doctor_reports_invalid_settings_without_copying_them_into_the_report() {
 /// Answer the doctor's requests on the daemon socket as a daemon whose
 /// model dispatch waits for the GPU.
 fn waiting_daemon(paths: &RuntimePaths, wait: &str) -> thread::JoinHandle<()> {
+    fake_daemon(paths, wait, None)
+}
+
+/// Answer the doctor's requests on the daemon socket as a daemon whose
+/// model dispatch waits for the GPU with `wait`, and which holds chats to
+/// `cap` tokens after capacity errors.
+fn fake_daemon(paths: &RuntimePaths, wait: &str, cap: Option<u64>) -> thread::JoinHandle<()> {
     use quip_types::{
-        ClientAction, ClientRequest, CommandId, DaemonIdentity, EngineBackend, EngineStatus,
-        LifecycleStatus, ServerResponse, ServerResult,
+        CapacityHealth, CapacityStatus, ClientAction, ClientRequest, CommandId, DaemonIdentity,
+        EngineBackend, EngineStatus, LifecycleStatus, ServerResponse, ServerResult,
     };
     use std::io::{BufRead, BufReader, Write};
     std::fs::create_dir(&paths.state).unwrap();
@@ -120,6 +127,17 @@ fn waiting_daemon(paths: &RuntimePaths, wait: &str) -> thread::JoinHandle<()> {
                     gpu_wait: Some(wait.clone()),
                     probe: None,
                 }),
+                ClientAction::Capacity(_) => ServerResult::Capacity(Box::new(CapacityStatus {
+                    backend: EngineBackend::External,
+                    current: None,
+                    run: None,
+                    work: None,
+                    health: cap.map(|cap| CapacityHealth {
+                        cap_tokens: Some(cap),
+                        ..CapacityHealth::default()
+                    }),
+                    auto_probe: Default::default(),
+                })),
                 other => panic!("unexpected doctor request {other:?}"),
             };
             let response = ServerResponse {
@@ -155,6 +173,55 @@ fn doctor_reports_why_a_model_dispatch_waits_for_the_gpu() {
     assert_eq!(
         check["detail"],
         format!("A model dispatch waits for the GPU: {wait}")
+    );
+    daemon.join().unwrap();
+}
+
+/// The cap repeated capacity errors set lives in the daemon's memory, so
+/// doctor reports the one the running daemon holds, not one the health
+/// record's errors would call for.
+#[test]
+fn doctor_reports_the_cap_the_running_daemon_holds() {
+    use quip_runtime::capacity::{AppliedCapacity, CapacityTarget, write_applied};
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    let directory = root.path().canonicalize().unwrap();
+    let paths = RuntimePaths::new(directory.join("state"), directory.join("config")).unwrap();
+    let settings = Settings {
+        execution: ExecutionSettings::ExternalQwen(ExternalQwenSettings {
+            endpoint: "http://127.0.0.1:9/v1/chat/completions".into(),
+            context_tokens: 200_000,
+            ..ExternalQwenSettings::default()
+        }),
+        ..Settings::default()
+    };
+    SettingsStore::open(&paths.config)
+        .unwrap()
+        .initialize(settings.clone())
+        .unwrap();
+    let daemon = fake_daemon(&paths, "Waiting.", Some(135_000));
+    let target = CapacityTarget::for_settings(&settings).unwrap();
+    let lookup = target.lookup(&paths.state);
+    let capacity = target.resolve_lookup(lookup.clone());
+    write_applied(
+        &paths.state,
+        &AppliedCapacity::new(&target.profile, &lookup, &capacity, 1, 1_796_774_400_000),
+    )
+    .unwrap();
+    let output = doctor(&paths);
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let check = capacity_check(&report);
+    assert_eq!(check["data"]["health"]["cap_tokens"], 135_000, "{check}");
+    assert!(
+        check["data"]["health"]["recorded_cap_tokens"].is_null(),
+        "{check}"
+    );
+    assert_eq!(check["status"], "notice");
+    assert!(
+        check["detail"].as_str().unwrap().contains(
+            "The running daemon holds chats to 135,000 tokens after capacity errors until the \
+             engine launches again."
+        ),
+        "{check}"
     );
     daemon.join().unwrap();
 }

@@ -15,7 +15,8 @@ use quip_runtime::{
     },
 };
 use quip_types::{
-    ClientAction, DaemonIdentity, ErrorCode, LifecycleStatus, MemoryMode, ServerResult,
+    CapacityCommand, ClientAction, DaemonIdentity, ErrorCode, LifecycleStatus, MemoryMode,
+    ServerResult,
 };
 use serde::Serialize;
 use std::{
@@ -142,10 +143,11 @@ pub(crate) async fn run(
         inspect_daemon(paths),
         inspect_service(paths, executable.clone())
     );
-    let live_context = daemon
+    let live = daemon
         .as_ref()
         .ok()
-        .and_then(|daemon| daemon.as_ref()?.context_tokens);
+        .and_then(Option::as_ref)
+        .map_or_else(LiveCapacity::default, |daemon| daemon.capacity);
     let gpu_wait = daemon
         .as_ref()
         .ok()
@@ -181,7 +183,7 @@ pub(crate) async fn run(
         &executable,
         identity.as_ref(),
         credential_mode,
-        live_context,
+        live,
     );
 
     report.write(json, io::stdout().lock())?;
@@ -281,13 +283,23 @@ fn check_tools(report: &mut Report, executable: &Path) {
     }
 }
 
-/// The running daemon's lifecycle status, when it executes turns the
-/// daemon-wide context ceiling it applied at startup, and why a model
-/// dispatch waits for the GPU while one does.
+/// The running daemon's lifecycle status, its capacity as it applies it
+/// now, and why a model dispatch waits for the GPU while one does.
 struct LiveDaemon {
     status: LifecycleStatus,
-    context_tokens: Option<u64>,
+    capacity: LiveCapacity,
     gpu_wait: Option<String>,
+}
+
+/// What the running daemon applies now, which can differ from what the
+/// saved settings and records resolve to. Without a daemon both are empty.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct LiveCapacity {
+    /// When it executes turns, the context ceiling its generation applies.
+    context_tokens: Option<u64>,
+    /// The lower ceiling repeated capacity errors hold chats to, which
+    /// lives in the daemon's memory until the engine launches again.
+    cap_tokens: Option<u64>,
 }
 
 async fn inspect_daemon(paths: &RuntimePaths) -> Result<Option<LiveDaemon>, &'static str> {
@@ -314,11 +326,24 @@ async fn inspect_daemon(paths: &RuntimePaths) -> Result<Option<LiveDaemon>, &'st
             }
             _ => None,
         };
+        // A daemon from before capacity requests holds no cap.
+        let cap_tokens = match client
+            .request(ClientAction::Capacity(Box::new(CapacityCommand::Status)))
+            .await
+        {
+            Ok(ServerResult::Capacity(status)) => {
+                status.health.and_then(|health| health.cap_tokens)
+            }
+            _ => None,
+        };
         Ok(Some((
             client,
             LiveDaemon {
                 status,
-                context_tokens,
+                capacity: LiveCapacity {
+                    context_tokens,
+                    cap_tokens,
+                },
                 gpu_wait: None,
             },
         )))
@@ -505,7 +530,7 @@ fn check_settings(
     executable: &Path,
     identity: Option<&DaemonIdentity>,
     credential_mode: CredentialMode,
-    live_context: Option<u64>,
+    live: LiveCapacity,
 ) {
     let store = match SettingsStore::open(&paths.config) {
         Ok(store) => store,
@@ -555,7 +580,7 @@ fn check_settings(
             credential_mode,
         );
         check_engine(report, &snapshot.settings, paths);
-        check_capacity(report, &snapshot.settings, paths, live_context, runs_saved);
+        check_capacity(report, &snapshot.settings, paths, live, runs_saved);
         check_previous_defaults(report, &snapshot.settings);
         check_lightpanda(report, &snapshot.settings);
     }
@@ -636,7 +661,7 @@ fn check_capacity(
     report: &mut Report,
     settings: &Settings,
     paths: &RuntimePaths,
-    live_context: Option<u64>,
+    live: LiveCapacity,
     runs_saved: bool,
 ) {
     let Some(view) = CapacityView::read(settings, &paths.state, &paths.config) else {
@@ -647,7 +672,11 @@ fn check_capacity(
         _ if runs_saved => Applies::EngineStart,
         _ => Applies::SavedSettings,
     };
-    let (status, mut detail) = capacity_detail(&view, applies, live_context);
+    let (mut status, mut detail) = capacity_detail(&view, applies, live.context_tokens);
+    if let Some(cap) = live.cap_tokens {
+        status = Status::Notice;
+        detail.push_str(&live_cap_text(cap));
+    }
     let memory_bytes = quip_runtime::capacity::host::HostFacts::detect()
         .mac()
         .and_then(|mac| mac.memory_bytes);
@@ -665,8 +694,17 @@ fn check_capacity(
         name: "capacity",
         status,
         detail,
-        data: Some(view.json()),
+        data: Some(view.json(live.cap_tokens)),
     });
+}
+
+/// The cap the running daemon holds chats to after capacity errors.
+fn live_cap_text(cap: u64) -> String {
+    format!(
+        " The running daemon holds chats to {} tokens after capacity errors until the engine \
+         launches again.",
+        grouped(cap)
+    )
 }
 
 /// When the ceiling that the saved settings and receipts resolve to now
@@ -1391,7 +1429,7 @@ mod tests {
                 ),
             "{detail}"
         );
-        let json = view.json();
+        let json = view.json(None);
         let text = json.to_string();
         assert!(!text.contains("0b3c56a1"), "{text}");
         assert_eq!(json["receipt"]["state"], "stale");
@@ -1411,7 +1449,16 @@ mod tests {
         assert_eq!(json["health"]["context_tokens"], 262_144);
         assert_eq!(json["health"]["receipt_applied"], false);
         assert_eq!(json["health"]["capacity_errors_24h"], 2);
-        assert_eq!(json["health"]["cap_tokens"], 135_000);
+        // The record's errors call for a cap, but only a running daemon
+        // holds one, and none answered.
+        assert_eq!(json["health"]["recorded_cap_tokens"], 135_000);
+        assert!(json["health"]["cap_tokens"].is_null(), "{json}");
+        assert_eq!(view.json(Some(135_000))["health"]["cap_tokens"], 135_000);
+        assert_eq!(
+            live_cap_text(135_000),
+            " The running daemon holds chats to 135,000 tokens after capacity errors until the \
+             engine launches again."
+        );
         assert_eq!(json["health"]["suspect"], true);
         assert_eq!(json["auto_probe"], "off");
         assert_eq!(json["context_tokens"], 262_144);
