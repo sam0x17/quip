@@ -264,6 +264,24 @@ fn assistant_messages_name_the_models_provider_and_their_stop_reason() {
                    "timestamp": 6})
         );
     }
+    // A chat imported from Claude Code starts the result's text with the
+    // marker.
+    let imported = Message {
+        role: Role::Tool,
+        content: vec![
+            ContentBlock::text("Tool reported an error:\nNo such file\n"),
+            ContentBlock::text("more"),
+        ],
+        tool_call_id: Some("call-1".into()),
+        model: None,
+        usage: None,
+    };
+    let shaped = shaper.message(&imported, 6);
+    assert_eq!(shaped["isError"], true);
+    assert_eq!(
+        shaped["content"],
+        json!([{"type": "text", "text": "No such file\n"}, {"type": "text", "text": "more"}])
+    );
     let success = Message {
         role: Role::Tool,
         content: vec![ContentBlock::text("fine")],

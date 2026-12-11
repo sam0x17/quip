@@ -21,9 +21,10 @@ use std::collections::HashMap;
 /// OpenAI-compatible chat completions API.
 pub(crate) const PI_API: &str = "openai-completions";
 
-/// The text Quip puts before an erring tool's result, with or without the
-/// line break the journal's form has.
-const TOOL_ERROR_MARKERS: [&str; 2] = ["Tool reported an error:\n", "Tool reported an error:"];
+/// The text that starts an erring tool's result: a block of its own in the
+/// journal's form, with or without a line break, or the start of the
+/// result's text in an imported chat.
+const TOOL_ERROR_MARKER: &str = "Tool reported an error:";
 
 /// Pi's `Model` object for a model the daemon routes. Quip records no
 /// prices, so costs are zero, and no endpoint, so there is no `baseUrl`.
@@ -333,20 +334,31 @@ impl<'a> Shaper<'a> {
                 .into()
             }
             Role::Tool => {
-                let (content, error) = match message.content.split_first() {
-                    Some((ContentBlock::Text { text }, rest))
-                        if TOOL_ERROR_MARKERS.contains(&text.as_str()) =>
-                    {
-                        (rest, true)
+                // Pi's flag replaces the marker; what follows it, after one
+                // line break, stays as the first block.
+                let (first, rest, error) = match message.content.split_first() {
+                    Some((ContentBlock::Text { text }, rest)) => {
+                        match text.strip_prefix(TOOL_ERROR_MARKER) {
+                            Some(after) => {
+                                let after = after.strip_prefix('\n').unwrap_or(after);
+                                (Some(after).filter(|after| !after.is_empty()), rest, true)
+                            }
+                            None => (None, &message.content[..], false),
+                        }
                     }
-                    _ => (&message.content[..], false),
+                    _ => (None, &message.content[..], false),
                 };
+                let mut content: Vec<Value> = first
+                    .map(|text| json!({"type": "text", "text": text}))
+                    .into_iter()
+                    .collect();
+                content.extend(rest.iter().map(|block| self.block(block)));
                 let call = message.tool_call_id.as_deref().unwrap_or_default();
                 json!({
                     "role": "toolResult",
                     "toolCallId": call,
                     "toolName": self.tools.get(call).map_or("", String::as_str),
-                    "content": self.blocks(content),
+                    "content": content,
                     "isError": error,
                     "timestamp": timestamp,
                 })
