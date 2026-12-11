@@ -2566,6 +2566,8 @@ mod tests {
                 "[✔]  Skill discovery",
                 "[✔]  Codex skills",
                 "[✔]  Claude skills",
+                "[✔]  User skills",
+                "[✔]  Project skills",
                 "Additional skill directories: 0",
                 "Context policy: automatic compaction",
                 "Default thinking: backend default",
