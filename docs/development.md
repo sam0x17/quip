@@ -1515,7 +1515,8 @@ a terminal chat starts a background check at most once an hour. If a new
 commit is available, Quip builds that revision with Cargo and the locked
 dependencies. It waits for active work to finish, starts the new daemon, then
 switches the installed command. Open a new terminal chat to use the new CLI.
-An open chat can reconnect to the daemon. To check immediately, run
+An open chat waits for the new daemon and reconnects, as [updates, restarts
+and queued turns](#updates-restarts-and-queued-turns) describes. To check immediately, run
 `quip update --wait`. To disable checks on launch, clear **Automatic Quip
 updates** in `/settings` or set `auto_update = false` in `~/.quip/settings.toml`.
 Cargo installs pinned to a tag, commit, or another branch keep their selected
@@ -1549,6 +1550,102 @@ terminal, so a redirected status stays JSON. The update's exit status stays
 0 whatever the probe does. While `quip engine stop` keeps the engine stopped,
 it offers no probe and says why. Automatic updates print nothing; the
 terminal chat names the ceiling instead.
+
+### Updates, restarts and queued turns
+
+The user service stops the daemon and starts another for `quip update`, an
+automatic update, `quip restart`, a settings activation and a rollback.
+Between the two no daemon listens: in December 2026 an automatic update left
+the socket missing for 17 s while the new daemon launched its engine, and an
+open chat printed `No such file or directory (os error 2)`. The service
+writes each step to its records under `<config>/service/` first:
+`owner.json`'s `pending` step, `update.json` while an update runs, and
+`setup.json` or `chat-import.json` during an activation. Clients read them
+with `quip_runtime::daemon_state`, which takes no lock and never writes, to
+tell an update, a restart and a start from a daemon that nobody will start.
+The service's tests pin the fields read
+(`clients_read_each_step_of_an_update_from_the_service_records`).
+
+| Records say | Shown as | Waits for |
+| --- | --- | --- |
+| `update.json` exists | `Updating Quip to 1e0240e8`, from the candidate's `source-update-<sha256>.rev`, or `Updating Quip` | 150 s |
+| a `pending` step, or an activation record | `Restarting the daemon` | 150 s |
+| installed and enabled | `Starting the daemon` | 90 s |
+| installed but stopped | `Reconnecting to the daemon` | 5 s |
+| no `owner.json` | `Reconnecting to the daemon` | no wait |
+
+An update or restart gives the old daemon 30 s to stop and the new one 30 s
+to answer, and a failure takes as long again to bring the old build back,
+hence 150 s. A start can take as long as an engine launch. A stopped service
+gets the moment a restart spends between its stop and its start. A daemon
+that refuses a turn with `daemon admission is closed for shutdown` counts as
+restarting while it drains.
+
+What a terminal chat shows:
+
+- The progress row above the editor names the state with how long it has
+  lasted, as `Updating Quip to 1e0240e8… (12s)`. A prompt submitted
+  meanwhile adds ` · your prompt is sent when it is back`. The chat
+  connects again after 100 ms, doubling to 1 s, and sends a prompt again
+  with the same command ID, so the next daemon runs it once whether or not
+  the old one recorded it. The row goes when a daemon answers.
+- Past the wait in the table the row turns red, `The Quip daemon is
+  unavailable (2m 31s · reconnecting)`, and the status line adds what to do:
+  run `quip doctor`, run `quip start`, or start a foreground daemon. The chat
+  keeps trying, and clears both when a daemon answers.
+- The footer adds ` • installing update 1e0240e8` while an update runs and
+  ` • update 1e0240e8 queued` while a queued update waits for idle work.
+- A terminal opened while no daemon answers prints the state on stderr, as
+  `quip: Restarting the daemon…`, and opens once one does.
+- A chat whose daemon came back newer than the terminal, so it refuses the
+  terminal's protocol, says that Quip was updated while the chat was open
+  and that this terminal cannot talk to the new daemon, and to quit with
+  Ctrl+C and run `quip resume <id>` to continue with the updated build, or
+  `quip` for an ephemeral chat. Other clients' version errors add that the
+  daemon is newer and to start `quip` again.
+
+While a turn waits before its model request, the daemon names the wait in
+the turn's preview once it has lasted 250 ms: `TurnPreview.wait` is
+`{"kind": "engine"}`, `{"kind": "queued", "ahead": 2}` or `{"kind":
+"model"}`. It is an optional field, so the daemon protocol stays at 9, and
+any phase but `waiting_for_model` clears it. `ahead` counts the turns that
+began waiting for the same inference slots earlier and still wait; tokio's
+semaphore serves them first. The progress row says `Queued… (3s · escape to
+interrupt)`, `Queued (2 ahead)…`, `Waiting for the engine…`, `Waiting for the
+GPU…` while the engine's `gpu_wait` is set, or `Loading the model…`. A
+scheduled model retry keeps its `Retrying (1/3) in 5s...` row.
+
+Print mode writes the same states as single stderr lines when stderr is a
+terminal, and with `--verbose` when it is not: `quip: Updating Quip to
+1e0240e8…`, `quip: Reconnected to the daemon.`, `quip: Queued (2 ahead)…`,
+`quip: Loading the model…` or `quip: Retrying (1/3) in 5s: <error>`, each
+once. It waits as the terminal does, silently without either. A persistent
+chat's turn is sent again with its command ID, and a turn already accepted
+is followed from its cursor on the next daemon. An ephemeral chat goes with
+its daemon, so print mode on one reports the lost connection. Interrupting
+before the turn was confirmed prints the run and command to inspect once the
+daemon is back. `--json` writes the daemon's states as records before the
+session's: `{"version":1,"type":"status","state":"daemon_updating",
+"revision":"1e0240e8"}`, `daemon_restarting`, `daemon_starting`,
+`daemon_reconnecting` and `daemon_reconnected`. A turn's waits are in its
+`preview` records. With no daemon and an installed service, print mode exits
+8 and adds the service's advice to the error, as `the Quip daemon is stopped;
+run quip start`; without a service it keeps the `quip daemon run` hint and
+its exit status.
+
+`quip_runtime::rpc` writes `connection_state {state: "lost"}` with `daemon`
+set to `updating` (with `revision` when known), `restarting`, `starting` or
+`stopped`, and writes it again each time that changes. It writes `run_wait
+{runId, wait}` when the live run's wait changes, and `wait: null` when it
+ends before the reply streams; `agent_end` ends a wait without one. Both are
+additions within `quip-rpc` version 1.
+
+Errors that remain name what failed and where: `could not connect to the
+Quip daemon at <socket>: <error>`, `lost the connection to the Quip daemon at
+<socket>: <error>`, `timed out connecting to the Quip daemon at <socket>`,
+and, for a daemon that closed the connection without a reply, its socket and
+a `quip restart` hint for a daemon left behind by an update. They keep their
+I/O kinds, so callers that match a missing daemon still do.
 
 ### Move a state or config directory
 
@@ -6147,7 +6244,10 @@ head, however far other chats move the journal, so every cursor the process
 reports, in `rpc_ready`, `get_state`, `ping`, `subscribe` and resync records,
 can rewind it. `get_events` pages the chat's
 journal events in their native form, at most 256 at a time, with the chat's
-head. A lost daemon connection writes `connection_state {state: "lost"}`; the
+head. A lost daemon connection writes `connection_state {state: "lost"}`,
+with `daemon` naming what the user service is doing when its records say
+(see [updates, restarts and queued turns](#updates-restarts-and-queued-turns)),
+again each time that changes; the
 stream connects again after 100 ms, doubling to 2 s, writes
 `connection_state {state: "restored", daemonPid}`, and `resync {reason:
 "reconnected"}` when a reply was streaming, and continues from its cursor. An
