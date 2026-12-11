@@ -33,6 +33,16 @@ pub enum Scenario {
     /// unexpected-status error, which carries the body and the request URL,
     /// here with fake credentials in both ([`FAKE_SECRETS`]).
     UpstreamUnauthorized,
+    /// The upstream refuses the request for the plan's usage limit: the
+    /// turn fails with `usageLimitExceeded` and a message naming the reset.
+    UsageLimit,
+    /// The upstream answers 429 with a "try again in" hint: the turn fails
+    /// with `rateLimitExceeded`, as with Codex's retries off.
+    RateLimited,
+    /// The first request's stream drops and Codex, as with a built-in
+    /// provider's retries, reports that it is reconnecting
+    /// (`willRetry: true`); the turn stays open until interrupted.
+    StreamRetry,
     /// `thread/start` fails to load the configuration, quoting the
     /// offending line of `config.toml`, a fake token's.
     ConfigError,
@@ -94,6 +104,9 @@ impl Scenario {
             "follow_up_retry" => Self::FollowUpRetry,
             "upstream_unauthorized" => Self::UpstreamUnauthorized,
             "config_error" => Self::ConfigError,
+            "usage_limit" => Self::UsageLimit,
+            "rate_limited" => Self::RateLimited,
+            "stream_retry" => Self::StreamRetry,
             "thread_start_drift" => Self::ThreadStartDrift,
             "mcp_startup_status" => Self::McpStartupStatus,
             "mcp_startup_late" => Self::McpStartupLate,
@@ -249,6 +262,10 @@ pub fn unauthorized_message() -> String {
          \"key\":\"{key}\",\"session\":\"{jwt}\"}}}}, url: http://gw.invalid/v1/responses?api-key={query}"
     )
 }
+
+/// The usage-limit message [`Scenario::UsageLimit`] fails the turn with.
+pub const USAGE_LIMIT_MESSAGE: &str =
+    "You've hit your usage limit. Upgrade to Pro or try again at 3:05 PM.";
 
 /// Codex's configuration error (`app-server/src/request_processors/config_errors.rs`)
 /// for a TOML parse error, which quotes the offending line.

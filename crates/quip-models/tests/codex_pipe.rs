@@ -15,8 +15,8 @@ use quip_models::{
     AssistantPart, BlockKind, ErrorKind, FinishReason, ModelError, ModelEvent, ModelProvider,
     RequestMessage, ToolCall,
     wire::codex_pipe::{
-        CHUNK_BYTES, CodexPipeSettings, ECHO_WAIT, INJECT_ENVELOPE_BYTES, ITEM_TOO_LARGE, PURITY,
-        PureCatalog, SETTLE, foreign_name,
+        CHUNK_BYTES, CodexPipeSettings, ECHO_WAIT, INJECT_ENVELOPE_BYTES, ITEM_TOO_LARGE, LOGIN,
+        LOGIN_MESSAGE, PURITY, PureCatalog, SETTLE, foreign_name,
     },
 };
 use quip_types::{SealFamily, SealKind};
@@ -409,8 +409,10 @@ async fn a_turn_error_reaches_quip_without_credentials() {
     let mut stream = provider.stream(hello()).await.unwrap();
     let (_, error) = drain(&mut stream).await;
     let error = error.expect("the turn failed");
-    assert_eq!(error.provider_code.as_deref(), Some("unauthorized"));
-    assert!(error.message.contains("401"), "{}", error.message);
+    // Codex tried its own refresh already: the user's login needs them.
+    assert_eq!(error.kind, ErrorKind::Authentication);
+    assert_eq!(error.provider_code.as_deref(), Some(LOGIN));
+    assert_eq!(error.message, LOGIN_MESSAGE);
     assert_no_fake_secrets(&error);
     let record = fake.released(1).await;
     no_violations(&record);

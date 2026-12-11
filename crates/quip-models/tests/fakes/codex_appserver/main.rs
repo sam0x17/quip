@@ -1112,11 +1112,21 @@ fn sample(state: &mut State, thread_id: &str) {
         json!({"thread": thread_id, "turn": turn_id, "model": model, "tools": tools,
                "input": input}),
     );
-    if state.scenario == Scenario::UpstreamUnauthorized {
+    let failure = match state.scenario {
+        Scenario::UpstreamUnauthorized => Some(json!({
+            "message": scenario::unauthorized_message(),
+            "codexErrorInfo": "unauthorized", "additionalDetails": null})),
+        Scenario::UsageLimit => Some(json!({
+            "message": scenario::USAGE_LIMIT_MESSAGE,
+            "codexErrorInfo": "usageLimitExceeded", "additionalDetails": null})),
+        Scenario::RateLimited => Some(json!({
+            "message": "Rate limit reached for requests. Please try again in 7s.",
+            "codexErrorInfo": "rateLimitExceeded", "additionalDetails": null})),
+        _ => None,
+    };
+    if let Some(error) = failure {
         // The request failed upstream: Codex reports the final error, then
         // fails the turn with it.
-        let error = json!({"message": scenario::unauthorized_message(),
-                           "codexErrorInfo": "unauthorized", "additionalDetails": null});
         state.notify_thread(
             thread_id,
             "error",
@@ -1134,6 +1144,18 @@ fn sample(state: &mut State, thread_id: &str) {
             );
         }
         state.unload_if_idle(thread_id);
+        return;
+    }
+    if state.scenario == Scenario::StreamRetry {
+        // Codex will retry after its backoff; until then the turn is open.
+        let error = json!({"message": "Reconnecting... 1/5",
+                           "codexErrorInfo": {"responseStreamDisconnected": {"httpStatusCode": null}},
+                           "additionalDetails": null});
+        state.notify_thread(
+            thread_id,
+            "error",
+            json!({"turnId": turn_id, "willRetry": true, "error": error}),
+        );
         return;
     }
     if state.scenario == Scenario::FollowUpRetry && number > 0 {

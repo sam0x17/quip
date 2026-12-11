@@ -62,6 +62,7 @@
 //! thread is released.
 
 use super::{
+    errors,
     pipe::{Busy, StepGuard},
     project,
     provider::CodexPipeProvider,
@@ -70,12 +71,11 @@ use super::{
 use crate::{
     AssistantResponse, ErrorKind, ModelError, ModelEvent, PartialResponse, Result, StreamLimits,
     TransientCause,
-    external::http::{MAX_ERROR_MESSAGE_CHARS, bound_chars, provider_code},
     wire::{ids::wire_tool_name, responses::sse::EventMapper},
 };
 use quip_codex_pipe::{
     CloseReason, RequestId, ThreadEvent, ThreadId, ThreadNotification, TokenUsage,
-    ToolCall as HandleCall, TurnError, TurnId, TurnStatus, daemon_text,
+    ToolCall as HandleCall, TurnError, TurnId, TurnStatus,
     tools::{NAMESPACE, decode_name},
 };
 use serde_json::{Map, Value, json};
@@ -417,6 +417,7 @@ pub struct CodexPipeStream {
     held: Vec<HeldCall>,
     echoes: usize,
     sampled_again: bool,
+    codex_retried: bool,
     expected: Vec<EchoKey>,
     unexpected: usize,
     turn_status: Option<TurnStatus>,
@@ -474,6 +475,7 @@ impl CodexPipeStream {
             held: Vec::new(),
             echoes,
             sampled_again: false,
+            codex_retried: false,
             expected: expected.iter().map(echo_key).collect(),
             unexpected: 0,
             turn_status: None,
@@ -532,6 +534,12 @@ impl CodexPipeStream {
     /// was seen.
     pub fn sampled_again(&self) -> bool {
         self.sampled_again
+    }
+
+    /// Whether the step failed at an error Codex said it would retry (CP
+    /// §11.2): the turn was interrupted instead.
+    pub fn codex_retried(&self) -> bool {
+        self.codex_retried
     }
 
     /// How many pre-flight echoes arrived (CP §12.1).
@@ -863,9 +871,18 @@ impl CodexPipeStream {
                 turn_id,
                 error,
                 will_retry,
-            } if turn_id == self.turn_id && !will_retry => {
+            } if turn_id == self.turn_id => {
+                // At Codex's first visible retry the step fails as
+                // transient, which interrupts the turn, and Quip's
+                // model-retry starts a fresh thread (CP §11.2, §25 D3).
                 let started = self.mapper.has_output();
-                self.fail(turn_error(&error, started));
+                let failure = if will_retry {
+                    self.codex_retried = true;
+                    errors::retried_error(&error, started)
+                } else {
+                    turn_error(&error, started)
+                };
+                self.fail(failure);
                 return;
             }
             ThreadNotification::McpServerStartup { .. } => {
@@ -884,9 +901,8 @@ impl CodexPipeStream {
                 ));
                 return;
             }
-            // Another turn's events, the echoes, retried errors (C2 decides
-            // what to do about them), usage fallbacks, reroutes and settled
-            // requests carry nothing for this step.
+            // Another turn's events, the echoes, usage fallbacks, reroutes
+            // and settled requests carry nothing for this step.
             _ => return,
         };
         for event in events {
@@ -1055,38 +1071,18 @@ pub(crate) fn connection_lost(reason: CloseReason, started: bool) -> ModelError 
     }
 }
 
-/// A turn's error. Milestone C2 maps `codexErrorInfo` onto EP's classes
-/// (CP §11.1); until then the class is only reported as the code. The
-/// message, which can carry the upstream body and the request URL, is
-/// scrubbed of credential shapes before it is cut, as on the direct path
-/// (EP §10.3).
+/// A turn's error as EP's class (CP §11.1, [`errors::turn_error`]).
 fn turn_error(error: &TurnError, started: bool) -> ModelError {
-    let message = bound_chars(&daemon_text(&error.message), MAX_ERROR_MESSAGE_CHARS);
-    let message = if message.is_empty() {
-        "Codex reported an error for the turn".to_owned()
-    } else {
-        format!("Codex reported an error for the turn: {message}")
-    };
-    ModelError {
-        provider_code: error
-            .info
-            .as_ref()
-            .and_then(|info| provider_code(&info.kind)),
-        ..ModelError::new(
-            if started {
-                ErrorKind::UncertainResponse
-            } else {
-                ErrorKind::Backend
-            },
-            message,
-        )
-    }
+    errors::turn_error(error, started)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{AssistantPart, BlockKind, FinishReason, external::http::EndpointKey};
+    use crate::{
+        AssistantPart, BlockKind, FinishReason,
+        external::http::{EndpointKey, MAX_ERROR_MESSAGE_CHARS},
+    };
     use std::path::Path;
 
     fn mapper() -> EventMapper {
@@ -1379,6 +1375,7 @@ mod tests {
 
     #[test]
     fn turn_errors_keep_the_class_as_the_code_and_cut_the_message() {
+        // A usage limit's message is shown as is, but still cut.
         let error = turn_error(
             &TurnError {
                 message: format!("limit\nreached {}", "x".repeat(900)),
@@ -1389,7 +1386,7 @@ mod tests {
             },
             false,
         );
-        assert_eq!(error.kind, ErrorKind::Backend);
+        assert_eq!(error.kind, ErrorKind::QuotaExhausted);
         assert_eq!(error.provider_code.as_deref(), Some("usageLimitExceeded"));
         assert!(!error.message.contains('\n'));
         assert!(
