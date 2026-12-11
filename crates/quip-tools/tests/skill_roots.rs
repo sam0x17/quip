@@ -932,6 +932,75 @@ fn a_trusted_folders_project_skills_take_at_most_a_quarter_of_the_index() {
 }
 
 #[test]
+fn other_skills_filling_the_index_never_crowd_out_the_built_in_skills() {
+    let roots = Roots::new();
+    let builtin = roots.base.join("builtin");
+    roots.skill(roots.home.join(".codex/skills/review/SKILL.md"), "review");
+    // Larger than a project skill's entry, so the room a project skill
+    // leaves short of the limit cannot hold it.
+    write(
+        &builtin.join("shipped/SKILL.md"),
+        &format!(
+            "---\nname: shipped\ndescription: {}\n---\n",
+            "b".repeat(1000)
+        ),
+    );
+    let project = roots.cwd.join(".agents/skills");
+    let description = "d".repeat(500);
+    for index in 0..200 {
+        write(
+            &project.join(format!("s{index:03}/SKILL.md")),
+            &format!("---\nname: p{index:03}\ndescription: {description}\n---\n"),
+        );
+    }
+    let index_bytes = |catalog: &SkillCatalog| serde_json::to_vec(&catalog.skills).unwrap().len();
+    let paths = roots.paths().with_builtin(&builtin);
+
+    // An unreviewed folder's project skills, about twice what the index
+    // holds, take what is left of it after the global skills, short of the
+    // built-in skill's entry, which still loads.
+    let untrusted = discover(&paths, &SkillSettings::default(), &turn_limits()).unwrap();
+    let listed_untrusted = listed(&untrusted);
+    assert_eq!(listed_untrusted[0], ("review", "codex"));
+    assert_eq!(listed_untrusted.last(), Some(&("shipped", "builtin")));
+    let loaded = listed_untrusted.len() - 2;
+    assert!(
+        (50..200).contains(&loaded),
+        "{loaded} project skills loaded"
+    );
+    assert!(index_bytes(&untrusted) <= 64 * 1024);
+    assert_eq!(
+        warnings(&untrusted),
+        [(
+            project.join(format!("s{loaded:03}/SKILL.md")),
+            "skill metadata index byte limit reached"
+        )]
+    );
+
+    // Extra paths searched first that fill the index do not either.
+    let settings = SkillSettings {
+        additional_dirs: vec![project.clone()],
+        project: false,
+        ..SkillSettings::default()
+    };
+    let extra = discover(&paths, &settings, &turn_limits()).unwrap();
+    let listed_extra = listed(&extra);
+    assert_eq!(listed_extra.last(), Some(&("shipped", "builtin")));
+    assert!(!listed_extra.contains(&("review", "codex")));
+    assert!(index_bytes(&extra) <= 64 * 1024);
+
+    // Nor do they take the built-in skills' place in the skill count.
+    let limits = DiscoveryLimits {
+        max_skills: 10,
+        ..turn_limits()
+    };
+    let counted = discover(&paths, &settings, &limits).unwrap();
+    let listed_counted = listed(&counted);
+    assert_eq!(listed_counted.len(), 10);
+    assert_eq!(listed_counted.last(), Some(&("shipped", "builtin")));
+}
+
+#[test]
 fn a_root_after_a_trusted_folders_project_roots_loads_what_they_left_out() {
     let roots = Roots::new();
     let project = roots.cwd.join(".agents/skills");

@@ -6520,11 +6520,15 @@ the project roots left out in a file or directory those roots also reach. A
 trusted folder's project skills, which come first, may also take at most a
 quarter of the 64 KiB the model's skill index may take, so the other roots
 keep three quarters of it, and past that they report the project limit. For
-any other folder the index is not divided and fills in search order. A skill
+any other folder the index is not divided and fills in search order. The
+built-in skills' entries always keep their place: the room they take in the
+index, and their share of the skill count, is set aside before any other root
+is searched, so the other skills reach those limits first, in search order,
+and a repository's skills, or any others, cannot leave them out. A skill
 that does not fit in what is left of it is reported with `skill metadata
 index byte limit reached`, and outside the project roots discovery stops
-there. A file that is not a skill, a disabled skill or a duplicate name
-never counts toward a skill limit.
+there, except for the built-in skills. A file that is not a skill, a disabled
+skill or a duplicate name never counts toward a skill limit.
 Discovery runs when each turn starts, so a new project skill reaches the model
 at the chat's next turn, and the slash menu when the chat opens or after
 `/reload`.

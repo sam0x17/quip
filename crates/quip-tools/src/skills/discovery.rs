@@ -71,20 +71,7 @@ pub fn discover_with_cancellation(
             "too many configured skill paths or disabled names",
         ));
     }
-    let mut walker = Walker {
-        catalog,
-        settings,
-        limits,
-        directories: BTreeMap::new(),
-        files: BTreeSet::new(),
-        names: BTreeMap::new(),
-        entries: 0,
-        path_bytes: 0,
-        index_bytes: 2, // JSON array brackets, even for an empty catalog.
-        exhausted: false,
-        project: None,
-        cancellation,
-    };
+    let mut walker = Walker::new(catalog, settings, limits, cancellation);
     let mut roots = Vec::new();
     for path in &settings.additional_dirs {
         super::check_cancelled(cancellation)?;
@@ -145,6 +132,13 @@ pub fn discover_with_cancellation(
     if roots.len() + usize::from(builtin.is_some()) > limits.max_roots {
         return Err(SkillError::Configuration("too many total skill roots"));
     }
+    // The skills shipped with Quip are searched last but always keep their
+    // entries in the model's skill index: the room they take is set aside
+    // before any other root is walked, so the other skills reach the index
+    // and skill count limits first, in search order.
+    if let Some(root) = &builtin {
+        walker.reserved = reservation(root, &walker.catalog, settings, limits, cancellation)?;
+    }
     // Project roots are bounded by their own share of the walker limits and
     // by the ancestors searched, not by `max_roots`.
     let projects = match &paths.cwd {
@@ -165,12 +159,13 @@ pub fn discover_with_cancellation(
         walker.visit_projects(&projects, false)?;
     }
     // The skills shipped with Quip come after every other root, so a skill of
-    // any other source with the same name replaces one.
+    // any other source with the same name replaces one. The room set aside
+    // for them is theirs even when a limit stopped the other roots.
     if let Some(root) = &builtin {
         super::check_cancelled(cancellation)?;
-        if !walker.exhausted {
-            walker.visit_root(root);
-        }
+        walker.reserved = Reserved::default();
+        walker.exhausted = false;
+        walker.visit_root(root);
     }
     super::check_cancelled(cancellation)?;
     Ok(walker.catalog)
@@ -299,6 +294,48 @@ fn project_roots(
     Ok(kept)
 }
 
+/// The room in the model's skill index, and the skill count, set aside for
+/// the built-in skills while the other roots are walked.
+#[derive(Clone, Copy, Debug, Default)]
+struct Reserved {
+    skills: usize,
+    index_bytes: usize,
+}
+
+/// What the built-in skills under `root` take of the skill count and the
+/// model's skill index when they load: each entry and the comma before it.
+/// A skill that would not fit in the index by itself, or that the settings
+/// disable, is not counted.
+fn reservation(
+    root: &Root,
+    catalog: &SkillCatalog,
+    settings: &SkillSettings,
+    limits: &DiscoveryLimits,
+    cancellation: &AtomicBool,
+) -> Result<Reserved, SkillError> {
+    let empty = SkillCatalog {
+        skills: Vec::new(),
+        diagnostics: Vec::new(),
+        omitted_diagnostics: 0,
+        paths: catalog.paths.clone(),
+        limits: catalog.limits.clone(),
+    };
+    let mut scratch = Walker::new(empty, settings, limits, cancellation);
+    scratch.visit_root(root);
+    super::check_cancelled(cancellation)?;
+    let skills = scratch.catalog.skills.len();
+    Ok(Reserved {
+        skills,
+        // The brackets the scratch index started with, less one: a comma
+        // before the first built-in entry.
+        index_bytes: if skills == 0 {
+            0
+        } else {
+            scratch.index_bytes - 1
+        },
+    })
+}
+
 /// What project roots have used of their share of the walker limits: a
 /// quarter of each, so the global roots keep three quarters whatever the
 /// order. When the project roots come first they get a quarter of the
@@ -335,7 +372,34 @@ struct Walker<'a> {
     exhausted: bool,
     /// Set while project roots are walked.
     project: Option<ProjectUse>,
+    /// Set aside for the built-in skills while other skills load.
+    reserved: Reserved,
     cancellation: &'a AtomicBool,
+}
+
+impl<'a> Walker<'a> {
+    fn new(
+        catalog: SkillCatalog,
+        settings: &'a SkillSettings,
+        limits: &'a DiscoveryLimits,
+        cancellation: &'a AtomicBool,
+    ) -> Self {
+        Self {
+            catalog,
+            settings,
+            limits,
+            directories: BTreeMap::new(),
+            files: BTreeSet::new(),
+            names: BTreeMap::new(),
+            entries: 0,
+            path_bytes: 0,
+            index_bytes: 2, // JSON array brackets, even for an empty catalog.
+            exhausted: false,
+            project: None,
+            reserved: Reserved::default(),
+            cancellation,
+        }
+    }
 }
 
 impl Walker<'_> {
@@ -809,7 +873,14 @@ impl Walker<'_> {
     /// out.
     fn admit(&mut self, descriptor: &SkillDescriptor) -> bool {
         let origin = &descriptor.origin;
-        if self.catalog.skills.len() >= self.limits.max_skills {
+        // The built-in skills, which load last, use the room set aside for
+        // them; every other skill leaves it.
+        let reserved = if descriptor.source == SkillSource::Builtin {
+            Reserved::default()
+        } else {
+            self.reserved
+        };
+        if self.catalog.skills.len() + reserved.skills >= self.limits.max_skills {
             self.exhaust(origin, "skill count limit reached");
             return false;
         }
@@ -826,7 +897,8 @@ impl Walker<'_> {
             .limits
             .max_index_bytes
             .saturating_sub(self.index_bytes)
-            .saturating_sub(separator);
+            .saturating_sub(separator)
+            .saturating_sub(reserved.index_bytes);
         // Project roots that come first take at most a quarter of the index,
         // so the roots after them keep three quarters of it.
         let share = self
