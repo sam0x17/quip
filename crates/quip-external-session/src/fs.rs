@@ -335,63 +335,184 @@ mod tests {
         }
     }
 
-    #[test]
-    fn concurrent_writers_leave_one_file_and_never_replace_it() {
-        let dir = tempfile::tempdir().unwrap();
-        let writers = 4;
-        for round in 0..64 {
-            let name = format!("r{round}.jsonl");
-            let barrier = std::sync::Barrier::new(writers);
-            let results: Vec<(Vec<u8>, io::Result<Created>)> = std::thread::scope(|scope| {
-                let handles: Vec<_> = (0..writers)
-                    .map(|writer| {
-                        // Even rounds race identical retries, odd ones
-                        // different bytes.
-                        let bytes = match round % 2 {
-                            0 => b"same\n".to_vec(),
-                            _ => format!("writer {writer}\n").into_bytes(),
-                        };
-                        let (barrier, name, dir) = (&barrier, &name, dir.path());
-                        scope.spawn(move || {
-                            barrier.wait();
-                            let result = create_new(dir, name, &bytes);
-                            (bytes, result)
-                        })
-                    })
-                    .collect();
-                handles
-                    .into_iter()
-                    .map(|handle| handle.join().unwrap())
-                    .collect()
-            });
-            let winners: Vec<&Vec<u8>> = results
+    /// Each writer's bytes: all the same, as identical retries race, or
+    /// different for each writer.
+    fn writer_bytes(writers: usize, identical: bool) -> Vec<Vec<u8>> {
+        (0..writers)
+            .map(|writer| {
+                if identical {
+                    b"same\n".to_vec()
+                } else {
+                    format!("writer {writer}\n").into_bytes()
+                }
+            })
+            .collect()
+    }
+
+    #[derive(Clone, Copy)]
+    enum Start {
+        /// Every writer starts at once and runs freely.
+        Together,
+        /// Every writer is held after it found the name free; once all have,
+        /// they go on one at a time, in writer order.
+        Gated { force_link: bool },
+    }
+
+    /// Holds gated writers: counts those that reached it and says whose
+    /// turn it is.
+    struct Gate {
+        writers: usize,
+        /// (writers that reached the gate, the writer whose turn it is)
+        state: std::sync::Mutex<(usize, usize)>,
+        changed: std::sync::Condvar,
+    }
+
+    impl Gate {
+        fn wait_for_turn(&self, writer: usize) {
+            let mut state = self.state.lock().unwrap();
+            state.0 += 1;
+            self.changed.notify_all();
+            while state.0 < self.writers || state.1 != writer {
+                state = self.changed.wait(state).unwrap();
+            }
+        }
+
+        fn finish_turn(&self) {
+            self.state.lock().unwrap().1 += 1;
+            self.changed.notify_all();
+        }
+    }
+
+    /// Runs one writer per entry of `all` on its own thread, each writing
+    /// its bytes to `name`, and returns their results in writer order.
+    fn race(dir: &Path, name: &str, all: &[Vec<u8>], start: Start) -> Vec<io::Result<Created>> {
+        let barrier = std::sync::Barrier::new(all.len());
+        let gate = Gate {
+            writers: all.len(),
+            state: std::sync::Mutex::new((0, 0)),
+            changed: std::sync::Condvar::new(),
+        };
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = all
                 .iter()
-                .filter(|(_, result)| matches!(result, Ok(Created::Written { .. })))
-                .map(|(bytes, _)| bytes)
+                .enumerate()
+                .map(|(writer, bytes)| {
+                    let (barrier, gate) = (&barrier, &gate);
+                    scope.spawn(move || match start {
+                        Start::Together => {
+                            barrier.wait();
+                            create_new(dir, name, bytes)
+                        }
+                        Start::Gated { force_link } => {
+                            let held = Cell::new(false);
+                            let hook = || {
+                                held.set(true);
+                                gate.wait_for_turn(writer);
+                                Ok(())
+                            };
+                            let hooks = Hooks {
+                                force_link,
+                                after_check: Some(&hook),
+                                ..Hooks::default()
+                            };
+                            let result = create_new_with(dir, name, bytes, &hooks);
+                            // A writer that returned before the hook still
+                            // takes its turn, so no other waits forever.
+                            if !held.get() {
+                                gate.wait_for_turn(writer);
+                            }
+                            gate.finish_turn();
+                            result
+                        }
+                    })
+                })
                 .collect();
-            assert_eq!(winners.len(), 1, "round {round}: {results:?}");
-            let held = std::fs::read(dir.path().join(&name)).unwrap();
-            assert_eq!(&held, winners[0], "round {round}");
-            for (bytes, result) in &results {
-                match result {
-                    Ok(Created::Written { .. }) => {}
-                    Ok(Created::AlreadyExists { same_bytes, .. }) => {
-                        assert_eq!(*same_bytes, *bytes == held, "round {round}");
-                    }
-                    // The winner still held its temporary file: the loser
-                    // fails closed and leaves it alone.
-                    Err(error) => {
-                        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists, "{error}");
-                        assert!(error.to_string().contains(TEMP_SUFFIX), "{error}");
-                    }
+            handles
+                .into_iter()
+                .map(|handle| handle.join().unwrap())
+                .collect()
+        })
+    }
+
+    /// What every race must leave: exactly one writer wrote the file, which
+    /// holds that writer's bytes; every other was told the file exists, with
+    /// `same_bytes` right, or found the winner's temporary file in the way
+    /// and failed closed; and no temporary file is left. Returns the
+    /// winner's index.
+    fn one_winner(
+        dir: &Path,
+        name: &str,
+        all: &[Vec<u8>],
+        results: &[io::Result<Created>],
+    ) -> usize {
+        let winners: Vec<usize> = results
+            .iter()
+            .enumerate()
+            .filter(|(_, result)| matches!(result, Ok(Created::Written { .. })))
+            .map(|(writer, _)| writer)
+            .collect();
+        assert_eq!(winners.len(), 1, "{name}: {results:?}");
+        let held = std::fs::read(dir.join(name)).unwrap();
+        assert_eq!(held, all[winners[0]], "{name}");
+        for (bytes, result) in all.iter().zip(results) {
+            match result {
+                Ok(Created::Written { .. }) => {}
+                Ok(Created::AlreadyExists { same_bytes, .. }) => {
+                    assert_eq!(*same_bytes, *bytes == held, "{name}");
+                }
+                Err(error) => {
+                    assert_eq!(error.kind(), io::ErrorKind::AlreadyExists, "{error}");
+                    assert!(error.to_string().contains(TEMP_SUFFIX), "{error}");
                 }
             }
         }
         assert!(
-            entries(dir.path())
+            entries(dir)
                 .iter()
-                .all(|name| !name.ends_with(TEMP_SUFFIX))
+                .all(|entry| !entry.ends_with(TEMP_SUFFIX))
         );
+        winners[0]
+    }
+
+    /// Writers that start together and run freely. They queue on the
+    /// temporary name: one that comes while another holds it fails closed,
+    /// and one that comes after the move finds the file. So a writer almost
+    /// never reaches the move with the name taken, and this race can't
+    /// show that the move never replaces; the gated race below does.
+    #[test]
+    fn concurrent_writers_leave_one_file_and_no_temporary_file() {
+        let dir = tempfile::tempdir().unwrap();
+        for round in 0..64 {
+            let name = format!("r{round}.jsonl");
+            // Even rounds race identical retries, odd ones different bytes.
+            let all = writer_bytes(4, round % 2 == 0);
+            let results = race(dir.path(), &name, &all, Start::Together);
+            one_winner(dir.path(), &name, &all, &results);
+        }
+    }
+
+    /// Every writer finds the name free before any creates its temporary
+    /// file, and then they go on one at a time. Each later writer moves or
+    /// links its file onto the one already published, so a move or link
+    /// that replaced would let every writer win.
+    #[test]
+    fn writers_that_all_found_the_name_free_never_replace_the_first_file() {
+        let dir = tempfile::tempdir().unwrap();
+        for force_link in [false, true] {
+            for identical in [true, false] {
+                let name = format!("{force_link}-{identical}.jsonl");
+                let all = writer_bytes(4, identical);
+                let results = race(dir.path(), &name, &all, Start::Gated { force_link });
+                assert_eq!(one_winner(dir.path(), &name, &all, &results), 0);
+                // Each later writer got as far as the move.
+                assert!(
+                    results[1..]
+                        .iter()
+                        .all(|result| matches!(result, Ok(Created::AlreadyExists { .. }))),
+                    "{results:?}"
+                );
+            }
+        }
     }
 
     /// The move refuses to replace on the file system the tests run on
