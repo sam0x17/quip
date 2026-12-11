@@ -89,8 +89,8 @@ journal format or the library APIs.
   the transcript and the HTML export show the sent skill as a collapsed
   `[skill]` card. When no skill has the name, a prompt template named
   `skill:name` still expands.
-- Skills are also found in `~/.quip/skills`, `~/.agents/skills` and the legacy
-  agent directory's `skills`, and in the chat's project: its `.quip/skills`,
+- Skills are also found in `~/.quip/skills`, `~/.agents/skills` and the
+  compatible agent directory's `skills`, and in the chat's project: its `.quip/skills`,
   the legacy project directory's `skills`, and `.agents/skills` up to the
   repository root. The new `[skills]` keys `user` and `project`, both on by
   default and switchable in `/settings`, turn each group off; the settings
@@ -229,6 +229,15 @@ journal format or the library APIs.
   Before rolling back, set another default level, pause the goals that
   should stay stopped, and continue only chats whose images may reach the
   model.
+- Text Quip shows names a file in the compatible agent directory, the legacy
+  project directory or the legacy harness's directories by that directory's
+  label and the path inside it, such as
+  `legacy project directory/prompts/review.md` or
+  `earlier install/settings.json`: the startup listing and its diagnostics,
+  the trust scan's notes, `quip migration inventory` and the setup import
+  review. The inventory's JSON gives each model's `directory` in place of
+  `canonical_directory`, and its `runtime` is the label.
+  [Directory labels](https://github.com/sam0x17/quip/blob/main/docs/development.md#directory-labels)
 
 ### Removed
 

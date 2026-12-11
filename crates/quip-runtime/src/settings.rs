@@ -512,7 +512,7 @@ pub struct SkillPreferences {
     pub codex: bool,
     pub claude: bool,
     pub claude_plugins: bool,
-    /// The user roots: `~/.quip/skills`, the legacy agent directory's
+    /// The user roots: `~/.quip/skills`, the compatible agent directory's
     /// `skills` and `~/.agents/skills`. Written only when off.
     #[serde(default = "enabled_by_default", skip_serializing_if = "is_enabled")]
     pub user: bool,

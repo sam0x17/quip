@@ -1689,8 +1689,10 @@ interrupted. Run `quip setup` to start Quip again on a separate port.
 
 Run `quip migration inventory` to see which chats, settings files, and model
 directories Quip found. The command reports source paths, digests, session
-sizes, and compatibility findings. It reads the existing installation and can
-run without a daemon or destination state directory. Use `--source-runtime`
+sizes, and compatibility findings, and names the legacy installation's
+directories by the labels in [Directory labels](#directory-labels). It reads
+the existing installation and can run without a daemon or destination state
+directory. Use `--source-runtime`
 and `--source-config` for a nondefault installation.
 
 Add `--import-chat 'project/chat.jsonl=DIGEST'` to `quip setup --import-legacy`
@@ -4210,7 +4212,7 @@ name wins:
 
 1. `additional_dirs` from settings.
 2. User roots: the `skills` directories of Quip's config directory
-   (`~/.quip/skills`) and of the legacy agent directory, then
+   (`~/.quip/skills`) and of the compatible agent directory, then
    `~/.agents/skills`.
 3. Global Codex skills, global Claude skills, and enabled user-installed
    Claude plugin skills.
@@ -4757,6 +4759,31 @@ Missing default directories are skipped. A submitted or queued template
 keeps its expanded text if the file changes. Edits to project instructions
 take effect on the next execution. Discovery reads text files and never runs
 project code.
+
+### Directory labels
+
+Quip reads files from directories that other tools named, and text Quip shows
+never gives their paths, not even for your own files there. It names each
+directory by one of these labels:
+
+| Label | Directory |
+|---|---|
+| `compatible agent directory` | The reference agent's global configuration directory, found as [Project instructions and prompt templates](#project-instructions-and-prompt-templates) describes |
+| `legacy project directory` | The reference agent's project folder in the chat's working directory, beside `.quip` |
+| `earlier install` | The agent folder in the legacy harness's runtime directory, with its chats in `sessions` and its agent `settings.json` |
+| `earlier install runtime` | The legacy harness's runtime directory, with its `models` |
+| `earlier install configuration` | The legacy harness's configuration directory, with its `settings.toml` |
+
+A file in one of them shows as the label, a slash and its path inside the
+directory, such as `legacy project directory/prompts/review.md`,
+`compatible agent directory/settings.json` or
+`earlier install/settings.json`. This holds for the resource listing below
+the startup header, with or without Ctrl+O and after `/reload`, for the
+diagnostics in it, for the trust scan's MCP entries and notes, for
+`quip migration inventory`, and for the review and model messages of
+`quip setup --import-legacy`. The inventory's JSON keeps no other path for
+these files. Chat paths in it stay relative to the earlier install's
+`sessions`, since `import-session` and `--import-chat` take them as printed.
 
 ## Feature boundaries
 

@@ -23,7 +23,7 @@ pub struct Draft {
     pub skills_enabled: bool,
     pub codex_skills: bool,
     pub claude_skills: bool,
-    /// The user roots: `~/.quip/skills`, the legacy agent directory's
+    /// The user roots: `~/.quip/skills`, the compatible agent directory's
     /// `skills` and `~/.agents/skills`.
     pub user_skills: bool,
     /// The chat's project roots: `.quip/skills`, the legacy project

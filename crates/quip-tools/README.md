@@ -283,7 +283,7 @@ selects these paths from captured `HOME`, `CODEX_HOME`, and
 returns no implicit global paths; a caller can still supply explicit
 `SkillPaths`. It never substitutes the daemon's home directory.
 `SkillPaths::with_session` adds a chat's working directory, Quip's config
-directory and the legacy agent directory, for the user roots in the latter two
+directory and the compatible agent directory, for the user roots in the latter two
 and the chat's project roots. `discover_with_cancellation` checks a supplied
 atomic cancellation flag between filesystem operations and returns no partial
 catalog on cancellation. An OS filesystem call can still block; async callers
@@ -306,7 +306,7 @@ let selected = catalog.load("fix-slop", Invocation::Model)?;
 ```
 
 Additional directories have precedence in their configured order, followed by
-the user roots (`<config>/skills`, the legacy agent directory's `skills`,
+the user roots (`<config>/skills`, the compatible agent directory's `skills`,
 `~/.agents/skills`), Codex, Claude, Claude plugins, the project roots
 (`<cwd>/.quip/skills`, the legacy project directory's `skills`, and
 `.agents/skills` in the working directory and each ancestor up to the Git
