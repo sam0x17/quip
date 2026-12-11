@@ -1,13 +1,29 @@
 //! The UI owns this client worker; accepted inference remains in the daemon.
 
 mod agents;
+pub(crate) mod binding;
+mod clipboard;
+mod directory;
+mod environment;
 mod extensions;
 mod goals;
+mod images;
+mod mcp;
+mod names;
+mod patches;
 mod picker;
 mod providers;
+mod resources;
 mod shell;
+mod summaries;
 mod tree;
+pub(crate) mod trust;
 
+pub(crate) use directory::{DirectoryChoice, DirectoryQuestion, Refused, asks_at_launch};
+pub(crate) use environment::{EnvironmentReport, SnapshotState};
+#[cfg(test)]
+pub(crate) use mcp::LOST as MCP_LOST;
+pub(crate) use mcp::{McpCommand, McpReconnect, McpSwitch, McpUpdate};
 pub(crate) use picker::PickerRow;
 
 use crate::{Launch, LaunchMode, TuiError, goal};
@@ -36,13 +52,54 @@ pub(crate) enum Action {
     Attach(SessionId),
     Picker,
     CheckEphemeral,
-    ReloadResources(SessionId),
+    /// Reads the attached chat's inventory again, as after a `/settings`
+    /// save, without a status. It arrives as [`Update::Resources`].
+    ReadResources(SessionId),
+    /// `/reload` for the attached chat: restarts its extensions and reloads
+    /// its resources in the daemon. The answer arrives as
+    /// [`Update::Reloaded`].
+    Reload(SessionId),
+    /// Lists the chat's extension commands again after the agent permissions
+    /// changed, without reloading them.
+    RefreshExtensionCommands(SessionId),
     /// Runs on a separate connection; the outcome arrives as an update.
     RunExtensionCommand(ExtensionCommandRequest),
     /// Closes the running command's connection, which cancels it.
     CancelExtensionCommand(SessionId),
+    /// The `/mcp` manager opened, which connects the chat's enabled servers.
+    /// The chat's view arrives as updates until the manager drops the sender
+    /// of `closed`, however it closes.
+    McpPanel {
+        session_id: SessionId,
+        closed: tokio::sync::oneshot::Receiver<()>,
+    },
+    /// One `/mcp` control, sent on the manager's connection.
+    McpControl(McpSessionRequest),
+    /// An `/mcp` Enable or Disable, saved after the switches before it and
+    /// then applied to the chat.
+    McpSwitch(McpSwitch),
+    /// A `/mcp` subcommand, which the chat's view answers once the
+    /// connects that attaching it started settled.
+    McpCommand {
+        session_id: SessionId,
+        command: McpCommand,
+    },
+    /// `/mcp reconnect`'s server; the view after its attempt settled
+    /// arrives as an update.
+    McpReconnect(McpReconnect),
+    /// The chat's resources were reloaded: connect its servers again and report
+    /// on them once they settle, as the reference agent's reload starts its
+    /// session again.
+    McpReloaded(SessionId),
     ReadChatModels(SessionId),
     SetChatModels(ChatModelUpdate),
+    /// A capacity request the user made: `/probe`, its subcommands and the
+    /// re-probe actions. A status naming an unfinished run is followed
+    /// until it ends.
+    Capacity(CapacityCommand),
+    /// A capacity status read in the background: for the banner, after a
+    /// settings save and when `/model` opens. Its refusal is not a notice.
+    CapacityCheck,
     /// `/login`'s Recheck. Runs on a separate connection; the report
     /// arrives as an update.
     CheckProvider {
@@ -118,6 +175,9 @@ pub(crate) enum Action {
         session: Session,
         action: crate::agents::Action,
         draft: String,
+        /// The settings' agent permissions, read for a list when it was
+        /// asked for, so it shows what each child can use now.
+        ceiling: Option<AgentPermissions>,
     },
     Pause(RunLease),
     Resume(Run),
@@ -133,13 +193,55 @@ pub(crate) enum Action {
     /// that records a directory missing here waits for [`Action::CommitImport`].
     Import {
         path: PathBuf,
-        /// The path as typed, which Pi repeats in its messages.
+        /// The path as typed, which upstream repeats in its messages.
         display: String,
     },
     /// Create the chat for the staged import in the current directory.
     CommitImport,
     /// Discard the staged import.
     CancelImport,
+    /// Fetch these edit patches of the attached chat, in this order,
+    /// instead of any asked for before.
+    ToolPatches {
+        session_id: SessionId,
+        tool_ids: Vec<ToolInvocationId>,
+        /// The serial of the last patch the terminal took in. A listed
+        /// patch answered at or before it was dropped from the cache and is
+        /// wanted again.
+        seen: u64,
+    },
+    /// Read the dimensions of tool-result images from their stored headers.
+    /// The reads run beside a pending chat command.
+    ImageDimensions(Vec<BlobRef>),
+    /// Copy text the client already holds, such as a fullscreen mouse
+    /// selection. It needs no daemon, so it runs beside a pending command.
+    CopyText(String),
+    /// The user's choice for a chat whose directory is missing. Cancel is
+    /// handled by the UI alone.
+    AnswerDirectory {
+        question: Box<DirectoryQuestion>,
+        choice: DirectoryChoice,
+    },
+    /// `/env`: compare the chat's snapshot with this client's environment.
+    ShowEnvironment(SessionId),
+    /// `/env refresh`: bind the chat to this client's environment.
+    RefreshEnvironment(SessionId),
+    /// A project trust choice from the question or `/trust`.
+    TrustChoice(Box<trust::Choice>),
+    /// Escape at the trust question for these resources: nothing is saved,
+    /// the chat is shown, and this client does not ask about them again.
+    TrustCancel {
+        session_id: SessionId,
+        digest: String,
+    },
+    /// `/trust`: read the chat's project trust for its dialog.
+    OpenTrust(SessionId),
+    /// Read the attached chat's project trust again, after a run ended or
+    /// `/reload`.
+    ReadTrust {
+        session_id: SessionId,
+        read: trust::Read,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -166,12 +268,36 @@ pub(crate) enum Update {
         branch: Branch,
         nodes: Vec<ConversationNode>,
         run: Option<Run>,
+        /// Every display fact known for the calls in `nodes`.
+        summaries: Vec<ToolSummary>,
+        /// The names of the agents `nodes` refer to.
+        names: crate::transcript::AgentNames,
     },
     History {
         branch: Branch,
         nodes: Vec<ConversationNode>,
         older: bool,
+        /// Every display fact known for the calls in `nodes`.
+        summaries: Vec<ToolSummary>,
+        /// The names of the agents `nodes` refer to.
+        names: crate::transcript::AgentNames,
     },
+    /// Display facts that changed for calls already painted.
+    ToolSummaries(Vec<ToolSummary>),
+    /// An edit's patch, converted for display. `None`: the daemon has none.
+    ToolPatch {
+        tool_id: ToolInvocationId,
+        view: Option<std::sync::Arc<crate::transcript::DiffView>>,
+        /// Counts the patch task's answers, this one included.
+        serial: u64,
+    },
+    /// The daemon could not send this patch; it is not asked for again
+    /// until the worker reconnects.
+    ToolPatchFailed(ToolInvocationId),
+    /// Whether the daemon can send patches; it is too old when it cannot.
+    /// `true` after a reconnection also means patches that failed are worth
+    /// asking for again.
+    ToolPatchSupport(bool),
     Session(Session),
     Renamed(Session),
     Deleted(Session),
@@ -186,12 +312,21 @@ pub(crate) enum Update {
     Resources {
         session_id: SessionId,
         inventory: ResourceInventory,
-        reloaded: bool,
+    },
+    /// The daemon's answer to `/reload`, or why it could not be had.
+    Reloaded {
+        session_id: SessionId,
+        result: Result<ResourceReload, String>,
     },
     ActiveEphemeral(Vec<SessionId>),
     ExtensionCommands {
         session_id: SessionId,
         /// `Err` means the client could not ask the daemon.
+        result: Result<ExtensionCommandList, String>,
+    },
+    /// The chat's commands, listed again after the agent permissions changed.
+    ExtensionCommandsRefreshed {
+        session_id: SessionId,
         result: Result<ExtensionCommandList, String>,
     },
     ExtensionCommand {
@@ -203,6 +338,12 @@ pub(crate) enum Update {
     ExtensionCommandCancelled {
         session_id: SessionId,
         command: String,
+    },
+    /// A chat's MCP view, why the manager's request failed, or a switch
+    /// that was not saved.
+    McpSession {
+        session_id: SessionId,
+        update: McpUpdate,
     },
     ChatModels {
         session_id: SessionId,
@@ -231,7 +372,12 @@ pub(crate) enum Update {
         mutation: TreeMutation,
         draft: Option<String>,
     },
-    Clipboard(String),
+    /// A copy of chat text finished. `copied` is set when the text reached
+    /// the clipboard; `message` reports the outcome either way.
+    Clipboard {
+        message: String,
+        copied: bool,
+    },
     Shell(Box<UserShellRecord>),
     ShellProblem {
         request: UserShellRequest,
@@ -245,6 +391,11 @@ pub(crate) enum Update {
         session_id: SessionId,
         agent: Option<AgentCard>,
     },
+    /// The attached chat's agent mail changed.
+    MailboxSummary {
+        session_id: SessionId,
+        summary: Option<Box<MailboxSummary>>,
+    },
     AgentNotice(String),
     BranchSummary {
         id: CommandId,
@@ -255,6 +406,17 @@ pub(crate) enum Update {
         state: SummaryUpdate,
     },
     Accepted,
+    /// Why the run's model dispatch waits for the GPU, or `None` once it
+    /// does not.
+    GpuWait(Option<String>),
+    /// The daemon's capacity and probe run, or why it refused the request,
+    /// with the daemon generation that answered, and whether the user made
+    /// the request or it was read in the background.
+    Capacity {
+        status: Result<Box<CapacityStatus>, String>,
+        generation: Option<String>,
+        requested: bool,
+    },
     SubmittingAttachments(SessionId, Vec<Attachment>),
     InputQueue {
         branch_id: BranchId,
@@ -266,15 +428,65 @@ pub(crate) enum Update {
         draft: Option<String>,
     },
     Status(String),
-    /// An export or import finished; Pi reports this as a status line.
+    /// An export or import finished; upstream reports this as a status line.
     Transferred(String),
-    /// An export or import failed; Pi reports this as an error line.
+    /// An export or import failed; upstream reports this as an error line.
     TransferFailed(String),
     /// A verified import records a working directory that does not exist
     /// here. The worker keeps it staged until the user chooses.
     ImportDirectoryMissing {
         recorded: String,
         fallback: String,
+    },
+    /// A `/skill:` command names a skill the daemon could not read. The
+    /// reference agent reports it as an error line and then sends the command
+    /// as typed.
+    SkillLoadFailed(String),
+    /// Image dimensions by SHA-256. `None` means the header named none, the
+    /// daemon refused the read, or the read lost its connection three times in
+    /// a row. Images a lost connection left come in a later update, once the
+    /// worker reaches the daemon again.
+    ImageDimensions(Vec<(String, Option<quip_types::image::ImageDimensions>)>),
+    /// A [`Action::CopyText`] finished, with the clipboard's error if it failed.
+    Copied(Result<(), String>),
+    /// A chat about to be shown has no directory to run in. It is shown
+    /// only after the user's choice.
+    DirectoryMissing(Box<DirectoryQuestion>),
+    /// The upstream status line after the chat a choice opened is shown.
+    StatusNotice(String),
+    /// No choice could be made. In a chat the message is the status; at
+    /// launch the client exits 1 and prints it in red, as upstream does.
+    DirectoryFailed {
+        message: String,
+        startup: bool,
+    },
+    /// What `/env` shows.
+    Environment(Box<EnvironmentReport>),
+    /// `/env refresh` committed; the status says when it applies.
+    EnvironmentRefreshed(String),
+    /// The chat's folder has project resources waiting for a decision: ask,
+    /// or draw the question again for a folder or resources that changed.
+    /// `status` says why it is drawn again.
+    TrustQuestion {
+        view: Box<ProjectTrustView>,
+        status: Option<String>,
+    },
+    /// The trust question for this chat closed.
+    TrustAnswered(SessionId),
+    /// `/trust`'s dialog, or the dialog again after a refused choice.
+    TrustDialog {
+        view: Box<ProjectTrustView>,
+        status: Option<String>,
+    },
+    /// A `/trust` choice was saved.
+    TrustSaved {
+        session_id: SessionId,
+        trusted: bool,
+    },
+    /// The chat's project trust, read for `read`.
+    Trust {
+        view: Box<ProjectTrustView>,
+        read: trust::Read,
     },
 }
 
@@ -330,6 +542,8 @@ enum After {
         remaining: VecDeque<PromptUpload>,
         submit: Box<Pending>,
     },
+    Directory(Box<directory::Step>),
+    Refresh(Box<environment::Refresh>),
 }
 
 impl Pending {
@@ -360,6 +574,20 @@ impl Pending {
     }
 }
 
+/// The daemon's error for a `/skill:` command whose skill `name` it found but
+/// could not read.
+fn skill_load_error<'a>(name: &str, error: &'a TuiError) -> Option<&'a str> {
+    match error {
+        TuiError::Runtime(RuntimeError::Remote(error))
+            if error.code == ErrorCode::InvalidRequest
+                && skill_block::is_skill_load_error(name, &error.message) =>
+        {
+            Some(&error.message)
+        }
+        _ => None,
+    }
+}
+
 fn prompt_pending(
     session: Session,
     branch: Branch,
@@ -386,6 +614,7 @@ fn start_pending(session: Session, branch: Branch, message: Message, draft: Stri
             expected_revision: branch.context_revision,
             user_node_id: NodeId::new(),
             message,
+            supersede: None,
         }))),
         after: After::Submit { draft },
     }
@@ -398,6 +627,7 @@ pub(crate) async fn work(
     updates: mpsc::Sender<Update>,
 ) {
     let Launch { mode, setup } = launch;
+    let approve = setup.approve;
     let mut worker = Worker {
         paths,
         launch_setup: (setup != PreparedSetup::default()).then_some(setup),
@@ -416,6 +646,7 @@ pub(crate) async fn work(
         run: None,
         goal_card: None,
         agent_card: None,
+        mailbox: None,
         goal_refresh: None,
         chat_model_state: None,
         preview: None,
@@ -427,10 +658,21 @@ pub(crate) async fn work(
         deferred_tree: None,
         summary: None,
         shell: None,
+        unread_images: Default::default(),
+        clipboard: Default::default(),
         extensions: Default::default(),
+        mcp: Default::default(),
+        resources: Default::default(),
         provider_checks: Default::default(),
         viewing_older: false,
         staged_import: None,
+        gpu_wait: GpuWaitPoll::default(),
+        capacity: CapacityPoll::default(),
+        tool_summaries: Default::default(),
+        patches: Default::default(),
+        agent_names: Default::default(),
+        directory: Default::default(),
+        trust: trust::State::new(approve),
     };
     let initial = match mode {
         LaunchMode::New {
@@ -466,7 +708,11 @@ pub(crate) async fn work(
                 } else {
                     worker.refresh().await
                 };
-                if result.is_ok() { worker.poll_shell().await } else { result }
+                let result = if result.is_ok() { worker.poll_capacity().await; worker.poll_shell().await } else { result };
+                if result.is_ok() {
+                    worker.retry_image_dimensions().await;
+                }
+                result
             },
         };
         if let Err(error) = result {
@@ -492,6 +738,7 @@ struct Worker {
     run: Option<Run>,
     goal_card: Option<GoalCard>,
     agent_card: Option<AgentCard>,
+    mailbox: Option<Box<MailboxSummary>>,
     goal_refresh: Option<Instant>,
     chat_model_state: Option<Box<ChatModelState>>,
     preview: Option<PreviewCursor>,
@@ -504,13 +751,63 @@ struct Worker {
     deferred_tree: Option<(SessionId, TreeMutation, Option<String>)>,
     summary: Option<tree::SummaryJob>,
     shell: Option<shell::Job>,
+    unread_images: images::Unread,
+    clipboard: clipboard::Queue,
     extensions: extensions::Tasks,
+    mcp: mcp::Watch,
+    resources: resources::Reads,
     provider_checks: providers::Checks,
     viewing_older: bool,
     staged_import: Option<StagedImport>,
+    gpu_wait: GpuWaitPoll,
+    capacity: CapacityPoll,
+    tool_summaries: summaries::Summaries,
+    patches: patches::Patches,
+    agent_names: names::Names,
+    directory: directory::State,
+    trust: trust::State,
 }
 
-/// The directory Pi offers for an import whose recorded one is missing.
+/// How often a running capacity probe is asked for its progress.
+const CAPACITY_POLL: Duration = Duration::from_secs(1);
+
+/// The capacity probe this terminal follows, and the daemon generation of
+/// this connection.
+#[derive(Default)]
+struct CapacityPoll {
+    follow: bool,
+    /// When the daemon last answered a capacity request, however it
+    /// answered.
+    checked: Option<Instant>,
+    generation: Option<String>,
+    /// The app reads capacity, so a new connection, which may reach a new
+    /// daemon, reads it again.
+    asked: bool,
+    /// A new connection since the last answer.
+    reconnected: bool,
+}
+
+/// How often the engine is asked why a run waiting for its model is held.
+/// Engine status reads the router, so it is polled slower than the run.
+const GPU_WAIT_POLL: Duration = Duration::from_secs(2);
+/// How long one engine status request may take, as for `quip status`. The
+/// daemon answers it in its main loop.
+const GPU_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// What the engine last said about a run that waits for its model.
+#[derive(Default)]
+struct GpuWaitPoll {
+    /// The phase of the run's latest preview.
+    phase: Option<TurnPhase>,
+    message: Option<String>,
+    checked: Option<Instant>,
+    /// The daemon's engine, once a status named it. Only managed llama.cpp
+    /// waits for the GPU, so other engines are not asked again on this
+    /// connection.
+    backend: Option<EngineBackend>,
+}
+
+/// The directory upstream offers for an import whose recorded one is missing.
 fn current_directory() -> PathBuf {
     std::env::current_dir()
         .map(|cwd| cwd.canonicalize().unwrap_or(cwd))
@@ -541,21 +838,46 @@ async fn connect(paths: &RuntimePaths) -> Result<Client, TuiError> {
     )
 }
 
+/// How long the worker's connection waits for most replies. A reply that
+/// takes longer drops the connection, and with it an ephemeral chat that no
+/// running work holds.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
+
 async fn exchange(client: &mut Client, action: ClientAction) -> Result<ServerResult, TuiError> {
-    Ok(
-        tokio::time::timeout(Duration::from_secs(2), client.request(action))
-            .await
-            .map_err(|_| TuiError::Message("daemon response timed out; reconnecting".into()))??,
-    )
+    exchange_within(client, action, REQUEST_TIMEOUT).await
+}
+
+async fn exchange_within(
+    client: &mut Client,
+    action: ClientAction,
+    limit: Duration,
+) -> Result<ServerResult, TuiError> {
+    Ok(tokio::time::timeout(limit, client.request(action))
+        .await
+        .map_err(|_| TuiError::Message("daemon response timed out; reconnecting".into()))??)
 }
 
 impl Worker {
     async fn ask(&mut self, action: ClientAction) -> Result<ServerResult, TuiError> {
+        self.ask_within(action, REQUEST_TIMEOUT).await
+    }
+
+    /// Asks on the worker's own connection, waiting up to `limit` for the
+    /// reply instead of the usual two seconds.
+    async fn ask_within(
+        &mut self,
+        action: ClientAction,
+        limit: Duration,
+    ) -> Result<ServerResult, TuiError> {
         let scope_change = matches!(
             action,
             ClientAction::OpenEphemeral { .. } | ClientAction::BindSession { .. }
         );
         if self.client.is_none() {
+            // A new connection may reach a daemon with another engine.
+            self.gpu_wait.backend = None;
+            self.capacity.generation = None;
+            self.capacity.reconnected = self.capacity.asked;
             let mut client = connect(&self.paths).await?;
             if let Some(session_id) = self.private_scope
                 && !scope_change
@@ -567,14 +889,71 @@ impl Worker {
                 }
             }
             self.client = Some(client);
+            self.patches.reconnected();
+            if self.tool_summaries.reconnected() {
+                self.emit(Update::ToolPatchSupport(true)).await;
+            }
         }
-        let result = exchange(self.client.as_mut().expect("connected"), action).await;
+        let result = exchange_within(self.client.as_mut().expect("connected"), action, limit).await;
         if result.as_ref().is_err_and(|error| {
             scope_change || !matches!(error, TuiError::Runtime(RuntimeError::Remote(_)))
         }) {
             self.client = None;
         }
         result
+    }
+
+    /// Send a capacity request, which the user made or which is read in
+    /// the background, and report the answer. A refusal is the daemon's
+    /// sentence; the daemon generation is read once per connection for the
+    /// banner. Every answer counts toward the poll interval, so a daemon
+    /// that keeps refusing is asked once a second at most.
+    async fn capacity(&mut self, command: CapacityCommand, requested: bool) {
+        self.capacity.asked = true;
+        let answer = self.ask(ClientAction::Capacity(Box::new(command))).await;
+        let status = match answer {
+            Ok(ServerResult::Capacity(status)) => Ok(status),
+            Ok(_) => Err("The daemon answered the probe request with something else.".into()),
+            Err(TuiError::Runtime(RuntimeError::Remote(error))) => Err(refusal(&error)),
+            Err(error) => Err(error.to_string()),
+        };
+        self.capacity.checked = Some(Instant::now());
+        self.capacity.reconnected = false;
+        if let Ok(status) = &status {
+            self.capacity.follow = status
+                .run
+                .as_ref()
+                .is_some_and(|run| !run.phase.is_finished());
+            if self.capacity.generation.is_none() {
+                let inspected = self
+                    .ask(ClientAction::Lifecycle(LifecycleCommand::Inspect))
+                    .await;
+                if let Ok(ServerResult::Lifecycle(lifecycle)) = inspected {
+                    self.capacity.generation = Some(lifecycle.identity.instance_id.to_string());
+                }
+            }
+        }
+        let generation = self.capacity.generation.clone();
+        self.emit(Update::Capacity {
+            status,
+            generation,
+            requested,
+        })
+        .await;
+    }
+
+    /// Ask a followed probe for its progress, and a daemon reached on a new
+    /// connection for its capacity, at most once a second.
+    async fn poll_capacity(&mut self) {
+        if !(self.capacity.follow || self.capacity.reconnected)
+            || self
+                .capacity
+                .checked
+                .is_some_and(|at| at.elapsed() < CAPACITY_POLL)
+        {
+            return;
+        }
+        self.capacity(CapacityCommand::Status, false).await;
     }
 
     async fn chat_models(
@@ -627,31 +1006,6 @@ impl Worker {
         .await;
     }
 
-    async fn resources(&mut self, session_id: SessionId, reloaded: bool) {
-        let inventory = match self
-            .ask(ClientAction::GetSessionResources { session_id })
-            .await
-        {
-            Ok(ServerResult::SessionResources(resources)) => resources,
-            result => {
-                let diagnostic = match result {
-                    Ok(_) => "unexpected resource inventory response".into(),
-                    Err(error) => error.to_string(),
-                };
-                ResourceInventory {
-                    diagnostics: vec![diagnostic],
-                    ..Default::default()
-                }
-            }
-        };
-        self.emit(Update::Resources {
-            session_id,
-            inventory,
-            reloaded,
-        })
-        .await;
-    }
-
     fn editor_prompt(
         &self,
         session: SessionId,
@@ -667,12 +1021,19 @@ impl Worker {
         prompt
     }
 
+    /// The daemon's expansion of `prompt` as a `/skill:` command or a prompt
+    /// template, or `None` to send it as typed. `editor` marks the editor's
+    /// submitted or queued text: the reference agent's editor trims it before
+    /// expansion, and the listing named its template, so a daemon without one
+    /// reports a stale listing. A launch prompt is expanded as given, as the
+    /// reference agent's initial message is, and sent as typed when nothing has
+    /// its name.
     async fn expand_template(
         &mut self,
         session_id: SessionId,
         branch_id: BranchId,
         prompt: &UserPrompt,
-        required: bool,
+        editor: bool,
     ) -> Result<Option<String>, TuiError> {
         if self
             .attached
@@ -689,13 +1050,42 @@ impl Worker {
         else {
             return Ok(None);
         };
-        match self
-            .ask(ClientAction::ExpandPromptTemplate {
-                session_id,
-                input: input.to_owned(),
-            })
-            .await?
+        // A trailing newline or tab would otherwise end a skill's name.
+        let input = if editor {
+            input.trim_end_matches(fuzzy::is_js_whitespace)
+        } else {
+            input
+        };
+        // The reference agent sends a `/skill:` command as typed when neither a
+        // skill nor a template has its name. The daemon runs skill discovery
+        // for the command, which can take as long as an inventory read.
+        let skill = skill_block::split_skill_command(input).map(|(name, _)| name);
+        let ask = |templates_only| ClientAction::ExpandPromptTemplate {
+            session_id,
+            input: input.to_owned(),
+            templates_only,
+        };
+        let mut result = match skill {
+            Some(_) => self.ask_within(ask(false), resources::REPLY_TIMEOUT).await,
+            None => self.ask(ask(false)).await,
+        };
+        // The reference agent reports a skill it could not read, and then
+        // expands the command as a template.
+        if let Some(name) = skill
+            && let Err(error) = &result
+            && let Some(message) = skill_load_error(name, error)
         {
+            self.emit(Update::SkillLoadFailed(message.to_owned())).await;
+            result = self.ask_within(ask(true), resources::REPLY_TIMEOUT).await;
+            // A daemon from before `templates_only` answers the same.
+            if result
+                .as_ref()
+                .is_err_and(|error| skill_load_error(name, error).is_some())
+            {
+                return Ok(None);
+            }
+        }
+        match result? {
             ServerResult::ExpandedPrompt(Some(text))
                 if text.len()
                     <= MAX_STORED_TEXT_BYTES.saturating_sub(prompt.input_prefix().len())
@@ -706,7 +1096,7 @@ impl Worker {
             ServerResult::ExpandedPrompt(Some(_)) => Err(TuiError::Message(
                 "Expanded template is empty or exceeds 4 MiB.".into(),
             )),
-            ServerResult::ExpandedPrompt(None) if !required => Ok(None),
+            ServerResult::ExpandedPrompt(None) if !editor || skill.is_some() => Ok(None),
             ServerResult::ExpandedPrompt(None) => Err(TuiError::Message(
                 "This template is no longer available. Use /reload to refresh commands.".into(),
             )),
@@ -789,9 +1179,34 @@ impl Worker {
         if let Action::CancelSummary(id) = action {
             return self.cancel_summary(id).await;
         }
+        if let Action::Capacity(command) = action {
+            self.capacity(command, true).await;
+            return Ok(());
+        }
+        if let Action::CapacityCheck = action {
+            self.capacity(CapacityCommand::Status, false).await;
+            return Ok(());
+        }
+        if let Action::ToolPatches {
+            session_id,
+            tool_ids,
+            seen,
+        } = action
+        {
+            self.want_patches(session_id, tool_ids, seen);
+            return Ok(());
+        }
         if let Action::CancelImport = action {
             // Closing the transfer connection discards the staged file.
             self.staged_import = None;
+            return Ok(());
+        }
+        if let Action::ImageDimensions(sources) = action {
+            self.image_dimensions(sources).await;
+            return Ok(());
+        }
+        if let Action::CopyText(text) = action {
+            self.copy_selection(text).await;
             return Ok(());
         }
         // Extension commands use their own connections and never wait for a
@@ -804,6 +1219,46 @@ impl Worker {
             self.cancel_extension_command(session_id).await;
             return Ok(());
         }
+        // So does the `/mcp` manager.
+        if let Action::McpPanel { session_id, closed } = action {
+            self.mcp_panel(session_id, closed);
+            return Ok(());
+        }
+        if let Action::McpControl(request) = action {
+            self.mcp_control(request);
+            return Ok(());
+        }
+        if let Action::McpSwitch(switch) = action {
+            self.mcp_switch(switch);
+            return Ok(());
+        }
+        if let Action::McpCommand {
+            session_id,
+            command,
+        } = action
+        {
+            self.mcp_command(session_id, command);
+            return Ok(());
+        }
+        if let Action::McpReconnect(request) = action {
+            self.mcp_reconnect(request);
+            return Ok(());
+        }
+        if let Action::McpReloaded(session_id) = action {
+            self.mcp_reloaded(session_id);
+            return Ok(());
+        }
+        // So do a chat's inventory reads and reloads, except an idle
+        // ephemeral chat's, which use the worker's connection.
+        if let Action::ReadResources(session_id) = action {
+            self.read_resources(session_id).await;
+            return Ok(());
+        }
+        if let Action::Reload(session_id) = action {
+            self.reload_resources(session_id).await;
+            return Ok(());
+        }
+        // So does `/login`'s Recheck.
         if let Action::CheckProvider {
             session_id,
             provider,
@@ -811,6 +1266,26 @@ impl Worker {
         {
             self.check_provider(session_id, provider).await;
             return Ok(());
+        }
+        if let Action::RefreshExtensionCommands(session_id) = action {
+            self.refresh_extension_commands(session_id);
+            return Ok(());
+        }
+        // Project trust answers its question while the attach waits for it.
+        match action {
+            Action::TrustChoice(choice) => return self.trust_choice(*choice).await,
+            Action::TrustCancel { session_id, digest } => {
+                return self.trust_cancel(session_id, digest).await;
+            }
+            Action::OpenTrust(session_id) => {
+                self.open_trust(session_id).await;
+                return Ok(());
+            }
+            Action::ReadTrust { session_id, read } => {
+                self.reread_trust(session_id, read).await;
+                return Ok(());
+            }
+            _ => {}
         }
         let model_session = match &action {
             Action::ReadChatModels(session_id) => Some(*session_id),
@@ -868,6 +1343,13 @@ impl Worker {
                 self.finish_pending().await?;
             }
             Action::Attach(id) => self.attach(id).await?,
+            Action::AnswerDirectory { question, choice } => {
+                self.answer_directory(*question, choice).await?;
+            }
+            Action::ShowEnvironment(session_id) => self.show_environment(session_id).await?,
+            Action::RefreshEnvironment(session_id) => {
+                self.refresh_environment(session_id).await?;
+            }
             Action::Export {
                 session_id,
                 path,
@@ -888,7 +1370,7 @@ impl Worker {
                 }
                 .await;
                 self.emit(match exported {
-                    // Pi prints an HTML destination as given and a JSONL one resolved.
+                    // Upstream prints an HTML destination as given and a JSONL one resolved.
                     Ok(exported) => Update::Transferred(format!(
                         "Session exported to: {}",
                         match format {
@@ -962,24 +1444,30 @@ impl Worker {
                     .await;
                 }
             },
-            Action::CancelImport => unreachable!("handled before action admission"),
+            Action::CancelImport
+            | Action::ToolPatches { .. }
+            | Action::ImageDimensions(_)
+            | Action::CopyText(_) => {
+                unreachable!("handled before action admission")
+            }
             Action::Picker => self.picker().await?,
             Action::ReadChatModels(_)
             | Action::SetChatModels(_)
+            | Action::Capacity(_)
+            | Action::CapacityCheck
             | Action::CheckProvider { .. }
             | Action::RunExtensionCommand(_)
-            | Action::CancelExtensionCommand(_) => {
+            | Action::CancelExtensionCommand(_)
+            | Action::McpPanel { .. }
+            | Action::McpControl(_)
+            | Action::McpSwitch(_)
+            | Action::McpCommand { .. }
+            | Action::McpReconnect(_)
+            | Action::McpReloaded(_)
+            | Action::ReadResources(_)
+            | Action::Reload(_)
+            | Action::RefreshExtensionCommands(_) => {
                 unreachable!("handled before action admission")
-            }
-            Action::ReloadResources(id) => {
-                if self
-                    .attached
-                    .as_ref()
-                    .is_some_and(|session| session.id == id)
-                {
-                    self.resources(id, true).await;
-                    self.list_extension_commands(id, true);
-                }
             }
             Action::CheckEphemeral => {
                 let mut client = connect(&self.paths).await?;
@@ -1078,7 +1566,13 @@ impl Worker {
             }
             Action::SummarizeBranch(request) => self.start_branch_summary(request).await?,
             Action::Compact(request) => self.start_compaction(request).await?,
-            Action::RunShell(_) | Action::CancelShell { .. } | Action::CancelSummary(_) => {
+            Action::RunShell(_)
+            | Action::CancelShell { .. }
+            | Action::CancelSummary(_)
+            | Action::TrustChoice(_)
+            | Action::TrustCancel { .. }
+            | Action::OpenTrust(_)
+            | Action::ReadTrust { .. } => {
                 unreachable!("handled before action admission")
             }
             Action::Submit {
@@ -1242,6 +1736,7 @@ impl Worker {
                 session,
                 action,
                 draft,
+                ceiling,
             } => {
                 if self
                     .attached
@@ -1255,7 +1750,9 @@ impl Worker {
                         Some(draft),
                     )
                     .await;
-                } else if let Err(error) = self.agent_activity(session, action, &draft).await {
+                } else if let Err(error) =
+                    self.agent_activity(session, action, &draft, ceiling).await
+                {
                     self.error(error, Some(draft)).await;
                 }
             }
@@ -1288,10 +1785,17 @@ impl Worker {
                             .await;
                     } else {
                         self.viewing_older = true;
+                        let summaries = self.summaries_for(branch.session_id, &nodes).await;
+                        let names = match self.attached.clone() {
+                            Some(session) => self.names_for(&session, &nodes).await,
+                            None => Default::default(),
+                        };
                         self.emit(Update::History {
                             branch,
                             nodes,
                             older: true,
+                            summaries,
+                            names,
                         })
                         .await;
                     }
@@ -1307,6 +1811,11 @@ impl Worker {
     }
 
     async fn send_pending(&mut self, pending: &Pending) -> Result<ServerResult, TuiError> {
+        // The chat shown may be ephemeral, and its connection reaches only it.
+        if matches!(pending.after, After::Directory(_)) && self.private_scope.is_some() {
+            let mut client = connect(&self.paths).await?;
+            return exchange(&mut client, pending.action.clone()).await;
+        }
         let row = match &pending.after {
             After::Rename {
                 session_id,
@@ -1331,10 +1840,10 @@ impl Worker {
             let bound = exchange(&mut client, ClientAction::BindSession { session_id }).await?;
             if !matches!(bound, ServerResult::BoundSession { session, ephemeral: actual } if session.id == session_id && actual == ephemeral)
             {
-                return Err(ProtocolError {
-                    code: ErrorCode::NotFound,
-                    message: "Selected session is unavailable.".into(),
-                }
+                return Err(ProtocolError::new(
+                    ErrorCode::NotFound,
+                    "Selected session is unavailable.",
+                )
                 .into());
             }
             return exchange(&mut client, pending.action.clone()).await;
@@ -1366,6 +1875,26 @@ impl Worker {
                     || (matches!(pending.after, After::Delete { .. })
                         && !transient_busy(&error)) =>
             {
+                if let After::Directory(step) = pending.after {
+                    // A retry commits again through this function.
+                    return Box::pin(self.directory_refused(*step, error)).await;
+                }
+                if let After::Refresh(refresh) = pending.after {
+                    return Box::pin(self.refresh_refused(*refresh, error)).await;
+                }
+                let refused = match (&pending.after, &pending.action) {
+                    (After::Submit { draft }, _) => Some(Refused::Turn(draft.clone())),
+                    (After::RunControl, ClientAction::ResumeTurn(_)) => Some(Refused::RunResume),
+                    _ => None,
+                };
+                if let Some(refused) = refused
+                    && let Some(question) =
+                        directory::refused_question(&error, self.private_scope.is_some(), refused)
+                {
+                    self.emit(Update::DirectoryMissing(Box::new(question)))
+                        .await;
+                    return Ok(());
+                }
                 if let After::Delete { session, .. } = pending.after {
                     // An ephemeral chat refuses rebinding once deleted, so a
                     // retry after a lost receipt learns the outcome this way.
@@ -1386,7 +1915,10 @@ impl Worker {
                     return Ok(());
                 }
                 let draft = pending.rejected_draft();
-                self.error(error.into(), draft).await;
+                match environment::unavailable(&error) {
+                    Some(message) => self.emit(Update::Error { message, draft }).await,
+                    None => self.error(error.into(), draft).await,
+                }
                 return Ok(());
             }
             Err(error) => {
@@ -1396,11 +1928,25 @@ impl Worker {
                 {
                     *uncertain = true;
                 }
+                if let After::Directory(step) = &mut pending.after {
+                    step.went_unanswered();
+                }
+                if let After::Refresh(refresh) = &mut pending.after {
+                    refresh.went_unanswered();
+                }
                 let status = match (&pending.after, &error) {
                     (After::Delete { .. }, TuiError::Runtime(RuntimeError::Remote(error)))
                         if transient_busy(error) =>
                     {
                         "The daemon is busy; retrying the delete…".to_owned()
+                    }
+                    // Nothing was accepted; the same command goes again
+                    // until the probe has ended.
+                    (_, TuiError::Runtime(RuntimeError::Remote(error))) if is_probe_hold(error) => {
+                        let doing = error
+                            .message
+                            .trim_end_matches("; retry the same command ID");
+                        format!("Waiting: {doing}; retrying…")
                     }
                     _ => format!("{error}. Command receipt pending; reconnecting."),
                 };
@@ -1436,15 +1982,14 @@ impl Worker {
                 && receipt.command_id == request.id
                 && mail.context.id == MailId(request.id.0)
             {
-                let label = match mail.item.mail.kind {
-                    MailKind::Redirect => "Guidance",
-                    MailKind::Answer => "Answer",
-                    _ => "Mail",
-                };
                 self.emit(Update::Accepted).await;
-                self.emit(Update::AgentNotice(format!(
-                    "{label} delivered to {}.",
-                    mail.item.mail.to
+                let name = self.chat_name(mail.item.mail.to).await;
+                let delivery = mail
+                    .delivery
+                    .as_ref()
+                    .map_or("Sent.", |delivery| delivery.text.as_str());
+                self.emit(Update::AgentNotice(crate::agents::sent_notice(
+                    &name, delivery,
                 )))
                 .await;
                 self.goal_refresh = Some(Instant::now());
@@ -1541,6 +2086,8 @@ impl Worker {
                 self.emit(Update::RestoredInputs(items)).await;
                 self.refresh().await?;
             }
+            (After::Directory(step), result) => self.directory_done(*step, result).await?,
+            (After::Refresh(refresh), result) => self.refresh_done(*refresh, result).await?,
             _ => {
                 return Err(TuiError::Message(
                     "daemon receipt does not match the requested operation".into(),
@@ -1594,8 +2141,13 @@ impl Worker {
 
     async fn attach(&mut self, id: SessionId) -> Result<(), TuiError> {
         self.pending_attach = Some(id);
+        let leaving_private = self.private_scope.is_some_and(|scope| scope != id);
+        if leaving_private && !self.directory_ready_before_bind(id).await {
+            self.pending_attach = None;
+            return Ok(());
+        }
         let response = self.ask(ClientAction::BindSession { session_id: id }).await;
-        let (session, ephemeral) = match response {
+        let (mut session, ephemeral) = match response {
             Ok(ServerResult::BoundSession { session, ephemeral }) if session.id == id => {
                 (session, ephemeral)
             }
@@ -1621,15 +2173,62 @@ impl Worker {
             self.pending_attach = None;
             return Err(TuiError::Message("ephemeral session is unavailable".into()));
         }
+        if !ephemeral && !leaving_private && !self.directory_ready(&mut session).await {
+            self.pending_attach = None;
+            return Ok(());
+        }
         self.private_scope = ephemeral.then_some(id);
         // Before the chat is shown, so its first chat model state already
         // has the flags' model and level. They stay until the chat is shown:
         // a bind that fails first applies them again when it is retried.
-        let setup_error = match self.launch_setup.clone() {
-            Some(setup) => self.apply_launch_setup(id, &setup).await.err(),
-            None => None,
+        // `--approve` and `--no-approve` apply once to each chat the client
+        // opens, before its trust is read.
+        let approve = self.trust.approve_for(id);
+        let setup = match self.launch_setup.clone() {
+            Some(setup) => PreparedSetup { approve, ..setup },
+            None => PreparedSetup {
+                approve,
+                ..PreparedSetup::default()
+            },
         };
+        let setup_error = if setup == PreparedSetup::default() {
+            None
+        } else {
+            let applied = self.apply_launch_setup(id, &setup).await;
+            if applied.is_ok() {
+                self.trust.flags_applied(id);
+            }
+            applied.err()
+        };
+        let held = trust::Held {
+            session,
+            ephemeral,
+            setup_error,
+        };
+        let Some((held, view)) = self.trust_gate(held).await else {
+            return Ok(());
+        };
+        self.finish_attach(held, view, None).await
+    }
+
+    /// Shows a bound chat whose trust step passed: its history, then its
+    /// models, resources and extension commands, then the deferred tree
+    /// change and launch prompt. `view` gives the chat's trust warnings,
+    /// and `status` follows them.
+    async fn finish_attach(
+        &mut self,
+        held: trust::Held,
+        view: Option<ProjectTrustView>,
+        status: Option<String>,
+    ) -> Result<(), TuiError> {
+        let trust::Held {
+            session,
+            ephemeral,
+            setup_error,
+        } = held;
+        let id = session.id;
         self.leave_extension_command(Some(id));
+        self.leave_mcp(Some(id));
         let branch = self.branch(session.active_branch).await?;
         let nodes = self.history(branch.id, None).await?;
         self.attached = Some(session.clone());
@@ -1638,21 +2237,35 @@ impl Worker {
         self.run = None;
         self.goal_card = None;
         self.agent_card = None;
+        self.mailbox = None;
         self.preview = None;
         self.viewing_older = false;
         self.refresh_runs().await?;
+        let summaries = self.summaries_for(id, &nodes).await;
+        let names = self.names_for(&session, &nodes).await;
         self.pending_attach = None;
         self.launch_setup = None;
+        // A refusal of the flags is shown with the chat, which then keeps
+        // whatever the user decides after it.
+        self.trust.flags_applied(id);
         self.emit(Update::Attached {
             ephemeral,
             session: Box::new(session.clone()),
             branch,
             nodes,
             run: self.run.clone(),
+            summaries,
+            names,
         })
         .await;
+        self.directory_shown(id).await;
+        if !ephemeral
+            && let Some(warning) = environment::attach_warning(&self.paths.state, &session)
+        {
+            self.emit(Update::Status(warning.into())).await;
+        }
         if let Some(error) = setup_error {
-            // As in Pi, the launch message goes only to the model the flags
+            // As upstream does, the launch message goes only to the model the flags
             // chose. When they did not apply, it waits in the editor.
             match self
                 .deferred_prompt
@@ -1665,10 +2278,21 @@ impl Worker {
                 None => self.error(error, None).await,
             }
         }
+        if let Some(view) = view {
+            self.emit(Update::Trust {
+                view: Box::new(view),
+                read: trust::Read::Attached,
+            })
+            .await;
+        }
+        if let Some(status) = status {
+            self.emit(Update::Status(status)).await;
+        }
         self.chat_model_state = None;
         self.chat_models(id, None, false).await;
-        self.resources(id, false).await;
+        self.read_resources(id).await;
         self.list_extension_commands(id, false);
+        self.mcp_attached(id);
         self.input_queue = None;
         self.refresh_input_queue(session.id, session.active_branch)
             .await?;
@@ -1710,6 +2334,7 @@ impl Worker {
                 Err(error) => self.error(error, Some(prompt.text)).await,
             }
         }
+        quip_runtime::perf_trace::mark("attach_done");
         Ok(())
     }
 
@@ -1776,8 +2401,8 @@ impl Worker {
             .attached
             .as_ref()
             .is_some_and(|current| current.id == session.id || current.root_id == session.id);
-        if attached {
-            self.forget_attached();
+        if attached && let Some(id) = self.forget_attached() {
+            self.forget_trust(id).await;
         }
         self.emit(Update::Deleted(session)).await;
         if attached {
@@ -1787,24 +2412,28 @@ impl Worker {
         }
     }
 
-    /// Drop every per-chat cache after the attached chat was deleted. An
-    /// ephemeral chat also releases its private connection scope.
-    fn forget_attached(&mut self) {
-        let Some(session) = self.attached.take() else {
-            return;
-        };
+    /// Drop every per-chat cache after the attached chat was deleted, and
+    /// return the chat's id. An ephemeral chat also releases its private
+    /// connection scope.
+    fn forget_attached(&mut self) -> Option<SessionId> {
+        let session = self.attached.take()?;
         let id = session.id;
         self.leave_extension_command(None);
+        self.leave_mcp(None);
         self.branch = None;
         self.run = None;
         self.goal_card = None;
         self.agent_card = None;
+        self.mailbox = None;
         self.goal_refresh = None;
         self.chat_model_state = None;
         self.preview = None;
         self.input_queue = None;
         self.shell = None;
         self.viewing_older = false;
+        self.tool_summaries.forget();
+        self.patches.forget();
+        self.agent_names.forget();
         if self.pending_attach == Some(id) {
             self.pending_attach = None;
         }
@@ -1833,9 +2462,14 @@ impl Worker {
             self.private_scope = None;
             self.client = None;
         }
+        Some(id)
     }
 
     async fn refresh(&mut self) -> Result<(), TuiError> {
+        // An attach waiting at the trust question shows nothing yet.
+        if self.trust.holds_attach() {
+            return self.poll_trust().await;
+        }
         if let Some(id) = self.pending_attach {
             return self.attach(id).await;
         }
@@ -1848,7 +2482,9 @@ impl Worker {
             // The client drops an open import question, so closing the
             // transfer connection discards any file it staged.
             self.staged_import = None;
-            self.forget_attached();
+            if let Some(id) = self.forget_attached() {
+                self.forget_trust(id).await;
+            }
             self.emit(Update::Session(session)).await;
             return self.picker().await;
         }
@@ -1875,10 +2511,14 @@ impl Worker {
         {
             if !self.viewing_older {
                 let nodes = self.history(branch.id, None).await?;
+                let summaries = self.summaries_for(session.id, &nodes).await;
+                let names = self.names_for(&session, &nodes).await;
                 self.emit(Update::History {
                     branch: branch.clone(),
                     nodes,
                     older: false,
+                    summaries,
+                    names,
                 })
                 .await;
             }
@@ -1915,9 +2555,17 @@ impl Worker {
                     stream_id: preview.stream_id.clone(),
                     revision: preview.revision,
                 });
+                self.gpu_wait.phase = Some(preview.phase);
                 self.emit(Update::Preview(preview)).await;
             }
+        } else {
+            self.gpu_wait.phase = None;
         }
+        self.refresh_gpu_wait().await;
+        self.retry_summaries().await;
+        self.refresh_mailbox(session.id).await;
+        // `/reload`'s question reads the folder again while it waits.
+        self.poll_trust().await?;
         if self.goal_refresh.is_some_and(|at| Instant::now() >= at) {
             self.refresh_goal_card(session.id).await;
             self.refresh_agent_card(&session).await;
@@ -1926,6 +2574,47 @@ impl Worker {
             }
         }
         Ok(())
+    }
+
+    /// While the run waits for its model, ask a managed llama.cpp engine
+    /// whether the model dispatch waits for the GPU. A daemon that cannot
+    /// say, such as one from before the GPU wait, shows nothing, and one that
+    /// does not answer within two seconds is asked again at the next poll.
+    async fn refresh_gpu_wait(&mut self) {
+        let message = if self.gpu_wait.phase == Some(TurnPhase::WaitingForModel) {
+            if self
+                .gpu_wait
+                .checked
+                .is_some_and(|at| at.elapsed() < GPU_WAIT_POLL)
+                || self
+                    .gpu_wait
+                    .backend
+                    .is_some_and(|backend| backend != EngineBackend::LlamaCpp)
+            {
+                return;
+            }
+            self.gpu_wait.checked = Some(Instant::now());
+            let status = self.ask(ClientAction::Engine(EngineCommand::Status));
+            match tokio::time::timeout(GPU_WAIT_TIMEOUT, status).await {
+                Ok(Ok(ServerResult::Engine(status))) => {
+                    self.gpu_wait.backend = Some(status.backend);
+                    status.gpu_wait
+                }
+                Ok(_) => None,
+                Err(_) => {
+                    // The reply may still arrive on this connection.
+                    self.client = None;
+                    None
+                }
+            }
+        } else {
+            self.gpu_wait.checked = None;
+            None
+        };
+        if message != self.gpu_wait.message {
+            self.gpu_wait.message = message.clone();
+            self.emit(Update::GpuWait(message)).await;
+        }
     }
 
     async fn refresh_input_queue(

@@ -1,209 +1,16 @@
-//! Idle release against an in-process fake of the llama.cpp router API. A real
-//! `sleep` process stands in for the model's child server, so the tests observe
-//! that an unload ends a process rather than only changing a status string.
+//! Idle release against the in-process fake of the llama.cpp router API. A
+//! real `sleep` process stands in for the model's child server, so the tests
+//! observe that an unload ends a process rather than only changing a status
+//! string.
 
 use super::*;
-use crate::engine::llama::model_activity;
+use crate::engine::llama::{
+    fake_router::{FakeRouter, MetricsScript, RouterState, alive},
+    model_activity,
+};
 use quip_types::EngineActivity;
-use rustix::process::{Pid, test_kill_process};
-use serde_json::{Value, json};
-use std::{
-    net::{Ipv4Addr, SocketAddr, SocketAddrV4},
-    sync::Mutex,
-};
-use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-    net::{TcpListener, TcpStream},
-    process::{Child, Command},
-};
 
-const KEY: &str = "fixture-api-key";
-const MODEL: &str = "local-qwen4";
 const IDLE: Duration = Duration::from_millis(250);
-
-#[derive(Default)]
-struct RouterState {
-    status: &'static str,
-    processing: u64,
-    deferred: u64,
-    unload_requests: usize,
-    unload_delay: Duration,
-    model: Option<Child>,
-}
-
-#[derive(Clone)]
-struct FakeRouter {
-    address: SocketAddrV4,
-    state: Arc<Mutex<RouterState>>,
-}
-
-impl FakeRouter {
-    async fn start() -> Self {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        let SocketAddr::V4(address) = listener.local_addr().unwrap() else {
-            unreachable!("bound an IPv4 listener")
-        };
-        let router = Self {
-            address,
-            state: Arc::new(Mutex::new(RouterState {
-                status: "unloaded",
-                ..RouterState::default()
-            })),
-        };
-        let serving = router.clone();
-        tokio::spawn(async move {
-            while let Ok((stream, _)) = listener.accept().await {
-                tokio::spawn(serving.clone().serve(stream));
-            }
-        });
-        router
-    }
-
-    fn router(&self, owned: bool) -> Router {
-        Router {
-            control: Arc::new(Control::new(self.address, KEY.into()).unwrap()),
-            model_id: MODEL.into(),
-            owned: Arc::new(move || owned),
-        }
-    }
-
-    fn with<T>(&self, change: impl FnOnce(&mut RouterState) -> T) -> T {
-        change(&mut self.state.lock().unwrap())
-    }
-
-    fn status(&self) -> &'static str {
-        self.with(|state| state.status)
-    }
-
-    fn unload_requests(&self) -> usize {
-        self.with(|state| state.unload_requests)
-    }
-
-    fn model_pid(&self) -> Option<u32> {
-        self.with(|state| state.model.as_ref().and_then(Child::id))
-    }
-
-    /// Send an inference request directly, as the provider would after dispatch.
-    async fn request(&self) {
-        let response = reqwest::Client::new()
-            .post(format!("http://{}/v1/chat/completions", self.address))
-            .bearer_auth(KEY)
-            .body(json!({"model": MODEL}).to_string())
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), reqwest::StatusCode::OK);
-    }
-
-    async fn wait_for(&self, status: &str) {
-        timeout(Duration::from_secs(10), async {
-            while self.status() != status {
-                sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .unwrap_or_else(|_| panic!("router never reported {status}"));
-    }
-
-    async fn serve(self, stream: TcpStream) {
-        let mut stream = BufReader::new(stream);
-        let mut line = String::new();
-        if stream.read_line(&mut line).await.unwrap_or(0) == 0 {
-            return;
-        }
-        let mut request = line.split_whitespace();
-        let method = request.next().unwrap_or_default().to_owned();
-        let path = request.next().unwrap_or_default().to_owned();
-        let (mut length, mut authorized) = (0, false);
-        loop {
-            line.clear();
-            if stream.read_line(&mut line).await.unwrap_or(0) == 0 || line == "\r\n" {
-                break;
-            }
-            if let Some((name, value)) = line.split_once(':') {
-                let value = value.trim();
-                if name.eq_ignore_ascii_case("content-length") {
-                    length = value.parse().unwrap();
-                } else if name.eq_ignore_ascii_case("authorization") {
-                    authorized = value == format!("Bearer {KEY}");
-                }
-            }
-        }
-        let mut body = vec![0; length];
-        stream.read_exact(&mut body).await.unwrap();
-        let (status, reply) = if authorized {
-            self.respond(&method, &path, &body)
-        } else {
-            ("401 Unauthorized", "{}".to_owned())
-        };
-        let response = format!(
-            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
-            reply.len()
-        );
-        let _ = stream.get_mut().write_all(response.as_bytes()).await;
-        let _ = stream.get_mut().shutdown().await;
-    }
-
-    fn respond(&self, method: &str, path: &str, body: &[u8]) -> (&'static str, String) {
-        let mut state = self.state.lock().unwrap();
-        match (method, path) {
-            ("GET", "/v1/models") => (
-                "200 OK",
-                json!({"data": [{"id": MODEL, "status": {"value": state.status}}]}).to_string(),
-            ),
-            ("GET", "/metrics?model=local-qwen4&autoload=false") => (
-                "200 OK",
-                format!(
-                    "llamacpp:requests_processing {}\nllamacpp:requests_deferred {}\n",
-                    state.processing, state.deferred
-                ),
-            ),
-            ("POST", "/models/unload") => {
-                assert_eq!(
-                    serde_json::from_slice::<Value>(body).unwrap(),
-                    json!({"model": MODEL})
-                );
-                if !matches!(state.status, "loaded" | "sleeping") {
-                    return ("400 Bad Request", r#"{"error":"not running"}"#.into());
-                }
-                state.unload_requests += 1;
-                // Like llama.cpp, keep reporting the model until its child exits.
-                let model = state.model.take();
-                let delay = state.unload_delay;
-                let shared = self.state.clone();
-                tokio::spawn(async move {
-                    sleep(delay).await;
-                    if let Some(mut model) = model {
-                        model.kill().await.unwrap();
-                    }
-                    shared.lock().unwrap().status = "unloaded";
-                });
-                ("200 OK", r#"{"success":true}"#.into())
-            }
-            ("POST", "/v1/chat/completions") => {
-                // The router loads an unloaded model for the request.
-                if state.status == "unloaded" {
-                    state.model = Some(spawn_model());
-                    state.status = "loaded";
-                }
-                ("200 OK", "{}".into())
-            }
-            _ => ("404 Not Found", "{}".into()),
-        }
-    }
-}
-
-fn spawn_model() -> Child {
-    Command::new("/bin/sleep")
-        .arg("600")
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap()
-}
-
-fn alive(pid: u32) -> bool {
-    test_kill_process(Pid::from_raw(pid as i32).unwrap()).is_ok()
-}
 
 struct Controller(tokio::task::JoinHandle<()>);
 
@@ -230,10 +37,12 @@ fn control_with(
     )))
 }
 
-/// One gated inference request, the way the executor admits and dispatches it.
+/// One gated inference request, the way the executor admits and dispatches
+/// it: the dispatch check loads an unloaded model before the request.
 async fn infer(activity: &Arc<Activity>, router: &FakeRouter) -> ActivityLease {
     let lease = activity.lease();
     activity.settled().await;
+    router.load().await;
     router.request().await;
     lease
 }
@@ -302,6 +111,138 @@ async fn router_activity_outside_quip_leases_keeps_the_model_loaded() {
     assert!(!alive(model));
 }
 
+/// Requests sent straight to the router, as a benchmark holding the
+/// router's key would, every third of an idle period for `periods` periods.
+async fn direct_requests(router: &FakeRouter, periods: u32) {
+    for _ in 0..periods * 3 {
+        router.request().await;
+        sleep(IDLE / 3).await;
+    }
+}
+
+#[tokio::test]
+async fn direct_requests_that_advance_the_token_counters_keep_the_model_loaded() {
+    let router = FakeRouter::start().await;
+    let activity = Activity::new();
+    let _controller = control(&activity, &router);
+    drop(infer(&activity, &router).await);
+    let model = router.model_pid().unwrap();
+    // Each request finishes at once, so the router never reports one in
+    // progress at a check. Only the counters show the work.
+    direct_requests(&router, 4).await;
+    assert_eq!(router.unload_requests(), 0);
+    assert!(alive(model));
+
+    // Once the direct client stops, the counters stay put and the idle
+    // period runs out.
+    let stopped = Instant::now();
+    router.wait_for("unloaded").await;
+    assert!(stopped.elapsed() >= IDLE / 2, "{:?}", stopped.elapsed());
+    assert_eq!(router.unload_requests(), 1);
+    assert!(!alive(model));
+}
+
+#[test]
+fn the_fake_router_prints_counters_as_the_pinned_server_does() {
+    use crate::engine::llama::fake_router::stream_double;
+    for (value, printed) in [
+        (0.0, "0"),
+        (4_096.0, "4096"),
+        (164.598_2, "164.598"),
+        (1_234_567.0, "1.23457e+06"),
+        (1_234_569.0, "1.23457e+06"),
+        (12_000_000.0, "1.2e+07"),
+        (0.002, "0.002"),
+    ] {
+        assert_eq!(stream_double(value), printed);
+    }
+}
+
+#[tokio::test]
+async fn direct_requests_below_the_printed_token_precision_still_keep_the_model_loaded() {
+    let router = FakeRouter::start().await;
+    let activity = Activity::new();
+    let _controller = control(&activity, &router);
+    drop(infer(&activity, &router).await);
+    let model = router.model_pid().unwrap();
+    // A long benchmark session pushed the token and decode totals past the
+    // printed precision, so the dozen requests below leave their printed
+    // values unchanged. Only the seconds show each request.
+    router.with(|state| {
+        state.prompt_tokens = 123_456_000;
+        state.predicted_tokens = 12_345_600;
+        state.prompt_seconds = 164.5;
+        state.predicted_seconds = 950.0;
+        state.decodes = 125_000_000;
+    });
+    direct_requests(&router, 4).await;
+    assert_eq!(router.unload_requests(), 0);
+    assert!(alive(model));
+    router.wait_for("unloaded").await;
+    assert!(!alive(model));
+}
+
+#[tokio::test]
+async fn a_load_quip_did_not_request_restarts_the_idle_period() {
+    let idle = Duration::from_millis(500);
+    let router = FakeRouter::start().await;
+    let activity = Activity::new();
+    let _controller = Controller(tokio::spawn(run(
+        activity.clone(),
+        Arc::default(),
+        router.router(true),
+        idle,
+    )));
+    // A direct client loads the model without any Quip lease, so Quip's own
+    // activity says the router has been idle since the controller started
+    // and read the router.
+    sleep(idle / 5).await;
+    let loaded = Instant::now();
+    router.load().await;
+    let model = router.model_pid().unwrap();
+    router.wait_for("unloaded").await;
+    // The first check saw the new worker and restarted the idle period; the
+    // second found nothing new.
+    assert!(loaded.elapsed() >= idle * 3 / 2, "{:?}", loaded.elapsed());
+    assert_eq!(router.unload_requests(), 1);
+    assert!(!alive(model));
+}
+
+#[tokio::test]
+async fn unchanged_token_counters_let_the_idle_period_run_out() {
+    let router = FakeRouter::start().await;
+    let activity = Activity::new();
+    let _controller = control(&activity, &router);
+    let lease = infer(&activity, &router).await;
+    let model = router.model_pid().unwrap();
+    // Quip's own request advanced the counters while its lease was held.
+    assert!(router.with(|state| state.prompt_tokens) > 0);
+    drop(lease);
+    router.wait_for("unloaded").await;
+    assert_eq!(router.unload_requests(), 1);
+    assert!(!alive(model));
+}
+
+#[tokio::test]
+async fn an_unreadable_metrics_page_keeps_the_model_loaded_as_before() {
+    let router = FakeRouter::start().await;
+    let activity = Activity::new();
+    drop(infer(&activity, &router).await);
+    let model = router.model_pid().unwrap();
+    router.with(|state| state.metrics = MetricsScript::Unreadable);
+    let _controller = control(&activity, &router);
+    // The busy check cannot read the router, so nothing is unloaded.
+    sleep(IDLE * 3).await;
+    assert_eq!(router.unload_requests(), 0);
+    assert!(alive(model));
+
+    // A server without token counters is idle once its gauges say so.
+    router.with(|state| state.metrics = MetricsScript::RequestsOnly);
+    router.wait_for("unloaded").await;
+    assert_eq!(router.unload_requests(), 1);
+    assert!(!alive(model));
+}
+
 #[tokio::test]
 async fn a_prepared_engine_stop_suspends_idle_release() {
     let router = FakeRouter::start().await;
@@ -364,6 +305,7 @@ async fn a_request_admitted_during_an_unload_waits_for_the_child_to_exit() {
     activity.settled().await;
     assert_eq!(router.status(), "unloaded");
     assert!(!alive(first));
+    router.load().await;
     router.request().await;
     assert!(alive(router.model_pid().unwrap()));
     drop(lease);
@@ -465,6 +407,41 @@ fn unload_waits_for_every_lease_and_a_full_idle_period() {
         activity.settled().await;
         assert!(transition.try_write_owned().is_ok());
         drop(waiting);
+    });
+}
+
+#[test]
+fn a_gpu_wait_lets_the_idle_period_run_despite_the_leases_queued_behind_it() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let activity = Activity::new();
+        let transition = Arc::new(RwLock::new(()));
+        let begin =
+            |idle| activity.begin_unload(idle, transition.clone().try_read_owned().unwrap());
+        let (waiting, queued) = (activity.lease(), activity.lease());
+        assert!(begin(Duration::ZERO).is_none());
+        let wait = activity.wait_for_gpu();
+        // The idle period starts with the wait.
+        assert!(begin(Duration::from_secs(60)).is_none());
+        let unloading = begin(Duration::ZERO).unwrap();
+        // The next reading waits for the unload to end.
+        let mut reading = Box::pin(wait.reading());
+        assert!(
+            timeout(Duration::from_millis(20), &mut reading)
+                .await
+                .is_err()
+        );
+        drop(unloading);
+        let reading = reading.await;
+        // Ending the wait makes the leases hold the model again.
+        drop(wait);
+        drop(reading);
+        assert!(begin(Duration::ZERO).is_none());
+        drop((waiting, queued));
+        assert!(begin(Duration::ZERO).is_some());
     });
 }
 

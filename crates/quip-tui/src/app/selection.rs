@@ -1,0 +1,683 @@
+//! Fullscreen mouse selection, after the upstream 1.8.0 `TuiAltScreen`.
+//!
+//! A left drag selects transcript text cell by cell, a double click selects a word and a triple
+//! click a line; a drag after either extends the selection by whole words or lines. Dragging
+//! onto the transcript's first or last row scrolls it. Releasing the button copies the
+//! selection, and a flash at the top right of the screen reports the copy. Points are document
+//! rows and display columns, so a selection stays on its text while the view scrolls or output
+//! arrives below it.
+
+use super::App;
+use crate::{app::render::truncate, network::Action, transcript::safe_text};
+use ratatui::{
+    buffer::Buffer,
+    layout::{Position, Rect},
+    style::{Modifier, Style},
+    text::Line,
+};
+use std::time::{Duration, Instant};
+use tokio::sync::mpsc;
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
+
+/// The upstream `DOUBLE_CLICK_INTERVAL_MS`: presses on the same word this close together count up.
+const CLICK_INTERVAL: Duration = Duration::from_millis(500);
+/// A drag held on the transcript's first or last row scrolls it one row this often.
+const AUTO_SCROLL_INTERVAL: Duration = Duration::from_millis(50);
+/// How long a flash shows: the upstream default, and its `COPY_ERROR_FLASH_DURATION_MS` for a copy that
+/// failed.
+pub(super) const FLASH_DURATION: Duration = Duration::from_millis(1000);
+pub(super) const ERROR_FLASH_DURATION: Duration = Duration::from_millis(5000);
+/// iTerm2's default word characters, which the upstream fullscreen word selection joins words across.
+const JOINERS: [&str; 7] = ["/", "-", "+", "\\", "~", "_", "."];
+
+/// A cell of the document: an absolute row and a display column.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct DocPoint {
+    pub row: usize,
+    pub col: usize,
+    /// Set when `col` is the column after a selected word or line, rather than the cell under
+    /// the pointer, which a selection includes.
+    pub boundary: bool,
+}
+
+impl DocPoint {
+    pub fn at(row: usize, col: usize) -> Self {
+        Self {
+            row,
+            col,
+            boundary: false,
+        }
+    }
+
+    fn before(self, other: Self) -> bool {
+        (self.row, self.col) < (other.row, other.col)
+    }
+
+    fn same_cell(self, other: Self) -> bool {
+        (self.row, self.col) == (other.row, other.col)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Unit {
+    #[default]
+    Char,
+    Word,
+    Line,
+}
+
+/// The last press, which a double or triple click continues.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ClickHistory {
+    at: Instant,
+    count: u8,
+    row: usize,
+    /// The columns of the word under the press.
+    word: (usize, usize),
+}
+
+/// A drag held on the transcript's first or last row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AutoScroll {
+    /// -1 scrolls up and 1 down.
+    direction: isize,
+    /// The pointer's last cell.
+    pointer: (u16, u16),
+    next: Instant,
+}
+
+/// The upstream selection state: an anchor and a head that the pointer moves, with the unit a press
+/// chose.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct Selection {
+    anchor: Option<DocPoint>,
+    head: Option<DocPoint>,
+    unit: Unit,
+    /// The word or line a double or triple click selected; a drag keeps it selected.
+    initial: Option<(DocPoint, DocPoint)>,
+    /// The left button went down in the transcript and has not come up.
+    pressed: bool,
+    dragged: bool,
+    clicks: Option<ClickHistory>,
+    auto_scroll: Option<AutoScroll>,
+}
+
+/// A transient message at the top right of the fullscreen view, an entry of the upstream
+/// `AltScreenFlashContainer`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Flash {
+    text: String,
+    until: Instant,
+}
+
+/// The document rows of the last frame, which selections read their text from.
+pub(super) struct Rows<'a> {
+    lines: &'a [Line<'static>],
+    width: usize,
+}
+
+impl<'a> Rows<'a> {
+    pub fn new(lines: &'a [Line<'static>], width: usize) -> Self {
+        Self { lines, width }
+    }
+
+    /// A row's text as the frame laid it out, cut at the frame's width. Upstream pads text and
+    /// Markdown lines to the full width with spaces, so a row with any text is padded the same
+    /// way, while an empty row stays empty, as the upstream spacers do.
+    pub fn text(&self, row: usize) -> String {
+        let Some(line) = self.lines.get(row) else {
+            return String::new();
+        };
+        let mut text = String::new();
+        let mut remaining = self.width;
+        'spans: for span in &line.spans {
+            for grapheme in span.content.graphemes(true) {
+                let width = grapheme.width();
+                if width > remaining {
+                    break 'spans;
+                }
+                remaining -= width;
+                text.push_str(grapheme);
+            }
+        }
+        if !text.is_empty() {
+            text.extend(std::iter::repeat_n(' ', remaining));
+        }
+        text
+    }
+
+    /// A row as the screen shows it, which the highlight reads. With the scrollbar, that is the upstream
+    /// screen line after `paintScrollbar`: the row cut before the last column and padded up to
+    /// it, then the scrollbar's cell, so every row reaches the scrollbar, a blank one included.
+    fn screen_text(&self, row: usize, scrollbar: bool) -> String {
+        if !scrollbar || self.width == 0 {
+            return self.text(row);
+        }
+        let mut text = Rows::new(self.lines, self.width - 1).text(row);
+        let padding = self.width - 1 - columns(&text);
+        text.extend(std::iter::repeat_n(' ', padding));
+        text.push('│');
+        text
+    }
+}
+
+impl Selection {
+    /// The upstream left press: count the click, then anchor a cell, or select the word or the line
+    /// under it for a second or third click on the same word.
+    pub fn press(&mut self, point: DocPoint, rows: &Rows<'_>, now: Instant) {
+        self.auto_scroll = None;
+        self.pressed = true;
+        let text = rows.text(point.row);
+        let word = word_at(&text, point.col).map(|(start, end)| span(point.row, start, end));
+        let count = self.count_click(point.row, word, now);
+        let range = match count {
+            2 => word,
+            3 => Some(span(point.row, 0, columns(&text))),
+            _ => None,
+        };
+        self.unit = match (range, count) {
+            (Some(_), 2) => Unit::Word,
+            (Some(_), _) => Unit::Line,
+            (None, _) => Unit::Char,
+        };
+        self.initial = range;
+        self.anchor = Some(range.map_or(point, |range| range.0));
+        self.head = Some(range.map_or(point, |range| range.1));
+        self.dragged = false;
+    }
+
+    /// The upstream `getClickCount`: presses on the same word within the interval count one to
+    /// three, then start over. A press with no word under it counts one and is forgotten.
+    fn count_click(&mut self, row: usize, word: Option<(DocPoint, DocPoint)>, now: Instant) -> u8 {
+        let word = word.map(|(start, end)| (start.col, end.col));
+        let count = match (word, self.clicks) {
+            (Some(word), Some(previous))
+                if now.saturating_duration_since(previous.at) <= CLICK_INTERVAL
+                    && previous.row == row
+                    && previous.word == word =>
+            {
+                previous.count % 3 + 1
+            }
+            _ => 1,
+        };
+        self.clicks = word.map(|word| ClickHistory {
+            at: now,
+            count,
+            row,
+            word,
+        });
+        count
+    }
+
+    /// A left drag to `point`. Returns false when no press in the transcript started one.
+    pub fn drag(&mut self, point: DocPoint, rows: &Rows<'_>) -> bool {
+        if !self.pressed || self.anchor.is_none() {
+            return false;
+        }
+        self.dragged = true;
+        self.clicks = None;
+        self.extend(point, rows);
+        true
+    }
+
+    /// The left button came up at `point`. Returns `None` when no press in the transcript
+    /// started a selection, and otherwise whether this was a plain click: a single press
+    /// released on its own cell without a drag.
+    pub fn release(&mut self, point: DocPoint, rows: &Rows<'_>) -> Option<bool> {
+        if !self.pressed {
+            return None;
+        }
+        self.pressed = false;
+        self.auto_scroll = None;
+        let anchor = self.anchor?;
+        self.extend(point, rows);
+        Some(!self.dragged && self.unit == Unit::Char && anchor.same_cell(point))
+    }
+
+    /// The upstream `updateSelectionFocus`: move the head to `point`, or for a word or line selection,
+    /// to the end of the word or line there that lies away from the one first selected.
+    pub fn extend(&mut self, point: DocPoint, rows: &Rows<'_>) {
+        let Some(initial) = self.initial.filter(|_| self.unit != Unit::Char) else {
+            self.head = Some(point);
+            return;
+        };
+        let text = rows.text(point.row);
+        let range = match self.unit {
+            Unit::Word => word_at(&text, point.col).map(|(start, end)| span(point.row, start, end)),
+            _ => Some(span(point.row, 0, columns(&text))),
+        };
+        let Some(range) = range else {
+            return;
+        };
+        if range.0.before(initial.0) {
+            self.anchor = Some(initial.1);
+            self.head = Some(range.0);
+        } else {
+            self.anchor = Some(initial.0);
+            self.head = Some(range.1);
+        }
+    }
+
+    /// The selected span from its first point to its last, or `None` when nothing is selected.
+    pub fn bounds(&self) -> Option<(DocPoint, DocPoint)> {
+        let (anchor, head) = (self.anchor?, self.head?);
+        if anchor.same_cell(head) {
+            None
+        } else if anchor.before(head) {
+            Some((anchor, head))
+        } else {
+            Some((head, anchor))
+        }
+    }
+
+    /// The upstream `getActiveSelectionText`: each row's selected cells without trailing whitespace,
+    /// joined with newlines. Wrapped rows stay separate lines. `None` when that is empty.
+    pub fn text(&self, rows: &Rows<'_>) -> Option<String> {
+        let (start, end) = self.bounds()?;
+        let mut text = String::new();
+        for row in start.row..=end.row {
+            if row > start.row {
+                text.push('\n');
+            }
+            let line = rows.text(row);
+            let (from, to) = selected_columns(&line, row, (start, end), 0, usize::MAX);
+            let selected = super::search::slice_columns(&line, from, to.saturating_sub(from));
+            text.push_str(js_trim_end(selected));
+        }
+        (!text.is_empty()).then_some(text)
+    }
+
+    /// The upstream `clearTextSelection`: drop the selection and any press or drag, but keep the click
+    /// history.
+    pub fn clear(&mut self) {
+        *self = Self {
+            clicks: self.clicks,
+            ..Self::default()
+        };
+    }
+
+    /// The upstream `resetTextSelection`: also forget the last click.
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// The upstream focus-out handling: a drag in progress ends and its selection goes, while a
+    /// selection already released stays. Returns whether the screen must redraw.
+    pub fn focus_lost(&mut self) -> bool {
+        let pressed = self.pressed;
+        let visible = pressed && self.bounds().is_some();
+        self.pressed = false;
+        self.dragged = false;
+        self.auto_scroll = None;
+        self.clicks = None;
+        if pressed {
+            self.anchor = None;
+            self.head = None;
+            self.unit = Unit::Char;
+            self.initial = None;
+        }
+        visible
+    }
+
+    /// The upstream `updateSelectionAutoScroll`: a drag on the first transcript row scrolls up and one
+    /// on the last row scrolls down, one row per interval while it stays there.
+    fn hold_edge(&mut self, direction: isize, pointer: (u16, u16), now: Instant) {
+        if direction == 0 {
+            self.auto_scroll = None;
+        } else if let Some(auto) = &mut self.auto_scroll {
+            auto.direction = direction;
+            auto.pointer = pointer;
+        } else {
+            self.auto_scroll = Some(AutoScroll {
+                direction,
+                pointer,
+                next: now + AUTO_SCROLL_INTERVAL,
+            });
+        }
+    }
+}
+
+fn span(row: usize, start: usize, end: usize) -> (DocPoint, DocPoint) {
+    (
+        DocPoint::at(row, start),
+        DocPoint {
+            row,
+            col: end,
+            boundary: true,
+        },
+    )
+}
+
+/// The display columns `text` covers, grapheme by grapheme as the terminal draws it.
+fn columns(text: &str) -> usize {
+    text.graphemes(true).map(UnicodeWidthStr::width).sum()
+}
+
+/// The upstream `getGraphemeCellRange`: the cells of the grapheme drawn at `column`.
+fn grapheme_cells(text: &str, column: usize) -> Option<(usize, usize)> {
+    let mut start = 0;
+    for grapheme in text.graphemes(true) {
+        let width = grapheme.width();
+        if width > 0 && (start..start + width).contains(&column) {
+            return Some((start, start + width));
+        }
+        start += width;
+    }
+    None
+}
+
+/// The upstream `getWordSelection`: the word segment at `column` and the selectable segments joined to
+/// it, or the other segment there, such as a run of spaces. `None` past the end of the text.
+/// A segment is selectable when it holds a letter or digit or is a joiner, and two selectable
+/// neighbors join when either is a joiner.
+fn word_at(text: &str, column: usize) -> Option<(usize, usize)> {
+    struct Segment {
+        start: usize,
+        end: usize,
+        selectable: bool,
+        joiner: bool,
+    }
+    let mut segments = Vec::new();
+    let mut start = 0;
+    for segment in text.split_word_bounds() {
+        let end = start + columns(segment);
+        let joiner = JOINERS.contains(&segment);
+        segments.push(Segment {
+            start,
+            end,
+            selectable: joiner || segment.chars().any(char::is_alphanumeric),
+            joiner,
+        });
+        start = end;
+    }
+    let clicked = segments
+        .iter()
+        .position(|segment| (segment.start..segment.end).contains(&column))?;
+    let joins = |left: &Segment, right: &Segment| {
+        left.selectable && right.selectable && (left.joiner || right.joiner)
+    };
+    let mut first = clicked;
+    while first > 0 && joins(&segments[first - 1], &segments[first]) {
+        first -= 1;
+    }
+    let mut last = clicked;
+    while last + 1 < segments.len() && joins(&segments[last], &segments[last + 1]) {
+        last += 1;
+    }
+    Some((segments[first].start, segments[last].end))
+}
+
+/// The upstream `getSelectionColumns`: the cells of `line`, document row `row`, that `bounds` covers
+/// between `min` and `max`. The first row starts at the whole grapheme under its point, and
+/// the last row ends after the grapheme under its point, or at its boundary.
+fn selected_columns(
+    line: &str,
+    row: usize,
+    (start, end): (DocPoint, DocPoint),
+    min: usize,
+    max: usize,
+) -> (usize, usize) {
+    let width = columns(line);
+    let mut from = min;
+    let mut to = width.min(max);
+    if row == start.row {
+        from = grapheme_cells(line, start.col).map_or(start.col.min(width), |cells| cells.0);
+    }
+    if row == end.row {
+        to = if end.boundary {
+            end.col.min(width)
+        } else {
+            grapheme_cells(line, end.col).map_or((end.col + 1).min(width), |cells| cells.1)
+        };
+    }
+    (from.max(min), to.min(max))
+}
+
+/// JavaScript's `trimEnd`, which `String.prototype` whitespace defines: Unicode spaces and line
+/// breaks and U+FEFF, but not U+0085.
+fn js_trim_end(text: &str) -> &str {
+    text.trim_end_matches(|ch: char| (ch.is_whitespace() && ch != '\u{0085}') || ch == '\u{feff}')
+}
+
+impl App {
+    /// The last frame's document, which selections read.
+    pub(super) fn selection_rows(&self) -> Rows<'_> {
+        Rows::new(&self.view.document, usize::from(self.view.area.width))
+    }
+
+    /// The upstream `getScrollSelectionPoint`: the document cell under a screen cell, with the row held
+    /// to the transcript rows on screen and the column to the transcript's width.
+    fn document_point(&self, column: u16, row: u16) -> Option<DocPoint> {
+        let area = self.view.area;
+        if area.is_empty() {
+            return None;
+        }
+        let y = row.clamp(area.y, area.bottom() - 1) - area.y;
+        let last = self.view.document.len().saturating_sub(1);
+        let col = column.saturating_sub(area.x).min(area.width - 1);
+        Some(DocPoint::at(
+            (self.scroll.top() + usize::from(y)).min(last),
+            usize::from(col),
+        ))
+    }
+
+    /// Selection's part of `mouse()`, after the settings modal and the jump button. Returns
+    /// `None` for events it leaves to the wheel arms, and otherwise whether to redraw.
+    pub(super) fn select_mouse(
+        &mut self,
+        mouse: crossterm::event::MouseEvent,
+        actions: &mpsc::Sender<Action>,
+    ) -> Option<bool> {
+        use crossterm::event::{MouseButton, MouseEventKind};
+        if !self.fullscreen {
+            return None;
+        }
+        let now = Instant::now();
+        match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                if !self
+                    .view
+                    .area
+                    .contains(Position::new(mouse.column, mouse.row))
+                {
+                    // Only transcript rows are selectable; a press in the dock drops the
+                    // selection.
+                    let visible = self.selection.bounds().is_some();
+                    self.selection.reset();
+                    return Some(visible);
+                }
+                let point = self.document_point(mouse.column, mouse.row)?;
+                let rows = Rows::new(&self.view.document, usize::from(self.view.area.width));
+                self.selection.press(point, &rows, now);
+                Some(true)
+            }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                let point = self.document_point(mouse.column, mouse.row)?;
+                let area = self.view.area;
+                let rows = Rows::new(&self.view.document, usize::from(area.width));
+                if !self.selection.drag(point, &rows) {
+                    return Some(false);
+                }
+                let direction = if mouse.row <= area.y {
+                    -1
+                } else if mouse.row >= area.bottom() - 1 {
+                    1
+                } else {
+                    0
+                };
+                self.selection
+                    .hold_edge(direction, (mouse.column, mouse.row), now);
+                Some(true)
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                let point = self.document_point(mouse.column, mouse.row)?;
+                let rows = Rows::new(&self.view.document, usize::from(self.view.area.width));
+                let released = self.selection.release(point, &rows);
+                // The upstream order for a click, a left press and release on one cell with no drag
+                // between them: the OSC 8 link under it opens (PX13), then the item it hit
+                // toggles, and a click nothing takes drops the selection. A click's selection is
+                // a single cell, which shows nothing, so it is dropped either way.
+                if released? {
+                    self.click(mouse.column, mouse.row);
+                    self.selection.clear();
+                } else if let Some(text) = self.selection.text(&rows) {
+                    // Upstream copies on release while `fullscreenCopyOnSelect` is on, its default.
+                    // The worker copies, so a slow clipboard tool never holds the screen.
+                    if actions.try_send(Action::CopyText(text)).is_err() {
+                        self.screen_flash("Copy failed", ERROR_FLASH_DURATION);
+                    }
+                }
+                Some(true)
+            }
+            _ => None,
+        }
+    }
+
+    /// The upstream focus-out: a drag in progress ends, and a transcript search label loses its hover
+    /// underline. Returns whether the screen must redraw.
+    pub(super) fn focus_lost(&mut self) -> bool {
+        let selection = self.selection.focus_lost();
+        let hover = self
+            .search
+            .as_mut()
+            .is_some_and(super::search::Search::clear_hover);
+        selection || hover
+    }
+
+    /// The upstream fullscreen `flash`: show `text` at the top right for `lasts`, below any flash
+    /// already showing.
+    pub(super) fn screen_flash(&mut self, text: &str, lasts: Duration) {
+        self.flashes.push(Flash {
+            text: safe_text(text),
+            until: Instant::now() + lasts,
+        });
+    }
+
+    /// Report a copy the worker finished: upstream flashes `Copied!`, or the error, or `Copy failed`
+    /// when the error has no message.
+    pub(super) fn copied(&mut self, result: Result<(), String>) {
+        match result {
+            Ok(()) => self.screen_flash("Copied!", FLASH_DURATION),
+            Err(error) if error.trim().is_empty() => {
+                self.screen_flash("Copy failed", ERROR_FLASH_DURATION);
+            }
+            Err(error) => self.screen_flash(&error, ERROR_FLASH_DURATION),
+        }
+    }
+
+    /// When the pointer's timers next need the event loop: a flash ends or a drag held on the
+    /// transcript's edge scrolls.
+    pub(super) fn pointer_deadline(&self) -> Option<Instant> {
+        let flashes = self.flashes.iter().map(|flash| flash.until);
+        flashes
+            .chain(self.selection.auto_scroll.map(|auto| auto.next))
+            .min()
+    }
+
+    /// Run the pointer's timers that are due. Returns whether to redraw.
+    pub(super) fn poll_pointer(&mut self, now: Instant) -> bool {
+        let flashes = self.flashes.len();
+        self.flashes.retain(|flash| flash.until > now);
+        let expired = self.flashes.len() != flashes;
+        self.auto_scroll(now) || expired
+    }
+
+    /// The upstream `autoScrollSelection`: scroll one row for each interval that passed and move the
+    /// head to the pointer, or stop when the view cannot move. Returns whether to redraw.
+    fn auto_scroll(&mut self, now: Instant) -> bool {
+        let mut redraw = false;
+        while let Some(auto) = self.selection.auto_scroll.filter(|auto| auto.next <= now) {
+            let top = self.scroll.top();
+            self.scroll.scroll_by(auto.direction);
+            if self.scroll.top() == top {
+                self.selection.auto_scroll = None;
+                break;
+            }
+            redraw = true;
+            if let Some(next) = &mut self.selection.auto_scroll {
+                next.next += AUTO_SCROLL_INTERVAL;
+            }
+            if let Some(point) = self.document_point(auto.pointer.0, auto.pointer.1) {
+                let rows = Rows::new(&self.view.document, usize::from(self.view.area.width));
+                self.selection.extend(point, &rows);
+            }
+        }
+        redraw
+    }
+
+    /// Reverse the selected cells on screen. `top` is the first document row the frame shows.
+    /// Upstream paints the selection after the scrollbar and the overlays, up to the transcript's
+    /// right edge, so it covers transcript search's panel, the jump button and the scrollbar's
+    /// cell too. Search highlights alone stop before the scrollbar.
+    pub(super) fn draw_selection(&self, buffer: &mut Buffer, top: usize) {
+        let Some(bounds) = self.selection.bounds() else {
+            return;
+        };
+        let area = self.view.area;
+        let width = usize::from(area.width);
+        // Upstream composites the search panel into its rows' screen lines, which pads them to the
+        // full width, so a blank row behind the panel is selected across.
+        let panel = self
+            .search
+            .as_ref()
+            .and_then(|_| super::search::overlay_rect(buffer.area));
+        let rows = self.selection_rows();
+        for y in 0..area.height {
+            let row = top + usize::from(y);
+            if row < bounds.0.row || row > bounds.1.row {
+                continue;
+            }
+            let mut line = rows.screen_text(row, self.view.scrollbar);
+            if panel.is_some_and(|panel| (panel.y..panel.bottom()).contains(&(area.y + y))) {
+                let padding = width.saturating_sub(columns(&line));
+                line.extend(std::iter::repeat_n(' ', padding));
+            }
+            let (from, to) = selected_columns(&line, row, bounds, 0, width);
+            for x in from..to {
+                buffer[(area.x + x as u16, area.y + y)]
+                    .modifier
+                    .insert(Modifier::REVERSED);
+            }
+        }
+    }
+
+    /// The upstream `compositeFlashes`, the last layer of a frame: each flash takes a row from the top,
+    /// right-aligned, as ` {text} ` in reverse video, cut to the width. Only the newest flashes
+    /// that fit are shown.
+    pub(super) fn draw_flashes(&self, buffer: &mut Buffer, area: Rect) {
+        let shown = self.flashes.len().saturating_sub(usize::from(area.height));
+        for (y, flash) in (area.y..).zip(&self.flashes[shown..]) {
+            let text = truncate(&format!(" {} ", flash.text), usize::from(area.width), "");
+            let width = text.width() as u16;
+            if width == 0 {
+                continue;
+            }
+            let x = area.right() - width;
+            // A wide character cut by the flash's left edge leaves a blank cell.
+            if x > area.x && buffer[(x - 1, y)].symbol().width() > 1 {
+                buffer[(x - 1, y)].set_symbol(" ");
+            }
+            for column in x..area.right() {
+                buffer[(column, y)].reset();
+            }
+            let style = Style::new().add_modifier(Modifier::REVERSED);
+            buffer.set_stringn(x, y, &text, usize::from(width), style);
+        }
+    }
+
+    /// Clear the selection whenever the transcript is replaced rather than extended, as upstream does
+    /// before it renders a session's entries again.
+    pub(super) fn reset_selection(&mut self) {
+        self.selection.reset();
+    }
+
+    /// Upstream drops the selection and its flashes before the terminal leaves fullscreen.
+    pub(super) fn reset_pointer(&mut self) {
+        self.selection.reset();
+        self.flashes.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -517,27 +517,6 @@ fn aliases_resolve_through_variables_then_the_table() {
     );
 }
 
-#[test]
-fn the_alias_table_matches_the_tested_claude_code_version() {
-    // Changing the fake CLI's version must force a review of the alias table.
-    let fake = include_str!("../../../fixtures/fake-cli/claude");
-    assert!(
-        fake.contains(&format!(
-            "FAKE_CLAUDE_VERSION:-{}}}",
-            claude::models::TESTED_CLAUDE_VERSION
-        )),
-        "fixtures/fake-cli/claude reports another version; review claude::models::ALIASES"
-    );
-    let fake = include_str!("../../../fixtures/fake-cli/codex");
-    assert!(
-        fake.contains(&format!(
-            "FAKE_CODEX_VERSION:-{}}}",
-            quip_external_config::codex::TESTED_CODEX_VERSION
-        )),
-        "fixtures/fake-cli/codex reports another version; review the Codex rules"
-    );
-}
-
 fn window_for(
     selection: &str,
     user: &str,

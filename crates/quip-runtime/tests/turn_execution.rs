@@ -30,10 +30,14 @@ mod builtin_skills;
 mod chat_models;
 #[path = "turn_execution/chat_setup.rs"]
 mod chat_setup;
+#[path = "turn_execution/child_permissions.rs"]
+mod child_permissions;
 #[path = "turn_execution/claude.rs"]
 mod claude;
 #[path = "turn_execution/codex.rs"]
 mod codex;
+#[path = "turn_execution/environment.rs"]
+mod environment;
 #[path = "turn_execution/extensions.rs"]
 mod extensions;
 #[path = "turn_execution/goals.rs"]
@@ -44,19 +48,83 @@ mod imports;
 mod live;
 #[path = "turn_execution/mcp.rs"]
 mod mcp;
+#[path = "turn_execution/measured.rs"]
+mod measured;
+#[path = "turn_execution/permission_goals.rs"]
+mod permission_goals;
+#[path = "turn_execution/permission_notes.rs"]
+mod permission_notes;
+#[path = "turn_execution/permissions_live.rs"]
+mod permissions_live;
+#[path = "turn_execution/project_trust.rs"]
+mod project_trust;
 #[path = "turn_execution/provider_checks.rs"]
 mod provider_checks;
+#[path = "turn_execution/quip_paths.rs"]
+mod quip_paths;
+#[path = "turn_execution/refusals.rs"]
+mod refusals;
+#[path = "turn_execution/reload.rs"]
+mod reload;
 #[path = "turn_execution/resources.rs"]
 mod resources;
 #[path = "turn_execution/retry.rs"]
 mod retry;
 #[path = "turn_execution/settings.rs"]
 mod settings;
+#[path = "turn_execution/settings_reads.rs"]
+mod settings_reads;
+#[path = "turn_execution/system_files.rs"]
+mod system_files;
+#[path = "turn_execution/tool_patch.rs"]
+mod tool_patch;
+#[path = "turn_execution/tool_summaries.rs"]
+mod tool_summaries;
+
+/// What a tool result's model-visible `text` holds without the
+/// `<untrusted-ID …>` and `</untrusted-ID>` delimiters that enclose every
+/// tool result Quip does not write itself under the default `[security]`
+/// settings: the data, then anything Quip put after the footer, such as an
+/// agent permissions note. Text without a delimiter is returned as it is.
+fn without_delimiters(text: &str) -> String {
+    let Some(rest) = text.strip_prefix("<untrusted-") else {
+        return text.to_owned();
+    };
+    let id = &rest[..rest.find([' ', '>']).expect("delimiter header")];
+    let footer = format!("\n</untrusted-{id}>");
+    let (_, body) = rest.split_once('\n').expect("delimiter header line");
+    let (data, after) = body
+        .split_once(&footer)
+        .unwrap_or_else(|| panic!("unclosed delimiter: {text}"));
+    format!("{data}{after}")
+}
 
 async fn bounded<T>(future: impl Future<Output = T>) -> T {
     timeout(Duration::from_secs(10), future)
         .await
         .expect("fixture operation must complete without an unbounded wait")
+}
+
+/// Writes an executable script through a child `sh`, so this process never
+/// holds it open for writing. A descriptor opened here would be copied into
+/// any process another test thread is starting at that moment, and Linux
+/// refuses to execute a file that is open for writing anywhere ("Text file
+/// busy").
+fn write_executable(path: &std::path::Path, script: &str) {
+    use std::io::Write;
+    let mut writer = std::process::Command::new("/bin/sh")
+        .args(["-c", "cat > \"$1\" && chmod 700 \"$1\"", "sh"])
+        .arg(path)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    writer
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(script.as_bytes())
+        .unwrap();
+    assert!(writer.wait().unwrap().success());
 }
 
 struct Fixture {
@@ -93,7 +161,9 @@ impl Fixture {
             endpoint,
             "fixture-qwen",
             // These fixtures use file tools only. The helper must exist, but
-            // must never be invoked by the fake model's supplied calls.
+            // must never be invoked by the fake model's supplied calls. This
+            // binary has a harness, so it cannot serve as a shell's gate or
+            // guard; tests that run a shell are in real_shell.rs.
             std::env::current_exe().unwrap(),
             65_536,
             4096,
@@ -272,6 +342,7 @@ fn prompt(session: &Session, revision: Revision) -> CommandRequest {
             Role::User,
             "Write output.txt, read it, and report the result.",
         ),
+        supersede: None,
     })
 }
 
@@ -927,7 +998,7 @@ fn busy(result: Result<ServerResult, RuntimeError>, expected: &str) {
     assert!(
         matches!(
             &result,
-            Err(RuntimeError::Remote(ProtocolError { code: ErrorCode::Busy, message }))
+            Err(RuntimeError::Remote(ProtocolError { code: ErrorCode::Busy, message, .. }))
                 if message.contains(expected)
         ),
         "{result:?}"
@@ -935,7 +1006,7 @@ fn busy(result: Result<ServerResult, RuntimeError>, expected: &str) {
 }
 
 #[tokio::test]
-async fn deleting_a_chat_is_refused_while_it_compacts_or_runs_a_shell() {
+async fn deleting_a_chat_is_refused_while_it_compacts() {
     let (listener, endpoint) = listener().await;
     let fixture = Fixture::new();
     let (daemon, mut client) = fixture.start(&endpoint).await;
@@ -1036,40 +1107,9 @@ async fn deleting_a_chat_is_refused_while_it_compacts_or_runs_a_shell() {
     })
     .await;
 
-    // A `!` command holds the chat until it ends.
-    let shell = UserShellRequest {
-        id: CommandId::new(),
-        session_id: session.id,
-        branch_id: session.active_branch,
-        command: "sleep 30".into(),
-        exclude_from_context: true,
-    };
-    let scope = shell.scope();
-    let id = shell.id;
-    ask(
-        &mut client,
-        ClientAction::UserShell(Box::new(UserShellAction::Start(shell))),
-    )
-    .await;
-    busy(archive(&mut client, &session).await, "shell command");
-    ask(
-        &mut client,
-        ClientAction::UserShell(Box::new(UserShellAction::Cancel { scope, id })),
-    )
-    .await;
-    let deleted = bounded(async {
-        loop {
-            match archive(&mut client, &session).await {
-                Ok(result) => break command(result),
-                Err(RuntimeError::Remote(ProtocolError {
-                    code: ErrorCode::Busy,
-                    ..
-                })) => sleep(Duration::from_millis(10)).await,
-                Err(error) => panic!("unexpected delete failure: {error:?}"),
-            }
-        }
-    })
-    .await;
+    // With the summary committed, the chat can be deleted. real_shell.rs
+    // tests that a `!` command holds the chat too.
+    let deleted = command(archive(&mut client, &session).await.unwrap());
     let CommandResult::Session(deleted) = deleted.result else {
         panic!("expected the deleted chat");
     };
@@ -1112,7 +1152,7 @@ async fn deleting_a_chat_waits_for_its_turn_and_requires_an_ephemeral_binding() 
     assert!(
         matches!(
             &error,
-            RuntimeError::Remote(ProtocolError { code: ErrorCode::Busy, message })
+            RuntimeError::Remote(ProtocolError { code: ErrorCode::Busy, message, .. })
                 if message.contains("still working")
         ),
         "{error:?}"
@@ -1165,7 +1205,7 @@ async fn deleting_a_chat_waits_for_its_turn_and_requires_an_ephemeral_binding() 
     assert!(
         matches!(
             &error,
-            RuntimeError::Remote(ProtocolError { code: ErrorCode::InvalidRequest, message })
+            RuntimeError::Remote(ProtocolError { code: ErrorCode::InvalidRequest, message, .. })
                 if message.contains("bind the ephemeral session")
         ),
         "{error:?}"

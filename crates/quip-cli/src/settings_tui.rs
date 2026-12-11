@@ -1,24 +1,105 @@
 //! Settings persistence and service activation for the terminal settings editor.
 
+mod live;
+#[cfg(test)]
+mod live_tests;
+mod machine;
+
+use live::{Rest, Unapplied};
+use machine::Machine;
 use quip_models::catalog::MODEL_CATALOG;
 use quip_runtime::{
-    ApplyClass, Client, CredentialMode, ExecutionSettings, RuntimeError, RuntimePaths, Settings,
-    SettingsError, SettingsSnapshot, SettingsStamp, SettingsStore, applied_state,
+    Client, CredentialMode, ExecutionSettings, RuntimeError, RuntimePaths, Settings, SettingsError,
+    SettingsSnapshot, SettingsStamp, SettingsStore, applied_state,
+    capacity::{
+        CapacityCandidate, CapacityProbeReport, CapacityReceipt, CapacityTarget, ReceiptLookup,
+        alternative_candidate_id, grouped, plan::memory_mode_costs, read_candidate, read_report,
+        utc_date,
+    },
     engine::omlx::maximum_instances,
     lifecycle_status,
     service::{ServiceError, ServiceManager, ServiceSpec, SystemCommandRunner},
-    settings::apply::changes,
 };
 use quip_tui::settings::{
-    Applied, Draft, ManagedOmlxDraft, ModelSummary, SaveControl, SaveFuture, Session, Snapshot,
-    Source,
+    Applied, Backend, BackendMode, Configured, Draft, InstanceReport, InstanceRow, InstancesCheck,
+    ManagedOmlxDraft, MemoryChoices, MemoryOption, ModelSummary, Overview, PermissionsProblem,
+    PermissionsSaved, PreferenceFuture, PreferenceRefusal, Preferences, ProfileFuture,
+    ReplaceFuture, SaveControl, SaveFuture, Session, Snapshot, Source,
 };
-use quip_types::{ClientAction, DisplayProfile, LifecycleStatus, ServerResult};
-use std::{io, path::PathBuf, sync::Arc, time::Duration};
+use quip_types::{
+    CapacityApplyRequest, CapacityCommand, CapacityProbeRequest, CapacityScope, CapacityStart,
+    CapacityTrigger, ClientAction, DisplayProfile, LifecycleStatus, McpServerRef, McpTransport,
+    MemoryMode, Revision, ServerResult,
+};
+use std::{
+    io,
+    path::PathBuf,
+    sync::{Arc, Mutex, PoisonError},
+    time::Duration,
+};
 
 pub(crate) struct SettingsSource;
 
+/// How many times a preference write reads the settings again after
+/// another writer saved first.
+const PREFERENCE_RETRIES: usize = 3;
+
+/// The end of the queue of preference writes: it closes when the newest
+/// write so far has finished or was dropped. Each write waits for the one
+/// made before it, so two Ctrl+T presses save the second choice even when
+/// the first write waits for the settings lock.
+static PREFERENCE_QUEUE: std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>> =
+    std::sync::Mutex::new(None);
+
 impl Source for SettingsSource {
+    fn instances_only(&self, paths: &RuntimePaths) -> Option<Result<InstancesCheck, String>> {
+        Some(
+            crate::probe_cli::instances_decision(paths)
+                .map(|decision| InstancesCheck {
+                    message: decision.message,
+                    probe: decision.probe,
+                })
+                .map_err(|error| error.to_string()),
+        )
+    }
+
+    fn set_preference(
+        &self,
+        paths: &RuntimePaths,
+        path: &str,
+        value: Option<&str>,
+    ) -> PreferenceFuture {
+        let write = queue_preference(paths, path, Expect::Any, value);
+        Box::pin(async move { write.await.map(|_| ()) })
+    }
+
+    fn replace_preference(
+        &self,
+        paths: &RuntimePaths,
+        path: &str,
+        expected: Option<&str>,
+        value: Option<&str>,
+    ) -> ReplaceFuture {
+        let write = queue_preference(
+            paths,
+            path,
+            Expect::Holds(expected.map(str::to_owned)),
+            value,
+        );
+        Box::pin(async move {
+            match write.await {
+                Ok(Some(_)) => Ok(()),
+                Ok(None) => Err(PreferenceRefusal::Changed),
+                Err(error) => Err(PreferenceRefusal::Failed(error)),
+            }
+        })
+    }
+
+    fn display_profile(&self, paths: &RuntimePaths) -> ProfileFuture {
+        let paths = paths.clone();
+        Box::pin(async move { current_profile(&paths).await })
+    }
+
     fn source_revision(&self, paths: &RuntimePaths) -> Option<String> {
         let home = std::env::var_os("HOME").map(std::path::PathBuf::from)?;
         let launcher = crate::update_cli::default_install_entry(&home).ok()?;
@@ -26,6 +107,30 @@ impl Source for SettingsSource {
             crate::source_update::Installation::detect(&launcher, &paths.config).ok()??;
         let running = std::env::current_exe().ok()?;
         installation.revision_of(&running).map(str::to_owned)
+    }
+
+    fn agent_permissions(&self, paths: &RuntimePaths) -> Option<quip_types::AgentPermissions> {
+        saved_agent_permissions(paths).ok()
+    }
+
+    fn agent_permissions_problem(&self, paths: &RuntimePaths) -> Option<PermissionsProblem> {
+        saved_agent_permissions(paths).err().flatten()
+    }
+
+    fn set_agent_permissions(
+        &self,
+        paths: &RuntimePaths,
+        permissions: quip_types::AgentPermissions,
+    ) -> Result<PermissionsSaved, String> {
+        let store = SettingsStore::open(&paths.config).map_err(|error| error.to_string())?;
+        let written = store
+            .set_agent_permissions(permissions)
+            .map_err(|error| error.to_string())?;
+        Ok(PermissionsSaved {
+            previous: written.previous,
+            changed: written.changed,
+            problem: permissions_problem(written.unread, written.held),
+        })
     }
 
     fn external_editor(&self, paths: &RuntimePaths) -> Result<Option<String>, String> {
@@ -40,6 +145,27 @@ impl Source for SettingsSource {
         }
     }
 
+    fn security(&self, paths: &RuntimePaths) -> Option<quip_types::SecurityPreferences> {
+        let store = SettingsStore::open(&paths.config).ok()?;
+        match store.load() {
+            Ok(snapshot) => Some(snapshot.settings.security),
+            Err(SettingsError::Missing) => Some(quip_types::SecurityPreferences::default()),
+            Err(_) => None,
+        }
+    }
+
+    fn set_mcp_enabled(
+        &self,
+        paths: &RuntimePaths,
+        server: &McpServerRef,
+        enabled: bool,
+    ) -> Result<Revision, String> {
+        let store = SettingsStore::open(&paths.config).map_err(|error| error.to_string())?;
+        crate::mcp_cli::save_enabled(&store, server, enabled)
+            .map(|saved| saved.stamp.revision)
+            .map_err(|error| error.to_string())
+    }
+
     fn open(&self, paths: &RuntimePaths) -> Result<Snapshot, String> {
         let store = SettingsStore::open(&paths.config).map_err(|error| error.to_string())?;
         let (stamp, original) = match store.load() {
@@ -47,42 +173,25 @@ impl Source for SettingsSource {
             Err(SettingsError::Missing) => (None, Settings::default()),
             Err(error) => return Err(error.to_string()),
         };
-        let (model_alias, managed_omlx, max_instances) = match &original.execution {
-            ExecutionSettings::ExternalQwen(external) => (Some(external.model.clone()), None, None),
-            ExecutionSettings::ManagedOmlx(managed) => (
-                Some(managed.model.clone()),
-                Some(ManagedOmlxDraft {
-                    instances: managed.instances,
-                    idle_timeout_seconds: managed.idle_timeout_seconds,
-                }),
-                maximum_instances().ok(),
-            ),
-            ExecutionSettings::ManagedLlamaCpp(managed) => (
-                Some(managed.model.clone()),
-                Some(ManagedOmlxDraft {
-                    instances: std::num::NonZeroU32::MIN,
-                    idle_timeout_seconds: managed.idle_timeout_seconds,
-                }),
-                Some(1),
-            ),
-            ExecutionSettings::JournalOnly => (None, None, None),
+        let max_instances = match &original.execution {
+            ExecutionSettings::ManagedOmlx(_) => maximum_instances().ok(),
+            ExecutionSettings::ManagedLlamaCpp(_) => Some(1),
+            ExecutionSettings::ExternalQwen(_) | ExecutionSettings::JournalOnly => None,
         };
-        let draft = Draft {
-            model_alias,
-            managed_omlx,
-            lightpanda: original
-                .lightpanda_executable
+        let instance_report = instance_report(&original, paths, max_instances);
+        let memory = memory_choices(&original, paths);
+        let hardware_probe = hardware_probe(&original, paths);
+        let mut draft = draft(&original);
+        // Automatic shows the count it runs: the matching measurement's, until
+        // a probe measures the recommended one.
+        if let Some(managed) = &mut draft.managed_omlx
+            && managed.automatic
+            && let Some(count) = instance_report
                 .as_ref()
-                .map(|_| original.lightpanda),
-            auto_update: original.auto_update,
-            agents: original.agents,
-            system_prompt: original.system_prompt.clone(),
-            appearance: original.appearance,
-            skills_enabled: original.skills.enabled,
-            codex_skills: original.skills.codex,
-            claude_skills: original.skills.claude,
-            additional_skill_dirs: original.skills.additional_dirs.clone(),
-        };
+                .and_then(|report| std::num::NonZeroU32::new(report.measured))
+        {
+            managed.instances = count;
+        }
         let models = MODEL_CATALOG
             .iter()
             .map(|entry| ModelSummary {
@@ -90,27 +199,275 @@ impl Source for SettingsSource {
                 name: crate::model_cli::model_name(entry),
             })
             .collect();
+        let preferences = Preferences {
+            ui: original.ui,
+            images: original.images,
+            context: original.context,
+            thinking: original.thinking.clone(),
+        };
+        let overview = overview(&original);
         Ok(Snapshot {
             draft,
             models,
             max_instances,
-            session: Arc::new(EditSession {
-                paths: paths.clone(),
+            theme_paths: original.theme_paths.clone(),
+            instance_report,
+            memory,
+            hardware_probe,
+            preferences,
+            overview,
+            session: Arc::new(EditSession::new(
+                paths.clone(),
                 store,
                 stamp,
                 original,
                 max_instances,
-            }),
+            )),
         })
+    }
+}
+
+/// What `/settings` shows read-only: the backend with its configured window,
+/// and the MCP servers and extensions with whether each is enabled.
+fn overview(settings: &Settings) -> Overview {
+    let backend = match &settings.execution {
+        ExecutionSettings::JournalOnly => Backend::default(),
+        ExecutionSettings::ExternalQwen(external) => Backend {
+            mode: BackendMode::ExternalQwen,
+            model: Some(external.model.clone()),
+            endpoint: Some(external.endpoint.clone()),
+            context_tokens: Some(external.context_tokens),
+            output_tokens: Some(u64::from(external.output_tokens)),
+        },
+        ExecutionSettings::ManagedOmlx(managed) => {
+            let profile =
+                quip_models::catalog::catalog_entry(&managed.model).map(|entry| entry.mac_profile);
+            Backend {
+                mode: BackendMode::ManagedOmlx,
+                model: Some(managed.model.clone()),
+                endpoint: None,
+                // A context pin, or the model's limit, which a launch lowers
+                // to the generation's ceiling.
+                context_tokens: managed
+                    .context_tokens
+                    .or(profile.map(|profile| profile.context_tokens))
+                    .map(u64::from),
+                output_tokens: profile.map(|profile| u64::from(profile.max_output_tokens)),
+            }
+        }
+        ExecutionSettings::ManagedLlamaCpp(managed) => {
+            // The pin, or the shipped default an automatic context uses
+            // until a capacity measurement applies.
+            let context = managed.configured_context_tokens();
+            Backend {
+                mode: BackendMode::ManagedLlamaCpp,
+                model: Some(managed.model.clone()),
+                endpoint: None,
+                context_tokens: Some(u64::from(context)),
+                output_tokens: Some(u64::from(managed.output_tokens_for(context))),
+            }
+        }
+    };
+    Overview {
+        backend,
+        mcp_servers: settings
+            .mcp
+            .servers
+            .iter()
+            .map(|(name, server)| Configured {
+                name: name.clone(),
+                transport: Some(match server.transport() {
+                    McpTransport::Stdio => "stdio",
+                    McpTransport::StreamableHttp => "http",
+                }),
+                enabled: server.enabled(),
+            })
+            .collect(),
+        extensions: settings
+            .extensions
+            .0
+            .iter()
+            .map(|(name, extension)| Configured {
+                name: name.clone(),
+                transport: None,
+                enabled: extension.enabled,
+            })
+            .collect(),
+    }
+}
+
+/// What a preference write requires of the saved setting before it writes.
+enum Expect {
+    /// Writes over whatever is saved, as Ctrl+T's choice does.
+    Any,
+    /// Writes only while the setting holds this value (`None`: absent or
+    /// at its default), as `/settings` saves over the value it showed.
+    Holds(Option<String>),
+}
+
+/// Queues one preference write behind the writes made before it.
+/// `Ok(None)` means the setting no longer held the expected value, and
+/// nothing was written.
+fn queue_preference(
+    paths: &RuntimePaths,
+    path: &str,
+    expect: Expect,
+    value: Option<&str>,
+) -> impl std::future::Future<Output = Result<Option<SettingsSnapshot>, String>> + Send + 'static {
+    let config = paths.config.clone();
+    let path = path.to_owned();
+    let value = value.map(str::to_owned);
+    let (finished, next) = tokio::sync::oneshot::channel::<()>();
+    let previous = PREFERENCE_QUEUE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .replace(next);
+    async move {
+        if let Some(previous) = previous {
+            // Only the sender's drop matters, never a value.
+            let _ = previous.await;
+        }
+        tokio::task::spawn_blocking(move || {
+            // Dropped when this write ends, which lets the next one run.
+            let _finished = finished;
+            let store = SettingsStore::open(&config)?;
+            write_preference(&store, &path, &expect, value.as_deref(), || {})
+        })
+        .await
+        .map_err(|error| format!("the settings write stopped: {error}"))?
+        .map_err(|error| error.to_string())
+    }
+}
+
+/// Writes one leaf on the newest saved revision with
+/// [`SettingsStore::set`], which keeps the file's comments. When another
+/// writer saves between the read and the write, the store refuses the stale
+/// revision, and the write reads again, up to [`PREFERENCE_RETRIES`] times.
+/// With [`Expect::Holds`], each read first checks that the setting still
+/// holds the expected value, and returns `Ok(None)` without writing when it
+/// does not: another writer changed that setting, not just another one.
+/// Without a file it refuses and creates none: only an explicit save from
+/// `/settings` or the settings commands creates the file. `interleave` runs
+/// between each read and its write, for tests.
+fn write_preference(
+    store: &SettingsStore,
+    path: &str,
+    expect: &Expect,
+    value: Option<&str>,
+    mut interleave: impl FnMut(),
+) -> Result<Option<SettingsSnapshot>, SettingsError> {
+    let mut retries = 0;
+    loop {
+        let current = store.load()?;
+        if let Expect::Holds(expected) = expect
+            && !current.holds(path, expected.as_deref())?
+        {
+            return Ok(None);
+        }
+        interleave();
+        match store.set(&current.stamp, path, value) {
+            Err(SettingsError::Conflict) if retries < PREFERENCE_RETRIES => retries += 1,
+            result => return result.map(Some),
+        }
+    }
+}
+
+/// The agent permissions the saved settings allow, as the daemon reads them
+/// before each check. While they cannot be read whole, `Err` says why when
+/// the user can fix it in the file.
+pub(crate) fn saved_agent_permissions(
+    paths: &RuntimePaths,
+) -> Result<quip_types::AgentPermissions, Option<PermissionsProblem>> {
+    use quip_runtime::settings::AgentsRead;
+    let store = SettingsStore::open(&paths.config).map_err(|_| None)?;
+    // A file read only in part, or saved by a newer Quip, is bounded by
+    // tables the daemon read before, which a store opened here has not.
+    match store.load_agents() {
+        AgentsRead::Ready {
+            tables,
+            newer: None,
+            unread: None,
+        } => Ok(tables.agents.permissions),
+        AgentsRead::Missing => Ok(quip_types::AgentSettings::default().permissions),
+        AgentsRead::Ready { newer: Some(_), .. } => Err(None),
+        AgentsRead::Ready { unread, .. } => Err(permissions_problem(unread, None)),
+        // A daemon keeps the tables last in force on a file another Quip
+        // version saved, which a store that read none before cannot.
+        AgentsRead::Held(_)
+            if matches!(
+                store.agent_permissions_refusal(),
+                Some(quip_runtime::settings::AgentPermissionsError::OtherVersion)
+            ) =>
+        {
+            Err(None)
+        }
+        AgentsRead::Held(keys) => Err(permissions_problem(None, Some(keys))),
+    }
+}
+
+/// What keeps saved agent permissions from applying as the file says: the
+/// daemon holding on the agent settings first, then a file it reads in part.
+fn permissions_problem(unread: Option<String>, held: Option<String>) -> Option<PermissionsProblem> {
+    held.map(PermissionsProblem::Held)
+        .or(unread.map(PermissionsProblem::Unread))
+}
+
+/// The editor's view of saved settings.
+fn draft(settings: &Settings) -> Draft {
+    let (model_alias, managed_omlx) = match &settings.execution {
+        ExecutionSettings::ExternalQwen(external) => (Some(external.model.clone()), None),
+        ExecutionSettings::ManagedOmlx(managed) => (
+            Some(managed.model.clone()),
+            Some(ManagedOmlxDraft {
+                instances: managed.instance_count(),
+                automatic: managed.instances.is_none(),
+                idle_timeout_seconds: managed.idle_timeout_seconds,
+                memory: memory_mode(managed.qwen4_ple_ssd_offload),
+            }),
+        ),
+        ExecutionSettings::ManagedLlamaCpp(managed) => (
+            Some(managed.model.clone()),
+            Some(ManagedOmlxDraft {
+                instances: std::num::NonZeroU32::MIN,
+                automatic: true,
+                idle_timeout_seconds: managed.idle_timeout_seconds,
+                memory: MemoryMode::SsdPle,
+            }),
+        ),
+        ExecutionSettings::JournalOnly => (None, None),
+    };
+    Draft {
+        model_alias,
+        managed_omlx,
+        lightpanda: settings
+            .lightpanda_executable
+            .as_ref()
+            .map(|_| settings.lightpanda),
+        auto_update: settings.auto_update,
+        agents: settings.agents,
+        system_prompt: settings.system_prompt.clone(),
+        appearance: settings.appearance.clone(),
+        skills_enabled: settings.skills.enabled,
+        codex_skills: settings.skills.codex,
+        claude_skills: settings.skills.claude,
+        user_skills: settings.skills.user,
+        project_skills: settings.skills.project,
+        additional_skill_dirs: settings.skills.additional_dirs.clone(),
+        context: settings.context,
+        thinking_default: settings.thinking.default,
+        goals: settings.goals,
     }
 }
 
 struct EditSession {
     paths: RuntimePaths,
     store: SettingsStore,
-    stamp: Option<SettingsStamp>,
-    original: Settings,
+    /// The saved revision this session edits and the settings it holds. A
+    /// save that writes its live part first moves it there, so a retry
+    /// compares only what is still unsaved.
+    baseline: Mutex<(Option<SettingsStamp>, Settings)>,
     max_instances: Option<u32>,
+    machine: Arc<dyn Machine>,
 }
 
 impl Session for EditSession {
@@ -118,8 +475,27 @@ impl Session for EditSession {
         self.candidate(draft).map(|_| ())
     }
 
+    fn exists(&self) -> bool {
+        self.baseline
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .0
+            .is_some()
+    }
+
     fn save(self: Arc<Self>, draft: Option<Draft>) -> SaveFuture {
         self.save_with_progress(draft, SaveControl::new().0)
+    }
+
+    fn save_and_probe(self: Arc<Self>, draft: Option<Draft>, control: SaveControl) -> SaveFuture {
+        Box::pin(async move {
+            let applied = Arc::clone(&self).save_with_progress(draft, control).await?;
+            Ok(self.probe_saved(applied).await)
+        })
+    }
+
+    fn note_preference(&self, path: &str) {
+        self.follow_preference(path);
     }
 
     fn save_with_progress(
@@ -132,67 +508,89 @@ impl Session for EditSession {
                 .as_ref()
                 .map(|draft| self.candidate(draft))
                 .transpose()?;
-            // Changes the daemon reads after it starts are saved without a
-            // restart. A daemon that predates live settings reads the prompt
-            // and skills only at startup, so those still go through apply.
-            let slowest = settings
-                .as_ref()
-                .map(|candidate| changes(&self.original, candidate))
-                .transpose()
-                .map_err(|error| error.to_string())?
-                .and_then(|changes| changes.iter().map(|change| change.class).max());
-            if let (Some(candidate), Some(slowest)) = (&settings, slowest)
-                && slowest < ApplyClass::DaemonStart
-            {
-                let reads_turn_settings = if slowest < ApplyClass::NextTurn {
-                    Ok(true)
-                } else {
-                    self.daemon_reads_turn_settings().await
-                };
-                let message = match (
-                    slowest == ApplyClass::NextTurn,
-                    candidate.auto_update != self.original.auto_update,
-                    candidate.agents != self.original.agents,
-                    candidate.appearance != self.original.appearance,
-                    candidate.lightpanda != self.original.lightpanda,
-                ) {
-                    (true, ..) => "Settings saved. New turns use them.".to_owned(),
-                    (false, false, false, true, false) => "Appearance saved.".to_owned(),
-                    (false, false, false, false, true) => "Lightpanda setting saved.".to_owned(),
-                    (false, false, true, false, false) => "Agent settings saved.".to_owned(),
-                    _ => "Settings saved.".to_owned(),
-                };
-                // A daemon that could not be inspected may predate live
-                // settings, so the save cannot say the prompt is in effect.
-                let message = match reads_turn_settings {
-                    Ok(true) => Some(message),
-                    Ok(false) => None,
-                    Err(error) => Some(format!("Settings saved. Application pending. {error}")),
-                };
-                if let Some(message) = message {
-                    control.begin_apply()?;
-                    self.persist(settings).await?;
-                    return Ok(Applied {
-                        message,
-                        profile: None,
-                    });
-                }
-            }
-            if self.original.execution.managed_model().is_some() {
-                return self.save_managed(settings, &control).await;
-            }
-            control.begin_apply()?;
-            let snapshot = self.persist(settings).await?;
-            Ok(self.apply(&snapshot).await)
+            self.save_candidate(settings, &control, |session, settings, control| {
+                Box::pin(session.save_rest(settings, control))
+            })
+            .await
         })
     }
 }
 
 impl EditSession {
+    fn new(
+        paths: RuntimePaths,
+        store: SettingsStore,
+        stamp: Option<SettingsStamp>,
+        original: Settings,
+        max_instances: Option<u32>,
+    ) -> Self {
+        Self {
+            paths,
+            store,
+            baseline: Mutex::new((stamp, original)),
+            max_instances,
+            machine: Arc::new(machine::System),
+        }
+    }
+
+    fn baseline(&self) -> (Option<SettingsStamp>, Settings) {
+        self.baseline
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn move_baseline(&self, saved: &SettingsSnapshot) {
+        *self.baseline.lock().unwrap_or_else(PoisonError::into_inner) =
+            (Some(saved.stamp.clone()), saved.settings.clone());
+    }
+
+    /// Moves the baseline past the terminal's own write of `path`, which it
+    /// saved at once, outside the draft, when the file differs from the
+    /// baseline in that setting alone. A change saved elsewhere since keeps
+    /// the baseline, so the next save still finds it.
+    fn follow_preference(&self, path: &str) {
+        let (Some(stamp), baseline) = self.baseline() else {
+            return;
+        };
+        let Ok(current) = self.store.load() else {
+            return;
+        };
+        if current.stamp == stamp {
+            return;
+        }
+        let ours = quip_runtime::settings::apply::changes(&baseline, &current.settings).is_ok_and(
+            |changed| {
+                changed
+                    .iter()
+                    .all(|change| quip_runtime::settings::apply::same_path(&change.path, path))
+            },
+        );
+        if ours {
+            self.move_baseline(&current);
+        }
+    }
+
+    /// Saves and applies the changes a live write does not cover, or with
+    /// `None` applies the saved revision.
+    async fn save_rest(
+        &self,
+        settings: Option<Settings>,
+        control: &SaveControl,
+    ) -> Result<Rest, Unapplied> {
+        if self.baseline().1.execution.managed_model().is_some() {
+            return self.save_managed(settings, control).await;
+        }
+        control.begin_apply()?;
+        let snapshot = self.persist(settings).await?;
+        Ok(self.apply(&snapshot).await)
+    }
+
     async fn persist(&self, settings: Option<Settings>) -> Result<SettingsSnapshot, String> {
         let store = self.store.clone();
-        let stamp = self.stamp.clone();
-        tokio::task::spawn_blocking(move || match (stamp, settings) {
+        let (stamp, _) = self.baseline();
+        let edited = settings.is_some();
+        let snapshot = tokio::task::spawn_blocking(move || match (stamp, settings) {
             (Some(stamp), Some(settings)) => store.update(&stamp, settings),
             (None, Some(settings)) => store.initialize(settings),
             (Some(stamp), None) => {
@@ -206,121 +604,63 @@ impl EditSession {
         })
         .await
         .map_err(|error| error.to_string())?
-        .map_err(|error| error.to_string())
+        .map_err(|error| error.to_string())?;
+        if edited {
+            self.move_baseline(&snapshot);
+        }
+        Ok(snapshot)
     }
 
     async fn save_managed(
         &self,
         settings: Option<Settings>,
         control: &SaveControl,
-    ) -> Result<Applied, String> {
+    ) -> Result<Rest, Unapplied> {
         let current = self.persist(None).await?;
         let edited = settings.is_some();
         let desired = settings.unwrap_or_else(|| current.settings.clone());
-        let model = local_managed_model(&desired.execution)?;
+        let model = local_managed_model(&desired.execution)?.to_owned();
         let (mut client, status) = connect(&self.paths).await?;
         if !edited && self.is_applied(&status, &current.stamp)? {
-            return Ok(settings_applied(display_profile(&mut client).await));
+            return Ok(Rest::Applied(display_profile(&mut client).await, None));
         }
 
         // Use the setup lock order and keep the model pinned through startup.
         let _setup = self.store.lock_setup().map_err(staging_error)?;
         let _model = self
             .store
-            .lock_model_download(model)
+            .lock_model_download(&model)
             .map_err(staging_error)?;
-        let directory = desired
-            .model_storage
-            .destination(&self.paths.config, model)
-            .map_err(|error| error.to_string())?;
-        crate::model_cli::check_model_destination(&desired, &self.paths.config, model, &directory)
-            .map_err(|error| error.to_string())?;
-        let verification = crate::model_cli::platform_weights::verified_model_path(
-            &self.paths.config,
-            model,
-            &directory,
-        );
-        let desired = match verification {
-            Ok(_) => desired,
-            Err(error) => {
-                let verify_message = format!(
-                    "Model files need verification. Run `quip model download {model}` and retry. {error}"
-                );
-                #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
-                return Err(verify_message);
-
-                #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-                {
-                    if current.settings.execution.managed_model() == Some(model) {
-                        return Err(verify_message);
-                    }
-                    let progress = control.clone();
-                    let staged = crate::model_cli::stage_settings_model(
-                        &self.paths.config,
-                        &desired,
-                        model,
-                        control.cancellation(),
-                        move |phase, sample| {
-                            let (percent, detail) = crate::asset_download::progress_summary(sample);
-                            progress.transfer(phase, percent, detail);
-                        },
-                    )
-                    .await?;
-                    // A concurrent edit or daemon replacement invalidates the reviewed operation.
-                    self.persist(None).await?;
-                    if connect(&self.paths).await?.1.identity != status.identity {
-                        return Err(
-                            "The daemon changed during the download. Retry Save and apply changes."
-                                .into(),
-                        );
-                    }
-                    let model = model.to_owned();
-                    let mut staged_settings = desired;
-                    if directory.canonicalize().ok().as_ref() != Some(&staged) {
-                        staged_settings
-                            .model_storage
-                            .locations
-                            .insert(model, staged);
-                    }
-                    staged_settings
-                }
-            }
-        };
-        let mode = if status.identity.service_id.is_some() {
-            CredentialMode::Service
-        } else {
-            CredentialMode::Foreground
-        };
-        crate::daemon_cli::prepare_execution(
-            &self.paths,
-            &desired,
-            status.identity.executable.clone(),
-            mode,
-        )
-        .map_err(|error| error.to_string())?;
+        let desired = self
+            .machine
+            .ready(self, &current, desired, &model, &status, control)
+            .await?;
 
         control.begin_apply()?;
         if status.identity.service_id.is_none() {
             self.persist(edited.then_some(desired)).await?;
-            return Ok(Applied {
-                message: "Settings saved. Restart the foreground daemon to apply them.".into(),
-                profile: None,
-            });
+            return Ok(Rest::ForegroundRestart);
         }
 
-        let manager = self.service(status.identity.executable.clone())?;
-        let activated = manager
-            .activate_settings(&current.stamp, desired, &status.identity)
-            .await
-            .map_err(|error| match error {
-                ServiceError::Busy(_) => {
-                    "Settings application deferred. Retry after the current work finishes.".into()
-                }
-                ServiceError::SettingsRestored(_) => {
-                    format!("{error}. Reopen /settings before retrying.")
-                }
-                _ => error.to_string(),
-            })?;
+        let activated = match self
+            .machine
+            .activate(self, &current.stamp, desired, &status.identity)
+            .await?
+        {
+            Ok(activated) => activated,
+            Err(ServiceError::Busy(_)) => {
+                // A turn waiting for the GPU does not finish on its own.
+                let wait = match connect(&self.paths).await {
+                    Ok((mut client, _)) => crate::engine_gpu_wait(&mut client).await,
+                    Err(_) => None,
+                };
+                return Err(wait.map_or(Unapplied::Busy, Unapplied::GpuWait));
+            }
+            Err(error @ ServiceError::SettingsRestored(_)) => {
+                return Err(format!("{error}. Reopen /settings before retrying.").into());
+            }
+            Err(error) => return Err(error.to_string().into()),
+        };
         // The transaction checked the exact saved revision before committing.
         // A reconnect is only needed to refresh the terminal's display profile.
         let profile = if let Ok((mut client, live)) = connect(&self.paths).await
@@ -330,11 +670,21 @@ impl EditSession {
         } else {
             None
         };
-        Ok(settings_applied(profile))
+        // A switch to a memory mode the last probe validated applies its
+        // ceiling without measuring again; a switch to one it did not runs
+        // at the fallback, which the message says.
+        let note = match self.store.load() {
+            Ok(saved) => match apply_measured_alternative(&self.paths, &saved.settings).await {
+                Some(note) => Some(note),
+                None => unmeasured_mode_note(&current.settings, &saved.settings, &self.paths),
+            },
+            Err(_) => None,
+        };
+        Ok(Rest::Applied(profile, note))
     }
 
     fn candidate(&self, draft: &Draft) -> Result<Settings, String> {
-        let mut settings = self.original.clone();
+        let (_, mut settings) = self.baseline();
         match (
             &mut settings.execution,
             &draft.model_alias,
@@ -344,7 +694,9 @@ impl EditSession {
                 external.model.clone_from(alias);
             }
             (ExecutionSettings::ManagedOmlx(managed), Some(model), Some(preferences)) => {
-                if preferences.instances != managed.instances {
+                if preferences.automatic {
+                    managed.instances = None;
+                } else if managed.instances != Some(preferences.instances) {
                     let limit = self
                         .max_instances
                         .ok_or("Could not determine the RAM limit for separate model instances.")?;
@@ -353,10 +705,15 @@ impl EditSession {
                             "This Mac supports at most {limit} separate model instances."
                         ));
                     }
+                    managed.instances = Some(preferences.instances);
                 }
                 managed.model.clone_from(model);
-                managed.instances = preferences.instances;
                 managed.idle_timeout_seconds = preferences.idle_timeout_seconds;
+                match preferences.memory {
+                    MemoryMode::Resident => managed.qwen4_ple_ssd_offload = false,
+                    MemoryMode::SsdPle => managed.qwen4_ple_ssd_offload = true,
+                    MemoryMode::Unknown => {}
+                }
             }
             (ExecutionSettings::ManagedLlamaCpp(managed), Some(model), Some(preferences)) => {
                 if preferences.instances.get() != 1 {
@@ -377,31 +734,38 @@ impl EditSession {
         settings.system_prompt.clone_from(&draft.system_prompt);
         settings.auto_update = draft.auto_update;
         settings.agents = draft.agents;
-        settings.appearance = draft.appearance;
+        // The terminal saves whether thinking shows and automatic
+        // compaction at once, on its preference queue, which is their only
+        // writer: the draft keeps the saved values.
+        settings.appearance = quip_types::Appearance {
+            hide_thinking: settings.appearance.hide_thinking,
+            ..draft.appearance.clone()
+        };
         settings.skills.enabled = draft.skills_enabled;
         settings.skills.codex = draft.codex_skills;
         settings.skills.claude = draft.claude_skills;
+        settings.skills.user = draft.user_skills;
+        settings.skills.project = draft.project_skills;
         settings
             .skills
             .additional_dirs
             .clone_from(&draft.additional_skill_dirs);
+        settings.context = quip_types::ContextPreferences {
+            auto_compaction: settings.context.auto_compaction,
+            ..draft.context
+        };
+        settings.thinking.default = draft.thinking_default;
+        settings.goals = draft.goals;
         settings.validate().map_err(|error| error.to_string())?;
         Ok(settings)
     }
 
-    async fn apply(&self, snapshot: &SettingsSnapshot) -> Applied {
-        let (message, profile) = match self.activate(snapshot).await {
-            Ok(Activation::Applied(profile)) => return settings_applied(profile),
-            Ok(Activation::ForegroundRestartRequired) => (
-                "Settings saved. Restart the foreground daemon to apply them.".into(),
-                None,
-            ),
-            Err(error) => (
-                format!("Settings saved. Application pending. {error}"),
-                None,
-            ),
-        };
-        Applied { message, profile }
+    async fn apply(&self, snapshot: &SettingsSnapshot) -> Rest {
+        match self.activate(snapshot).await {
+            Ok(Activation::Applied(profile)) => Rest::Applied(profile, None),
+            Ok(Activation::ForegroundRestartRequired) => Rest::ForegroundRestart,
+            Err(error) => Rest::Pending(error),
+        }
     }
 
     async fn activate(&self, snapshot: &SettingsSnapshot) -> Result<Activation, String> {
@@ -484,6 +848,518 @@ impl EditSession {
     }
 }
 
+impl EditSession {
+    /// After a save, measure the daemon that runs the saved settings: the
+    /// context at a saved count, as `quip probe --context-only` does, or a
+    /// full probe, which chooses an automatic count. A daemon that does not
+    /// run them yet, such as a foreground one, is not probed.
+    async fn probe_saved(&self, applied: Applied) -> Applied {
+        let saved = self.store.load();
+        let scope = saved
+            .as_ref()
+            .map_or(CapacityScope::ContextOnly, |snapshot| {
+                probe_scope(&snapshot.settings)
+            });
+        let (command, measuring) = match scope {
+            CapacityScope::Full => (
+                "quip probe",
+                "Measuring this Mac's capacity, which chooses the instance count",
+            ),
+            _ => (
+                "quip probe --context-only",
+                "Measuring the context for the new instance count",
+            ),
+        };
+        let message = match (connect(&self.paths).await, saved) {
+            (Ok((mut client, status)), Ok(snapshot))
+                if self.is_applied(&status, &snapshot.stamp).unwrap_or(false) =>
+            {
+                match start_probe(&mut client, scope).await {
+                    Ok(run) => format!(
+                        "{} {measuring} (probe run {run}); `quip probe --status` shows its \
+                         progress.",
+                        applied.message
+                    ),
+                    Err(error) => format!(
+                        "{} The probe did not start: {error}. Run `{command}` to measure.",
+                        applied.message
+                    ),
+                }
+            }
+            _ => format!(
+                "{} Run `{command}` once the daemon runs these settings.",
+                applied.message
+            ),
+        };
+        Applied {
+            message,
+            profile: applied.profile,
+            retry: applied.retry,
+        }
+    }
+}
+
+/// What a probe after a save measures: everything when the oMLX instance
+/// count is automatic, so the probe chooses it, and otherwise the context
+/// at the saved count.
+fn probe_scope(settings: &Settings) -> CapacityScope {
+    match &settings.execution {
+        ExecutionSettings::ManagedOmlx(managed) if managed.instances.is_none() => {
+            CapacityScope::Full
+        }
+        _ => CapacityScope::ContextOnly,
+    }
+}
+
+/// Start a probe of `scope` that lets running turns finish first, and
+/// return its run ID.
+async fn start_probe(client: &mut Client, scope: CapacityScope) -> Result<String, String> {
+    let request = CapacityCommand::Start(CapacityProbeRequest {
+        scope,
+        start: CapacityStart::TurnBoundary,
+        dry_run: false,
+        wait_seconds: None,
+        include_offload: false,
+        trigger: CapacityTrigger::Explicit,
+        allow_partial_offload: false,
+    });
+    match client
+        .request(ClientAction::Capacity(Box::new(request)))
+        .await
+    {
+        Ok(ServerResult::Capacity(status)) => status
+            .run
+            .map(|run| run.run_id)
+            .ok_or_else(|| "the daemon started no probe run".into()),
+        Ok(_) => Err("the daemon answered with something else".into()),
+        Err(RuntimeError::Remote(error)) => Err(error.message),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+/// How long the probe after a settings change stops the model on the
+/// backend `settings` run: a context-only probe and a full one take about
+/// as long.
+fn probe_duration(settings: &Settings) -> String {
+    quip_runtime::capacity::plan::probe_duration(match settings.execution {
+        ExecutionSettings::ManagedLlamaCpp(_) => "llama.cpp",
+        _ => "omlx",
+    })
+}
+
+fn memory_mode(ple_ssd_offload: bool) -> MemoryMode {
+    if ple_ssd_offload {
+        MemoryMode::SsdPle
+    } else {
+        MemoryMode::Resident
+    }
+}
+
+/// `settings` with managed oMLX holding the embeddings in `mode`.
+pub(crate) fn with_memory_mode(settings: &Settings, mode: MemoryMode) -> Settings {
+    let mut settings = settings.clone();
+    if let ExecutionSettings::ManagedOmlx(managed) = &mut settings.execution {
+        managed.qwen4_ple_ssd_offload = mode == MemoryMode::SsdPle;
+    }
+    settings
+}
+
+/// The measurement that applies to managed oMLX `settings`: its receipt,
+/// the capacity report of the run that validated it, which is the run's
+/// own profile or, after a memory-mode switch applied it, the alternative
+/// the run validated beside it, and the fallback an unmeasured profile
+/// runs at.
+struct Matching {
+    report: CapacityProbeReport,
+    receipt: CapacityReceipt,
+    fallback: u64,
+}
+
+fn matching_report(settings: &Settings, paths: &RuntimePaths) -> Option<Matching> {
+    let ExecutionSettings::ManagedOmlx(_) = &settings.execution else {
+        return None;
+    };
+    let target = CapacityTarget::for_installation(settings, &paths.config)?;
+    let ReceiptLookup::Matched(receipt) = target.lookup(&paths.state) else {
+        return None;
+    };
+    let report = read_report(&paths.state, &target.profile.backend, &target.profile.model)
+        .ok()
+        .flatten()
+        .filter(|report| report.validated(&receipt.profile))?;
+    Some(Matching {
+        report,
+        receipt,
+        fallback: target.fallback,
+    })
+}
+
+/// The candidate `report`'s run kept for the memory mode of managed oMLX
+/// `settings`, while it still applies to them: switching to that mode
+/// installs it without a probe. Candidates expire after a week, and a run
+/// that could not write one only measured it.
+pub(crate) fn mode_candidate(
+    paths: &RuntimePaths,
+    settings: &Settings,
+    report: &CapacityProbeReport,
+) -> Option<CapacityCandidate> {
+    let ExecutionSettings::ManagedOmlx(_) = &settings.execution else {
+        return None;
+    };
+    let target = CapacityTarget::for_installation(settings, &paths.config)?;
+    let id = alternative_candidate_id(&report.run_id, target.profile.ple_ssd_offload);
+    read_candidate(&paths.state, &id)
+        .ok()
+        .flatten()
+        .filter(|candidate| candidate.is_applicable(&target, quip_runtime::now_ms()))
+}
+
+/// The instance editor's rows from the capacity report of the measurement
+/// that applies to `settings`, up to `limit`, the RAM limit, which stays
+/// the upper bound. Without a matching measurement the editor keeps the
+/// RAM-limit counts.
+fn instance_report(
+    settings: &Settings,
+    paths: &RuntimePaths,
+    limit: Option<u32>,
+) -> Option<InstanceReport> {
+    let limit = limit.filter(|limit| *limit > 0)?;
+    let matching = matching_report(settings, paths)?;
+    let receipt = &matching.receipt;
+    Some(report_rows(
+        &matching.report,
+        (
+            memory_mode(receipt.profile.ple_ssd_offload),
+            receipt.profile.instances,
+            receipt.context_tokens,
+        ),
+        matching.fallback,
+        limit,
+        probe_duration(settings),
+    ))
+}
+
+/// The Model memory row: managed oMLX chooses between resident and
+/// SSD-backed embeddings, annotated from the matching report or the
+/// benchmark; managed llama.cpp always maps them from the GGUF file.
+fn memory_choices(settings: &Settings, paths: &RuntimePaths) -> Option<MemoryChoices> {
+    match &settings.execution {
+        ExecutionSettings::ManagedLlamaCpp(_) => Some(MemoryChoices {
+            fixed: Some(
+                "SSD-backed embeddings (always on with llama.cpp): llama.cpp maps the \
+                 embeddings from the GGUF file."
+                    .into(),
+            ),
+            options: Vec::new(),
+            fallback_tokens: 0,
+            probe_duration: probe_duration(settings),
+        }),
+        ExecutionSettings::ManagedOmlx(_) => {
+            let target = CapacityTarget::for_installation(settings, &paths.config);
+            let fallback = target.as_ref().map_or(0, |target| target.fallback);
+            let matching = matching_report(settings, paths);
+            let modes = [MemoryMode::Resident, MemoryMode::SsdPle];
+            let report = match &matching {
+                Some(matching) => Some(matching.report.clone()),
+                None => target.as_ref().and_then(|target| {
+                    read_report(&paths.state, &target.profile.backend, &target.profile.model)
+                        .ok()
+                        .flatten()
+                }),
+            };
+            // A mode is measured where its receipt applies, or where a
+            // candidate of the run applies, which a switch to it installs;
+            // any other mode, whatever the report says, runs at the
+            // fallback until it is measured.
+            let validated = modes.map(|mode| {
+                if let Some(matching) = &matching
+                    && memory_mode(matching.receipt.profile.ple_ssd_offload) == mode
+                {
+                    return Some((
+                        matching.receipt.profile.instances,
+                        matching.receipt.context_tokens,
+                    ));
+                }
+                let candidate =
+                    mode_candidate(paths, &with_memory_mode(settings, mode), report.as_ref()?)?;
+                Some((
+                    candidate.receipt.profile.instances,
+                    candidate.receipt.context_tokens,
+                ))
+            });
+            // Without a matching measurement, the last report still says
+            // what each mode costs while a candidate of its run applies.
+            let report =
+                report.filter(|_| matching.is_some() || validated.iter().any(Option::is_some));
+            Some(memory_rows(
+                report.as_ref(),
+                validated,
+                fallback,
+                probe_duration(settings),
+            ))
+        }
+        _ => None,
+    }
+}
+
+/// Both memory modes with what the report, or the benchmark, says of each.
+/// `validated` holds, for resident and then SSD-backed embeddings, the
+/// count and ceiling a switch to the mode applies without a probe: only
+/// those read as measured ceilings.
+fn memory_rows(
+    report: Option<&CapacityProbeReport>,
+    validated: [Option<(u32, u64)>; 2],
+    fallback_tokens: u64,
+    probe_duration: String,
+) -> MemoryChoices {
+    let costs = memory_mode_costs(report, None);
+    MemoryChoices {
+        fixed: None,
+        options: costs
+            .into_iter()
+            .zip(validated)
+            .map(|(mut cost, validated)| {
+                cost.validated = validated;
+                MemoryOption {
+                    mode: cost.mode,
+                    detail: cost.describe(),
+                    measured_counts: validated.map(|(count, _)| count).into_iter().collect(),
+                }
+            })
+            .collect(),
+        fallback_tokens,
+        probe_duration,
+    }
+}
+
+/// What the hardware probe row says of the measurement the saved settings
+/// use: `measured 2026-12-09, 589,824 tokens`, `stale: …` or `not
+/// measured`.
+fn hardware_probe(settings: &Settings, paths: &RuntimePaths) -> Option<String> {
+    if !matches!(
+        settings.execution,
+        ExecutionSettings::ManagedOmlx(_) | ExecutionSettings::ManagedLlamaCpp(_)
+    ) {
+        return None;
+    }
+    let target = CapacityTarget::for_installation(settings, &paths.config)?;
+    Some(match target.lookup(&paths.state) {
+        ReceiptLookup::Matched(receipt) => format!(
+            "measured {}, {} tokens",
+            utc_date(receipt.measured_at_ms),
+            grouped(receipt.context_tokens)
+        ),
+        ReceiptLookup::Stale { .. } => "stale: measured for another host or profile".into(),
+        _ => "not measured".into(),
+    })
+}
+
+/// The candidate of the last probe's validated profile for managed oMLX
+/// `settings`, when no measurement applies to them yet: its run ID,
+/// memory mode and ceiling.
+pub(crate) fn measured_alternative(
+    paths: &RuntimePaths,
+    settings: &Settings,
+) -> Option<(String, MemoryMode, u64)> {
+    let ExecutionSettings::ManagedOmlx(_) = &settings.execution else {
+        return None;
+    };
+    let target = CapacityTarget::for_installation(settings, &paths.config)?;
+    if matches!(target.lookup(&paths.state), ReceiptLookup::Matched(_)) {
+        return None;
+    }
+    let report = read_report(&paths.state, &target.profile.backend, &target.profile.model)
+        .ok()
+        .flatten()?;
+    let candidate = mode_candidate(paths, settings, &report)?;
+    Some((
+        candidate.run_id,
+        memory_mode(target.profile.ple_ssd_offload),
+        candidate.receipt.context_tokens,
+    ))
+}
+
+/// What a save that switched the memory mode of managed oMLX from
+/// `original` to `saved` says when no measurement applies to the new mode
+/// and none was applied: it runs at the conservative fallback until a
+/// probe measures it.
+fn unmeasured_mode_note(
+    original: &Settings,
+    saved: &Settings,
+    paths: &RuntimePaths,
+) -> Option<String> {
+    let (ExecutionSettings::ManagedOmlx(before), ExecutionSettings::ManagedOmlx(after)) =
+        (&original.execution, &saved.execution)
+    else {
+        return None;
+    };
+    if before.qwen4_ple_ssd_offload == after.qwen4_ple_ssd_offload {
+        return None;
+    }
+    let target = CapacityTarget::for_installation(saved, &paths.config)?;
+    if !target.automatic || matches!(target.lookup(&paths.state), ReceiptLookup::Matched(_)) {
+        return None;
+    }
+    Some(format!(
+        "{} has no measurement that applies, so Quip uses {} tokens until a probe measures it.",
+        memory_mode(after.qwen4_ple_ssd_offload).label(),
+        grouped(target.fallback)
+    ))
+}
+
+/// After managed oMLX settings switch to a memory mode the last probe
+/// validated, apply that measurement as a receipt-only generation switch:
+/// the daemon that runs `settings` relaunches production with the measured
+/// ceiling, with no further daemon restart. `None` when a measurement
+/// already applies or none was validated; otherwise what happened.
+pub(crate) async fn apply_measured_alternative(
+    paths: &RuntimePaths,
+    settings: &Settings,
+) -> Option<String> {
+    let (run_id, mode, tokens) = measured_alternative(paths, settings)?;
+    let tokens = grouped(tokens);
+    let request = CapacityCommand::Apply(CapacityApplyRequest {
+        run_id: run_id.clone(),
+        start: CapacityStart::TurnBoundary,
+        wait_seconds: None,
+    });
+    let answer = match connect(paths).await {
+        Ok((mut client, _)) => client
+            .request(ClientAction::Capacity(Box::new(request)))
+            .await
+            .map_err(|error| match error {
+                RuntimeError::Remote(error) => error.message,
+                error => error.to_string(),
+            }),
+        Err(error) => Err(error),
+    };
+    Some(match answer {
+        Ok(_) => format!(
+            "Applying the measured {} ceiling of {tokens} tokens without a new probe; \
+             `quip probe --status` shows it.",
+            mode.label()
+        ),
+        Err(error) => format!(
+            "The measured {} ceiling of {tokens} tokens did not apply: {error}. Run `quip \
+             probe --apply {run_id}` to apply it.",
+            mode.label()
+        ),
+    })
+}
+
+/// Each count up to `limit` in each memory mode `report` covers: the run's
+/// count in its own mode with its validated context, and the others as the
+/// report predicts them or says why they cannot run. `receipt` is the mode,
+/// count and ceiling of the receipt that applies, the run's own or the
+/// alternative a memory-mode switch applied.
+fn report_rows(
+    report: &CapacityProbeReport,
+    receipt: (MemoryMode, u32, u64),
+    fallback_tokens: u64,
+    limit: u32,
+    probe_duration: String,
+) -> InstanceReport {
+    let run = report.profile.instances;
+    let memory = memory_mode(report.decision.ple_ssd_offload);
+    let run_tokens = if receipt.0 == memory {
+        receipt.2
+    } else {
+        report.decision.context_tokens
+    };
+    let mut rows: Vec<InstanceRow> = (1..=limit)
+        .map(|count| {
+            if count == run {
+                return InstanceRow {
+                    memory,
+                    count,
+                    detail: format!("{} measured", grouped(run_tokens)),
+                    available: true,
+                };
+            }
+            let alternative = report.alternatives.iter().find(|alternative| {
+                alternative.instances == Some(count) && alternative.ple_ssd_offload.is_none()
+            });
+            match alternative {
+                Some(alternative) if alternative.available => InstanceRow {
+                    memory,
+                    count,
+                    detail: match (alternative.context_tokens, &alternative.reason) {
+                        (Some(tokens), None) => format!("{} predicted", grouped(tokens)),
+                        (Some(tokens), Some(reason)) => {
+                            format!("{} predicted; {reason}", grouped(tokens))
+                        }
+                        (None, _) => "not measured".into(),
+                    },
+                    available: true,
+                },
+                Some(alternative) => InstanceRow {
+                    memory,
+                    count,
+                    detail: format!(
+                        "unavailable, {}",
+                        alternative
+                            .reason
+                            .as_deref()
+                            .unwrap_or("no context fits in memory")
+                    ),
+                    available: false,
+                },
+                None => InstanceRow {
+                    memory,
+                    count,
+                    detail: "not measured".into(),
+                    available: true,
+                },
+            }
+        })
+        .collect();
+    // The other memory mode at each count, where the probe measured its
+    // footprint: validated at the run's count, predicted at the others.
+    let other = memory != MemoryMode::SsdPle;
+    let others: Vec<_> = report
+        .alternatives
+        .iter()
+        .filter(|alternative| alternative.ple_ssd_offload == Some(other))
+        .filter(|alternative| alternative.resident_bytes.is_some())
+        .filter_map(|alternative| {
+            let count = alternative.instances.filter(|count| *count <= limit)?;
+            let detail = match (alternative.available, alternative.context_tokens) {
+                (true, Some(tokens)) if alternative.is_validated() => {
+                    format!("{} measured", grouped(tokens))
+                }
+                (true, Some(tokens)) => format!("{} predicted", grouped(tokens)),
+                (true, None) => "not measured".into(),
+                (false, _) => format!(
+                    "unavailable, {}",
+                    alternative
+                        .reason
+                        .as_deref()
+                        .unwrap_or("no context fits in memory")
+                ),
+            };
+            Some(InstanceRow {
+                memory: if other {
+                    MemoryMode::SsdPle
+                } else {
+                    MemoryMode::Resident
+                },
+                count,
+                detail,
+                available: alternative.available,
+            })
+        })
+        .collect();
+    rows.extend(others);
+    InstanceReport {
+        recommended: report.recommended_instances().clamp(1, limit),
+        measured: receipt.1,
+        memory: receipt.0,
+        rows,
+        fallback_tokens,
+        probe_duration,
+    }
+}
+
 /// Only inspect or stage weights for the backend this executable can run.
 fn local_managed_model(execution: &ExecutionSettings) -> Result<&str, String> {
     match execution {
@@ -507,21 +1383,47 @@ fn local_managed_model(execution: &ExecutionSettings) -> Result<&str, String> {
     }
 }
 
-fn staging_error(error: SettingsError) -> String {
+fn staging_error(error: SettingsError) -> Unapplied {
     match error {
-        SettingsError::Io(error) if error.kind() == io::ErrorKind::WouldBlock => {
-            "Settings application deferred. Wait for the running setup or model download, then retry."
-                .into()
-        }
-        _ => error.to_string(),
+        SettingsError::Io(error) if error.kind() == io::ErrorKind::WouldBlock => Unapplied::Staging,
+        _ => error.to_string().into(),
     }
 }
 
-fn settings_applied(profile: Option<DisplayProfile>) -> Applied {
-    Applied {
-        message: "Shared settings applied.".into(),
-        profile,
+/// Why applying settings was deferred while the daemon has active work.
+fn deferred(gpu_wait: Option<&str>) -> String {
+    match gpu_wait {
+        Some(wait) => format!(
+            "Settings application deferred: a turn is waiting for the GPU. {wait} Cancel that \
+             turn, then retry."
+        ),
+        None => "Settings application deferred. Retry after the current work finishes.".into(),
     }
+}
+
+/// `note` says what the applied settings mean for capacity, such as a
+/// memory mode that runs at the fallback until a probe measures it.
+fn settings_applied(profile: Option<DisplayProfile>, note: Option<String>) -> Applied {
+    let mut message = String::from("Shared settings applied.");
+    if let Some(note) = note {
+        message.push(' ');
+        message.push_str(&note);
+    }
+    Applied {
+        message,
+        profile,
+        retry: None,
+    }
+}
+
+/// The running daemon's display profile, or `None` when none answers
+/// within two seconds.
+async fn current_profile(paths: &RuntimePaths) -> Option<DisplayProfile> {
+    let mut client = tokio::time::timeout(Duration::from_secs(2), Client::connect(paths))
+        .await
+        .ok()?
+        .ok()?;
+    display_profile(&mut client).await
 }
 
 async fn display_profile(client: &mut Client) -> Option<DisplayProfile> {
@@ -554,6 +1456,351 @@ mod tests {
     use quip_runtime::{AuthReference, ExternalQwenSettings, ManagedOmlxSettings, ServeOptions};
     use std::num::NonZeroU32;
 
+    /// Ctrl+S in `/thinking` writes one leaf in place: the rest of the file,
+    /// its comments included, stays as it was, and `None` removes the key.
+    #[tokio::test]
+    async fn a_preference_write_changes_one_key_and_keeps_the_rest_of_the_file() {
+        use quip_types::ThinkingLevel;
+        let root = tempfile::tempdir().unwrap();
+        let paths =
+            RuntimePaths::new(root.path().join("state"), root.path().join("config")).unwrap();
+        let store = SettingsStore::open(&paths.config).unwrap();
+        let initial = store
+            .initialize(Settings {
+                system_prompt: "Keep the prompt".into(),
+                ..Settings::default()
+            })
+            .unwrap();
+        let annotated = format!("# Keep this note\n{}", initial.toml);
+        let annotated = store.update_document(&initial.stamp, &annotated).unwrap();
+
+        SettingsSource
+            .set_preference(&paths, "thinking.default", Some("xhigh"))
+            .await
+            .unwrap();
+        let saved = store.load().unwrap();
+        assert_eq!(saved.settings.thinking.default, Some(ThinkingLevel::Xhigh));
+        assert_eq!(saved.settings.revision, annotated.settings.revision + 1);
+        assert!(
+            saved.toml.starts_with("# Keep this note\n"),
+            "{}",
+            saved.toml
+        );
+        assert_eq!(saved.settings.system_prompt, "Keep the prompt");
+        let mut expected = annotated.settings.clone();
+        expected.revision = saved.settings.revision;
+        expected.thinking.default = Some(ThinkingLevel::Xhigh);
+        assert!(saved.settings == expected);
+
+        SettingsSource
+            .set_preference(&paths, "thinking.default", None)
+            .await
+            .unwrap();
+        let removed = store.load().unwrap();
+        assert_eq!(removed.settings.thinking.default, None);
+        assert!(!removed.toml.contains("default ="), "{}", removed.toml);
+        assert!(removed.toml.starts_with("# Keep this note\n"));
+
+        let error = SettingsSource
+            .set_preference(&paths, "thinking.default", Some("loud"))
+            .await
+            .unwrap_err();
+        assert!(error.starts_with("invalid settings"), "{error}");
+        assert_eq!(store.load().unwrap().stamp, removed.stamp);
+    }
+
+    /// A preference write never creates the settings file: that takes an
+    /// explicit save.
+    #[tokio::test]
+    async fn a_preference_write_without_a_file_refuses_and_creates_none() {
+        let root = tempfile::tempdir().unwrap();
+        let paths =
+            RuntimePaths::new(root.path().join("state"), root.path().join("config")).unwrap();
+        assert_eq!(
+            SettingsSource
+                .set_preference(&paths, "thinking.default", Some("low"))
+                .await,
+            Err(SettingsError::Missing.to_string())
+        );
+        assert!(!root.path().join("config").exists());
+        assert!(!root.path().join("state").exists());
+    }
+
+    /// Preference writes land in the order they were made: a later write
+    /// that runs first waits for the earlier one, so the later value is the
+    /// one kept.
+    #[tokio::test]
+    async fn preference_writes_land_in_the_order_they_were_made() {
+        use quip_types::ThinkingLevel;
+        let root = tempfile::tempdir().unwrap();
+        let paths =
+            RuntimePaths::new(root.path().join("state"), root.path().join("config")).unwrap();
+        let store = SettingsStore::open(&paths.config).unwrap();
+        store.initialize(Settings::default()).unwrap();
+
+        let first = SettingsSource.set_preference(&paths, "thinking.default", Some("xhigh"));
+        let second =
+            tokio::spawn(SettingsSource.set_preference(&paths, "thinking.default", Some("low")));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!second.is_finished(), "the later write ran first");
+        assert_eq!(store.load().unwrap().settings.thinking.default, None);
+
+        first.await.unwrap();
+        second.await.unwrap().unwrap();
+        assert_eq!(
+            store.load().unwrap().settings.thinking.default,
+            Some(ThinkingLevel::Low)
+        );
+
+        // A write dropped before it ran does not hold up the next one.
+        drop(SettingsSource.set_preference(&paths, "thinking.default", Some("high")));
+        SettingsSource
+            .set_preference(&paths, "thinking.default", Some("xhigh"))
+            .await
+            .unwrap();
+        assert_eq!(
+            store.load().unwrap().settings.thinking.default,
+            Some(ThinkingLevel::Xhigh)
+        );
+    }
+
+    /// The terminal saves Show thinking and automatic compaction at once,
+    /// outside the draft, and the panel's session moves past those writes:
+    /// a draft saved after them neither conflicts with them nor writes the
+    /// draft's stale copies over them. A change saved elsewhere since keeps
+    /// the baseline, so the save still finds it.
+    #[tokio::test]
+    async fn a_draft_saved_after_a_preference_write_keeps_that_write() {
+        let root = tempfile::tempdir().unwrap();
+        let paths =
+            RuntimePaths::new(root.path().join("state"), root.path().join("config")).unwrap();
+        let store = SettingsStore::open(&paths.config).unwrap();
+        store.initialize(Settings::default()).unwrap();
+        let panel = SettingsSource.open(&paths).unwrap();
+        assert!(panel.draft.appearance.hide_thinking);
+        assert!(panel.draft.context.auto_compaction);
+        for (path, value) in [
+            ("appearance.hide_thinking", "false"),
+            ("context.auto_compaction", "false"),
+        ] {
+            SettingsSource
+                .set_preference(&paths, path, Some(value))
+                .await
+                .unwrap();
+            panel.session.note_preference(path);
+        }
+        let mut draft = panel.draft.clone();
+        draft.appearance.expand_tool_output = true;
+        draft.context.reserve_tokens = Some(32_768);
+        panel.session.clone().save(Some(draft)).await.unwrap();
+        let saved = store.load().unwrap().settings;
+        assert!(!saved.appearance.hide_thinking);
+        assert!(saved.appearance.expand_tool_output);
+        assert!(!saved.context.auto_compaction);
+        assert_eq!(saved.context.reserve_tokens, Some(32_768));
+
+        // Another writer's change of the same table, saved between the
+        // write and its note, is not the terminal's own.
+        let panel = SettingsSource.open(&paths).unwrap();
+        let current = store.load().unwrap();
+        store
+            .set(&current.stamp, "appearance.collapse.reads", Some("false"))
+            .unwrap();
+        SettingsSource
+            .set_preference(&paths, "appearance.hide_thinking", Some("true"))
+            .await
+            .unwrap();
+        panel.session.note_preference("appearance.hide_thinking");
+        let mut draft = panel.draft.clone();
+        draft.appearance.expand_tool_output = false;
+        assert!(panel.session.clone().save(Some(draft)).await.is_err());
+        let saved = store.load().unwrap().settings;
+        assert!(saved.appearance.hide_thinking);
+        assert!(!saved.appearance.collapse.reads);
+        assert!(saved.appearance.expand_tool_output);
+    }
+
+    /// A save from another writer between the read and the write makes the
+    /// write read again and keep both changes; after three retries it gives
+    /// up and leaves the other writer's save in place.
+    #[test]
+    fn a_preference_write_retries_three_times_on_a_newer_revision() {
+        use quip_types::ThinkingLevel;
+        /// Saves a new prompt elsewhere before each of the first `limit` writes.
+        fn save_elsewhere(store: &SettingsStore, limit: usize) -> impl FnMut() + '_ {
+            let mut writes = 0;
+            move || {
+                if writes < limit {
+                    writes += 1;
+                    let current = store.load().unwrap();
+                    let prompt = format!("other writer {writes}");
+                    store
+                        .set(&current.stamp, "system_prompt", Some(&prompt))
+                        .unwrap();
+                }
+            }
+        }
+        let root = tempfile::tempdir().unwrap();
+        let store = SettingsStore::open(root.path().join("config")).unwrap();
+        store.initialize(Settings::default()).unwrap();
+        let other = store.clone();
+
+        let saved = write_preference(
+            &store,
+            "thinking.default",
+            &Expect::Any,
+            Some("high"),
+            save_elsewhere(&other, 3),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(saved.settings.thinking.default, Some(ThinkingLevel::High));
+        assert_eq!(saved.settings.system_prompt, "other writer 3");
+        assert_eq!(store.load().unwrap().stamp, saved.stamp);
+
+        // The first try and three retries each meet a newer revision.
+        let error = write_preference(
+            &store,
+            "thinking.default",
+            &Expect::Any,
+            Some("low"),
+            save_elsewhere(&other, 8),
+        )
+        .unwrap_err();
+        assert!(matches!(error, SettingsError::Conflict), "{error}");
+        let current = store.load().unwrap().settings;
+        assert_eq!(current.thinking.default, Some(ThinkingLevel::High));
+        assert_eq!(current.system_prompt, "other writer 4");
+    }
+
+    /// `/settings` saves over the value it showed: a change made
+    /// elsewhere to the same key is kept and refused, while a change to
+    /// another key is kept beside the write.
+    #[tokio::test]
+    async fn a_replacing_write_saves_only_over_the_value_it_expects() {
+        let root = tempfile::tempdir().unwrap();
+        let paths =
+            RuntimePaths::new(root.path().join("state"), root.path().join("config")).unwrap();
+        assert_eq!(
+            SettingsSource
+                .replace_preference(&paths, "ui.editor_padding_x", Some("0"), Some("1"))
+                .await,
+            Err(PreferenceRefusal::Failed(
+                SettingsError::Missing.to_string()
+            ))
+        );
+        assert!(!root.path().join("config").exists());
+        let store = SettingsStore::open(&paths.config).unwrap();
+        let initial = store.initialize(Settings::default()).unwrap();
+        let annotated = format!("# Keep this note\n{}", initial.toml);
+        store.update_document(&initial.stamp, &annotated).unwrap();
+
+        // A default holds as the value or as an absent key.
+        SettingsSource
+            .replace_preference(&paths, "ui.editor_padding_x", Some("0"), Some("2"))
+            .await
+            .unwrap();
+        SettingsSource
+            .replace_preference(&paths, "thinking.models.\"qwen3.5\"", None, Some("low"))
+            .await
+            .unwrap();
+        let saved = store.load().unwrap();
+        assert_eq!(saved.settings.ui.editor_padding_x, 2);
+        assert_eq!(saved.settings.thinking.models["qwen3.5"], "low");
+        assert!(saved.toml.starts_with("# Keep this note\n"));
+
+        // Another client saves the same key: the write is refused and the
+        // other client's value stays.
+        store
+            .set(&saved.stamp, "ui.editor_padding_x", Some("3"))
+            .unwrap();
+        let before = store.load().unwrap();
+        assert_eq!(
+            SettingsSource
+                .replace_preference(&paths, "ui.editor_padding_x", Some("2"), Some("1"))
+                .await,
+            Err(PreferenceRefusal::Changed)
+        );
+        assert_eq!(store.load().unwrap().stamp, before.stamp);
+
+        // A change to another key does not stop the write.
+        store
+            .set(&before.stamp, "ui.tree_filter_mode", Some("all"))
+            .unwrap();
+        SettingsSource
+            .replace_preference(&paths, "thinking.models.\"qwen3.5\"", Some("low"), None)
+            .await
+            .unwrap();
+        let cleared = store.load().unwrap();
+        assert!(cleared.settings.thinking.models.is_empty());
+        assert!(!cleared.toml.contains("[thinking"), "{}", cleared.toml);
+        assert_eq!(
+            cleared.settings.ui.tree_filter_mode,
+            quip_types::TreeFilterMode::All
+        );
+        assert_eq!(cleared.settings.ui.editor_padding_x, 3);
+    }
+
+    /// The check and the write read the same revision: a save of the key
+    /// between them makes the write read again and find the change.
+    #[test]
+    fn a_replacing_write_checks_the_value_again_after_a_newer_revision() {
+        let root = tempfile::tempdir().unwrap();
+        let store = SettingsStore::open(root.path().join("config")).unwrap();
+        store.initialize(Settings::default()).unwrap();
+        let other = store.clone();
+        let mut saved = false;
+        let result = write_preference(
+            &store,
+            "ui.double_escape_action",
+            &Expect::Holds(Some("tree".into())),
+            Some("fork"),
+            || {
+                if !std::mem::replace(&mut saved, true) {
+                    let current = other.load().unwrap();
+                    other
+                        .set(&current.stamp, "ui.double_escape_action", Some("none"))
+                        .unwrap();
+                }
+            },
+        )
+        .unwrap();
+        assert!(result.is_none());
+        assert_eq!(
+            store.load().unwrap().settings.ui.double_escape_action,
+            quip_types::DoubleEscapeAction::None
+        );
+    }
+
+    #[test]
+    fn deferred_settings_name_a_turn_waiting_for_the_gpu() {
+        assert_eq!(
+            deferred(Some(
+                "GPU has 1,100 MiB free; the 184,320-token context needs 23,968 MiB."
+            )),
+            "Settings application deferred: a turn is waiting for the GPU. GPU has 1,100 MiB \
+             free; the 184,320-token context needs 23,968 MiB. Cancel that turn, then retry."
+        );
+        assert_eq!(
+            deferred(None),
+            "Settings application deferred. Retry after the current work finishes."
+        );
+    }
+
+    #[test]
+    fn a_session_says_whether_a_settings_file_exists() {
+        let root = tempfile::tempdir().unwrap();
+        let paths =
+            RuntimePaths::new(root.path().join("state"), root.path().join("config")).unwrap();
+        assert!(!SettingsSource.open(&paths).unwrap().session.exists());
+        assert!(!paths.config.join("settings.toml").exists());
+        SettingsStore::open(&paths.config)
+            .unwrap()
+            .initialize(Settings::default())
+            .unwrap();
+        assert!(SettingsSource.open(&paths).unwrap().session.exists());
+    }
+
     #[tokio::test]
     async fn browser_only_edit_saves_without_service_restart() {
         let root = tempfile::tempdir().unwrap();
@@ -576,6 +1823,275 @@ mod tests {
         let saved = store.load().unwrap().settings;
         assert!(!saved.lightpanda);
         assert_eq!(saved.lightpanda_executable, Some("/bin/true".into()));
+    }
+
+    /// The terminal reads `[ui]` and the other preference tables from the
+    /// snapshot it opens at startup; without a settings file they are the
+    /// defaults, and an unreadable file is an error the terminal reports.
+    #[test]
+    fn a_snapshot_carries_the_saved_preference_tables() {
+        use quip_types::{DoubleEscapeAction, QuietStartup, TreeFilterMode, TuiMode};
+        let root = tempfile::tempdir().unwrap();
+        let paths =
+            RuntimePaths::new(root.path().join("state"), root.path().join("config")).unwrap();
+        assert_eq!(
+            SettingsSource.open(&paths).unwrap().preferences,
+            Preferences::default()
+        );
+
+        let store = SettingsStore::open(&paths.config).unwrap();
+        let mut settings = Settings::default();
+        settings.ui.tui_mode = TuiMode::Regular;
+        settings.ui.double_escape_action = DoubleEscapeAction::Fork;
+        settings.ui.tree_filter_mode = TreeFilterMode::UserOnly;
+        settings.ui.quiet_startup = QuietStartup::Header;
+        settings.ui.editor_padding_x = 2;
+        settings.ui.autocomplete_max_visible = 3;
+        settings.images.block_images = true;
+        settings.context.auto_compaction = false;
+        settings
+            .thinking
+            .models
+            .insert("qwen3.5".into(), "low".into());
+        let saved = store.initialize(settings).unwrap().settings;
+        let preferences = SettingsSource.open(&paths).unwrap().preferences;
+        assert_eq!(
+            preferences,
+            Preferences {
+                ui: saved.ui,
+                images: saved.images,
+                context: saved.context,
+                thinking: saved.thinking,
+            }
+        );
+        assert_eq!(preferences.ui.tree_filter_mode, TreeFilterMode::UserOnly);
+
+        std::fs::write(
+            paths.config.join("settings.toml"),
+            "schema_version = 1\nrevision = 3\n[execution]\nmode = \"journal_only\"\n\
+             [ui]\ntui_mode = \"sideways\"\n",
+        )
+        .unwrap();
+        let error = SettingsSource.open(&paths).err().unwrap();
+        assert!(error.starts_with("invalid settings"), "{error}");
+    }
+
+    #[test]
+    fn mcp_switches_save_one_leaf_and_keep_comments_and_other_settings() {
+        let root = tempfile::tempdir().unwrap();
+        let paths =
+            RuntimePaths::new(root.path().join("state"), root.path().join("config")).unwrap();
+        assert_eq!(
+            SettingsSource
+                .set_mcp_enabled(&paths, &McpServerRef::Lightpanda, false)
+                .unwrap_err(),
+            SettingsError::Missing.to_string()
+        );
+        let store = SettingsStore::open(&paths.config).unwrap();
+        let initial = store.initialize(Settings::default()).unwrap();
+        let document = r#"# Reviewed settings
+schema_version = 1
+revision = 0
+system_prompt = "Keep this prompt"
+lightpanda_executable = "/bin/true"
+
+[execution]
+mode = "journal_only"
+
+[appearance]
+hide_thinking = true
+
+# Disabled until reviewed
+[mcp.servers.notes]
+transport = "stdio"
+enabled = false # flipped from /mcp
+executable = "/bin/sh"
+cwd = "/tmp"
+
+[mcp.servers.remote]
+transport = "streamable_http"
+enabled = false
+url = "https://example.invalid/mcp"
+"#;
+        let before = store.update_document(&initial.stamp, document).unwrap();
+        let notes = McpServerRef::Configured("notes".into());
+
+        assert_eq!(SettingsSource.set_mcp_enabled(&paths, &notes, true), Ok(2));
+        let saved = store.load().unwrap();
+        assert_eq!(
+            saved.toml,
+            document
+                .replace("revision = 0", "revision = 2")
+                .replace("enabled = false # flipped", "enabled = true # flipped")
+        );
+        assert_eq!(saved.settings.appearance, before.settings.appearance);
+        assert!(!saved.settings.mcp.servers["remote"].enabled());
+        assert_eq!(SettingsSource.set_mcp_enabled(&paths, &notes, true), Ok(2));
+
+        assert_eq!(
+            SettingsSource.set_mcp_enabled(&paths, &McpServerRef::Lightpanda, false),
+            Ok(3)
+        );
+        let saved = store.load().unwrap();
+        assert!(!saved.settings.lightpanda);
+        assert!(saved.toml.contains("# Disabled until reviewed"));
+        assert!(saved.settings.mcp.servers["notes"].enabled());
+        assert_eq!(saved.settings.system_prompt, "Keep this prompt");
+        assert_eq!(
+            SettingsSource.set_mcp_enabled(&paths, &McpServerRef::Lightpanda, true),
+            Ok(4)
+        );
+        assert!(store.load().unwrap().settings.lightpanda);
+
+        assert_eq!(
+            SettingsSource.set_mcp_enabled(
+                &paths,
+                &McpServerRef::Configured("missing".into()),
+                true
+            ),
+            Err("unknown MCP server".into())
+        );
+        assert_eq!(store.load().unwrap().stamp.revision, 4);
+
+        // The executable applies at the next daemon start, so a file that no
+        // longer names one refuses Enable, as /settings does.
+        let current = store.load().unwrap();
+        let mut settings = current.settings;
+        settings.lightpanda = false;
+        settings.lightpanda_executable = None;
+        store.update(&current.stamp, settings).unwrap();
+        assert_eq!(
+            SettingsSource.set_mcp_enabled(&paths, &McpServerRef::Lightpanda, true),
+            Err("configure the Lightpanda executable before enabling it".into())
+        );
+        assert_eq!(store.load().unwrap().stamp.revision, 5);
+        assert!(!root.path().join("state").exists());
+    }
+
+    /// `/agents list` reads the agent permissions as the daemon does: the
+    /// defaults without a file and the saved ones. While the file cannot be
+    /// read whole, as with an unknown key, it reads none, since the daemon
+    /// bounds such a file by one it read before.
+    #[test]
+    fn agent_permissions_are_read_as_the_daemon_reads_them() {
+        let root = tempfile::tempdir().unwrap();
+        let paths =
+            RuntimePaths::new(root.path().join("state"), root.path().join("config")).unwrap();
+        let store = SettingsStore::open(&paths.config).unwrap();
+        let full = quip_types::AgentPermissions::FULL;
+        assert_eq!(SettingsSource.agent_permissions(&paths), Some(full));
+        let mut settings = Settings::default();
+        settings.agents.permissions = quip_types::AgentPermissions::RESEARCH;
+        store.initialize(settings).unwrap();
+        assert_eq!(
+            SettingsSource.agent_permissions(&paths),
+            Some(quip_types::AgentPermissions::RESEARCH)
+        );
+        let saved = std::fs::read_to_string(paths.config.join("settings.toml")).unwrap();
+        let unknown = format!("{saved}\n[misspelled]\nkey = true\n");
+        std::fs::write(paths.config.join("settings.toml"), unknown).unwrap();
+        assert_eq!(SettingsSource.agent_permissions(&paths), None);
+        assert_eq!(
+            SettingsSource.agent_permissions_problem(&paths),
+            Some(PermissionsProblem::Unread("misspelled is unknown".into()))
+        );
+        std::fs::write(paths.config.join("settings.toml"), "[agents\n").unwrap();
+        assert_eq!(SettingsSource.agent_permissions(&paths), None);
+        assert_eq!(
+            SettingsSource.agent_permissions_problem(&paths),
+            Some(PermissionsProblem::Held("invalid TOML at line 1".into()))
+        );
+        std::fs::write(
+            paths.config.join("settings.toml"),
+            saved.replace("schema_version = 1", "schema_version = 99"),
+        )
+        .unwrap();
+        assert_eq!(SettingsSource.agent_permissions(&paths), None);
+        assert_eq!(SettingsSource.agent_permissions_problem(&paths), None);
+    }
+
+    /// `/permissions` writes only the agent permissions, so it works on a
+    /// file with a key this version does not know, keeps that key, and
+    /// refuses a file that is not TOML with the doctor hint.
+    #[test]
+    fn permissions_command_writes_a_file_a_whole_save_refuses() {
+        use quip_types::AgentPermissions;
+        let root = tempfile::tempdir().unwrap();
+        let paths =
+            RuntimePaths::new(root.path().join("state"), root.path().join("config")).unwrap();
+        let store = SettingsStore::open(&paths.config).unwrap();
+        store.initialize(Settings::default()).unwrap();
+        let file = paths.config.join("settings.toml");
+        let saved = std::fs::read_to_string(&file).unwrap();
+        std::fs::write(&file, format!("{saved}\n[misspelled]\nkey = true\n")).unwrap();
+        let written = SettingsSource
+            .set_agent_permissions(&paths, AgentPermissions::NO_SHELL)
+            .unwrap();
+        assert_eq!(
+            written,
+            PermissionsSaved {
+                previous: Some(AgentPermissions::FULL),
+                changed: true,
+                problem: Some(PermissionsProblem::Unread("misspelled is unknown".into())),
+            }
+        );
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.contains("[misspelled]\nkey = true\n"), "{text}");
+        assert!(text.contains("shell = false"), "{text}");
+
+        std::fs::write(&file, "[agents\n").unwrap();
+        assert_eq!(
+            SettingsSource.set_agent_permissions(&paths, AgentPermissions::FULL),
+            Err("settings.toml has a syntax error; fix it first (quip doctor shows where).".into())
+        );
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "[agents\n");
+    }
+
+    #[tokio::test]
+    async fn an_appearance_save_keeps_the_theme_its_comment_and_the_theme_paths() {
+        let root = tempfile::tempdir().unwrap();
+        let paths =
+            RuntimePaths::new(root.path().join("state"), root.path().join("config")).unwrap();
+        let store = SettingsStore::open(&paths.config).unwrap();
+        let initial = store.initialize(Settings::default()).unwrap();
+        let document = format!(
+            "{}\n[appearance]\ntheme = \"light/dark\" # follow the terminal\n",
+            initial.toml.replace(
+                "revision = 0\n",
+                "revision = 0\ntheme_paths = [\"~/themes\", \"work/solarized.json\"]\n"
+            )
+        );
+        store.update_document(&initial.stamp, &document).unwrap();
+        let Snapshot {
+            mut draft,
+            session,
+            theme_paths,
+            ..
+        } = SettingsSource.open(&paths).unwrap();
+        // The terminal gets the paths as written and resolves them itself.
+        assert_eq!(
+            theme_paths,
+            [PathBuf::from("~/themes"), "work/solarized.json".into()]
+        );
+        assert_eq!(draft.appearance.theme.as_deref(), Some("light/dark"));
+        // Show thinking saves at once, outside the draft.
+        draft.appearance.expand_tool_output = true;
+        let result = session.save(Some(draft)).await.unwrap();
+        assert_eq!(result.message, "Appearance saved.");
+        let saved = store.load().unwrap();
+        assert!(saved.settings.appearance.expand_tool_output);
+        assert_eq!(
+            saved.settings.appearance.theme.as_deref(),
+            Some("light/dark")
+        );
+        assert_eq!(saved.settings.theme_paths, theme_paths);
+        assert!(
+            saved
+                .toml
+                .contains("theme = \"light/dark\" # follow the terminal"),
+            "{}",
+            saved.toml
+        );
     }
 
     #[tokio::test]
@@ -647,7 +2163,7 @@ mod tests {
         let desired = panel.draft.agents;
         assert_eq!(
             panel.session.save(Some(panel.draft)).await.unwrap().message,
-            "Agent settings saved."
+            "Agent settings saved. Permissions apply at the next tool call. Commands already running are not stopped."
         );
         let saved = store.load().unwrap();
         assert_eq!(saved.settings.agents, desired);
@@ -685,12 +2201,18 @@ mod tests {
         assert_eq!(first.models.len(), 2);
         assert!(first.draft.managed_omlx.is_none());
         assert!(first.max_instances.is_none());
+        assert!(first.draft.user_skills && first.draft.project_skills);
         first.draft.system_prompt = "Preserve the formatter's output.".into();
         first.draft.codex_skills = false;
+        first.draft.project_skills = false;
         first.session.save(Some(first.draft.clone())).await.unwrap();
         let stored = store.load().unwrap();
         assert_eq!(stored.settings.system_prompt, first.draft.system_prompt);
         assert!(!stored.settings.skills.codex);
+        assert!(stored.settings.skills.user && !stored.settings.skills.project);
+        assert!(stored.toml.contains("project = false"), "{}", stored.toml);
+        assert!(!stored.toml.contains("user ="), "{}", stored.toml);
+        assert!(!SettingsSource.open(&paths).unwrap().draft.project_skills);
         assert_eq!(stored.settings.skills.disabled_skills, ["example"]);
         assert!(!stored.settings.skills.claude_plugins);
         assert_eq!(stored.settings.execution, settings.execution);
@@ -711,18 +2233,14 @@ mod tests {
             ..Settings::default()
         };
         let store = SettingsStore::open(&paths.config).unwrap();
-        let session = EditSession {
-            paths,
-            store,
-            original,
-            stamp: None,
-            max_instances: Some(2),
-        };
+        let session = EditSession::new(paths, store, None, original, Some(2));
         let mut draft = Draft {
             model_alias: Some("qwen4-standard".into()),
             managed_omlx: Some(ManagedOmlxDraft {
                 instances: NonZeroU32::new(3).unwrap(),
+                automatic: false,
                 idle_timeout_seconds: 60,
+                memory: MemoryMode::Resident,
             }),
             ..Draft::default()
         };
@@ -733,10 +2251,24 @@ mod tests {
         assert!(session.validate(&draft).unwrap_err().contains("60"));
         draft.managed_omlx.as_mut().unwrap().idle_timeout_seconds = 0;
         let candidate = session.candidate(&draft).unwrap();
-        managed.instances = NonZeroU32::new(2).unwrap();
-        managed.model = "qwen4-standard".into();
-        managed.idle_timeout_seconds = 0;
-        assert_eq!(candidate.execution, ExecutionSettings::ManagedOmlx(managed));
+        let mut expected = managed.clone();
+        expected.instances = NonZeroU32::new(2);
+        expected.model = "qwen4-standard".into();
+        expected.idle_timeout_seconds = 0;
+        assert_eq!(
+            candidate.execution,
+            ExecutionSettings::ManagedOmlx(expected)
+        );
+
+        // Automatic saves no count.
+        let preferences = draft.managed_omlx.as_mut().unwrap();
+        preferences.instances = managed.instance_count();
+        preferences.automatic = true;
+        let candidate = session.candidate(&draft).unwrap();
+        let ExecutionSettings::ManagedOmlx(saved) = candidate.execution else {
+            panic!("expected managed oMLX");
+        };
+        assert_eq!(saved.instances, None);
     }
 
     #[tokio::test]
@@ -777,7 +2309,7 @@ mod tests {
             RuntimePaths::new(root.path().join("state"), root.path().join("config")).unwrap();
         let store = SettingsStore::open(&paths.config).unwrap();
         let managed = quip_runtime::settings::ManagedLlamaSettings {
-            context_tokens: 12_288,
+            context_tokens: Some(12_288),
             max_active_runs: 4,
             ..Default::default()
         };
@@ -801,13 +2333,7 @@ mod tests {
         draft.managed_omlx.as_mut().unwrap().instances = NonZeroU32::MIN;
         draft.managed_omlx.as_mut().unwrap().idle_timeout_seconds = 15;
         draft.model_alias = Some("qwen4-standard".into());
-        let edit = EditSession {
-            paths,
-            store,
-            stamp: Some(stamp),
-            original,
-            max_instances: Some(1),
-        };
+        let edit = EditSession::new(paths, store, Some(stamp), original, Some(1));
         let updated = edit.candidate(&draft).unwrap();
         assert_eq!(
             updated.execution,
@@ -830,12 +2356,23 @@ mod tests {
         /// without reading saved settings after it starts.
         async fn start(paths: &RuntimePaths, store: &SettingsStore, live: bool) -> Self {
             let captured = store.load().unwrap();
+            // An external backend runs as `quip daemon run` would run it;
+            // nothing reaches its endpoint until a turn starts.
+            let execution = crate::daemon_cli::prepare_execution(
+                paths,
+                &captured.settings,
+                std::env::current_exe().unwrap(),
+                CredentialMode::Foreground,
+            )
+            .unwrap()
+            .execution;
             let (ready, listening) = tokio::sync::oneshot::channel();
             let (stop, shutdown) = tokio::sync::oneshot::channel();
             let (recorder, state, startup) = (store.clone(), paths.state.clone(), captured.clone());
             let task = tokio::spawn(quip_runtime::serve_with_options(
                 paths.clone(),
                 ServeOptions {
+                    execution,
                     settings: live.then(|| {
                         quip_runtime::SettingsBaseline::new(
                             store.clone(),
@@ -921,6 +2458,221 @@ mod tests {
         daemon.stop().await;
     }
 
+    /// `/settings` edits `[context]`, `[thinking].default` and `[goals]` in
+    /// its draft and shows the backend, MCP servers and extensions as saved.
+    #[tokio::test]
+    async fn the_panel_maps_its_new_rows_and_reports_each_save() {
+        use quip_types::ThinkingLevel;
+        let root = tempfile::tempdir().unwrap();
+        let paths =
+            RuntimePaths::new(root.path().join("state"), root.path().join("config")).unwrap();
+        let store = SettingsStore::open(&paths.config).unwrap();
+        let initial = store.initialize(Settings::default()).unwrap();
+        let document = format!(
+            "# Keep this note\n{}\n[thinking.models]\n\"qwen4-standard\" = \"low\"\n\n\
+             [mcp.servers.files]\ntransport = \"stdio\"\nenabled = true\n\
+             executable = \"/bin/cat\"\ncwd = \"/tmp\"\n\n\
+             [mcp.servers.search]\ntransport = \"streamable_http\"\n\
+             url = \"https://127.0.0.1:1/mcp\"\n\n\
+             [extensions.hello]\ncommand = \"/bin/cat\"\n",
+            initial.toml.trim_end()
+        );
+        store.update_document(&initial.stamp, &document).unwrap();
+
+        let panel = SettingsSource.open(&paths).unwrap();
+        assert_eq!(
+            panel.overview,
+            Overview {
+                backend: Backend::default(),
+                mcp_servers: vec![
+                    Configured {
+                        name: "files".into(),
+                        transport: Some("stdio"),
+                        enabled: true,
+                    },
+                    Configured {
+                        name: "search".into(),
+                        transport: Some("http"),
+                        enabled: false,
+                    },
+                ],
+                extensions: vec![Configured {
+                    name: "hello".into(),
+                    transport: None,
+                    enabled: false,
+                }],
+            }
+        );
+        let mut draft = panel.draft;
+        assert!(draft.context.auto_compaction && draft.goals.resume_after_restart);
+        assert_eq!(draft.thinking_default, None);
+        // The panel saves automatic compaction at once, never with the
+        // draft, so the draft's copy is not written.
+        draft.context.auto_compaction = false;
+        draft.context.reserve_tokens = Some(32_768);
+        draft.thinking_default = Some(ThinkingLevel::Xhigh);
+        assert_eq!(
+            panel.session.save(Some(draft)).await.unwrap().message,
+            "Settings saved. New turns use them."
+        );
+        let saved = store.load().unwrap();
+        assert!(
+            saved.toml.starts_with("# Keep this note\n"),
+            "{}",
+            saved.toml
+        );
+        assert!(saved.settings.context.auto_compaction);
+        assert_eq!(saved.settings.context.reserve_tokens, Some(32_768));
+        assert_eq!(saved.settings.context.keep_recent_tokens, None);
+        assert_eq!(saved.settings.thinking.default, Some(ThinkingLevel::Xhigh));
+        assert_eq!(saved.settings.thinking.models["qwen4-standard"], "low");
+        assert_eq!(saved.settings.mcp.servers.len(), 2);
+
+        // Goal recovery reads its setting only when a daemon starts.
+        let panel = SettingsSource.open(&paths).unwrap();
+        let mut draft = panel.draft;
+        assert_eq!(draft.context.reserve_tokens, Some(32_768));
+        assert_eq!(draft.thinking_default, Some(ThinkingLevel::Xhigh));
+        draft.goals.resume_after_restart = false;
+        let applied = panel.session.save(Some(draft)).await.unwrap();
+        assert_eq!(
+            applied.message,
+            "Settings saved. Goal recovery uses it at the next daemon start."
+        );
+        assert!(applied.profile.is_none());
+        assert!(!store.load().unwrap().settings.goals.resume_after_restart);
+
+        // Goals with anything else take the other change's message.
+        let panel = SettingsSource.open(&paths).unwrap();
+        let mut draft = panel.draft;
+        draft.goals.resume_after_restart = true;
+        draft.appearance.expand_tool_output = true;
+        assert_eq!(
+            panel.session.save(Some(draft)).await.unwrap().message,
+            "Settings saved."
+        );
+
+        // A reserve out of range is refused before anything is written.
+        let panel = SettingsSource.open(&paths).unwrap();
+        let mut draft = panel.draft;
+        draft.context.reserve_tokens = Some(0);
+        assert!(
+            panel
+                .session
+                .validate(&draft)
+                .unwrap_err()
+                .contains("between 1 and 16,777,216")
+        );
+    }
+
+    /// The backend overview follows each execution mode's configured window.
+    #[test]
+    fn the_overview_reports_each_backends_configured_window() {
+        let external = Settings {
+            execution: ExecutionSettings::ExternalQwen(ExternalQwenSettings {
+                endpoint: "http://127.0.0.1:9/v1/chat/completions".into(),
+                context_tokens: 32_768,
+                output_tokens: 2_048,
+                ..ExternalQwenSettings::default()
+            }),
+            ..Settings::default()
+        };
+        assert_eq!(
+            overview(&external).backend,
+            Backend {
+                mode: BackendMode::ExternalQwen,
+                model: Some("local-qwen4".into()),
+                endpoint: Some("http://127.0.0.1:9/v1/chat/completions".into()),
+                context_tokens: Some(32_768),
+                output_tokens: Some(2_048),
+            }
+        );
+        let omlx = Settings {
+            execution: ExecutionSettings::ManagedOmlx(ManagedOmlxSettings::new(
+                "/fixture/python".into(),
+            )),
+            ..Settings::default()
+        };
+        let profile = quip_models::catalog::MAC_QWEN_PROFILE;
+        assert_eq!(
+            overview(&omlx).backend,
+            Backend {
+                mode: BackendMode::ManagedOmlx,
+                model: Some(quip_models::catalog::DEFAULT_MODEL_ID.into()),
+                endpoint: None,
+                context_tokens: Some(u64::from(profile.context_tokens)),
+                output_tokens: Some(u64::from(profile.max_output_tokens)),
+            }
+        );
+        let llama = Settings {
+            execution: ExecutionSettings::ManagedLlamaCpp(Default::default()),
+            ..Settings::default()
+        };
+        assert_eq!(
+            overview(&llama).backend,
+            Backend {
+                mode: BackendMode::ManagedLlamaCpp,
+                model: Some(quip_models::catalog::DEFAULT_MODEL_ID.into()),
+                endpoint: None,
+                // Without pins: the shipped default context and an eighth
+                // of it for output.
+                context_tokens: Some(32_768),
+                output_tokens: Some(4_096),
+            }
+        );
+        assert_eq!(overview(&Settings::default()), Overview::default());
+    }
+
+    /// The panel reads the running daemon's display profile, and a save of
+    /// `[context]` or `[thinking]` returns the profile with it, so the
+    /// footer's ` (auto)` and the context page follow the save at once.
+    #[tokio::test]
+    async fn a_context_save_returns_the_daemons_new_display_profile() {
+        use quip_types::ContextClamp;
+        let root = tempfile::tempdir_in("/tmp").unwrap();
+        let paths =
+            RuntimePaths::new(root.path().join("state"), root.path().join("config")).unwrap();
+        assert_eq!(SettingsSource.display_profile(&paths).await, None);
+        let store = SettingsStore::open(&paths.config).unwrap();
+        store
+            .initialize(Settings {
+                execution: ExecutionSettings::ExternalQwen(ExternalQwenSettings {
+                    endpoint: "http://127.0.0.1:9/v1/chat/completions".into(),
+                    context_tokens: 32_768,
+                    output_tokens: 2_048,
+                    ..ExternalQwenSettings::default()
+                }),
+                ..Settings::default()
+            })
+            .unwrap();
+        let daemon = InProcessDaemon::start(&paths, &store, true).await;
+        let before = SettingsSource.display_profile(&paths).await.unwrap();
+        assert!(before.automatic_compaction);
+        let policy = before.context_policy.unwrap();
+        assert_eq!(policy.reserve.configured, None);
+
+        let mut panel = SettingsSource.open(&paths).unwrap();
+        assert_eq!(panel.overview.backend.mode, BackendMode::ExternalQwen);
+        panel.draft.context.reserve_tokens = Some(65_536);
+        let applied = panel.session.save(Some(panel.draft)).await.unwrap();
+        assert_eq!(applied.message, "Settings saved. New turns use them.");
+        let profile = applied.profile.expect("the daemon answered");
+        assert!(profile.automatic_compaction);
+        let reserve = profile.context_policy.unwrap().reserve;
+        assert_eq!(reserve.configured, Some(65_536));
+        assert_eq!(reserve.tokens, 8_192);
+        assert_eq!(reserve.clamp, Some(ContextClamp::Backend));
+        assert_eq!(SettingsSource.display_profile(&paths).await, Some(profile));
+
+        // A save that leaves the profile's settings alone reads nothing.
+        let mut panel = SettingsSource.open(&paths).unwrap();
+        panel.draft.codex_skills = !panel.draft.codex_skills;
+        let applied = panel.session.save(Some(panel.draft)).await.unwrap();
+        assert_eq!(applied.message, "Settings saved. New turns use them.");
+        assert!(applied.profile.is_none());
+        daemon.stop().await;
+    }
+
     #[tokio::test]
     async fn a_daemon_without_live_settings_still_needs_a_restart_for_the_prompt() {
         let root = tempfile::tempdir_in("/tmp").unwrap();
@@ -952,8 +2704,14 @@ mod tests {
         store.initialize(Settings::default()).unwrap();
 
         // A socket left by a daemon that exited refuses connections, so no
-        // daemon is listening and the next one reads the prompt.
-        drop(std::os::unix::net::UnixListener::bind(paths.socket()).unwrap());
+        // daemon is listening and the next one reads the prompt. This one
+        // never listens. A listener closed here would keep accepting while
+        // another test's thread starts a process, which holds a copy of it
+        // until its exec.
+        tokio::net::UnixSocket::new_stream()
+            .unwrap()
+            .bind(paths.socket())
+            .unwrap();
         let mut edit = SettingsSource.open(&paths).unwrap();
         edit.draft.system_prompt = "First prompt.".into();
         assert_eq!(
@@ -1011,12 +2769,12 @@ mod tests {
         let (stop, shutdown) = tokio::sync::oneshot::channel();
         let daemon = tokio::spawn(quip_runtime::serve_with_options(
             paths.clone(),
-            ServeOptions {
+            quip_runtime::ServeOptions {
                 on_ready: Some(Box::new(move |identity| {
                     let _ = ready.send(identity.instance_id);
                     Ok(())
                 })),
-                ..ServeOptions::default()
+                ..quip_runtime::ServeOptions::default()
             },
             async move {
                 let _ = shutdown.await;
@@ -1043,5 +2801,803 @@ mod tests {
             .unwrap()
             .unwrap()
             .unwrap();
+    }
+
+    fn mac_report(
+        measured: u32,
+        alternatives: Vec<quip_runtime::capacity::ProbeAlternative>,
+    ) -> CapacityProbeReport {
+        CapacityProbeReport {
+            schema_version: quip_runtime::capacity::CAPACITY_RECORD_SCHEMA_VERSION,
+            run_id: "r1".into(),
+            probe_version: 1,
+            build: "quip 0.1.0 (0123456789ab)".into(),
+            measured_at_ms: 1,
+            duration_ms: 1,
+            profile: quip_runtime::capacity::CapacityProfile {
+                host: "sha256:host".into(),
+                backend: "omlx".into(),
+                backend_revision: "omlx 0.3.4".into(),
+                model: "qwen4-abliterated".into(),
+                weights: "fixture/weights@1".into(),
+                instances: measured,
+                ple_ssd_offload: false,
+            },
+            host_facts: Vec::new(),
+            conditions: Default::default(),
+            steps: Vec::new(),
+            memory_model: None,
+            vram_model: None,
+            decision: quip_runtime::capacity::ProbeDecision {
+                context_tokens: 589_824,
+                output_tokens: 32_768,
+                instances: measured,
+                parallel: 1,
+                quantization: None,
+                ple_ssd_offload: false,
+                limited_by: "guard admission".into(),
+                reasons: Vec::new(),
+            },
+            alternatives,
+            quantizations: Vec::new(),
+        }
+    }
+
+    fn alternative(
+        instances: u32,
+        context_tokens: Option<u64>,
+        reason: Option<&str>,
+    ) -> quip_runtime::capacity::ProbeAlternative {
+        quip_runtime::capacity::ProbeAlternative {
+            instances: Some(instances),
+            ple_ssd_offload: None,
+            quantization: None,
+            available: context_tokens.is_some(),
+            measured: true,
+            context_tokens,
+            reason: reason.map(Into::into),
+            resident_bytes: None,
+        }
+    }
+
+    /// The editor's rows come from the report, and the RAM limit still caps
+    /// them: a count the report predicts beyond it is not offered.
+    #[test]
+    fn instance_rows_follow_the_report_within_the_ram_limit() {
+        let report = mac_report(
+            1,
+            vec![
+                alternative(1, Some(589_824), None),
+                alternative(2, Some(403_456), None),
+                alternative(3, Some(212_992), Some("below 262,144 or half of 589,824")),
+                alternative(
+                    4,
+                    None,
+                    Some("4 resident copies need 234.0 GiB of the 220.8 GiB budget"),
+                ),
+            ],
+        );
+        let rows = report_rows(
+            &report,
+            (MemoryMode::Resident, 1, 589_824),
+            262_144,
+            4,
+            mac(),
+        );
+        let details: Vec<(u32, &str, bool)> = rows
+            .rows
+            .iter()
+            .map(|row| (row.count, row.detail.as_str(), row.available))
+            .collect();
+        assert_eq!(
+            details,
+            [
+                (1, "589,824 measured", true),
+                (2, "403,456 predicted", true),
+                (
+                    3,
+                    "212,992 predicted; below 262,144 or half of 589,824",
+                    true
+                ),
+                (
+                    4,
+                    "unavailable, 4 resident copies need 234.0 GiB of the 220.8 GiB budget",
+                    false
+                ),
+            ]
+        );
+        assert_eq!((rows.recommended, rows.measured), (2, 1));
+        assert_eq!(rows.fallback_tokens, 262_144);
+        assert_eq!(
+            rows.probe_duration,
+            "about 8 minutes, usually under 20, at most 45"
+        );
+
+        // The heuristic RAM limit is the hard upper bound.
+        let capped = report_rows(
+            &report,
+            (MemoryMode::Resident, 1, 589_824),
+            262_144,
+            1,
+            mac(),
+        );
+        assert_eq!(capped.rows.len(), 1);
+        assert_eq!(capped.recommended, 1);
+        // A count the report says nothing about is offered as unmeasured.
+        let sparse = report_rows(
+            &mac_report(2, Vec::new()),
+            (MemoryMode::Resident, 2, 573_440),
+            262_144,
+            3,
+            mac(),
+        );
+        let details: Vec<&str> = sparse.rows.iter().map(|row| row.detail.as_str()).collect();
+        assert_eq!(
+            details,
+            ["not measured", "573,440 measured", "not measured"]
+        );
+    }
+
+    fn mac() -> String {
+        quip_runtime::capacity::plan::probe_duration("omlx")
+    }
+
+    fn offload(
+        instances: u32,
+        context_tokens: Option<u64>,
+        measured: bool,
+    ) -> quip_runtime::capacity::ProbeAlternative {
+        quip_runtime::capacity::ProbeAlternative {
+            ple_ssd_offload: Some(true),
+            measured,
+            resident_bytes: Some(39_663_000_000),
+            ..alternative(instances, context_tokens, None)
+        }
+    }
+
+    /// The Model memory row reads the report where it measured a mode and
+    /// the benchmark otherwise, labelled as such; a validated mode names the
+    /// count a switch to it applies without a probe.
+    #[test]
+    fn memory_rows_annotate_from_the_report_or_the_benchmark() {
+        let without = memory_rows(None, [None, None], 262_144, mac());
+        let details: Vec<(MemoryMode, &str, &[u32])> = without
+            .options
+            .iter()
+            .map(|option| {
+                (
+                    option.mode,
+                    option.detail.as_str(),
+                    option.measured_counts.as_slice(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            details,
+            [
+                (MemoryMode::Resident, "58.4 GiB (benchmark)", &[][..]),
+                (
+                    MemoryMode::SsdPle,
+                    "36.9 GiB, ~10% slower (benchmark)",
+                    &[][..]
+                ),
+            ]
+        );
+        assert_eq!(without.fixed, None);
+        assert_eq!(without.fallback_tokens, 262_144);
+
+        let mut report = mac_report(
+            1,
+            vec![
+                offload(1, Some(1_048_576), true),
+                offload(2, Some(372_736), false),
+            ],
+        );
+        report.memory_model = Some(quip_runtime::capacity::MemoryModel {
+            resident_bytes: 62_706_000_000,
+            bytes_per_token: 46_080,
+            guard_bytes_per_token: None,
+        });
+        let measured = memory_rows(
+            Some(&report),
+            [Some((1, 589_824)), Some((1, 1_048_576))],
+            262_144,
+            mac(),
+        );
+        let details: Vec<(&str, &[u32])> = measured
+            .options
+            .iter()
+            .map(|option| (option.detail.as_str(), option.measured_counts.as_slice()))
+            .collect();
+        assert_eq!(
+            details,
+            [
+                ("58.4 GiB, 589,824 tokens measured", &[1][..]),
+                ("36.9 GiB, 1,048,576 measured, ~10% slower", &[1][..]),
+            ]
+        );
+
+        // The instance editor shows the same configuration: each count in
+        // each mode the report covers.
+        let rows = report_rows(
+            &report,
+            (MemoryMode::Resident, 1, 589_824),
+            262_144,
+            2,
+            mac(),
+        );
+        let offloaded: Vec<(u32, &str)> = rows
+            .rows
+            .iter()
+            .filter(|row| row.memory == MemoryMode::SsdPle)
+            .map(|row| (row.count, row.detail.as_str()))
+            .collect();
+        assert_eq!(
+            offloaded,
+            [(1, "1,048,576 measured"), (2, "372,736 predicted")]
+        );
+        assert_eq!(rows.memory, MemoryMode::Resident);
+    }
+
+    /// A probe that validated both memory modes, run `r1` on this host:
+    /// its report, its resident receipt and the candidates it kept, the
+    /// offload one created `offload_age_ms` ago.
+    fn probed_both_modes(paths: &RuntimePaths, offload_age_ms: u64) -> (Settings, Settings) {
+        let mut resident = omlx_settings(None);
+        let ExecutionSettings::ManagedOmlx(managed) = &mut resident.execution else {
+            unreachable!()
+        };
+        managed.model = "qwen4-abliterated".into();
+        let offloaded = with_memory_mode(&resident, MemoryMode::SsdPle);
+        let target = |settings: &Settings| {
+            CapacityTarget::for_installation(settings, &paths.config)
+                .unwrap()
+                .profile
+        };
+        let mut report = mac_report(1, vec![offload(1, Some(917_504), true)]);
+        report.profile = target(&resident);
+        report.memory_model = Some(quip_runtime::capacity::MemoryModel {
+            resident_bytes: 62_706_000_000,
+            bytes_per_token: 46_080,
+            guard_bytes_per_token: None,
+        });
+        quip_runtime::capacity::write_report(&paths.state, &report).unwrap();
+        let now = quip_runtime::now_ms();
+        let receipt = |settings: &Settings, tokens: u64| {
+            quip_runtime::capacity::CapacityReceipt::new(target(settings), tokens, now, "fixture")
+        };
+        quip_runtime::capacity::write_receipt(&paths.state, &receipt(&resident, 589_824)).unwrap();
+        for (settings, tokens, age) in [
+            (&resident, 589_824, 0),
+            (&offloaded, 917_504, offload_age_ms),
+        ] {
+            let offload = settings != &resident;
+            quip_runtime::capacity::write_candidate(
+                &paths.state,
+                &CapacityCandidate::new(
+                    alternative_candidate_id("r1", offload),
+                    receipt(settings, tokens),
+                    now - age,
+                ),
+            )
+            .unwrap();
+        }
+        (resident, offloaded)
+    }
+
+    /// The Model memory row calls a mode's ceiling measured, and a switch to
+    /// it skips the question, only while the run's candidate for it still
+    /// applies: an expired one leaves the measured footprint and asks to
+    /// probe, as an unmeasured mode does.
+    #[test]
+    fn a_mode_reads_as_measured_only_while_its_candidate_applies() {
+        let (_root, paths) = crate::fake_daemon::paths();
+        let (resident, offloaded) = probed_both_modes(&paths, 0);
+        let rows = |choices: MemoryChoices| -> Vec<(String, Vec<u32>)> {
+            choices
+                .options
+                .into_iter()
+                .map(|option| (option.detail, option.measured_counts))
+                .collect()
+        };
+        assert_eq!(
+            rows(memory_choices(&resident, &paths).unwrap()),
+            [
+                ("58.4 GiB, 589,824 tokens measured".to_owned(), vec![1]),
+                (
+                    "36.9 GiB, 917,504 measured, ~10% slower".to_owned(),
+                    vec![1]
+                ),
+            ]
+        );
+        assert!(measured_alternative(&paths, &offloaded).is_some());
+
+        let (_root, paths) = crate::fake_daemon::paths();
+        let (resident, offloaded) =
+            probed_both_modes(&paths, quip_runtime::capacity::CANDIDATE_LIFETIME_MS + 1);
+        let choices = memory_choices(&resident, &paths).unwrap();
+        assert_eq!(
+            choices.probe_duration,
+            "about 8 minutes, usually under 20, at most 45"
+        );
+        assert_eq!(
+            rows(choices),
+            [
+                ("58.4 GiB, 589,824 tokens measured".to_owned(), vec![1]),
+                ("36.9 GiB measured, ~10% slower".to_owned(), Vec::new()),
+            ]
+        );
+        assert_eq!(measured_alternative(&paths, &offloaded), None);
+        // A save that switches anyway says the new mode runs at the
+        // fallback, which follows this host's memory; one that keeps the
+        // mode, or reaches a measurement, says nothing.
+        let fallback = CapacityTarget::for_installation(&offloaded, &paths.config)
+            .unwrap()
+            .fallback;
+        assert_eq!(
+            unmeasured_mode_note(&resident, &offloaded, &paths),
+            Some(format!(
+                "SSD-backed embeddings has no measurement that applies, so Quip uses {} tokens \
+                 until a probe measures it.",
+                grouped(fallback)
+            ))
+        );
+        assert_eq!(unmeasured_mode_note(&resident, &resident, &paths), None);
+        assert_eq!(unmeasured_mode_note(&offloaded, &resident, &paths), None);
+    }
+
+    /// After a switch applied the run's offload candidate, its report still
+    /// describes both modes, the instance rows say the offload count is the
+    /// measured one, and the switch back applies the run's resident
+    /// candidate without a probe.
+    #[test]
+    fn the_report_still_applies_after_a_switch_to_its_validated_alternative() {
+        let (_root, paths) = crate::fake_daemon::paths();
+        let (resident, offloaded) = probed_both_modes(&paths, 0);
+        let offload_receipt = quip_runtime::capacity::read_candidate(
+            &paths.state,
+            &alternative_candidate_id("r1", true),
+        )
+        .unwrap()
+        .unwrap()
+        .receipt;
+        quip_runtime::capacity::write_receipt(&paths.state, &offload_receipt).unwrap();
+
+        let choices = memory_choices(&offloaded, &paths).unwrap();
+        let rows: Vec<(&str, &[u32])> = choices
+            .options
+            .iter()
+            .map(|option| (option.detail.as_str(), option.measured_counts.as_slice()))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("58.4 GiB, 589,824 tokens measured", &[1][..]),
+                ("36.9 GiB, 917,504 measured, ~10% slower", &[1][..]),
+            ]
+        );
+        let report = instance_report(&offloaded, &paths, Some(2)).unwrap();
+        assert_eq!((report.memory, report.measured), (MemoryMode::SsdPle, 1));
+        let details: Vec<(MemoryMode, u32, &str)> = report
+            .rows
+            .iter()
+            .filter(|row| row.count == 1)
+            .map(|row| (row.memory, row.count, row.detail.as_str()))
+            .collect();
+        assert_eq!(
+            details,
+            [
+                (MemoryMode::Resident, 1, "589,824 measured"),
+                (MemoryMode::SsdPle, 1, "917,504 measured"),
+            ]
+        );
+        assert_eq!(measured_alternative(&paths, &offloaded), None);
+        assert_eq!(
+            measured_alternative(&paths, &resident),
+            Some((
+                alternative_candidate_id("r1", false),
+                MemoryMode::Resident,
+                589_824
+            ))
+        );
+    }
+
+    /// The terminal's `/probe instances` decides as `quip probe
+    /// --instances-only` does: a pinned count starts nothing and says how to
+    /// let the probe choose.
+    #[test]
+    fn the_terminal_decides_instances_only_as_quip_probe_does() {
+        let (_root, session, _) = saved_session(omlx_settings(Some(1)));
+        let check = SettingsSource
+            .instances_only(&session.paths)
+            .unwrap()
+            .unwrap();
+        assert!(!check.probe, "{check:?}");
+        assert!(
+            check.message.ends_with(
+                "your saved setting pins 1. Run `quip probe --unpin` to let the probe choose."
+            ),
+            "{check:?}"
+        );
+        let (_root, paths) = crate::fake_daemon::paths();
+        assert!(SettingsSource.instances_only(&paths).unwrap().is_err());
+    }
+
+    /// Managed llama.cpp's row is read-only: it always maps the embeddings
+    /// from the GGUF file. The draft's mode maps to the oMLX setting.
+    #[test]
+    fn the_memory_mode_maps_to_the_offload_setting_and_is_fixed_on_linux() {
+        let (root, paths) = crate::fake_daemon::paths();
+        let managed = quip_runtime::settings::ManagedLlamaSettings::default();
+        let linux = Settings {
+            execution: ExecutionSettings::ManagedLlamaCpp(managed),
+            ..Settings::default()
+        };
+        let fixed = memory_choices(&linux, &paths).unwrap();
+        assert!(fixed.options.is_empty());
+        assert!(
+            fixed
+                .fixed
+                .as_deref()
+                .unwrap()
+                .starts_with("SSD-backed embeddings (always on with llama.cpp)"),
+            "{fixed:?}"
+        );
+        drop(root);
+
+        let (_root, session, _) = saved_session(omlx_settings(Some(1)));
+        let mut draft = Draft {
+            model_alias: Some("qwen4-abliterated".into()),
+            managed_omlx: Some(ManagedOmlxDraft {
+                instances: NonZeroU32::MIN,
+                automatic: false,
+                idle_timeout_seconds: 900,
+                memory: MemoryMode::SsdPle,
+            }),
+            ..Draft::default()
+        };
+        let ExecutionSettings::ManagedOmlx(managed) = session.candidate(&draft).unwrap().execution
+        else {
+            panic!("managed oMLX");
+        };
+        assert!(managed.qwen4_ple_ssd_offload);
+        draft.managed_omlx.as_mut().unwrap().memory = MemoryMode::Resident;
+        let ExecutionSettings::ManagedOmlx(managed) = session.candidate(&draft).unwrap().execution
+        else {
+            panic!("managed oMLX");
+        };
+        assert!(!managed.qwen4_ple_ssd_offload);
+    }
+
+    /// After the switch to SSD-backed embeddings, the offload profile the
+    /// last probe validated applies through the daemon's receipt-only
+    /// generation switch: one Apply of its candidate, no probe.
+    #[tokio::test]
+    async fn a_validated_offload_alternative_applies_after_the_switch() {
+        let (_root, paths) = crate::fake_daemon::paths();
+        let mut settings = omlx_settings(Some(1));
+        let ExecutionSettings::ManagedOmlx(managed) = &mut settings.execution else {
+            unreachable!()
+        };
+        managed.model = "qwen4-abliterated".into();
+        managed.qwen4_ple_ssd_offload = true;
+        let target = CapacityTarget::for_installation(&settings, &paths.config).unwrap();
+        let mut report = mac_report(1, vec![offload(1, Some(917_504), true)]);
+        report.profile = quip_runtime::capacity::CapacityProfile {
+            ple_ssd_offload: false,
+            ..target.profile.clone()
+        };
+        quip_runtime::capacity::write_report(&paths.state, &report).unwrap();
+        // Nothing validated yet: nothing to apply.
+        assert_eq!(measured_alternative(&paths, &settings), None);
+        let id = alternative_candidate_id("r1", true);
+        quip_runtime::capacity::write_candidate(
+            &paths.state,
+            &quip_runtime::capacity::CapacityCandidate::new(
+                id.clone(),
+                quip_runtime::capacity::CapacityReceipt::new(
+                    target.profile.clone(),
+                    917_504,
+                    quip_runtime::now_ms(),
+                    "quip-probe v1 omlx offload k=1: validated 917504",
+                ),
+                quip_runtime::now_ms(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            measured_alternative(&paths, &settings),
+            Some((id.clone(), MemoryMode::SsdPle, 917_504))
+        );
+        let identity = crate::fake_daemon::identity(&paths, true);
+        let daemon = probe_daemon(&paths, identity);
+        let note = apply_measured_alternative(&paths, &settings).await.unwrap();
+        assert_eq!(
+            note,
+            "Applying the measured SSD-backed embeddings ceiling of 917,504 tokens without a new \
+             probe; `quip probe --status` shows it."
+        );
+        let asked = daemon.await.unwrap();
+        let applied: Vec<&str> = asked
+            .iter()
+            .filter_map(|action| match action {
+                ClientAction::Capacity(command) => match &**command {
+                    CapacityCommand::Apply(request) => Some(request.run_id.as_str()),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
+        assert_eq!(applied, [id.as_str()]);
+        assert!(started_scopes(&asked).is_empty());
+    }
+
+    /// "Apply and probe" asks the daemon for a context-only probe that lets
+    /// running turns finish, and names the run.
+    #[tokio::test]
+    async fn the_context_probe_after_a_save_is_context_only_at_a_turn_boundary() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let root = tempfile::tempdir_in("/tmp").unwrap();
+        let paths =
+            RuntimePaths::new(root.path().join("state"), root.path().join("config")).unwrap();
+        std::fs::create_dir(&paths.state).unwrap();
+        let listener = tokio::net::UnixListener::bind(paths.state.join("daemon.sock")).unwrap();
+        let daemon = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(stream);
+            let mut line = String::new();
+            stream.read_line(&mut line).await.unwrap();
+            let request: quip_types::ClientRequest = serde_json::from_str(&line).unwrap();
+            let ClientAction::Capacity(command) = &request.action else {
+                panic!("expected a capacity request");
+            };
+            let command = (**command).clone();
+            let response = quip_types::ServerResponse {
+                version: request.version,
+                request_id: request.request_id,
+                result: Ok(ServerResult::Capacity(Box::new(
+                    quip_types::CapacityStatus {
+                        backend: quip_types::EngineBackend::Omlx,
+                        current: None,
+                        run: Some(quip_types::CapacityRun {
+                            run_id: "r9".into(),
+                            phase: quip_types::CapacityPhase::Pending,
+                            started_at: 1,
+                            updated_at: 1,
+                            detail: None,
+                            deferred: None,
+                            progress: None,
+                            before: None,
+                            after: None,
+                            proposal: None,
+                            applies_at_next_start: false,
+                            automatic: false,
+                        }),
+                        work: None,
+                        health: None,
+                        auto_probe: Default::default(),
+                    },
+                ))),
+            };
+            let mut bytes = serde_json::to_vec(&response).unwrap();
+            bytes.push(b'\n');
+            stream.write_all(&bytes).await.unwrap();
+            command
+        });
+        let mut client = Client::connect(&paths).await.unwrap();
+        assert_eq!(
+            start_probe(&mut client, CapacityScope::ContextOnly)
+                .await
+                .unwrap(),
+            "r9"
+        );
+        assert_eq!(
+            daemon.await.unwrap(),
+            CapacityCommand::Start(CapacityProbeRequest {
+                scope: CapacityScope::ContextOnly,
+                start: CapacityStart::TurnBoundary,
+                dry_run: false,
+                wait_seconds: None,
+                include_offload: false,
+                trigger: CapacityTrigger::Explicit,
+                allow_partial_offload: false,
+            })
+        );
+    }
+
+    /// A session over `settings` saved in fresh directories, and the
+    /// snapshot it saved.
+    fn saved_session(settings: Settings) -> (tempfile::TempDir, EditSession, SettingsSnapshot) {
+        let (root, paths) = crate::fake_daemon::paths();
+        let store = SettingsStore::open(&paths.config).unwrap();
+        let snapshot = store.initialize(settings).unwrap();
+        let session = EditSession::new(
+            paths,
+            store,
+            Some(snapshot.stamp.clone()),
+            snapshot.settings.clone(),
+            Some(2),
+        );
+        (root, session, snapshot)
+    }
+
+    /// Managed oMLX settings with `instances` saved, or automatic.
+    fn omlx_settings(instances: Option<u32>) -> Settings {
+        let mut managed = ManagedOmlxSettings::new("/fixture/python".into());
+        managed.instances = instances.and_then(NonZeroU32::new);
+        Settings {
+            execution: ExecutionSettings::ManagedOmlx(managed),
+            ..Settings::default()
+        }
+    }
+
+    /// Serve the daemon `identity` and record the probe it was asked for.
+    fn probe_daemon(
+        paths: &RuntimePaths,
+        identity: quip_types::DaemonIdentity,
+    ) -> tokio::task::JoinHandle<Vec<ClientAction>> {
+        crate::fake_daemon::serve(paths, move |action| match action {
+            ClientAction::Lifecycle(quip_types::LifecycleCommand::Inspect) => {
+                Ok(crate::fake_daemon::lifecycle(identity.clone()))
+            }
+            ClientAction::Capacity(_) => Ok(ServerResult::Capacity(Box::new(
+                quip_types::CapacityStatus {
+                    backend: quip_types::EngineBackend::Omlx,
+                    current: None,
+                    run: Some(quip_types::CapacityRun {
+                        run_id: "r9".into(),
+                        phase: quip_types::CapacityPhase::Pending,
+                        started_at: 1,
+                        updated_at: 1,
+                        detail: None,
+                        deferred: None,
+                        progress: None,
+                        before: None,
+                        after: None,
+                        proposal: None,
+                        applies_at_next_start: false,
+                        automatic: false,
+                    }),
+                    work: None,
+                    health: None,
+                    auto_probe: Default::default(),
+                },
+            ))),
+            other => panic!("unexpected request {other:?}"),
+        })
+    }
+
+    /// The probe scope each request in `asked` started.
+    fn started_scopes(asked: &[ClientAction]) -> Vec<CapacityScope> {
+        asked
+            .iter()
+            .filter_map(|action| match action {
+                ClientAction::Capacity(command) => match &**command {
+                    CapacityCommand::Start(request) => Some(request.scope),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Apply and probe measures the daemon that runs the saved settings: the
+    /// context at a saved count, and everything for an automatic count, so
+    /// the probe can choose the recommended one.
+    #[tokio::test]
+    async fn the_probe_after_a_save_chooses_an_automatic_count() {
+        for (instances, scope, message) in [
+            (
+                Some(1),
+                CapacityScope::ContextOnly,
+                "Settings applied. Measuring the context for the new instance count (probe run \
+                 r9); `quip probe --status` shows its progress.",
+            ),
+            (
+                None,
+                CapacityScope::Full,
+                "Settings applied. Measuring this Mac's capacity, which chooses the instance \
+                 count (probe run r9); `quip probe --status` shows its progress.",
+            ),
+        ] {
+            let (_root, session, snapshot) = saved_session(omlx_settings(instances));
+            let identity = crate::fake_daemon::identity(&session.paths, true);
+            session
+                .store
+                .record_applied(
+                    &session.paths.state,
+                    Some(&snapshot),
+                    &snapshot.settings,
+                    &identity,
+                    1,
+                )
+                .unwrap();
+            let daemon = probe_daemon(&session.paths, identity);
+            let applied = session
+                .probe_saved(Applied {
+                    message: "Settings applied.".into(),
+                    profile: None,
+                    retry: None,
+                })
+                .await;
+            assert_eq!(applied.message, message);
+            assert_eq!(started_scopes(&daemon.await.unwrap()), [scope]);
+        }
+    }
+
+    /// A daemon that still runs the settings saved before, as a foreground
+    /// one does until it restarts, is not probed: it would measure the old
+    /// instance count.
+    #[tokio::test]
+    async fn a_daemon_running_earlier_settings_is_not_probed() {
+        let (_root, session, before) = saved_session(omlx_settings(Some(1)));
+        let identity = crate::fake_daemon::identity(&session.paths, false);
+        session
+            .store
+            .record_applied(
+                &session.paths.state,
+                Some(&before),
+                &before.settings,
+                &identity,
+                1,
+            )
+            .unwrap();
+        session
+            .store
+            .update(&before.stamp, omlx_settings(None))
+            .unwrap();
+        let daemon = probe_daemon(&session.paths, identity);
+        let applied = session
+            .probe_saved(Applied {
+                message: "Settings saved. Restart the foreground daemon to apply them.".into(),
+                profile: None,
+                retry: None,
+            })
+            .await;
+        assert_eq!(
+            applied.message,
+            "Settings saved. Restart the foreground daemon to apply them. Run `quip probe` once \
+             the daemon runs these settings."
+        );
+        let asked = daemon.await.unwrap();
+        assert!(
+            matches!(
+                asked.as_slice(),
+                [ClientAction::Lifecycle(
+                    quip_types::LifecycleCommand::Inspect
+                )]
+            ),
+            "{asked:?}"
+        );
+    }
+
+    /// Without a daemon that runs the saved settings, nothing is probed and
+    /// the message says how to measure later.
+    #[tokio::test]
+    async fn no_probe_starts_without_a_daemon_running_the_saved_settings() {
+        let root = tempfile::tempdir_in("/tmp").unwrap();
+        let paths =
+            RuntimePaths::new(root.path().join("state"), root.path().join("config")).unwrap();
+        let store = SettingsStore::open(&paths.config).unwrap();
+        let snapshot = store.initialize(Settings::default()).unwrap();
+        let session = EditSession::new(
+            paths,
+            store,
+            Some(snapshot.stamp),
+            snapshot.settings,
+            Some(2),
+        );
+        let applied = session
+            .probe_saved(Applied {
+                message: "Settings saved. Restart the foreground daemon to apply them.".into(),
+                profile: None,
+                retry: None,
+            })
+            .await;
+        assert_eq!(
+            applied.message,
+            "Settings saved. Restart the foreground daemon to apply them. Run `quip probe \
+             --context-only` once the daemon runs these settings."
+        );
     }
 }

@@ -10,7 +10,7 @@
 
 use crate::{
     environment::EnvironmentStore,
-    execution::{protocol, store_error},
+    execution::{ImportDestination, protocol, store_error},
     lifecycle::Activity,
     now_ms,
     transfer::{StagedFile, TransferServices, blocking},
@@ -50,6 +50,7 @@ use std::{
         atomic::{AtomicU64, Ordering},
     },
 };
+use tokio::sync::Semaphore;
 
 type Reply<T> = std::result::Result<T, ProtocolError>;
 
@@ -87,7 +88,8 @@ impl ImportTarget {
 /// What the daemon needs for foreign imports besides the journal.
 #[derive(Clone)]
 pub(crate) struct ForeignServices {
-    pub(crate) target: Arc<ImportTarget>,
+    /// `None` for a daemon without inference.
+    destination: Option<Arc<ImportDestination>>,
     pub(crate) environments: Option<Arc<EnvironmentStore>>,
     /// How many conversions ran; tests check that a commit reuses one.
     pub(crate) conversions: Arc<AtomicU64>,
@@ -98,14 +100,27 @@ pub(crate) struct ForeignServices {
 }
 
 impl ForeignServices {
-    pub(crate) fn new(target: ImportTarget, environments: Option<EnvironmentStore>) -> Self {
+    pub(crate) fn new(
+        destination: Option<ImportDestination>,
+        environments: Option<EnvironmentStore>,
+    ) -> Self {
         Self {
-            target: Arc::new(target),
+            destination: destination.map(Arc::new),
             environments: environments.map(Arc::new),
             conversions: Arc::new(AtomicU64::new(0)),
             lines: LineLimits::default(),
             window: WindowLimits::default(),
         }
+    }
+
+    /// The chat an import inspected or committed now is fitted to. It
+    /// follows the custom prompt saved settings give the next turn, and may
+    /// read the settings file, so it runs on a blocking thread.
+    async fn target(&self, permits: &Arc<Semaphore>) -> Reply<ImportTarget> {
+        let Some(destination) = self.destination.clone() else {
+            return Ok(ImportTarget::fallback());
+        };
+        blocking(permits, move || Ok(destination.target())).await
     }
 }
 
@@ -386,6 +401,7 @@ fn conversion_error(error: ImportError) -> ProtocolError {
 /// the journal.
 fn convert(
     services: &ForeignServices,
+    target: &ImportTarget,
     blobs: &BlobStore,
     key: String,
     bundle: &DecodedBundle,
@@ -487,7 +503,7 @@ fn convert(
             .cloned()
             .map(|entry| entry.into_node(session, branch))
             .collect();
-        let (capacity, image_tokens) = (&services.target.capacity, services.target.image_tokens);
+        let (capacity, image_tokens) = (&target.capacity, target.image_tokens);
         let fit = if fitted {
             fit_import(
                 &prepared,
@@ -699,6 +715,17 @@ pub(crate) async fn inspect(
     file: Arc<StagedFile>,
     inspect: ForeignInspect,
 ) -> Reply<(String, Converted)> {
+    let target = services.foreign.target(&services.permits).await?;
+    inspect_for(services, file, inspect, target).await
+}
+
+/// `inspect`, fitting to `target`.
+async fn inspect_for(
+    services: &TransferServices,
+    file: Arc<StagedFile>,
+    inspect: ForeignInspect,
+    target: ImportTarget,
+) -> Reply<(String, Converted)> {
     let staged = file.clone();
     let bundle = blocking(&services.permits, move || {
         read_bundle(staged.reader().map_err(internal)?)
@@ -720,14 +747,14 @@ pub(crate) async fn inspect(
         .await
         .map_err(store_error)?;
     let digest = bundle.sha256.clone();
-    let key = prepared_key(file.id(), &digest, &inspect, &services.foreign.target);
+    let key = prepared_key(file.id(), &digest, &inspect, &target);
     if let Some(revision) = existing {
         return Ok((digest, unchanged(key, &bundle, &inspect, &revision)?));
     }
     let foreign = services.foreign.clone();
     let blobs = services.blobs.clone();
     let converted = blocking(&services.permits, move || {
-        convert(&foreign, &blobs, key, &bundle, &inspect, status)
+        convert(&foreign, &target, &blobs, key, &bundle, &inspect, status)
     })
     .await?;
     Ok((digest, converted))
@@ -760,19 +787,17 @@ pub(crate) async fn conversion_for_commit(
         environment: commit.environment,
         ..stage.inspect.clone()
     };
-    let key = prepared_key(
-        file.id(),
-        &stage.bundle_sha256,
-        &effective,
-        &services.foreign.target,
-    );
+    // The destination is read again, so a prompt saved since the inspection
+    // changes the key and the import is fitted to the new prompt.
+    let target = services.foreign.target(&services.permits).await?;
+    let key = prepared_key(file.id(), &stage.bundle_sha256, &effective, &target);
     if commit.prepared_key == key
         && let Some(converted) = stage.converted.take_if(|converted| converted.key == key)
     {
         return Ok(converted);
     }
     stage.converted = None;
-    let (digest, converted) = inspect(services, file, effective).await?;
+    let (digest, converted) = inspect_for(services, file, effective, target).await?;
     if digest != stage.bundle_sha256 {
         return Err(changed());
     }
@@ -820,7 +845,9 @@ pub(crate) async fn commit(
     };
     let consumed = converted.identity.consumed_sha256.clone();
     let blobs = services.blobs.clone();
+    let state = services.state.clone();
     let stored = blocking(&services.permits, move || {
+        crate::transfer::check_snapshot(&state, environment)?;
         let bundle = read_bundle(file.reader().map_err(internal)?)?;
         if bundle.transcript_sha256 != consumed {
             return Err(changed());

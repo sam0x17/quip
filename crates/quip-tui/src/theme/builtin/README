@@ -1,0 +1,14 @@
+The upstream built-in themes, copied from the upstream coding agent package 1.8.0 with the
+`$schema` line, which names the upstream site, left out (MIT, see ../../UPSTREAM-LICENSE). Quip
+reads them with the same reader as user theme files.
+
+dark.json   dist/modes/interactive/theme/dark.json
+            sha256 e1f96982f8cb7d2a48eca7db03c9cb282cb1e14a243680cd855638ecd6a251b6
+light.json  dist/modes/interactive/theme/light.json
+            sha256 2dee6a4be7f765e7fd7728166b7ebf8c29e4ce313f8ec6b38ae50699e3abc2f3
+
+The hashes are those of the upstream files. To update them, copy both files from the new upstream
+release without their `$schema` line, record the upstream hashes here, and regenerate
+../../../tests/fixtures/reference-theme.json with reference-theme.mjs from the same release. The oracle
+tests fail if either file differs from the text upstream loaded, less that line, or its hash is
+missing here.

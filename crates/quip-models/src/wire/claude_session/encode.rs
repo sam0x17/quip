@@ -532,11 +532,13 @@ mod tests {
                     call_id: "toolu_01".into(),
                     content: "14:02 JST".into(),
                     images: Vec::new(),
+                    image_frame: None,
                 },
                 RequestMessage::Tool {
                     call_id: "toolu_02".into(),
                     content: "Tool reported an error: no such zone".into(),
                     images: Vec::new(),
+                    image_frame: None,
                 },
             ],
             tools: vec![
@@ -668,6 +670,7 @@ mod tests {
                     call_id: "toolu_09".into(),
                     content: String::new(),
                     images: vec![png],
+                    image_frame: None,
                 },
             ],
             ..CompletionRequest::default()
@@ -852,6 +855,7 @@ mod tests {
             call_id: "toolu_1".into(),
             content: String::new(),
             images: vec![png],
+            image_frame: None,
         });
         let encoded = encode(&tool_round, &plan(&key, &pinned, &limits)).unwrap();
         assert!(!encoded.final_in_file);
@@ -934,6 +938,7 @@ mod tests {
                     call_id: "toolu_01".into(),
                     content: "none".into(),
                     images: Vec::new(),
+                    image_frame: None,
                 },
             ],
             ..CompletionRequest::default()

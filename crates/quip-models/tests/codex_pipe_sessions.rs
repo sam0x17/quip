@@ -66,6 +66,7 @@ fn tool_result(call_id: &str, content: &str) -> RequestMessage {
         call_id: call_id.into(),
         content: content.into(),
         images: Vec::new(),
+        image_frame: None,
     }
 }
 

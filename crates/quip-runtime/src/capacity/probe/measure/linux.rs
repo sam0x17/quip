@@ -1,0 +1,783 @@
+//! The Linux measurement (design section 5.5).
+
+use super::{
+    DeferReason, End, EngineSpec, MeasureContext, Measured, Measurement, ProbeEngines, ProbeResult,
+    ProbeSampler, ProbeSession, StepProgress, Stepped, Stepper, Watched, millis, prefill_rate,
+    rate,
+};
+use crate::capacity::{
+    OverheadPoint, PARTIAL_OFFLOAD_ALTERNATIVE, PlacementFacts, PlacementVerdict, ProbeAlternative,
+    ProbeConditions, ProbeMeasurements, ProbeStep, ProbeStepKind, ProbeStepOutcome,
+    QuantizationCandidate, VramFit, grouped,
+    plan::{GPU_CREEP_BYTES, GPU_RESERVE_BYTES, MIB, VramModel, plan_linux_instances},
+    probe::{
+        Abort, Clock, GpuRefusal, LinuxContract, LinuxSample, LinuxWatch, LoadCosts, LoadMeter,
+        LoadPrediction, OracleError, TimeBudget,
+        contract::GATE_WINDOW,
+        linux_start_gate,
+        search::{
+            LinuxLoad, LinuxPlan, LinuxSearch, LinuxSearchInputs, LoadPurpose, MAX_LINUX_LOADS,
+            MAX_LINUX_VALIDATIONS, VALIDATION_MARGIN_TOKENS, decode_holds,
+        },
+    },
+};
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+/// The largest output Linux plans: `min(32,768, C / 8)`.
+const LINUX_MAX_OUTPUT_TOKENS: u64 = 32_768;
+/// The partial-offload step loads at a multiple of this above the
+/// ceiling.
+const PARTIAL_OFFLOAD_STEP_TOKENS: u64 = 65_536;
+
+/// The context `--allow-partial-offload` measures above the full-offload
+/// `ceiling`: a third more, rounded up to a multiple of 65,536 and at most
+/// the model limit, so 184,320 measures 262,144. `None` once the ceiling is
+/// the model limit.
+pub fn partial_offload_context(ceiling: u64, model_limit: u64) -> Option<u64> {
+    let context = (ceiling.saturating_mul(4) / 3)
+        .next_multiple_of(PARTIAL_OFFLOAD_STEP_TOKENS)
+        .min(model_limit);
+    (context > ceiling).then_some(context)
+}
+
+/// What a Linux measurement starts from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinuxProbeInputs {
+    /// The VRAM model of the installed tier.
+    pub model: VramModel,
+    /// The model limit `L`.
+    pub model_limit: u64,
+    /// The installed tier, such as `Q3_K_M`.
+    pub quantization: String,
+    /// The planner's table of every tier.
+    pub quantizations: Vec<QuantizationCandidate>,
+    /// How much of the weights is in the page cache.
+    pub prediction: LoadPrediction,
+    /// The swap the last cold load caused, from the previous report.
+    pub last_swap_out_bytes: Option<u64>,
+    /// The GPU is a qualified model. A measurement on a GPU that
+    /// `allow_unqualified_gpu` accepted says so in its receipt's method.
+    pub qualified_gpu: bool,
+    /// `--allow-partial-offload`: after the full-offload ceiling, also
+    /// measure the next context with llama.cpp's fit, which may put part of
+    /// the model on the CPU, as an alternative the receipt does not apply.
+    pub partial_offload: bool,
+}
+
+/// Measures a GPU's ceiling with probe llama.cpp routers, one load each.
+pub struct LinuxMeasurement<E: ProbeEngines, S> {
+    engines: E,
+    sampler: Arc<Mutex<S>>,
+    clock: Arc<dyn Clock>,
+    inputs: LinuxProbeInputs,
+    state: LinuxState<E::Session>,
+}
+
+/// What one run has measured so far. Every run starts from a new one, so a
+/// measurement used again keeps nothing of an earlier run.
+struct LinuxState<Session> {
+    session: Option<Session>,
+    processes: Watched,
+    /// The context of the load that runs.
+    loaded_at: Option<u64>,
+    /// Decode tokens per second of the running load's short request.
+    shallow: Option<f64>,
+    free_idle: u64,
+    steps: Vec<ProbeStep>,
+    costs: LoadCosts,
+    loads: u32,
+    progress: u32,
+    notice: Option<String>,
+}
+
+impl<Session> LinuxState<Session> {
+    fn new() -> Self {
+        Self {
+            session: None,
+            processes: Watched::default(),
+            loaded_at: None,
+            shallow: None,
+            free_idle: 0,
+            steps: Vec::new(),
+            costs: LoadCosts::default(),
+            loads: 0,
+            progress: 0,
+            notice: None,
+        }
+    }
+}
+
+impl<E, S> LinuxMeasurement<E, S>
+where
+    E: ProbeEngines,
+    S: ProbeSampler<Sample = LinuxSample> + 'static,
+{
+    pub fn new(engines: E, sampler: S, clock: Arc<dyn Clock>, inputs: LinuxProbeInputs) -> Self {
+        Self {
+            engines,
+            sampler: Arc::new(Mutex::new(sampler)),
+            clock,
+            inputs,
+            state: LinuxState::new(),
+        }
+    }
+
+    pub fn engines(&self) -> &E {
+        &self.engines
+    }
+
+    /// The gate, at most four loads, and two validations.
+    const STEPS: u32 = 1 + MAX_LINUX_LOADS + MAX_LINUX_VALIDATIONS;
+
+    /// The steps, with a load and a validation more for partial offload.
+    fn steps(&self) -> u32 {
+        Self::STEPS + if self.inputs.partial_offload { 2 } else { 0 }
+    }
+
+    fn progress(&mut self, cx: &mut MeasureContext<'_>, detail: String, eta: Option<Duration>) {
+        let steps = self.steps();
+        self.state.progress = (self.state.progress + 1).min(steps);
+        cx.recorder.progress(StepProgress {
+            step: self.state.progress,
+            steps,
+            detail,
+            eta,
+            notice: self.state.notice.take(),
+        });
+    }
+
+    async fn stop_engine(&mut self, cx: &mut MeasureContext<'_>) {
+        self.state.loaded_at = None;
+        self.state.shallow = None;
+        if self.state.session.take().is_some() {
+            self.engines.stop().await;
+            let _ = cx.recorder.engine(None);
+        }
+    }
+
+    /// What the load at `context` costs: the first as `fincore` predicts,
+    /// the rest from the page cache it filled.
+    fn prediction(&self) -> LoadPrediction {
+        if self.state.loads == 0 {
+            self.inputs.prediction.clone()
+        } else {
+            LoadPrediction {
+                file_bytes: self.inputs.prediction.file_bytes,
+                resident_bytes: Some(self.inputs.prediction.file_bytes),
+                unknown: None,
+            }
+        }
+    }
+
+    /// Start a router at `context`, load the model and measure the
+    /// worker's VRAM and the GPU's free memory after the short request.
+    /// A load passes only when its placement was verified entirely on the
+    /// GPU (design section 5.5a), except the partial-offload step's, whose
+    /// router lets llama.cpp fit the model; `expected_vram` is what the
+    /// search predicted for it.
+    async fn load(
+        &mut self,
+        stepper: &Stepper<S>,
+        cx: &mut MeasureContext<'_>,
+        context: u64,
+        purpose: LoadPurpose,
+        expected_vram: u64,
+    ) -> Result<LinuxLoad, End> {
+        self.stop_engine(cx).await;
+        let prediction = self.prediction();
+        let eta = self.state.costs.estimate(prediction.kind());
+        self.progress(
+            cx,
+            format!(
+                "Loading at {} tokens ({})",
+                grouped(context),
+                purpose.as_str()
+            ),
+            Some(eta),
+        );
+        let partial = purpose == LoadPurpose::PartialOffload;
+        let started = self
+            .engines
+            .start(EngineSpec {
+                context_tokens: context,
+                instances: 1,
+                ple_ssd_offload: false,
+                partial_offload: partial,
+            })
+            .await
+            .map_err(|error| End::Failed(format!("the probe router did not start: {error}")))?;
+        let recorded = cx.recorder.engine(started.identity.clone());
+        stepper.watch(started.processes);
+        self.state.processes = started.processes;
+        self.state.session = Some(started.session);
+        recorded.map_err(End::record)?;
+
+        let baseline = stepper.sample().await;
+        let meter = LoadMeter::start(prediction, baseline.clone());
+        // A load is judged by the free memory it leaves, after it.
+        let mut watch = LinuxWatch::new(LinuxContract { reserve_mib: 0 }, baseline);
+        let Some(session) = self.state.session.as_mut() else {
+            return Ok(LinuxLoad::Failed);
+        };
+        let stepped = stepper.step(&mut watch, session.load()).await;
+        self.state.loads += 1;
+        let mut step = ProbeStep::new(ProbeStepKind::Load, ProbeStepOutcome::Passed);
+        step.context_tokens = Some(context);
+        match stepped {
+            Stepped::Done(Ok(loaded)) => {
+                self.state.processes.worker = loaded.worker_pid;
+                stepper.watch(self.state.processes);
+                let after = stepper.sample().await;
+                let cost = meter.finish(&after);
+                cost.record(&mut step);
+                self.state.costs.record(&cost);
+                let gpu = after.gpu.as_ref();
+                let free = gpu
+                    .and_then(|gpu| gpu.free_mib)
+                    .map(|mib| mib.saturating_mul(MIB));
+                let vram = free.map(|free| {
+                    gpu.and_then(|gpu| gpu.owned_mib())
+                        .filter(|mib| *mib > 0)
+                        .map_or(self.state.free_idle.saturating_sub(free), |mib| {
+                            mib.saturating_mul(MIB)
+                        })
+                });
+                // A session that verified no placement is unknown.
+                let mut placement = loaded.placement.unwrap_or(PlacementFacts {
+                    verdict: PlacementVerdict::Unknown,
+                    signals: Vec::new(),
+                    worker_vram_bytes: None,
+                    expected_vram_bytes: None,
+                    rss_file_bytes: None,
+                    gpu_free_bytes: None,
+                });
+                if let Some(vram) = vram {
+                    placement.worker_vram_bytes.get_or_insert(vram);
+                }
+                placement.expected_vram_bytes.get_or_insert(expected_vram);
+                placement.gpu_free_bytes = free.or(placement.gpu_free_bytes);
+                let verdict = placement.verdict;
+                step.placement = Some(placement);
+                if partial {
+                    // Placement is what this step measures, not a failure.
+                    step.first_token_ms = loaded.warmup.first_token.map(millis);
+                    step.decode_tokens_per_second = rate(loaded.warmup.decode_tokens_per_second());
+                    self.state.steps.push(step);
+                    self.state.loaded_at = Some(context);
+                    self.state.shallow = loaded.warmup.decode_tokens_per_second();
+                    return Ok(LinuxLoad::Measured {
+                        vram_bytes: vram.unwrap_or_default(),
+                        free_bytes: free.unwrap_or_default(),
+                    });
+                }
+                if verdict != PlacementVerdict::Full {
+                    // In the probe, anything other than a load verified
+                    // entirely on the GPU fails the load.
+                    step.outcome = ProbeStepOutcome::Spilled;
+                    step.detail = Some(
+                        if verdict == PlacementVerdict::Spilled {
+                            "llama.cpp loaded part of the model on the CPU"
+                        } else {
+                            "Quip could not confirm that the model loaded entirely on the GPU"
+                        }
+                        .into(),
+                    );
+                    self.state.steps.push(step);
+                    self.stop_engine(cx).await;
+                    return Ok(LinuxLoad::Failed);
+                }
+                let (Some(free), Some(vram)) = (free, vram) else {
+                    self.state.steps.push(step);
+                    return Err(End::Failed(
+                        "the GPU's free memory could not be read after the load".into(),
+                    ));
+                };
+                step.first_token_ms = loaded.warmup.first_token.map(millis);
+                step.decode_tokens_per_second = rate(loaded.warmup.decode_tokens_per_second());
+                if free < GPU_RESERVE_BYTES + GPU_CREEP_BYTES {
+                    step.outcome = ProbeStepOutcome::ReserveShort;
+                }
+                self.state.steps.push(step);
+                self.state.loaded_at = Some(context);
+                self.state.shallow = loaded.warmup.decode_tokens_per_second();
+                Ok(LinuxLoad::Measured {
+                    vram_bytes: vram,
+                    free_bytes: free,
+                })
+            }
+            Stepped::Done(Err(error)) => {
+                step.detail = Some(error.to_string());
+                let end = match &error {
+                    OracleError::Gpu(GpuRefusal::ForeignCompute { .. }) => Some(foreign(&error)),
+                    OracleError::Gpu(GpuRefusal::HostMemory { .. }) => Some(End::Deferred(
+                        DeferReason::MemoryPressure,
+                        error.to_string(),
+                    )),
+                    OracleError::Placement { facts, .. } => {
+                        step.outcome = ProbeStepOutcome::Spilled;
+                        let mut facts = facts.clone();
+                        facts.expected_vram_bytes.get_or_insert(expected_vram);
+                        step.placement = Some(facts);
+                        None
+                    }
+                    OracleError::LoadFailed { .. }
+                    | OracleError::OutOfMemory(_)
+                    | OracleError::LoadTimeout { .. }
+                    | OracleError::Evicted
+                    | OracleError::WorkerExited { .. } => {
+                        step.outcome = ProbeStepOutcome::LoadFailed;
+                        None
+                    }
+                    _ => Some(End::Failed(format!(
+                        "the load at {} tokens failed: {error}",
+                        grouped(context)
+                    ))),
+                };
+                if end.is_some() {
+                    step.outcome = ProbeStepOutcome::Error;
+                }
+                self.state.steps.push(step);
+                self.stop_engine(cx).await;
+                end.map_or(Ok(LinuxLoad::Failed), Err)
+            }
+            Stepped::Aborted { abort, .. } => {
+                step.outcome = abort.outcome();
+                step.detail = Some(abort.to_string());
+                self.state.steps.push(step);
+                self.stop_engine(cx).await;
+                match abort {
+                    Abort::GpuReserve { .. } => Ok(LinuxLoad::Failed),
+                    abort => Err(deferral(&abort)),
+                }
+            }
+            Stepped::Cancelled => Err(End::Cancelled),
+            Stepped::OutOfTime => Err(End::OutOfTime),
+        }
+    }
+
+    /// Validate the running load at `context`: a prompt of `C - 1,024`
+    /// tokens that recalls the markers, with deep decode at least 75% of
+    /// the load's shallow decode, and the reserve kept throughout.
+    async fn validate(
+        &mut self,
+        stepper: &Stepper<S>,
+        cx: &mut MeasureContext<'_>,
+        context: u64,
+    ) -> Result<bool, End> {
+        let prompt = context - VALIDATION_MARGIN_TOKENS;
+        let eta = Duration::from_secs_f64(prompt as f64 / 7_000.0 + 10.0);
+        self.progress(
+            cx,
+            format!("Validating {} tokens", grouped(context)),
+            Some(eta),
+        );
+        let mut retried = false;
+        loop {
+            let mut watch = LinuxWatch::new(LinuxContract::V1, stepper.sample().await);
+            let started = self.clock.now();
+            let Some(session) = self.state.session.as_mut() else {
+                return Ok(false);
+            };
+            let stepped = stepper.step(&mut watch, session.ask(prompt)).await;
+            let mut step = ProbeStep::new(ProbeStepKind::Validate, ProbeStepOutcome::Passed);
+            step.context_tokens = Some(context);
+            step.prompt_tokens = Some(prompt);
+            step.duration_ms = Some(millis(self.clock.now().saturating_sub(started)));
+            match stepped {
+                Stepped::Done(Ok(answer)) => {
+                    step.prompt_tokens = Some(answer.counted_tokens);
+                    step.first_token_ms = answer.first_token.map(millis);
+                    step.prefill_tokens_per_second = rate(prefill_rate(&answer));
+                    let deep = answer.decode_tokens_per_second();
+                    step.decode_tokens_per_second = rate(deep);
+                    if !answer.passed() {
+                        step.outcome = ProbeStepOutcome::RecallFailed;
+                        self.state.steps.push(step);
+                        if !retried {
+                            retried = true;
+                            continue;
+                        }
+                        return Ok(false);
+                    }
+                    let holds = match (self.state.shallow, deep) {
+                        (Some(shallow), Some(deep)) => decode_holds(shallow, deep),
+                        _ => true,
+                    };
+                    if !holds {
+                        step.outcome = ProbeStepOutcome::DecodeSlow;
+                        step.detail = Some(format!(
+                            "decode at depth {:.0} tokens/s, under 75% of {:.0} near the start",
+                            deep.unwrap_or_default(),
+                            self.state.shallow.unwrap_or_default()
+                        ));
+                    }
+                    self.state.steps.push(step);
+                    return Ok(holds);
+                }
+                Stepped::Done(Err(error)) => {
+                    step.detail = Some(error.to_string());
+                    step.outcome = ProbeStepOutcome::Error;
+                    self.state.steps.push(step);
+                    return match error {
+                        OracleError::Gpu(GpuRefusal::ForeignCompute { .. }) => Err(foreign(&error)),
+                        OracleError::OutOfMemory(_)
+                        | OracleError::WorkerExited { .. }
+                        | OracleError::Evicted
+                        | OracleError::Disconnected => {
+                            self.stop_engine(cx).await;
+                            Ok(false)
+                        }
+                        error => Err(End::Failed(format!(
+                            "the validation at {} tokens failed: {error}",
+                            grouped(context)
+                        ))),
+                    };
+                }
+                Stepped::Aborted { abort, stop_engine } => {
+                    step.outcome = abort.outcome();
+                    step.detail = Some(abort.to_string());
+                    self.state.steps.push(step);
+                    if stop_engine {
+                        self.stop_engine(cx).await;
+                    }
+                    return match abort {
+                        Abort::GpuReserve { .. } => Ok(false),
+                        abort => Err(deferral(&abort)),
+                    };
+                }
+                Stepped::Cancelled => return Err(End::Cancelled),
+                Stepped::OutOfTime => return Err(End::OutOfTime),
+            }
+        }
+    }
+
+    /// With `--allow-partial-offload`, load the context above the
+    /// full-offload `ceiling` that [`partial_offload_context`] names with
+    /// llama.cpp's fit and validate it as the ceiling was. The result is an
+    /// alternative the receipt does not apply; whatever stops the step
+    /// other than a cancel is said in it instead of ending the run, whose
+    /// ceiling is already measured. `deep` is the ceiling's decode at
+    /// depth.
+    async fn partial_offload(
+        &mut self,
+        stepper: &Stepper<S>,
+        cx: &mut MeasureContext<'_>,
+        ceiling: u64,
+        deep: Option<f64>,
+    ) -> Result<Option<ProbeAlternative>, End> {
+        let Some(context) = partial_offload_context(ceiling, self.inputs.model_limit) else {
+            return Ok(None);
+        };
+        let tokens = grouped(context);
+        let measured = async {
+            let load = self
+                .load(stepper, cx, context, LoadPurpose::PartialOffload, 0)
+                .await?;
+            if !matches!(load, LinuxLoad::Measured { .. }) {
+                return Ok(format!("{tokens} did not load"));
+            }
+            if !self.validate(stepper, cx, context).await? {
+                let why = self
+                    .state
+                    .steps
+                    .last()
+                    .and_then(|step| step.detail.clone())
+                    .map(|detail| format!(" ({detail})"))
+                    .unwrap_or_default();
+                return Ok(format!("{tokens} failed its validation{why}"));
+            }
+            let spilled = self
+                .state
+                .steps
+                .iter()
+                .rev()
+                .find(|step| {
+                    step.kind == ProbeStepKind::Load && step.context_tokens == Some(context)
+                })
+                .and_then(|step| step.placement.as_ref())
+                .is_none_or(|placement| placement.verdict != PlacementVerdict::Full);
+            let decode = self
+                .state
+                .steps
+                .last()
+                .and_then(|step| step.decode_tokens_per_second);
+            let mut text = format!("{tokens} passed, recall exact");
+            if let Some(decode) = decode {
+                text.push_str(&format!(", decode {decode} tokens/s at depth"));
+                if let Some(deep) = deep.filter(|deep| *deep > 0.0) {
+                    let change = (f64::from(decode) / deep - 1.0) * 100.0;
+                    text.push_str(&format!(
+                        " ({}{:.0}%)",
+                        if change < 0.0 { "−" } else { "+" },
+                        change.abs()
+                    ));
+                }
+            }
+            if !spilled {
+                text.push_str("; the load still fit entirely on the GPU");
+            }
+            Ok(text)
+        }
+        .await;
+        self.stop_engine(cx).await;
+        let text = match measured {
+            Ok(text) => text,
+            Err(End::Cancelled) => return Err(End::Cancelled),
+            Err(End::OutOfTime) => "not measured: the probe's time budget ran out".into(),
+            Err(End::Deferred(_, detail) | End::Failed(detail)) => {
+                format!("not measured: {detail}")
+            }
+        };
+        Ok(Some(ProbeAlternative {
+            instances: None,
+            ple_ssd_offload: None,
+            quantization: Some(self.inputs.quantization.clone()),
+            available: false,
+            measured: true,
+            context_tokens: Some(context),
+            reason: Some(format!("{PARTIAL_OFFLOAD_ALTERNATIVE}: {text}")),
+            resident_bytes: None,
+        }))
+    }
+
+    fn record_points(
+        &self,
+        cx: &mut MeasureContext<'_>,
+        search: &LinuxSearch,
+        measured_at_ms: u64,
+    ) -> Result<(), End> {
+        cx.recorder
+            .measurements(ProbeMeasurements {
+                profile_digest: cx.profile.digest(),
+                measured_at_ms,
+                calibrations: Vec::new(),
+                vram: search.points().to_vec(),
+            })
+            .map_err(End::record)
+    }
+
+    async fn run(
+        &mut self,
+        stepper: &Stepper<S>,
+        cx: &mut MeasureContext<'_>,
+    ) -> Result<ProbeResult, End> {
+        self.progress(cx, "Checking that the GPU is idle".into(), None);
+        let gate = stepper
+            .collect(GATE_WINDOW)
+            .await
+            .ok_or_else(|| End::interrupted(&cx.cancel))?;
+        linux_start_gate(&gate, cx.trigger, &self.inputs.prediction)
+            .map_err(|refusal| End::gate(&refusal))?;
+        let Some(free_mib) = gate
+            .iter()
+            .filter_map(|sample| sample.gpu.as_ref()?.free_mib)
+            .min()
+        else {
+            return Err(End::Failed(
+                "the GPU's free memory could not be read".into(),
+            ));
+        };
+        self.state.free_idle = free_mib.saturating_mul(MIB);
+
+        let inputs = LinuxSearchInputs {
+            model: self.inputs.model,
+            free_bytes: self.state.free_idle,
+            model_limit: self.inputs.model_limit,
+        };
+        let reused = cx
+            .reusable
+            .as_ref()
+            .map(|measurements| (measurements.vram.clone(), measurements.measured_at_ms));
+        let (mut search, measured_at_ms) = match &reused {
+            Some((points, at)) if !points.is_empty() => (LinuxSearch::resume(inputs, points), *at),
+            _ => (LinuxSearch::new(inputs), crate::now_ms()),
+        };
+        let plan = LinuxPlan::new(
+            &search,
+            &self.inputs.prediction,
+            &self.state.costs,
+            self.inputs.last_swap_out_bytes,
+        );
+        self.state.notice = Some(plan.line());
+        if search.next_load().is_none() {
+            return Err(End::Failed(search.failure()));
+        }
+
+        let mut out_of_time = false;
+        let searched = async {
+            while let Some((context, purpose)) = search.next_load() {
+                let expected = search.predict(context);
+                let load = self.load(stepper, cx, context, purpose, expected).await?;
+                search.record_load(load);
+                self.record_points(cx, &search, measured_at_ms)?;
+                let keep = search.next_load().is_none()
+                    && search.validation() == Some(context)
+                    && self.state.loaded_at == Some(context);
+                if !keep {
+                    self.stop_engine(cx).await;
+                }
+            }
+            while let Some(context) = search.validation() {
+                if self.state.loaded_at != Some(context) {
+                    let expected = search.predict(context);
+                    let load = self
+                        .load(stepper, cx, context, LoadPurpose::Validation, expected)
+                        .await?;
+                    if !search.record_validation_load(context, load) {
+                        self.stop_engine(cx).await;
+                        continue;
+                    }
+                }
+                let passed = self.validate(stepper, cx, context).await?;
+                search.record_validation(context, passed);
+                if !passed {
+                    self.stop_engine(cx).await;
+                }
+            }
+            Ok(())
+        }
+        .await;
+        match searched {
+            Ok(()) => {}
+            Err(End::OutOfTime) => out_of_time = true,
+            Err(end) => return Err(end),
+        }
+        let Some(mut result) = search.result() else {
+            return Err(if out_of_time {
+                End::OutOfTime
+            } else {
+                End::Failed(search.failure())
+            });
+        };
+        if out_of_time {
+            result.limited_by = format!("the probe's hard time budget ({})", result.limited_by);
+        }
+
+        let context = result.context_tokens;
+        let model = self.inputs.model;
+        let plan = plan_linux_instances(Some(&model), Some(self.state.free_idle), Some(context));
+        let mut overhead_points: Vec<OverheadPoint> = search
+            .points()
+            .iter()
+            .map(|point| OverheadPoint {
+                context_tokens: point.context_tokens,
+                bytes: point.bytes.saturating_sub(model.resident_bytes()),
+            })
+            .collect();
+        overhead_points.sort_by_key(|point| point.context_tokens);
+        let passed = self.state.steps.iter().rev().find(|step| {
+            step.kind == ProbeStepKind::Validate
+                && step.outcome == ProbeStepOutcome::Passed
+                && step.context_tokens == Some(context)
+        });
+        let mut method_summary = format!("validated {context} (recall 4/4");
+        if let Some(vram) = result.vram_bytes {
+            method_summary.push_str(&format!(", worker {} MiB", vram / MIB));
+        }
+        if let Some(free) = result.free_bytes {
+            method_summary.push_str(&format!(", {} MiB free", free / MIB));
+        }
+        if let (Some(deep), Some(shallow)) = (
+            passed.and_then(|step| step.decode_tokens_per_second),
+            self.state
+                .steps
+                .iter()
+                .rev()
+                .find(|step| {
+                    step.kind == ProbeStepKind::Load && step.context_tokens == Some(context)
+                })
+                .and_then(|step| step.decode_tokens_per_second),
+        ) {
+            method_summary.push_str(&format!(", decode {deep} of {shallow} tokens/s"));
+        }
+        method_summary.push(')');
+        let mut alternatives = plan.alternatives;
+        if self.inputs.partial_offload {
+            let deep = passed
+                .and_then(|step| step.decode_tokens_per_second)
+                .map(f64::from);
+            alternatives.extend(self.partial_offload(stepper, cx, context, deep).await?);
+        }
+        Ok(ProbeResult {
+            context_tokens: context,
+            output_tokens: u32::try_from((context / 8).min(LINUX_MAX_OUTPUT_TOKENS))
+                .unwrap_or(u32::MAX),
+            instances: plan.instances,
+            recommended_instances: plan.recommended,
+            ple_ssd_offload: false,
+            quantization: Some(self.inputs.quantization.clone()),
+            validated: true,
+            limited_by: result.limited_by,
+            reasons: plan.reasons,
+            alternatives,
+            quantizations: self.inputs.quantizations.clone(),
+            steps: std::mem::take(&mut self.state.steps),
+            conditions: ProbeConditions {
+                gpu_free_bytes: Some(self.state.free_idle),
+                ..ProbeConditions::default()
+            },
+            memory_model: None,
+            vram_model: Some(VramFit {
+                weights_gpu_bytes: model.weights_bytes,
+                projector_bytes: model.projector_bytes,
+                overhead_points,
+                bytes_per_token: search.bytes_per_token(),
+            }),
+            method_label: if self.inputs.qualified_gpu {
+                format!("llama {}", self.inputs.quantization)
+            } else {
+                format!("llama {} on an unqualified GPU", self.inputs.quantization)
+            },
+            method_summary,
+        })
+    }
+}
+
+/// Another compute job on the GPU: the probe yields.
+fn foreign(cause: &dyn std::fmt::Display) -> End {
+    End::Deferred(
+        DeferReason::GpuBusy,
+        format!(
+            "Stopped the capacity probe: {cause}. Quip does not compete with other GPU jobs. The \
+             previous limits stay in place. Run `quip probe` again when the GPU is idle."
+        ),
+    )
+}
+
+/// A contract abort that is not the probe's own doing.
+fn deferral(abort: &Abort) -> End {
+    match abort {
+        Abort::ForeignCompute(_) => foreign(abort),
+        Abort::HostMemory { .. } | Abort::MemoryPressure { .. } | Abort::SwapIn { .. } => {
+            End::Deferred(DeferReason::MemoryPressure, abort.to_string())
+        }
+        abort => End::Failed(abort.to_string()),
+    }
+}
+
+impl<E, S> Measurement for LinuxMeasurement<E, S>
+where
+    E: ProbeEngines,
+    S: ProbeSampler<Sample = LinuxSample> + 'static,
+{
+    async fn measure(&mut self, cx: &mut MeasureContext<'_>) -> Measured {
+        // An engine left by a run that was dropped mid-way stops first.
+        self.stop_engine(cx).await;
+        self.state = LinuxState::new();
+        let stepper = Stepper::new(
+            Arc::clone(&self.sampler),
+            cx.cancel.clone(),
+            TimeBudget::linux(Arc::clone(&self.clock)),
+        );
+        let result = self.run(&stepper, cx).await;
+        self.stop_engine(cx).await;
+        stepper.watch(Watched::default());
+        match result {
+            Ok(result) => Measured::Result(Box::new(result)),
+            Err(end) => end.measured(),
+        }
+    }
+}

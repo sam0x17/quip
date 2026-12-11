@@ -1,7 +1,10 @@
 //! Commands entered by the user run independently of model inference. Only the
 //! owner of a fresh journal intent can release the native process gate.
 use super::*;
-use std::{collections::VecDeque, path::Path, sync::Mutex};
+use std::{path::Path, sync::Mutex};
+use tail::OutputTail;
+
+mod tail;
 
 pub(super) type Completion = std::result::Result<(Id, ShellOutcome), JoinError>;
 type Reply = std::result::Result<ServerResult, ProtocolError>;
@@ -39,13 +42,11 @@ impl UserShells {
     }
 }
 
-const PREVIEW_BYTES: usize = 16 * 1024;
-
 struct ShellObserver {
     journal: JournalHandle,
     scope: UserShellScope,
     id: CommandId,
-    preview: Mutex<(VecDeque<u8>, bool)>,
+    preview: Mutex<OutputTail>,
 }
 
 impl ProcessObserver for ShellObserver {
@@ -60,25 +61,26 @@ impl ProcessObserver for ShellObserver {
     }
 
     fn output(&self, bytes: &[u8]) {
-        let mut preview = self.preview.lock().expect("shell output preview");
-        let (buffer, truncated) = &mut *preview;
-        let remove = (buffer.len() + bytes.len()).saturating_sub(PREVIEW_BYTES);
-        *truncated |= remove > 0;
-        buffer.drain(..remove.min(buffer.len()));
-        buffer.extend(bytes.iter().skip(bytes.len().saturating_sub(PREVIEW_BYTES)));
+        self.preview
+            .lock()
+            .expect("shell output preview")
+            .push(bytes);
     }
 }
 
 impl ActiveShell {
     fn snapshot(&self) -> UserShellRecord {
-        let mut preview = self.observer.preview.lock().expect("shell output preview");
-        let (bytes, truncated) = &mut *preview;
+        let preview = self.observer.preview.lock().expect("shell output preview");
+        let (output, output_offset) = preview.snapshot();
         UserShellRecord {
             request: self.request.clone(),
             status: UserShellStatus::Running,
-            output: String::from_utf8_lossy(bytes.make_contiguous()).into_owned(),
-            truncated: *truncated,
+            output,
+            truncated: output_offset > 0,
             artifact: None,
+            output_offset,
+            printed_bytes: None,
+            output_raw_end: Some(preview.raw_end()),
         }
     }
 }
@@ -86,6 +88,8 @@ impl ActiveShell {
 pub(crate) struct ShellOutcome {
     status: UserShellStatus,
     output: String,
+    /// The bytes at the start of `output` that the command printed.
+    printed_bytes: u64,
     truncated: bool,
     artifact: Option<BlobRef>,
     uncertain: bool,
@@ -96,15 +100,26 @@ impl ShellOutcome {
         Self {
             status,
             output: String::new(),
+            printed_bytes: 0,
             truncated: false,
             artifact: None,
             uncertain,
         }
     }
 
-    /// Without the chat's credential values (EP §10.3).
+    /// Without the chat's credential values (EP §10.3). The printed output
+    /// and the notes after it are redacted apart, so `printed_bytes` still
+    /// ends the printed part.
     fn redacted(mut self, secrets: &quip_agent::redact::SecretRedactor) -> Self {
+        let printed = usize::try_from(self.printed_bytes)
+            .ok()
+            .filter(|&printed| self.output.is_char_boundary(printed))
+            .unwrap_or(self.output.len());
+        let mut notes = self.output.split_off(printed);
         secrets.redact_string(&mut self.output);
+        self.printed_bytes = self.output.len() as u64;
+        secrets.redact_string(&mut notes);
+        self.output.push_str(&notes);
         if let UserShellStatus::Failed(message) = &mut self.status {
             secrets.redact_string(message);
         }
@@ -125,7 +140,9 @@ impl ShellOutcome {
         let uncertain = flag("outcome_unknown");
         let status = if flag("cancelled") {
             UserShellStatus::Cancelled
-        } else if uncertain {
+        } else if uncertain || flag("timed_out") || flag("output_limit") {
+            // A verified timeout or output-limit stop is known but not a
+            // normal exit, whatever the stopped shell's status was.
             UserShellStatus::Failed("Shell execution did not finish normally.".into())
         } else if let Some(exit_code) = metadata["exit_code"]
             .as_i64()
@@ -135,18 +152,21 @@ impl ShellOutcome {
         } else {
             UserShellStatus::Interrupted
         };
-        let output = result
+        // The captured output comes first, then a block for each note
+        // about how the command ended.
+        let texts = result
             .content
             .into_iter()
             .filter_map(|block| match block {
                 ContentBlock::Text { text, .. } => Some(text),
                 _ => None,
             })
-            .collect::<Vec<_>>()
-            .join("\n");
+            .collect::<Vec<_>>();
+        let printed_bytes = texts.first().map_or(0, |text| text.len() as u64);
         Self {
             status,
-            output,
+            output: texts.join("\n"),
+            printed_bytes,
             truncated: flag("display_truncated"),
             artifact: result.full_output,
             uncertain,
@@ -229,15 +249,8 @@ impl Supervisor {
                 "daemon is busy; retry the shell command",
             ));
         }
-        let coordination = self.coordination.clone();
-        let shell_allowed = move || {
-            let permissions = coordination.settings().permissions;
-            permissions.shell && permissions.files == AgentFileAccess::ReadWrite
-        };
-        const DENIED: &str = "shell commands require write and process access in settings";
-        if !shell_allowed() {
-            return Err(protocol(ErrorCode::InvalidRequest, DENIED));
-        }
+        // The user's own commands run whatever the agent permissions allow,
+        // because the user is the one acting.
         let session = journal
             .get_session(scope.session_id)
             .await
@@ -284,6 +297,9 @@ impl Supervisor {
                     output: String::new(),
                     truncated: false,
                     artifact: None,
+                    output_offset: 0,
+                    printed_bytes: Some(0),
+                    output_raw_end: None,
                 };
                 let terminal = record.clone();
                 journal
@@ -311,9 +327,6 @@ impl Supervisor {
             .user_shells
             .tasks
             .spawn(async move {
-                if !shell_allowed() {
-                    return ShellOutcome::empty(UserShellStatus::Failed(DENIED.into()), false);
-                }
                 // The record is journaled and can reach the model's context.
                 ShellOutcome::from_native(tools.user_shell(command, &context, worker_cancel).await)
                     .redacted(&secrets)
@@ -376,6 +389,9 @@ impl Supervisor {
             output: outcome.output,
             truncated: outcome.truncated,
             artifact: outcome.artifact,
+            output_offset: 0,
+            printed_bytes: Some(outcome.printed_bytes),
+            output_raw_end: None,
         };
         let journal = shell
             .ephemeral
@@ -394,6 +410,33 @@ impl Supervisor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_notes_after_a_command_s_output_are_not_counted_as_printed() {
+        let result = quip_tools::ToolResult {
+            content: vec![
+                ContentBlock::text("café\n"),
+                ContentBlock::Resource {
+                    source: BlobRef {
+                        sha256: "0".repeat(64),
+                        byte_length: 6,
+                        media_type: "application/octet-stream".into(),
+                    },
+                    description: "Full captured raw output".into(),
+                },
+                ContentBlock::text("Command cancelled."),
+            ],
+            is_error: true,
+            full_output: None,
+            structured_content: serde_json::json!({"cancelled": true}),
+        };
+        let outcome = ShellOutcome::from_native(Ok(result));
+        assert_eq!(outcome.status, UserShellStatus::Cancelled);
+        assert_eq!(outcome.output, "café\n\nCommand cancelled.");
+        assert_eq!(outcome.printed_bytes, 6);
+        let failed = ShellOutcome::from_native(Err(ToolError::Cancelled));
+        assert_eq!((failed.output.as_str(), failed.printed_bytes), ("", 0));
+    }
 
     #[test]
     fn a_commands_output_and_failure_are_redacted_before_they_are_recorded() {
@@ -422,6 +465,25 @@ mod tests {
              <redacted:QUIP_TEST_SECRET_TOKEN>"
         );
         assert_eq!(outcome.status, UserShellStatus::Completed { exit_code: 0 });
+        assert_eq!(outcome.printed_bytes, outcome.output.len() as u64);
+        // The printed part keeps its own length once redacted, so a session
+        // RPC still finds where the notes start.
+        let cancelled = quip_tools::ToolResult {
+            content: vec![
+                ContentBlock::text("token quip-sentinel-snapshot-token-0001\n"),
+                ContentBlock::text("Command cancelled near quip-sentinel-snapshot-token-0001."),
+            ],
+            is_error: true,
+            full_output: None,
+            structured_content: serde_json::json!({"cancelled": true}),
+        };
+        let outcome = ShellOutcome::from_native(Ok(cancelled)).redacted(&secrets);
+        let printed = "token <redacted:QUIP_TEST_SECRET_TOKEN>\n";
+        assert_eq!(
+            outcome.output,
+            format!("{printed}\nCommand cancelled near <redacted:QUIP_TEST_SECRET_TOKEN>.")
+        );
+        assert_eq!(outcome.printed_bytes, printed.len() as u64);
         let failed = ShellOutcome::from_native(Err(ToolError::Refused(
             "cannot open quip-sentinel-settings-token-0002".into(),
         )))

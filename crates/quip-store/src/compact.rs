@@ -82,11 +82,13 @@ pub fn checkpoint_payload(
     source_revision: Revision,
     system_checkpoint: SystemPatch,
 ) -> Result<NodePayload> {
+    // An imported chat has no agents or mail for notes to restate.
     let payload = NodePayload::Compaction {
         summary,
         first_kept,
         source_revision,
         system_checkpoint,
+        controller_notes: None,
     };
     validate_checkpoint(&payload)?;
     Ok(payload)
@@ -143,8 +145,8 @@ fn source(c: &Connection, request: &CompactionRequest) -> Result<(Branch, bool)>
                 .into(),
         ));
     }
-    pi_import::require_executable(c, &session, &branch)?;
-    pi_import::require_editable(c, &branch)?;
+    legacy_import::require_executable(c, &session, &branch)?;
+    legacy_import::require_editable(c, &branch)?;
     commands::unused(c, "nodes", &request.summary_node_id.to_string())?;
     let checkpoint_at_head = match branch.head {
         Some(id) => matches!(
@@ -207,6 +209,7 @@ mod tests {
             first_kept: None,
             source_revision,
             system_checkpoint: SystemPatch::default(),
+            controller_notes: None,
         };
         assert!(matches!(
             store.commit_compaction(&stale, Some(checkpoint(0)), 3),

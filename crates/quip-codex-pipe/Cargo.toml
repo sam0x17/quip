@@ -6,8 +6,10 @@ rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
-publish.workspace = true
 description = "Client for the user's Codex app-server daemon: WebSocket over its Unix socket, with a closed method set"
+documentation = "https://docs.rs/quip-codex-pipe"
+keywords = ["codex", "websocket", "json-rpc", "llm", "quip"]
+categories = ["network-programming", "development-tools", "artificial-intelligence"]
 readme = "README.md"
 include = ["src/**", "tests/**", "Cargo.toml", "README.md", "LICENSE"]
 

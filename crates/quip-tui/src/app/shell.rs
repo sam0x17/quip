@@ -1,4 +1,4 @@
-//! Pi's direct shell editor and its provisional cards while the daemon journals the result.
+//! The upstream direct shell editor and its provisional cards while the daemon journals the result.
 use super::*;
 
 impl App {
@@ -51,6 +51,9 @@ impl App {
                 output: String::new(),
                 truncated: false,
                 artifact: None,
+                output_offset: 0,
+                printed_bytes: None,
+                output_raw_end: None,
             });
         }
         true

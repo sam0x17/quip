@@ -270,6 +270,9 @@ fn delete_refuses_arguments_missing_chats_and_owned_work() {
         output: String::new(),
         truncated: false,
         artifact: None,
+        output_offset: 0,
+        printed_bytes: None,
+        output_raw_end: None,
     });
     app.command("/delete", &tx);
     assert_eq!(app.status, SHELL_RUNNING);
@@ -322,6 +325,8 @@ fn reattaching_the_same_chat_keeps_its_running_extension_command() {
             branch: branch.clone(),
             nodes: Vec::new(),
             run: None,
+            summaries: Vec::new(),
+            names: Default::default(),
         });
     };
     app.extension_running = Some("hello".into());
@@ -358,6 +363,8 @@ fn errors_attachments_and_other_actions_close_the_dialog() {
         branch,
         nodes: Vec::new(),
         run: None,
+        summaries: Vec::new(),
+        names: Default::default(),
     });
     assert!(app.delete_dialog.is_none());
 
@@ -385,6 +392,7 @@ fn a_deleted_chat_leaves_no_state_and_its_notice_survives_the_picker() {
     app.goal = Some(GoalCard {
         objective: "goal".into(),
         status: GoalStatusKind::Paused,
+        blocked_on: None,
     });
     app.input_queue = Some((session.active_branch, Vec::new()));
     app.editor.set_text("unsent words").unwrap();
@@ -603,7 +611,7 @@ fn picker_ctrl_d_confirms_with_y_and_cancels_on_any_other_key() {
     // picker does not repeat it.
     let text = screen(&mut app, 100, 30);
     assert_eq!(text.matches("Deleted chat Old plans.").count(), 1, "{text}");
-    // It expires as Pi's header status does.
+    // It expires as the upstream header status does.
     app.picker_flash.as_mut().unwrap().until = Some(std::time::Instant::now());
     assert!(app.poll_flash());
     let text = screen(&mut app, 100, 30);
@@ -815,6 +823,8 @@ fn a_failed_picker_reload_or_attach_drops_the_delete_notice() {
         branch,
         nodes: Vec::new(),
         run: None,
+        summaries: Vec::new(),
+        names: Default::default(),
     });
     assert!(app.picker_notice.is_none());
     app.update(Update::Picker(Vec::new()));
@@ -869,10 +879,53 @@ fn an_unnamed_chat_is_named_by_its_first_prompt() {
             created_at: 1,
         }],
         run: None,
+        summaries: Vec::new(),
+        names: Default::default(),
     });
     open(&mut app, &tx);
     let text = screen(&mut app, 100, 30);
     assert!(text.contains("Name  Plan the release"), "{text}");
+}
+
+#[test]
+fn a_skill_commands_chat_has_the_same_name_with_or_without_its_picker_row() {
+    let (tx, _rx) = mpsc::channel(4);
+    let text =
+        "<skill name=\"fixture\" location=\"/skills/fixture/SKILL.md\">\nDo it.\n</skill>\n\nhi";
+    let mut app = attached();
+    let mut session = app.session.clone().unwrap();
+    session.name.clear();
+    let branch = app.branch.clone().unwrap();
+    app.update(Update::Attached {
+        ephemeral: false,
+        session: Box::new(session.clone()),
+        branch: branch.clone(),
+        nodes: vec![ConversationNode {
+            id: NodeId::new(),
+            session_id: session.id,
+            branch_id: branch.id,
+            parent: None,
+            payload: NodePayload::Message(Message::text(Role::User, text)),
+            created_at: 1,
+        }],
+        run: None,
+        names: Default::default(),
+        summaries: Default::default(),
+    });
+    // Without a picker row the transcript names the chat, which shows the
+    // message as a skill card.
+    assert!(app.rows.is_empty());
+    let label = "<skill name=\"fixture\" location=\"/skills…";
+    assert_eq!(app.chat_label(&session), label);
+    open(&mut app, &tx);
+    let screen = screen(&mut app, 100, 30);
+    assert!(screen.contains(&format!("Name  {label}")), "{screen}");
+    // The store gives the row the message's text, as the reference agent's
+    // picker shows it.
+    let mut picker_row = row(session.clone());
+    picker_row.first_prompt = Some(text.into());
+    app.rows = vec![picker_row];
+    assert_eq!(app.chat_label(&session), label);
 }
 
 #[test]

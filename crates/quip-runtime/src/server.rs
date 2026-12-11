@@ -1,13 +1,16 @@
 use crate::{
     ExecutionConfig,
+    context_page::read_context,
     engine::{
-        EngineControl, EngineController, EnginePlan, ManagedLlamaPlan, omlx::ManagedOmlxPlan,
+        EngineControl, EngineController, EnginePlan, EngineRequest, ManagedLlamaPlan,
+        PROBE_CANCEL_BOUND, ProbeEnd, ProbeHandle, ProbeStop, omlx::ManagedOmlxPlan,
     },
+    environment_purge,
     ephemeral::{EphemeralChat, EphemeralChats},
-    execution::{Control, Supervisor, goals, protocol, store_error},
+    execution::{Control, Supervisor, environment, goals, protocol, store_error},
     journal::{Job, JournalHandle},
     lifecycle::{Admission, Lifecycle, LifecycleControl},
-    live::LivePreviews,
+    live::{LivePreviews, WaitEvents, wait_events},
     settings::{LiveSettings, SettingsBaseline},
     transfer::{Transfer, TransferServices},
 };
@@ -16,12 +19,13 @@ use base64::Engine;
 use quip_store::{BlobStore, Store};
 use quip_types::*;
 use std::{
+    collections::VecDeque,
     future::Future,
     os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt},
     path::PathBuf,
     pin::Pin,
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
@@ -30,17 +34,116 @@ use tokio::{
     task::JoinSet,
 };
 
-type EngineChange = Pin<
-    Box<
-        dyn Future<
-                Output = (
-                    EngineController,
-                    EngineControl,
-                    std::result::Result<EngineStatus, ProtocolError>,
-                ),
-            > + Send,
-    >,
->;
+type EngineChange = Pin<Box<dyn Future<Output = (EngineController, ChangeEnd)> + Send>>;
+
+/// How an engine transition ended.
+enum ChangeEnd {
+    /// An engine command, answered once it has run.
+    Command(
+        EngineControl,
+        std::result::Result<EngineStatus, ProtocolError>,
+    ),
+    /// A capacity probe.
+    Probe(ProbeEnd),
+    /// Production started again after a probe left it stopped for a daemon
+    /// stop that did not happen.
+    Relaunch(std::result::Result<EngineStatus, ProtocolError>),
+}
+
+/// Run `command` as the engine's transition, answering `control` when it
+/// ends.
+fn engine_command(
+    mut controller: EngineController,
+    paths: &RuntimePaths,
+    control: EngineControl,
+    command: EngineCommand,
+) -> EngineChange {
+    let paths = paths.clone();
+    Box::pin(async move {
+        let result = controller.command(&paths, command).await;
+        (controller, ChangeEnd::Command(control, result))
+    })
+}
+
+/// Start production again, once, as the engine's transition.
+fn relaunch(mut controller: EngineController, paths: &RuntimePaths) -> EngineChange {
+    let paths = paths.clone();
+    Box::pin(async move {
+        let result = controller.relaunch_after_probe(&paths).await;
+        (controller, ChangeEnd::Relaunch(result))
+    })
+}
+
+/// Wait at most [`PROBE_CANCEL_BOUND`] for the running transition to end.
+async fn bounded_change(
+    change: &mut Option<EngineChange>,
+) -> Option<(EngineController, ChangeEnd)> {
+    let ended = tokio::time::timeout(PROBE_CANCEL_BOUND, change.as_mut()?)
+        .await
+        .ok()?;
+    *change = None;
+    Some(ended)
+}
+
+/// Settle a transition that ended: keep a probe's run, and return the
+/// command to answer, if one ended.
+fn settle_change(
+    controller: &mut EngineController,
+    end: ChangeEnd,
+    probe: &mut Option<ProbeHandle>,
+) -> Option<EngineControlReply> {
+    match end {
+        ChangeEnd::Command(control, result) => Some((control, result)),
+        ChangeEnd::Probe(end) => {
+            *probe = None;
+            controller.ended_probe(&end);
+            None
+        }
+        ChangeEnd::Relaunch(result) => {
+            if let Err(error) = result {
+                eprintln!(
+                    "quip: could not start the engine again after a capacity probe: {error}. \
+                     Run `quip engine start` to retry."
+                );
+            }
+            None
+        }
+    }
+}
+
+type EngineControlReply = (
+    EngineControl,
+    std::result::Result<EngineStatus, ProtocolError>,
+);
+
+/// Tool summary requests one connection may make in a second, on average
+/// and at once. More are answered `Busy`, and the client asks again on a
+/// later refresh.
+const TOOL_SUMMARY_REQUESTS_PER_SECOND: u32 = 4;
+
+/// Paces a connection's requests of one kind with a token bucket that holds
+/// `rate` requests and refills at `rate` a second. A client that asks once
+/// per tick of a `rate` Hz timer is always admitted, however late in each
+/// tick it asks. A count of the last second refused such a client whenever
+/// one request came sooner after its tick than the request four before it.
+#[derive(Default)]
+struct RequestPace {
+    /// When the bucket is next full, if it is not now.
+    full_at: Option<Instant>,
+}
+
+impl RequestPace {
+    /// Admit a request unless the bucket is empty at `now`.
+    fn admit(&mut self, now: Instant, rate: u32) -> bool {
+        let interval = Duration::from_secs(1) / rate;
+        let full_at = self.full_at.map_or(now, |at| at.max(now));
+        if full_at.saturating_duration_since(now) > interval * (rate - 1) {
+            return false;
+        }
+        self.full_at = Some(full_at + interval);
+        true
+    }
+}
 
 struct SocketFile {
     path: PathBuf,
@@ -71,6 +174,70 @@ pub struct ServeOptions {
     /// the custom prompt and skill settings from the saved file when they
     /// start, and inspections report both applied revisions.
     pub settings: Option<SettingsBaseline>,
+    /// Closes a client connection that sends nothing for this long, instead
+    /// of after 60 seconds. Tests of clients that keep their connections
+    /// open, such as the session RPC's keepalive, shorten it.
+    #[doc(hidden)]
+    pub client_idle_limit: Option<Duration>,
+    /// Probes run this script instead of measuring.
+    #[cfg(test)]
+    pub(crate) probe_script: Option<Arc<crate::engine::ProbeScript>>,
+    /// The automatic probe's idle window instead of ten minutes.
+    #[cfg(test)]
+    pub(crate) auto_probe_idle: Option<Duration>,
+}
+
+/// When the daemon may start an automatic probe under `auto_probe =
+/// "idle"`: once nothing has run for a whole window. Any turn, summary,
+/// model request or engine transition starts the window again, and so
+/// does each check of the receipt, so the host is read at most once per
+/// window.
+struct AutoProbeTimer {
+    window: Duration,
+    idle_since: tokio::time::Instant,
+    tick: tokio::time::Interval,
+    /// The last refusal said, so it is said once.
+    refused: Option<String>,
+}
+
+impl AutoProbeTimer {
+    fn new(window: Duration) -> Self {
+        // Activity between ticks is seen at the next one, a few seconds
+        // late at most in a ten-minute window.
+        let period = (window / 20).clamp(Duration::from_millis(10), Duration::from_secs(5));
+        let mut tick = tokio::time::interval(period);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        Self {
+            window,
+            idle_since: tokio::time::Instant::now(),
+            tick,
+            refused: None,
+        }
+    }
+
+    fn busy(&mut self) {
+        self.idle_since = tokio::time::Instant::now();
+    }
+
+    /// The window has passed with nothing running. It starts again, so a
+    /// probe that is not due is asked about once per window.
+    fn elapsed(&mut self) -> bool {
+        if self.idle_since.elapsed() < self.window {
+            return false;
+        }
+        self.busy();
+        true
+    }
+
+    fn refused(&mut self, error: &ProtocolError) {
+        if self.refused.as_deref() != Some(error.message.as_str()) {
+            eprintln!(
+                "quip: the automatic capacity probe did not start: {}",
+                error.message
+            );
+            self.refused = Some(error.message.clone());
+        }
+    }
 }
 
 pub type ReadyCallback = Box<dyn FnOnce(&DaemonIdentity) -> Result<()> + Send>;
@@ -120,6 +287,11 @@ async fn serve_inner(
     shutdown: impl Future<Output = ()>,
     worker_start: impl FnOnce() + Send + 'static,
 ) -> Result<()> {
+    // Declared first, so the trace ends after everything below has stopped.
+    let trace = crate::perf_trace::start("daemon");
+    if let Some(error) = trace.error() {
+        eprintln!("quip: {error}");
+    }
     if [
         options.execution.is_some(),
         options.managed_omlx.is_some(),
@@ -137,6 +309,7 @@ async fn serve_inner(
     let guard = Arc::new(StateGuard::acquire(&paths)?);
     let paths = guard.paths.clone();
     let socket_path = guard.paths.socket();
+    let client_idle_limit = options.client_idle_limit;
     if let Ok(meta) = std::fs::symlink_metadata(&socket_path) {
         if !meta.file_type().is_socket() || meta.uid() != rustix::process::geteuid().as_raw() {
             return Err(RuntimeError::State(
@@ -181,7 +354,8 @@ async fn serve_inner(
     let database = guard.paths.database();
     let worker_guard = guard.clone();
     let (sender, mut receiver) = mpsc::channel::<Job>(64);
-    let journal = JournalHandle(sender, None);
+    let journal = JournalHandle::new(sender);
+    let commits = journal.2.clone();
     let (ready_tx, ready_rx) = oneshot::channel();
     let worker = std::thread::Builder::new()
         .name("quip-journal".into())
@@ -196,6 +370,7 @@ async fn serve_inner(
             });
             let mut store = match store {
                 Ok(store) => {
+                    commits.publish(&store);
                     let _ = ready_tx.send(Ok(()));
                     store
                 }
@@ -204,9 +379,7 @@ async fn serve_inner(
                     return;
                 }
             };
-            while let Some(work) = receiver.blocking_recv() {
-                work(&mut store);
-            }
+            crate::journal::run_jobs(&mut store, &mut receiver, &commits);
         })?;
 
     // Join on orderly shutdown and errors. Cancellation may detach the thread,
@@ -218,30 +391,48 @@ async fn serve_inner(
             .map_err(RuntimeError::State)?;
         let plan = options.managed_omlx.take().map(EnginePlan::Omlx)
             .or_else(|| options.managed_llama.take().map(EnginePlan::Llama));
-        let (engine, mut execution) = EngineController::initialize(&paths, plan, options.execution.take()).await?;
+        #[cfg_attr(not(test), allow(unused_mut))]
+        let (mut engine, mut execution) = EngineController::initialize(&paths, plan, options.execution.take()).await?;
+        #[cfg(test)]
+        if let Some(script) = options.probe_script.take() {
+            engine.script_probes(script);
+        }
+        let engine_routes = engine.routes();
+        // A managed engine resolved its receipt when it launched, and does
+        // again at each later launch; only an external endpoint applies one here.
         if let Some(config) = &mut execution {
             config.apply_capacity_receipt(&paths.state);
         }
+        // `auto_probe = "idle"` is read from the settings the daemon
+        // started with, as every other setting.
+        let mut auto_probe = (engine.auto_probe_mode() == AutoProbe::Idle && engine_routes.is_some()).then(|| {
+            #[cfg(test)]
+            let window = options.auto_probe_idle.unwrap_or(crate::capacity::auto_probe::AUTO_PROBE_IDLE);
+            #[cfg(not(test))]
+            let window = crate::capacity::auto_probe::AUTO_PROBE_IDLE;
+            AutoProbeTimer::new(window)
+        });
         let mut engine = Some(engine);
         let mut engine_change: Option<EngineChange> = None;
-        let display_profile = execution.as_ref().map(|config| {
-            Arc::new(DisplayProfile {
-                model: config.provider.profile().model.clone(),
-                thinking: config.request_options.reasoning.map_or("off", |level| level.as_str()).to_owned(),
-                context_tokens: config.policy.context_window,
-                automatic_compaction: true,
-            })
-        });
+        let mut probe: Option<ProbeHandle> = None;
+        // `quip engine stop` requests that arrived during a probe, which run
+        // once it has ended.
+        let mut held_stops: VecDeque<(EngineControl, EngineCommand)> = VecDeque::new();
+        let display_profile = execution.as_ref().map(|config| Arc::new(config.daemon_display(live_settings.clone())));
         let foreign_imports = crate::interchange::ForeignServices::new(
-            execution.as_ref().map_or_else(crate::interchange::ImportTarget::fallback, ExecutionConfig::import_target),
+            execution.as_ref().map(|config| config.import_destination(live_settings.clone())),
             crate::EnvironmentStore::open(&paths.state).ok(),
         );
         let mut supervisor = execution.map(|config| Supervisor::new(config, &paths, journal.clone(), live_settings)).transpose()?;
+        // Inventories list what the supervisor's turns offer.
+        let turns = supervisor.as_ref().map(Supervisor::turn_resources);
         if let Some(supervisor) = &mut supervisor {
             supervisor.recover_agents().await?;
+            supervisor.recover_jobs().await?;
             supervisor.recover_goals().await?;
         }
         let agent_signal = supervisor.as_ref().map(Supervisor::agent_signal);
+        let tool_signal = supervisor.as_ref().map(Supervisor::tool_signal);
         let blobs = Arc::new(BlobStore::open(paths.state.join("blobs")).map_err(|error| RuntimeError::State(error.to_string()))?);
         let blob_admission = Arc::new(tokio::sync::Semaphore::new(4));
         let staging = crate::transfer::prepare_staging(&paths.state)?;
@@ -249,6 +440,10 @@ async fn serve_inner(
         let (lifecycle_sender, mut lifecycle_controls) = mpsc::channel::<LifecycleControl>(16);
         let (engine_sender, mut engine_controls) = mpsc::channel::<EngineControl>(16);
         let admission = lifecycle.admission.clone();
+        // Stale project trust grants go before the socket accepts anyone, so
+        // the serve loop starts as soon as it does.
+        let resources = crate::resources::SessionResources::new(&paths, turns);
+        resources.trust().collect_garbage(&journal).await;
         let listener = UnixListener::bind(&socket_path)?;
         std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600))?;
         let meta = std::fs::symlink_metadata(&socket_path)?;
@@ -259,22 +454,79 @@ async fn serve_inner(
         };
         if let Some(on_ready) = options.on_ready.take() { on_ready(&lifecycle.status().identity)?; }
         let ephemeral_chats = EphemeralChats::default();
-        let resources = crate::resources::SessionResources::new(&paths);
         let mut clients = JoinSet::new();
         let mut tool_reap = tokio::time::interval(Duration::from_secs(1));
         tool_reap.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut settings_watch = tokio::time::interval(Duration::from_millis(500));
+        settings_watch.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         tokio::pin!(shutdown);
         let loop_result = loop {
             lifecycle.advance(&journal, supervisor.as_ref()).await;
+            if let Some(routes) = &engine_routes {
+                routes.set_owners(supervisor.as_ref().map_or(0, Supervisor::engine_owners));
+            }
+            if engine_change.is_none() && let Some((control, command)) = held_stops.pop_front() {
+                if admission.is_open() {
+                    engine_change = Some(engine_command(engine.take().expect("engine controller"), &paths, control, command));
+                } else {
+                    let _ = control.reply.send(Err(protocol(ErrorCode::Busy, "daemon admission is closed for shutdown")));
+                }
+                continue;
+            }
+            if engine_change.is_none()
+                && admission.is_open()
+                && engine.as_ref().is_some_and(EngineController::needs_relaunch)
+            {
+                engine_change = Some(relaunch(engine.take().expect("engine controller"), &paths));
+            }
             let goal_deadline = if admission.is_open() {
                 supervisor.as_ref().and_then(Supervisor::goal_deadline)
             } else {
                 None
             };
+            let agent_deadline = if admission.is_open() {
+                supervisor.as_ref().and_then(Supervisor::agent_deadline)
+            } else {
+                None
+            };
             let monitor_engine = engine.as_ref().is_some_and(EngineController::has_process);
+            if let Some(timer) = &mut auto_probe
+                && (engine_change.is_some()
+                    || probe.is_some()
+                    || engine_routes.as_ref().is_some_and(|routes| !routes.is_idle()))
+            {
+                timer.busy();
+            }
             tokio::select! {
                 () = &mut shutdown => break Ok(()),
                 Some(control) = lifecycle_controls.recv() => {
+                    // A lifecycle stop first ends a probe. Production stays
+                    // stopped when the daemon will stop: a forced stop, or one
+                    // with no work to refuse it. A refused stop relaunches it.
+                    if let Some(handle) = probe.as_ref().filter(|_| !matches!(control.command, LifecycleCommand::Inspect)) {
+                        let stopping = match &control.command {
+                            LifecycleCommand::Prepare { ticket } => {
+                                ticket.force || !supervisor.as_ref().is_some_and(Supervisor::has_owners)
+                            }
+                            _ => false,
+                        };
+                        handle.stop(if stopping { ProbeStop::Daemon } else { ProbeStop::Cancel });
+                        let Some((mut controller, end)) = bounded_change(&mut engine_change).await else {
+                            let _ = control.reply.send(Err(protocol(ErrorCode::Busy, "the capacity probe has not stopped yet; retry")));
+                            continue;
+                        };
+                        let reply = settle_change(&mut controller, end, &mut probe);
+                        engine = Some(controller);
+                        if let Some((control, result)) = reply {
+                            let _ = control.reply.send(result.map(ServerResult::Engine));
+                        }
+                        if let Some(supervisor) = &mut supervisor {
+                            supervisor.notify_agent_scheduler();
+                            if let Err(error) = supervisor.wake_engine_goals().await {
+                                break Err(error);
+                            }
+                        }
+                    }
                     if engine_change.is_some() && !matches!(control.command, LifecycleCommand::Inspect) {
                         let _ = control.reply.send(Err(protocol(ErrorCode::Busy, "an engine transition is in progress")));
                         continue;
@@ -288,12 +540,103 @@ async fn serve_inner(
                     }
                 },
                 Some(control) = engine_controls.recv() => {
+                    if let Some(handle) = &probe {
+                        // A probe answers from its progress; `quip engine
+                        // stop` ends it first and then inhibits the engine.
+                        // Its status reads the chats it affects off this
+                        // loop, which polls the probe and its watchdog.
+                        if control.request == EngineRequest::Capacity(CapacityCommand::Status) {
+                            let status = handle.capacity_status();
+                            match &supervisor {
+                                Some(supervisor) => supervisor.answer_capacity_status(status, control.reply),
+                                None => {
+                                    let _ = control.reply.send(Ok(ServerResult::Capacity(Box::new(status))));
+                                }
+                            }
+                            continue;
+                        }
+                        let reply = match &control.request {
+                            EngineRequest::Engine(EngineCommand::Status) => Ok(ServerResult::Engine(handle.engine_status())),
+                            EngineRequest::Capacity(CapacityCommand::Status) => {
+                                Ok(ServerResult::Capacity(Box::new(handle.capacity_status())))
+                            }
+                            // One probe runs at a time. The refusal names it,
+                            // so a client asking for something else, such as
+                            // a dry run, does not take it for its own.
+                            EngineRequest::Capacity(CapacityCommand::Start(_) | CapacityCommand::Apply(_)) => {
+                                Err(handle.busy())
+                            }
+                            EngineRequest::Capacity(CapacityCommand::Cancel) => {
+                                handle.stop(ProbeStop::Cancel);
+                                Ok(ServerResult::Capacity(Box::new(handle.capacity_status())))
+                            }
+                            EngineRequest::Engine(EngineCommand::Stop { .. }) => {
+                                handle.stop(ProbeStop::Inhibit);
+                                Err(handle.busy())
+                            }
+                            EngineRequest::Engine(_) => Err(handle.busy()),
+                        };
+                        let EngineRequest::Engine(command @ EngineCommand::Stop { .. }) = control.request else {
+                            let _ = control.reply.send(reply);
+                            continue;
+                        };
+                        // The stop runs once the probe has ended, however
+                        // long its engine takes to stop; the probe leaves
+                        // production stopped and inhibited meanwhile.
+                        held_stops.push_back((control, command));
+                        continue;
+                    }
                     if engine_change.is_some() {
                         let _ = control.reply.send(Err(protocol(ErrorCode::Busy, "an engine transition is in progress")));
                         continue;
                     }
-                    if control.command == EngineCommand::Status {
-                        let result = engine.as_mut().expect("engine controller").command(&paths, control.command).await;
+                    let command = match control.request.clone() {
+                        EngineRequest::Engine(command) => command,
+                        EngineRequest::Capacity(request @ (CapacityCommand::Status | CapacityCommand::Cancel)) => {
+                            let status = engine.as_ref().expect("engine controller").capacity_status(&paths);
+                            // A client plans a probe from the chats it would
+                            // affect; only a daemon-owned engine is probed.
+                            if request == CapacityCommand::Status
+                                && status.current.is_some()
+                                && let Some(supervisor) = &supervisor
+                            {
+                                supervisor.answer_capacity_status(status, control.reply);
+                            } else {
+                                let _ = control.reply.send(Ok(ServerResult::Capacity(Box::new(status))));
+                            }
+                            continue;
+                        }
+                        EngineRequest::Capacity(command @ (CapacityCommand::Start(_) | CapacityCommand::Apply(_))) => {
+                            if !admission.is_open() {
+                                let _ = control.reply.send(Err(protocol(ErrorCode::Busy, "daemon admission is closed for shutdown")));
+                                continue;
+                            }
+                            let controller = engine.take().expect("engine controller");
+                            let begun = match command {
+                                CapacityCommand::Apply(request) => controller.begin_apply(&paths, request).await,
+                                CapacityCommand::Start(request) => controller.begin_probe(&paths, request).await,
+                                CapacityCommand::Status | CapacityCommand::Cancel => unreachable!("matched above"),
+                            };
+                            match begun {
+                                Ok((handle, transition)) => {
+                                    let _ = control.reply.send(Ok(ServerResult::Capacity(Box::new(handle.capacity_status()))));
+                                    probe = Some(handle);
+                                    engine_change = Some(Box::pin(async move {
+                                        let (controller, end) = transition.await;
+                                        (controller, ChangeEnd::Probe(end))
+                                    }));
+                                }
+                                Err(refused) => {
+                                    let (controller, error) = *refused;
+                                    engine = Some(controller);
+                                    let _ = control.reply.send(Err(error));
+                                }
+                            }
+                            continue;
+                        }
+                    };
+                    if command == EngineCommand::Status {
+                        let result = engine.as_mut().expect("engine controller").command(&paths, command).await;
                         let _ = control.reply.send(result.map(ServerResult::Engine));
                         continue;
                     }
@@ -301,26 +644,27 @@ async fn serve_inner(
                         let _ = control.reply.send(Err(protocol(ErrorCode::Busy, "daemon admission is closed for shutdown")));
                         continue;
                     }
-                    let mut controller = engine.take().expect("engine controller");
-                    let paths = paths.clone();
-                    engine_change = Some(Box::pin(async move {
-                        let result = controller.command(&paths, control.command).await;
-                        (controller, control, result)
-                    }));
+                    let controller = engine.take().expect("engine controller");
+                    engine_change = Some(engine_command(controller, &paths, control, command));
                 },
-                (controller, control, result) = async {
+                (mut controller, end) = async {
                     engine_change.as_mut().expect("engine transition").await
                 }, if engine_change.is_some() => {
                     engine_change = None;
+                    let reply = settle_change(&mut controller, end, &mut probe);
                     engine = Some(controller);
                     if let Some(supervisor) = &mut supervisor {
                         supervisor.notify_agent_scheduler();
                         if let Err(error) = supervisor.wake_engine_goals().await {
-                            let _ = control.reply.send(Err(protocol(ErrorCode::Internal, error.to_string())));
+                            if let Some((control, _)) = reply {
+                                let _ = control.reply.send(Err(protocol(ErrorCode::Internal, error.to_string())));
+                            }
                             continue;
                         }
                     }
-                    let _ = control.reply.send(result.map(ServerResult::Engine));
+                    if let Some((control, result)) = reply {
+                        let _ = control.reply.send(result.map(ServerResult::Engine));
+                    }
                 },
                 result = async {
                     engine.as_mut().and_then(EngineController::process)
@@ -329,11 +673,42 @@ async fn serve_inner(
                     if let Err(error) = result { break Err(error); }
                     engine.as_mut().expect("engine controller").exited();
                 },
+                _ = async { auto_probe.as_mut().expect("automatic probe timer").tick.tick().await },
+                    if auto_probe.is_some() && engine_change.is_none() && admission.is_open() => {
+                    let timer = auto_probe.as_mut().expect("automatic probe timer");
+                    if !timer.elapsed() { continue; }
+                    let Some(controller) = engine.take() else { continue };
+                    if controller.auto_probe_due(&paths).is_err() {
+                        engine = Some(controller);
+                        continue;
+                    }
+                    match controller.begin_auto_probe(&paths).await {
+                        Ok((handle, transition)) => {
+                            eprintln!("quip: this host's capacity is not measured; the daemon was idle, so it started a capacity probe (auto_probe = \"idle\")");
+                            probe = Some(handle);
+                            engine_change = Some(Box::pin(async move {
+                                let (controller, end) = transition.await;
+                                (controller, ChangeEnd::Probe(end))
+                            }));
+                        }
+                        Err(refused) => {
+                            let (controller, error) = *refused;
+                            engine = Some(controller);
+                            timer.refused(&error);
+                        }
+                    }
+                },
                 () = admission.changed() => {},
                 () = async { agent_signal.as_ref().expect("enabled supervisor").notified().await },
                     if agent_signal.is_some() && admission.is_open() => {
                     if !admission.is_open() { continue; }
                     if let Err(error) = supervisor.as_mut().expect("enabled supervisor").schedule_agents().await {
+                        break Err(error);
+                    }
+                },
+                () = goals::wait_for_deadline(agent_deadline), if agent_deadline.is_some() => {
+                    if !admission.is_open() { continue; }
+                    if let Err(error) = supervisor.as_mut().expect("scheduled supervisor").schedule_agents().await {
                         break Err(error);
                     }
                 },
@@ -349,10 +724,13 @@ async fn serve_inner(
                             if !matches!(action.as_ref(), BranchSummaryAction::Start(_)))
                         || matches!(&control.action, ClientAction::UserShell(action) if !matches!(action.as_ref(), UserShellAction::Start(_)))
                         || matches!(&control.action, ClientAction::Compact(action)
-                            if !matches!(action.as_ref(), CompactionAction::Start(_)));
+                            if !matches!(action.as_ref(), CompactionAction::Start(_)))
+                        // A view that starts no connect still answers while the daemon stops.
+                        || matches!(&control.action, ClientAction::Mcp(request)
+                            if matches!(request.action, McpSessionAction::View { connect: false, .. }));
                     if !admission.is_open() && !may_drain {
                         let _ = control.reply.send(Err(protocol(ErrorCode::Busy, "daemon admission is closed for shutdown")));
-                    } else if let Some(supervisor) = &mut supervisor { supervisor.handle(control).await; }
+                    } else if let Some(supervisor) = &mut supervisor { control.caller.clone().scope(|| supervisor.handle(control)).await; }
                 },
                 Some(completion) = async { supervisor.as_mut().expect("enabled supervisor").next_completion().await },
                     if supervisor.as_ref().is_some_and(Supervisor::has_tasks) => {
@@ -360,6 +738,18 @@ async fn serve_inner(
                     },
                 _ = tool_reap.tick(), if supervisor.as_ref().is_some_and(Supervisor::has_tool_sessions) => {
                     supervisor.as_mut().expect("enabled supervisor").reap_tool_sessions();
+                },
+                // A turn added a chat to a tool table: the guard above is
+                // evaluated again, so the tick runs while that chat has one.
+                () = async { tool_signal.as_ref().expect("enabled supervisor").notified().await },
+                    if tool_signal.is_some() => {},
+                // A scheduler held a turn back, or goal work waits for a
+                // permission: wake them once the settings read again or
+                // change.
+                _ = settings_watch.tick(), if supervisor.as_ref().is_some_and(Supervisor::watching_settings) => {
+                    if let Err(error) = supervisor.as_mut().expect("enabled supervisor").watch_settings().await {
+                        break Err(error);
+                    }
                 },
                 Some(_) = clients.join_next(), if !clients.is_empty() => {},
                 accepted = listener.accept(), if clients.len() < 64 => {
@@ -371,13 +761,17 @@ async fn serve_inner(
                         display_profile: display_profile.clone(),
                         control: supervisor.as_ref().map(|_| control_sender.clone()),
                         previews: supervisor.as_ref().map(|supervisor| supervisor.previews.clone()),
+                        settings_hold: supervisor.as_ref().map(Supervisor::settings_hold),
+                        mail_views: supervisor.as_ref().map(Supervisor::mail_views),
                         blobs: blobs.clone(),
                         blob_admission: blob_admission.clone(),
                         admission: admission.clone(),
                         lifecycle: lifecycle_sender.clone(),
                         engine: engine_sender.clone(),
+                        idle_limit: client_idle_limit,
                         transfer: TransferServices {
                             database: paths.database(),
+                            state: paths.state.clone(),
                             staging: staging.clone(),
                             journal: journal.clone(),
                             blobs: blobs.clone(),
@@ -385,16 +779,28 @@ async fn serve_inner(
                             permits: blob_admission.clone(),
                             foreign: foreign_imports.clone(),
                         },
+                        state: paths.state.clone(),
                     };
-                    clients.spawn(async move { let _ = connection(stream, services).await; });
+                    clients.spawn(async move {
+                        let _ = crate::perf_trace::daemon::connection(|| connection(stream, services)).await;
+                    });
                 }
             }
         };
         clients.abort_all();
         while clients.join_next().await.is_some() {}
         if let Some(supervisor) = &mut supervisor { supervisor.shutdown(&mut controls).await?; }
-        if let Some(change) = engine_change {
-            let (controller, _, _) = change.await;
+        if let Some(handle) = &probe {
+            handle.stop(ProbeStop::Daemon);
+        }
+        if probe.is_some() {
+            // A probe that does not end in time is recovered at the next
+            // start from its record.
+            if let Some((controller, _)) = bounded_change(&mut engine_change).await {
+                engine = Some(controller);
+            }
+        } else if let Some(change) = engine_change {
+            let (controller, _) = change.await;
             engine = Some(controller);
         }
         if let Some(engine) = engine.as_mut().and_then(EngineController::process) {
@@ -427,15 +833,21 @@ struct ConnectionServices {
     resources: crate::resources::SessionResources,
     ephemeral_chats: EphemeralChats,
     journal: JournalHandle,
-    display_profile: Option<Arc<DisplayProfile>>,
+    display_profile: Option<Arc<crate::execution::DaemonDisplay>>,
     control: Option<mpsc::Sender<Control>>,
     previews: Option<LivePreviews>,
+    settings_hold: Option<goals::SettingsHold>,
+    mail_views: Option<crate::execution::MailViews>,
     blobs: Arc<BlobStore>,
     blob_admission: Arc<tokio::sync::Semaphore>,
     admission: Admission,
     lifecycle: mpsc::Sender<LifecycleControl>,
     engine: mpsc::Sender<EngineControl>,
+    /// Replaces the 60-second idle limit, for tests.
+    idle_limit: Option<Duration>,
     transfer: TransferServices,
+    /// The canonical state directory, whose snapshot files commands name.
+    state: PathBuf,
 }
 
 /// Resolves when the client closes its end of the connection. Bytes from a
@@ -455,26 +867,35 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
         display_profile,
         control,
         previews: durable_previews,
+        settings_hold,
+        mail_views,
         blobs: durable_blobs,
         blob_admission,
         admission,
         lifecycle,
         engine,
+        idle_limit,
         transfer: transfer_services,
+        state,
     } = services;
     if stream.peer_cred()?.uid() != rustix::process::geteuid().as_raw() {
         return Err(RuntimeError::ForeignPeer);
     }
     let mut bound: Option<Arc<EphemeralChat>> = None;
     let mut transfer = Transfer::default();
+    let mut tool_summaries = RequestPace::default();
     let mut stream = BufReader::new(stream);
     loop {
-        let frame = tokio::time::timeout(transfer.idle_timeout(), framing::read_frame(&mut stream))
+        let idle = idle_limit.map_or(transfer.idle_timeout(), |limit| {
+            limit.min(transfer.idle_timeout())
+        });
+        let frame = tokio::time::timeout(idle, framing::read_frame(&mut stream))
             .await
             .map_err(|_| RuntimeError::State("idle local client timed out".into()))??;
         let Some(frame) = frame else {
             return Ok(());
         };
+        let mut traced = crate::perf_trace::daemon::Request::begin(&frame);
         let request: ClientRequest = match serde_json::from_slice(&frame) {
             Ok(request) => request,
             Err(error) => {
@@ -490,6 +911,9 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                 continue;
             }
         };
+        if let Some(traced) = &mut traced {
+            traced.decoded();
+        }
         let journal = bound.as_ref().map_or(&durable, |chat| &chat.journal);
         let blobs = bound.as_ref().map_or(&durable_blobs, |chat| &chat.blobs);
         let previews = bound
@@ -497,6 +921,7 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
             .map(|chat| &chat.previews)
             .or(durable_previews.as_ref());
         let mut written = None;
+        let creates_chat = crate::trust::creates_chat(&request.action, bound.is_some());
         let mut activity = if matches!(
             &request.action,
             ClientAction::OpenEphemeral { .. }
@@ -506,10 +931,13 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                 | ClientAction::ResumeTurn(_)
                 | ClientAction::GoalCommand(_)
                 | ClientAction::AgentCommand(_)
+                | ClientAction::KillJob { .. }
                 | ClientAction::StoreImageBlob { .. }
                 | ClientAction::StoreTextBlob { .. }
                 | ClientAction::SetChatModels(_)
                 | ClientAction::RunExtensionCommand(_)
+                | ClientAction::SessionEnvironment(_)
+                | ClientAction::Environments(EnvironmentAction::Purge { dry_run: false, .. })
         ) || matches!(&request.action, ClientAction::BranchSummary(action)
             if matches!(action.as_ref(), BranchSummaryAction::Start(_)))
             || matches!(&request.action, ClientAction::UserShell(action) if matches!(action.as_ref(), UserShellAction::Start(_)))
@@ -530,11 +958,23 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
             Err(version_mismatch(request.version))
         } else if let Err(error) = &activity {
             Err(error.clone())
+        } else if matches!(request.action, ClientAction::GetToolSummaries { .. })
+            && !tool_summaries.admit(Instant::now(), TOOL_SUMMARY_REQUESTS_PER_SECOND)
+        {
+            Err(protocol(
+                ErrorCode::Busy,
+                "tool summaries are limited to 4 requests a second on one connection",
+            ))
         } else if let ClientAction::SessionTransfer(action) = request.action {
             // Transfers always address the persistent journal, even from a
             // connection bound to an ephemeral chat.
             let activity = activity.as_mut().ok().and_then(Option::take);
             transfer.handle(&transfer_services, *action, activity).await
+        } else if let ClientAction::Environments(action) = request.action {
+            // Snapshot files belong to the persistent store, even on a
+            // connection bound to an ephemeral chat.
+            let activity = activity.as_mut().ok().and_then(Option::take);
+            environment_purge::serve(&durable, &state, action, activity).await
         } else if let ClientAction::OpenEphemeral {
             request,
             environment,
@@ -542,6 +982,7 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
         {
             match ephemeral_chats.open(*request, environment, &durable).await {
                 Ok((chat, receipt)) => {
+                    resources.trust().begin_opened(&chat, &receipt, &durable);
                     bound = Some(chat);
                     Ok(receipt)
                 }
@@ -601,21 +1042,61 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                 ErrorCode::InvalidRequest,
                 "this operation requires a persistent chat",
             ))
+        } else if let Err(error) =
+            environment::check_command(journal, &state, &request.action).await
+        {
+            Err(error)
         } else if let ClientAction::GetSessionResources { session_id } = request.action {
             resources
                 .query(journal, bound.as_ref(), session_id, None)
                 .await
-        } else if let ClientAction::ExpandPromptTemplate { session_id, input } = request.action {
+        } else if let ClientAction::ExpandPromptTemplate {
+            session_id,
+            input,
+            templates_only,
+        } = request.action
+        {
+            if templates_only {
+                resources
+                    .expand_template(journal, bound.as_ref(), session_id, input)
+                    .await
+            } else {
+                resources
+                    .query(journal, bound.as_ref(), session_id, Some(input))
+                    .await
+            }
+        } else if let ClientAction::ReloadSessionResources { session_id } = request.action {
+            crate::execution::reload::reload(
+                control.as_ref(),
+                &admission,
+                &resources,
+                journal,
+                bound.as_ref(),
+                session_id,
+            )
+            .await?
+        } else if let ClientAction::GetProjectTrust { session_id } = request.action {
             resources
-                .query(journal, bound.as_ref(), session_id, Some(input))
+                .trust()
+                .view(journal, bound.as_ref(), session_id)
+                .await
+        } else if let ClientAction::SetProjectTrust(update) = request.action {
+            resources
+                .trust()
+                .choose(&durable, journal, bound.as_ref(), *update)
                 .await
         } else if matches!(request.action, ClientAction::GetDisplayProfile) {
             Ok(ServerResult::DisplayProfile(
-                display_profile.as_deref().cloned(),
+                crate::execution::DaemonDisplay::answer(display_profile.as_ref()).await,
             ))
-        } else if let ClientAction::Engine(command) = request.action {
+        } else if let ClientAction::Engine(_) | ClientAction::Capacity(_) = &request.action {
+            let request = match request.action {
+                ClientAction::Engine(command) => EngineRequest::Engine(command),
+                ClientAction::Capacity(command) => EngineRequest::Capacity(*command),
+                _ => unreachable!("engine request"),
+            };
             let (reply, response) = oneshot::channel();
-            match engine.try_send(EngineControl { command, reply }) {
+            match engine.try_send(EngineControl { request, reply }) {
                 Ok(()) => response.await.map_err(|_| RuntimeError::WorkerStopped)?,
                 Err(_) => Err(protocol(
                     ErrorCode::Busy,
@@ -643,6 +1124,43 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
             Ok(ServerResult::TurnPreview(previews.as_ref().and_then(
                 |previews| previews.get(*run_id, after.as_ref()),
             )))
+        } else if let ClientAction::WaitEvents {
+            session_id,
+            after,
+            limit,
+            preview,
+            wait_ms,
+        } = request.action
+        {
+            // The long-poll waits here, off the journal worker, and a client
+            // that hangs up ends it.
+            let request = WaitEvents {
+                session_id,
+                after,
+                limit,
+                preview,
+                wait_ms,
+            };
+            tokio::select! {
+                result = wait_events(journal, previews, request) => {
+                    result.map(|wait| ServerResult::EventWait(Box::new(wait)))
+                }
+                () = hung_up(&mut stream) => return Ok(()),
+            }
+        } else if let ClientAction::ReadContext {
+            session_id,
+            offset,
+            limit,
+        } = request.action
+        {
+            // A projection reads the journal in several jobs, so it runs here,
+            // between other clients' jobs, and a client that hangs up ends it.
+            tokio::select! {
+                result = read_context(journal, session_id, offset, limit) => {
+                    result.map(|page| ServerResult::Context(Box::new(page)))
+                }
+                () = hung_up(&mut stream) => return Ok(()),
+            }
         } else if let ClientAction::ReadBlob {
             reference,
             offset,
@@ -677,6 +1195,45 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                 })
                 .await
                 .map_err(|_| RuntimeError::WorkerStopped)?
+            }
+        } else if let ClientAction::GetToolPatch { tool_id, max_bytes } = &request.action {
+            if *max_bytes == 0 || *max_bytes > MAX_TOOL_PATCH_BYTES {
+                Err(protocol(
+                    ErrorCode::InvalidRequest,
+                    "tool patches require max_bytes between 1 and 1048576",
+                ))
+            } else {
+                let (tool_id, max_bytes) = (*tool_id, *max_bytes as usize);
+                match journal.call(move |store| store.tool_patch(tool_id)).await {
+                    Err(error) => Err(store_error(error)),
+                    Ok(record) => {
+                        let blobs = blobs.clone();
+                        let owner = journal.clone();
+                        // Only a moved patch reads a blob, off the connection task.
+                        let permit = match record.source {
+                            quip_store::PatchSource::Moved(_) => Some(
+                                blob_admission
+                                    .clone()
+                                    .acquire_owned()
+                                    .await
+                                    .map_err(|_| RuntimeError::WorkerStopped)?,
+                            ),
+                            _ => None,
+                        };
+                        tokio::task::spawn_blocking(move || {
+                            let (_permit, _owner) = (permit, owner);
+                            let text = record.read(&blobs, max_bytes).map_err(patch_error)?;
+                            Ok(ServerResult::ToolPatch {
+                                patch: text.patch,
+                                truncated: text.truncated,
+                                blob: text.blob,
+                                display: text.display,
+                            })
+                        })
+                        .await
+                        .map_err(|_| RuntimeError::WorkerStopped)?
+                    }
+                }
             }
         } else if let ClientAction::StoreTextBlob { base64 }
         | ClientAction::StoreImageBlob { base64 } = &request.action
@@ -762,12 +1319,15 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                     | ClientAction::ListChatModels
                     | ClientAction::CheckProvider { .. }
                     | ClientAction::AgentCommand(_)
+                    | ClientAction::KillJob { .. }
+                    | ClientAction::Mcp(_)
             ) || (control.is_some()
                 && (matches!(
                     &request.action,
                     ClientAction::BranchSummary(_)
                         | ClientAction::Compact(_)
                         | ClientAction::UserShell(_)
+                        | ClientAction::SessionEnvironment(_)
                 ) || matches!(&request.action, ClientAction::Execute(request)
                     if matches!(request.command, Command::ArchiveSession { .. }))))
             {
@@ -777,6 +1337,7 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                         ephemeral: bound.clone(),
                         reply,
                         _activity: activity.as_mut().expect("admitted control").take(),
+                        caller: crate::perf_trace::daemon::Caller::current(),
                     }) {
                         Ok(()) if cancel_on_hangup => tokio::select! {
                             response = response => response.map_err(|_| RuntimeError::WorkerStopped)?,
@@ -799,6 +1360,14 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                 } else if matches!(request.action, ClientAction::ListChatModels) {
                     // A journal-only daemon routes no models.
                     Ok(ServerResult::ChatModelCatalog(ChatModelCatalog::default()))
+                } else if let ClientAction::Mcp(mcp) = &request.action {
+                    crate::mcp::view::journal_only(
+                        journal,
+                        bound.is_some(),
+                        resources.paths(),
+                        mcp.session_id,
+                    )
+                    .await
                 } else {
                     Err(protocol(
                         ErrorCode::InvalidRequest,
@@ -813,10 +1382,20 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
             } else {
                 let activity = activity.as_mut().expect("admitted journal job").take();
                 let blobs = blobs.clone();
+                let view = if reads_mail_state(&request.action) {
+                    mail_views
+                        .as_ref()
+                        .map_or(quip_store::MailView::STOPPED, |views| views.view())
+                } else {
+                    quip_store::MailView::STOPPED
+                };
+                let job = crate::perf_trace::daemon::Job::begin();
                 match journal.0.try_send(Box::new(move |store| {
                     let _activity = activity;
-                    let _ =
-                        reply.send(dispatch(store, &blobs, request.action).map_err(store_error));
+                    let result = crate::perf_trace::daemon::Job::run(job, || {
+                        dispatch(store, &blobs, view, request.action).map_err(store_error)
+                    });
+                    let _ = reply.send(result);
                 })) {
                     Ok(()) => response.await.map_err(|_| RuntimeError::WorkerStopped)?,
                     Err(mpsc::error::TrySendError::Full(_)) => Err(protocol(
@@ -829,6 +1408,16 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                 }
             }
         };
+        if creates_chat {
+            resources.trust().begin_created(&result, &durable);
+        }
+        let result = match (result, &settings_hold) {
+            (Ok(ServerResult::Goal(Some(mut view))), Some(hold)) => {
+                goals::add_settings_reason(&mut view, hold);
+                Ok(ServerResult::Goal(Some(view)))
+            }
+            (result, _) => result,
+        };
         let response = ServerResponse {
             version: if request.version == LIFECYCLE_PROTOCOL_VERSION {
                 LIFECYCLE_PROTOCOL_VERSION
@@ -838,9 +1427,16 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
             request_id: request.request_id,
             result,
         };
+        if let Some(traced) = &mut traced {
+            traced.handled();
+        }
+        let encoded = framing::encode_frame(&response)?;
+        if let Some(traced) = traced.take() {
+            traced.finish(encoded.len().saturating_sub(1));
+        }
         tokio::time::timeout(
             Duration::from_secs(30),
-            framing::write_frame(stream.get_mut(), &response),
+            framing::write_encoded(stream.get_mut(), &encoded),
         )
         .await
         .map_err(|_| RuntimeError::State("slow local client timed out".into()))??;
@@ -850,13 +1446,25 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
     }
 }
 
+/// A patch the daemon cannot read, such as one in a blob file that lost its
+/// private permissions, is the daemon's failure, never the request's: a
+/// client takes `InvalidRequest` to mean the daemon is too old to send
+/// patches at all.
+fn patch_error(error: quip_store::StoreError) -> ProtocolError {
+    let code = match error.code() {
+        ErrorCode::Busy => ErrorCode::Busy,
+        _ => ErrorCode::Internal,
+    };
+    protocol(code, format!("the edit's patch could not be read: {error}"))
+}
+
 fn version_mismatch(version: u32) -> ProtocolError {
-    ProtocolError {
-        code: ErrorCode::VersionMismatch,
-        message: format!(
+    ProtocolError::new(
+        ErrorCode::VersionMismatch,
+        format!(
             "protocol {version} is unsupported; daemon uses {PROTOCOL_VERSION}; upgrade client/daemon together"
         ),
-    }
+    )
 }
 
 /// The reply to a request whose envelope this daemon can read but whose action
@@ -912,9 +1520,16 @@ fn mutation_session(action: &ClientAction) -> Option<SessionId> {
         | ClientAction::ListExtensionCommands { session_id, .. } => Some(*session_id),
         ClientAction::SetChatModels(request) => Some(request.session_id),
         ClientAction::RunExtensionCommand(request) => Some(request.session_id),
+        ClientAction::Mcp(request) => Some(request.session_id),
+        ClientAction::ReloadSessionResources { session_id } => Some(*session_id),
         ClientAction::UserShell(action) => Some(action.scope().session_id),
         ClientAction::GoalCommand(request) => Some(request.session_id),
         ClientAction::AgentCommand(request) => Some(request.session_id),
+        ClientAction::SessionEnvironment(request) => match &request.command {
+            Command::RefreshSessionEnvironment { session_id, .. }
+            | Command::SetSessionCwdOverride { session_id, .. } => Some(*session_id),
+            _ => None,
+        },
         ClientAction::BranchSummary(action) => match action.as_ref() {
             BranchSummaryAction::Inspect(request)
             | BranchSummaryAction::Start(request)
@@ -933,8 +1548,10 @@ fn unsupported_ephemeral(action: &ClientAction) -> bool {
     match action {
         ClientAction::GoalCommand(_)
         | ClientAction::AgentCommand(_)
+        | ClientAction::KillJob { .. }
         | ClientAction::ReconcileEphemeralEffect { .. }
-        | ClientAction::ListUncertainEphemeralEffects { .. } => true,
+        | ClientAction::ListUncertainEphemeralEffects { .. }
+        | ClientAction::SessionEnvironment(_) => true,
         ClientAction::Execute(request) => matches!(
             request.command,
             Command::CreateSession { .. } | Command::ForkSession { .. } | Command::SendMail { .. }
@@ -972,9 +1589,21 @@ fn actor_command(action: &ClientAction) -> bool {
 #[path = "server_tests.rs"]
 mod tests;
 
+/// Reads whose answer depends on whether the engine runs and on the agent
+/// mail settings.
+fn reads_mail_state(action: &ClientAction) -> bool {
+    matches!(
+        action,
+        ClientAction::ReadAgentInbox { .. }
+            | ClientAction::GetMailboxSummary { .. }
+            | ClientAction::GetSessionCard { .. }
+    )
+}
+
 fn dispatch(
     store: &mut Store,
     blobs: &BlobStore,
+    view: quip_store::MailView,
     action: ClientAction,
 ) -> std::result::Result<ServerResult, quip_store::StoreError> {
     Ok(match action {
@@ -1015,6 +1644,16 @@ fn dispatch(
                     "goal continuation requires the goal scheduler".into(),
                 ));
             }
+            // The snapshot file and directory must be checked before these
+            // commit, which a plain journal command cannot do.
+            if matches!(
+                command.command,
+                Command::RefreshSessionEnvironment { .. } | Command::SetSessionCwdOverride { .. }
+            ) {
+                return Err(quip_store::StoreError::Invalid(
+                    "environment refreshes and directory overrides use the session environment request, which checks the snapshot and directory first".into(),
+                ));
+            }
             if matches!(command.command, Command::ArchiveSession { .. }) {
                 return Ok(ServerResult::Command(Box::new(
                     crate::execution::goals::archive_session(store, blobs, &command)?,
@@ -1022,11 +1661,17 @@ fn dispatch(
             }
             ServerResult::Command(Box::new(store.execute(&command, now_ms())?))
         }
+        // Reached on a daemon without execution, after the connection
+        // checked the snapshot and directory.
+        ClientAction::SessionEnvironment(command) => {
+            ServerResult::Command(Box::new(store.execute(&command, now_ms())?))
+        }
         ClientAction::OpenEphemeral { .. }
         | ClientAction::BindSession { .. }
         | ClientAction::ListEphemeral
         | ClientAction::Lifecycle(_)
         | ClientAction::Engine(_)
+        | ClientAction::Capacity(_)
         | ClientAction::StartTurn(_)
         | ClientAction::ResumeTurn(_)
         | ClientAction::CancelTurn(_)
@@ -1039,7 +1684,9 @@ fn dispatch(
         | ClientAction::ListChatModels
         | ClientAction::CheckProvider { .. }
         | ClientAction::GoalCommand(_)
-        | ClientAction::AgentCommand(_) => {
+        | ClientAction::AgentCommand(_)
+        | ClientAction::KillJob { .. }
+        | ClientAction::Mcp(_) => {
             return Err(quip_store::StoreError::Invalid(
                 "execution control requires the supervisor".into(),
             ));
@@ -1113,24 +1760,53 @@ fn dispatch(
             session_id,
             after,
             limit,
-        } => ServerResult::AgentInbox(store.read_agent_inbox(session_id, after, limit)?),
+            unread_only,
+            newest_first,
+            before,
+        } => ServerResult::AgentInbox(store.agent_inbox_page(
+            session_id,
+            quip_store::InboxQuery {
+                after,
+                before,
+                limit,
+                unread_only,
+                newest_first,
+            },
+            view,
+            now_ms(),
+        )?),
+        ClientAction::GetMailboxSummary { session_id } => ServerResult::MailboxSummary(Box::new(
+            store.mailbox_summary(session_id, view, now_ms())?,
+        )),
+        ClientAction::ListJobs { session_id } => {
+            ServerResult::Jobs(store.running_jobs(session_id)?)
+        }
         ClientAction::GetActiveRun { session_id } => {
             ServerResult::ActiveRun(store.active_run(session_id)?)
         }
+        ClientAction::GetRunOrigin { run_id } => ServerResult::RunOrigin(store.run_origin(run_id)?),
         ClientAction::GetSessionStats { session_id } => {
             ServerResult::SessionStats(store.session_stats(session_id, blobs)?)
         }
         ClientAction::GetSessionCard { session_id } => {
             let mut card = store.session_card(session_id)?;
             card.goal = goals::session_card_goal(store, blobs, session_id)?;
+            card.mail = store.mail_badges(session_id, view, now_ms())?;
             ServerResult::SessionCard(card)
         }
         ClientAction::GetGoalCard { session_id } => {
             ServerResult::GoalCard(goals::session_card_goal(store, blobs, session_id)?)
         }
-        ClientAction::GetSessionResources { .. } | ClientAction::ExpandPromptTemplate { .. } => {
+        ClientAction::GetSessionResources { .. }
+        | ClientAction::ExpandPromptTemplate { .. }
+        | ClientAction::ReloadSessionResources { .. } => {
             return Err(quip_store::StoreError::Invalid(
                 "text resources are supplied by the runtime".into(),
+            ));
+        }
+        ClientAction::GetProjectTrust { .. } | ClientAction::SetProjectTrust(_) => {
+            return Err(quip_store::StoreError::Invalid(
+                "project trust is supplied by the runtime".into(),
             ));
         }
         ClientAction::GetDisplayProfile => {
@@ -1141,6 +1817,11 @@ fn dispatch(
         ClientAction::SessionTransfer(_) => {
             return Err(quip_store::StoreError::Invalid(
                 "session transfers belong to a connection".into(),
+            ));
+        }
+        ClientAction::Environments(_) => {
+            return Err(quip_store::StoreError::Invalid(
+                "environment snapshot requests belong to a connection".into(),
             ));
         }
         ClientAction::ListRuns {
@@ -1154,6 +1835,13 @@ fn dispatch(
             after,
             limit,
         } => ServerResult::Tools(store.list_run_tools(run_id, after, limit)?),
+        ClientAction::GetToolSummaries {
+            session_id,
+            call_ids,
+        } => {
+            let (summaries, more) = store.tool_summaries(session_id, &call_ids)?;
+            ServerResult::ToolSummaries { summaries, more }
+        }
         ClientAction::ListSessions { limit } => ServerResult::Sessions(store.list_sessions(limit)?),
         ClientAction::ListSessionPage { before, limit } => {
             ServerResult::Sessions(store.list_sessions_page(before, limit)?)
@@ -1162,7 +1850,10 @@ fn dispatch(
             ServerResult::Sessions(store.list_archived_sessions_page(before, limit)?)
         }
         ClientAction::GetTurnPreview { .. }
+        | ClientAction::WaitEvents { .. }
+        | ClientAction::ReadContext { .. }
         | ClientAction::ReadBlob { .. }
+        | ClientAction::GetToolPatch { .. }
         | ClientAction::StoreImageBlob { .. }
         | ClientAction::StoreTextBlob { .. } => {
             return Err(quip_store::StoreError::Invalid(
@@ -1200,5 +1891,10 @@ fn dispatch(
         ClientAction::GetMailbox { session_id } => {
             ServerResult::Mailbox(store.mailbox_cursor(session_id)?)
         }
+        ClientAction::ReadSessionNodes {
+            session_id,
+            after,
+            limit,
+        } => ServerResult::SessionNodes(store.read_session_nodes(session_id, after, limit)?),
     })
 }

@@ -524,11 +524,13 @@ pub fn canary_requests(model: &str, endpoint: &EndpointKey) -> Vec<CompletionReq
             call_id: "toolu_calibration_01".into(),
             content: "14:02 JST".into(),
             images: Vec::new(),
+            image_frame: None,
         },
         RequestMessage::Tool {
             call_id: "toolu_calibration_02".into(),
             content: "Tool reported an error: no such zone".into(),
             images: Vec::new(),
+            image_frame: None,
         },
     ]);
     rounds.push(round(&messages));
@@ -559,6 +561,7 @@ pub fn canary_requests(model: &str, endpoint: &EndpointKey) -> Vec<CompletionReq
             call_id: "call_calibration.03".into(),
             content: String::new(),
             images: vec![tiny_png()],
+            image_frame: None,
         },
         RequestMessage::system("Calibration note: a later system message."),
         RequestMessage::user("/clear the calibration and answer once more"),

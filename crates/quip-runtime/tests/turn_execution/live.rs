@@ -521,13 +521,15 @@ async fn skill_checkpoint_uses_captured_home_and_keeps_instruction_bodies_lazy()
     let metadata: Vec<Value> = serde_json::from_str(index.rsplit("\n\n").next().unwrap()).unwrap();
     assert_eq!(
         metadata.len(),
-        2,
+        1 + quip_tools::skills::BUILTIN_SKILLS.len(),
         "the captured catalog must exclude daemon ambient sources"
     );
     assert_eq!(metadata[0]["name"], "runtime-captured-skill");
-    // Quip's own skill comes last, from its state directory.
-    assert_eq!(metadata[1]["name"], "conversation-transfer");
-    assert_eq!(metadata[1]["source"]["kind"], "builtin");
+    // Quip's own skills come last, from its state directory.
+    for (entry, skill) in metadata[1..].iter().zip(quip_tools::skills::BUILTIN_SKILLS) {
+        assert_eq!(entry["name"], skill.name);
+        assert_eq!(entry["source"]["kind"], "builtin");
+    }
     assert!(
         PathBuf::from(metadata[0]["path"].as_str().unwrap())
             .starts_with(fs::canonicalize(&codex).unwrap())
@@ -570,6 +572,359 @@ async fn skill_checkpoint_uses_captured_home_and_keeps_instruction_bodies_lazy()
             .unwrap()
             .contains("runtime-captured-skill")
     );
+    drop(client);
+    daemon.stop().await;
+}
+
+/// The session RPC's long-poll, with a preview watch on `run`.
+async fn wait_events(
+    client: &mut Client,
+    session_id: SessionId,
+    after: EventSequence,
+    limit: u32,
+    preview: PreviewWatch,
+) -> EventWait {
+    let ServerResult::EventWait(wait) = ask(
+        client,
+        ClientAction::WaitEvents {
+            session_id,
+            after,
+            limit,
+            preview: Some(preview),
+            wait_ms: MAX_EVENT_WAIT_MS,
+        },
+    )
+    .await
+    else {
+        panic!("expected an event wait");
+    };
+    *wait
+}
+
+/// Where the next wait starts once `wait` has been applied.
+fn next_cursor(after: EventSequence, wait: &EventWait) -> EventSequence {
+    match wait.events.last() {
+        Some(last) if last.sequence < wait.session_head => last.sequence,
+        _ => wait.head.max(after),
+    }
+}
+
+#[tokio::test]
+async fn a_long_poll_wakes_on_streamed_previews_whose_offsets_match_the_stream() {
+    let piece = "🦊λ思 streamed ".repeat(64);
+    let pieces = 40;
+    let full = piece.repeat(pieces);
+    assert!(full.len() > 2 * 16 * 1024);
+    let (listener, endpoint) = listener().await;
+    let (send, mut sends) = tokio::sync::mpsc::unbounded_channel::<usize>();
+    let provider = ProviderTask(Some(tokio::spawn({
+        let piece = piece.clone();
+        async move {
+            let (mut stream, request) = request(&listener).await;
+            bounded(stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n")).await.unwrap();
+            // Each message from the test releases that many pieces.
+            let mut sent = 0;
+            while sent < pieces {
+                let count = bounded(sends.recv()).await.unwrap();
+                for _ in 0..count {
+                    chunk(&mut stream, &delta(json!({"content": piece}), Value::Null)).await;
+                    sent += 1;
+                }
+            }
+            bounded(sends.recv()).await.unwrap();
+            chunk(
+                &mut stream,
+                &(delta(json!({}), json!("stop")) + "data: [DONE]\n\n"),
+            )
+            .await;
+            bounded(stream.write_all(b"0\r\n\r\n")).await.unwrap();
+            vec![request]
+        }
+    })));
+    let fixture = Fixture::new();
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let session = fixture.session(&mut client).await;
+    let run = receipt_run(&command(
+        ask(
+            &mut client,
+            ClientAction::StartTurn(Box::new(prompt(&session, 0))),
+        )
+        .await,
+    ));
+    let watch = |after: Option<PreviewCursor>| PreviewWatch {
+        run_id: run.id,
+        after,
+    };
+
+    // Follow the run until its stream has begun. The executor commits
+    // nothing more until the provider answers, so the chat's head then holds.
+    let mut cursor = 0;
+    let mut followed = None;
+    let started = bounded(async {
+        loop {
+            let wait = wait_events(
+                &mut client,
+                session.id,
+                cursor,
+                100,
+                watch(followed.clone()),
+            )
+            .await;
+            cursor = next_cursor(cursor, &wait);
+            if let Some(preview) = wait.preview {
+                followed = Some(position(&preview));
+                if preview.phase == TurnPhase::Generating {
+                    break preview;
+                }
+            }
+        }
+    })
+    .await;
+    assert!(started.text.is_empty());
+    let ServerResult::EventWait(heads) = ask(
+        &mut client,
+        ClientAction::WaitEvents {
+            session_id: session.id,
+            after: 0,
+            limit: 0,
+            preview: None,
+            wait_ms: 0,
+        },
+    )
+    .await
+    else {
+        panic!("expected an event wait");
+    };
+    let cursor = heads.head;
+
+    // A parked wait wakes on the first streamed text, long before 25 s.
+    let mut waiter = bounded(Client::connect(&fixture.paths)).await.unwrap();
+    let parked = tokio::spawn({
+        let (session_id, after) = (session.id, followed.clone());
+        async move {
+            let wait = wait_events(
+                &mut waiter,
+                session_id,
+                cursor,
+                100,
+                PreviewWatch {
+                    run_id: run.id,
+                    after,
+                },
+            )
+            .await;
+            (wait, std::time::Instant::now())
+        }
+    });
+    sleep(Duration::from_millis(200)).await;
+    let released = std::time::Instant::now();
+    send.send(1).unwrap();
+    let (woken, at) = bounded(parked).await.unwrap();
+    assert!(at.duration_since(released) < Duration::from_secs(2));
+    let first = woken.preview.expect("the wait woke for the preview");
+    assert_eq!(first.stream_id, started.stream_id);
+    assert!(woken.events.is_empty() && !woken.timed_out);
+    assert!(piece.starts_with(&first.text) && first.text_offset == 0);
+
+    // Every later snapshot covers exactly offset..offset + len of the
+    // stream, cut on character boundaries, until the whole stream is seen.
+    // Releasing the rest in batches lets several snapshots go out.
+    for batch in [3; 13] {
+        send.send(batch).unwrap();
+        sleep(Duration::from_millis(30)).await;
+    }
+    let mut cursor = cursor;
+    let mut followed = Some(position(&first));
+    let mut offsets = vec![first.text_offset];
+    bounded(async {
+        loop {
+            let wait = wait_events(
+                &mut client,
+                session.id,
+                cursor,
+                100,
+                watch(followed.clone()),
+            )
+            .await;
+            cursor = next_cursor(cursor, &wait);
+            let Some(preview) = wait.preview else {
+                continue;
+            };
+            followed = Some(position(&preview));
+            let start = preview.text_offset as usize;
+            assert_eq!(&full[start..start + preview.text.len()], preview.text);
+            assert!(
+                offsets
+                    .last()
+                    .is_none_or(|last| *last <= preview.text_offset)
+            );
+            offsets.push(preview.text_offset);
+            if start + preview.text.len() == full.len() {
+                break;
+            }
+        }
+    })
+    .await;
+    assert!(
+        *offsets.last().unwrap() > 0,
+        "the tail dropped bytes: {offsets:?}"
+    );
+    send.send(0).unwrap();
+    let completed = finished_run(&mut client, run.id).await;
+    assert_eq!(
+        completed.state,
+        RunState::Completed,
+        "{:?}",
+        completed.reason
+    );
+    // The saved reply is the whole stream, kept as a text blob at this size.
+    let saved = history(&mut client, session.active_branch).await;
+    let source = saved
+        .iter()
+        .find_map(|node| match &node.payload {
+            NodePayload::Message(message) if message.role == Role::Assistant => {
+                message.content.iter().find_map(|block| match block {
+                    ContentBlock::TextBlob {
+                        source,
+                        kind: TextBlobKind::Text,
+                        ..
+                    } => Some(source.clone()),
+                    _ => None,
+                })
+            }
+            _ => None,
+        })
+        .expect("the reply is saved");
+    let mut bytes = Vec::new();
+    while bytes.len() < full.len() {
+        let next = read_blob(
+            &mut client,
+            &source,
+            bytes.len() as u64,
+            MAX_BLOB_CHUNK_BYTES,
+        )
+        .await;
+        assert!(!next.is_empty());
+        bytes.extend(next);
+    }
+    assert_eq!(bytes, full.as_bytes());
+    provider.finish().await;
+    drop(client);
+    daemon.stop().await;
+}
+
+/// Follows a chat with short pages, applying each answer's events before its
+/// preview, until a preview shows the final answer's stream. Fails if that
+/// stream's preview comes before the tool call committed ahead of it.
+/// Returns the streams whose previews it saw, in order.
+async fn follow_to_final_answer(
+    client: &mut Client,
+    session_id: SessionId,
+    run_id: RunId,
+) -> Vec<String> {
+    let mut cursor = 0;
+    let mut followed: Option<PreviewCursor> = None;
+    let mut tool_call_seen = false;
+    let mut streams = Vec::new();
+    bounded(async {
+        loop {
+            let wait = wait_events(
+                client,
+                session_id,
+                cursor,
+                2,
+                PreviewWatch {
+                    run_id,
+                    after: followed.clone(),
+                },
+            )
+            .await;
+            cursor = next_cursor(cursor, &wait);
+            tool_call_seen |= wait.events.iter().any(|event| matches!(&event.event,
+                Event::NodeAppended { node, .. } if matches!(&node.payload,
+                    NodePayload::Message(message) if message.role == Role::Assistant
+                        && message.content.iter().any(|block| matches!(block, ContentBlock::ToolCall { .. })))));
+            let Some(preview) = wait.preview else {
+                continue;
+            };
+            followed = Some(position(&preview));
+            if streams.last() != Some(&preview.stream_id) {
+                streams.push(preview.stream_id.clone());
+            }
+            if preview.text.contains("Final answer") {
+                assert!(
+                    tool_call_seen,
+                    "the second stream's preview arrived before the tool call that preceded it"
+                );
+                break streams;
+            }
+        }
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_new_streams_preview_never_reaches_a_client_before_the_message_ahead_of_it() {
+    let (listener, endpoint) = listener().await;
+    let (release, released) = oneshot::channel();
+    let provider = ProviderTask(Some(tokio::spawn(async move {
+        let (mut stream, first) = request(&listener).await;
+        reply(
+            &mut stream,
+            &tool(
+                "call-1",
+                "write",
+                json!({"path":"ordered.txt","content":"x"}),
+            ),
+        )
+        .await;
+        let (mut stream, second) = request(&listener).await;
+        chunked(
+            &mut stream,
+            &delta(json!({"content":"Final answer streaming"}), Value::Null),
+        )
+        .await;
+        bounded(released).await.unwrap();
+        chunk(
+            &mut stream,
+            &(delta(json!({"content":"."}), json!("stop")) + "data: [DONE]\n\n"),
+        )
+        .await;
+        bounded(stream.write_all(b"0\r\n\r\n")).await.unwrap();
+        vec![first, second]
+    })));
+    let fixture = Fixture::new();
+    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let session = fixture.session(&mut client).await;
+    let run = receipt_run(&command(
+        ask(
+            &mut client,
+            ClientAction::StartTurn(Box::new(prompt(&session, 0))),
+        )
+        .await,
+    ));
+    // Follow live, applying events before previews as the session RPC does.
+    let streams = follow_to_final_answer(&mut client, session.id, run.id).await;
+    assert!(streams.len() >= 2, "{streams:?}");
+    // A client that starts late reads the backlog in short pages while the
+    // second stream's preview already exists: it must still get the tool
+    // call first.
+    let mut late = bounded(Client::connect(&fixture.paths)).await.unwrap();
+    let streams = follow_to_final_answer(&mut late, session.id, run.id).await;
+    assert_eq!(streams.len(), 1);
+    release.send(()).unwrap();
+    let completed = finished_run(&mut client, run.id).await;
+    assert_eq!(
+        completed.state,
+        RunState::Completed,
+        "{:?}",
+        completed.reason
+    );
+    assert_eq!(
+        fs::read_to_string(fixture.cwd.join("ordered.txt")).unwrap(),
+        "x"
+    );
+    provider.finish().await;
     drop(client);
     daemon.stop().await;
 }

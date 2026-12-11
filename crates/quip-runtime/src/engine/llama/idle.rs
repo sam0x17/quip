@@ -7,14 +7,32 @@
 //! configured period and the router reports no processing or deferred work,
 //! it asks the router to unload the model. The router stops the child process,
 //! and the next request loads the model again.
+//!
+//! A dispatch that waits for the GPU holds its lease but sends the router
+//! nothing between two readings, and every other lease queues behind it. So
+//! the idle period also runs while that wait sleeps, and a model loaded before
+//! another compute job appeared is released after the same period instead of
+//! holding its VRAM for as long as the other job runs. Each reading holds idle
+//! release off and waits for an unload in progress, so the dispatch never
+//! proceeds to an exiting worker.
+//!
+//! Clients can also send requests to the router directly, for example a
+//! benchmark with the router's key. Their work holds no Quip lease, so the
+//! controller compares what the router reports at each check with what it
+//! reported when the idle period began: a change in the worker's prompt or
+//! generated token totals, its prompt or generation seconds or its decode
+//! calls, or a load Quip did not request, restarts the idle period instead of
+//! unloading a model in use. The server prints these totals with six
+//! significant digits, so the seconds show a small request after the token
+//! totals pass a million.
 
 #[cfg(test)]
 mod tests;
 
-use super::{Control, LlamaError, ModelState};
+use super::{LlamaError, ModelState, Router, WorkCounters};
 use std::{sync::Arc, time::Duration};
 use tokio::{
-    sync::{OwnedRwLockReadGuard, RwLock, watch},
+    sync::{Mutex, MutexGuard, OwnedRwLockReadGuard, RwLock, watch},
     time::{Instant, sleep, sleep_until, timeout},
 };
 
@@ -22,46 +40,82 @@ use tokio::{
 const UNLOAD_TIMEOUT: Duration = Duration::from_secs(30);
 const UNLOAD_POLL: Duration = Duration::from_millis(100);
 
-pub(super) type ListenerCheck = Arc<dyn Fn() -> bool + Send + Sync>;
-
 #[derive(Clone, Copy)]
 struct ActivityState {
     leases: usize,
-    last_release: Instant,
+    /// A dispatch is waiting for the GPU. Between its readings no lease has
+    /// work at the router: the other leases queue behind the waiting one.
+    waiting: bool,
+    /// When the last lease ended, a GPU wait began, or the router last showed
+    /// work outside Quip's leases.
+    last_activity: Instant,
     unloading: bool,
 }
 
+impl ActivityState {
+    /// Whether a lease may have work at the router.
+    fn holds_model(&self) -> bool {
+        self.leases > 0 && !self.waiting
+    }
+}
+
 /// Inference leases issued by the gate. They cover queued, loading and active
-/// requests. An unload starts only while no lease exists; a lease taken during
-/// an unload waits in dispatch until the router has finished it.
-pub(super) struct Activity(watch::Sender<ActivityState>);
+/// requests. An unload starts only while no lease exists or a dispatch sleeps
+/// in a GPU wait; a lease taken during an unload waits in dispatch until the
+/// router has finished it.
+pub(super) struct Activity {
+    state: watch::Sender<ActivityState>,
+    /// Held by each reading of a GPU wait and by the start of an idle unload,
+    /// so the two never overlap.
+    reading: Mutex<()>,
+}
 
 impl Activity {
     pub fn new() -> Arc<Self> {
         let state = ActivityState {
             leases: 0,
-            last_release: Instant::now(),
+            waiting: false,
+            last_activity: Instant::now(),
             unloading: false,
         };
-        Arc::new(Self(watch::channel(state).0))
+        Arc::new(Self {
+            state: watch::channel(state).0,
+            reading: Mutex::new(()),
+        })
     }
 
     pub fn lease(self: &Arc<Self>) -> ActivityLease {
-        self.0.send_modify(|state| state.leases += 1);
+        self.state.send_modify(|state| state.leases += 1);
         ActivityLease(self.clone())
     }
 
     /// Wait for an idle unload in progress, so a new request cannot reach the
     /// exiting child process.
     pub async fn settled(&self) {
-        let mut state = self.0.subscribe();
+        let mut state = self.state.subscribe();
         // The sender lives as long as `self`, so the channel cannot close here.
         let _ = state.wait_for(|state| !state.unloading).await;
     }
 
+    /// Mark the dispatch holding the loader as waiting for the GPU. The idle
+    /// period starts now and runs while the wait sleeps.
+    pub fn wait_for_gpu(&self) -> GpuWait<'_> {
+        self.state.send_modify(|state| {
+            state.waiting = true;
+            state.last_activity = Instant::now();
+        });
+        GpuWait(self)
+    }
+
     #[cfg(test)]
     pub fn leases(&self) -> usize {
-        self.0.borrow().leases
+        self.state.borrow().leases
+    }
+
+    /// Router work outside Quip's leases restarts the idle period.
+    fn touch(&self) {
+        self.state
+            .send_modify(|state| state.last_activity = Instant::now());
     }
 
     fn begin_unload(
@@ -70,11 +124,11 @@ impl Activity {
         transition: OwnedRwLockReadGuard<()>,
     ) -> Option<UnloadGuard> {
         let now = Instant::now();
-        self.0
+        self.state
             .send_if_modified(|state| {
-                let ready = state.leases == 0
+                let ready = !state.holds_model()
                     && !state.unloading
-                    && now.saturating_duration_since(state.last_release) >= idle;
+                    && now.saturating_duration_since(state.last_activity) >= idle;
                 state.unloading |= ready;
                 ready
             })
@@ -89,9 +143,33 @@ pub(super) struct ActivityLease(Arc<Activity>);
 
 impl Drop for ActivityLease {
     fn drop(&mut self) {
-        self.0.0.send_modify(|state| {
+        self.0.state.send_modify(|state| {
             state.leases -= 1;
-            state.last_release = Instant::now();
+            state.last_activity = Instant::now();
+        });
+    }
+}
+
+/// A dispatch waiting for the GPU. Dropping it, when the wait ends or the
+/// dispatch is cancelled, makes its lease hold the model again.
+pub(super) struct GpuWait<'a>(&'a Activity);
+
+impl<'a> GpuWait<'a> {
+    /// Hold idle release off for one reading of the router and the GPU, and
+    /// wait for an unload in progress to end first. The wait must end, or the
+    /// guard be dropped, before the dispatch sleeps again.
+    pub async fn reading(&self) -> MutexGuard<'a, ()> {
+        let reading = self.0.reading.lock().await;
+        self.0.settled().await;
+        reading
+    }
+}
+
+impl Drop for GpuWait<'_> {
+    fn drop(&mut self) {
+        self.0.state.send_modify(|state| {
+            state.waiting = false;
+            state.last_activity = Instant::now();
         });
     }
 }
@@ -107,7 +185,9 @@ impl Drop for UnloadGuard {
     fn drop(&mut self) {
         // A stop waiting for the unload must find the transition free.
         self.transition.take();
-        self.activity.0.send_modify(|state| state.unloading = false);
+        self.activity
+            .state
+            .send_modify(|state| state.unloading = false);
     }
 }
 
@@ -119,33 +199,55 @@ pub(super) enum Release {
     Busy,
 }
 
-pub(super) struct Router {
-    pub control: Arc<Control>,
-    pub model_id: String,
-    /// Confirms the listener still belongs to the owned router before the
-    /// API key is sent to it.
-    pub owned: ListenerCheck,
+/// What the router reported at one check, for telling its own activity apart
+/// from Quip's.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Observation {
+    /// A worker was loaded, loading or sleeping.
+    running: bool,
+    /// The loaded worker's work totals, when `/metrics` reported them.
+    work: Option<WorkCounters>,
+}
+
+impl Observation {
+    /// Whether the router did work between two checks with no Quip lease in
+    /// between: a worker appeared, which only a load Quip did not request can
+    /// start, or the worker's work totals changed. Unknown readings, such as
+    /// an unreadable `/metrics`, show nothing.
+    pub fn shows_activity_since(&self, before: &Self) -> bool {
+        (!before.running && self.running)
+            || matches!((before.work, self.work), (Some(before), Some(after)) if before != after)
+    }
 }
 
 impl Router {
-    fn verify(&self) -> Result<(), LlamaError> {
-        if (self.owned)() {
-            Ok(())
+    /// The model's state and the loaded worker's token totals, or `None`
+    /// when the router cannot be read.
+    pub async fn observe(&self) -> Option<Observation> {
+        let state = self.state().await.ok()?;
+        let work = if state == ModelState::Loaded && self.verify().is_ok() {
+            self.control
+                .metrics(&self.model_id)
+                .await
+                .ok()
+                .and_then(|metrics| metrics.work)
         } else {
-            Err(LlamaError::ListenerUnverified)
-        }
-    }
-
-    async fn state(&self) -> Result<ModelState, LlamaError> {
-        self.verify()?;
-        self.control.model_state(&self.model_id).await
+            None
+        };
+        Some(Observation {
+            running: matches!(
+                state,
+                ModelState::Loaded | ModelState::Loading | ModelState::Sleeping
+            ),
+            work,
+        })
     }
 
     /// Unload the model when the router confirms it has no work, then wait
     /// until the router reports that the child process has exited.
     pub async fn release(&self) -> Result<Release, LlamaError> {
         match self.state().await? {
-            ModelState::Unloaded => return Ok(Release::Unloaded),
+            ModelState::Unloaded | ModelState::Failed { .. } => return Ok(Release::Unloaded),
             ModelState::Loading => return Ok(Release::Busy),
             ModelState::Loaded => {
                 self.verify()?;
@@ -161,7 +263,9 @@ impl Router {
         timeout(UNLOAD_TIMEOUT, async {
             loop {
                 match self.state().await {
-                    Ok(ModelState::Unloaded) => return Ok(Release::Unloaded),
+                    Ok(ModelState::Unloaded | ModelState::Failed { .. }) => {
+                        return Ok(Release::Unloaded);
+                    }
                     // Only a request from outside Quip's gate can start a load here.
                     Ok(ModelState::Loading) => return Ok(Release::Busy),
                     Ok(ModelState::Loaded | ModelState::Sleeping)
@@ -177,25 +281,37 @@ impl Router {
 }
 
 /// Run until aborted. Each check happens one idle period after the later of
-/// the last released lease and the end of the previous check. A release holds
-/// a shared transition guard, so it never overlaps a prepared engine stop.
+/// the last activity and the end of the previous check. A release holds a
+/// shared transition guard, so it never overlaps a prepared engine stop.
 pub(super) async fn run(
     activity: Arc<Activity>,
     transition: Arc<RwLock<()>>,
     router: Router,
     idle: Duration,
 ) {
-    let mut changes = activity.0.subscribe();
+    let mut changes = activity.state.subscribe();
     let mut last_check = Instant::now();
+    // The router's state when the current idle period began, and when that
+    // was. Quip's own loads and requests happen under leases, which end
+    // before this is read, so a later change is work outside Quip.
+    let mut baseline: Option<(Instant, Option<Observation>)> = None;
     loop {
         let state = *changes.borrow_and_update();
-        if state.leases > 0 || state.unloading {
+        if state.holds_model() || state.unloading {
             if changes.changed().await.is_err() {
                 return;
             }
             continue;
         }
-        let due = state.last_release.max(last_check) + idle;
+        if baseline
+            .as_ref()
+            .is_none_or(|(since, _)| *since != state.last_activity)
+        {
+            baseline = Some((state.last_activity, router.observe().await));
+            // A lease may have started while the router was read.
+            continue;
+        }
+        let due = state.last_activity.max(last_check) + idle;
         tokio::select! {
             () = sleep_until(due) => {}
             changed = changes.changed() => {
@@ -205,14 +321,31 @@ pub(super) async fn run(
                 continue;
             }
         }
-        last_check = Instant::now();
+        let checked = Instant::now();
+        if let (Some((_, Some(before))), Some(now)) = (&baseline, router.observe().await)
+            && now.shows_activity_since(before)
+        {
+            // The baseline follows the new idle period.
+            activity.touch();
+            last_check = checked;
+            continue;
+        }
+        // A GPU wait's reading may be in progress; it ends within seconds
+        // unless it loads the model, which then holds it.
+        let reading = activity.reading.lock().await;
         let Ok(held) = transition.clone().try_read_owned() else {
+            last_check = checked;
             continue;
         };
-        if let Some(_unloading) = activity.begin_unload(idle, held) {
+        let unloading = activity.begin_unload(idle, held);
+        drop(reading);
+        // Without an unload a lease holds the model again, and its end or the
+        // next GPU wait starts a new check.
+        if let Some(_unloading) = unloading {
             // A failed check leaves the model as it is. The next period retries.
             let _ = router.release().await;
             last_check = Instant::now();
+            baseline = None;
         }
     }
 }

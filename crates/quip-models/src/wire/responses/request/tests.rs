@@ -78,6 +78,7 @@ fn request(messages: Vec<RequestMessage>) -> CompletionRequest {
         reasoning: None,
         sampling: None,
         max_output_tokens: None,
+        ignore_eos: false,
     }
 }
 
@@ -672,11 +673,13 @@ fn tool_output_with_images_is_a_list_of_text_and_image_parts() {
                     png(),
                     ImageSource::DataUrl("data:image/jpeg;base64,/9j/".into()),
                 ],
+                image_frame: None,
             },
             RequestMessage::Tool {
                 call_id: "call_2".into(),
                 content: String::new(),
                 images: vec![png()],
+                image_frame: None,
             },
         ]),
         &Options::default(),

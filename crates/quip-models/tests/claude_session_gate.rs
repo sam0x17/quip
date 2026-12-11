@@ -1228,6 +1228,7 @@ async fn numbers_are_audited_as_claude_code_holds_them() {
             call_id: "toolu_01".into(),
             content: "none".into(),
             images: Vec::new(),
+            image_frame: None,
         },
     );
     request.tools = vec![ToolDefinition {

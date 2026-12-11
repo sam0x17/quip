@@ -1,27 +1,50 @@
 use super::*;
 
-const MAX_MAIL_BATCH: u32 = 8;
-const MAX_MAIL_BATCH_BYTES: usize = quip_store::MAX_RECORD_BYTES / 2;
-
+/// The most messages one mail node stages.
+const MAIL_BATCH_ITEMS: u32 = 64;
+/// The most bytes one mail node stages, half the journal record limit. A
+/// smaller context window lowers it to 20% of the window, by the same
+/// conservative estimate that decides when the context is compacted.
+const MAIL_BATCH_BYTES: usize = 512 * 1024;
+const _: () = assert!(MAIL_BATCH_BYTES <= quip_store::MAX_RECORD_BYTES / 2);
+/// What the text of a format 2 or 3 node adds to each message beyond its
+/// record: the header and the line that says how to reply.
+const MAIL_ITEM_TEXT_BYTES: usize = 256;
+/// What the text of a format 2 or 3 node adds once: the count, the
+/// obligations and the authority line.
+const MAIL_ENVELOPE_TEXT_BYTES: usize = 1024;
 impl Executor {
+    /// Stage a contiguous prefix of the session's unread mail in one node,
+    /// within the batch limits for a context window of `window` tokens. The
+    /// first message is always staged; the rest wait for a later request.
     pub(super) async fn stage_pending_mail(
         &self,
         lease: RunLease,
         branch: &Branch,
+        window: u64,
+        framing: Option<String>,
+        staging: MailStaging,
     ) -> Result<bool, ExecutorError> {
         let (cursor, pending) = self
             .journal
-            .pending_agent_context(branch.session_id, MAX_MAIL_BATCH)
+            .pending_agent_context(branch.session_id, MAIL_BATCH_ITEMS)
             .await?;
         let mut items = Vec::new();
         // Leave space for the node, command and event envelopes.
-        let mut remaining = MAX_MAIL_BATCH_BYTES - 1024;
+        let record = MAIL_BATCH_BYTES - 1024;
+        let budget = usize::try_from(crate::compaction::bytes_within(window / 5))
+            .unwrap_or(usize::MAX)
+            .min(record);
+        let mut used = MAIL_ENVELOPE_TEXT_BYTES;
         let mut through = cursor.consumed;
         for item in pending {
-            let Some(bytes) = serialized_size(&item, remaining.saturating_sub(1)) else {
+            let limit = if items.is_empty() { record } else { budget };
+            let Some(bytes) =
+                serialized_size(&item, limit.saturating_sub(used + 1 + MAIL_ITEM_TEXT_BYTES))
+            else {
                 break;
             };
-            remaining -= bytes + 1;
+            used += bytes + 1 + MAIL_ITEM_TEXT_BYTES;
             if through.checked_add(1) != Some(item.item.sequence) {
                 return Err(ExecutorError::Invariant(
                     "pending agent mail contains a sequence gap".into(),
@@ -46,13 +69,27 @@ impl Executor {
             })
             .await?;
         }
+        let envelope = self
+            .journal
+            .mail_envelope(branch.session_id, items.clone())
+            .await?
+            .map(|envelope| {
+                Box::new(MailEnvelope {
+                    staging: Some(staging),
+                    ..envelope
+                })
+            });
         // Append and consume in one transaction. A failed append leaves the
         // delivered prefix unread. After a successful append, retries rebuild
         // this exact input from the branch instead of adding the batch again.
         self.append_with_mail(
             lease,
             branch,
-            NodePayload::AgentMail { items },
+            NodePayload::AgentMail {
+                items,
+                framing,
+                envelope,
+            },
             Some(MailConsumption {
                 expected_consumed: cursor.consumed,
                 through,

@@ -153,10 +153,10 @@ fn report(session_id: SessionId) -> ProviderCheckReport {
 }
 
 #[test]
-fn the_selector_lists_providers_by_name_with_pi_tags_and_suffixes() {
+fn the_selector_lists_providers_by_name_with_auth_tags_and_suffixes() {
     let (actions, mut messages) = mpsc::channel(8);
     let mut app = attached();
-    // The daemon's order doesn't matter: Pi sorts providers by name.
+    // The daemon's order doesn't matter: the selector sorts providers by name.
     with_providers(&mut app, vec![codex_chatgpt(), claude_env()]);
     app.command("/login", &actions);
     assert!(messages.try_recv().is_err(), "the selector checks nothing");
@@ -181,7 +181,7 @@ fn the_selector_lists_providers_by_name_with_pi_tags_and_suffixes() {
     assert_eq!(
         title.style,
         role("accent").add_modifier(Modifier::BOLD),
-        "Pi's title is accent and bold"
+        "the title is accent and bold"
     );
     let selected = &rows[6].spans;
     assert_eq!(selected[1].content, "→ ");
@@ -222,7 +222,7 @@ fn suffixes_follow_how_each_provider_is_configured_and_tags_only_differing_types
     );
     with_providers(&mut app, vec![settings_token.clone(), codex_off]);
     app.command("/login", &actions);
-    // Both use a key or token, so Pi shows no tags.
+    // Both use a key or token, so the rows show no tags.
     assert_eq!(
         dialog(&app)[6..8],
         [" → Claude ✓ configured", "   Codex • off in settings"]
@@ -304,7 +304,7 @@ fn suffixes_follow_how_each_provider_is_configured_and_tags_only_differing_types
 }
 
 #[test]
-fn the_selector_moves_without_wrapping_searches_and_closes_like_pi() {
+fn the_selector_moves_without_wrapping_searches_and_closes_on_escape() {
     let (actions, mut messages) = mpsc::channel(8);
     let mut app = attached();
     with_providers(&mut app, vec![claude_env(), codex_chatgpt()]);
@@ -358,7 +358,7 @@ fn the_selector_moves_without_wrapping_searches_and_closes_like_pi() {
 }
 
 #[test]
-fn an_empty_or_long_list_says_so_as_pi_does() {
+fn an_empty_or_long_list_says_so() {
     let (actions, _messages) = mpsc::channel(8);
     let mut app = attached();
     with_providers(&mut app, Vec::new());
@@ -579,7 +579,7 @@ fn closing_the_panel_returns_to_the_selector_and_reopening_reuses_the_last_check
     app.apply_login(&actions);
     assert!(matches!(messages.try_recv(), Ok(Action::ReadChatModels(_))));
 
-    // Escape goes back to the selector, as Pi's dialog does, from the top.
+    // Escape goes back to the selector, from the top.
     press(&mut app, KeyCode::Esc, &actions);
     let rows = dialog(&app);
     assert_eq!(rows[2], " Select provider to configure:");
@@ -606,7 +606,7 @@ fn a_provider_argument_opens_its_panel_or_starts_the_search() {
     app.command("/login  Codex ", &actions);
     assert_eq!(check_action(&mut messages).1, ExternalProviderId::Codex);
     assert_eq!(dialog(&app)[1], " Codex setup");
-    // Pi opens it without a way back: Escape closes the dialog.
+    // Opened by name, it has no way back: Escape closes the dialog.
     press(&mut app, KeyCode::Esc, &actions);
     assert!(app.login.dialog.is_none());
     assert_eq!(app.status, "");
@@ -697,6 +697,8 @@ fn checks_belong_to_their_chat() {
         branch: next.branch.clone().unwrap(),
         nodes: Vec::new(),
         run: None,
+        summaries: Vec::new(),
+        names: Default::default(),
     });
     assert!(app.login.dialog.is_none());
     assert!(app.login.checks.is_empty());
@@ -805,7 +807,7 @@ fn unusable_rows_say_what_is_wrong() {
 }
 
 #[test]
-fn sentences_and_variable_names_follow_pis_rules() {
+fn first_sentences_problems_and_variable_names_are_recognized() {
     assert_eq!(
         first_sentence("Codex is signed in with ChatGPT. ChatGPT logins belong to Codex."),
         "Codex is signed in with ChatGPT"

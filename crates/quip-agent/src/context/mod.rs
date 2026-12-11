@@ -1,24 +1,29 @@
 //! Pure, deterministic context projection. Projection never changes journal nodes.
 //!
 //! Native callers provide a branch path or a previously selected checkpoint/tail.
-//! The Pi importer preserves its original representation until a separate import
+//! The legacy session importer preserves its original representation until a separate import
 //! transaction can assign native IDs and materialize inline attachments as blobs.
-//! Pi compatibility source attribution is retained in `PI-NOTICE.md`.
+//! Source attribution for its compatibility rules is retained in `UPSTREAM-NOTICE.md` beside this module.
 
 pub mod counters;
 mod estimate;
 mod groups;
+pub mod legacy;
+mod mail;
 mod native;
 pub mod notices;
-pub mod pi;
 pub(crate) mod stored;
 mod system;
 
 pub use estimate::{ContextEstimator, ExternalChatState, ExternalEstimator, LocalEstimator};
 pub use groups::MessageGroup;
-pub use native::{NativeProjection, NodeContribution, ProjectionBuilder, project_native};
+pub use mail::whole_mail;
+pub(crate) use native::is_quip_custom_kind;
+pub use native::{
+    NativeProjection, NodeContribution, ProjectionBuilder, UnreadMail, project_native,
+};
 pub use notices::ImportNotice;
-pub use system::SystemState;
+pub use system::{CUSTOM_PROMPT_SECTION, SYSTEM_OVERRIDE_SECTION, SystemState};
 
 use quip_types::{Message, Role, UserShellResult};
 use serde::{Deserialize, Serialize};
@@ -28,7 +33,7 @@ use std::fmt::Display;
 pub enum ProjectionError {
     #[error("invalid branch path: {0}")]
     InvalidPath(String),
-    #[error("invalid Pi import at line {line}: {message}")]
+    #[error("invalid session import at line {line}: {message}")]
     InvalidImport { line: usize, message: String },
     #[error("context input exceeds {0}")]
     LimitExceeded(&'static str),
@@ -72,10 +77,17 @@ const BRANCH_PREFIX: &str =
 const BRANCH_SUFFIX: &str = "</summary>";
 
 pub(crate) fn compaction_message(summary: &str) -> Message {
-    Message::text(
-        Role::User,
-        format!("{COMPACTION_PREFIX}{summary}{COMPACTION_SUFFIX}"),
-    )
+    checkpoint_message(summary, "")
+}
+
+/// A checkpoint's summary, then the notes Quip restates after it.
+pub(crate) fn checkpoint_message(summary: &str, notes: &str) -> Message {
+    let mut text = format!("{COMPACTION_PREFIX}{summary}{COMPACTION_SUFFIX}");
+    if !notes.trim().is_empty() {
+        text.push_str("\n\n");
+        text.push_str(notes.trim());
+    }
+    Message::text(Role::User, text)
 }
 
 pub(crate) fn user_shell_message(result: &UserShellResult) -> Option<Message> {

@@ -245,6 +245,8 @@ impl Worker {
                         target,
                         id: SessionId::new(),
                         branch_id: BranchId::new(),
+                        cwd: None,
+                        environment: None,
                     },
                     draft,
                 )
@@ -288,17 +290,6 @@ impl Worker {
             ));
         };
         Ok(*node)
-    }
-
-    pub(super) async fn copy_text(&self, text: Option<String>, copied: &str, empty: &str) {
-        let notice = match text {
-            Some(text) => match crate::terminal::copy_to_clipboard(&text).await {
-                Ok(()) => copied.to_owned(),
-                Err(error) => format!("Clipboard write failed: {error}"),
-            },
-            None => empty.to_owned(),
-        };
-        self.emit(Update::Clipboard(notice)).await;
     }
 
     pub(super) async fn last_assistant_text(

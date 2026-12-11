@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    migration::{ChatImportSelection, InventoryLimits, QwenPiSource},
+    migration::{AGENT_DIR, ChatImportSelection, InventoryLimits, LegacySource},
     service::update::tests::Fixture,
 };
 use quip_store::Store;
@@ -8,18 +8,18 @@ use serde_json::json;
 use std::fs;
 
 struct LegacyChats {
-    source: QwenPiSource,
+    source: LegacySource,
     live: SessionId,
 }
 
 impl LegacyChats {
     fn new(fixture: &Fixture) -> Self {
         let home = &fixture.manager.spec.home;
-        let source = QwenPiSource {
+        let source = LegacySource {
             runtime: home.join("legacy runtime"),
             config: home.join("legacy config"),
         };
-        fs::create_dir_all(source.runtime.join("pi/sessions")).unwrap();
+        fs::create_dir_all(source.runtime.join(AGENT_DIR).join("sessions")).unwrap();
         fs::create_dir_all(&source.config).unwrap();
         let live = SessionId::new();
         let mut store = Store::open(fixture.manager.spec.paths.database()).unwrap();
@@ -40,7 +40,11 @@ impl LegacyChats {
     }
 
     fn file(&self, name: &str) -> PathBuf {
-        self.source.runtime.join("pi/sessions").join(name)
+        self.source
+            .runtime
+            .join(AGENT_DIR)
+            .join("sessions")
+            .join(name)
     }
 
     fn write(&self, name: &str, identity: &str, message: Option<&str>) -> Vec<u8> {
@@ -105,8 +109,8 @@ fn offline_pending(fixture: &Fixture, batch: ReviewedChatBatch) -> PendingChatIm
 async fn lost_cursor_after_chat_commit_replays_the_receipt_and_imports_the_empty_chat() {
     let fixture = Fixture::new(false).await;
     let legacy = LegacyChats::new(&fixture);
-    legacy.write("first.jsonl", "first-pi", Some("Original response"));
-    let empty = legacy.write("empty.jsonl", "empty-pi", None);
+    legacy.write("first.jsonl", "first-legacy", Some("Original response"));
+    let empty = legacy.write("empty.jsonl", "empty-legacy", None);
     let batch = legacy.review(&[("first.jsonl", None), ("empty.jsonl", None)]);
     let mut writer = batch.open(&fixture.manager.spec.paths).unwrap();
     let after = writer.apply(&batch, 0).unwrap();
@@ -115,7 +119,7 @@ async fn lost_cursor_after_chat_commit_replays_the_receipt_and_imports_the_empty
     ownership::begin_chat_import(&fixture.daemon.layout, &pending, 2).unwrap();
     let changed = legacy.write(
         "first.jsonl",
-        "first-pi",
+        "first-legacy",
         Some("User changed the source after the commit"),
     );
     let status = fixture.manager.status().await.unwrap();
@@ -173,9 +177,9 @@ async fn lost_cursor_after_chat_commit_replays_the_receipt_and_imports_the_empty
 async fn stale_revision_reports_partial_success_and_restarts_only_the_verified_generation() {
     let fixture = Fixture::new(true).await;
     let legacy = LegacyChats::new(&fixture);
-    let source_first = legacy.write("first.jsonl", "shared-pi", Some("First revision"));
-    let source_next = legacy.write("next.jsonl", "shared-pi", Some("Second revision"));
-    let source_unused = legacy.write("unused.jsonl", "unused-pi", None);
+    let source_first = legacy.write("first.jsonl", "shared-legacy", Some("First revision"));
+    let source_next = legacy.write("next.jsonl", "shared-legacy", Some("Second revision"));
+    let source_unused = legacy.write("unused.jsonl", "unused-legacy", None);
     fixture.add_candidate();
     let activated = fixture.manager.update().await.unwrap();
     let previous = fixture.manifest().previous;

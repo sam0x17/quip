@@ -6,10 +6,11 @@
 use crate::{
     compaction::{SummaryFailure, SummaryFinish, SummaryProvider, SummaryRequest, SummaryResponse},
     context::NativeProjection,
+    untrusted::{self, DataSource, Marking, MessageOrigin, Provenance},
 };
 use quip_models::{
-    AssistantPart, AssistantResponse, CompletionRequest, ErrorKind, FinishReason, ImageSource,
-    ModelError, ModelProvider, RequestMessage, ToolCall, UserContent,
+    AssistantPart, AssistantResponse, CompletionRequest, ErrorKind, FinishReason, ImageFrame,
+    ImageSource, ModelError, ModelProvider, RequestMessage, ToolCall, UserContent,
     catalog::ReasoningLevel,
     vision::{self, ImageDimensions},
 };
@@ -35,6 +36,29 @@ pub enum BridgeError {
     Io(#[from] std::io::Error),
 }
 
+/// The text a blocked image is sent as, the upstream `blockImages` placeholder.
+pub const BLOCKED_IMAGE_TEXT: &str = "Image reading is disabled.";
+
+/// The line Quip puts before a failed tool's outcome.
+pub const TOOL_ERROR_LABEL: &str = "Tool reported an error:";
+
+/// The bytes of a tool result's first text block that are Quip's error
+/// label, with the label's own newlines: the whole block, as
+/// [`tool_message`] and the journal write it, or the label line an import
+/// puts before the imported text.
+fn error_label_len(text: &str) -> Option<usize> {
+    if text.trim_end_matches('\n') == TOOL_ERROR_LABEL {
+        Some(text.len())
+    } else if text
+        .strip_prefix(TOOL_ERROR_LABEL)
+        .is_some_and(|rest| rest.starts_with('\n'))
+    {
+        Some(TOOL_ERROR_LABEL.len() + 1)
+    } else {
+        None
+    }
+}
+
 /// Request construction has a separate memory bound from the model's token
 /// window. The provider applies its own encoded-wire limits afterward.
 #[derive(Clone, Debug)]
@@ -44,11 +68,21 @@ pub struct RequestOptions {
     /// Generic endpoints can explicitly exclude reasoning history while the
     /// complete historical message remains in storage.
     pub replay_thinking: bool,
+    /// Send each image in user input and tool results as
+    /// [`BLOCKED_IMAGE_TEXT`], merging consecutive copies, as upstream does with
+    /// `images.blockImages`. Images are not read, and the stored messages
+    /// keep them.
+    pub block_images: bool,
     pub max_messages: usize,
     pub max_text_bytes: usize,
     pub max_image_bytes: usize,
     pub max_total_image_bytes: usize,
     pub max_images: usize,
+    /// Wraps data in delimiters (`[security] untrusted_content = "mark"`).
+    /// `None` sends data as stored.
+    pub marking: Option<Marking>,
+    /// Chat-template control tokens neutralised in every request string.
+    pub control_tokens: Option<&'static [&'static str]>,
 }
 
 impl Default for RequestOptions {
@@ -57,11 +91,14 @@ impl Default for RequestOptions {
             reasoning: Some(ReasoningLevel::High),
             max_output_tokens: Some(32_768),
             replay_thinking: true,
+            block_images: false,
             max_messages: 100_000,
             max_text_bytes: 32 * 1024 * 1024,
             max_image_bytes: 16 * 1024 * 1024,
             max_total_image_bytes: 32 * 1024 * 1024,
             max_images: 16,
+            marking: None,
+            control_tokens: None,
         }
     }
 }
@@ -71,10 +108,23 @@ pub fn prepare_request(
     blobs: &BlobStore,
     options: &RequestOptions,
 ) -> Result<CompletionRequest, BridgeError> {
+    prepare_request_from(projection, 0, blobs, options)
+}
+
+/// [`prepare_request`] with only the projection's messages from index
+/// `first` on, as a compaction that keeps them would leave the request
+/// before its summary is added.
+pub fn prepare_request_from(
+    projection: &NativeProjection,
+    first: usize,
+    blobs: &BlobStore,
+    options: &RequestOptions,
+) -> Result<CompletionRequest, BridgeError> {
     if !projection.issues.is_empty() {
         return Err(BridgeError::UnresolvedContext(projection.issues.len()));
     }
-    if projection.messages.len() >= options.max_messages {
+    let conversation = projection.messages.get(first..).unwrap_or_default();
+    if conversation.len() >= options.max_messages {
         return Err(BridgeError::Limit("message count"));
     }
     let mut budget = Budget {
@@ -83,32 +133,70 @@ pub fn prepare_request(
         image_bytes: options.max_total_image_bytes,
     };
     // Charge each existing string before allocating the combined prompt.
-    budget.text(projection.system.content.len())?;
-    for (_, text) in &projection.system.sections {
+    budget.text(projection.system.base_text().len())?;
+    for text in projection.system.prompt_sections() {
         budget.text(text.len().saturating_add(2))?;
     }
     let prompt = projection.system.render_prompt();
-    budget.text(
-        projection
-            .messages
-            .len()
-            .saturating_add(1)
-            .saturating_mul(128),
-    )?;
-    let mut messages = Vec::with_capacity(projection.messages.len() + 1);
+    budget.text(conversation.len().saturating_add(1).saturating_mul(128))?;
+    let mut messages = Vec::with_capacity(conversation.len() + 1);
     if !prompt.is_empty() {
         messages.push(RequestMessage::system(prompt));
     }
-    for message in &projection.messages {
+    let nodes: Vec<String> = if options.marking.is_some() {
+        projection
+            .message_source_ids()
+            .map(|id| id.to_string())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let mut calls_by_id: std::collections::HashMap<&str, (&str, &serde_json::Value)> =
+        std::collections::HashMap::new();
+    let mut latest_user_request = String::new();
+    for (offset, message) in conversation.iter().enumerate() {
+        // Provenance, delimiter IDs and mail bodies are indexed over the
+        // whole projection.
+        let index = first + offset;
+        let provenance = provenance_of(projection, index, message.role);
         let mut text = String::new();
+        // Resource references Quip writes stay outside a wrapper.
+        let mut references = String::new();
+        // Where an agent permissions note Quip appended starts in `text`,
+        // and whether a newline joins it to the text before it. It stays
+        // outside a wrapper too.
+        let mut note_at = None;
+        // How much of `text` is Quip's error label, which stays out of
+        // datamarking, and whether that is its whole first block.
+        let mut error_label = None;
+        let mut has_skill = false;
         let mut tool_text_seen = false;
         let mut thinking_seen = false;
         // An assistant message keeps each block in order, with its seal.
         let mut parts = Vec::new();
         let mut images = Vec::new();
         let mut user_content = Vec::new();
-        for block in &message.content {
+        let mut blocked = if options.block_images {
+            BlockedImages::of(message)
+        } else {
+            None
+        };
+        for (position, block) in message.content.iter().enumerate() {
             budget.text(64)?;
+            match blocked.as_mut().map(|blocked| blocked.next(block)) {
+                Some(Blocked::Merged) => continue,
+                Some(Blocked::Placeholder) => {
+                    budget.text(BLOCKED_IMAGE_TEXT.len())?;
+                    if message.role == Role::User {
+                        user_content.push(UserContent::Text(BLOCKED_IMAGE_TEXT.to_owned()));
+                    } else {
+                        join_boundary(&mut text, &mut tool_text_seen, &mut budget)?;
+                        text.push_str(BLOCKED_IMAGE_TEXT);
+                    }
+                    continue;
+                }
+                Some(Blocked::Kept) | None => {}
+            }
             match block {
                 ContentBlock::Text { text: value, item } => {
                     budget.text(value.len())?;
@@ -123,7 +211,17 @@ pub fn prepare_request(
                         }
                         Role::Tool | Role::System => {
                             if message.role == Role::Tool {
+                                let joined = tool_text_seen;
                                 join_boundary(&mut text, &mut tool_text_seen, &mut budget)?;
+                                if provenance.permissions_note
+                                    && position + 1 == message.content.len()
+                                {
+                                    note_at = Some((text.len(), joined));
+                                }
+                                if position == 0 {
+                                    error_label = error_label_len(value)
+                                        .map(|length| (length, length == value.len()));
+                                }
                             }
                             text.push_str(value);
                         }
@@ -215,6 +313,7 @@ pub fn prepare_request(
                         blobs,
                         &mut budget,
                     )?;
+                    has_skill = true;
                     join_boundary(&mut text, &mut tool_text_seen, &mut budget)?;
                     text.push_str(&format!(
                         "Loaded skill: {name}\nSource: {source_path}\nRevision: {}\n\n",
@@ -237,6 +336,7 @@ pub fn prepare_request(
                     charge_json(arguments, &mut budget)?;
                     budget.text(call_id.len().saturating_add(name.len()))?;
                     charge_item(item.as_deref(), &mut budget)?;
+                    calls_by_id.insert(call_id.as_str(), (name.as_str(), arguments));
                     parts.push(AssistantPart::ToolCall {
                         call: ToolCall {
                             id: call_id.clone(),
@@ -265,6 +365,12 @@ pub fn prepare_request(
                     match message.role {
                         Role::User => user_content.push(UserContent::Text(reference)),
                         Role::Assistant => parts.push(AssistantPart::text(reference)),
+                        Role::Tool if options.marking.is_some() => {
+                            if !references.is_empty() {
+                                references.push_str("\n\n");
+                            }
+                            references.push_str(&reference);
+                        }
                         Role::Tool | Role::System => {
                             if message.role == Role::Tool {
                                 join_boundary(&mut text, &mut tool_text_seen, &mut budget)?;
@@ -281,9 +387,27 @@ pub fn prepare_request(
                     "system messages must be projected into system state",
                 ));
             }
-            Role::User => RequestMessage::User {
-                content: user_content,
-            },
+            Role::User => {
+                if provenance.origin == MessageOrigin::User {
+                    latest_user_request = user_content
+                        .iter()
+                        .filter_map(|part| match part {
+                            UserContent::Text(text) => Some(text.as_str()),
+                            UserContent::Image(_) => None,
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                }
+                if let Some(marking) = &options.marking
+                    && provenance.origin.is_data()
+                {
+                    let node = content_node(&nodes, index, provenance);
+                    wrap_user_content(&mut user_content, marking, &node, provenance, &mut budget)?;
+                }
+                RequestMessage::User {
+                    content: user_content,
+                }
+            }
             Role::Assistant => RequestMessage::Assistant { parts },
             Role::Tool => {
                 let call_id = message
@@ -294,10 +418,92 @@ pub fn prepare_request(
                         "tool result needs its original call ID",
                     ))?;
                 budget.text(call_id.len())?;
+                let mut image_frame = None;
+                if let Some(marking) = &options.marking {
+                    let call = calls_by_id.get(call_id.as_str()).copied();
+                    let tool = call.map_or("", |(name, _)| name);
+                    let wrapped = provenance.origin.is_data()
+                        && !has_skill
+                        && !untrusted::is_quip_authored(tool);
+                    if wrapped {
+                        // The note leaves the data with the newline that
+                        // joined it, and both return after the footer.
+                        let permissions_note = note_at.map(|(at, joined)| {
+                            let note = text.split_off(at);
+                            if joined {
+                                text.pop();
+                            }
+                            (note, joined)
+                        });
+                        let source = match call {
+                            Some((name, arguments)) => untrusted::tool_source(name, arguments),
+                            None => DataSource::new("tool:unknown", None),
+                        };
+                        let node = content_node(&nodes, index, provenance);
+                        let id = marking.key.id(&node, 0);
+                        let note = marking
+                            .wrapper_notes
+                            .then(|| untrusted::note(&text))
+                            .flatten();
+                        if text.is_empty() && !images.is_empty() {
+                            text.push_str("(image)");
+                        }
+                        // Quip's error label, with the newline that joins
+                        // the next block to it, is never datamarked.
+                        let lead = error_label.map_or(0, |(length, whole_block)| {
+                            let joined = whole_block
+                                && text
+                                    .get(length..)
+                                    .is_some_and(|rest| rest.starts_with('\n'));
+                            (length + usize::from(joined)).min(text.len())
+                        });
+                        let before = text.len();
+                        text = untrusted::wrap_after(
+                            &id,
+                            &source,
+                            note.as_deref(),
+                            marking.datamark,
+                            &text[..lead],
+                            &text[lead..],
+                        );
+                        // The header, footer and any datamarks, as built.
+                        budget.text(text.len().saturating_sub(before))?;
+                        if let Some((permissions_note, joined)) = permissions_note {
+                            if !joined {
+                                budget.text(1)?;
+                            }
+                            text.push('\n');
+                            text.push_str(&permissions_note);
+                        }
+                        if !images.is_empty() {
+                            let image_id = marking.key.id(&node, 1);
+                            let frame = ImageFrame {
+                                header: untrusted::header(&image_id, &source, None, false),
+                                footer: untrusted::footer(&image_id),
+                            };
+                            budget.text(frame.header.len() + frame.footer.len())?;
+                            image_frame = Some(frame);
+                        }
+                    } else if provenance.origin == MessageOrigin::Mail
+                        && let Some(bodies) = projection.mail_bodies.get(&index)
+                    {
+                        let node = content_node(&nodes, index, provenance);
+                        let before = text.len();
+                        text = wrap_mail_bodies(&text, bodies, marking, &node);
+                        budget.text(text.len().saturating_sub(before))?;
+                    }
+                    if !references.is_empty() {
+                        if !text.is_empty() {
+                            text.push_str("\n\n");
+                        }
+                        text.push_str(&references);
+                    }
+                }
                 RequestMessage::Tool {
                     call_id: call_id.clone(),
                     content: text,
                     images,
+                    image_frame,
                 }
             }
         });
@@ -312,13 +518,203 @@ pub fn prepare_request(
         )?;
         charge_json(&definition.parameters, &mut budget)?;
     }
-    Ok(CompletionRequest {
+    if let Some(marking) = &options.marking
+        && marking.reminder
+        && !latest_user_request.is_empty()
+    {
+        let reminder = untrusted::reminder(&latest_user_request);
+        budget.text(reminder.len())?;
+        match messages.last_mut() {
+            Some(RequestMessage::Tool { content, .. }) => {
+                content.push_str("\n\n");
+                content.push_str(&reminder);
+            }
+            Some(RequestMessage::User { content }) => content.push(UserContent::Text(reminder)),
+            _ => {}
+        }
+    }
+    let mut request = CompletionRequest {
         messages,
         tools: projection.system.tools.clone(),
         reasoning: options.reasoning,
         sampling: None,
         max_output_tokens: options.max_output_tokens,
+        ignore_eos: false,
+    };
+    if let Some(tokens) = options.control_tokens {
+        neutralize_request(&mut request, tokens);
+    }
+    Ok(request)
+}
+
+/// The message's provenance, or one derived from its role when the
+/// projection was built without provenance.
+fn provenance_of(projection: &NativeProjection, index: usize, role: Role) -> Provenance {
+    if projection.provenance.len() == projection.messages.len()
+        && let Some(provenance) = projection.provenance.get(index)
+    {
+        return *provenance;
+    }
+    Provenance::new(match role {
+        Role::Tool => MessageOrigin::ToolResult,
+        Role::Assistant => MessageOrigin::Assistant,
+        Role::User | Role::System => MessageOrigin::User,
     })
+}
+
+/// The node whose ID derives a message's delimiter IDs: the context edit that
+/// supplied its content, else the node that produced it.
+fn content_node(nodes: &[String], index: usize, provenance: Provenance) -> String {
+    match provenance.edited_by {
+        Some(editor) => editor.to_string(),
+        None => nodes
+            .get(index)
+            .cloned()
+            .unwrap_or_else(|| format!("message-{index}")),
+    }
+}
+
+fn wrap_user_content(
+    content: &mut [UserContent],
+    marking: &Marking,
+    node: &str,
+    provenance: Provenance,
+    budget: &mut Budget,
+) -> Result<(), BridgeError> {
+    let source = match provenance.origin {
+        MessageOrigin::UserShell => "user-shell",
+        MessageOrigin::Imported => "import",
+        _ => "custom",
+    };
+    for (part, item) in content.iter_mut().enumerate() {
+        let UserContent::Text(text) = item else {
+            continue;
+        };
+        let id = marking
+            .key
+            .id(node, u32::try_from(part).unwrap_or(u32::MAX));
+        // A user shell result keeps its command line outside the wrapper.
+        let (outside, data) = match provenance.origin {
+            MessageOrigin::UserShell => match text.split_once('\n') {
+                Some((line, rest)) => (Some(line.to_owned()), rest.to_owned()),
+                None => (None, text.clone()),
+            },
+            _ => (None, text.clone()),
+        };
+        let command = outside
+            .as_deref()
+            .and_then(|line| line.strip_prefix("Ran `"))
+            .and_then(|line| line.strip_suffix('`'))
+            .map(str::to_owned);
+        let note = marking
+            .wrapper_notes
+            .then(|| untrusted::note(&data))
+            .flatten();
+        let wrapped = untrusted::wrap(
+            &id,
+            &DataSource::new(source, command),
+            note.as_deref(),
+            marking.datamark,
+            &data,
+        );
+        let before = text.len();
+        *text = match outside {
+            Some(line) => format!("{line}\n{wrapped}"),
+            None => wrapped,
+        };
+        // The header and footer as built, not an estimate.
+        budget.text(text.len().saturating_sub(before))?;
+    }
+    Ok(())
+}
+
+/// Encloses each data body of a mail message in its own wrapper
+/// (`source="mail"`), leaving Quip's headers, the reply call and the
+/// authority line outside. Ranges that do not fit the text are skipped.
+fn wrap_mail_bodies(
+    text: &str,
+    bodies: &[std::ops::Range<usize>],
+    marking: &Marking,
+    node: &str,
+) -> String {
+    let mut out = text.to_owned();
+    for (part, range) in bodies.iter().enumerate().rev() {
+        if range.end > out.len()
+            || range.start >= range.end
+            || !out.is_char_boundary(range.start)
+            || !out.is_char_boundary(range.end)
+        {
+            continue;
+        }
+        let id = marking
+            .key
+            .id(node, u32::try_from(part + 1).unwrap_or(u32::MAX));
+        let body = out[range.clone()].trim_end_matches('\n').to_owned();
+        let trailing = &out[range.start + body.len()..range.end].to_owned();
+        let wrapped = untrusted::wrap(
+            &id,
+            &DataSource::new("mail", None),
+            None,
+            marking.datamark,
+            &body,
+        );
+        out.replace_range(range.clone(), &format!("{wrapped}{trailing}"));
+    }
+    out
+}
+
+/// Neutralises control-token spellings in every string of a request.
+pub fn neutralize_request(request: &mut CompletionRequest, tokens: &[&str]) {
+    use quip_models::control_tokens::{neutralize, neutralize_json};
+    let fix = |text: &mut String| {
+        if let std::borrow::Cow::Owned(changed) = neutralize(text, tokens) {
+            *text = changed;
+        }
+    };
+    for message in &mut request.messages {
+        match message {
+            RequestMessage::System { content } => fix(content),
+            RequestMessage::User { content } => {
+                for part in content {
+                    if let UserContent::Text(text) = part {
+                        fix(text);
+                    }
+                }
+            }
+            RequestMessage::Assistant { parts } => {
+                for part in parts {
+                    match part {
+                        AssistantPart::Text { text, .. } => fix(text),
+                        // A sealed part belongs to the hosted provider that
+                        // issued it and its seal covers its text; a local
+                        // model, the only one with control tokens, never
+                        // sees it.
+                        AssistantPart::Thinking { text, seal } if seal.is_none() => fix(text),
+                        AssistantPart::Thinking { .. } => {}
+                        AssistantPart::ToolCall { call, .. } => {
+                            fix(&mut call.name);
+                            neutralize_json(&mut call.arguments, tokens);
+                        }
+                    }
+                }
+            }
+            RequestMessage::Tool {
+                content,
+                image_frame,
+                ..
+            } => {
+                fix(content);
+                if let Some(frame) = image_frame {
+                    fix(&mut frame.header);
+                    fix(&mut frame.footer);
+                }
+            }
+        }
+    }
+    for tool in &mut request.tools {
+        fix(&mut tool.description);
+        neutralize_json(&mut tool.parameters, tokens);
+    }
 }
 
 /// Only complete provider output can become an executable assistant message.
@@ -452,7 +848,7 @@ pub fn tool_outcome(mut result: ToolResult) -> ToolOutcome {
 pub fn tool_message(call_id: String, outcome: &ToolOutcome) -> Message {
     let mut content = Vec::new();
     if outcome.is_error {
-        content.push(ContentBlock::text("Tool reported an error:"));
+        content.push(ContentBlock::text(TOOL_ERROR_LABEL));
     }
     content.extend(outcome.content.clone());
     Message {
@@ -468,14 +864,39 @@ pub struct StoredArtifacts(pub Arc<BlobStore>);
 
 /// Compaction uses the same provider as normal inference. Admission remains
 /// the runtime caller's responsibility; dropping preparation drops this stream.
-pub struct ProviderSummarizer<'a>(pub &'a ModelProvider);
+pub struct ProviderSummarizer<'a> {
+    pub provider: &'a ModelProvider,
+    /// Whether `[security]` marks data: the summarizer's input is then
+    /// wrapped by the caller and control tokens are neutralised here.
+    pub marks: bool,
+    /// Control-token spellings neutralised in every summary request string,
+    /// as in agent requests.
+    pub control_tokens: Option<&'static [&'static str]>,
+}
+
+impl<'a> ProviderSummarizer<'a> {
+    pub fn new(provider: &'a ModelProvider) -> Self {
+        Self {
+            provider,
+            marks: false,
+            control_tokens: None,
+        }
+    }
+
+    /// Neutralises the provider's control tokens when `marks` is set.
+    pub fn marking(mut self, marks: bool) -> Self {
+        self.marks = marks;
+        self.control_tokens = marks.then(|| self.provider.control_tokens()).flatten();
+        self
+    }
+}
 
 impl SummaryProvider for ProviderSummarizer<'_> {
     async fn summarize(
         &mut self,
         request: SummaryRequest<'_>,
     ) -> Result<SummaryResponse, SummaryFailure> {
-        summarize(self.0, request, &mut None).await
+        summarize(self.provider, request, &mut None, self.control_tokens).await
     }
 }
 
@@ -487,6 +908,7 @@ pub(crate) struct InTurnSummarizer<'a> {
     provider: &'a ModelProvider,
     /// The latest request's transient failure, if it had one.
     pub(crate) transient: Option<ModelError>,
+    control_tokens: Option<&'static [&'static str]>,
 }
 
 impl<'a> InTurnSummarizer<'a> {
@@ -494,7 +916,14 @@ impl<'a> InTurnSummarizer<'a> {
         Self {
             provider,
             transient: None,
+            control_tokens: None,
         }
+    }
+
+    /// Neutralises the provider's control tokens when `marks` is set.
+    pub(crate) fn marking(mut self, marks: bool) -> Self {
+        self.control_tokens = marks.then(|| self.provider.control_tokens()).flatten();
+        self
     }
 }
 
@@ -504,17 +933,20 @@ impl SummaryProvider for InTurnSummarizer<'_> {
         request: SummaryRequest<'_>,
     ) -> Result<SummaryResponse, SummaryFailure> {
         let mut failed = None;
-        let result = summarize(self.provider, request, &mut failed).await;
+        let result = summarize(self.provider, request, &mut failed, self.control_tokens).await;
         self.transient = failed.filter(ModelError::is_transient);
         result
     }
 }
 
-/// `failed` receives the model error behind a provider failure.
+/// `failed` receives the model error behind a provider failure. With
+/// `control_tokens`, their spellings are neutralised in every string of the
+/// request, so a file cannot forge a turn of the summarizer's prompt.
 async fn summarize(
     provider: &ModelProvider,
     request: SummaryRequest<'_>,
     failed: &mut Option<ModelError>,
+    control_tokens: Option<&'static [&'static str]>,
 ) -> Result<SummaryResponse, SummaryFailure> {
     if !request.tools.is_empty() {
         return Err(SummaryFailure::InvalidRequest(
@@ -535,13 +967,17 @@ async fn summarize(
     if let Some(focus) = request.focus {
         messages.push(RequestMessage::user(format!("Additional focus: {focus}")));
     }
-    let request = CompletionRequest {
+    let mut request = CompletionRequest {
         messages,
         tools: Vec::new(),
         reasoning: provider.summary_reasoning(),
         sampling: None,
         max_output_tokens: Some(max_output_tokens),
+        ignore_eos: false,
     };
+    if let Some(tokens) = control_tokens {
+        neutralize_request(&mut request, tokens);
+    }
     let mut fail = |error: ModelError| {
         *failed = Some(error.clone());
         summary_failure(error)
@@ -623,6 +1059,70 @@ struct Budget {
     text: usize,
     images: usize,
     image_bytes: usize,
+}
+
+/// How many times `message` carries [`BLOCKED_IMAGE_TEXT`] in a request that
+/// blocks images: once for each image that follows neither another image nor
+/// that text.
+pub fn blocked_image_placeholders(message: &Message) -> usize {
+    BlockedImages::of(message).map_or(0, |mut blocked| {
+        message
+            .content
+            .iter()
+            .filter(|block| blocked.next(block) == Blocked::Placeholder)
+            .count()
+    })
+}
+
+/// The upstream `blockImages` rewrite of one user or tool message, block by block
+/// (`sdk.js:161-190`): each image becomes [`BLOCKED_IMAGE_TEXT`], and that
+/// text right after the same text is dropped, so consecutive copies merge.
+/// Only messages that have images are rewritten.
+struct BlockedImages {
+    /// The previous block was, or became, the placeholder text.
+    after_placeholder: bool,
+}
+
+/// What [`BlockedImages`] makes of one block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Blocked {
+    /// Sent as it is.
+    Kept,
+    /// An image, sent as the placeholder text.
+    Placeholder,
+    /// The placeholder text, from an image or the message itself, right after
+    /// the same text. It is not sent.
+    Merged,
+}
+
+impl BlockedImages {
+    /// `None` when the rewrite leaves `message` as it is.
+    fn of(message: &Message) -> Option<Self> {
+        (matches!(message.role, Role::User | Role::Tool)
+            && message
+                .content
+                .iter()
+                .any(|block| matches!(block, ContentBlock::Image { .. })))
+        .then_some(Self {
+            after_placeholder: false,
+        })
+    }
+
+    fn next(&mut self, block: &ContentBlock) -> Blocked {
+        let (placeholder, image) = match block {
+            ContentBlock::Image { .. } => (true, true),
+            ContentBlock::Text { text, .. } => (text == BLOCKED_IMAGE_TEXT, false),
+            _ => (false, false),
+        };
+        let after_placeholder = std::mem::replace(&mut self.after_placeholder, placeholder);
+        if placeholder && after_placeholder {
+            Blocked::Merged
+        } else if image {
+            Blocked::Placeholder
+        } else {
+            Blocked::Kept
+        }
+    }
 }
 
 fn join_boundary(
@@ -821,6 +1321,7 @@ mod tests {
             },
             artifacts: Arc::new(StoredArtifacts(blobs.clone())),
             process_observer: Arc::new(NoProcess),
+            jobs: None,
         };
         let output = NativeTools::new()
             .execute(

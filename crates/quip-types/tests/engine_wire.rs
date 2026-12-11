@@ -39,3 +39,44 @@ fn engine_activity_reports_sleeping_models_and_reads_older_daemons() {
         }
     );
 }
+
+#[test]
+fn engine_status_carries_a_gpu_wait_and_reads_older_daemons() {
+    let message = "GPU has 21,300 MiB free; the 184,320-token context needs 23,968 MiB. \
+                   Process 48213 (python3) uses 2,600 MiB.";
+    let waiting = EngineStatus {
+        backend: EngineBackend::LlamaCpp,
+        inhibited: false,
+        process_id: Some(4242),
+        activity: None,
+        affected_runs: Vec::new(),
+        gpu_wait: Some(message.into()),
+        probe: None,
+    };
+    let value = serde_json::to_value(&waiting).unwrap();
+    assert_eq!(value["gpu_wait"], json!(message));
+    assert_eq!(
+        serde_json::from_value::<EngineStatus>(value).unwrap(),
+        waiting
+    );
+
+    // Nothing to wait for is left out, so older clients see the shape they
+    // know.
+    let idle = EngineStatus {
+        gpu_wait: None,
+        ..waiting
+    };
+    let value = serde_json::to_value(&idle).unwrap();
+    assert!(value.get("gpu_wait").is_none(), "{value}");
+
+    // A daemon from before this field reports no wait.
+    let older: EngineStatus = serde_json::from_value(json!({
+        "backend": "llama_cpp",
+        "inhibited": false,
+        "process_id": 4242,
+        "activity": null,
+        "affected_runs": []
+    }))
+    .unwrap();
+    assert_eq!(older, idle);
+}

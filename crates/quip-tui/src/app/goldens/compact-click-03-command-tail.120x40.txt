@@ -1,0 +1,40 @@
+
+ Edited src/calc.py (+6 -4)
+
+ Adding edge-case tests.
+
+ Created tests/test_edge.py (32 lines)
+
+ Re-running the suite.
+
+
+ $ sleep 3; python3 tests/run_tests.py && python3 tests/test_edge.py
+
+ ... (57 earlier lines, ctrl+o to expand)
+ 56 checks, 0 failed
+ ok test_mean_empty
+ ok test_mean_float
+ ok test_round_half_up
+ edge cases passed
+
+
+ Thinking...
+
+ Fixed both bugs in src/calc.py and added edge-case tests.
+
+ What was wrong
+
+ 1. mean truncated. It used floor division (//), so mean([1, 2]) returned 1 instead of 1.5.
+ 2. round_money rounded half down. int(x * 100) / 100 truncates, so 2.675 came back as 2.67.
+
+ What I changed
+
+ - mean now uses true division and raises ValueError on an empty sequence.
+ - round_money goes through Decimal(str(x)) with ROUND_HALF_UP, matching the README.
+ - New tests/test_edge.py covers the empty mean, a float mean, and three half-up cases.
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+/work/fixture/project (main)
+↑12k ↓384 0.2%/1.0M (auto)                                                                            local-qwen4 • high

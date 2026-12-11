@@ -3,6 +3,10 @@
 #[cfg(not(unix))]
 compile_error!("quip-runtime currently supports macOS and Linux");
 
+#[cfg(feature = "bench")]
+#[doc(hidden)]
+pub mod bench;
+pub mod binding;
 mod environment;
 #[cfg(any(feature = "client", test))]
 mod framing;
@@ -11,6 +15,7 @@ mod paths;
 
 #[cfg(feature = "server")]
 mod browser;
+mod build_identity;
 #[cfg(feature = "server")]
 pub mod capacity;
 #[cfg(feature = "client")]
@@ -18,7 +23,11 @@ pub mod chat_setup;
 #[cfg(feature = "client")]
 mod client;
 #[cfg(feature = "server")]
+mod context_page;
+#[cfg(feature = "server")]
 pub mod engine;
+#[cfg(feature = "server")]
+mod environment_purge;
 #[cfg(feature = "server")]
 mod ephemeral;
 #[cfg(feature = "server")]
@@ -45,12 +54,16 @@ mod mcp;
 pub mod migration;
 #[cfg(feature = "client")]
 pub mod model_select;
+#[cfg(feature = "client")]
+pub mod perf_trace;
 #[cfg(feature = "server")]
 mod preparation;
 #[cfg(feature = "client")]
 pub mod prompt;
 #[cfg(feature = "server")]
 mod resources;
+#[cfg(feature = "client")]
+pub mod rpc;
 #[cfg(feature = "server")]
 mod server;
 /// Claude as this process's environment and working directory resolve it,
@@ -77,23 +90,35 @@ pub mod service;
 pub mod settings;
 #[cfg(feature = "server")]
 mod state;
+#[cfg(all(test, feature = "server"))]
+mod test_support;
 #[cfg(feature = "server")]
 mod transfer;
 #[cfg(feature = "client")]
 mod transfer_client;
 #[cfg(feature = "server")]
+pub mod trust;
+#[cfg(feature = "client")]
+pub mod turn;
+#[cfg(feature = "server")]
 pub mod update_queue;
 
 #[cfg(feature = "server")]
 pub use browser::LightpandaConfig;
+pub use build_identity::{BuildIdentity, build_identity};
 #[cfg(feature = "client")]
-pub use client::{Client, proxy_rpc};
-pub use environment::{EnvironmentStore, SessionCreation};
+pub use client::{
+    Client, TOOL_PROCESS_TRUST_REFUSAL, TOOL_PROCESS_VARIABLE, proxy_rpc, reconciliation,
+    refused_unread,
+};
+pub use environment::{EnvironmentStore, NameDiff, SessionCreation};
 #[cfg(feature = "server")]
-pub use execution::ExecutionConfig;
-pub use lifecycle::read_shutdown_receipt;
+pub use environment_purge::{SnapshotSurvey, list_offline, purge_offline, survey_offline};
+#[cfg(feature = "server")]
+pub use execution::{ExecutionConfig, JobConfig};
 #[cfg(feature = "client")]
 pub use lifecycle::{abort_shutdown, commit_shutdown, lifecycle_status, prepare_shutdown};
+pub use lifecycle::{goals_paused_notice, read_shutdown_receipt};
 pub use paths::RuntimePaths;
 pub use quip_types::AgentSettings;
 #[cfg(feature = "server")]
@@ -101,13 +126,14 @@ pub use server::{ReadyCallback, ServeOptions, serve, serve_with_executor, serve_
 #[cfg(feature = "server")]
 pub use settings::{
     APPLIED_RECORD_VERSION, AppliedSettings, AppliedState, ApplyClass, AuthReference,
-    CredentialMode, ExecutionSettings, ExternalQwenSettings, LiveSettings, MAX_SETTINGS_BYTES,
-    MAX_SYSTEM_PROMPT_BYTES, ManagedOmlxSettings, SETTINGS_SCHEMA_VERSION, Settings,
-    SettingsBaseline, SettingsChange, SettingsError, SettingsResult, SettingsSnapshot,
-    SettingsStamp, SettingsStore, SkillPreferences, applied_state,
+    CapacitySettings, CredentialMode, ExecutionSettings, ExternalProtocol, ExternalQwenSettings,
+    LiveSettings, MAX_SETTINGS_BYTES, MAX_SYSTEM_PROMPT_BYTES, ManagedOmlxSettings,
+    SETTINGS_SCHEMA_VERSION, Settings, SettingsBaseline, SettingsChange, SettingsError,
+    SettingsResult, SettingsSnapshot, SettingsStamp, SettingsStore, SkillPreferences,
+    applied_state,
 };
 #[cfg(feature = "server")]
-pub use state::StateGuard;
+pub use state::{RebindChange, RebindOptions, RebindReport, StateGuard};
 #[cfg(feature = "server")]
 pub use transfer::render_session_file;
 #[cfg(feature = "client")]
@@ -128,10 +154,22 @@ pub enum RuntimeError {
     ForeignPeer,
     #[error("{0}")]
     State(String),
+    /// The state directory is bound to other paths; the message names the
+    /// offline rebind command.
+    #[error("{0}")]
+    BindingMismatch(Box<binding::BindingMismatch>),
     #[error(transparent)]
     Remote(#[from] quip_types::ProtocolError),
     #[error("daemon worker stopped")]
     WorkerStopped,
+    /// A persistent chat a client selected has no directory to run in: its
+    /// stored working directory is gone and no directory override that
+    /// exists stands in for it. Each client words this for its user.
+    #[error("stored session working directory does not exist: {cwd}")]
+    MissingStoredDirectory {
+        session_id: quip_types::SessionId,
+        cwd: String,
+    },
 }
 
 pub type Result<T> = std::result::Result<T, RuntimeError>;

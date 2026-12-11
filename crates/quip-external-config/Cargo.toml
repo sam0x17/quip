@@ -6,16 +6,31 @@ rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
-publish.workspace = true
 description = "Resolves what the user's Claude Code and Codex configuration selects; credentials only with the credentials feature"
+documentation = "https://docs.rs/quip-external-config"
+keywords = ["claude-code", "codex", "config", "llm", "quip"]
+categories = ["config", "development-tools", "artificial-intelligence"]
 readme = "README.md"
-include = ["src/**", "tests/**", "Cargo.toml", "README.md", "LICENSE"]
+include = [
+    "src/**",
+    "tests/**",
+    # Tests that read the repository's shared fixtures/ need the workspace;
+    # they run in CI, not from the package.
+    "!tests/claude.rs",
+    "!tests/codex_credentials.rs",
+    "!tests/credential_commands.rs",
+    "!tests/credentials.rs",
+    "!tests/spawn.rs",
+    "Cargo.toml",
+    "README.md",
+    "LICENSE",
+]
 
 [lints]
 workspace = true
 
 [dependencies]
-quip-types = { path = "../quip-types", version = "0.1.0-alpha.1" }
+quip-types = { path = "../quip-types", version = "0.1.0" }
 serde.workspace = true
 serde_json.workspace = true
 toml_edit.workspace = true
@@ -37,3 +52,6 @@ credentials = ["dep:zeroize", "dep:quip-secrets", "dep:base64", "dep:idna"]
 
 [dev-dependencies]
 tempfile.workspace = true
+
+[package.metadata.docs.rs]
+all-features = true

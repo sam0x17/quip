@@ -1,13 +1,15 @@
-use super::{Cancellation, DisplayMode, OutputCapture, ToolContext, check_cancelled, resolve_path};
+use super::{
+    Cancellation, DisplayMode, OutputCapture, ToolContext, check_cancelled, display, resolve_path,
+};
 use crate::{EditArgs, ReadArgs, ToolError, ToolResult, WriteArgs};
-use quip_types::ContentBlock;
+use quip_types::{ContentBlock, DiffCounter, ToolDisplay};
 use serde_json::json;
 use sha2::{Digest as _, Sha256};
 use std::{
     fs::{self, File, Metadata, OpenOptions},
     io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
     os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     time::{Duration, Instant},
 };
 
@@ -182,15 +184,18 @@ pub(crate) fn read(
         )));
     }
     let mut result = capture.finish(json!({"offset":offset,"lines_read":shown,"next_offset":offset.saturating_add(shown as u64),"source_bytes":length,"has_more":!exhausted && scanned < length}), false)?;
+    let mut lines = shown as u64;
     if result.structured_content["display_truncated"] == true {
-        result.structured_content["next_offset"] = json!(
-            offset.saturating_add(
-                result.structured_content["display_complete_lines"]
-                    .as_u64()
-                    .unwrap_or(0)
-            )
-        );
+        lines = result.structured_content["display_complete_lines"]
+            .as_u64()
+            .unwrap_or(0);
+        result.structured_content["next_offset"] = json!(offset.saturating_add(lines));
     }
+    // The lines the model received, which next_offset continues after.
+    result.structured_content["display"] = display(ToolDisplay {
+        lines: Some(lines),
+        ..ToolDisplay::default()
+    });
     Ok(result)
 }
 
@@ -237,15 +242,20 @@ pub(crate) fn write(
         ));
     }
     let path = mutation_path(resolve_path(ctx, &args.path)?)?;
-    let changed = match fs::symlink_metadata(&path) {
+    let existing = fs::symlink_metadata(&path);
+    let created = match &existing {
+        Ok(_) => Some(false),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(true),
+        Err(_) => None,
+    };
+    let changed = match existing {
         Ok(metadata) if metadata.is_file() && metadata.len() == args.content.len() as u64 => {
             read_bounded_file(&path, metadata.len(), &budget)
                 .ok()
                 .map(|before| before != args.content.as_bytes())
         }
         Ok(metadata) if metadata.is_file() => Some(true),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(true),
-        _ => None,
+        _ => created,
     };
     check_cancelled(cancel)?;
     atomic_replace(&path, args.content.as_bytes(), None, &budget)?;
@@ -257,6 +267,11 @@ pub(crate) fn write(
     result.structured_content = json!({
         "bytes_written": args.content.len(),
         "artifact_version": artifact_version(&path, args.content.as_bytes(), changed),
+        "display": display(ToolDisplay {
+            lines: Some(args.content.lines().count() as u64),
+            created,
+            ..ToolDisplay::default()
+        }),
     });
     Ok(result)
 }
@@ -369,16 +384,28 @@ pub(crate) fn edit(
         .diff_lines(&normalized, &new_normalized);
     let old_label = format!("a/{}", args.path.replace('\n', "\\n").replace('\r', "\\r"));
     let new_label = format!("b/{}", args.path.replace('\n', "\\n").replace('\r', "\\r"));
+    let mut patch = PatchWriter {
+        capture: &mut capture,
+        budget: &budget,
+        counter: DiffCounter::default(),
+    };
     diff.unified_diff()
         .context_radius(4)
         .header(&old_label, &new_label)
-        .to_writer(PatchWriter {
-            capture: &mut capture,
-            budget: &budget,
-        })?;
+        .to_writer(&mut patch)?;
+    // Counted over the whole patch, which a long one displays only in part.
+    let stat = patch.counter.stat();
     budget.check()?;
     let first_changed_line = changes[0]["line"].clone();
-    let mut result = capture.finish(json!({"changes":changes,"bytes_written":revised.len(),"first_changed_line":first_changed_line}), false)?;
+    let facts = display(ToolDisplay {
+        added: Some(stat.added),
+        removed: Some(stat.removed),
+        hunks: Some(stat.hunks),
+        file_lines: Some(new_normalized.lines().count() as u64),
+        final_newline: Some(new_normalized.ends_with('\n')),
+        ..ToolDisplay::default()
+    });
+    let mut result = capture.finish(json!({"changes":changes,"bytes_written":revised.len(),"first_changed_line":first_changed_line,"display":facts}), false)?;
     let patch = match &result.content[0] {
         ContentBlock::Text { text, .. } => text.clone(),
         _ => unreachable!("capture always begins with text"),
@@ -415,6 +442,7 @@ fn artifact_version(path: &Path, bytes: &[u8], changed: Option<bool>) -> serde_j
 struct PatchWriter<'a, 'b> {
     capture: &'a mut OutputCapture,
     budget: &'a FileBudget<'b>,
+    counter: DiffCounter,
 }
 
 impl Write for PatchWriter<'_, '_> {
@@ -425,6 +453,7 @@ impl Write for PatchWriter<'_, '_> {
                 "edit patch exceeds the output artifact limit",
             ));
         }
+        self.counter.push(bytes);
         Ok(bytes.len())
     }
     fn flush(&mut self) -> std::io::Result<()> {
@@ -473,6 +502,40 @@ fn append_preserving_breaks(output: &mut String, addition: &str) {
         output.push('\n');
     }
     output.push_str(addition);
+}
+
+/// The file a `write` or `edit` of `path` changes, with every symlink
+/// followed (see [`real_path`]). An error is one the tool reports for the
+/// same path.
+pub fn write_target(context: &ToolContext, path: &str) -> Result<PathBuf, ToolError> {
+    Ok(real_path(&resolve_path(context, path)?))
+}
+
+/// The absolute `path` with every symlink followed, whether or not it
+/// exists: each leading part that exists is canonicalized, and a part that
+/// does not is kept as a write creates it, with a `..` after it returning to
+/// its parent. A part that does not resolve, such as a dangling symlink, is
+/// one a write through it fails on too.
+pub fn real_path(path: &Path) -> PathBuf {
+    if let Ok(real) = fs::canonicalize(path) {
+        return real;
+    }
+    let mut real = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                real.pop();
+            }
+            part => {
+                real.push(part);
+                if let Ok(resolved) = fs::canonicalize(&real) {
+                    real = resolved;
+                }
+            }
+        }
+    }
+    real
 }
 
 fn mutation_path(path: PathBuf) -> Result<PathBuf, ToolError> {

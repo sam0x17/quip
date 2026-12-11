@@ -1,10 +1,12 @@
-//! A self-contained, script-free HTML page for reading a chat. Like Pi's
+//! A self-contained, script-free HTML page for reading a chat. Like the upstream
 //! export, it has a tree of every entry beside the transcript. The active
 //! branch comes first and every other branch follows it, so nothing in the
 //! chat is left out. Every recorded string is escaped, Markdown passes through
 //! a strict emitter that never copies raw HTML, the page forbids scripts and
 //! remote loads through its content security policy, and images are embedded
 //! as data URIs only after their bytes identify a supported image format.
+
+mod skill;
 
 use super::*;
 use crate::session_tree;
@@ -18,9 +20,9 @@ const MAX_HTML_TEXT_BLOB_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_HEADER_MODELS: usize = 16;
 /// Deeper tree levels share the last indentation column.
 const MAX_TREE_INDENT: usize = 32;
-/// Characters of entry text shown in the tree, as in Pi.
+/// Characters of entry text shown in the tree.
 const TREE_PREVIEW_CHARS: usize = 100;
-/// System prompts longer than this start collapsed, as in Pi.
+/// System prompts longer than this start collapsed.
 const SYSTEM_PREVIEW_LINES: usize = 10;
 const NONE: u32 = u32::MAX;
 const ON_PATH: u8 = 1;
@@ -190,7 +192,7 @@ impl<W: Write> Page<W> {
         self.raw(close)
     }
 
-    /// Render Markdown as Pi's export does, with line breaks kept. Raw HTML
+    /// Render Markdown as the upstream export does, with line breaks kept. Raw HTML
     /// appears as text, links keep only safe schemes, and images show their
     /// description because the page loads nothing remote.
     fn markdown(&mut self, source: &str) -> Result<()> {
@@ -314,7 +316,7 @@ impl<W: Write> Page<W> {
     }
 }
 
-/// Pi's link rule: control characters are removed and only web, mail, phone
+/// The link rule: control characters are removed and only web, mail, phone
 /// and FTP schemes, or relative references, become links.
 fn safe_url(value: &str) -> Option<String> {
     let href: String = value
@@ -347,7 +349,7 @@ fn safe_url(value: &str) -> Option<String> {
 }
 
 /// Format milliseconds since the Unix epoch as a UTC date and time.
-fn utc(timestamp: TimestampMs) -> String {
+pub(crate) fn utc(timestamp: TimestampMs) -> String {
     let seconds = timestamp / 1000;
     let days = (seconds / 86_400) as i64;
     let time = seconds % 86_400;
@@ -390,7 +392,7 @@ fn tool_failed(message: &Message) -> bool {
         if text.trim_end_matches('\n') == ERROR_PREFIX)
 }
 
-/// Pi's tree truncation: whitespace runs of tabs and newlines become spaces.
+/// Tree truncation: whitespace runs of tabs and newlines become spaces.
 fn tree_text(text: &str) -> String {
     let normalized = text.replace(['\n', '\t', '\r'], " ");
     let normalized = normalized.trim();
@@ -413,7 +415,7 @@ fn system_text(content: &[ContentBlock]) -> String {
         .join("\n")
 }
 
-/// Pi's short description of a later system entry, such as
+/// The short description of a later system entry, such as
 /// "instructions, project_context, -rules, tools +bash".
 fn describe_system_update(patch: &SystemPatch) -> String {
     let mut parts = Vec::new();
@@ -594,7 +596,7 @@ impl Tree {
     }
 }
 
-/// One row of Pi's tree, with the indentation rules of its tree selector.
+/// One row of the tree, with the indentation rules of the tree selector.
 struct Row {
     index: u32,
     indent: usize,
@@ -667,7 +669,7 @@ impl<W: Write> Renderer<'_, W> {
     }
 
     /// The tree beside the transcript: every entry, with CSS-only filters
-    /// matching Pi's and links to each entry's place in the page.
+    /// matching the upstream export's and links to each entry's place in the page.
     fn sidebar(&mut self) -> Result<()> {
         self.page.raw(
             "<aside id=\"sidebar\"><div class=\"sidebar-header\"><div class=\"sidebar-filters\">\
@@ -761,6 +763,10 @@ impl<W: Write> Renderer<'_, W> {
             }) => session_tree::tool_preview(self.c, &node, call)?,
             _ => None,
         };
+        let skill = match &node.payload {
+            NodePayload::Message(message) => self.tree_skill(message)?,
+            _ => None,
+        };
         let entry = session_tree::preview(node, on_path, tool);
         let (class, role) = match entry.kind {
             TreeEntryKind::User => ("k-user", Some(("tree-role-user", "user:"))),
@@ -782,7 +788,7 @@ impl<W: Write> Renderer<'_, W> {
             TreeEntryKind::Metadata => ("k-meta", None),
             TreeEntryKind::Usage => ("k-silent", None),
         };
-        // A system entry starts or updates the prompt, as in Pi's tree.
+        // A system entry starts or updates the prompt, as in the tree selector.
         let (class, text) = match system {
             Some(_) if tree.leading_system(index) => ("k-system", "[system prompt]".to_owned()),
             Some(changes) if changes.is_empty() => ("k-system", "[system update]".to_owned()),
@@ -815,6 +821,18 @@ impl<W: Write> Renderer<'_, W> {
         if let Some(label) = label {
             self.page
                 .element("<span class=\"tree-label\">[", label, "]</span> ")?;
+        }
+        // The tree names a skill block's skill and its arguments.
+        if let Some(skill) = skill.filter(|_| class == "k-user") {
+            self.page
+                .raw("<span class=\"tree-role-skill\">skill:</span> ")?;
+            self.page.text(&skill.name)?;
+            if let Some(args) = &skill.args {
+                self.page
+                    .raw(" \u{b7} <span class=\"tree-role-user\">user:</span> ")?;
+                self.page.text(&tree_text(args))?;
+            }
+            return self.page.raw("</span></a>\n");
         }
         let muted = matches!(
             entry.kind,
@@ -905,6 +923,9 @@ impl<W: Write> Renderer<'_, W> {
         match &node.payload {
             NodePayload::Message(message) => match message.role {
                 Role::User => {
+                    if self.skill_invocation(&anchor, node.created_at, message, &result)? {
+                        return Ok(());
+                    }
                     self.page.raw(&open("user-message"))?;
                     self.timestamp(node.created_at)?;
                     self.content(&message.content, &result)?;
@@ -986,16 +1007,35 @@ impl<W: Write> Renderer<'_, W> {
                 self.page.raw("</div>\n")
             }
             NodePayload::InterruptedAssistant {
-                content, reason, ..
+                content,
+                reason,
+                partial_response,
+                failure,
+                ..
             } => {
                 self.page.raw(&open("assistant-message"))?;
                 self.timestamp(node.created_at)?;
                 self.content(content, &result)?;
-                self.page.element(
-                    "<div class=\"error-text\">Interrupted (not executed): ",
-                    reason,
-                    "</div></div>\n",
-                )
+                match failure {
+                    // A failed assistant message (`stopReason: "error"`).
+                    Some(failure) => {
+                        self.started_calls(partial_response)?;
+                        self.page.element(
+                            "<div class=\"error-text\">Error: ",
+                            if failure.message.is_empty() {
+                                "Unknown error"
+                            } else {
+                                &failure.message
+                            },
+                            "</div></div>\n",
+                        )
+                    }
+                    None => self.page.element(
+                        "<div class=\"error-text\">Interrupted (not executed): ",
+                        reason,
+                        "</div></div>\n",
+                    ),
+                }
             }
             NodePayload::SystemPatch(patch) => {
                 if patch == &SystemPatch::default() {
@@ -1050,7 +1090,7 @@ impl<W: Write> Renderer<'_, W> {
                 self.content(content, &result)?;
                 self.page.raw("</div>\n")
             }
-            NodePayload::AgentMail { items } => {
+            NodePayload::AgentMail { items, .. } => {
                 self.page.raw(&format!(
                     "<details class=\"custom-message\" id=\"{anchor}\"><summary class=\"custom-label\">Agent activity</summary>"
                 ))?;
@@ -1097,14 +1137,14 @@ impl<W: Write> Renderer<'_, W> {
                 self.page.raw(&open("model-change"))?;
                 self.page.element(
                     "An imported ",
-                    source_format,
+                    quip_types::source_format_name(source_format),
                     " entry is kept in the source but not shown.</div>\n",
                 )
             }
         }
     }
 
-    /// Pi's system prompt block. Long prompts start collapsed.
+    /// The system prompt block. Long prompts start collapsed.
     fn system_prompt(&mut self, title: &str, text: &str) -> Result<()> {
         if text.is_empty() {
             return Ok(());
@@ -1132,17 +1172,23 @@ impl<W: Write> Renderer<'_, W> {
     }
 
     /// A leading system entry shows the full prompt and its tools; a later
-    /// one shows what it changes, as in Pi.
+    /// one shows what it changes.
     fn system_patch(&mut self, index: u32, patch: &SystemPatch) -> Result<()> {
         if self.tree.leading_system(index) {
-            let text = patch
-                .text
+            // A chat's SYSTEM.md replaces the recorded base text, as in its requests.
+            let base = patch
+                .sections
                 .iter()
-                .map(String::as_str)
+                .find(|(name, _)| name == SYSTEM_OVERRIDE_SECTION)
+                .and_then(|(_, value)| value.as_deref())
+                .or(patch.text.as_deref());
+            let text = base
+                .into_iter()
                 .chain(
                     patch
                         .sections
                         .iter()
+                        .filter(|(name, _)| name != SYSTEM_OVERRIDE_SECTION)
                         .filter_map(|(_, value)| value.as_deref()),
                 )
                 .filter(|part| !part.is_empty())
@@ -1185,7 +1231,7 @@ impl<W: Write> Renderer<'_, W> {
         Ok(())
     }
 
-    /// Pi's tool list: name, description, and parameters to expand.
+    /// The tool list: name, description, and parameters to expand.
     fn tools(&mut self, title: &str, tools: &[ToolDefinition]) -> Result<()> {
         if tools.is_empty() {
             return Ok(());
@@ -1328,6 +1374,25 @@ impl<W: Write> Renderer<'_, W> {
                     self.page.raw("</div></div></details>")?;
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// The tool calls a failed attempt had started, saved in its
+    /// `partial_response`, as the upstream template draws calls without a result.
+    /// Their partial arguments stay in blobs; the box names the tool only.
+    fn started_calls(&mut self, partial_response: &serde_json::Value) -> Result<()> {
+        let calls = partial_response
+            .get("tool_calls")
+            .and_then(serde_json::Value::as_array);
+        for call in calls.into_iter().flatten() {
+            self.page.element(
+                "<div class=\"tool-execution pending\"><div class=\"tool-header\"><span class=\"tool-name\">",
+                call.get("name")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default(),
+                "</span></div></div>",
+            )?;
         }
         Ok(())
     }
@@ -1780,7 +1845,7 @@ fn write_html(
 
 const HEAD: &str = "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"UTF-8\">\n<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'\">\n<meta name=\"referrer\" content=\"no-referrer\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">\n";
 
-/// Layout and colors follow Pi's export template and its dark and light themes.
+/// Layout and colors follow the upstream export template and its dark and light themes.
 const CSS: &str = r#"
 :root {
   --text: #dee0e1; --accent: #a798d7; --muted: #9da5a9; --dim: #7e888e;
@@ -1855,6 +1920,7 @@ body {
 .tree-content { color: var(--text); }
 .tree-label { color: var(--warning); }
 .tree-role-user { color: var(--accent); }
+.tree-role-skill { color: var(--customMessageLabel); }
 .tree-role-assistant { color: var(--success); }
 .tree-muted { color: var(--muted); }
 .tree-compaction { color: var(--borderAccent); }
@@ -1930,6 +1996,7 @@ details[open] > summary::before { content: '\25be  '; }
 .custom-message-hidden { opacity: 0.7; }
 .compaction-label, .skill-invocation-label, .custom-label { color: var(--customMessageLabel); font-weight: bold; }
 .compaction-content, .skill-invocation-content { margin-top: var(--line-height); }
+.skill-invocation + .user-message { margin-top: var(--line-height); }
 .branch-summary-header { font-weight: bold; color: var(--borderAccent); }
 .system-entry { display: flex; flex-direction: column; gap: var(--line-height); }
 .system-prompt, .tools-list { background: var(--container-bg); border-radius: 4px; padding: var(--line-height); }
@@ -2058,7 +2125,7 @@ mod tests {
     }
 
     #[test]
-    fn safe_urls_follow_pi_scheme_rules() {
+    fn safe_urls_follow_the_scheme_rules() {
         assert_eq!(
             safe_url(" https://a.example "),
             Some("https://a.example".into())
@@ -2079,7 +2146,7 @@ mod tests {
     }
 
     #[test]
-    fn tree_prefixes_follow_pi_connectors() {
+    fn tree_prefixes_follow_the_tree_connectors() {
         let gutters = Rc::new(vec![(0, true)]);
         let row = |indent, last, gutters: &Rc<Vec<(usize, bool)>>| Row {
             index: 0,

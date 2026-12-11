@@ -1,0 +1,178 @@
+//! The context policy page: `[context]`'s automatic compaction and the
+//! budgets it keeps, beside the values the daemon uses with the saved ones,
+//! and `[images] block_images`, which keeps images out of the context.
+//! Automatic compaction and Block images save at once; the budgets save
+//! with the draft.
+
+use super::{Field, ListPage, Modal, Mode, Setting, checkbox};
+use crate::app::models::grouped;
+use quip_types::{
+    ContextBudget, ContextClamp, ContextPolicyView, ContextPreferences, MAX_CONTEXT_OVERRIDE_TOKENS,
+};
+
+/// Automatic compaction, Block images, the two budgets and the way back.
+pub(super) const ROWS: usize = 5;
+
+const BUDGET_ERROR: &str = "Enter a whole number from 1 to 16,777,216, or leave empty for auto.";
+
+#[derive(Clone, Copy)]
+pub(super) enum Budget {
+    Reserve,
+    KeepRecent,
+}
+
+impl Budget {
+    pub(super) fn title(self) -> &'static str {
+        match self {
+            Self::Reserve => "Tokens kept free for the reply and compaction (empty restores auto)",
+            Self::KeepRecent => "Recent tokens kept verbatim when compacting (empty restores auto)",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Reserve => "Reserve tokens",
+            Self::KeepRecent => "Recent tail tokens",
+        }
+    }
+
+    pub(super) fn get(self, context: &ContextPreferences) -> Option<u64> {
+        match self {
+            Self::Reserve => context.reserve_tokens,
+            Self::KeepRecent => context.keep_recent_tokens,
+        }
+    }
+
+    /// Reads a whole number of tokens, or nothing for automatic sizing.
+    pub(super) fn set(
+        self,
+        context: &mut ContextPreferences,
+        input: &str,
+    ) -> Result<(), &'static str> {
+        let input = input.trim();
+        let tokens = if input.is_empty() {
+            None
+        } else {
+            let tokens = input
+                .parse::<u64>()
+                .ok()
+                .filter(|tokens| {
+                    input.bytes().all(|byte| byte.is_ascii_digit())
+                        && (1..=MAX_CONTEXT_OVERRIDE_TOKENS).contains(tokens)
+                })
+                .ok_or(BUDGET_ERROR)?;
+            Some(tokens)
+        };
+        match self {
+            Self::Reserve => context.reserve_tokens = tokens,
+            Self::KeepRecent => context.keep_recent_tokens = tokens,
+        }
+        Ok(())
+    }
+
+    fn view(self, policy: &ContextPolicyView) -> ContextBudget {
+        match self {
+            Self::Reserve => policy.reserve,
+            Self::KeepRecent => policy.keep_recent,
+        }
+    }
+
+    /// The row: the configured value, or `auto`, and the tokens the daemon
+    /// uses when they are known for that value.
+    fn row(self, context: &ContextPreferences, policy: Option<&ContextPolicyView>) -> String {
+        let view = policy.map(|policy| self.view(policy));
+        let value = match (self.get(context), view) {
+            (None, Some(view)) if view.configured.is_none() => {
+                format!("auto ({})", grouped(view.tokens))
+            }
+            (None, _) => "auto".into(),
+            // The daemon's numbers describe the saved value, so they show
+            // only while the draft keeps it.
+            (Some(tokens), Some(view)) if view.configured == Some(tokens) => {
+                let used = grouped(view.tokens);
+                match view.clamp {
+                    None => grouped(tokens),
+                    Some(ContextClamp::Backend) => {
+                        format!("{} (clamped to {used} for this backend)", grouped(tokens))
+                    }
+                    Some(ContextClamp::SystemPrompt) => format!(
+                        "{} (clamped to {used} to fit the system prompt)",
+                        grouped(tokens)
+                    ),
+                    Some(ContextClamp::Unknown) => {
+                        format!("{} (clamped to {used})", grouped(tokens))
+                    }
+                }
+            }
+            (Some(tokens), _) => grouped(tokens),
+        };
+        format!("{}: {value}", self.label())
+    }
+}
+
+/// The main page's row.
+pub(super) fn row(context: &ContextPreferences) -> String {
+    if context.auto_compaction {
+        "Context policy: automatic compaction"
+    } else {
+        "Context policy: compaction off"
+    }
+    .into()
+}
+
+/// What every request carries before history, when the daemon reports it.
+pub(super) fn fixed_line(policy: &ContextPolicyView) -> Option<String> {
+    let tokens = policy.fixed_tokens?;
+    let source = if policy.fixed_counted {
+        "counted"
+    } else {
+        "estimated"
+    };
+    Some(format!(
+        "System prompt and tools: {} tokens ({source})",
+        grouped(tokens)
+    ))
+}
+
+impl Modal {
+    pub(super) fn context_page(&self) -> ListPage {
+        let profile = self.live.profile.as_ref();
+        let policy = profile.and_then(|profile| profile.context_policy.as_ref());
+        let mut context = Vec::new();
+        if let Some(profile) = profile {
+            let limit = format!("Effective limit {} tokens", grouped(profile.context_tokens));
+            context.push(match policy {
+                Some(policy) if policy.automatic => format!(
+                    "{limit} · compaction starts at {}",
+                    grouped(policy.trigger_tokens)
+                ),
+                Some(_) => format!("{limit} · automatic compaction off"),
+                None => limit,
+            });
+        }
+        context.extend(policy.and_then(fixed_line));
+        let draft = &self.draft.context;
+        let flag = |setting: Setting| checkbox(setting.label(), self.shown.flag(setting));
+        ListPage {
+            title: "Context policy".into(),
+            context,
+            options: vec![
+                flag(Setting::AutoCompact),
+                flag(Setting::BlockImages),
+                Budget::Reserve.row(draft, policy),
+                Budget::KeepRecent.row(draft, policy),
+                "Back to settings".into(),
+            ],
+            note: self.preference_note(),
+        }
+    }
+
+    /// Enter on a row other than the checkboxes, which toggle.
+    pub(super) fn select_context_option(&mut self) {
+        match self.selected {
+            2 => self.edit(Field::Budget(Budget::Reserve)),
+            3 => self.edit(Field::Budget(Budget::KeepRecent)),
+            _ => self.show(Mode::Main),
+        }
+    }
+}

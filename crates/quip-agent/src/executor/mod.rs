@@ -3,11 +3,16 @@
 
 mod browser;
 mod coordinated;
+mod fixed;
+mod hold;
 mod journal;
 mod mail;
 mod model;
+mod notice;
 mod output;
 mod preview;
+mod quip_paths;
+mod refusal;
 mod retry;
 mod skills;
 mod tools;
@@ -17,33 +22,50 @@ pub use browser::{
     ExternalTools as BrowserTools,
 };
 pub use coordinated::{
-    AgentFollowUpArgs, AgentListArgs, AgentTargetArgs, CoordinatedCall, CoordinatedFuture,
-    CoordinatedResult, CoordinatedTools, coordinated_tool_definitions,
+    AgentFollowUpArgs, AgentInterruptArgs, AgentListArgs, AgentMailReadArgs, AgentTargetArgs,
+    CoordinatedCall, CoordinatedFuture, CoordinatedResult, CoordinatedTools, MAIL_READ_LIMIT,
+    NOT_RUN, coordinated_tool_definitions,
 };
+use fixed::{FixedCount, FixedPrompt};
+pub use fixed::{SystemCount, measure_system_costs};
+pub use hold::{Ceiling, settings_unreadable};
 pub use journal::load_context;
 use model::{Compacted, has_partial, is_capacity};
-pub use model::{ImageSizes, context_costs};
+pub use model::{ImageSizes, blocked_image_costs, context_costs};
+use notice::Notice;
+pub use notice::PERMISSIONS_NOTE;
+pub(crate) use notice::appends_note;
 use preview::Progress;
 pub use preview::{
     MAX_PREVIEW_TOOLS, PREVIEW_ARGUMENT_BYTES, PREVIEW_TEXT_BYTES, PREVIEW_THINKING_BYTES,
     TurnObserver,
 };
+pub use quip_paths::{QUIP_PATHS_REFUSAL, QuipPaths};
+pub use refusal::{Cause, permission_refusal, permission_refusal_with};
 use retry::{Decision, ModelFailure, RequestRetry, decide};
 pub use retry::{RETRY_CANCELLED_REASON, RetryClock, RetryPolicy};
-use tools::pending_calls;
+pub use tools::{answer_permits, tool_effect};
+use tools::{latest_tool_group, pending_calls};
 
 use crate::{
     bridge::{self, InTurnSummarizer, RequestOptions, StoredArtifacts},
     compaction::{
         self, CompactionError, CompactionPolicy, CompactionReason, ContextCosts, EstimateMethod,
+        FixedContextCosts, SystemTokenCache,
     },
-    context::{ContextEstimator, LocalEstimator, NativeProjection, ProjectionBuilder},
+    context::{
+        CUSTOM_PROMPT_SECTION, ContextEstimator, LocalEstimator, NativeProjection,
+        ProjectionBuilder, SYSTEM_OVERRIDE_SECTION,
+    },
+    perf,
 };
 use quip_models::{
     AssistantResponse, CompletionRequest, ErrorKind, ModelError, ModelProvider, PartialResponse,
     vision::{ImageDimensions, ImageTokenProfile},
 };
-use quip_store::{BlobStore, CommandDisposition, CommandExecution, StoreError};
+use quip_store::{
+    BlobStore, CommandDisposition, CommandExecution, InputAdvance, InputBoundary, StoreError,
+};
 use quip_tools::{
     ToolError, ToolResult,
     native::{Cancellation, NativeTools, ObserverFuture, ProcessObserver, ToolContext},
@@ -58,6 +80,14 @@ use std::{
 };
 use tokio::sync::Semaphore;
 
+/// The reason a run blocks when its context needs compaction and automatic
+/// compaction is off, as upstream stops with `compaction.enabled = false`.
+pub const AUTO_COMPACTION_OFF_REASON: &str = "Context exceeds the model's capacity and auto-compaction is off. Run /compact, or turn on Automatic compaction under Context policy in /settings.";
+
+/// Why a run stopped at its boundary: its generation ended or never began,
+/// and the tools it started finished.
+const BOUNDARY_PAUSE: &str = "paused at its boundary";
+
 pub type JournalFuture<'a, T> = Pin<Box<dyn Future<Output = quip_store::Result<T>> + Send + 'a>>;
 
 /// Implemented by the daemon's journal worker; no SQLite guard crosses an await.
@@ -65,8 +95,8 @@ pub trait Journal: Send + Sync {
     fn advance_input(
         &self,
         lease: RunLease,
-        final_response: bool,
-    ) -> JournalFuture<'_, quip_store::InputAdvance>;
+        boundary: InputBoundary,
+    ) -> JournalFuture<'_, InputAdvance>;
     fn execute_with_disposition(
         &self,
         request: CommandRequest,
@@ -94,6 +124,21 @@ pub trait Journal: Send + Sync {
     ) -> JournalFuture<'_, (MailboxCursor, Vec<AgentInboxItem>)> {
         Box::pin(async { Ok((MailboxCursor::default(), Vec::new())) })
     }
+    /// The envelope of a mail batch the session is about to read.
+    /// `None` stages the batch in format 1.
+    fn mail_envelope(
+        &self,
+        _id: SessionId,
+        _items: Vec<AgentInboxItem>,
+    ) -> JournalFuture<'_, Option<MailEnvelope>> {
+        Box::pin(async { Ok(None) })
+    }
+    /// What a compaction checkpoint restates after the model's summary: the
+    /// questions the session owes and awaits, its children and its held
+    /// mail. `None` adds nothing.
+    fn controller_notes(&self, _id: SessionId) -> JournalFuture<'_, Option<String>> {
+        Box::pin(async { Ok(None) })
+    }
 }
 
 /// Lets the engine track work from the moment an executor enters its inference
@@ -105,6 +150,14 @@ pub trait InferenceGate: Send + Sync {
     fn check_dispatch(&self) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>> {
         Box::pin(async { Ok(()) })
     }
+
+    /// A request of `prompt_tokens`, counted or estimated, met a capacity
+    /// error: the backend's memory guard refused it or it overflowed the
+    /// context. The engine keeps count so a ceiling too high for current
+    /// memory use can be lowered. Each model request reports its first
+    /// error only, across its retries, so the smaller retry after a capacity
+    /// compaction never counts as a second error. It must not block.
+    fn capacity_error(&self, _prompt_tokens: u64, _error: &ModelError) {}
 }
 
 /// Managed routes are selected again when execution returns from a tool group.
@@ -122,6 +175,15 @@ pub struct InferenceRoute {
     /// Per-chat context ceiling, bounded by the backend generation profile.
     /// `None` uses the executor's configured maximum.
     pub context_tokens: Option<u64>,
+    /// The backend generation's context ceiling, which bounds
+    /// `context_tokens` and the larger ceiling a chat is told to choose
+    /// when its own cannot hold the fixed prompt. `None` uses the
+    /// executor's configured maximum. A route with its own `policy` ignores
+    /// it: capacity applies to the managed local engine only.
+    pub context_limit: Option<u64>,
+    /// The chat model this route serves, which keys counted system prompt
+    /// costs. `None` uses the provider's model name.
+    pub model: Option<String>,
     /// The whole compaction policy of a route whose model is not the
     /// executor's, such as an external model's
     /// [`CompactionPolicy::for_external`] at the chat's ceiling. It replaces
@@ -167,6 +229,30 @@ pub trait InferenceRouter: Send + Sync {
     fn route(&self, session: SessionId, run: Option<RunId>, private: bool) -> InferenceFuture<'_>;
 }
 
+/// How one execution runs, beyond its lease and cancellation.
+#[derive(Clone, Default)]
+pub struct RunOptions<'a> {
+    pub goal_prompt: Option<&'a str>,
+    /// Cancelled to pause the run at its next boundary: the model generation
+    /// stops, started tools finish, and the run pauses before anything else.
+    /// Make it a child of the run's cancellation.
+    pub generation_stop: Option<Cancellation>,
+    /// Set for a one-turn answer run.
+    pub answer: Option<AnswerMode>,
+}
+
+/// A one-turn answer run: the agent reads and answers its mail with a
+/// narrow set of tools, without continuing its task.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AnswerMode {
+    pub tools: AnswerTools,
+    /// The text that opens the run's first mail.
+    pub framing: String,
+    /// Model requests the run made before this execution, as its record
+    /// counts them; a restart counts the request it may have cut short.
+    pub requests: u8,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TurnOutcome {
     Completed,
@@ -210,6 +296,20 @@ pub struct Executor {
     /// Reconciled as a named section at the start of each accepted execution.
     /// An empty value removes the prior section without changing the base text.
     pub custom_system_prompt: String,
+    /// The user's global `SYSTEM.md`, which replaces the chat's base text
+    /// through the [`SYSTEM_OVERRIDE_SECTION`] section. Reconciled with the
+    /// custom prompt; `None` removes the section and restores the base text.
+    pub system_override: Option<String>,
+    /// Whether the chat is a delegated agent, whose `untrusted_data`
+    /// section ends with [`CHILD_SENTENCE`](crate::untrusted::CHILD_SENTENCE),
+    /// so the sentence comes and goes with the section as `[security]`
+    /// changes before each model request.
+    pub delegated: bool,
+    /// The project instruction files, which follow `custom_system_prompt` in
+    /// its section. Their secured form, with each body's
+    /// `</project_instructions>` escaped, is sent while `[security]` marks
+    /// data, chosen before each model request.
+    pub project_instructions: crate::untrusted::SecuredText,
     pub observer: Option<Arc<dyn TurnObserver>>,
     pub skill_catalog: Option<Arc<quip_tools::skills::SkillCatalog>>,
     pub browser: Option<Arc<dyn BrowserTools>>,
@@ -218,14 +318,39 @@ pub struct Executor {
     pub extensions: Option<Arc<dyn ExternalTools>>,
     /// Durable upper bound assigned to this chat.
     pub permissions: Option<AgentPermissions>,
-    /// Current global ceiling, sampled again immediately before tool dispatch.
-    pub permission_ceiling: Option<Arc<dyn Fn() -> AgentPermissions + Send + Sync>>,
+    /// The chat works in a read-only research workspace, which bounds it
+    /// within `RESEARCH` and is named as the cause of what that refuses.
+    pub research_workspace: bool,
+    /// Current global ceiling, sampled again before each model request and
+    /// immediately before each tool dispatch. While it is held, the turn
+    /// waits without an inference slot until it is ready again.
+    pub permission_ceiling: Option<Arc<dyn Fn() -> Ceiling + Send + Sync>>,
+    /// Quip's settings and state directories and the programs it starts
+    /// for tools, which `write` and `edit` refuse to change while the
+    /// effective permissions are narrower than full access, except the
+    /// sub-agents' worktrees in the state. `None` refuses nothing.
+    pub quip_paths: Option<QuipPaths>,
     pub coordinated: Option<Arc<dyn CoordinatedTools>>,
+    /// Whether to block images, sampled before each model request, so a
+    /// changed setting applies to the next one, even within a turn. `true`
+    /// sends each image as [`bridge::BLOCKED_IMAGE_TEXT`]. `None` uses
+    /// `request_options.block_images`.
+    pub image_policy: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     /// Sampled at each model failure, so a changed setting applies to the next
     /// one. `None` uses [`RetryPolicy::DISABLED`].
     pub retry_policy: Option<Arc<dyn Fn() -> RetryPolicy + Send + Sync>>,
     /// Waits out retry backoffs. `None` sleeps on Tokio's monotonic clock.
     pub retry_clock: Option<Arc<dyn RetryClock>>,
+    /// `[security]`, sampled before each model request and each tool
+    /// dispatch, so a change applies at the next check. `None` turns every
+    /// defense off (the 0.1.0 request bytes).
+    pub security: Option<Arc<dyn Fn() -> SecurityPreferences + Send + Sync>>,
+    /// The secret behind delimiter IDs. `None` uses a key made for this
+    /// process, so IDs change after a restart.
+    pub marker_key: Option<crate::untrusted::MarkerKey>,
+    /// a daemon shares between its runs so each prompt is counted once per
+    /// model and request settings. See [`measure_system_costs`].
+    pub system_tokens: SystemTokenCache,
     /// Removes the chat's credential values from tool results before they
     /// are journaled (EP §10.3). `None` removes nothing.
     pub secrets: Option<Arc<crate::redact::SecretRedactor>>,
@@ -235,6 +360,14 @@ pub struct LoadedContext {
     pub branch: Branch,
     pub projection: NativeProjection,
     initialized: bool,
+}
+
+enum FinalBoundary {
+    /// Queued input was appended, and the run answers it.
+    Steered,
+    /// Unread mail continues the run in its next request.
+    Mail,
+    Finished(TurnOutcome),
 }
 
 enum Generation {
@@ -280,10 +413,26 @@ impl Executor {
         cancellation: Cancellation,
         goal_prompt: Option<&str>,
     ) -> Result<TurnOutcome, ExecutorError> {
+        self.execute_with(
+            lease,
+            cancellation,
+            RunOptions {
+                goal_prompt,
+                ..RunOptions::default()
+            },
+        )
+        .await
+    }
+
+    pub async fn execute_with(
+        &self,
+        lease: RunLease,
+        cancellation: Cancellation,
+        options: RunOptions<'_>,
+    ) -> Result<TurnOutcome, ExecutorError> {
         let mut progress = Progress::new(lease, self.observer.clone());
-        let result = self
-            .execute_inner(lease, cancellation, goal_prompt, &mut progress)
-            .await;
+        let execution = || self.execute_inner(lease, cancellation, options, &mut progress);
+        let result = perf::run(perf::Kind::Run, execution).await;
         progress.finish(&result);
         result
     }
@@ -292,9 +441,18 @@ impl Executor {
         &self,
         lease: RunLease,
         cancellation: Cancellation,
-        goal_prompt: Option<&str>,
+        options: RunOptions<'_>,
         progress: &mut Progress,
     ) -> Result<TurnOutcome, ExecutorError> {
+        let goal_prompt = options.goal_prompt;
+        let answer = options.answer.as_ref();
+        let answer_tools = answer.map(|mode| mode.tools);
+        // A boundary pause stops model work; the run's cancellation stops
+        // tools too.
+        let stop = options
+            .generation_stop
+            .clone()
+            .unwrap_or_else(|| cancellation.clone());
         let run = self.journal.get_run(lease.run_id).await?;
         if run.lease() != lease || run.state != RunState::Running {
             return Err(ExecutorError::Invariant(
@@ -305,8 +463,12 @@ impl Executor {
             return self.pause(lease, "user requested pause").await;
         }
         let session = self.journal.get_session(run.session_id).await?;
+        // An answer run whose worktree is gone works from another directory
+        // with no file tools.
+        let mail_only = answer_tools == Some(AnswerTools::MailOnly);
         if session.active_branch != run.branch_id
-            || self.tool_context.cwd != std::path::Path::new(&session.cwd)
+            || (!mail_only
+                && self.tool_context.cwd != std::path::Path::new(session.effective_cwd()))
         {
             return self
                 .block(
@@ -320,20 +482,59 @@ impl Executor {
         }
         let mut image_sizes = ImageSizes::default();
         let mut initialized_permissions = None;
+        let mut initialized_security = None;
+        // The control-token spellings the request that wrote the pending
+        // calls neutralised, which their arguments get back before dispatch:
+        // none on a route whose provider neutralises nothing, such as Claude
+        // or Codex. Calls an earlier execution's request wrote, as after a
+        // restart, take the executor's own provider's, since their route is
+        // not known until this execution routes a request.
+        let mut neutralised = if self.current_security().marks() {
+            self.provider.control_tokens()
+        } else {
+            None
+        };
         let mut skills_refreshed = false;
-        let mut mail_staged = false;
         let mut steering_checked = false;
+        let mut notice = Notice::default();
+        // Set when unread mail continued the run at a final boundary, until
+        // the response to that mail is appended.
+        let mut continuing = false;
+        // Set once that mail is staged. A retried request carries the staged
+        // mail from the journal, so it needs no new mail to continue.
+        let mut continuation_staged = false;
+        // An answer run first gives its calls that will not run a result,
+        // stages its framing with its first mail, and bounds its requests.
+        let mut unrun_settled = answer.is_none();
+        let mut framed = false;
+        let mut requests: u8 = answer.map_or(0, |mode| mode.requests);
         let mut retry = RequestRetry::default();
         loop {
             if cancellation.is_cancelled() {
                 return self.pause(lease, "turn cancelled").await;
+            }
+            if stop.is_cancelled() {
+                return self.pause(lease, BOUNDARY_PAUSE).await;
             }
             let mut loaded = match self.load_context(run.branch_id).await {
                 Ok(context) => context,
                 Err(ExecutorError::Invariant(reason)) => return self.block(lease, reason).await,
                 Err(error) => return Err(error),
             };
-            let permissions = self.current_permissions();
+            self.begin_notice(&mut notice, &loaded).await?;
+            let permissions = match self.current_permissions() {
+                Ok(permissions) => permissions,
+                // Nothing is patched while the settings cannot be read.
+                Err(keys) => match self
+                    .hold(lease, keys, (&cancellation, Some(&stop), None), progress)
+                    .await?
+                {
+                    Some(outcome) => return Ok(outcome),
+                    None => continue,
+                },
+            };
+            progress.settings_unread(self.settings_unread().as_deref());
+            let security = self.current_security();
             if !skills_refreshed {
                 skills_refreshed = true;
                 match self
@@ -341,12 +542,17 @@ impl Executor {
                         lease,
                         &mut loaded.branch,
                         &loaded.projection,
+                        permissions,
                         &cancellation,
                     )
                     .await
                 {
-                    Ok(true) => continue,
-                    Ok(false) => {}
+                    Ok(skills::Refresh::Edited) => continue,
+                    Ok(skills::Refresh::Unchanged) => {}
+                    Ok(skills::Refresh::Retry) => {
+                        skills_refreshed = false;
+                        continue;
+                    }
                     Err(ExecutorError::Invariant(reason)) => {
                         return self.block(lease, reason).await;
                     }
@@ -358,7 +564,9 @@ impl Executor {
                         .await;
                 }
             }
-            if initialized_permissions != Some(permissions) {
+            if initialized_permissions != Some(permissions)
+                || initialized_security != Some(security)
+            {
                 let mut patch = if loaded.initialized {
                     SystemPatch::default()
                 } else {
@@ -368,7 +576,17 @@ impl Executor {
                         ..SystemPatch::default()
                     }
                 };
-                self.custom_prompt_patch(&loaded.projection, &mut patch);
+                self.system_override_patch(&loaded.projection, &mut patch);
+                self.custom_prompt_patch(&loaded.projection, &mut patch, &security);
+                untrusted_section_patch(&loaded.projection, &mut patch, &security, self.delegated);
+                if serialized_size(&patch, quip_store::MAX_RECORD_BYTES / 2).is_none() {
+                    return self
+                        .block(
+                            lease,
+                            "the system prompt exceeds the journal record limit; shorten SYSTEM.md, APPEND_SYSTEM.md, the project instructions or the custom prompt",
+                        )
+                        .await;
+                }
                 let previous_goal = loaded
                     .projection
                     .system
@@ -376,7 +594,8 @@ impl Executor {
                     .iter()
                     .find(|(name, _)| name == "active_goal")
                     .map(|(_, value)| value.as_str());
-                if previous_goal != goal_prompt {
+                // An answer run leaves the goal section as its work left it.
+                if answer.is_none() && previous_goal != goal_prompt {
                     patch
                         .sections
                         .push(("active_goal".into(), goal_prompt.map(str::to_owned)));
@@ -388,6 +607,7 @@ impl Executor {
                 }
                 self.tool_scope_patch(&loaded.projection, &mut patch, permissions);
                 initialized_permissions = Some(permissions);
+                initialized_security = Some(security);
                 if patch != SystemPatch::default() {
                     self.append(lease, &loaded.branch, NodePayload::SystemPatch(patch))
                         .await?;
@@ -398,7 +618,18 @@ impl Executor {
                 Ok(pending) => pending,
                 Err(reason) => return self.block(lease, reason).await,
             };
-            let prior_tools = self.inspect_tools(run.id, &pending).await?;
+            if !unrun_settled {
+                if self
+                    .settle_unrun_call(lease, run.id, &loaded.branch, &pending)
+                    .await?
+                {
+                    continue;
+                }
+                unrun_settled = true;
+            }
+            let prior_tools = self
+                .inspect_tools(run.id, &pending, latest_tool_group(&loaded.projection))
+                .await?;
             if let Some(reason) = prior_tools.blocker {
                 return self.block(lease, reason).await;
             }
@@ -415,7 +646,9 @@ impl Executor {
                             &mut loaded.branch,
                             (call_id.clone(), name, arguments),
                             prior_tools.pending.get(&call_id),
-                            cancellation.clone(),
+                            (cancellation.clone(), &stop),
+                            answer_tools,
+                            neutralised,
                             progress,
                         )
                         .await?
@@ -425,14 +658,27 @@ impl Executor {
                 }
                 continue;
             }
-            if prior_tools.waiting {
-                return self.complete(lease).await;
+            // A registered wait ends the run like a final response, so queued
+            // input and unread mail are checked the same way. A run resumed
+            // after its own final response checks that boundary again rather
+            // than answer itself. A run that begins after an earlier run's
+            // final response, such as a wake, still generates.
+            let at_final_response = run.final_response.is_some()
+                && loaded.projection.message_source_ids().last() == run.final_response;
+            if (prior_tools.waiting || at_final_response) && !continuing {
+                match self.final_boundary(lease).await? {
+                    FinalBoundary::Steered => steering_checked = true,
+                    FinalBoundary::Mail => continuing = true,
+                    FinalBoundary::Finished(outcome) => return Ok(outcome),
+                }
+                continue;
             }
             if !loaded.projection.issues.is_empty() {
                 return self
                     .block(lease, "context contains unresolved projection issues")
                     .await;
             }
+            let external_seen = self.external_revisions();
             let external_patch = self
                 .external_tools_patch(&loaded.projection, &cancellation, permissions)
                 .await;
@@ -442,11 +688,16 @@ impl Executor {
                     .await;
             }
             if let Some(patch) = external_patch {
+                // Settings that broke during discovery may have hidden tools
+                // that are still allowed: the loop top waits for them.
+                if self.current_permissions().is_err() {
+                    continue;
+                }
                 self.append(lease, &loaded.branch, NodePayload::SystemPatch(patch))
                     .await?;
                 continue;
             }
-            if !steering_checked {
+            if !steering_checked && answer.is_none() {
                 steering_checked = true;
                 // A user message at the tail may be a queued message appended
                 // just before a pause or crash. Give it a response first.
@@ -456,26 +707,31 @@ impl Executor {
                     .last()
                     .is_some_and(|message| message.role != Role::User)
                     && matches!(
-                        self.journal.advance_input(lease, false).await?,
-                        quip_store::InputAdvance::Appended
+                        perf::timed(perf::Kind::Commit, || {
+                            self.journal.advance_input(lease, InputBoundary::Request)
+                        })
+                        .await?,
+                        InputAdvance::Appended
                     )
                 {
                     continue;
                 }
             }
-            if !mail_staged {
-                mail_staged = true;
-                if self.stage_pending_mail(lease, &loaded.branch).await? {
-                    continue;
-                }
+            if answer.is_some() && requests >= AnswerRun::REQUEST_LIMIT {
+                return self.end_answer(lease).await;
             }
             progress.phase(TurnPhase::WaitingForModel);
+            let admission_span = perf::span(perf::Kind::Admission);
+            // A boundary pause that arrives while the request waits for the
+            // engine or a slot stops it there, before it stages mail it would
+            // not answer.
             let route = match &self.inference_router {
                 Some(router) => tokio::select! {
                     biased;
                     _ = cancellation.cancelled() => {
                         return self.pause(lease, "turn cancelled while waiting for the engine").await;
                     }
+                    _ = stop.cancelled() => return self.pause(lease, BOUNDARY_PAUSE).await,
                     route = router.route(run.session_id, Some(run.id), self.private) => {
                         match route? {
                             Routing::Ready(route) => Some(route),
@@ -524,17 +780,44 @@ impl Executor {
                     drop(inference_lease);
                     return self.pause(lease, "turn cancelled while waiting for model admission").await;
                 }
+                _ = stop.cancelled() => {
+                    drop(inference_lease);
+                    return self.pause(lease, BOUNDARY_PAUSE).await;
+                }
                 _ = wait_for_engine_revoke(revoked) => {
                     return self.block(lease, ENGINE_DISABLED_RUN_REASON).await;
                 }
                 permit = admission.acquire() => permit.map_err(|_| ExecutorError::Invariant("model admission closed".into()))?,
             };
-            let permit = (slot, inference_lease);
+            let mut permit = (slot, inference_lease);
+            // Settings that broke while the request waited send it back to
+            // the loop top, which waits without the permit.
+            let Ok(latest) = self.current_permissions() else {
+                drop(permit);
+                continue;
+            };
+            // Tools of a browser, MCP server or extension allowed, enabled or
+            // changed while the request waited are discovered at the loop
+            // top, never under a permit, so the request then queues again.
+            // Removing those of one switched off needs no discovery: every
+            // pass below does it under the permit.
+            if self.external_tools_changed(permissions, latest, &external_seen) {
+                drop(permit);
+                continue;
+            }
+            // A `[security]` change made while the request waited reaches it
+            // too: the loop top reconciles the system section first, and the
+            // request then queues again.
+            if self.current_security() != security {
+                drop(permit);
+                continue;
+            }
             if let Some(gate) = gate {
                 let dispatch = tokio::select! {
                     biased;
                     _ = cancellation.cancelled() =>
                         return self.pause(lease, "turn cancelled before model dispatch").await,
+                    _ = stop.cancelled() => return self.pause(lease, BOUNDARY_PAUSE).await,
                     _ = wait_for_engine_revoke(revoked) =>
                         return self.block(lease, ENGINE_DISABLED_RUN_REASON).await,
                     result = gate.check_dispatch() => result,
@@ -543,19 +826,108 @@ impl Executor {
                     return self.block(lease, reason).await;
                 }
             }
+            admission_span.finish();
+            if stop.is_cancelled() {
+                drop(permit);
+                return self.pause(lease, BOUNDARY_PAUSE).await;
+            }
+            // Mail is staged here, after admission, so a message accepted
+            // while this request waited for the engine is part of it. Queued
+            // steering was appended before routing and stays ahead of the mail.
+            let window = route
+                .as_ref()
+                .and_then(|route| route.context_tokens)
+                .map_or(self.policy.context_window, |ceiling| {
+                    ceiling.min(self.policy.context_window)
+                });
+            let framing = answer.filter(|_| !framed).map(|mode| mode.framing.clone());
+            let staging = if answer.is_some() {
+                MailStaging::AnswerRun
+            } else if continuing {
+                MailStaging::FinalBoundary
+            } else {
+                MailStaging::Turn
+            };
+            if self
+                .stage_pending_mail(lease, &loaded.branch, window, framing, staging)
+                .await?
+            {
+                framed = true;
+                continuation_staged = continuing;
+                loaded = match self.load_context(run.branch_id).await {
+                    Ok(context) => context,
+                    Err(ExecutorError::Invariant(reason)) => {
+                        drop(permit);
+                        return self.block(lease, reason).await;
+                    }
+                    Err(error) => return Err(error),
+                };
+            } else if answer.is_some()
+                && loaded
+                    .projection
+                    .messages
+                    .last()
+                    .is_none_or(|message| message.role == Role::Assistant)
+            {
+                // Nothing is left to answer: the mail was read already.
+                drop(permit);
+                return self.end_answer(lease).await;
+            } else if let Some(mode) = answer.filter(|_| !framed) {
+                // The turn that was stopped staged the mail before its model
+                // replied. The answer run answers it with its framing after
+                // it, unless the context already carries that framing.
+                framed = true;
+                if !framed_since_reply(&loaded.projection, &mode.framing) {
+                    self.append(
+                        lease,
+                        &loaded.branch,
+                        NodePayload::CustomMessage {
+                            kind: ANSWER_FRAMING.into(),
+                            content: vec![ContentBlock::text(mode.framing.clone())],
+                            display: false,
+                        },
+                    )
+                    .await?;
+                    loaded = match self.load_context(run.branch_id).await {
+                        Ok(context) => context,
+                        Err(ExecutorError::Invariant(reason)) => {
+                            drop(permit);
+                            return self.block(lease, reason).await;
+                        }
+                        Err(error) => return Err(error),
+                    };
+                }
+            } else if continuing && !continuation_staged {
+                // Only this run consumes its mail, so the mail that continued
+                // it is still unread. A request without it would end in the
+                // final response the run already gave.
+                drop(permit);
+                return self
+                    .block(
+                        lease,
+                        "agent mail continued the run but could not be staged",
+                    )
+                    .await;
+            }
             let attempt = loop {
                 if revoked.is_some_and(Cancellation::is_cancelled) {
                     return self.block(lease, ENGINE_DISABLED_RUN_REASON).await;
                 }
-                // The route can change between retries, so the ceiling and
-                // the fixed prompt costs are recomputed on every pass.
-                let mut policy = match route.as_ref().and_then(|route| route.policy) {
-                    Some(policy) => policy,
-                    None => match self
-                        .policy
-                        .with_ceiling(route.as_ref().and_then(|route| route.context_tokens))
-                    {
-                        Ok(policy) => policy,
+                // The route can change between retries, so the ceilings and
+                // the fixed prompt costs are recomputed on every pass. A
+                // local route's generation ceiling bounds the chat's, and a
+                // chat is never told to choose a ceiling the generation
+                // cannot offer. A route with its own policy, such as an
+                // external model's, keeps its own window.
+                let mut base = self.policy;
+                base.replay_thinking = self.request_options.replay_thinking;
+                let (maximum, mut policy) = match route.as_ref().and_then(|route| route.policy) {
+                    Some(policy) => (base, policy),
+                    None => match base.with_ceilings(
+                        route.as_ref().and_then(|route| route.context_limit),
+                        route.as_ref().and_then(|route| route.context_tokens),
+                    ) {
+                        Ok(ceilings) => ceilings,
                         Err(error) => {
                             drop(permit);
                             return self.block(lease, error.to_string()).await;
@@ -563,30 +935,139 @@ impl Executor {
                     },
                 };
                 policy.replay_thinking = self.request_options.replay_thinking;
-                let costs = context_costs(
-                    &loaded.projection,
-                    &self.blobs,
-                    provider.image_tokens(),
-                    estimator,
-                    &mut image_sizes,
+                // Every pass: after admission, after a compaction and after a
+                // capacity retry, so a change made while the request waited
+                // reaches it.
+                let prepared_permissions = match self
+                    .recheck_permissions(lease, &mut loaded, &mut initialized_permissions)
+                    .await?
+                {
+                    coordinated::Recheck::Ready(permissions) => permissions,
+                    coordinated::Recheck::Blocked(reason) => {
+                        drop(permit);
+                        return self.block(lease, reason).await;
+                    }
+                    // The request waits here, so the turn keeps its place.
+                    coordinated::Recheck::Held(keys) => {
+                        drop(permit);
+                        permit = match self
+                            .hold_and_readmit(
+                                lease,
+                                keys,
+                                &mut loaded,
+                                (gate, admission),
+                                (&cancellation, Some(&stop), revoked),
+                                progress,
+                            )
+                            .await?
+                        {
+                            Ok(permit) => permit,
+                            Err(outcome) => return Ok(outcome),
+                        };
+                        continue;
+                    }
+                };
+                // Where no tool call is pending, and before costs and the
+                // request are computed from the context.
+                self.tell(lease, &mut loaded, &mut notice, prepared_permissions)
+                    .await?;
+                // The request and its costs read the setting once per pass.
+                let block_images = self.images_blocked();
+                let mut costs = perf::time(perf::Kind::ContextCosts, || {
+                    if block_images {
+                        blocked_image_costs(&loaded.projection, estimator)
+                    } else {
+                        context_costs(
+                            &loaded.projection,
+                            &self.blobs,
+                            provider.image_tokens(),
+                            estimator,
+                            &mut image_sizes,
+                        )
+                    }
+                });
+                let mut options = self.request_options.clone();
+                options.block_images = block_images;
+                if let Some(route) = &route {
+                    options.reasoning = route.reasoning;
+                }
+                options.max_output_tokens =
+                    Some(u32::try_from(policy.output_tokens).unwrap_or(u32::MAX));
+                self.mark_options(&mut options, &security, provider);
+                neutralised = options.control_tokens;
+                let fixed = FixedPrompt::new(
+                    provider,
+                    route
+                        .as_ref()
+                        .and_then(|route| route.model.as_deref())
+                        .unwrap_or(provider.model()),
+                    &loaded.projection.system,
+                    &options,
                 );
                 // A route with its own policy suggests among its model's
                 // choices; a local ceiling among powers of two up to the
-                // executor's window.
-                let shortfall = match route.as_ref().filter(|route| route.policy.is_some()) {
-                    Some(route) => policy.choice_shortfall(&route.larger_policies, costs.fixed),
-                    None => policy.ceiling_shortfall(self.policy, costs.fixed),
+                // generation's ceiling.
+                let choices = route
+                    .as_ref()
+                    .filter(|route| route.policy.is_some())
+                    .map(|route| route.larger_policies.as_slice());
+                let shortfall = |policy: CompactionPolicy, fixed: FixedContextCosts| match choices {
+                    Some(larger) => policy.choice_shortfall(larger, fixed),
+                    None => policy.ceiling_shortfall(maximum, fixed),
                 };
-                if let Some(reason) = shortfall {
+                if let Some(tokens) = fixed.cached(&self.system_tokens) {
+                    costs.count_system(tokens);
+                } else if costs.fixed.prompt_and_tools() > compaction::MEASURED_SYSTEM_TOKENS
+                    || shortfall(policy, costs.fixed).is_some()
+                {
+                    // A large prompt is counted once, under this permit, so
+                    // compaction plans with what it really costs, and one
+                    // whose estimate leaves no room for a summary is counted
+                    // before the chat is refused. Only a local engine counts.
+                    if provider.supports_token_counting() {
+                        progress.phase(TurnPhase::CountingTokens);
+                    }
+                    match self.count_fixed(provider, &fixed, signals).await {
+                        FixedCount::Counted(tokens) => costs.count_system(tokens),
+                        FixedCount::Unavailable => {}
+                        FixedCount::Cancelled => {
+                            drop(permit);
+                            return self
+                                .pause(lease, "turn cancelled during token counting")
+                                .await;
+                        }
+                        FixedCount::Revoked => {
+                            return self.block(lease, ENGINE_DISABLED_RUN_REASON).await;
+                        }
+                    }
+                }
+                policy = policy.with_fixed_costs(costs.fixed);
+                // Before any request or compaction: compaction never removes
+                // these costs, so a chat they leave no room in cannot run.
+                if let Some(reason) = shortfall(policy, costs.fixed) {
                     drop(permit);
+                    let reason = self.fixed_shortfall_reason(
+                        reason,
+                        &loaded.projection.system,
+                        costs.fixed,
+                        // A route with its own policy serves a model other
+                        // than the executor's, which `[execution]` does not
+                        // configure.
+                        (costs.system_counted, choices.is_none()),
+                    );
                     return self.block(lease, reason).await;
                 }
-                if retry.compact_first && !retry.recovered_capacity {
+                // Only a compaction started this; without automatic
+                // compaction an overflow blocks before one begins. The
+                // policy is fixed for the whole run, so the last check is
+                // defensive: it keeps a policy that turned automatic
+                // compaction off between passes from compacting here.
+                if retry.compact_first && !retry.recovered_capacity && policy.automatic() {
                     retry.compact_first = false;
                     progress.phase(TurnPhase::Compacting);
                     match self
                         .compact(
-                            (lease, provider, estimator),
+                            (lease, provider, estimator, &fixed),
                             &loaded,
                             policy,
                             &costs,
@@ -613,23 +1094,37 @@ impl Executor {
                         }
                     }
                 }
-                let mut options = self.request_options.clone();
-                if let Some(route) = &route {
-                    options.reasoning = route.reasoning;
-                }
-                options.max_output_tokens =
-                    Some(u32::try_from(policy.output_tokens).unwrap_or(u32::MAX));
+                let mut prepare_span = perf::span(perf::Kind::PrepareRequest);
                 let request =
                     match bridge::prepare_request(&loaded.projection, &self.blobs, &options) {
                         Ok(request) => request,
                         Err(error) => {
+                            drop(prepare_span);
                             if matches!(error, bridge::BridgeError::Limit(_))
                                 && !retry.recovered_capacity
                             {
+                                if !policy.automatic() {
+                                    drop(permit);
+                                    // Compaction is the advice only where it
+                                    // would remove the excess; a newest
+                                    // message over the limit blocks with the
+                                    // limit, as it does after compaction.
+                                    let reason = if self.compaction_clears_limit(
+                                        &loaded,
+                                        policy,
+                                        &costs,
+                                        (estimator, &options),
+                                    ) {
+                                        AUTO_COMPACTION_OFF_REASON.to_owned()
+                                    } else {
+                                        error.to_string()
+                                    };
+                                    return self.block(lease, reason).await;
+                                }
                                 progress.phase(TurnPhase::Compacting);
                                 match self
                                     .compact(
-                                        (lease, provider, estimator),
+                                        (lease, provider, estimator, &fixed),
                                         &loaded,
                                         policy,
                                         &costs,
@@ -662,6 +1157,8 @@ impl Executor {
                     };
                 let estimate = estimator.request_tokens(&loaded.projection, &costs);
                 let fallback = estimate.tokens;
+                prepare_span.items(usize::try_from(fallback).unwrap_or(usize::MAX));
+                prepare_span.finish();
                 let mut input_tokens = fallback;
                 // An external model is counted only without a usage anchor,
                 // and a failed count falls back to the estimate (EP §5.5).
@@ -674,36 +1171,40 @@ impl Executor {
                         biased;
                         _ = cancellation.cancelled() => { drop(permit); return self.pause(lease, "turn cancelled during token counting").await; }
                         _ = wait_for_engine_revoke(revoked) => return self.block(lease, ENGINE_DISABLED_RUN_REASON).await,
-                        count = provider.count_tokens(&request) => count,
+                        count = perf::timed_with(perf::Kind::CountTokens, || provider.count_tokens(&request), |count| count.input_tokens) => count,
                     };
+                    if let (Err(error), Some(gate)) = (&count, gate)
+                        && is_capacity(error)
+                        && !std::mem::replace(&mut retry.reported_capacity, true)
+                    {
+                        gate.capacity_error(fallback, error);
+                    }
                     match count {
                         Ok(count) => {
                             input_tokens = count.input_tokens;
-                            if let Some(capacity) = count
-                                .backend_max_model_len
-                                .filter(|limit| *limit < policy.context_window)
-                            {
-                                policy = match CompactionPolicy::for_capacity(
-                                    capacity,
-                                    policy.provider_max_output_tokens,
-                                ) {
-                                    Ok(policy) => policy,
-                                    Err(error) => {
-                                        drop(permit);
-                                        return self.block(lease, error.to_string()).await;
-                                    }
-                                };
-                                policy.replay_thinking = self.request_options.replay_thinking;
-                            }
+                            // A smaller real window keeps the overrides.
+                            policy = match policy.with_ceiling(count.backend_max_model_len) {
+                                Ok(policy) => policy.with_fixed_costs(costs.fixed),
+                                Err(error) => {
+                                    drop(permit);
+                                    return self.block(lease, error.to_string()).await;
+                                }
+                            };
                         }
                         // A count that finds the request over the window
                         // compacts at once, also for an external model,
                         // rather than sending a request that must fail.
                         Err(error) if is_capacity(&error) && !retry.recovered_capacity => {
+                            if !policy.automatic() {
+                                drop(permit);
+                                return self
+                                    .block(lease, compaction_off_reason(policy, &costs))
+                                    .await;
+                            }
                             progress.phase(TurnPhase::Compacting);
                             match self
                                 .compact(
-                                    (lease, provider, estimator),
+                                    (lease, provider, estimator, &fixed),
                                     &loaded,
                                     policy,
                                     &costs,
@@ -761,6 +1262,7 @@ impl Executor {
                 let over_items = provider.reaches_item_trigger(&request);
                 if (input_tokens > policy.trigger_tokens() || over_items)
                     && !retry.recovered_capacity
+                    && policy.automatic()
                 {
                     let reason = if over_items {
                         CompactionReason::RequestLimit
@@ -772,7 +1274,7 @@ impl Executor {
                     progress.phase(TurnPhase::Compacting);
                     match self
                         .compact(
-                            (lease, provider, estimator),
+                            (lease, provider, estimator, &fixed),
                             &loaded,
                             policy,
                             &costs,
@@ -796,20 +1298,32 @@ impl Executor {
                 }
                 if input_tokens.saturating_add(policy.output_tokens) > policy.context_window {
                     drop(permit);
-                    return self
-                        .block(
-                            lease,
-                            "context still exceeds model capacity after compaction",
-                        )
-                        .await;
+                    let reason = if policy.automatic() {
+                        "context still exceeds model capacity after compaction".to_owned()
+                    } else {
+                        compaction_off_reason(policy, &costs)
+                    };
+                    return self.block(lease, reason).await;
+                }
+                if !self.still_prepared(&loaded.projection, prepared_permissions) {
+                    // They changed while the request was prepared or counted.
+                    continue;
                 }
                 let mut request = request;
                 request.max_output_tokens = provider
                     .request_output_tokens(policy.output_tokens, input_tokens)
                     .map(|tokens| u32::try_from(tokens).unwrap_or(u32::MAX));
+                notice.sent();
+                requests = requests.saturating_add(1);
                 let generation = self
-                    .generate(provider, request, &cancellation, revoked, progress)
+                    .generate(provider, request, &stop, revoked, progress)
                     .await;
+                if let (Generation::Interrupted { error, .. }, Some(gate)) = (&generation, gate)
+                    && is_capacity(error)
+                    && !std::mem::replace(&mut retry.reported_capacity, true)
+                {
+                    gate.capacity_error(input_tokens, error);
+                }
                 if let Generation::Interrupted { partial, error } = &generation
                     && is_capacity(error)
                     && !retry.recovered_capacity
@@ -824,10 +1338,16 @@ impl Executor {
                         )
                         .await?;
                     }
+                    if !policy.automatic() {
+                        drop(permit);
+                        return self
+                            .block(lease, compaction_off_reason(policy, &costs))
+                            .await;
+                    }
                     progress.phase(TurnPhase::Compacting);
                     match self
                         .compact(
-                            (lease, provider, estimator),
+                            (lease, provider, estimator, &fixed),
                             &loaded,
                             policy,
                             &costs,
@@ -896,23 +1416,22 @@ impl Executor {
                         .await?;
                     }
                     retry = RequestRetry::default();
-                    mail_staged = false;
                     steering_checked = false;
+                    continuing = false;
+                    continuation_staged = false;
                     if !has_tools {
-                        match self.journal.advance_input(lease, true).await? {
-                            quip_store::InputAdvance::Appended => steering_checked = true,
-                            quip_store::InputAdvance::Finished(run) => return Self::completed(run),
-                            quip_store::InputAdvance::Empty => {
-                                return Err(ExecutorError::Invariant(
-                                    "final input boundary returned no run".into(),
-                                ));
-                            }
+                        match self.final_boundary(lease).await? {
+                            FinalBoundary::Steered => steering_checked = true,
+                            FinalBoundary::Mail => continuing = true,
+                            FinalBoundary::Finished(outcome) => return Ok(outcome),
                         }
                     }
                     continue;
                 }
                 Attempt::Generated(Generation::Interrupted { partial, error }) => {
-                    let cancelled = cancellation.is_cancelled();
+                    // A boundary pause stops the generation as the run's
+                    // cancellation does, and neither is retried.
+                    let cancelled = stop.is_cancelled();
                     let engine_stopped =
                         !cancelled && revoked.is_some_and(Cancellation::is_cancelled);
                     if cancelled || engine_stopped || error.kind == ErrorKind::Cancelled {
@@ -941,6 +1460,9 @@ impl Executor {
                 Attempt::Summary(failure) => {
                     if cancellation.is_cancelled() {
                         return self.pause(lease, "compaction cancelled").await;
+                    }
+                    if stop.is_cancelled() {
+                        return self.pause(lease, BOUNDARY_PAUSE).await;
                     }
                     if revoked.is_some_and(Cancellation::is_cancelled) {
                         return self.block(lease, ENGINE_DISABLED_RUN_REASON).await;
@@ -996,7 +1518,7 @@ impl Executor {
             // Release the engine assignment for the backoff.
             drop(route);
             if let Some(outcome) = self
-                .back_off(lease, delay_ms, (&cancellation, revoked), progress)
+                .back_off(lease, delay_ms, (&cancellation, &stop, revoked), progress)
                 .await?
             {
                 return Ok(outcome);
@@ -1006,9 +1528,89 @@ impl Executor {
         }
     }
 
-    async fn complete(&self, lease: RunLease) -> Result<TurnOutcome, ExecutorError> {
-        let finished = self.transition(lease, RunState::Completed, None).await?;
-        Self::completed(finished)
+    /// Take queued input or unread mail where the run would end, or end it.
+    /// The store checks both and completes the run in one transaction, and
+    /// counts the step that ended toward update-only exchanges.
+    async fn final_boundary(&self, lease: RunLease) -> Result<FinalBoundary, ExecutorError> {
+        let advance = || self.journal.advance_input(lease, InputBoundary::Final);
+        match perf::timed(perf::Kind::Commit, advance).await? {
+            InputAdvance::Appended => Ok(FinalBoundary::Steered),
+            InputAdvance::Mail => Ok(FinalBoundary::Mail),
+            InputAdvance::Finished(run) => Self::completed(run).map(FinalBoundary::Finished),
+            InputAdvance::Empty => Err(ExecutorError::Invariant(
+                "final input boundary returned no run".into(),
+            )),
+        }
+    }
+
+    /// End an answer run: the store restores the run it resumed, or
+    /// completes the run it began.
+    async fn end_answer(&self, lease: RunLease) -> Result<TurnOutcome, ExecutorError> {
+        match self
+            .command(Command::EndAnswerRun { lease })
+            .await?
+            .outcome
+            .result
+        {
+            CommandResult::Run(run) => Self::completed(run),
+            _ => Err(ExecutorError::Invariant(
+                "ending an answer run returned no run".into(),
+            )),
+        }
+    }
+
+    /// Give one call the answer run will not execute a result: a call that
+    /// never started, or a placeholder for one whose outcome is unknown.
+    /// Returns whether it settled one; the context must then be reloaded.
+    async fn settle_unrun_call(
+        &self,
+        lease: RunLease,
+        run: RunId,
+        branch: &Branch,
+        pending: &[(String, String, serde_json::Value)],
+    ) -> Result<bool, ExecutorError> {
+        if pending.is_empty() {
+            return Ok(false);
+        }
+        let mut recorded = BTreeMap::new();
+        let mut after = None;
+        loop {
+            let page = self
+                .journal
+                .list_run_tools(run, after, MAX_QUERY_ITEMS)
+                .await?;
+            if page.is_empty() {
+                break;
+            }
+            after = page.last().map(|tool| tool.id);
+            for tool in page {
+                recorded.insert(tool.call_id.clone(), tool);
+            }
+        }
+        for (call_id, name, arguments) in pending {
+            let disposition = match recorded.get(call_id) {
+                None => UnrunCall::Skipped,
+                Some(tool) if tool.state == ToolState::Prepared => UnrunCall::Skipped,
+                Some(tool)
+                    if tool.state == ToolState::OutcomeUnknown && tool.result_node_id.is_none() =>
+                {
+                    UnrunCall::UnknownPlaceholder
+                }
+                Some(_) => continue,
+            };
+            self.command(Command::SettleUnrunCall {
+                lease,
+                call_id: call_id.clone(),
+                name: name.clone(),
+                arguments: arguments.clone(),
+                disposition,
+                expected_revision: branch.context_revision,
+                node_id: NodeId::new(),
+            })
+            .await?;
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     fn completed(finished: Run) -> Result<TurnOutcome, ExecutorError> {
@@ -1019,26 +1621,157 @@ impl Executor {
                     .reason
                     .unwrap_or_else(|| "user requested pause".into()),
             }),
+            // An answer run returns its run to the state it resumed it from.
+            RunState::Blocked | RunState::Interrupted => Ok(TurnOutcome::Blocked {
+                reason: finished
+                    .reason
+                    .unwrap_or_else(|| "no reason recorded".into()),
+            }),
             _ => Err(ExecutorError::Invariant(
                 "completion returned an unexpected run state".into(),
             )),
         }
     }
 
-    fn custom_prompt_patch(&self, projection: &NativeProjection, patch: &mut SystemPatch) {
+    /// `[security]` now: the sampler's value, or every defense off.
+    pub(crate) fn current_security(&self) -> SecurityPreferences {
+        self.security
+            .as_ref()
+            .map_or(SecurityPreferences::OFF, |current| current())
+    }
+
+    fn marker_key(&self) -> crate::untrusted::MarkerKey {
+        static PROCESS_KEY: std::sync::OnceLock<crate::untrusted::MarkerKey> =
+            std::sync::OnceLock::new();
+        self.marker_key.clone().unwrap_or_else(|| {
+            PROCESS_KEY
+                .get_or_init(crate::untrusted::MarkerKey::random)
+                .clone()
+        })
+    }
+
+    /// Adds data marking and control-token neutralisation to a request's
+    /// options under `[security]`.
+    fn mark_options(
+        &self,
+        options: &mut RequestOptions,
+        security: &SecurityPreferences,
+        provider: &ModelProvider,
+    ) {
+        options.marking = crate::untrusted::Marking::from_preferences(security, &self.marker_key());
+        options.control_tokens = if security.marks() {
+            provider.control_tokens()
+        } else {
+            None
+        };
+    }
+
+    fn system_override_patch(&self, projection: &NativeProjection, patch: &mut SystemPatch) {
         let previous = projection
             .system
             .sections
             .iter()
-            .find(|(name, _)| name == "custom_prompt")
+            .find(|(name, _)| name == SYSTEM_OVERRIDE_SECTION)
             .map(|(_, value)| value);
-        let desired = (!self.custom_system_prompt.is_empty()).then_some(&self.custom_system_prompt);
+        let desired = self
+            .system_override
+            .as_ref()
+            .filter(|text| !text.is_empty());
         if previous != desired {
             patch
                 .sections
-                .push(("custom_prompt".into(), desired.cloned()));
+                .push((SYSTEM_OVERRIDE_SECTION.into(), desired.cloned()));
         }
     }
+
+    fn custom_prompt_patch(
+        &self,
+        projection: &NativeProjection,
+        patch: &mut SystemPatch,
+        security: &SecurityPreferences,
+    ) {
+        let previous = projection
+            .system
+            .sections
+            .iter()
+            .find(|(name, _)| name == CUSTOM_PROMPT_SECTION)
+            .map(|(_, value)| value.as_str());
+        let instructions = self.project_instructions.form(security.marks());
+        let desired = [self.custom_system_prompt.as_str(), instructions]
+            .into_iter()
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        let desired = (!desired.is_empty()).then_some(desired);
+        if previous != desired.as_deref() {
+            patch.sections.push((CUSTOM_PROMPT_SECTION.into(), desired));
+        }
+    }
+}
+
+/// Reconciles the `untrusted_data` section with `[security]`. A delegated
+/// agent's ends with [`CHILD_SENTENCE`](crate::untrusted::CHILD_SENTENCE),
+/// so the sentence comes and goes with the section.
+fn untrusted_section_patch(
+    projection: &NativeProjection,
+    patch: &mut SystemPatch,
+    security: &SecurityPreferences,
+    delegated: bool,
+) {
+    let name = crate::untrusted::SECTION_NAME;
+    let previous = projection
+        .system
+        .sections
+        .iter()
+        .find(|(section, _)| section == name)
+        .map(|(_, value)| value.as_str());
+    let desired = security.section().then(|| {
+        let mut text = crate::untrusted::section_text(security.marks());
+        if delegated {
+            text.push_str("\n\n");
+            text.push_str(crate::untrusted::CHILD_SENTENCE);
+        }
+        text
+    });
+    if previous != desired.as_deref() {
+        patch.sections.push((name.into(), desired));
+    }
+}
+
+/// Why a request that needs compaction blocks while automatic compaction is
+/// off: the system prompt and tools, when no compaction could make room for
+/// them, else the setting.
+fn compaction_off_reason(policy: CompactionPolicy, costs: &ContextCosts) -> String {
+    match policy.check_fixed_fit(costs) {
+        Ok(()) => AUTO_COMPACTION_OFF_REASON.to_owned(),
+        Err(error) => error.to_string(),
+    }
+}
+
+/// The custom message kind that frames an answer run whose mail an earlier
+/// turn staged.
+pub const ANSWER_FRAMING: &str = "answer_framing";
+
+/// Whether the context after its last final response already carries an
+/// answer run's framing, as a restarted answer run finds it.
+fn framed_since_reply(projection: &NativeProjection, framing: &str) -> bool {
+    for message in projection.messages.iter().rev() {
+        let calls = message
+            .content
+            .iter()
+            .any(|block| matches!(block, ContentBlock::ToolCall { .. }));
+        if message.role == Role::Assistant && !calls {
+            return false;
+        }
+        if message
+            .content
+            .iter()
+            .any(|block| matches!(block, ContentBlock::Text { text, .. } if text.contains(framing)))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 async fn wait_for_engine_revoke(revoked: Option<&Cancellation>) {

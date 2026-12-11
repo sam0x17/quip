@@ -54,6 +54,7 @@ impl Fixture {
                     expected_revision: 0,
                     user_node_id: NodeId::new(),
                     message,
+                    supersede: None,
                 }),
                 2,
             )
@@ -452,6 +453,7 @@ fn interrupted_blob_diagnostics_stay_out_of_context_and_user_thinking_is_rejecte
                 item: None,
             }],
         ),
+        supersede: None,
     });
     assert!(matches!(
         fixture.store.execute(&rejected, 2),

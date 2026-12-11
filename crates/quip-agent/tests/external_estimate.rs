@@ -22,8 +22,12 @@ fn projection(messages: Vec<Message>) -> NativeProjection {
         },
         tool_groups: Vec::new(),
         issues: Vec::new(),
+        unread_mail: None,
+        excerpted_mail: None,
         import_notices: Vec::new(),
         import_ends: Vec::new(),
+        provenance: Vec::new(),
+        mail_bodies: Default::default(),
     }
 }
 
@@ -44,6 +48,7 @@ fn costs(estimator: &ExternalEstimator, projection: &NativeProjection) -> Contex
     ContextCosts {
         fixed: estimator.fixed_costs(&projection.system),
         message_images: Vec::new(),
+        system_counted: false,
     }
 }
 

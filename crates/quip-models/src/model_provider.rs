@@ -104,6 +104,20 @@ impl ModelProvider {
         }
     }
 
+    /// Chat-template control-token spellings the backend turns into real
+    /// tokens in text, which the injection defenses neutralise. `None` for
+    /// the hosted APIs, which separate roles structurally, including the
+    /// Codex pipe and claude-session steps that reach them.
+    pub fn control_tokens(&self) -> Option<&'static [&'static str]> {
+        match self {
+            Self::OpenAiChat(provider) => provider.profile().control_tokens,
+            Self::Anthropic(_)
+            | Self::Responses(_)
+            | Self::CodexPipe(_)
+            | Self::ClaudeSession(_) => None,
+        }
+    }
+
     /// Whether the executor asks [`Self::count_tokens`] for an exact count
     /// before every request. Never for Claude: its `count_tokens` is a round
     /// trip that the external estimator makes only without a usage anchor

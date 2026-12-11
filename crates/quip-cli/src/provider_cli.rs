@@ -21,8 +21,8 @@ use quip_runtime::{
     settings::{ProviderEnabled, ProvidersSettings, SettingsError, SettingsStore},
 };
 use quip_types::{
-    ChatModel, ClientAction, CredentialSlot, ErrorCode, ExternalProviderId, PiThinkingLevel,
-    ProviderState, ProviderStatus, ServerResult, SessionId,
+    ChatModel, ClientAction, CredentialSlot, ErrorCode, ExternalProviderId, ProviderState,
+    ProviderStatus, ServerResult, SessionId, ThinkingLevel,
 };
 use serde_json::{Value, json};
 use std::{
@@ -402,7 +402,7 @@ pub fn resolve_aliases(request: &ModelRequest, claude: Option<&ClaudeReport>) ->
         return request;
     };
     let (name, level) = match text.rsplit_once(':') {
-        Some((name, level)) if PiThinkingLevel::parse(level).is_some() => (name, Some(level)),
+        Some((name, level)) if ThinkingLevel::parse(level).is_some() => (name, Some(level)),
         _ => (text, None),
     };
     let for_claude = request
@@ -1029,7 +1029,7 @@ async fn show_session(
     session_id: SessionId,
     json: bool,
 ) -> Result<()> {
-    let mut client = crate::print::connect(paths).await?;
+    let mut client = crate::exit::connect(paths).await?;
     let state = match client
         .request(ClientAction::GetChatModels { session_id })
         .await

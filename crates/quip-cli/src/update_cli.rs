@@ -1,15 +1,16 @@
 //! Apply an approved binary to the user service and its PATH entry.
 
-use crate::source_update;
+use crate::{capacity_view::CapacityView, release_update, source_update};
 use clap::Args;
 use quip_runtime::{
     RuntimePaths,
+    engine::{EngineIntent, read_engine_intent},
     service::{ServiceError, ServiceManager, ServiceSpec, ServiceStatus, SystemCommandRunner},
     update_queue::{UpdateQueue, UpdateQueueError},
 };
 use std::{
     fs::{self, File, Metadata},
-    io::{self, Read},
+    io::{self, IsTerminal, Read},
     os::unix::fs::{MetadataExt, symlink},
     path::{Path, PathBuf},
     process::Stdio,
@@ -47,9 +48,10 @@ pub(crate) fn on_launch(paths: &RuntimePaths) {
         return;
     };
     if !queue.has_pending().unwrap_or(false)
-        && !queue
+        && !(queue
             .source_check_due(quip_runtime::now_ms())
             .unwrap_or(false)
+            && may_follow_main(paths))
     {
         return;
     }
@@ -74,13 +76,49 @@ pub(crate) fn on_launch(paths: &RuntimePaths) {
     }
 }
 
+/// Only a Cargo Git install of the official repository has a source to
+/// check, so a crates.io install never starts the hourly check. An install
+/// this cannot read is checked, as every install was before.
+fn may_follow_main(paths: &RuntimePaths) -> bool {
+    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+        return true;
+    };
+    default_install_entry(&home)
+        .map_err(Into::into)
+        .and_then(|entry| install_entry(&entry, &paths.config))
+        .and_then(|entry| Ok(source_update::follows_main(&entry)?))
+        .unwrap_or(true)
+}
+
 fn auto_enabled(paths: &RuntimePaths) -> bool {
     quip_runtime::settings::SettingsStore::open(&paths.config)
         .and_then(|store| store.load())
         .is_ok_and(|snapshot| snapshot.settings.auto_update)
 }
 
+/// Whether `quip update` may install a crates.io release. A crates.io install
+/// updates through Cargo, and only when asked: the hourly launch process
+/// never builds one, a staged binary goes through the queue, and a queued
+/// update, or a queue this cannot read, applies first.
+fn may_install_release(paths: &RuntimePaths, options: &UpdateArgs) -> bool {
+    !options.automatic
+        && options.from_binary.is_none()
+        && !UpdateQueue::open(paths)
+            .ok()
+            .flatten()
+            .is_some_and(|queue| queue.has_pending().unwrap_or(true))
+}
+
 pub(crate) async fn run(paths: RuntimePaths, options: UpdateArgs) -> Result<()> {
+    if may_install_release(&paths, &options)
+        && let Some(result) = release_update::update_command(&paths).await
+    {
+        // The daemon runs the release now, as after a Git activation.
+        if result? {
+            after_activation(&paths).await;
+        }
+        return Ok(());
+    }
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .ok_or("HOME is unset; a user service needs its home directory")?;
@@ -143,6 +181,9 @@ pub(crate) async fn run(paths: RuntimePaths, options: UpdateArgs) -> Result<()> 
         {
             Ok(Some(status)) => {
                 println!("{}", serde_json::to_string_pretty(&status)?);
+                if !options.automatic {
+                    after_activation(&paths).await;
+                }
                 return Ok(());
             }
             Ok(None) => {
@@ -165,6 +206,71 @@ pub(crate) async fn run(paths: RuntimePaths, options: UpdateArgs) -> Result<()> 
             Err(error) => return Err(error),
         }
     }
+}
+
+/// What the activated daemon's capacity means for chats when it has no
+/// measurement for this host: a conservative ceiling, compaction above it,
+/// and `quip probe` to measure (design section 6.4 and Q16).
+fn capacity_notice(paths: &RuntimePaths) -> Option<String> {
+    let settings = quip_runtime::settings::SettingsStore::open(&paths.config)
+        .ok()?
+        .load()
+        .ok()?
+        .settings;
+    CapacityView::read(&settings, &paths.state, &paths.config)?.update_notice()
+}
+
+/// After activation, the capacity notice and, at a terminal, the probe.
+/// The update has succeeded whatever the probe does, so its exit status
+/// stands.
+async fn after_activation(paths: &RuntimePaths) {
+    let Some(notice) = capacity_notice(paths) else {
+        return;
+    };
+    eprintln!("{notice}");
+    let terminal = io::stdin().is_terminal() && io::stderr().is_terminal();
+    match probe_offer(read_engine_intent(&paths.state).ok(), terminal) {
+        ProbeOffer::Ask => {
+            if offer_probe().unwrap_or(false) && crate::probe_cli::after_update(paths).await != 0 {
+                eprintln!("The update is complete; run `quip probe` again to measure.");
+            }
+        }
+        ProbeOffer::EngineStopped => eprintln!(
+            "The inference engine is stopped (quip engine stop), so no probe is offered: it \
+             would start engines on hardware released on purpose. Run `quip engine start` and \
+             then `quip probe` when the engine may run."
+        ),
+        ProbeOffer::NotHere => {}
+    }
+}
+
+/// Whether `quip update` offers the probe after its capacity notice.
+#[derive(Debug, PartialEq, Eq)]
+enum ProbeOffer {
+    Ask,
+    /// `quip engine stop` released the engine on purpose, as on a shared
+    /// GPU host, so the probe must not take it (design section 8.2).
+    EngineStopped,
+    /// No terminal to ask at, or an intent the daemon cannot read.
+    NotHere,
+}
+
+fn probe_offer(intent: Option<EngineIntent>, terminal: bool) -> ProbeOffer {
+    match intent {
+        Some(EngineIntent::Inhibited) => ProbeOffer::EngineStopped,
+        Some(_) if terminal => ProbeOffer::Ask,
+        _ => ProbeOffer::NotHere,
+    }
+}
+
+/// Ask at a terminal whether to measure now.
+fn offer_probe() -> io::Result<bool> {
+    use std::io::Write;
+    eprint!("Run `quip probe` now? [y/N] ");
+    io::stderr().flush()?;
+    let mut answer = String::new();
+    io::stdin().read_line(&mut answer)?;
+    Ok(matches!(answer.trim(), "y" | "Y" | "yes" | "Yes"))
 }
 
 async fn discover(
@@ -218,7 +324,11 @@ async fn discover(
     Ok(())
 }
 
-fn manager(paths: &RuntimePaths, home: &Path, executable: PathBuf) -> Result<ServiceManager> {
+pub(crate) fn manager(
+    paths: &RuntimePaths,
+    home: &Path,
+    executable: PathBuf,
+) -> Result<ServiceManager> {
     Ok(ServiceManager::new(
         ServiceSpec::for_current_user(paths.clone(), executable, home.to_owned())?,
         Arc::new(SystemCommandRunner),
@@ -255,7 +365,7 @@ async fn apply(
     Ok(Some(status))
 }
 
-fn busy(error: &(dyn std::error::Error + 'static)) -> bool {
+pub(crate) fn busy(error: &(dyn std::error::Error + 'static)) -> bool {
     matches!(
         error.downcast_ref::<ServiceError>(),
         Some(ServiceError::Busy(_))
@@ -381,6 +491,85 @@ fn publish(path: &Path, candidate: &Path, before: Option<&Metadata>) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn options(automatic: bool, from_binary: Option<&str>) -> UpdateArgs {
+        UpdateArgs {
+            from_binary: from_binary.map(PathBuf::from),
+            sha256: from_binary.map(|_| "0".repeat(64)),
+            install_path: None,
+            wait: true,
+            automatic,
+        }
+    }
+
+    #[test]
+    fn only_a_manual_update_with_nothing_queued_installs_a_release() {
+        use std::{
+            io::Write,
+            os::unix::fs::{DirBuilderExt, OpenOptionsExt},
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let paths = RuntimePaths::new(base.join("state"), base.join("config")).unwrap();
+        assert!(may_install_release(&paths, &options(false, None)));
+        for directory in [&paths.state, &paths.config] {
+            fs::DirBuilder::new().mode(0o700).create(directory).unwrap();
+        }
+        let manual = options(false, None);
+        assert!(may_install_release(&paths, &manual));
+        // The hourly launch process and a staged binary never build one.
+        assert!(!may_install_release(&paths, &options(true, None)));
+        assert!(!may_install_release(
+            &paths,
+            &options(false, Some("/build/quip"))
+        ));
+        let queue = |contents: &[u8]| {
+            fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(paths.config.join("pending-update.json"))
+                .unwrap()
+                .write_all(contents)
+                .unwrap();
+        };
+        let record = |pending: bool| {
+            serde_json::to_vec(&serde_json::json!({
+                "version": 1,
+                "state": paths.state,
+                "config": paths.config,
+                "latest": { "id": quip_types::CommandId::new(), "sha256": "0".repeat(64) },
+                "pending": pending,
+            }))
+            .unwrap()
+        };
+        queue(&record(false));
+        assert!(may_install_release(&paths, &manual));
+        // A queued update applies first, and so may one this cannot read.
+        queue(&record(true));
+        assert!(!may_install_release(&paths, &manual));
+        queue(b"{not json");
+        assert!(!may_install_release(&paths, &manual));
+    }
+
+    /// The probe is offered only at a terminal and never while `quip engine
+    /// stop` keeps the engine stopped, which says so even without a
+    /// terminal.
+    #[test]
+    fn the_probe_is_offered_at_a_terminal_unless_the_engine_was_stopped() {
+        for intent in [EngineIntent::Unrecorded, EngineIntent::Enabled] {
+            assert_eq!(probe_offer(Some(intent), true), ProbeOffer::Ask);
+            assert_eq!(probe_offer(Some(intent), false), ProbeOffer::NotHere);
+        }
+        for terminal in [true, false] {
+            assert_eq!(
+                probe_offer(Some(EngineIntent::Inhibited), terminal),
+                ProbeOffer::EngineStopped
+            );
+            assert_eq!(probe_offer(None, terminal), ProbeOffer::NotHere);
+        }
+    }
 
     #[test]
     fn cli_publication_refuses_a_path_replaced_during_service_activation() {

@@ -787,6 +787,7 @@ fn publish(
         created_at,
         updated_at: now,
         archived: false,
+        binding: None,
     };
     tx.execute(
         "INSERT INTO sessions(id,root_id,parent_id,active_branch,metadata_revision,updated_at,archived,record)

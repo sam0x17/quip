@@ -1,5 +1,8 @@
 use super::{CALL_TIMEOUT, MAX_FRAME_BYTES, McpEndpoint, McpError};
-use crate::native::shell::OwnedProcess;
+use crate::native::{
+    launch_check::{self, LaunchFile},
+    shell::OwnedProcess,
+};
 use reqwest::Url;
 use rmcp::{
     ClientHandler, ClientLifecycleMode, ClientServiceExt, RoleClient, ServiceError, ServiceExt,
@@ -17,6 +20,7 @@ use rustls_platform_verifier::BuilderVerifierExt;
 use std::{
     error::Error,
     ffi::OsString,
+    io,
     os::unix::process::CommandExt,
     path::PathBuf,
     process::{Command, Stdio},
@@ -33,6 +37,7 @@ pub(super) enum ServerTarget {
         args: Vec<OsString>,
         cwd: PathBuf,
         environment: Vec<(OsString, OsString)>,
+        verify: Vec<LaunchFile>,
     },
     Http {
         uri: Url,
@@ -48,10 +53,13 @@ impl ServerTarget {
                 args,
                 cwd,
                 environment,
+                verify,
             } => {
                 if !executable.is_absolute() || !cwd.is_absolute() {
                     return Err(McpError::Configuration("stdio paths must be absolute"));
                 }
+                launch_check::check_launch(&verify, &executable, &args, &cwd)
+                    .map_err(McpError::Configuration)?;
                 if executable.as_os_str().as_encoded_bytes().contains(&0)
                     || cwd.as_os_str().as_encoded_bytes().contains(&0)
                     || args.iter().any(|arg| arg.as_encoded_bytes().contains(&0))
@@ -72,6 +80,7 @@ impl ServerTarget {
                     args,
                     cwd,
                     environment,
+                    verify,
                 })
             }
             McpEndpoint::Http { url, bearer_token } => {
@@ -121,7 +130,16 @@ impl ServerTarget {
                 args,
                 cwd,
                 environment,
+                verify,
             } => {
+                if !verify.is_empty() {
+                    // Reading a changed file again can take a while, so it
+                    // runs off the async workers.
+                    let files = verify.clone();
+                    tokio::task::spawn_blocking(move || launch_check::verify(&files))
+                        .await
+                        .map_err(|_| McpError::Spawn(io::ErrorKind::Other))??;
+                }
                 let child = Command::new(executable)
                     .args(args)
                     .current_dir(cwd)

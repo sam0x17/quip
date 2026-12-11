@@ -989,14 +989,32 @@ fn a_check_removes_the_temporary_home_an_interrupted_check_left() {
     )
     .unwrap();
 
-    let mut child = fixture
-        .command(&env)
+    // A launcher that ignores SIGINT, such as a shell running the tests in
+    // the background, passes that on to its children, so the check starts
+    // through perl, which sets SIGINT back to its default before it execs
+    // the CLI in the same process: it ends on Ctrl-C as one a terminal
+    // started does.
+    let quip = fixture.command(&env);
+    let mut command = ProcessCommand::new("perl");
+    command
+        .env_clear()
+        .envs(
+            quip.get_envs()
+                .filter_map(|(key, value)| Some((key, value?))),
+        )
+        .current_dir(quip.get_current_dir().unwrap())
+        .stdin(Stdio::null())
+        .args([
+            "-e",
+            "$SIG{INT} = 'DEFAULT'; exec { $ARGV[0] } @ARGV or die \"exec: $!\\n\"",
+        ])
+        .arg(quip.get_program())
+        .args(quip.get_args())
         .args(["provider", "check", "claude"])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .process_group(0)
-        .spawn()
-        .unwrap();
+        .process_group(0);
+    let mut child = command.spawn().unwrap();
     let deadline = Instant::now() + Duration::from_secs(20);
     while !mark.exists() {
         assert!(
@@ -1347,10 +1365,7 @@ fn provider_show_session_reports_the_chats_resolution_and_7_for_an_unknown_chat(
             &ServerResponse {
                 version: PROTOCOL_VERSION,
                 request_id: request.request_id,
-                result: Err(ProtocolError {
-                    code: ErrorCode::NotFound,
-                    message: "session not found".into(),
-                }),
+                result: Err(ProtocolError::new(ErrorCode::NotFound, "session not found")),
             },
         )
         .unwrap();
@@ -1472,7 +1487,7 @@ fn list_models_includes_the_claude_rows_a_chat_here_would_list() {
 }
 
 #[test]
-fn model_flags_name_claude_models_by_id_label_and_alias_with_pi_errors() {
+fn model_flags_name_claude_models_by_id_label_and_alias_with_unknown_model_errors() {
     let fixture = Providers::new(ProviderEnabled::Auto);
     let env = gateway(&fixture);
     let diagnostics = |flags: &[&str]| {
@@ -1587,7 +1602,7 @@ fn a_claude_model_and_effort_apply_to_the_chat_as_one_revision() {
         let ClientAction::SetChatModels(update) = &request.action else {
             panic!("expected one chat model write, got {:?}", request.action);
         };
-        // Pi clamps `minimal` up to the lowest effort Claude offers.
+        // `minimal` clamps up to the lowest effort Claude offers.
         assert_eq!(
             update.change,
             ChatModelChange::Batch(vec![

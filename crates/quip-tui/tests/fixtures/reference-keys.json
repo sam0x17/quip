@@ -1,0 +1,5801 @@
+{
+ "generator": "reference-keys.mjs",
+ "oracle_version": "1.8.0",
+ "node": "v26.14.0",
+ "sources": {
+  "dist/cli/args.js": "25acb952f7dacbf4a9d3f9a126dd5d754f20addb77358d8eff9ef63bf555b425",
+  "dist/cli/auth-command.js": "615c460825f8c1774dfc726a854abcebe90df4c43e7ae23f0eee4250157e3850",
+  "dist/config.js": "08a766271736065c0f0dc978766bc93fbcea5f44dfc58020fafb50c2084c5713",
+  "dist/core/agent-session-runtime.js": "d80e3db0cb1b9d51f49ea1a0e6409c2608082c2c1973fc5bd8834ff660732107",
+  "dist/core/agent-session-services.js": "da0600af052473518c210f548e6aa3cbb5d193f6f9f7ca5660970b498039dc3b",
+  "dist/core/agent-session.js": "6ded6b225eaf0d9e4c33b8df2e7828f62cee45e13f6dee2ea370ef77fee64584",
+  "dist/core/auth-guidance.js": "990e8295236ab4c87763b8e47e0ffa20c2958fd1827d17caf5ddf36d601e5fb4",
+  "dist/core/auth-storage.js": "6c6f5ea4f2ed7e4aa8320258a5de52059df276fea1e50ed51a807b3dd3bfd412",
+  "dist/core/bash-executor.js": "7a8ad5451f231a66834da8284422636db1490f5efff45b7190a9a8174a816f08",
+  "dist/core/bug-report-upload.js": "418fe5448f98c8f1effdf8c4de6772dcdf26a0290ad86b4732b2785903a3e518",
+  "dist/core/bug-report.js": "9bcf5a3673e3fb2626976b8e3adb1c563f45a5bc45dab0cacb6fd0713ddf8d40",
+  "dist/core/cache-stats.js": "b0f3f1030bbc42d4f941b397dd4a311be3a7dda071e97b94b9092a3aacb08fe3",
+  "dist/core/cache-warmer.js": "ffa689c2bfb3e452fcd59bfdd04daa4acaa0230725efac61ec294f79ad078750",
+  "dist/core/client-identity.js": "28add638004ad8027a18bcdb5b910e6f1ebf2fadc4afb67e6380587e9209aa6d",
+  "dist/core/compaction/branch-summarization.js": "0d37a11c22f23538ad10c2c27a90bfe343729e1ce6a6d9ffc9c9595150042a8b",
+  "dist/core/compaction/compaction.js": "8a2fe48e5d783b1e3f679cf625d1b691db3a17f7c3df3bbd537888b07df08feb",
+  "dist/core/compaction/index.js": "2ab40284c2650bf3c3f195442be00497f0ee3cb726ac47c29bfa4b3ae209697e",
+  "dist/core/compaction/utils.js": "68409c9ac824176e86be7a3a922dbc77dae77da8b612039c235eac7de6c6931d",
+  "dist/core/crash-log.js": "c525de3ccfff300a096ad25f4709fb9c2be9c73e06805bf924af7937d5624fa5",
+  "dist/core/defaults.js": "13196dce2ddb143f6f4c28af2e34374f84004e50c7b71ba7b900e1acf84479b6",
+  "dist/core/event-bus.js": "f96a9a13071b2832955608387bf2482bcaf5310ce667f32f85a0d5bca44f08e3",
+  "dist/core/exec.js": "7301c1656cc47bcadc9211c757cec2268940d9f250e51e50935795835469646b",
+  "dist/core/experimental.js": "5f7bbd84272cd80462e57381d730b014691fe2a4edd6d885826defd23769de87",
+  "dist/core/export-html/ansi-to-html.js": "6c6ebc04b69de3f1867eb85b7add23415527a60f5895693635c4f2ef3497dd5f",
+  "dist/core/export-html/index.js": "86f78311909f9a6b5580f0ab92dc1c6f37daaa564d26b80424ec07ea9ab10fb7",
+  "dist/core/export-html/tool-renderer.js": "696f4987fec62b6721181832bef33cc9943bc95de727dbd4fd4589fc8e901c81",
+  "dist/core/extensions/index.js": "9a99fd14edb60079a3c604d6045cbad7d461c3ba1ce88331f5d549372f14c46d",
+  "dist/core/extensions/loader.js": "5683c2a96a8eb6e311a10cf9dd11b82aaa5ddbffbf404bfca59906de7338e4e9",
+  "dist/core/extensions/runner.js": "814277a2f35bb22bb950a5b73a61958936f790a2d6c2ad51cf94b6f73252649b",
+  "dist/core/extensions/types.js": "447039081a7808371e07d85bacc719a11eea7b66f291b9949de33ef952a809fc",
+  "dist/core/extensions/wrapper.js": "ea82999a05ca0af25ed31e76aaaba6e5ce6b99b5fcde3681f0d74766e4935247",
+  "dist/core/footer-data-provider.js": "77965f5510d48f0cf3be47f894a3902255e8f4e1c19c97b6801749472ccc8a68",
+  "dist/core/http-dispatcher.js": "f9aa2c81b0a5958ffba6368506f24c9b202904c234ada19494cdc9c4a1d0e97b",
+  "dist/core/key-id-schema.js": "87a0cdcb0b8b7cdd45939b23862b2451d3505181fd6d38832abcc3cda97e37cc",
+  "dist/core/keybindings.js": "e73196086094e3124ed2f90be02ed1fc9d88ef09a5b1bd6a4b7644b5790b22bb",
+  "dist/core/mcp-servers.js": "7a8b6548154689cd19d86feccb95497741d30197becc1b5075e461f44c754cde",
+  "dist/core/messages.js": "47736f10fc5853e140a065b7acef7a9e59d85818b82678150b9a921f9ca0308b",
+  "dist/core/model-config.js": "f03200776dbefa9171da850724e2e2eb20d865768feb0cb3f5b9e5f3260d13fe",
+  "dist/core/model-registry.js": "588fa2d8df563fe0f41c99e54ecad1473cd325937b208cc1c3e103a8a032d0a1",
+  "dist/core/model-resolver.js": "052b5b3dcfdcbb6c5de0c71e299b2494578ada2f45ddd2222891dcbebd2ac06d",
+  "dist/core/model-runtime.js": "0f05531e14ed5309b109a63256e9c9a9a4068d6921cb372b7c8375a93414be58",
+  "dist/core/models-store.js": "acef4e29470ea2ed5adc4f8e8d4981e9214c79ebf4e7eba4ad705ff81da68ed4",
+  "dist/core/nested-tool-calls.js": "62a69500b63b1967e350305aa5f6762345ceb397fe5c5e7f6e6ca6c8fc16c034",
+  "dist/core/output-guard.js": "e860db94650c57e07582c300983671737bf9e796682193b498f75e3dd72e9024",
+  "dist/core/package-manager.js": "db92df3588310524b388517bf90966eeaf60a3b60a98e63ae1dec7c1c387917b",
+  "dist/core/<name>-ai-schemas.js": "1bb7c31c57b5af6282b406679c5bc2b10f1d5009b62491fb72f3c069cec98874",
+  "dist/core/<name>-manifest.js": "8dafb501cc0bba5482cfb8c5c90a4fa3b534acdd08abd4c8dc5df0c94d85e876",
+  "dist/core/preferred-providers.js": "e2eeb5937c2a347fbaba57dfcce83e9f6bdaa2a1955f327b014c6f2ffdf50bd4",
+  "dist/core/prompt-templates.js": "b99a3882ebdefd5b61b7d91a1a77b1a110baf60a8ed204e008e267e604a18b2d",
+  "dist/core/provider-composer.js": "b12d8250a2cc2b7da2690ba5de590eaed130b260e14875280143f1a60f81aee2",
+  "dist/core/provider-matching.js": "bac10b2e516c04e40ec64f2726587bb96bfa328a5fa6050f2119e3801a53d552",
+  "dist/core/radius-mcp.js": "84967f4698d4641028bc760f5cd019623544d6ebd8435e6d2f9b72efb461fd9f",
+  "dist/core/radius.js": "77a176382cf428c011cd466320379e3de6a581a8622e9bd18a77b6284bfd7c3c",
+  "dist/core/remote-catalog-provider.js": "9d42a0d994705e45f85af314069a73ce645b588a691c13a9c1774e42dd2e781a",
+  "dist/core/resolve-config-value.js": "8c4b3f7d9305d7bdd54e1e036f93f8e6520b991b8e7b68bd9bf759c90b058886",
+  "dist/core/resource-loader.js": "86a7f4c1112f11a198ce2f23b4abfd1fb534a003ce0afa226b2b6de655a32295",
+  "dist/core/runtime-credentials.js": "d89cc868493c450f4f0f3fc47b925048c6b3ca86bcab0b575338de5d9c5ac6db",
+  "dist/core/sdk.js": "3a7c93000e0f84b4e6c8460dfdc3aab0f823bd6490cc1cf36183e5677feffb18",
+  "dist/core/session-cwd.js": "28cca49f725acb3babbd7d19975dc7c6ce1092f8131024d12eec6ae6ecc32123",
+  "dist/core/session-export.js": "cb5debe26dbad9fb650bffc70e2c5fb81fb773ae5e8d6ac5bb6a3d2179c6b47d",
+  "dist/core/session-manager.js": "df73493eb63a0309db2bb1a080c5e8ccd6ab1196db787de058bc9bf2c575cef8",
+  "dist/core/settings-defaults.js": "3319cd61f1e52e4aa3d76fdd4a0a65bf90bfeee01c513f48777bec462683356f",
+  "dist/core/settings-manager.js": "de9acadb8e801210a13057fe598208dbe2ffc34f26582156c8ec845a37945f11",
+  "dist/core/skills.js": "42f923888261e538f255f7205d570553054dee0d8fecba6a25b666cf4b5c1e2c",
+  "dist/core/slash-commands.js": "093860b01a21d07ee53457e566f46f238d80f51634092713fae832184e7dbb88",
+  "dist/core/source-info.js": "8785b8ea42e12023ed2b81c5af81eb9e96e964aac8cf76db1f250b07c9c83537",
+  "dist/core/system-prompt.js": "5f68e89c31ba3d4d1af8ad2bfd0c7c548879d47ee6ab4aabee50a826100da32c",
+  "dist/core/timings.js": "9bec37f6fcacd80ca07ad7bafdc6aec91821f691698aa9d81dcdd2d7d5b08531",
+  "dist/core/tools/bash.js": "5ab52ebac7060b2cd239de12830f1dd882a55771846f2e397b424458762645e1",
+  "dist/core/tools/edit-diff.js": "d1a87b8fc68ae65843352f30ee8430a649177d47fb5a04480200620d7cc9cdfc",
+  "dist/core/tools/edit.js": "6e7fa99a8ac15e8a42d56158f52bd49c68a977a530a143f162858f755af572c5",
+  "dist/core/tools/file-mutation-queue.js": "cd300f1ecae2b8d45a7c69011221f4f2e4e289865bf879df537c859889f26e5b",
+  "dist/core/tools/find.js": "97dd507d15d0cb6b789ff1edfa792a672213015af3ebf56b9e7cc6fc39571190",
+  "dist/core/tools/grep.js": "99187a58f9aeae86c70889f7beeb0e8a516d831c87fe7068def84dc068ead922",
+  "dist/core/tools/index.js": "16a517a54e2aa1386fada22cbef63205ca11463394f95fd20d74bee6fb2898a3",
+  "dist/core/tools/ls.js": "77ea89d293116dd791d3f7e7259dd6c4e2f75aef05060a3eba96f3e1d6a8ef5a",
+  "dist/core/tools/output-accumulator.js": "c0a41d07ce6aa75d2459b853cb77b450852763ad478f471dc3178bba71e45215",
+  "dist/core/tools/path-utils.js": "76acb2622a7f4f54c871a553501340829580f0f9caad627e7dafb8aee8b449af",
+  "dist/core/tools/powershell.js": "81a5e0474add2ac13c1b7566d9f327b577f7b3379ab6469baa46e4614605e7f5",
+  "dist/core/tools/read.js": "0fa71ef3202dbb88ad002d14cc211ab12ed1a6d2336ff07441810016027122bb",
+  "dist/core/tools/render-utils.js": "5e75cc6fe1282f49964ca226427ddece50804240fd694d4b80cc613269c004d9",
+  "dist/core/tools/renderers/bash.js": "28e16746801950e666095a637be24c94efb0233649176cb1435a069c061c2448",
+  "dist/core/tools/renderers/edit.js": "90ca50520751322cbfb72c43e2fd728ca01205858d6444d6abf4601ba31e51ba",
+  "dist/core/tools/renderers/find.js": "19287d358bae49a8f1c72eab080c43668a83d808050bff36aa57af5d6b4f6497",
+  "dist/core/tools/renderers/grep.js": "aa76091451d7643727ae633741f9b1b6cbac648c244ac8f14ec0b2dc8fa1ffd3",
+  "dist/core/tools/renderers/index.js": "e2f49f1778458397218f18227856e334457dd2a4c21ead9a892ce9349264efca",
+  "dist/core/tools/renderers/ls.js": "581ec2783a2bf806ee84e983f54451c162a580767b8fd8a30ac3cf7f9b41dcca",
+  "dist/core/tools/renderers/read.js": "96212bc17d5c7a5688e08e9b6210d4b1fb49e8418072b848962f9d07f707002d",
+  "dist/core/tools/renderers/write.js": "9881da7a47054144870a1ae91137225c47c11146ff12a10822486bd4b7b64ac8",
+  "dist/core/tools/tool-definition-wrapper.js": "02fe785c52294d14216605d40d5592ac2accd1a3125891523e2a6c87feb5810c",
+  "dist/core/tools/truncate.js": "544b9c46a87e0bc2751919ce6ef37a47038cdbee5655b3723e7c24fe7a4db5ae",
+  "dist/core/tools/write.js": "0e9daec15a5001cafe651db391aed63a463c346d29b60e6dc91ef09477fd22f5",
+  "dist/core/trust-manager.js": "c06b3eeaf4f613962d2ce36d03abf952e64a0bf706de67054a0340f4477937d4",
+  "dist/core/usage-totals.js": "bf4f1a74e72ee1b615f9ebb3bc68898de7b622d996136c852266bd13d29f0058",
+  "dist/core/virtual-models.js": "83f1a9caa7bcd4cbf1ac84c157b0eeb2d5009f85a7f6f4265383b5e2edc323a5",
+  "dist/extensions/mcp/config.js": "ccea4f04819902f2f42488f35334b351955421411bd26f21a1d1691768b770b7",
+  "dist/modes/interactive/bug-report.js": "a367a8873f46cffba53868b314d34cc013269c0d6f2efda62893e8de57c6693e",
+  "dist/modes/interactive/chat-viewport.js": "77ff3d8a3f20950a95cc3b758ab04ee7cffdaba5a490a2390626e781ae30f70a",
+  "dist/modes/interactive/components/armin.js": "1bd9393c24fab3ce80d976caa416d30b4a2095dd3bf9548c1455ab6976462a94",
+  "dist/modes/interactive/components/assistant-message.js": "e0eb20c46afce9bfe0294b2a4f8412312f2575c01344107f7a43ee4eccd71dd5",
+  "dist/modes/interactive/components/auth-url.js": "a1f0b220b97462299118a66a3284961b6756f9fa623f07eacc4d89ee99609131",
+  "dist/modes/interactive/components/bash-execution.js": "9ccf59a85ba464483b3b8219b1d9adc22cf31bd7dfcd0e800805674bf8b1186c",
+  "dist/modes/interactive/components/bordered-loader.js": "2f85321883ecdbfded929b565542393c13b26361f0d02a6e239ea63f211222d8",
+  "dist/modes/interactive/components/branch-summary-message.js": "c609720bb2db8351ce69c71a1502ac33af6423185131d2dba9ce53d6744c178f",
+  "dist/modes/interactive/components/compaction-summary-message.js": "5431ee732f8a7c755aaf8aece8a62e59c1ef2762871382efb1e287d85ec84411",
+  "dist/modes/interactive/components/countdown-timer.js": "d488a8ab9f258038e8d6b1dd221067aafa741660b65967f0195caadb31f9e8c6",
+  "dist/modes/interactive/components/custom-editor.js": "2252e212d921d42c260ada76047caad80516759a7094f5d55f7b884203da52b3",
+  "dist/modes/interactive/components/custom-entry.js": "5ba8128eb920003a866624469a0c6fa61296c843b62b8a660ca674b5d3739286",
+  "dist/modes/interactive/components/custom-message.js": "be0e708c2cac61e49c1708d52e8adad7bdad80d7e08bd4dff26f65c40949e688",
+  "dist/modes/interactive/components/diff.js": "22df9374a924040b64d11537c7ecb4707252cdbd6d9a3a798a02e35e8c8e6c16",
+  "dist/modes/interactive/components/dynamic-border.js": "bf7d221ef1c6f2334a6a6b247a1554ebad018931417c651065689802ab7fd2e9",
+  "dist/modes/interactive/components/earendil-announcement.js": "4cad6d3b911979f13e6cf8cee0e495726f0e947b988c18554b8d263e02ca5eef",
+  "dist/modes/interactive/components/easter-egg-3d.lazy.js": "92daf5cec1f63702b8d216b14ff793b29cee942148bd3ded97be2e0ddb60f3b6",
+  "dist/modes/interactive/components/extension-editor.js": "3f2e3ff2ab37026548956782616b2b7a1cb312604cdad94a211113272c7d44ed",
+  "dist/modes/interactive/components/extension-input.js": "b4400ff663adf7be626c0ce4e353174c54223458f3aec94d53cb033c98e29934",
+  "dist/modes/interactive/components/extension-selector.js": "61d1cf9c3798b75462530fbdf7499f04511994eac1b70140a3448651c9555ddf",
+  "dist/modes/interactive/components/footer.js": "55b8492fb4ccda5e8f53a3a1882f091157dd85e08c9577db2f05e36020b22b88",
+  "dist/modes/interactive/components/keybinding-hints.js": "8f9fa24a06f2cb234d5a91967129c2a415b17a2c42229afe6f24b1b75ba7dd56",
+  "dist/modes/interactive/components/login-dialog.js": "84327aed0e8c57c4a49faabac91b453b0fb820d7d6b704752f88a7931bbc0d19",
+  "dist/modes/interactive/components/markdown-transform.js": "b2c110fde054302807495a356f5fb35c5c53d80141829b65044053ad4a66f444",
+  "dist/modes/interactive/components/mermaid.js": "df058761d3c3c016cd1427dd39f76d40b3939991980ba731797857cbc360b2b5",
+  "dist/modes/interactive/components/model-selector.js": "540e1aa66416ad2677977f061c4dc96fe6a42f0cdc364d559c0695080abaae56",
+  "dist/modes/interactive/components/oauth-selector.js": "25b50788f0302b42bd9492b7e409bb691ac45dd917adca8f07ad4ef33a3aba4b",
+  "dist/modes/interactive/components/<name>-logo.js": "10b6164c7a4bf4d94bb9a3975f82131ab02f294b3d60ed7ee225c7c5bf3bdae2",
+  "dist/modes/interactive/components/provider-brand.js": "a1d715649899078e8b26c2e9ddb46e7f1f2b0a4fc00954261f2854ca7a32fa10",
+  "dist/modes/interactive/components/radius-login-selector.js": "33a69c8d03d77239af7ce94858b1d146e3ca9ff04b717c0ed60062da9897a00d",
+  "dist/modes/interactive/components/scoped-models-selector.js": "4a2bdac5ac710294c3bc69dc51be6364e5f3a16b8dff8900e2dd8b8f44e45ea4",
+  "dist/modes/interactive/components/session-selector-search.js": "45104ee97cff4995f7e419e97af67152723e868823817ea511971e874c9fc137",
+  "dist/modes/interactive/components/session-selector.js": "d2f14f3100d11d6c10cdf38a0145cddca0ade3a21c3f03aa767b83ceefc45320",
+  "dist/modes/interactive/components/settings-selector.js": "27691bbfaeef1c1d77d54a367f364f717040ef1efbf033845c6fd9f283374a64",
+  "dist/modes/interactive/components/settings-submenu.js": "e6f06bf73c0b507a28de9fb6a3bd3ff5727e881a3d132e56fbb39529a29199e4",
+  "dist/modes/interactive/components/skill-invocation-message.js": "badfbb24b7e34cba68130acdf208547f4fe65872aa1e8827973c2c3d09a6fe60",
+  "dist/modes/interactive/components/status-indicator.js": "bf3ba6649b4018d3c7a795911aa6417cb9399efad56667229ef91450ec60e0d9",
+  "dist/modes/interactive/components/themed-text.js": "575d5d432ebc394903dcfb148b2a7ac96d0bae5c2324dde10691f2413466d5e8",
+  "dist/modes/interactive/components/thinking-selector.js": "b440306cca077ee85929f608819e233649998a8f0b65c8db40eeb0cb14b12406",
+  "dist/modes/interactive/components/tool-execution.js": "d3a8bafd64d526ad1ace264b0d6e75a7fe099c1ad9ac0ccbd9eb8845235a29c9",
+  "dist/modes/interactive/components/tree-selector.js": "1b274b0052854f397208d5baf385bf7ea67a7683a5b04bf79f9817ee4629607e",
+  "dist/modes/interactive/components/trust-selector.js": "e802fa526383a0b27b40db2fd74520caecc29bf12b2034b62c7cfd51ce3ebfcd",
+  "dist/modes/interactive/components/user-message-selector.js": "18e147c382db2da07dc295113a51cfe163a86aa7ba832808aae31f2364212720",
+  "dist/modes/interactive/components/user-message.js": "a8b42cbc8f6400c96d093a953f9b8b4ab7f3d712bc43f2e051a7c0f666ab02bf",
+  "dist/modes/interactive/components/visual-truncate.js": "280fdcf2d05589fd3eba7a69b6d11f3fca310237ad5646833984303dae13ae29",
+  "dist/modes/interactive/external-editor.js": "c434b823460c516b84bd8b26caaad840f82f3afefeceba0be5ce90ba99ae95f8",
+  "dist/modes/interactive/interactive-mode.js": "ae3f7116e661657cb001e8fd0c1428d8438ec627ecb92191d2f03686f46ac56d",
+  "dist/modes/interactive/model-catalog-refresh.js": "e9947a5e9330b6ace4bcdf15aaadbe304eb0adff2e0928386b87e55485d2f2be",
+  "dist/modes/interactive/model-search.js": "934ba6a0bd884263e92ca28c843461e2758836db6a5dbfdef3b5324b6a1a3df0",
+  "dist/modes/interactive/program-resume-reporter.js": "0e4a9425fe656926d31ef7ca8f15dd97d4e7e72144dfdd1610df1cb9300bf452",
+  "dist/modes/interactive/program-status-reporter.js": "6641f005ce01aaa66ae09883a7363c641e27e185dac3926ef22ffa36e37a7e36",
+  "dist/modes/interactive/session-share.js": "3545f816961e8b9ea1c83c2fe4ccf004bc9f5f9efe22874dfd9fa5fb0c0996e8",
+  "dist/modes/interactive/theme/system-theme.js": "da08e8d7d95fad032e08de47a2848c497a0d9c90a00955142936ba30f09d69e8",
+  "dist/modes/interactive/theme/theme-controller.js": "a2eb66dbd859a12bdc5349731704d2fdcea4a3bd60b81091e42b4ea0f465de8e",
+  "dist/modes/interactive/theme/theme-tokens.js": "13e1374e108358de6ce88b332a58a76c01a80d8659106cdd65fc2dc150708742",
+  "dist/modes/interactive/theme/theme.js": "7bd38c95978644387b95cb864e7d4826a3f7e8e7ba0f7c3dc6917a54c5f55497",
+  "dist/modes/interactive/tui-renderer.js": "4c420a641ee6c0cb4b22677f97a11bc2da580b2b1f31ba56ac6f4e8df7bbd429",
+  "dist/utils/abort.js": "597948e1f340dae1a5c0b6830395e1adce847122c00e6ceacb3e4cb94472684b",
+  "dist/utils/ansi.js": "8218ad7cca4e4dbb0ac13f8b4decc78626ed87dc35cf7841ba34dbffd9db68b7",
+  "dist/utils/changelog.js": "f19ee8ad9cde13ce0c82ffc4c0952ef0a35e2735a56b784c887650ce012b2c1a",
+  "dist/utils/child-process.js": "cfc7b3361e42b61ee75aecc2b436ff7462f7e4431b4b646da7166f3c5706c9b8",
+  "dist/utils/clipboard-command.js": "0217e7833c895a814f714b50b82482603168f27fe46424d67f6b57aecbf38114",
+  "dist/utils/clipboard-image.js": "892715d6a630c72f9d6d462e63b3cd3d91351a276f5c5731ac39578d11a31519",
+  "dist/utils/clipboard.js": "827e4cd774a522ffa6d2ccb74c0ca912614c49f1470c1a438bd51d4f7b3b6eef",
+  "dist/utils/exif-orientation.js": "56b7a7f9f9e6e357fd0d93f3245382e1a0fce795bda3aa8af94448182f09d475",
+  "dist/utils/flush-stdout.js": "180a28cddda4ce237b5f6482c9151fa72f2a64f47088e9ec3717eba913b2fd53",
+  "dist/utils/frontmatter.js": "3e1a0e99ecc419748d87202a342dd315160764cf8588551cefcf780208165da5",
+  "dist/utils/fs-watch.js": "63dd709b28ea300f7200d236154f21ccc31a174a6052ca46a9be8064e2bd44e3",
+  "dist/utils/git.js": "ff37bd23b2a2b39478e8f6959812ccc9c9b36ed87782894475b96945fb7bf35b",
+  "dist/utils/html.js": "c66d54969546b4e1d67ecf074a2fbd6ef89c7c3b9bb81c8037e5785694ae844f",
+  "dist/utils/image-convert.js": "12387e0f5d6575e8037556b9703cdac7eee61584d7e1788bc6e24310612b8799",
+  "dist/utils/image-process.js": "275b252679b76476d7f83042a9771c77d46321b9d7a3e20e1f8365b2eff2254e",
+  "dist/utils/image-resize-core.js": "3eac5f498141a6256aab4c318761edb95352f77602e7a89e26eaaff4d48789d6",
+  "dist/utils/image-resize.js": "aac2288b292c9c036c23b898d194291b7bc14cc3c296da5df1c929aaf4e1f348",
+  "dist/utils/json.js": "af872ad0c998359d86a61b0b60079f39c2bb8aac94bfcc9e084db42c5b889782",
+  "dist/utils/management-http.js": "7c25b3d8d0f6069cfa9324bc9937a43849821dc4ab45e97c2988d85118832726",
+  "dist/utils/mime.js": "36bdb72fc40d809ab5f69e80ecd54651d4131661e92cf7dcec7b719f139badcf",
+  "dist/utils/open-browser.js": "32ad205bc422b5fce56ddaaa2bbc4d853e613ef9bfee9fa2f53bb2d38ab41a62",
+  "dist/utils/output-files.js": "96ec855bc21e3008b5c7f8ba37636a3f6c5e7bed262671f1cb8d0b90a5385a7c",
+  "dist/utils/paths.js": "1ec599ce7dc000d4684d66dfe0a1a17159fd8fcf04261a1c8aab5c33cb856043",
+  "dist/utils/photon.js": "37ec7989cc2a54a8498099c6b20c10c29c5455129b92222f492472c42e612406",
+  "dist/utils/<name>-user-agent.js": "75f80240d4a3c63d4ac37e4a6cdef16d4d384667fcfb769897ad4359003f404f",
+  "dist/utils/shell.js": "f5f6faae864413571da1afdae91325b0307decc53d08c9cc6fa2e3941a28a660",
+  "dist/utils/sleep.js": "927f6c162c69ca902c8ab3d35b96f8cef831448de364cf4d8054d32fec310de4",
+  "dist/utils/syntax-highlight.js": "e940f704f8527a3ed8f32f7c0882b6c86fefc1d47815c1104841eb9943df6ca4",
+  "dist/utils/text.js": "e5520be5740ddb7d67ebd09ef33ea2aee2e360925593ad3a7842b6534304a0f3",
+  "dist/utils/tool-result-images.js": "455ca6c514d0b3da8342e3538ff94864a6ac295e2746a5b983788f9f17791042",
+  "dist/utils/tools-manager.js": "82530942dd291633d3c1afe0f09c2deff746582c8e2d665a75c6e11dd4e70eaf",
+  "dist/utils/version-check.js": "0c1e8df5aea8f10869d2a1bd11b696498d35757e13427650754124d039422eb8",
+  "dist/utils/web-url.js": "fe03de0d966bc763aa3727aa2c8dbba82e81fe3356689cc02462c93f2da785c1",
+  "dist/utils/wsl.js": "f0ed090a430096fea969cc743c4a373106ef10fe18b2d6ad1102169c78a6f701",
+  "dist/utils/zip.js": "1ce5cceedf15c981717527cef36a530b4ffc40bba700a317e5c96a1d483e8744",
+  "node_modules/@earendil-works/<name>-tui/dist/alt-screen-search.js": "4ad2383b4a7480584d22ffcd6b472a7556fa54fd4516d9ab8ba16a846fe16cd0",
+  "node_modules/@earendil-works/<name>-tui/dist/autocomplete.js": "b42e20a04df31aebdf16cc43e72cbe8bf3ae05f717cf9f75a50130622a9fcb5f",
+  "node_modules/@earendil-works/<name>-tui/dist/colors.js": "330cc45db7f9d6f2987ec939075f9142fdad58bc77989e2d0b2204389c5e0370",
+  "node_modules/@earendil-works/<name>-tui/dist/components/alt-screen-flash.js": "6ca2016101ca570a94fdaa18bfe8edbc6734243cb5363d21110e809fcd47db12",
+  "node_modules/@earendil-works/<name>-tui/dist/components/box.js": "f5681f49c319f85a85ccd4b9d67d6fe9b968b43f493e85f59cc23b492097b3cc",
+  "node_modules/@earendil-works/<name>-tui/dist/components/cancellable-loader.js": "9fcffa6a7faeafe4686d1b78f375d3b03c465552faaf308ee9a44169580b3467",
+  "node_modules/@earendil-works/<name>-tui/dist/components/editor.js": "f53dbde3af597d2a071f1c9b4da8e3f9019b1a5da42a5b063d3ec1356ed30d49",
+  "node_modules/@earendil-works/<name>-tui/dist/components/h-stack.js": "b4cf1819879bcbbf20f2cfd3a5d5960b92c7f69308310d2ad44f0dbae4ed9c0f",
+  "node_modules/@earendil-works/<name>-tui/dist/components/image.js": "918d93b63767fd67543dc23c20709da6a621cd627b52f43e2f87d3b73ab0a9f2",
+  "node_modules/@earendil-works/<name>-tui/dist/components/input.js": "8b83d00139955e370e2975fe1bf619a2693b75128ad328bec2e9b4c343d2bb5e",
+  "node_modules/@earendil-works/<name>-tui/dist/components/loader.js": "3bafc056e7161caa1a6ba684116345fdd8ba276a4f3774146642442b65dd49d6",
+  "node_modules/@earendil-works/<name>-tui/dist/components/markdown.js": "8691c7a974a30df5df65c5763f4f4851a3b98002836246d319248ef3dae01c2e",
+  "node_modules/@earendil-works/<name>-tui/dist/components/mouse-region.js": "944855dfb436b93905056157deb5c056e25a838529cc60d4987654aefa47cd26",
+  "node_modules/@earendil-works/<name>-tui/dist/components/scroll-view.js": "601b994d4700c9825b178bbdbc32344dc090be01e2f372282d0e4b67e8aa87cf",
+  "node_modules/@earendil-works/<name>-tui/dist/components/select-list.js": "873255a3376c3cf3ee16e14b535b701fb582adab0acc1949867b8f0810447cbd",
+  "node_modules/@earendil-works/<name>-tui/dist/components/settings-list.js": "1ed556c29fa4106c4d76b75ce0a148bb46d5ebc364065c7d3c1882d8ffe082ef",
+  "node_modules/@earendil-works/<name>-tui/dist/components/spacer.js": "72b1bc30e7f2b34ca548b0e5f3a4b596d47538d53be02877fb1686595a107bc3",
+  "node_modules/@earendil-works/<name>-tui/dist/components/stack.js": "02b4dafebc728f1c0e8d01b5cc330f82eb760c58bc71c5cc9bff6d98bf34dbf3",
+  "node_modules/@earendil-works/<name>-tui/dist/components/text.js": "3d20f9aec7870f17728dfc7bd26b215b5cb3b0a84ab3df2a275d0da438fb4269",
+  "node_modules/@earendil-works/<name>-tui/dist/components/truncated-text.js": "32c182d7faf44306d4e6937a0324a1f88b1acabbbe3fa8f385ef99ed9d9e090d",
+  "node_modules/@earendil-works/<name>-tui/dist/components/v-stack.js": "7b6e6f6e1fbb037f33a8238ab02ec9e6e5f65fe49029bb430acd59c40148bfa4",
+  "node_modules/@earendil-works/<name>-tui/dist/fuzzy.js": "52cb2831cee3b36cdeb3daadcb9f65a9045cfdcd1711e27657eab1fb4aeb8e13",
+  "node_modules/@earendil-works/<name>-tui/dist/index.js": "c9593f63f212838d882618b8d1a32be13bc14cbaa53b162c10f9b5448579fbf5",
+  "node_modules/@earendil-works/<name>-tui/dist/keybindings.js": "ba6cc18783005dd8e0146af56185012f57a49924879b0452d81c206e5ce08450",
+  "node_modules/@earendil-works/<name>-tui/dist/keys.js": "4682464c38e80897a200562219d2fbd25d6d373cdca751ce282eccd6cd80eb95",
+  "node_modules/@earendil-works/<name>-tui/dist/kill-ring.js": "52212d532f2c5b85ed8977b0f4431f43998c6dc7746d26efc81eb7975b119122",
+  "node_modules/@earendil-works/<name>-tui/dist/latex.js": "9a2055efaee483b038b2f0f663588eb4128153bedaa3c8c314248da00807c5bf",
+  "node_modules/@earendil-works/<name>-tui/dist/layout-node.js": "73c3942b68d52ed29072f1f78184c99d405f9259bb4e24a1b6b0e3688381f7f5",
+  "node_modules/@earendil-works/<name>-tui/dist/layout.js": "d5d545335d3bd1bcb1b693a3fd00389519e045a2199b3890569601097e205a6b",
+  "node_modules/@earendil-works/<name>-tui/dist/native-modifiers.js": "8ec9b2e44a2fb2f7f020f5a72be195742da2da148c91d93d359d829e6c0e07a4",
+  "node_modules/@earendil-works/<name>-tui/dist/native-module-path.js": "3f7c149d50329f897f5c84326e3054a0d5df4c9444250a6839ebe1a4b19db056",
+  "node_modules/@earendil-works/<name>-tui/dist/native-platform.js": "bd3deaa60d547941511128f7bcf40083cff0130a836bd3baf168baee370ccdf2",
+  "node_modules/@earendil-works/<name>-tui/dist/oklab.js": "9aa1e62e9770e7f6f81b204c9d0f039d5f0b5cef017920f6d3e5368520428bfe",
+  "node_modules/@earendil-works/<name>-tui/dist/program-resume.js": "04baa9e233f6a8a32b67df808c88517938a639d4a9db0ba0c435c5cbaee846f4",
+  "node_modules/@earendil-works/<name>-tui/dist/program-status.js": "b1b2e70b8b4b41f79470cd6f616e92507395311d769f1bba2d45b7b6710132fe",
+  "node_modules/@earendil-works/<name>-tui/dist/stdin-buffer.js": "98bce9f37c16024be0630db7ce125a49592ab1788fa5fd2fbb881398ca3d4701",
+  "node_modules/@earendil-works/<name>-tui/dist/terminal-colors.js": "ea51c6eb2eb2101b7f57895936e22b72b6caa8e86125dfa024c0312c285faeaa",
+  "node_modules/@earendil-works/<name>-tui/dist/terminal-image.js": "bf79a35af08aefc4a39b217aaaca96acbb555f066b2ac8b3466b539d52444e66",
+  "node_modules/@earendil-works/<name>-tui/dist/terminal.js": "9c20cce6eecc0f2b386d805b7b8a4de532c27451c0b46098a9d5f96d51f46461",
+  "node_modules/@earendil-works/<name>-tui/dist/tui-alt-screen.js": "7c3074e2f083e65664d50375c472aa5fa7df611356d937f8076cebdc8db8e303",
+  "node_modules/@earendil-works/<name>-tui/dist/tui-main-screen.js": "fef3ed227841de68e28dba8467c7514a47189a9748b49aaac96f0e57d1ef3456",
+  "node_modules/@earendil-works/<name>-tui/dist/tui.js": "de38710a983e5f67d81ad47fa60cdb80971e9944c32e0899fcadb4fe314d3a5e",
+  "node_modules/@earendil-works/<name>-tui/dist/undo-stack.js": "7fbb318db3521aa1fa6804ffe50245c18d9e9f210a85a48e175fae6a629259cb",
+  "node_modules/@earendil-works/<name>-tui/dist/utils.js": "953a1d6eb4000642469db59d10d3d602b10db88f23b6d1db309dcdb8a2ca0018",
+  "node_modules/@earendil-works/<name>-tui/dist/wheel-scroll.js": "8d4eb2d65ec42e97399ff827246bc938cf1c49d887d05a8fa47852ca958dfdeb",
+  "node_modules/@earendil-works/<name>-tui/dist/word-navigation.js": "72618be2d05d6c20d9987d0d74de487335056fa0a00a145687f6106a6ae6b9d0"
+ },
+ "dependencies": {
+  "@earendil-works/<name>-agent-core": {
+   "version": "1.8.0",
+   "files": 6,
+   "sha256": "a9dbdfe10c2552d26f4e87f5ebbb7ec785aaf9da728c2cd6e2a091bc79ead826"
+  },
+  "@earendil-works/<name>-ai": {
+   "version": "1.8.0",
+   "files": 198,
+   "sha256": "2936c54e7b35f421d9d8f8e00a001194ce17a12a3dd4372b462d5885344b62e5"
+  },
+  "@earendil-works/<name>-mcp": {
+   "version": "1.8.0",
+   "files": 18,
+   "sha256": "489c27cb5fb7c21657a28901f7428a163944878baec0b53c2d6b038085526e92"
+  },
+  "@earendil-works/<name>-schema": {
+   "version": "1.8.0",
+   "files": 41,
+   "sha256": "0b0bbe930c91a16b7d69d70a9eee7b5def9eb3614f80c9e6384421c15fa2c38a"
+  },
+  "@earendil-works/<name>-telemetry": {
+   "version": "1.8.0",
+   "files": 4,
+   "sha256": "0666c911a9c323dd9416323b56011bd061dfdfdd81247daf6e4b5d4140b8ba26"
+  },
+  "@isaacs/nonrecursive-glob-match": {
+   "version": "1.1.0",
+   "files": 3,
+   "sha256": "bbb302dbdd1136da0db43e304a2a5e9c2281c344dce71e614875a9c0e7b4f101"
+  },
+  "balanced-match": {
+   "version": "4.0.4",
+   "files": 1,
+   "sha256": "849368c11430f5cef3e8143311f7b61c7007e7e00fd2e70bf1c3d50401d8bb9f"
+  },
+  "brace-expansion": {
+   "version": "5.0.12",
+   "files": 1,
+   "sha256": "54b03fb1ed84236bdea99a88b2b045be06032d796c364b66f75d558f96463915"
+  },
+  "chalk": {
+   "version": "6.0.0",
+   "files": 4,
+   "sha256": "609db371030b6373f384f6781a6345e441a926217f3a97358d0db026a0c84674"
+  },
+  "cross-spawn": {
+   "version": "7.1.2",
+   "files": 6,
+   "sha256": "45791dfe0449e637f8e024a62e0b1165ff0a7af6f2123024e2e4bcb302b01613"
+  },
+  "diff": {
+   "version": "8.0.4",
+   "files": 19,
+   "sha256": "2438630d500c332d87dba9443cc593fd2a951961605124cf30386d04ee6ade87"
+  },
+  "get-east-asian-width": {
+   "version": "1.6.0",
+   "files": 4,
+   "sha256": "ad9aeb19267a6e5fbd0238e4bb5c2ca2a408a5e909c205e558c2af9a217b94bb"
+  },
+  "graceful-fs": {
+   "version": "4.2.12",
+   "files": 4,
+   "sha256": "7d4778e6b6d4fe79c3dce08f3d548d30349bfc8af737749a502c746b75416fd4"
+  },
+  "highlight.js": {
+   "version": "10.7.3",
+   "files": 22,
+   "sha256": "8ad056cf1df29845b68de9539e792a15201cff7385ea2180ab27ced1b23249a1"
+  },
+  "hosted-git-info": {
+   "version": "9.0.3",
+   "files": 4,
+   "sha256": "4d12a8e9e91a717ed78db43e4732cc68143e658c8dbb1d4060038287f457e6e1"
+  },
+  "ignore": {
+   "version": "7.0.8",
+   "files": 1,
+   "sha256": "ccced03cf478188f6fa8d5a3bdfb0e2cd1ed161c74be898cafe79bc9009caeb5"
+  },
+  "isexe": {
+   "version": "2.0.0",
+   "files": 2,
+   "sha256": "9d09ab9c5d8e4772d60b36dcad7a116e9f64c6b85434d4ad9fa8b886b16d606f"
+  },
+  "lovely-mermaid": {
+   "version": "0.3.3",
+   "files": 23,
+   "sha256": "6916eb41781d7ca6ec97f53eb76f52d830333cfe38a9ff850d5f68273c066869"
+  },
+  "lru-cache": {
+   "version": "11.5.4",
+   "files": 1,
+   "sha256": "51755d3f0736cafb39d9360ae40ad1ef733a219b2cc75d958e87f90e20136dfa"
+  },
+  "marked": {
+   "version": "18.0.11",
+   "files": 1,
+   "sha256": "e2a1f0605467120599bc7a85ecdbbe153861785b5fec13b5b27519e407558143"
+  },
+  "marked-cjk-friendly": {
+   "version": "0.1.2",
+   "files": 1,
+   "sha256": "28ce16ed18238cdd3d210bd14591a1b5ddc21d0d982fab1f2f270745dc5f61cc"
+  },
+  "minimatch": {
+   "version": "11.0.9",
+   "files": 4,
+   "sha256": "2ccf6a7208778b6126139f0472f45dd3d0f4cc683c2cc5747d07d567bf12931c"
+  },
+  "partial-json": {
+   "version": "0.1.7",
+   "files": 2,
+   "sha256": "78abe7988429a02d32ff200b114f2a3b006762120709d72216906d99c836eec8"
+  },
+  "path-key": {
+   "version": "3.1.1",
+   "files": 1,
+   "sha256": "bbdd2dcb5b8dee61e50eb4cbac47ab0592db7d720a33bb4509d04f52351fe2b2"
+  },
+  "proper-lockfile": {
+   "version": "4.1.2",
+   "files": 4,
+   "sha256": "dce17f4691adb4c2d16257d8ba29a39290f226f36d8f97767a611fae707c0198"
+  },
+  "retry": {
+   "version": "0.12.0",
+   "files": 3,
+   "sha256": "b07a439cb066de7a88016dcb6679dc59e1c6897c110ab9c4cf7da7d8d075f33a"
+  },
+  "semver": {
+   "version": "7.8.5",
+   "files": 46,
+   "sha256": "0af8c70bbc6d6edca1870d4e26cededf7dedb6de589ab338d62a37615deca160"
+  },
+  "shebang-command": {
+   "version": "2.0.0",
+   "files": 1,
+   "sha256": "dc191f762c4ae2b85ca7574af9a90a90cb3befc026823a366203dfc414452555"
+  },
+  "shebang-regex": {
+   "version": "3.0.0",
+   "files": 1,
+   "sha256": "46d4728da2fb808011d996e24d8f1199c33dca7cd7112349c1d2f3ffc329d527"
+  },
+  "signal-exit": {
+   "version": "3.0.7",
+   "files": 2,
+   "sha256": "dcd0b9aae1f6cdd481a40de8324a305981d85be17d53b80ce70a261b77bdcf0b"
+  },
+  "typebox": {
+   "version": "1.3.27",
+   "files": 668,
+   "sha256": "712f6caa026556b4cf968c1c0a7091a2a2f017aea6aa4655dd477703109d2f54"
+  },
+  "undici": {
+   "version": "8.12.4",
+   "files": 109,
+   "sha256": "5d33587be7790cd793a879ac2bb100ea9068949de08926b80f51ac5999fe03c5"
+  },
+  "which": {
+   "version": "2.0.2",
+   "files": 1,
+   "sha256": "8a3e5f80fc2cd1b1c2ffedad7eb259c3e8089fd2247ab134fa6af765d5baaba3"
+  },
+  "yaml": {
+   "version": "2.9.0",
+   "files": 72,
+   "sha256": "468bc4dcd2ba98e5d79bf174656947f32e6d9a01be550f4de643138bbb10a67b"
+  }
+ },
+ "keybindings": {
+  "linux": [
+   {
+    "id": "tui.editor.cursorUp",
+    "defaults": [
+     "up"
+    ],
+    "description": "Move cursor up",
+    "text": "up",
+    "display": "Up"
+   },
+   {
+    "id": "tui.editor.cursorDown",
+    "defaults": [
+     "down"
+    ],
+    "description": "Move cursor down",
+    "text": "down",
+    "display": "Down"
+   },
+   {
+    "id": "tui.editor.historyPrevious",
+    "defaults": [],
+    "description": "Select previous prompt history entry",
+    "text": "",
+    "display": ""
+   },
+   {
+    "id": "tui.editor.historyNext",
+    "defaults": [],
+    "description": "Select next prompt history entry",
+    "text": "",
+    "display": ""
+   },
+   {
+    "id": "tui.editor.cursorLeft",
+    "defaults": [
+     "left",
+     "ctrl+b"
+    ],
+    "description": "Move cursor left",
+    "text": "left/ctrl+b",
+    "display": "Left/Ctrl+B"
+   },
+   {
+    "id": "tui.editor.cursorRight",
+    "defaults": [
+     "right",
+     "ctrl+f"
+    ],
+    "description": "Move cursor right",
+    "text": "right/ctrl+f",
+    "display": "Right/Ctrl+F"
+   },
+   {
+    "id": "tui.editor.cursorWordLeft",
+    "defaults": [
+     "alt+left",
+     "ctrl+left",
+     "alt+b"
+    ],
+    "description": "Move cursor word left",
+    "text": "alt+left/ctrl+left/alt+b",
+    "display": "Alt+Left/Ctrl+Left/Alt+B"
+   },
+   {
+    "id": "tui.editor.cursorWordRight",
+    "defaults": [
+     "alt+right",
+     "ctrl+right",
+     "alt+f"
+    ],
+    "description": "Move cursor word right",
+    "text": "alt+right/ctrl+right/alt+f",
+    "display": "Alt+Right/Ctrl+Right/Alt+F"
+   },
+   {
+    "id": "tui.editor.cursorLineStart",
+    "defaults": [
+     "home",
+     "ctrl+a"
+    ],
+    "description": "Move to line start",
+    "text": "home/ctrl+a",
+    "display": "Home/Ctrl+A"
+   },
+   {
+    "id": "tui.editor.cursorLineEnd",
+    "defaults": [
+     "end",
+     "ctrl+e"
+    ],
+    "description": "Move to line end",
+    "text": "end/ctrl+e",
+    "display": "End/Ctrl+E"
+   },
+   {
+    "id": "tui.editor.jumpForward",
+    "defaults": [
+     "ctrl+]"
+    ],
+    "description": "Jump forward to character",
+    "text": "ctrl+]",
+    "display": "Ctrl+]"
+   },
+   {
+    "id": "tui.editor.jumpBackward",
+    "defaults": [
+     "ctrl+alt+]"
+    ],
+    "description": "Jump backward to character",
+    "text": "ctrl+alt+]",
+    "display": "Ctrl+Alt+]"
+   },
+   {
+    "id": "tui.editor.pageUp",
+    "defaults": [
+     "pageUp",
+     "ctrl+pageUp"
+    ],
+    "description": "Page up",
+    "text": "pageUp/ctrl+pageUp",
+    "display": "PageUp/Ctrl+PageUp"
+   },
+   {
+    "id": "tui.editor.pageDown",
+    "defaults": [
+     "pageDown",
+     "ctrl+pageDown"
+    ],
+    "description": "Page down",
+    "text": "pageDown/ctrl+pageDown",
+    "display": "PageDown/Ctrl+PageDown"
+   },
+   {
+    "id": "tui.editor.deleteCharBackward",
+    "defaults": [
+     "backspace",
+     "shift+backspace"
+    ],
+    "description": "Delete character backward",
+    "text": "backspace/shift+backspace",
+    "display": "Backspace/Shift+Backspace"
+   },
+   {
+    "id": "tui.editor.deleteCharForward",
+    "defaults": [
+     "delete",
+     "shift+delete",
+     "ctrl+d"
+    ],
+    "description": "Delete character forward",
+    "text": "delete/shift+delete/ctrl+d",
+    "display": "Delete/Shift+Delete/Ctrl+D"
+   },
+   {
+    "id": "tui.editor.deleteWordBackward",
+    "defaults": [
+     "ctrl+w",
+     "alt+backspace"
+    ],
+    "description": "Delete word backward",
+    "text": "ctrl+w/alt+backspace",
+    "display": "Ctrl+W/Alt+Backspace"
+   },
+   {
+    "id": "tui.editor.deleteWordForward",
+    "defaults": [
+     "alt+d",
+     "alt+delete"
+    ],
+    "description": "Delete word forward",
+    "text": "alt+d/alt+delete",
+    "display": "Alt+D/Alt+Delete"
+   },
+   {
+    "id": "tui.editor.deleteToLineStart",
+    "defaults": [
+     "ctrl+u"
+    ],
+    "description": "Delete to line start",
+    "text": "ctrl+u",
+    "display": "Ctrl+U"
+   },
+   {
+    "id": "tui.editor.deleteToLineEnd",
+    "defaults": [
+     "ctrl+k"
+    ],
+    "description": "Delete to line end",
+    "text": "ctrl+k",
+    "display": "Ctrl+K"
+   },
+   {
+    "id": "tui.editor.yank",
+    "defaults": [
+     "ctrl+y"
+    ],
+    "description": "Yank",
+    "text": "ctrl+y",
+    "display": "Ctrl+Y"
+   },
+   {
+    "id": "tui.editor.yankPop",
+    "defaults": [
+     "alt+y"
+    ],
+    "description": "Yank pop",
+    "text": "alt+y",
+    "display": "Alt+Y"
+   },
+   {
+    "id": "tui.editor.undo",
+    "defaults": [
+     "ctrl+-"
+    ],
+    "description": "Undo",
+    "text": "ctrl+-",
+    "display": "Ctrl+-"
+   },
+   {
+    "id": "tui.input.newLine",
+    "defaults": [
+     "shift+enter",
+     "ctrl+j"
+    ],
+    "description": "Insert newline",
+    "text": "shift+enter/ctrl+j",
+    "display": "Shift+Enter/Ctrl+J"
+   },
+   {
+    "id": "tui.input.submit",
+    "defaults": [
+     "enter"
+    ],
+    "description": "Submit input",
+    "text": "enter",
+    "display": "Enter"
+   },
+   {
+    "id": "tui.input.tab",
+    "defaults": [
+     "tab"
+    ],
+    "description": "Tab / autocomplete",
+    "text": "tab",
+    "display": "Tab"
+   },
+   {
+    "id": "tui.input.copy",
+    "defaults": [
+     "ctrl+c"
+    ],
+    "description": "Copy selection",
+    "text": "ctrl+c",
+    "display": "Ctrl+C"
+   },
+   {
+    "id": "tui.select.up",
+    "defaults": [
+     "up"
+    ],
+    "description": "Move selection up",
+    "text": "up",
+    "display": "Up"
+   },
+   {
+    "id": "tui.select.down",
+    "defaults": [
+     "down"
+    ],
+    "description": "Move selection down",
+    "text": "down",
+    "display": "Down"
+   },
+   {
+    "id": "tui.select.pageUp",
+    "defaults": [
+     "pageUp"
+    ],
+    "description": "Selection page up",
+    "text": "pageUp",
+    "display": "PageUp"
+   },
+   {
+    "id": "tui.select.pageDown",
+    "defaults": [
+     "pageDown"
+    ],
+    "description": "Selection page down",
+    "text": "pageDown",
+    "display": "PageDown"
+   },
+   {
+    "id": "tui.select.confirm",
+    "defaults": [
+     "enter"
+    ],
+    "description": "Confirm selection",
+    "text": "enter",
+    "display": "Enter"
+   },
+   {
+    "id": "tui.select.cancel",
+    "defaults": [
+     "escape",
+     "ctrl+c"
+    ],
+    "description": "Cancel selection",
+    "text": "escape/ctrl+c",
+    "display": "Escape/Ctrl+C"
+   },
+   {
+    "id": "tui.altScreen.pageUp",
+    "defaults": [
+     "pageUp"
+    ],
+    "description": "Scroll viewport up one page",
+    "text": "pageUp",
+    "display": "PageUp"
+   },
+   {
+    "id": "tui.altScreen.pageDown",
+    "defaults": [
+     "pageDown"
+    ],
+    "description": "Scroll viewport down one page",
+    "text": "pageDown",
+    "display": "PageDown"
+   },
+   {
+    "id": "tui.altScreen.halfPageUp",
+    "defaults": [],
+    "description": "Scroll viewport up half a page",
+    "text": "",
+    "display": ""
+   },
+   {
+    "id": "tui.altScreen.halfPageDown",
+    "defaults": [],
+    "description": "Scroll viewport down half a page",
+    "text": "",
+    "display": ""
+   },
+   {
+    "id": "tui.altScreen.lineUp",
+    "defaults": [],
+    "description": "Scroll viewport up one line",
+    "text": "",
+    "display": ""
+   },
+   {
+    "id": "tui.altScreen.lineDown",
+    "defaults": [],
+    "description": "Scroll viewport down one line",
+    "text": "",
+    "display": ""
+   },
+   {
+    "id": "tui.altScreen.previousPrompt",
+    "defaults": [
+     "ctrl+shift+up",
+     "ctrl+up"
+    ],
+    "description": "Jump to previous semantic prompt",
+    "text": "ctrl+shift+up/ctrl+up",
+    "display": "Ctrl+Shift+Up/Ctrl+Up"
+   },
+   {
+    "id": "tui.altScreen.nextPrompt",
+    "defaults": [
+     "ctrl+shift+down",
+     "ctrl+down"
+    ],
+    "description": "Jump to next semantic prompt",
+    "text": "ctrl+shift+down/ctrl+down",
+    "display": "Ctrl+Shift+Down/Ctrl+Down"
+   },
+   {
+    "id": "tui.altScreen.search",
+    "defaults": [
+     "ctrl+shift+f"
+    ],
+    "description": "Search the primary scroll view",
+    "text": "ctrl+shift+f",
+    "display": "Ctrl+Shift+F"
+   },
+   {
+    "id": "tui.altScreen.searchNext",
+    "defaults": [
+     "enter",
+     "ctrl+g"
+    ],
+    "description": "Select the next search match",
+    "text": "enter/ctrl+g",
+    "display": "Enter/Ctrl+G"
+   },
+   {
+    "id": "tui.altScreen.searchPrevious",
+    "defaults": [
+     "shift+enter",
+     "ctrl+shift+g"
+    ],
+    "description": "Select the previous search match",
+    "text": "shift+enter/ctrl+shift+g",
+    "display": "Shift+Enter/Ctrl+Shift+G"
+   },
+   {
+    "id": "tui.altScreen.searchClose",
+    "defaults": [
+     "escape"
+    ],
+    "description": "Close transcript search",
+    "text": "escape",
+    "display": "Escape"
+   },
+   {
+    "id": "tui.altScreen.top",
+    "defaults": [
+     "ctrl+home"
+    ],
+    "description": "Scroll viewport to top",
+    "text": "ctrl+home",
+    "display": "Ctrl+Home"
+   },
+   {
+    "id": "tui.altScreen.bottom",
+    "defaults": [
+     "ctrl+end"
+    ],
+    "description": "Scroll viewport to bottom",
+    "text": "ctrl+end",
+    "display": "Ctrl+End"
+   },
+   {
+    "id": "app.interrupt",
+    "defaults": [
+     "escape"
+    ],
+    "description": "Cancel or abort",
+    "text": "escape",
+    "display": "Escape"
+   },
+   {
+    "id": "app.clear",
+    "defaults": [
+     "ctrl+c"
+    ],
+    "description": "Clear editor",
+    "text": "ctrl+c",
+    "display": "Ctrl+C"
+   },
+   {
+    "id": "app.exit",
+    "defaults": [
+     "ctrl+d"
+    ],
+    "description": "Exit when editor is empty",
+    "text": "ctrl+d",
+    "display": "Ctrl+D"
+   },
+   {
+    "id": "app.suspend",
+    "defaults": [
+     "ctrl+z"
+    ],
+    "description": "Suspend to background",
+    "text": "ctrl+z",
+    "display": "Ctrl+Z"
+   },
+   {
+    "id": "app.thinking.cycle",
+    "defaults": [
+     "shift+tab"
+    ],
+    "description": "Cycle thinking level",
+    "text": "shift+tab",
+    "display": "Shift+Tab"
+   },
+   {
+    "id": "app.thinking.save",
+    "defaults": [
+     "ctrl+s"
+    ],
+    "description": "Save thinking level",
+    "text": "ctrl+s",
+    "display": "Ctrl+S"
+   },
+   {
+    "id": "app.model.cycleForward",
+    "defaults": [
+     "ctrl+p"
+    ],
+    "description": "Cycle to next model",
+    "text": "ctrl+p",
+    "display": "Ctrl+P"
+   },
+   {
+    "id": "app.model.cycleBackward",
+    "defaults": [
+     "shift+ctrl+p"
+    ],
+    "description": "Cycle to previous model",
+    "text": "shift+ctrl+p",
+    "display": "Shift+Ctrl+P"
+   },
+   {
+    "id": "app.model.select",
+    "defaults": [
+     "ctrl+l"
+    ],
+    "description": "Open model selector",
+    "text": "ctrl+l",
+    "display": "Ctrl+L"
+   },
+   {
+    "id": "app.tools.expand",
+    "defaults": [
+     "ctrl+o"
+    ],
+    "description": "Toggle tool output",
+    "text": "ctrl+o",
+    "display": "Ctrl+O"
+   },
+   {
+    "id": "app.thinking.toggle",
+    "defaults": [
+     "ctrl+t"
+    ],
+    "description": "Toggle thinking blocks",
+    "text": "ctrl+t",
+    "display": "Ctrl+T"
+   },
+   {
+    "id": "app.session.toggleNamedFilter",
+    "defaults": [
+     "ctrl+n"
+    ],
+    "description": "Toggle named session filter",
+    "text": "ctrl+n",
+    "display": "Ctrl+N"
+   },
+   {
+    "id": "app.editor.external",
+    "defaults": [
+     "ctrl+g"
+    ],
+    "description": "Open external editor",
+    "text": "ctrl+g",
+    "display": "Ctrl+G"
+   },
+   {
+    "id": "app.message.copy",
+    "defaults": [
+     "ctrl+x"
+    ],
+    "description": "Copy selection or last assistant message",
+    "text": "ctrl+x",
+    "display": "Ctrl+X"
+   },
+   {
+    "id": "app.message.followUp",
+    "defaults": [
+     "alt+enter"
+    ],
+    "description": "Queue follow-up message",
+    "text": "alt+enter",
+    "display": "Alt+Enter"
+   },
+   {
+    "id": "app.message.dequeue",
+    "defaults": [
+     "alt+up"
+    ],
+    "description": "Restore queued messages",
+    "text": "alt+up",
+    "display": "Alt+Up"
+   },
+   {
+    "id": "app.clipboard.pasteImage",
+    "defaults": [
+     "ctrl+v"
+    ],
+    "description": "Paste files on macOS, images, or text from clipboard",
+    "text": "ctrl+v",
+    "display": "Ctrl+V"
+   },
+   {
+    "id": "app.session.new",
+    "defaults": [],
+    "description": "Start a new session",
+    "text": "",
+    "display": ""
+   },
+   {
+    "id": "app.session.tree",
+    "defaults": [],
+    "description": "Open session tree",
+    "text": "",
+    "display": ""
+   },
+   {
+    "id": "app.session.fork",
+    "defaults": [],
+    "description": "Fork current session",
+    "text": "",
+    "display": ""
+   },
+   {
+    "id": "app.session.resume",
+    "defaults": [],
+    "description": "Resume a session",
+    "text": "",
+    "display": ""
+   },
+   {
+    "id": "app.tree.foldOrUp",
+    "defaults": [
+     "ctrl+left",
+     "alt+left"
+    ],
+    "description": "Fold tree branch or move up",
+    "text": "ctrl+left/alt+left",
+    "display": "Ctrl+Left/Alt+Left"
+   },
+   {
+    "id": "app.tree.unfoldOrDown",
+    "defaults": [
+     "ctrl+right",
+     "alt+right"
+    ],
+    "description": "Unfold tree branch or move down",
+    "text": "ctrl+right/alt+right",
+    "display": "Ctrl+Right/Alt+Right"
+   },
+   {
+    "id": "app.tree.editLabel",
+    "defaults": [
+     "shift+l"
+    ],
+    "description": "Edit tree label",
+    "text": "shift+l",
+    "display": "Shift+L"
+   },
+   {
+    "id": "app.tree.toggleLabelTimestamp",
+    "defaults": [
+     "shift+t"
+    ],
+    "description": "Toggle tree label timestamps",
+    "text": "shift+t",
+    "display": "Shift+T"
+   },
+   {
+    "id": "app.session.togglePath",
+    "defaults": [
+     "ctrl+p"
+    ],
+    "description": "Toggle session path display",
+    "text": "ctrl+p",
+    "display": "Ctrl+P"
+   },
+   {
+    "id": "app.session.toggleSort",
+    "defaults": [
+     "ctrl+s"
+    ],
+    "description": "Toggle session sort mode",
+    "text": "ctrl+s",
+    "display": "Ctrl+S"
+   },
+   {
+    "id": "app.session.rename",
+    "defaults": [
+     "ctrl+r"
+    ],
+    "description": "Rename session",
+    "text": "ctrl+r",
+    "display": "Ctrl+R"
+   },
+   {
+    "id": "app.session.delete",
+    "defaults": [
+     "ctrl+d"
+    ],
+    "description": "Delete session",
+    "text": "ctrl+d",
+    "display": "Ctrl+D"
+   },
+   {
+    "id": "app.session.deleteNoninvasive",
+    "defaults": [
+     "ctrl+backspace"
+    ],
+    "description": "Delete session when query is empty",
+    "text": "ctrl+backspace",
+    "display": "Ctrl+Backspace"
+   },
+   {
+    "id": "app.models.save",
+    "defaults": [
+     "ctrl+s"
+    ],
+    "description": "Save model selection",
+    "text": "ctrl+s",
+    "display": "Ctrl+S"
+   },
+   {
+    "id": "app.models.enableAll",
+    "defaults": [
+     "ctrl+a"
+    ],
+    "description": "Enable all models",
+    "text": "ctrl+a",
+    "display": "Ctrl+A"
+   },
+   {
+    "id": "app.models.clearAll",
+    "defaults": [
+     "ctrl+x"
+    ],
+    "description": "Clear all models",
+    "text": "ctrl+x",
+    "display": "Ctrl+X"
+   },
+   {
+    "id": "app.models.toggleProvider",
+    "defaults": [
+     "ctrl+p"
+    ],
+    "description": "Toggle all models for provider",
+    "text": "ctrl+p",
+    "display": "Ctrl+P"
+   },
+   {
+    "id": "app.models.reorderUp",
+    "defaults": [
+     "alt+up"
+    ],
+    "description": "Move model up in order",
+    "text": "alt+up",
+    "display": "Alt+Up"
+   },
+   {
+    "id": "app.models.reorderDown",
+    "defaults": [
+     "alt+down"
+    ],
+    "description": "Move model down in order",
+    "text": "alt+down",
+    "display": "Alt+Down"
+   },
+   {
+    "id": "app.tree.filter.default",
+    "defaults": [
+     "ctrl+d"
+    ],
+    "description": "Tree filter: default view",
+    "text": "ctrl+d",
+    "display": "Ctrl+D"
+   },
+   {
+    "id": "app.tree.filter.noTools",
+    "defaults": [
+     "ctrl+t"
+    ],
+    "description": "Tree filter: hide tool results",
+    "text": "ctrl+t",
+    "display": "Ctrl+T"
+   },
+   {
+    "id": "app.tree.filter.userOnly",
+    "defaults": [
+     "ctrl+u"
+    ],
+    "description": "Tree filter: user messages only",
+    "text": "ctrl+u",
+    "display": "Ctrl+U"
+   },
+   {
+    "id": "app.tree.filter.labeledOnly",
+    "defaults": [
+     "ctrl+l"
+    ],
+    "description": "Tree filter: labeled entries only",
+    "text": "ctrl+l",
+    "display": "Ctrl+L"
+   },
+   {
+    "id": "app.tree.filter.all",
+    "defaults": [
+     "ctrl+a"
+    ],
+    "description": "Tree filter: show all entries",
+    "text": "ctrl+a",
+    "display": "Ctrl+A"
+   },
+   {
+    "id": "app.tree.filter.cycleForward",
+    "defaults": [
+     "ctrl+o"
+    ],
+    "description": "Tree filter: cycle forward",
+    "text": "ctrl+o",
+    "display": "Ctrl+O"
+   },
+   {
+    "id": "app.tree.filter.cycleBackward",
+    "defaults": [
+     "shift+ctrl+o"
+    ],
+    "description": "Tree filter: cycle backward",
+    "text": "shift+ctrl+o",
+    "display": "Shift+Ctrl+O"
+   }
+  ],
+  "darwin": [
+   {
+    "id": "tui.editor.cursorUp",
+    "defaults": [
+     "up"
+    ],
+    "description": "Move cursor up",
+    "text": "up",
+    "display": "Up"
+   },
+   {
+    "id": "tui.editor.cursorDown",
+    "defaults": [
+     "down"
+    ],
+    "description": "Move cursor down",
+    "text": "down",
+    "display": "Down"
+   },
+   {
+    "id": "tui.editor.historyPrevious",
+    "defaults": [],
+    "description": "Select previous prompt history entry",
+    "text": "",
+    "display": ""
+   },
+   {
+    "id": "tui.editor.historyNext",
+    "defaults": [],
+    "description": "Select next prompt history entry",
+    "text": "",
+    "display": ""
+   },
+   {
+    "id": "tui.editor.cursorLeft",
+    "defaults": [
+     "left",
+     "ctrl+b"
+    ],
+    "description": "Move cursor left",
+    "text": "left/ctrl+b",
+    "display": "Left/Ctrl+B"
+   },
+   {
+    "id": "tui.editor.cursorRight",
+    "defaults": [
+     "right",
+     "ctrl+f"
+    ],
+    "description": "Move cursor right",
+    "text": "right/ctrl+f",
+    "display": "Right/Ctrl+F"
+   },
+   {
+    "id": "tui.editor.cursorWordLeft",
+    "defaults": [
+     "alt+left",
+     "ctrl+left",
+     "alt+b"
+    ],
+    "description": "Move cursor word left",
+    "text": "option+left/ctrl+left/option+b",
+    "display": "Option+Left/Ctrl+Left/Option+B"
+   },
+   {
+    "id": "tui.editor.cursorWordRight",
+    "defaults": [
+     "alt+right",
+     "ctrl+right",
+     "alt+f"
+    ],
+    "description": "Move cursor word right",
+    "text": "option+right/ctrl+right/option+f",
+    "display": "Option+Right/Ctrl+Right/Option+F"
+   },
+   {
+    "id": "tui.editor.cursorLineStart",
+    "defaults": [
+     "home",
+     "ctrl+a"
+    ],
+    "description": "Move to line start",
+    "text": "home/ctrl+a",
+    "display": "Home/Ctrl+A"
+   },
+   {
+    "id": "tui.editor.cursorLineEnd",
+    "defaults": [
+     "end",
+     "ctrl+e"
+    ],
+    "description": "Move to line end",
+    "text": "end/ctrl+e",
+    "display": "End/Ctrl+E"
+   },
+   {
+    "id": "tui.editor.jumpForward",
+    "defaults": [
+     "ctrl+]"
+    ],
+    "description": "Jump forward to character",
+    "text": "ctrl+]",
+    "display": "Ctrl+]"
+   },
+   {
+    "id": "tui.editor.jumpBackward",
+    "defaults": [
+     "ctrl+alt+]"
+    ],
+    "description": "Jump backward to character",
+    "text": "ctrl+option+]",
+    "display": "Ctrl+Option+]"
+   },
+   {
+    "id": "tui.editor.pageUp",
+    "defaults": [
+     "pageUp",
+     "ctrl+pageUp"
+    ],
+    "description": "Page up",
+    "text": "pageUp/ctrl+pageUp",
+    "display": "PageUp/Ctrl+PageUp"
+   },
+   {
+    "id": "tui.editor.pageDown",
+    "defaults": [
+     "pageDown",
+     "ctrl+pageDown"
+    ],
+    "description": "Page down",
+    "text": "pageDown/ctrl+pageDown",
+    "display": "PageDown/Ctrl+PageDown"
+   },
+   {
+    "id": "tui.editor.deleteCharBackward",
+    "defaults": [
+     "backspace",
+     "shift+backspace"
+    ],
+    "description": "Delete character backward",
+    "text": "backspace/shift+backspace",
+    "display": "Backspace/Shift+Backspace"
+   },
+   {
+    "id": "tui.editor.deleteCharForward",
+    "defaults": [
+     "delete",
+     "shift+delete",
+     "ctrl+d"
+    ],
+    "description": "Delete character forward",
+    "text": "delete/shift+delete/ctrl+d",
+    "display": "Delete/Shift+Delete/Ctrl+D"
+   },
+   {
+    "id": "tui.editor.deleteWordBackward",
+    "defaults": [
+     "ctrl+w",
+     "alt+backspace"
+    ],
+    "description": "Delete word backward",
+    "text": "ctrl+w/option+backspace",
+    "display": "Ctrl+W/Option+Backspace"
+   },
+   {
+    "id": "tui.editor.deleteWordForward",
+    "defaults": [
+     "alt+d",
+     "alt+delete"
+    ],
+    "description": "Delete word forward",
+    "text": "option+d/option+delete",
+    "display": "Option+D/Option+Delete"
+   },
+   {
+    "id": "tui.editor.deleteToLineStart",
+    "defaults": [
+     "ctrl+u"
+    ],
+    "description": "Delete to line start",
+    "text": "ctrl+u",
+    "display": "Ctrl+U"
+   },
+   {
+    "id": "tui.editor.deleteToLineEnd",
+    "defaults": [
+     "ctrl+k"
+    ],
+    "description": "Delete to line end",
+    "text": "ctrl+k",
+    "display": "Ctrl+K"
+   },
+   {
+    "id": "tui.editor.yank",
+    "defaults": [
+     "ctrl+y"
+    ],
+    "description": "Yank",
+    "text": "ctrl+y",
+    "display": "Ctrl+Y"
+   },
+   {
+    "id": "tui.editor.yankPop",
+    "defaults": [
+     "alt+y"
+    ],
+    "description": "Yank pop",
+    "text": "option+y",
+    "display": "Option+Y"
+   },
+   {
+    "id": "tui.editor.undo",
+    "defaults": [
+     "ctrl+-"
+    ],
+    "description": "Undo",
+    "text": "ctrl+-",
+    "display": "Ctrl+-"
+   },
+   {
+    "id": "tui.input.newLine",
+    "defaults": [
+     "shift+enter",
+     "ctrl+j"
+    ],
+    "description": "Insert newline",
+    "text": "shift+enter/ctrl+j",
+    "display": "Shift+Enter/Ctrl+J"
+   },
+   {
+    "id": "tui.input.submit",
+    "defaults": [
+     "enter"
+    ],
+    "description": "Submit input",
+    "text": "enter",
+    "display": "Enter"
+   },
+   {
+    "id": "tui.input.tab",
+    "defaults": [
+     "tab"
+    ],
+    "description": "Tab / autocomplete",
+    "text": "tab",
+    "display": "Tab"
+   },
+   {
+    "id": "tui.input.copy",
+    "defaults": [
+     "ctrl+c"
+    ],
+    "description": "Copy selection",
+    "text": "ctrl+c",
+    "display": "Ctrl+C"
+   },
+   {
+    "id": "tui.select.up",
+    "defaults": [
+     "up"
+    ],
+    "description": "Move selection up",
+    "text": "up",
+    "display": "Up"
+   },
+   {
+    "id": "tui.select.down",
+    "defaults": [
+     "down"
+    ],
+    "description": "Move selection down",
+    "text": "down",
+    "display": "Down"
+   },
+   {
+    "id": "tui.select.pageUp",
+    "defaults": [
+     "pageUp"
+    ],
+    "description": "Selection page up",
+    "text": "pageUp",
+    "display": "PageUp"
+   },
+   {
+    "id": "tui.select.pageDown",
+    "defaults": [
+     "pageDown"
+    ],
+    "description": "Selection page down",
+    "text": "pageDown",
+    "display": "PageDown"
+   },
+   {
+    "id": "tui.select.confirm",
+    "defaults": [
+     "enter"
+    ],
+    "description": "Confirm selection",
+    "text": "enter",
+    "display": "Enter"
+   },
+   {
+    "id": "tui.select.cancel",
+    "defaults": [
+     "escape",
+     "ctrl+c"
+    ],
+    "description": "Cancel selection",
+    "text": "escape/ctrl+c",
+    "display": "Escape/Ctrl+C"
+   },
+   {
+    "id": "tui.altScreen.pageUp",
+    "defaults": [
+     "pageUp"
+    ],
+    "description": "Scroll viewport up one page",
+    "text": "pageUp",
+    "display": "PageUp"
+   },
+   {
+    "id": "tui.altScreen.pageDown",
+    "defaults": [
+     "pageDown"
+    ],
+    "description": "Scroll viewport down one page",
+    "text": "pageDown",
+    "display": "PageDown"
+   },
+   {
+    "id": "tui.altScreen.halfPageUp",
+    "defaults": [],
+    "description": "Scroll viewport up half a page",
+    "text": "",
+    "display": ""
+   },
+   {
+    "id": "tui.altScreen.halfPageDown",
+    "defaults": [],
+    "description": "Scroll viewport down half a page",
+    "text": "",
+    "display": ""
+   },
+   {
+    "id": "tui.altScreen.lineUp",
+    "defaults": [],
+    "description": "Scroll viewport up one line",
+    "text": "",
+    "display": ""
+   },
+   {
+    "id": "tui.altScreen.lineDown",
+    "defaults": [],
+    "description": "Scroll viewport down one line",
+    "text": "",
+    "display": ""
+   },
+   {
+    "id": "tui.altScreen.previousPrompt",
+    "defaults": [
+     "ctrl+shift+up",
+     "ctrl+up"
+    ],
+    "description": "Jump to previous semantic prompt",
+    "text": "ctrl+shift+up/ctrl+up",
+    "display": "Ctrl+Shift+Up/Ctrl+Up"
+   },
+   {
+    "id": "tui.altScreen.nextPrompt",
+    "defaults": [
+     "ctrl+shift+down",
+     "ctrl+down"
+    ],
+    "description": "Jump to next semantic prompt",
+    "text": "ctrl+shift+down/ctrl+down",
+    "display": "Ctrl+Shift+Down/Ctrl+Down"
+   },
+   {
+    "id": "tui.altScreen.search",
+    "defaults": [
+     "ctrl+shift+f"
+    ],
+    "description": "Search the primary scroll view",
+    "text": "ctrl+shift+f",
+    "display": "Ctrl+Shift+F"
+   },
+   {
+    "id": "tui.altScreen.searchNext",
+    "defaults": [
+     "enter",
+     "ctrl+g"
+    ],
+    "description": "Select the next search match",
+    "text": "enter/ctrl+g",
+    "display": "Enter/Ctrl+G"
+   },
+   {
+    "id": "tui.altScreen.searchPrevious",
+    "defaults": [
+     "shift+enter",
+     "ctrl+shift+g"
+    ],
+    "description": "Select the previous search match",
+    "text": "shift+enter/ctrl+shift+g",
+    "display": "Shift+Enter/Ctrl+Shift+G"
+   },
+   {
+    "id": "tui.altScreen.searchClose",
+    "defaults": [
+     "escape"
+    ],
+    "description": "Close transcript search",
+    "text": "escape",
+    "display": "Escape"
+   },
+   {
+    "id": "tui.altScreen.top",
+    "defaults": [
+     "ctrl+home"
+    ],
+    "description": "Scroll viewport to top",
+    "text": "ctrl+home",
+    "display": "Ctrl+Home"
+   },
+   {
+    "id": "tui.altScreen.bottom",
+    "defaults": [
+     "ctrl+end"
+    ],
+    "description": "Scroll viewport to bottom",
+    "text": "ctrl+end",
+    "display": "Ctrl+End"
+   },
+   {
+    "id": "app.interrupt",
+    "defaults": [
+     "escape"
+    ],
+    "description": "Cancel or abort",
+    "text": "escape",
+    "display": "Escape"
+   },
+   {
+    "id": "app.clear",
+    "defaults": [
+     "ctrl+c"
+    ],
+    "description": "Clear editor",
+    "text": "ctrl+c",
+    "display": "Ctrl+C"
+   },
+   {
+    "id": "app.exit",
+    "defaults": [
+     "ctrl+d"
+    ],
+    "description": "Exit when editor is empty",
+    "text": "ctrl+d",
+    "display": "Ctrl+D"
+   },
+   {
+    "id": "app.suspend",
+    "defaults": [
+     "ctrl+z"
+    ],
+    "description": "Suspend to background",
+    "text": "ctrl+z",
+    "display": "Ctrl+Z"
+   },
+   {
+    "id": "app.thinking.cycle",
+    "defaults": [
+     "shift+tab"
+    ],
+    "description": "Cycle thinking level",
+    "text": "shift+tab",
+    "display": "Shift+Tab"
+   },
+   {
+    "id": "app.thinking.save",
+    "defaults": [
+     "ctrl+s"
+    ],
+    "description": "Save thinking level",
+    "text": "ctrl+s",
+    "display": "Ctrl+S"
+   },
+   {
+    "id": "app.model.cycleForward",
+    "defaults": [
+     "ctrl+p"
+    ],
+    "description": "Cycle to next model",
+    "text": "ctrl+p",
+    "display": "Ctrl+P"
+   },
+   {
+    "id": "app.model.cycleBackward",
+    "defaults": [
+     "shift+ctrl+p"
+    ],
+    "description": "Cycle to previous model",
+    "text": "shift+ctrl+p",
+    "display": "Shift+Ctrl+P"
+   },
+   {
+    "id": "app.model.select",
+    "defaults": [
+     "ctrl+l"
+    ],
+    "description": "Open model selector",
+    "text": "ctrl+l",
+    "display": "Ctrl+L"
+   },
+   {
+    "id": "app.tools.expand",
+    "defaults": [
+     "ctrl+o"
+    ],
+    "description": "Toggle tool output",
+    "text": "ctrl+o",
+    "display": "Ctrl+O"
+   },
+   {
+    "id": "app.thinking.toggle",
+    "defaults": [
+     "ctrl+t"
+    ],
+    "description": "Toggle thinking blocks",
+    "text": "ctrl+t",
+    "display": "Ctrl+T"
+   },
+   {
+    "id": "app.session.toggleNamedFilter",
+    "defaults": [
+     "ctrl+n"
+    ],
+    "description": "Toggle named session filter",
+    "text": "ctrl+n",
+    "display": "Ctrl+N"
+   },
+   {
+    "id": "app.editor.external",
+    "defaults": [
+     "ctrl+g"
+    ],
+    "description": "Open external editor",
+    "text": "ctrl+g",
+    "display": "Ctrl+G"
+   },
+   {
+    "id": "app.message.copy",
+    "defaults": [
+     "ctrl+x"
+    ],
+    "description": "Copy selection or last assistant message",
+    "text": "ctrl+x",
+    "display": "Ctrl+X"
+   },
+   {
+    "id": "app.message.followUp",
+    "defaults": [
+     "alt+enter"
+    ],
+    "description": "Queue follow-up message",
+    "text": "option+enter",
+    "display": "Option+Enter"
+   },
+   {
+    "id": "app.message.dequeue",
+    "defaults": [
+     "alt+up"
+    ],
+    "description": "Restore queued messages",
+    "text": "option+up",
+    "display": "Option+Up"
+   },
+   {
+    "id": "app.clipboard.pasteImage",
+    "defaults": [
+     "ctrl+v"
+    ],
+    "description": "Paste files on macOS, images, or text from clipboard",
+    "text": "ctrl+v",
+    "display": "Ctrl+V"
+   },
+   {
+    "id": "app.session.new",
+    "defaults": [],
+    "description": "Start a new session",
+    "text": "",
+    "display": ""
+   },
+   {
+    "id": "app.session.tree",
+    "defaults": [],
+    "description": "Open session tree",
+    "text": "",
+    "display": ""
+   },
+   {
+    "id": "app.session.fork",
+    "defaults": [],
+    "description": "Fork current session",
+    "text": "",
+    "display": ""
+   },
+   {
+    "id": "app.session.resume",
+    "defaults": [],
+    "description": "Resume a session",
+    "text": "",
+    "display": ""
+   },
+   {
+    "id": "app.tree.foldOrUp",
+    "defaults": [
+     "alt+left",
+     "ctrl+left"
+    ],
+    "description": "Fold tree branch or move up",
+    "text": "option+left/ctrl+left",
+    "display": "Option+Left/Ctrl+Left"
+   },
+   {
+    "id": "app.tree.unfoldOrDown",
+    "defaults": [
+     "alt+right",
+     "ctrl+right"
+    ],
+    "description": "Unfold tree branch or move down",
+    "text": "option+right/ctrl+right",
+    "display": "Option+Right/Ctrl+Right"
+   },
+   {
+    "id": "app.tree.editLabel",
+    "defaults": [
+     "shift+l"
+    ],
+    "description": "Edit tree label",
+    "text": "shift+l",
+    "display": "Shift+L"
+   },
+   {
+    "id": "app.tree.toggleLabelTimestamp",
+    "defaults": [
+     "shift+t"
+    ],
+    "description": "Toggle tree label timestamps",
+    "text": "shift+t",
+    "display": "Shift+T"
+   },
+   {
+    "id": "app.session.togglePath",
+    "defaults": [
+     "ctrl+p"
+    ],
+    "description": "Toggle session path display",
+    "text": "ctrl+p",
+    "display": "Ctrl+P"
+   },
+   {
+    "id": "app.session.toggleSort",
+    "defaults": [
+     "ctrl+s"
+    ],
+    "description": "Toggle session sort mode",
+    "text": "ctrl+s",
+    "display": "Ctrl+S"
+   },
+   {
+    "id": "app.session.rename",
+    "defaults": [
+     "ctrl+r"
+    ],
+    "description": "Rename session",
+    "text": "ctrl+r",
+    "display": "Ctrl+R"
+   },
+   {
+    "id": "app.session.delete",
+    "defaults": [
+     "ctrl+d"
+    ],
+    "description": "Delete session",
+    "text": "ctrl+d",
+    "display": "Ctrl+D"
+   },
+   {
+    "id": "app.session.deleteNoninvasive",
+    "defaults": [
+     "ctrl+backspace"
+    ],
+    "description": "Delete session when query is empty",
+    "text": "ctrl+backspace",
+    "display": "Ctrl+Backspace"
+   },
+   {
+    "id": "app.models.save",
+    "defaults": [
+     "ctrl+s"
+    ],
+    "description": "Save model selection",
+    "text": "ctrl+s",
+    "display": "Ctrl+S"
+   },
+   {
+    "id": "app.models.enableAll",
+    "defaults": [
+     "ctrl+a"
+    ],
+    "description": "Enable all models",
+    "text": "ctrl+a",
+    "display": "Ctrl+A"
+   },
+   {
+    "id": "app.models.clearAll",
+    "defaults": [
+     "ctrl+x"
+    ],
+    "description": "Clear all models",
+    "text": "ctrl+x",
+    "display": "Ctrl+X"
+   },
+   {
+    "id": "app.models.toggleProvider",
+    "defaults": [
+     "ctrl+p"
+    ],
+    "description": "Toggle all models for provider",
+    "text": "ctrl+p",
+    "display": "Ctrl+P"
+   },
+   {
+    "id": "app.models.reorderUp",
+    "defaults": [
+     "alt+up"
+    ],
+    "description": "Move model up in order",
+    "text": "option+up",
+    "display": "Option+Up"
+   },
+   {
+    "id": "app.models.reorderDown",
+    "defaults": [
+     "alt+down"
+    ],
+    "description": "Move model down in order",
+    "text": "option+down",
+    "display": "Option+Down"
+   },
+   {
+    "id": "app.tree.filter.default",
+    "defaults": [
+     "ctrl+d"
+    ],
+    "description": "Tree filter: default view",
+    "text": "ctrl+d",
+    "display": "Ctrl+D"
+   },
+   {
+    "id": "app.tree.filter.noTools",
+    "defaults": [
+     "ctrl+t"
+    ],
+    "description": "Tree filter: hide tool results",
+    "text": "ctrl+t",
+    "display": "Ctrl+T"
+   },
+   {
+    "id": "app.tree.filter.userOnly",
+    "defaults": [
+     "ctrl+u"
+    ],
+    "description": "Tree filter: user messages only",
+    "text": "ctrl+u",
+    "display": "Ctrl+U"
+   },
+   {
+    "id": "app.tree.filter.labeledOnly",
+    "defaults": [
+     "ctrl+l"
+    ],
+    "description": "Tree filter: labeled entries only",
+    "text": "ctrl+l",
+    "display": "Ctrl+L"
+   },
+   {
+    "id": "app.tree.filter.all",
+    "defaults": [
+     "ctrl+a"
+    ],
+    "description": "Tree filter: show all entries",
+    "text": "ctrl+a",
+    "display": "Ctrl+A"
+   },
+   {
+    "id": "app.tree.filter.cycleForward",
+    "defaults": [
+     "ctrl+o"
+    ],
+    "description": "Tree filter: cycle forward",
+    "text": "ctrl+o",
+    "display": "Ctrl+O"
+   },
+   {
+    "id": "app.tree.filter.cycleBackward",
+    "defaults": [
+     "shift+ctrl+o"
+    ],
+    "description": "Tree filter: cycle backward",
+    "text": "shift+ctrl+o",
+    "display": "Shift+Ctrl+O"
+   }
+  ],
+  "wsl": [
+   {
+    "id": "tui.editor.cursorUp",
+    "defaults": [
+     "up"
+    ],
+    "description": "Move cursor up",
+    "text": "up",
+    "display": "Up"
+   },
+   {
+    "id": "tui.editor.cursorDown",
+    "defaults": [
+     "down"
+    ],
+    "description": "Move cursor down",
+    "text": "down",
+    "display": "Down"
+   },
+   {
+    "id": "tui.editor.historyPrevious",
+    "defaults": [],
+    "description": "Select previous prompt history entry",
+    "text": "",
+    "display": ""
+   },
+   {
+    "id": "tui.editor.historyNext",
+    "defaults": [],
+    "description": "Select next prompt history entry",
+    "text": "",
+    "display": ""
+   },
+   {
+    "id": "tui.editor.cursorLeft",
+    "defaults": [
+     "left",
+     "ctrl+b"
+    ],
+    "description": "Move cursor left",
+    "text": "left/ctrl+b",
+    "display": "Left/Ctrl+B"
+   },
+   {
+    "id": "tui.editor.cursorRight",
+    "defaults": [
+     "right",
+     "ctrl+f"
+    ],
+    "description": "Move cursor right",
+    "text": "right/ctrl+f",
+    "display": "Right/Ctrl+F"
+   },
+   {
+    "id": "tui.editor.cursorWordLeft",
+    "defaults": [
+     "alt+left",
+     "ctrl+left",
+     "alt+b"
+    ],
+    "description": "Move cursor word left",
+    "text": "alt+left/ctrl+left/alt+b",
+    "display": "Alt+Left/Ctrl+Left/Alt+B"
+   },
+   {
+    "id": "tui.editor.cursorWordRight",
+    "defaults": [
+     "alt+right",
+     "ctrl+right",
+     "alt+f"
+    ],
+    "description": "Move cursor word right",
+    "text": "alt+right/ctrl+right/alt+f",
+    "display": "Alt+Right/Ctrl+Right/Alt+F"
+   },
+   {
+    "id": "tui.editor.cursorLineStart",
+    "defaults": [
+     "home",
+     "ctrl+a"
+    ],
+    "description": "Move to line start",
+    "text": "home/ctrl+a",
+    "display": "Home/Ctrl+A"
+   },
+   {
+    "id": "tui.editor.cursorLineEnd",
+    "defaults": [
+     "end",
+     "ctrl+e"
+    ],
+    "description": "Move to line end",
+    "text": "end/ctrl+e",
+    "display": "End/Ctrl+E"
+   },
+   {
+    "id": "tui.editor.jumpForward",
+    "defaults": [
+     "ctrl+]"
+    ],
+    "description": "Jump forward to character",
+    "text": "ctrl+]",
+    "display": "Ctrl+]"
+   },
+   {
+    "id": "tui.editor.jumpBackward",
+    "defaults": [
+     "ctrl+alt+]"
+    ],
+    "description": "Jump backward to character",
+    "text": "ctrl+alt+]",
+    "display": "Ctrl+Alt+]"
+   },
+   {
+    "id": "tui.editor.pageUp",
+    "defaults": [
+     "pageUp",
+     "ctrl+pageUp"
+    ],
+    "description": "Page up",
+    "text": "pageUp/ctrl+pageUp",
+    "display": "PageUp/Ctrl+PageUp"
+   },
+   {
+    "id": "tui.editor.pageDown",
+    "defaults": [
+     "pageDown",
+     "ctrl+pageDown"
+    ],
+    "description": "Page down",
+    "text": "pageDown/ctrl+pageDown",
+    "display": "PageDown/Ctrl+PageDown"
+   },
+   {
+    "id": "tui.editor.deleteCharBackward",
+    "defaults": [
+     "backspace",
+     "shift+backspace"
+    ],
+    "description": "Delete character backward",
+    "text": "backspace/shift+backspace",
+    "display": "Backspace/Shift+Backspace"
+   },
+   {
+    "id": "tui.editor.deleteCharForward",
+    "defaults": [
+     "delete",
+     "shift+delete",
+     "ctrl+d"
+    ],
+    "description": "Delete character forward",
+    "text": "delete/shift+delete/ctrl+d",
+    "display": "Delete/Shift+Delete/Ctrl+D"
+   },
+   {
+    "id": "tui.editor.deleteWordBackward",
+    "defaults": [
+     "ctrl+w",
+     "alt+backspace"
+    ],
+    "description": "Delete word backward",
+    "text": "ctrl+w/alt+backspace",
+    "display": "Ctrl+W/Alt+Backspace"
+   },
+   {
+    "id": "tui.editor.deleteWordForward",
+    "defaults": [
+     "alt+d",
+     "alt+delete"
+    ],
+    "description": "Delete word forward",
+    "text": "alt+d/alt+delete",
+    "display": "Alt+D/Alt+Delete"
+   },
+   {
+    "id": "tui.editor.deleteToLineStart",
+    "defaults": [
+     "ctrl+u"
+    ],
+    "description": "Delete to line start",
+    "text": "ctrl+u",
+    "display": "Ctrl+U"
+   },
+   {
+    "id": "tui.editor.deleteToLineEnd",
+    "defaults": [
+     "ctrl+k"
+    ],
+    "description": "Delete to line end",
+    "text": "ctrl+k",
+    "display": "Ctrl+K"
+   },
+   {
+    "id": "tui.editor.yank",
+    "defaults": [
+     "ctrl+y"
+    ],
+    "description": "Yank",
+    "text": "ctrl+y",
+    "display": "Ctrl+Y"
+   },
+   {
+    "id": "tui.editor.yankPop",
+    "defaults": [
+     "alt+y"
+    ],
+    "description": "Yank pop",
+    "text": "alt+y",
+    "display": "Alt+Y"
+   },
+   {
+    "id": "tui.editor.undo",
+    "defaults": [
+     "alt+z"
+    ],
+    "description": "Undo",
+    "text": "alt+z",
+    "display": "Alt+Z"
+   },
+   {
+    "id": "tui.input.newLine",
+    "defaults": [
+     "shift+enter",
+     "ctrl+j"
+    ],
+    "description": "Insert newline",
+    "text": "shift+enter/ctrl+j",
+    "display": "Shift+Enter/Ctrl+J"
+   },
+   {
+    "id": "tui.input.submit",
+    "defaults": [
+     "enter"
+    ],
+    "description": "Submit input",
+    "text": "enter",
+    "display": "Enter"
+   },
+   {
+    "id": "tui.input.tab",
+    "defaults": [
+     "tab"
+    ],
+    "description": "Tab / autocomplete",
+    "text": "tab",
+    "display": "Tab"
+   },
+   {
+    "id": "tui.input.copy",
+    "defaults": [
+     "ctrl+c"
+    ],
+    "description": "Copy selection",
+    "text": "ctrl+c",
+    "display": "Ctrl+C"
+   },
+   {
+    "id": "tui.select.up",
+    "defaults": [
+     "up"
+    ],
+    "description": "Move selection up",
+    "text": "up",
+    "display": "Up"
+   },
+   {
+    "id": "tui.select.down",
+    "defaults": [
+     "down"
+    ],
+    "description": "Move selection down",
+    "text": "down",
+    "display": "Down"
+   },
+   {
+    "id": "tui.select.pageUp",
+    "defaults": [
+     "pageUp"
+    ],
+    "description": "Selection page up",
+    "text": "pageUp",
+    "display": "PageUp"
+   },
+   {
+    "id": "tui.select.pageDown",
+    "defaults": [
+     "pageDown"
+    ],
+    "description": "Selection page down",
+    "text": "pageDown",
+    "display": "PageDown"
+   },
+   {
+    "id": "tui.select.confirm",
+    "defaults": [
+     "enter"
+    ],
+    "description": "Confirm selection",
+    "text": "enter",
+    "display": "Enter"
+   },
+   {
+    "id": "tui.select.cancel",
+    "defaults": [
+     "escape",
+     "ctrl+c"
+    ],
+    "description": "Cancel selection",
+    "text": "escape/ctrl+c",
+    "display": "Escape/Ctrl+C"
+   },
+   {
+    "id": "tui.altScreen.pageUp",
+    "defaults": [
+     "pageUp"
+    ],
+    "description": "Scroll viewport up one page",
+    "text": "pageUp",
+    "display": "PageUp"
+   },
+   {
+    "id": "tui.altScreen.pageDown",
+    "defaults": [
+     "pageDown"
+    ],
+    "description": "Scroll viewport down one page",
+    "text": "pageDown",
+    "display": "PageDown"
+   },
+   {
+    "id": "tui.altScreen.halfPageUp",
+    "defaults": [],
+    "description": "Scroll viewport up half a page",
+    "text": "",
+    "display": ""
+   },
+   {
+    "id": "tui.altScreen.halfPageDown",
+    "defaults": [],
+    "description": "Scroll viewport down half a page",
+    "text": "",
+    "display": ""
+   },
+   {
+    "id": "tui.altScreen.lineUp",
+    "defaults": [],
+    "description": "Scroll viewport up one line",
+    "text": "",
+    "display": ""
+   },
+   {
+    "id": "tui.altScreen.lineDown",
+    "defaults": [],
+    "description": "Scroll viewport down one line",
+    "text": "",
+    "display": ""
+   },
+   {
+    "id": "tui.altScreen.previousPrompt",
+    "defaults": [
+     "ctrl+up"
+    ],
+    "description": "Jump to previous semantic prompt",
+    "text": "ctrl+up",
+    "display": "Ctrl+Up"
+   },
+   {
+    "id": "tui.altScreen.nextPrompt",
+    "defaults": [
+     "ctrl+down"
+    ],
+    "description": "Jump to next semantic prompt",
+    "text": "ctrl+down",
+    "display": "Ctrl+Down"
+   },
+   {
+    "id": "tui.altScreen.search",
+    "defaults": [
+     "ctrl+f"
+    ],
+    "description": "Search the primary scroll view",
+    "text": "ctrl+f",
+    "display": "Ctrl+F"
+   },
+   {
+    "id": "tui.altScreen.searchNext",
+    "defaults": [
+     "enter",
+     "ctrl+g"
+    ],
+    "description": "Select the next search match",
+    "text": "enter/ctrl+g",
+    "display": "Enter/Ctrl+G"
+   },
+   {
+    "id": "tui.altScreen.searchPrevious",
+    "defaults": [
+     "shift+enter",
+     "ctrl+shift+g"
+    ],
+    "description": "Select the previous search match",
+    "text": "shift+enter/ctrl+shift+g",
+    "display": "Shift+Enter/Ctrl+Shift+G"
+   },
+   {
+    "id": "tui.altScreen.searchClose",
+    "defaults": [
+     "escape"
+    ],
+    "description": "Close transcript search",
+    "text": "escape",
+    "display": "Escape"
+   },
+   {
+    "id": "tui.altScreen.top",
+    "defaults": [
+     "ctrl+home"
+    ],
+    "description": "Scroll viewport to top",
+    "text": "ctrl+home",
+    "display": "Ctrl+Home"
+   },
+   {
+    "id": "tui.altScreen.bottom",
+    "defaults": [
+     "ctrl+end"
+    ],
+    "description": "Scroll viewport to bottom",
+    "text": "ctrl+end",
+    "display": "Ctrl+End"
+   },
+   {
+    "id": "app.interrupt",
+    "defaults": [
+     "escape"
+    ],
+    "description": "Cancel or abort",
+    "text": "escape",
+    "display": "Escape"
+   },
+   {
+    "id": "app.clear",
+    "defaults": [
+     "ctrl+c"
+    ],
+    "description": "Clear editor",
+    "text": "ctrl+c",
+    "display": "Ctrl+C"
+   },
+   {
+    "id": "app.exit",
+    "defaults": [
+     "ctrl+d"
+    ],
+    "description": "Exit when editor is empty",
+    "text": "ctrl+d",
+    "display": "Ctrl+D"
+   },
+   {
+    "id": "app.suspend",
+    "defaults": [
+     "ctrl+z"
+    ],
+    "description": "Suspend to background",
+    "text": "ctrl+z",
+    "display": "Ctrl+Z"
+   },
+   {
+    "id": "app.thinking.cycle",
+    "defaults": [
+     "shift+tab"
+    ],
+    "description": "Cycle thinking level",
+    "text": "shift+tab",
+    "display": "Shift+Tab"
+   },
+   {
+    "id": "app.thinking.save",
+    "defaults": [
+     "ctrl+s"
+    ],
+    "description": "Save thinking level",
+    "text": "ctrl+s",
+    "display": "Ctrl+S"
+   },
+   {
+    "id": "app.model.cycleForward",
+    "defaults": [
+     "ctrl+p"
+    ],
+    "description": "Cycle to next model",
+    "text": "ctrl+p",
+    "display": "Ctrl+P"
+   },
+   {
+    "id": "app.model.cycleBackward",
+    "defaults": [
+     "alt+p"
+    ],
+    "description": "Cycle to previous model",
+    "text": "alt+p",
+    "display": "Alt+P"
+   },
+   {
+    "id": "app.model.select",
+    "defaults": [
+     "ctrl+l"
+    ],
+    "description": "Open model selector",
+    "text": "ctrl+l",
+    "display": "Ctrl+L"
+   },
+   {
+    "id": "app.tools.expand",
+    "defaults": [
+     "ctrl+o"
+    ],
+    "description": "Toggle tool output",
+    "text": "ctrl+o",
+    "display": "Ctrl+O"
+   },
+   {
+    "id": "app.thinking.toggle",
+    "defaults": [
+     "ctrl+t"
+    ],
+    "description": "Toggle thinking blocks",
+    "text": "ctrl+t",
+    "display": "Ctrl+T"
+   },
+   {
+    "id": "app.session.toggleNamedFilter",
+    "defaults": [
+     "ctrl+n"
+    ],
+    "description": "Toggle named session filter",
+    "text": "ctrl+n",
+    "display": "Ctrl+N"
+   },
+   {
+    "id": "app.editor.external",
+    "defaults": [
+     "ctrl+g"
+    ],
+    "description": "Open external editor",
+    "text": "ctrl+g",
+    "display": "Ctrl+G"
+   },
+   {
+    "id": "app.message.copy",
+    "defaults": [
+     "ctrl+x"
+    ],
+    "description": "Copy selection or last assistant message",
+    "text": "ctrl+x",
+    "display": "Ctrl+X"
+   },
+   {
+    "id": "app.message.followUp",
+    "defaults": [
+     "ctrl+q"
+    ],
+    "description": "Queue follow-up message",
+    "text": "ctrl+q",
+    "display": "Ctrl+Q"
+   },
+   {
+    "id": "app.message.dequeue",
+    "defaults": [
+     "alt+q"
+    ],
+    "description": "Restore queued messages",
+    "text": "alt+q",
+    "display": "Alt+Q"
+   },
+   {
+    "id": "app.clipboard.pasteImage",
+    "defaults": [
+     "alt+v",
+     "ctrl+v"
+    ],
+    "description": "Paste files on macOS, images, or text from clipboard",
+    "text": "alt+v/ctrl+v",
+    "display": "Alt+V/Ctrl+V"
+   },
+   {
+    "id": "app.session.new",
+    "defaults": [],
+    "description": "Start a new session",
+    "text": "",
+    "display": ""
+   },
+   {
+    "id": "app.session.tree",
+    "defaults": [],
+    "description": "Open session tree",
+    "text": "",
+    "display": ""
+   },
+   {
+    "id": "app.session.fork",
+    "defaults": [],
+    "description": "Fork current session",
+    "text": "",
+    "display": ""
+   },
+   {
+    "id": "app.session.resume",
+    "defaults": [],
+    "description": "Resume a session",
+    "text": "",
+    "display": ""
+   },
+   {
+    "id": "app.tree.foldOrUp",
+    "defaults": [
+     "ctrl+left",
+     "alt+left"
+    ],
+    "description": "Fold tree branch or move up",
+    "text": "ctrl+left/alt+left",
+    "display": "Ctrl+Left/Alt+Left"
+   },
+   {
+    "id": "app.tree.unfoldOrDown",
+    "defaults": [
+     "ctrl+right",
+     "alt+right"
+    ],
+    "description": "Unfold tree branch or move down",
+    "text": "ctrl+right/alt+right",
+    "display": "Ctrl+Right/Alt+Right"
+   },
+   {
+    "id": "app.tree.editLabel",
+    "defaults": [
+     "shift+l"
+    ],
+    "description": "Edit tree label",
+    "text": "shift+l",
+    "display": "Shift+L"
+   },
+   {
+    "id": "app.tree.toggleLabelTimestamp",
+    "defaults": [
+     "shift+t"
+    ],
+    "description": "Toggle tree label timestamps",
+    "text": "shift+t",
+    "display": "Shift+T"
+   },
+   {
+    "id": "app.session.togglePath",
+    "defaults": [
+     "ctrl+p"
+    ],
+    "description": "Toggle session path display",
+    "text": "ctrl+p",
+    "display": "Ctrl+P"
+   },
+   {
+    "id": "app.session.toggleSort",
+    "defaults": [
+     "ctrl+s"
+    ],
+    "description": "Toggle session sort mode",
+    "text": "ctrl+s",
+    "display": "Ctrl+S"
+   },
+   {
+    "id": "app.session.rename",
+    "defaults": [
+     "ctrl+r"
+    ],
+    "description": "Rename session",
+    "text": "ctrl+r",
+    "display": "Ctrl+R"
+   },
+   {
+    "id": "app.session.delete",
+    "defaults": [
+     "ctrl+d"
+    ],
+    "description": "Delete session",
+    "text": "ctrl+d",
+    "display": "Ctrl+D"
+   },
+   {
+    "id": "app.session.deleteNoninvasive",
+    "defaults": [
+     "ctrl+backspace"
+    ],
+    "description": "Delete session when query is empty",
+    "text": "ctrl+backspace",
+    "display": "Ctrl+Backspace"
+   },
+   {
+    "id": "app.models.save",
+    "defaults": [
+     "ctrl+s"
+    ],
+    "description": "Save model selection",
+    "text": "ctrl+s",
+    "display": "Ctrl+S"
+   },
+   {
+    "id": "app.models.enableAll",
+    "defaults": [
+     "ctrl+a"
+    ],
+    "description": "Enable all models",
+    "text": "ctrl+a",
+    "display": "Ctrl+A"
+   },
+   {
+    "id": "app.models.clearAll",
+    "defaults": [
+     "ctrl+x"
+    ],
+    "description": "Clear all models",
+    "text": "ctrl+x",
+    "display": "Ctrl+X"
+   },
+   {
+    "id": "app.models.toggleProvider",
+    "defaults": [
+     "ctrl+p"
+    ],
+    "description": "Toggle all models for provider",
+    "text": "ctrl+p",
+    "display": "Ctrl+P"
+   },
+   {
+    "id": "app.models.reorderUp",
+    "defaults": [
+     "alt+up"
+    ],
+    "description": "Move model up in order",
+    "text": "alt+up",
+    "display": "Alt+Up"
+   },
+   {
+    "id": "app.models.reorderDown",
+    "defaults": [
+     "alt+down"
+    ],
+    "description": "Move model down in order",
+    "text": "alt+down",
+    "display": "Alt+Down"
+   },
+   {
+    "id": "app.tree.filter.default",
+    "defaults": [
+     "ctrl+d"
+    ],
+    "description": "Tree filter: default view",
+    "text": "ctrl+d",
+    "display": "Ctrl+D"
+   },
+   {
+    "id": "app.tree.filter.noTools",
+    "defaults": [
+     "ctrl+t"
+    ],
+    "description": "Tree filter: hide tool results",
+    "text": "ctrl+t",
+    "display": "Ctrl+T"
+   },
+   {
+    "id": "app.tree.filter.userOnly",
+    "defaults": [
+     "ctrl+u"
+    ],
+    "description": "Tree filter: user messages only",
+    "text": "ctrl+u",
+    "display": "Ctrl+U"
+   },
+   {
+    "id": "app.tree.filter.labeledOnly",
+    "defaults": [
+     "ctrl+l"
+    ],
+    "description": "Tree filter: labeled entries only",
+    "text": "ctrl+l",
+    "display": "Ctrl+L"
+   },
+   {
+    "id": "app.tree.filter.all",
+    "defaults": [
+     "ctrl+a"
+    ],
+    "description": "Tree filter: show all entries",
+    "text": "ctrl+a",
+    "display": "Ctrl+A"
+   },
+   {
+    "id": "app.tree.filter.cycleForward",
+    "defaults": [
+     "ctrl+o"
+    ],
+    "description": "Tree filter: cycle forward",
+    "text": "ctrl+o",
+    "display": "Ctrl+O"
+   },
+   {
+    "id": "app.tree.filter.cycleBackward",
+    "defaults": [
+     "shift+ctrl+o"
+    ],
+    "description": "Tree filter: cycle backward",
+    "text": "shift+ctrl+o",
+    "display": "Shift+Ctrl+O"
+   }
+  ]
+ },
+ "migrations": [
+  [
+   "cursorUp",
+   "tui.editor.cursorUp"
+  ],
+  [
+   "cursorDown",
+   "tui.editor.cursorDown"
+  ],
+  [
+   "cursorLeft",
+   "tui.editor.cursorLeft"
+  ],
+  [
+   "cursorRight",
+   "tui.editor.cursorRight"
+  ],
+  [
+   "cursorWordLeft",
+   "tui.editor.cursorWordLeft"
+  ],
+  [
+   "cursorWordRight",
+   "tui.editor.cursorWordRight"
+  ],
+  [
+   "cursorLineStart",
+   "tui.editor.cursorLineStart"
+  ],
+  [
+   "cursorLineEnd",
+   "tui.editor.cursorLineEnd"
+  ],
+  [
+   "jumpForward",
+   "tui.editor.jumpForward"
+  ],
+  [
+   "jumpBackward",
+   "tui.editor.jumpBackward"
+  ],
+  [
+   "pageUp",
+   "tui.editor.pageUp"
+  ],
+  [
+   "pageDown",
+   "tui.editor.pageDown"
+  ],
+  [
+   "deleteCharBackward",
+   "tui.editor.deleteCharBackward"
+  ],
+  [
+   "deleteCharForward",
+   "tui.editor.deleteCharForward"
+  ],
+  [
+   "deleteWordBackward",
+   "tui.editor.deleteWordBackward"
+  ],
+  [
+   "deleteWordForward",
+   "tui.editor.deleteWordForward"
+  ],
+  [
+   "deleteToLineStart",
+   "tui.editor.deleteToLineStart"
+  ],
+  [
+   "deleteToLineEnd",
+   "tui.editor.deleteToLineEnd"
+  ],
+  [
+   "yank",
+   "tui.editor.yank"
+  ],
+  [
+   "yankPop",
+   "tui.editor.yankPop"
+  ],
+  [
+   "undo",
+   "tui.editor.undo"
+  ],
+  [
+   "newLine",
+   "tui.input.newLine"
+  ],
+  [
+   "submit",
+   "tui.input.submit"
+  ],
+  [
+   "tab",
+   "tui.input.tab"
+  ],
+  [
+   "copy",
+   "tui.input.copy"
+  ],
+  [
+   "selectUp",
+   "tui.select.up"
+  ],
+  [
+   "selectDown",
+   "tui.select.down"
+  ],
+  [
+   "selectPageUp",
+   "tui.select.pageUp"
+  ],
+  [
+   "selectPageDown",
+   "tui.select.pageDown"
+  ],
+  [
+   "selectConfirm",
+   "tui.select.confirm"
+  ],
+  [
+   "selectCancel",
+   "tui.select.cancel"
+  ],
+  [
+   "interrupt",
+   "app.interrupt"
+  ],
+  [
+   "clear",
+   "app.clear"
+  ],
+  [
+   "exit",
+   "app.exit"
+  ],
+  [
+   "suspend",
+   "app.suspend"
+  ],
+  [
+   "cycleThinkingLevel",
+   "app.thinking.cycle"
+  ],
+  [
+   "cycleModelForward",
+   "app.model.cycleForward"
+  ],
+  [
+   "cycleModelBackward",
+   "app.model.cycleBackward"
+  ],
+  [
+   "selectModel",
+   "app.model.select"
+  ],
+  [
+   "expandTools",
+   "app.tools.expand"
+  ],
+  [
+   "toggleThinking",
+   "app.thinking.toggle"
+  ],
+  [
+   "toggleSessionNamedFilter",
+   "app.session.toggleNamedFilter"
+  ],
+  [
+   "externalEditor",
+   "app.editor.external"
+  ],
+  [
+   "followUp",
+   "app.message.followUp"
+  ],
+  [
+   "dequeue",
+   "app.message.dequeue"
+  ],
+  [
+   "pasteImage",
+   "app.clipboard.pasteImage"
+  ],
+  [
+   "newSession",
+   "app.session.new"
+  ],
+  [
+   "tree",
+   "app.session.tree"
+  ],
+  [
+   "fork",
+   "app.session.fork"
+  ],
+  [
+   "resume",
+   "app.session.resume"
+  ],
+  [
+   "treeFoldOrUp",
+   "app.tree.foldOrUp"
+  ],
+  [
+   "treeUnfoldOrDown",
+   "app.tree.unfoldOrDown"
+  ],
+  [
+   "treeEditLabel",
+   "app.tree.editLabel"
+  ],
+  [
+   "treeToggleLabelTimestamp",
+   "app.tree.toggleLabelTimestamp"
+  ],
+  [
+   "toggleSessionPath",
+   "app.session.togglePath"
+  ],
+  [
+   "toggleSessionSort",
+   "app.session.toggleSort"
+  ],
+  [
+   "renameSession",
+   "app.session.rename"
+  ],
+  [
+   "deleteSession",
+   "app.session.delete"
+  ],
+  [
+   "deleteSessionNoninvasive",
+   "app.session.deleteNoninvasive"
+  ]
+ ],
+ "grammar": [
+  {
+   "value": "a",
+   "accepted": true
+  },
+  {
+   "value": "z",
+   "accepted": true
+  },
+  {
+   "value": "0",
+   "accepted": true
+  },
+  {
+   "value": "9",
+   "accepted": true
+  },
+  {
+   "value": "ctrl+a",
+   "accepted": true
+  },
+  {
+   "value": "shift+ctrl+alt+super+a",
+   "accepted": true
+  },
+  {
+   "value": "super+alt+shift+ctrl+0",
+   "accepted": true
+  },
+  {
+   "value": "escape",
+   "accepted": true
+  },
+  {
+   "value": "esc",
+   "accepted": true
+  },
+  {
+   "value": "enter",
+   "accepted": true
+  },
+  {
+   "value": "return",
+   "accepted": true
+  },
+  {
+   "value": "tab",
+   "accepted": true
+  },
+  {
+   "value": "space",
+   "accepted": true
+  },
+  {
+   "value": "backspace",
+   "accepted": true
+  },
+  {
+   "value": "delete",
+   "accepted": true
+  },
+  {
+   "value": "insert",
+   "accepted": true
+  },
+  {
+   "value": "clear",
+   "accepted": true
+  },
+  {
+   "value": "home",
+   "accepted": true
+  },
+  {
+   "value": "end",
+   "accepted": true
+  },
+  {
+   "value": "pageUp",
+   "accepted": true
+  },
+  {
+   "value": "pageDown",
+   "accepted": true
+  },
+  {
+   "value": "up",
+   "accepted": true
+  },
+  {
+   "value": "down",
+   "accepted": true
+  },
+  {
+   "value": "left",
+   "accepted": true
+  },
+  {
+   "value": "right",
+   "accepted": true
+  },
+  {
+   "value": "f1",
+   "accepted": true
+  },
+  {
+   "value": "f9",
+   "accepted": true
+  },
+  {
+   "value": "f10",
+   "accepted": true
+  },
+  {
+   "value": "f12",
+   "accepted": true
+  },
+  {
+   "value": "`",
+   "accepted": true
+  },
+  {
+   "value": "-",
+   "accepted": true
+  },
+  {
+   "value": "=",
+   "accepted": true
+  },
+  {
+   "value": "[",
+   "accepted": true
+  },
+  {
+   "value": "]",
+   "accepted": true
+  },
+  {
+   "value": "\\",
+   "accepted": true
+  },
+  {
+   "value": ";",
+   "accepted": true
+  },
+  {
+   "value": "'",
+   "accepted": true
+  },
+  {
+   "value": ",",
+   "accepted": true
+  },
+  {
+   "value": ".",
+   "accepted": true
+  },
+  {
+   "value": "/",
+   "accepted": true
+  },
+  {
+   "value": "!",
+   "accepted": true
+  },
+  {
+   "value": "@",
+   "accepted": true
+  },
+  {
+   "value": "#",
+   "accepted": true
+  },
+  {
+   "value": "$",
+   "accepted": true
+  },
+  {
+   "value": "%",
+   "accepted": true
+  },
+  {
+   "value": "^",
+   "accepted": true
+  },
+  {
+   "value": "&",
+   "accepted": true
+  },
+  {
+   "value": "*",
+   "accepted": true
+  },
+  {
+   "value": "(",
+   "accepted": true
+  },
+  {
+   "value": ")",
+   "accepted": true
+  },
+  {
+   "value": "_",
+   "accepted": true
+  },
+  {
+   "value": "+",
+   "accepted": true
+  },
+  {
+   "value": "|",
+   "accepted": true
+  },
+  {
+   "value": "~",
+   "accepted": true
+  },
+  {
+   "value": "{",
+   "accepted": true
+  },
+  {
+   "value": "}",
+   "accepted": true
+  },
+  {
+   "value": ":",
+   "accepted": true
+  },
+  {
+   "value": "<",
+   "accepted": true
+  },
+  {
+   "value": ">",
+   "accepted": true
+  },
+  {
+   "value": "?",
+   "accepted": true
+  },
+  {
+   "value": "ctrl++",
+   "accepted": true
+  },
+  {
+   "value": "ctrl+-",
+   "accepted": true
+  },
+  {
+   "value": "alt+/",
+   "accepted": true
+  },
+  {
+   "value": "shift++",
+   "accepted": true
+  },
+  {
+   "value": "ctrl+shift+f",
+   "accepted": true
+  },
+  {
+   "value": "alt+pageUp",
+   "accepted": true
+  },
+  {
+   "value": "",
+   "accepted": false
+  },
+  {
+   "value": "A",
+   "accepted": false
+  },
+  {
+   "value": "ctrl+A",
+   "accepted": false
+  },
+  {
+   "value": "Ctrl+a",
+   "accepted": false
+  },
+  {
+   "value": "CTRL+A",
+   "accepted": false
+  },
+  {
+   "value": "pageup",
+   "accepted": false
+  },
+  {
+   "value": "PageUp",
+   "accepted": false
+  },
+  {
+   "value": "pagedown",
+   "accepted": false
+  },
+  {
+   "value": "Escape",
+   "accepted": false
+  },
+  {
+   "value": "f0",
+   "accepted": false
+  },
+  {
+   "value": "f13",
+   "accepted": false
+  },
+  {
+   "value": "f1a",
+   "accepted": false
+  },
+  {
+   "value": "ctrl+ctrl+a",
+   "accepted": false
+  },
+  {
+   "value": "ctrl+shift+ctrl+a",
+   "accepted": false
+  },
+  {
+   "value": "ctrl",
+   "accepted": false
+  },
+  {
+   "value": "ctrl+",
+   "accepted": false
+  },
+  {
+   "value": "+a",
+   "accepted": false
+  },
+  {
+   "value": "ctrl+a+b",
+   "accepted": false
+  },
+  {
+   "value": "meta+a",
+   "accepted": false
+  },
+  {
+   "value": "cmd+a",
+   "accepted": false
+  },
+  {
+   "value": "hyper+a",
+   "accepted": false
+  },
+  {
+   "value": "option+a",
+   "accepted": false
+  },
+  {
+   "value": "a ",
+   "accepted": false
+  },
+  {
+   "value": " a",
+   "accepted": false
+  },
+  {
+   "value": "ctrl + a",
+   "accepted": false
+  },
+  {
+   "value": "ctrl-a",
+   "accepted": false
+  },
+  {
+   "value": "é",
+   "accepted": false
+  },
+  {
+   "value": "ab",
+   "accepted": false
+  },
+  {
+   "value": "ctrl+ab",
+   "accepted": false
+  },
+  {
+   "value": "shift+alt+ctrl+super+shift+a",
+   "accepted": false
+  },
+  {
+   "value": "ctrl+shift+alt+super+hyper+a",
+   "accepted": false
+  },
+  {
+   "value": "\"",
+   "accepted": false
+  },
+  {
+   "value": "ctrl+\"",
+   "accepted": false
+  },
+  {
+   "value": " ",
+   "accepted": false
+  },
+  {
+   "value": "1+2",
+   "accepted": false
+  },
+  {
+   "value": "ctrl+shift",
+   "accepted": false
+  },
+  {
+   "value": "alt+++",
+   "accepted": false
+  },
+  {
+   "value": "a\n",
+   "accepted": false
+  },
+  {
+   "value": "\n",
+   "accepted": false
+  },
+  {
+   "value": "ctrl+ ",
+   "accepted": false
+  },
+  {
+   "value": "kpEnter",
+   "accepted": false
+  },
+  {
+   "value": "backtick",
+   "accepted": false
+  },
+  {
+   "value": [
+    "a",
+    "b"
+   ],
+   "accepted": true
+  },
+  {
+   "value": [],
+   "accepted": true
+  },
+  {
+   "value": [
+    "a",
+    "A"
+   ],
+   "accepted": false
+  },
+  {
+   "value": [
+    "a",
+    ""
+   ],
+   "accepted": false
+  },
+  {
+   "value": [
+    1
+   ],
+   "accepted": false
+  },
+  {
+   "value": [
+    "a",
+    [
+     "b"
+    ]
+   ],
+   "accepted": false
+  },
+  {
+   "value": 5,
+   "accepted": false
+  },
+  {
+   "value": 1.5,
+   "accepted": false
+  },
+  {
+   "value": true,
+   "accepted": false
+  },
+  {
+   "value": false,
+   "accepted": false
+  },
+  {
+   "value": null,
+   "accepted": false
+  },
+  {
+   "value": {},
+   "accepted": false
+  },
+  {
+   "value": {
+    "key": "a"
+   },
+   "accepted": false
+  }
+ ],
+ "keytext": {
+  "linux": [
+   {
+    "key": "ctrl+c",
+    "text": "ctrl+c",
+    "display": "Ctrl+C"
+   },
+   {
+    "key": "alt+enter",
+    "text": "alt+enter",
+    "display": "Alt+Enter"
+   },
+   {
+    "key": "shift+alt+x",
+    "text": "shift+alt+x",
+    "display": "Shift+Alt+X"
+   },
+   {
+    "key": "alt+shift+x",
+    "text": "alt+shift+x",
+    "display": "Alt+Shift+X"
+   },
+   {
+    "key": "ctrl+/",
+    "text": "ctrl+/",
+    "display": "Ctrl+/"
+   },
+   {
+    "key": "ctrl++",
+    "text": "ctrl++",
+    "display": "Ctrl++"
+   },
+   {
+    "key": "alt+/",
+    "text": "alt+/",
+    "display": "Alt+/"
+   },
+   {
+    "key": "alt+",
+    "text": "alt+",
+    "display": "Alt+"
+   },
+   {
+    "key": "alt",
+    "text": "alt",
+    "display": "Alt"
+   },
+   {
+    "key": "Alt+x",
+    "text": "Alt+x",
+    "display": "Alt+X"
+   },
+   {
+    "key": "ALT+x",
+    "text": "ALT+x",
+    "display": "ALT+X"
+   },
+   {
+    "key": "super+k",
+    "text": "super+k",
+    "display": "Super+K"
+   },
+   {
+    "key": "escape/ctrl+c",
+    "text": "escape/ctrl+c",
+    "display": "Escape/Ctrl+C"
+   },
+   {
+    "key": "pageUp",
+    "text": "pageUp",
+    "display": "PageUp"
+   },
+   {
+    "key": "ctrl+pageDown",
+    "text": "ctrl+pageDown",
+    "display": "Ctrl+PageDown"
+   },
+   {
+    "key": "f1",
+    "text": "f1",
+    "display": "F1"
+   },
+   {
+    "key": "",
+    "text": "",
+    "display": ""
+   },
+   {
+    "key": "/",
+    "text": "/",
+    "display": "/"
+   },
+   {
+    "key": "+",
+    "text": "+",
+    "display": "+"
+   },
+   {
+    "key": "++",
+    "text": "++",
+    "display": "++"
+   },
+   {
+    "key": "//",
+    "text": "//",
+    "display": "//"
+   },
+   {
+    "key": "alt+alt",
+    "text": "alt+alt",
+    "display": "Alt+Alt"
+   },
+   {
+    "key": "ctrl+shift+f/alt+f",
+    "text": "ctrl+shift+f/alt+f",
+    "display": "Ctrl+Shift+F/Alt+F"
+   },
+   {
+    "key": "a/b/c",
+    "text": "a/b/c",
+    "display": "A/B/C"
+   },
+   {
+    "key": "option+x",
+    "text": "option+x",
+    "display": "Option+X"
+   },
+   {
+    "key": "shift+tab",
+    "text": "shift+tab",
+    "display": "Shift+Tab"
+   },
+   {
+    "key": "ctrl+-",
+    "text": "ctrl+-",
+    "display": "Ctrl+-"
+   },
+   {
+    "key": "ctrl+alt+]",
+    "text": "ctrl+alt+]",
+    "display": "Ctrl+Alt+]"
+   },
+   {
+    "key": "alt+up/alt+down",
+    "text": "alt+up/alt+down",
+    "display": "Alt+Up/Alt+Down"
+   },
+   {
+    "key": "enter",
+    "text": "enter",
+    "display": "Enter"
+   },
+   {
+    "key": "ctrl+x/alt+x/super+x",
+    "text": "ctrl+x/alt+x/super+x",
+    "display": "Ctrl+X/Alt+X/Super+X"
+   },
+   {
+    "key": "ctrl+alt+backspace",
+    "text": "ctrl+alt+backspace",
+    "display": "Ctrl+Alt+Backspace"
+   },
+   {
+    "key": "é+x",
+    "text": "é+x",
+    "display": "É+X"
+   },
+   {
+    "key": "ctrl+shift+alt+super+a",
+    "text": "ctrl+shift+alt+super+a",
+    "display": "Ctrl+Shift+Alt+Super+A"
+   },
+   {
+    "key": "alt+left/ctrl+left/alt+b",
+    "text": "alt+left/ctrl+left/alt+b",
+    "display": "Alt+Left/Ctrl+Left/Alt+B"
+   },
+   {
+    "key": "space",
+    "text": "space",
+    "display": "Space"
+   },
+   {
+    "key": "!",
+    "text": "!",
+    "display": "!"
+   },
+   {
+    "key": "!!",
+    "text": "!!",
+    "display": "!!"
+   },
+   {
+    "key": "x+alt",
+    "text": "x+alt",
+    "display": "X+Alt"
+   },
+   {
+    "key": "Ctrl+X/Alt+Y",
+    "text": "Ctrl+X/Alt+Y",
+    "display": "Ctrl+X/Alt+Y"
+   }
+  ],
+  "darwin": [
+   {
+    "key": "ctrl+c",
+    "text": "ctrl+c",
+    "display": "Ctrl+C"
+   },
+   {
+    "key": "alt+enter",
+    "text": "option+enter",
+    "display": "Option+Enter"
+   },
+   {
+    "key": "shift+alt+x",
+    "text": "shift+option+x",
+    "display": "Shift+Option+X"
+   },
+   {
+    "key": "alt+shift+x",
+    "text": "option+shift+x",
+    "display": "Option+Shift+X"
+   },
+   {
+    "key": "ctrl+/",
+    "text": "ctrl+/",
+    "display": "Ctrl+/"
+   },
+   {
+    "key": "ctrl++",
+    "text": "ctrl++",
+    "display": "Ctrl++"
+   },
+   {
+    "key": "alt+/",
+    "text": "option+/",
+    "display": "Option+/"
+   },
+   {
+    "key": "alt+",
+    "text": "option+",
+    "display": "Option+"
+   },
+   {
+    "key": "alt",
+    "text": "option",
+    "display": "Option"
+   },
+   {
+    "key": "Alt+x",
+    "text": "option+x",
+    "display": "Option+X"
+   },
+   {
+    "key": "ALT+x",
+    "text": "option+x",
+    "display": "Option+X"
+   },
+   {
+    "key": "super+k",
+    "text": "super+k",
+    "display": "Super+K"
+   },
+   {
+    "key": "escape/ctrl+c",
+    "text": "escape/ctrl+c",
+    "display": "Escape/Ctrl+C"
+   },
+   {
+    "key": "pageUp",
+    "text": "pageUp",
+    "display": "PageUp"
+   },
+   {
+    "key": "ctrl+pageDown",
+    "text": "ctrl+pageDown",
+    "display": "Ctrl+PageDown"
+   },
+   {
+    "key": "f1",
+    "text": "f1",
+    "display": "F1"
+   },
+   {
+    "key": "",
+    "text": "",
+    "display": ""
+   },
+   {
+    "key": "/",
+    "text": "/",
+    "display": "/"
+   },
+   {
+    "key": "+",
+    "text": "+",
+    "display": "+"
+   },
+   {
+    "key": "++",
+    "text": "++",
+    "display": "++"
+   },
+   {
+    "key": "//",
+    "text": "//",
+    "display": "//"
+   },
+   {
+    "key": "alt+alt",
+    "text": "option+option",
+    "display": "Option+Option"
+   },
+   {
+    "key": "ctrl+shift+f/alt+f",
+    "text": "ctrl+shift+f/option+f",
+    "display": "Ctrl+Shift+F/Option+F"
+   },
+   {
+    "key": "a/b/c",
+    "text": "a/b/c",
+    "display": "A/B/C"
+   },
+   {
+    "key": "option+x",
+    "text": "option+x",
+    "display": "Option+X"
+   },
+   {
+    "key": "shift+tab",
+    "text": "shift+tab",
+    "display": "Shift+Tab"
+   },
+   {
+    "key": "ctrl+-",
+    "text": "ctrl+-",
+    "display": "Ctrl+-"
+   },
+   {
+    "key": "ctrl+alt+]",
+    "text": "ctrl+option+]",
+    "display": "Ctrl+Option+]"
+   },
+   {
+    "key": "alt+up/alt+down",
+    "text": "option+up/option+down",
+    "display": "Option+Up/Option+Down"
+   },
+   {
+    "key": "enter",
+    "text": "enter",
+    "display": "Enter"
+   },
+   {
+    "key": "ctrl+x/alt+x/super+x",
+    "text": "ctrl+x/option+x/super+x",
+    "display": "Ctrl+X/Option+X/Super+X"
+   },
+   {
+    "key": "ctrl+alt+backspace",
+    "text": "ctrl+option+backspace",
+    "display": "Ctrl+Option+Backspace"
+   },
+   {
+    "key": "é+x",
+    "text": "é+x",
+    "display": "É+X"
+   },
+   {
+    "key": "ctrl+shift+alt+super+a",
+    "text": "ctrl+shift+option+super+a",
+    "display": "Ctrl+Shift+Option+Super+A"
+   },
+   {
+    "key": "alt+left/ctrl+left/alt+b",
+    "text": "option+left/ctrl+left/option+b",
+    "display": "Option+Left/Ctrl+Left/Option+B"
+   },
+   {
+    "key": "space",
+    "text": "space",
+    "display": "Space"
+   },
+   {
+    "key": "!",
+    "text": "!",
+    "display": "!"
+   },
+   {
+    "key": "!!",
+    "text": "!!",
+    "display": "!!"
+   },
+   {
+    "key": "x+alt",
+    "text": "x+option",
+    "display": "X+Option"
+   },
+   {
+    "key": "Ctrl+X/Alt+Y",
+    "text": "Ctrl+X/option+Y",
+    "display": "Ctrl+X/Option+Y"
+   }
+  ]
+ },
+ "files": {
+  "linux": [
+   {
+    "label": "fixture",
+    "source": "{\"$schema\":\"https://example.invalid/keybindings.schema.json\",\"tui.editor.cursorUp\":[\"up\",\"ctrl+p\"],\"app.tools.expand\":\"ctrl+e\",\"tui.editor.cursorLineEnd\":[],\"app.message.dequeue\":[],\"selectModel\":\"alt+m\",\"expandTools\":\"ctrl+y\",\"app.interrupt\":[\"escape\",\"escape\",\"alt+c\"],\"tui.input.submit\":\"Enter\",\"app.unknown\":\"ctrl+u\",\"app.suspend\":5,\"app.thinking.cycle\":[\"shift+tab\",\"esc\"]}",
+    "user": {
+     "tui.editor.cursorUp": [
+      "up",
+      "ctrl+p"
+     ],
+     "tui.editor.cursorLineEnd": [],
+     "app.interrupt": [
+      "escape",
+      "escape",
+      "alt+c"
+     ],
+     "app.thinking.cycle": [
+      "shift+tab",
+      "esc"
+     ],
+     "app.model.select": "alt+m",
+     "app.tools.expand": "ctrl+e",
+     "app.message.dequeue": [],
+     "app.unknown": "ctrl+u"
+    },
+    "changed": {
+     "tui.editor.cursorUp": [
+      "up",
+      "ctrl+p"
+     ],
+     "tui.editor.cursorLineEnd": [],
+     "app.interrupt": [
+      "escape",
+      "alt+c"
+     ],
+     "app.thinking.cycle": [
+      "shift+tab",
+      "esc"
+     ],
+     "app.model.select": [
+      "alt+m"
+     ],
+     "app.tools.expand": [
+      "ctrl+e"
+     ],
+     "app.message.dequeue": []
+    }
+   },
+   {
+    "label": "empty",
+    "source": "{}",
+    "user": {},
+    "changed": {}
+   },
+   {
+    "label": "bom",
+    "source": "﻿{\"app.model.select\":\"alt+l\"}",
+    "user": {
+     "app.model.select": "alt+l"
+    },
+    "changed": {
+     "app.model.select": [
+      "alt+l"
+     ]
+    }
+   },
+   {
+    "label": "bom-twice",
+    "source": "﻿﻿{\"app.model.select\":\"alt+l\"}",
+    "user": {},
+    "changed": {}
+   },
+   {
+    "label": "invalid-json",
+    "source": "{\"app.model.select\": \"alt+l\",",
+    "user": {},
+    "changed": {}
+   },
+   {
+    "label": "empty-file",
+    "source": "",
+    "user": {},
+    "changed": {}
+   },
+   {
+    "label": "array-root",
+    "source": "[\"ctrl+x\"]",
+    "user": {
+     "0": "ctrl+x"
+    },
+    "changed": {}
+   },
+   {
+    "label": "null-root",
+    "source": "null",
+    "user": {},
+    "changed": {}
+   },
+   {
+    "label": "string-root",
+    "source": "\"ctrl+x\"",
+    "user": {},
+    "changed": {}
+   },
+   {
+    "label": "number-root",
+    "source": "5",
+    "user": {},
+    "changed": {}
+   },
+   {
+    "label": "legacy-only",
+    "source": "{\"cursorUp\":\"ctrl+u\",\"newSession\":\"ctrl+shift+n\"}",
+    "user": {
+     "tui.editor.cursorUp": "ctrl+u",
+     "app.session.new": "ctrl+shift+n"
+    },
+    "changed": {
+     "tui.editor.cursorUp": [
+      "ctrl+u"
+     ],
+     "app.session.new": [
+      "ctrl+shift+n"
+     ]
+    }
+   },
+   {
+    "label": "legacy-and-canonical",
+    "source": "{\"cursorUp\":\"ctrl+u\",\"tui.editor.cursorUp\":\"ctrl+k\"}",
+    "user": {
+     "tui.editor.cursorUp": "ctrl+k"
+    },
+    "changed": {
+     "tui.editor.cursorUp": [
+      "ctrl+k"
+     ]
+    }
+   },
+   {
+    "label": "canonical-then-legacy",
+    "source": "{\"tui.editor.cursorUp\":\"ctrl+k\",\"cursorUp\":\"ctrl+u\"}",
+    "user": {
+     "tui.editor.cursorUp": "ctrl+k"
+    },
+    "changed": {
+     "tui.editor.cursorUp": [
+      "ctrl+k"
+     ]
+    }
+   },
+   {
+    "label": "legacy-canonical-invalid",
+    "source": "{\"tui.editor.cursorUp\":\"Up\",\"cursorUp\":\"ctrl+u\"}",
+    "user": {},
+    "changed": {}
+   },
+   {
+    "label": "empty-list",
+    "source": "{\"app.interrupt\":[],\"tui.select.cancel\":[]}",
+    "user": {
+     "tui.select.cancel": [],
+     "app.interrupt": []
+    },
+    "changed": {
+     "tui.select.cancel": [],
+     "app.interrupt": []
+    }
+   },
+   {
+    "label": "duplicates",
+    "source": "{\"app.interrupt\":[\"escape\",\"alt+c\",\"escape\",\"alt+c\"]}",
+    "user": {
+     "app.interrupt": [
+      "escape",
+      "alt+c",
+      "escape",
+      "alt+c"
+     ]
+    },
+    "changed": {
+     "app.interrupt": [
+      "escape",
+      "alt+c"
+     ]
+    }
+   },
+   {
+    "label": "aliases-kept",
+    "source": "{\"app.interrupt\":[\"escape\",\"esc\"],\"tui.input.submit\":[\"enter\",\"return\"]}",
+    "user": {
+     "tui.input.submit": [
+      "enter",
+      "return"
+     ],
+     "app.interrupt": [
+      "escape",
+      "esc"
+     ]
+    },
+    "changed": {
+     "tui.input.submit": [
+      "enter",
+      "return"
+     ],
+     "app.interrupt": [
+      "escape",
+      "esc"
+     ]
+    }
+   },
+   {
+    "label": "invalid-in-list",
+    "source": "{\"app.interrupt\":[\"escape\",\"Escape\"]}",
+    "user": {},
+    "changed": {}
+   },
+   {
+    "label": "number-in-list",
+    "source": "{\"app.interrupt\":[\"escape\",1]}",
+    "user": {},
+    "changed": {}
+   },
+   {
+    "label": "nested-list",
+    "source": "{\"app.interrupt\":[[\"escape\"]]}",
+    "user": {},
+    "changed": {}
+   },
+   {
+    "label": "wrong-types",
+    "source": "{\"app.interrupt\":5,\"app.clear\":true,\"app.exit\":null,\"app.suspend\":{}}",
+    "user": {},
+    "changed": {}
+   },
+   {
+    "label": "empty-string",
+    "source": "{\"app.interrupt\":\"\"}",
+    "user": {},
+    "changed": {}
+   },
+   {
+    "label": "schema-only",
+    "source": "{\"$schema\":5}",
+    "user": {},
+    "changed": {}
+   },
+   {
+    "label": "unknown-ids",
+    "source": "{\"app.sesion.new\":\"ctrl+n\",\"app\":{\"session\":{\"new\":\"ctrl+n\"}}}",
+    "user": {
+     "app.sesion.new": "ctrl+n"
+    },
+    "changed": {}
+   },
+   {
+    "label": "proto-names",
+    "source": "{\"__proto__\": \"ctrl+x\", \"toString\": \"ctrl+y\", \"constructor\": \"ctrl+z\", \"hasOwnProperty\": \"ctrl+w\"}",
+    "user": {
+     "[object Object]": "ctrl+x",
+     "function Object() { [native code] }": "ctrl+z",
+     "function hasOwnProperty() { [native code] }": "ctrl+w",
+     "function toString() { [native code] }": "ctrl+y"
+    },
+    "changed": {}
+   },
+   {
+    "label": "duplicate-entries",
+    "source": "{\"app.exit\": \"ctrl+q\", \"app.exit\": \"ctrl+w\"}",
+    "user": {
+     "app.exit": "ctrl+w"
+    },
+    "changed": {
+     "app.exit": [
+      "ctrl+w"
+     ]
+    }
+   },
+   {
+    "label": "user-conflict",
+    "source": "{\"app.session.new\":\"ctrl+l\",\"app.model.select\":\"ctrl+l\"}",
+    "user": {
+     "app.model.select": "ctrl+l",
+     "app.session.new": "ctrl+l"
+    },
+    "changed": {
+     "app.session.new": [
+      "ctrl+l"
+     ]
+    }
+   },
+   {
+    "label": "four-modifiers",
+    "source": "{\"app.session.new\":\"ctrl+shift+alt+super+n\"}",
+    "user": {
+     "app.session.new": "ctrl+shift+alt+super+n"
+    },
+    "changed": {
+     "app.session.new": [
+      "ctrl+shift+alt+super+n"
+     ]
+    }
+   }
+  ],
+  "darwin": [
+   {
+    "label": "fixture",
+    "source": "{\"$schema\":\"https://example.invalid/keybindings.schema.json\",\"tui.editor.cursorUp\":[\"up\",\"ctrl+p\"],\"app.tools.expand\":\"ctrl+e\",\"tui.editor.cursorLineEnd\":[],\"app.message.dequeue\":[],\"selectModel\":\"alt+m\",\"expandTools\":\"ctrl+y\",\"app.interrupt\":[\"escape\",\"escape\",\"alt+c\"],\"tui.input.submit\":\"Enter\",\"app.unknown\":\"ctrl+u\",\"app.suspend\":5,\"app.thinking.cycle\":[\"shift+tab\",\"esc\"]}",
+    "user": {
+     "tui.editor.cursorUp": [
+      "up",
+      "ctrl+p"
+     ],
+     "tui.editor.cursorLineEnd": [],
+     "app.interrupt": [
+      "escape",
+      "escape",
+      "alt+c"
+     ],
+     "app.thinking.cycle": [
+      "shift+tab",
+      "esc"
+     ],
+     "app.model.select": "alt+m",
+     "app.tools.expand": "ctrl+e",
+     "app.message.dequeue": [],
+     "app.unknown": "ctrl+u"
+    },
+    "changed": {
+     "tui.editor.cursorUp": [
+      "up",
+      "ctrl+p"
+     ],
+     "tui.editor.cursorLineEnd": [],
+     "app.interrupt": [
+      "escape",
+      "alt+c"
+     ],
+     "app.thinking.cycle": [
+      "shift+tab",
+      "esc"
+     ],
+     "app.model.select": [
+      "alt+m"
+     ],
+     "app.tools.expand": [
+      "ctrl+e"
+     ],
+     "app.message.dequeue": []
+    }
+   },
+   {
+    "label": "empty",
+    "source": "{}",
+    "user": {},
+    "changed": {}
+   },
+   {
+    "label": "bom",
+    "source": "﻿{\"app.model.select\":\"alt+l\"}",
+    "user": {
+     "app.model.select": "alt+l"
+    },
+    "changed": {
+     "app.model.select": [
+      "alt+l"
+     ]
+    }
+   },
+   {
+    "label": "bom-twice",
+    "source": "﻿﻿{\"app.model.select\":\"alt+l\"}",
+    "user": {},
+    "changed": {}
+   },
+   {
+    "label": "invalid-json",
+    "source": "{\"app.model.select\": \"alt+l\",",
+    "user": {},
+    "changed": {}
+   },
+   {
+    "label": "empty-file",
+    "source": "",
+    "user": {},
+    "changed": {}
+   },
+   {
+    "label": "array-root",
+    "source": "[\"ctrl+x\"]",
+    "user": {
+     "0": "ctrl+x"
+    },
+    "changed": {}
+   },
+   {
+    "label": "null-root",
+    "source": "null",
+    "user": {},
+    "changed": {}
+   },
+   {
+    "label": "string-root",
+    "source": "\"ctrl+x\"",
+    "user": {},
+    "changed": {}
+   },
+   {
+    "label": "number-root",
+    "source": "5",
+    "user": {},
+    "changed": {}
+   },
+   {
+    "label": "legacy-only",
+    "source": "{\"cursorUp\":\"ctrl+u\",\"newSession\":\"ctrl+shift+n\"}",
+    "user": {
+     "tui.editor.cursorUp": "ctrl+u",
+     "app.session.new": "ctrl+shift+n"
+    },
+    "changed": {
+     "tui.editor.cursorUp": [
+      "ctrl+u"
+     ],
+     "app.session.new": [
+      "ctrl+shift+n"
+     ]
+    }
+   },
+   {
+    "label": "legacy-and-canonical",
+    "source": "{\"cursorUp\":\"ctrl+u\",\"tui.editor.cursorUp\":\"ctrl+k\"}",
+    "user": {
+     "tui.editor.cursorUp": "ctrl+k"
+    },
+    "changed": {
+     "tui.editor.cursorUp": [
+      "ctrl+k"
+     ]
+    }
+   },
+   {
+    "label": "canonical-then-legacy",
+    "source": "{\"tui.editor.cursorUp\":\"ctrl+k\",\"cursorUp\":\"ctrl+u\"}",
+    "user": {
+     "tui.editor.cursorUp": "ctrl+k"
+    },
+    "changed": {
+     "tui.editor.cursorUp": [
+      "ctrl+k"
+     ]
+    }
+   },
+   {
+    "label": "legacy-canonical-invalid",
+    "source": "{\"tui.editor.cursorUp\":\"Up\",\"cursorUp\":\"ctrl+u\"}",
+    "user": {},
+    "changed": {}
+   },
+   {
+    "label": "empty-list",
+    "source": "{\"app.interrupt\":[],\"tui.select.cancel\":[]}",
+    "user": {
+     "tui.select.cancel": [],
+     "app.interrupt": []
+    },
+    "changed": {
+     "tui.select.cancel": [],
+     "app.interrupt": []
+    }
+   },
+   {
+    "label": "duplicates",
+    "source": "{\"app.interrupt\":[\"escape\",\"alt+c\",\"escape\",\"alt+c\"]}",
+    "user": {
+     "app.interrupt": [
+      "escape",
+      "alt+c",
+      "escape",
+      "alt+c"
+     ]
+    },
+    "changed": {
+     "app.interrupt": [
+      "escape",
+      "alt+c"
+     ]
+    }
+   },
+   {
+    "label": "aliases-kept",
+    "source": "{\"app.interrupt\":[\"escape\",\"esc\"],\"tui.input.submit\":[\"enter\",\"return\"]}",
+    "user": {
+     "tui.input.submit": [
+      "enter",
+      "return"
+     ],
+     "app.interrupt": [
+      "escape",
+      "esc"
+     ]
+    },
+    "changed": {
+     "tui.input.submit": [
+      "enter",
+      "return"
+     ],
+     "app.interrupt": [
+      "escape",
+      "esc"
+     ]
+    }
+   },
+   {
+    "label": "invalid-in-list",
+    "source": "{\"app.interrupt\":[\"escape\",\"Escape\"]}",
+    "user": {},
+    "changed": {}
+   },
+   {
+    "label": "number-in-list",
+    "source": "{\"app.interrupt\":[\"escape\",1]}",
+    "user": {},
+    "changed": {}
+   },
+   {
+    "label": "nested-list",
+    "source": "{\"app.interrupt\":[[\"escape\"]]}",
+    "user": {},
+    "changed": {}
+   },
+   {
+    "label": "wrong-types",
+    "source": "{\"app.interrupt\":5,\"app.clear\":true,\"app.exit\":null,\"app.suspend\":{}}",
+    "user": {},
+    "changed": {}
+   },
+   {
+    "label": "empty-string",
+    "source": "{\"app.interrupt\":\"\"}",
+    "user": {},
+    "changed": {}
+   },
+   {
+    "label": "schema-only",
+    "source": "{\"$schema\":5}",
+    "user": {},
+    "changed": {}
+   },
+   {
+    "label": "unknown-ids",
+    "source": "{\"app.sesion.new\":\"ctrl+n\",\"app\":{\"session\":{\"new\":\"ctrl+n\"}}}",
+    "user": {
+     "app.sesion.new": "ctrl+n"
+    },
+    "changed": {}
+   },
+   {
+    "label": "proto-names",
+    "source": "{\"__proto__\": \"ctrl+x\", \"toString\": \"ctrl+y\", \"constructor\": \"ctrl+z\", \"hasOwnProperty\": \"ctrl+w\"}",
+    "user": {
+     "[object Object]": "ctrl+x",
+     "function Object() { [native code] }": "ctrl+z",
+     "function hasOwnProperty() { [native code] }": "ctrl+w",
+     "function toString() { [native code] }": "ctrl+y"
+    },
+    "changed": {}
+   },
+   {
+    "label": "duplicate-entries",
+    "source": "{\"app.exit\": \"ctrl+q\", \"app.exit\": \"ctrl+w\"}",
+    "user": {
+     "app.exit": "ctrl+w"
+    },
+    "changed": {
+     "app.exit": [
+      "ctrl+w"
+     ]
+    }
+   },
+   {
+    "label": "user-conflict",
+    "source": "{\"app.session.new\":\"ctrl+l\",\"app.model.select\":\"ctrl+l\"}",
+    "user": {
+     "app.model.select": "ctrl+l",
+     "app.session.new": "ctrl+l"
+    },
+    "changed": {
+     "app.session.new": [
+      "ctrl+l"
+     ]
+    }
+   },
+   {
+    "label": "four-modifiers",
+    "source": "{\"app.session.new\":\"ctrl+shift+alt+super+n\"}",
+    "user": {
+     "app.session.new": "ctrl+shift+alt+super+n"
+    },
+    "changed": {
+     "app.session.new": [
+      "ctrl+shift+alt+super+n"
+     ]
+    }
+   }
+  ],
+  "wsl": [
+   {
+    "label": "fixture",
+    "source": "{\"$schema\":\"https://example.invalid/keybindings.schema.json\",\"tui.editor.cursorUp\":[\"up\",\"ctrl+p\"],\"app.tools.expand\":\"ctrl+e\",\"tui.editor.cursorLineEnd\":[],\"app.message.dequeue\":[],\"selectModel\":\"alt+m\",\"expandTools\":\"ctrl+y\",\"app.interrupt\":[\"escape\",\"escape\",\"alt+c\"],\"tui.input.submit\":\"Enter\",\"app.unknown\":\"ctrl+u\",\"app.suspend\":5,\"app.thinking.cycle\":[\"shift+tab\",\"esc\"]}",
+    "user": {
+     "tui.editor.cursorUp": [
+      "up",
+      "ctrl+p"
+     ],
+     "tui.editor.cursorLineEnd": [],
+     "app.interrupt": [
+      "escape",
+      "escape",
+      "alt+c"
+     ],
+     "app.thinking.cycle": [
+      "shift+tab",
+      "esc"
+     ],
+     "app.model.select": "alt+m",
+     "app.tools.expand": "ctrl+e",
+     "app.message.dequeue": [],
+     "app.unknown": "ctrl+u"
+    },
+    "changed": {
+     "tui.editor.cursorUp": [
+      "up",
+      "ctrl+p"
+     ],
+     "tui.editor.cursorLineEnd": [],
+     "app.interrupt": [
+      "escape",
+      "alt+c"
+     ],
+     "app.thinking.cycle": [
+      "shift+tab",
+      "esc"
+     ],
+     "app.model.select": [
+      "alt+m"
+     ],
+     "app.tools.expand": [
+      "ctrl+e"
+     ],
+     "app.message.dequeue": []
+    }
+   },
+   {
+    "label": "empty",
+    "source": "{}",
+    "user": {},
+    "changed": {}
+   },
+   {
+    "label": "bom",
+    "source": "﻿{\"app.model.select\":\"alt+l\"}",
+    "user": {
+     "app.model.select": "alt+l"
+    },
+    "changed": {
+     "app.model.select": [
+      "alt+l"
+     ]
+    }
+   },
+   {
+    "label": "bom-twice",
+    "source": "﻿﻿{\"app.model.select\":\"alt+l\"}",
+    "user": {},
+    "changed": {}
+   },
+   {
+    "label": "invalid-json",
+    "source": "{\"app.model.select\": \"alt+l\",",
+    "user": {},
+    "changed": {}
+   },
+   {
+    "label": "empty-file",
+    "source": "",
+    "user": {},
+    "changed": {}
+   },
+   {
+    "label": "array-root",
+    "source": "[\"ctrl+x\"]",
+    "user": {
+     "0": "ctrl+x"
+    },
+    "changed": {}
+   },
+   {
+    "label": "null-root",
+    "source": "null",
+    "user": {},
+    "changed": {}
+   },
+   {
+    "label": "string-root",
+    "source": "\"ctrl+x\"",
+    "user": {},
+    "changed": {}
+   },
+   {
+    "label": "number-root",
+    "source": "5",
+    "user": {},
+    "changed": {}
+   },
+   {
+    "label": "legacy-only",
+    "source": "{\"cursorUp\":\"ctrl+u\",\"newSession\":\"ctrl+shift+n\"}",
+    "user": {
+     "tui.editor.cursorUp": "ctrl+u",
+     "app.session.new": "ctrl+shift+n"
+    },
+    "changed": {
+     "tui.editor.cursorUp": [
+      "ctrl+u"
+     ],
+     "app.session.new": [
+      "ctrl+shift+n"
+     ]
+    }
+   },
+   {
+    "label": "legacy-and-canonical",
+    "source": "{\"cursorUp\":\"ctrl+u\",\"tui.editor.cursorUp\":\"ctrl+k\"}",
+    "user": {
+     "tui.editor.cursorUp": "ctrl+k"
+    },
+    "changed": {
+     "tui.editor.cursorUp": [
+      "ctrl+k"
+     ]
+    }
+   },
+   {
+    "label": "canonical-then-legacy",
+    "source": "{\"tui.editor.cursorUp\":\"ctrl+k\",\"cursorUp\":\"ctrl+u\"}",
+    "user": {
+     "tui.editor.cursorUp": "ctrl+k"
+    },
+    "changed": {
+     "tui.editor.cursorUp": [
+      "ctrl+k"
+     ]
+    }
+   },
+   {
+    "label": "legacy-canonical-invalid",
+    "source": "{\"tui.editor.cursorUp\":\"Up\",\"cursorUp\":\"ctrl+u\"}",
+    "user": {},
+    "changed": {}
+   },
+   {
+    "label": "empty-list",
+    "source": "{\"app.interrupt\":[],\"tui.select.cancel\":[]}",
+    "user": {
+     "tui.select.cancel": [],
+     "app.interrupt": []
+    },
+    "changed": {
+     "tui.select.cancel": [],
+     "app.interrupt": []
+    }
+   },
+   {
+    "label": "duplicates",
+    "source": "{\"app.interrupt\":[\"escape\",\"alt+c\",\"escape\",\"alt+c\"]}",
+    "user": {
+     "app.interrupt": [
+      "escape",
+      "alt+c",
+      "escape",
+      "alt+c"
+     ]
+    },
+    "changed": {
+     "app.interrupt": [
+      "escape",
+      "alt+c"
+     ]
+    }
+   },
+   {
+    "label": "aliases-kept",
+    "source": "{\"app.interrupt\":[\"escape\",\"esc\"],\"tui.input.submit\":[\"enter\",\"return\"]}",
+    "user": {
+     "tui.input.submit": [
+      "enter",
+      "return"
+     ],
+     "app.interrupt": [
+      "escape",
+      "esc"
+     ]
+    },
+    "changed": {
+     "tui.input.submit": [
+      "enter",
+      "return"
+     ],
+     "app.interrupt": [
+      "escape",
+      "esc"
+     ]
+    }
+   },
+   {
+    "label": "invalid-in-list",
+    "source": "{\"app.interrupt\":[\"escape\",\"Escape\"]}",
+    "user": {},
+    "changed": {}
+   },
+   {
+    "label": "number-in-list",
+    "source": "{\"app.interrupt\":[\"escape\",1]}",
+    "user": {},
+    "changed": {}
+   },
+   {
+    "label": "nested-list",
+    "source": "{\"app.interrupt\":[[\"escape\"]]}",
+    "user": {},
+    "changed": {}
+   },
+   {
+    "label": "wrong-types",
+    "source": "{\"app.interrupt\":5,\"app.clear\":true,\"app.exit\":null,\"app.suspend\":{}}",
+    "user": {},
+    "changed": {}
+   },
+   {
+    "label": "empty-string",
+    "source": "{\"app.interrupt\":\"\"}",
+    "user": {},
+    "changed": {}
+   },
+   {
+    "label": "schema-only",
+    "source": "{\"$schema\":5}",
+    "user": {},
+    "changed": {}
+   },
+   {
+    "label": "unknown-ids",
+    "source": "{\"app.sesion.new\":\"ctrl+n\",\"app\":{\"session\":{\"new\":\"ctrl+n\"}}}",
+    "user": {
+     "app.sesion.new": "ctrl+n"
+    },
+    "changed": {}
+   },
+   {
+    "label": "proto-names",
+    "source": "{\"__proto__\": \"ctrl+x\", \"toString\": \"ctrl+y\", \"constructor\": \"ctrl+z\", \"hasOwnProperty\": \"ctrl+w\"}",
+    "user": {
+     "[object Object]": "ctrl+x",
+     "function Object() { [native code] }": "ctrl+z",
+     "function hasOwnProperty() { [native code] }": "ctrl+w",
+     "function toString() { [native code] }": "ctrl+y"
+    },
+    "changed": {}
+   },
+   {
+    "label": "duplicate-entries",
+    "source": "{\"app.exit\": \"ctrl+q\", \"app.exit\": \"ctrl+w\"}",
+    "user": {
+     "app.exit": "ctrl+w"
+    },
+    "changed": {
+     "app.exit": [
+      "ctrl+w"
+     ]
+    }
+   },
+   {
+    "label": "user-conflict",
+    "source": "{\"app.session.new\":\"ctrl+l\",\"app.model.select\":\"ctrl+l\"}",
+    "user": {
+     "app.model.select": "ctrl+l",
+     "app.session.new": "ctrl+l"
+    },
+    "changed": {
+     "app.session.new": [
+      "ctrl+l"
+     ]
+    }
+   },
+   {
+    "label": "four-modifiers",
+    "source": "{\"app.session.new\":\"ctrl+shift+alt+super+n\"}",
+    "user": {
+     "app.session.new": "ctrl+shift+alt+super+n"
+    },
+    "changed": {
+     "app.session.new": [
+      "ctrl+shift+alt+super+n"
+     ]
+    }
+   }
+  ]
+ },
+ "legacy": {
+  "keys": [
+   "backspace",
+   "shift+backspace",
+   "ctrl+backspace",
+   "alt+backspace",
+   "ctrl+alt+backspace",
+   "h",
+   "shift+h",
+   "ctrl+h",
+   "alt+h",
+   "ctrl+alt+h",
+   "space",
+   "shift+space",
+   "ctrl+space",
+   "alt+space",
+   "ctrl+\\",
+   "ctrl+4",
+   "ctrl+]",
+   "ctrl+5",
+   "ctrl+^",
+   "ctrl+6",
+   "ctrl+_",
+   "ctrl+-",
+   "ctrl+7",
+   "ctrl+/",
+   "ctrl+alt+\\",
+   "ctrl+alt+4",
+   "ctrl+alt+]",
+   "ctrl+alt+5",
+   "ctrl+alt+_",
+   "ctrl+alt+-",
+   "ctrl+alt+7",
+   "a",
+   "ctrl+a",
+   "alt+a",
+   "ctrl+alt+a",
+   "p",
+   "shift+p",
+   "ctrl+p",
+   "ctrl+shift+p",
+   "shift+ctrl+p",
+   "alt+p",
+   "alt+shift+p",
+   "tab",
+   "shift+tab",
+   "ctrl+tab",
+   "alt+tab",
+   "ctrl+i",
+   "ctrl+alt+i",
+   "enter",
+   "return",
+   "shift+enter",
+   "ctrl+enter",
+   "alt+enter",
+   "ctrl+m",
+   "ctrl+alt+m",
+   "j",
+   "ctrl+j",
+   "escape",
+   "esc",
+   "alt+escape",
+   "ctrl+[",
+   "ctrl+alt+[",
+   "left",
+   "alt+left",
+   "ctrl+left",
+   "right",
+   "alt+right",
+   "up",
+   "alt+up",
+   "ctrl+up",
+   "down",
+   "alt+down",
+   "b",
+   "f",
+   "n",
+   "alt+b",
+   "alt+f",
+   "alt+n",
+   "alt+shift+b",
+   "alt+shift+f",
+   "!",
+   "shift+!",
+   "1",
+   "shift+1"
+  ],
+  "rows": [
+   {
+    "label": "ctrl-h",
+    "bytes": "\b",
+    "csiu": "\u001b[104;5u",
+    "legacy": {
+     "plain": [
+      "backspace",
+      "ctrl+h"
+     ],
+     "windows_terminal": [
+      "ctrl+backspace",
+      "ctrl+h"
+     ]
+    },
+    "kitty": {
+     "plain": [
+      "ctrl+h"
+     ],
+     "windows_terminal": [
+      "ctrl+h"
+     ]
+    }
+   },
+   {
+    "label": "backspace",
+    "bytes": "",
+    "csiu": "\u001b[127u",
+    "legacy": {
+     "plain": [
+      "backspace"
+     ],
+     "windows_terminal": [
+      "backspace"
+     ]
+    },
+    "kitty": {
+     "plain": [
+      "backspace"
+     ],
+     "windows_terminal": [
+      "backspace"
+     ]
+    }
+   },
+   {
+    "label": "alt-backspace",
+    "bytes": "\u001b",
+    "csiu": "\u001b[127;3u",
+    "legacy": {
+     "plain": [
+      "alt+backspace"
+     ],
+     "windows_terminal": [
+      "alt+backspace"
+     ]
+    },
+    "kitty": {
+     "plain": [
+      "alt+backspace"
+     ],
+     "windows_terminal": [
+      "alt+backspace"
+     ]
+    }
+   },
+   {
+    "label": "ctrl-alt-h",
+    "bytes": "\u001b\b",
+    "csiu": "\u001b[104;7u",
+    "legacy": {
+     "plain": [
+      "alt+backspace",
+      "ctrl+alt+h"
+     ],
+     "windows_terminal": [
+      "alt+backspace",
+      "ctrl+alt+h"
+     ]
+    },
+    "kitty": {
+     "plain": [
+      "ctrl+alt+h"
+     ],
+     "windows_terminal": [
+      "ctrl+alt+h"
+     ]
+    }
+   },
+   {
+    "label": "space",
+    "bytes": " ",
+    "csiu": "\u001b[32u",
+    "legacy": {
+     "plain": [
+      "space"
+     ],
+     "windows_terminal": [
+      "space"
+     ]
+    },
+    "kitty": {
+     "plain": [
+      "space"
+     ],
+     "windows_terminal": [
+      "space"
+     ]
+    }
+   },
+   {
+    "label": "ctrl-space",
+    "bytes": "\u0000",
+    "csiu": "\u001b[32;5u",
+    "legacy": {
+     "plain": [
+      "ctrl+space"
+     ],
+     "windows_terminal": [
+      "ctrl+space"
+     ]
+    },
+    "kitty": {
+     "plain": [
+      "ctrl+space"
+     ],
+     "windows_terminal": [
+      "ctrl+space"
+     ]
+    }
+   },
+   {
+    "label": "alt-space",
+    "bytes": "\u001b ",
+    "csiu": "\u001b[32;3u",
+    "legacy": {
+     "plain": [
+      "alt+space"
+     ],
+     "windows_terminal": [
+      "alt+space"
+     ]
+    },
+    "kitty": {
+     "plain": [
+      "alt+space"
+     ],
+     "windows_terminal": [
+      "alt+space"
+     ]
+    }
+   },
+   {
+    "label": "ctrl-4",
+    "bytes": "\u001c",
+    "csiu": "\u001b[52;5u",
+    "legacy": {
+     "plain": [
+      "ctrl+\\"
+     ],
+     "windows_terminal": [
+      "ctrl+\\"
+     ]
+    },
+    "kitty": {
+     "plain": [
+      "ctrl+4"
+     ],
+     "windows_terminal": [
+      "ctrl+4"
+     ]
+    }
+   },
+   {
+    "label": "ctrl-5",
+    "bytes": "\u001d",
+    "csiu": "\u001b[53;5u",
+    "legacy": {
+     "plain": [
+      "ctrl+]"
+     ],
+     "windows_terminal": [
+      "ctrl+]"
+     ]
+    },
+    "kitty": {
+     "plain": [
+      "ctrl+5"
+     ],
+     "windows_terminal": [
+      "ctrl+5"
+     ]
+    }
+   },
+   {
+    "label": "ctrl-6",
+    "bytes": "\u001e",
+    "csiu": "\u001b[54;5u",
+    "legacy": {
+     "plain": [],
+     "windows_terminal": []
+    },
+    "kitty": {
+     "plain": [
+      "ctrl+6"
+     ],
+     "windows_terminal": [
+      "ctrl+6"
+     ]
+    }
+   },
+   {
+    "label": "ctrl-7",
+    "bytes": "\u001f",
+    "csiu": "\u001b[55;5u",
+    "legacy": {
+     "plain": [
+      "ctrl+_",
+      "ctrl+-"
+     ],
+     "windows_terminal": [
+      "ctrl+_",
+      "ctrl+-"
+     ]
+    },
+    "kitty": {
+     "plain": [
+      "ctrl+7"
+     ],
+     "windows_terminal": [
+      "ctrl+7"
+     ]
+    }
+   },
+   {
+    "label": "ctrl-alt-4",
+    "bytes": "\u001b\u001c",
+    "csiu": "\u001b[52;7u",
+    "legacy": {
+     "plain": [
+      "ctrl+alt+\\"
+     ],
+     "windows_terminal": [
+      "ctrl+alt+\\"
+     ]
+    },
+    "kitty": {
+     "plain": [
+      "ctrl+alt+4"
+     ],
+     "windows_terminal": [
+      "ctrl+alt+4"
+     ]
+    }
+   },
+   {
+    "label": "ctrl-alt-5",
+    "bytes": "\u001b\u001d",
+    "csiu": "\u001b[53;7u",
+    "legacy": {
+     "plain": [
+      "ctrl+alt+]"
+     ],
+     "windows_terminal": [
+      "ctrl+alt+]"
+     ]
+    },
+    "kitty": {
+     "plain": [
+      "ctrl+alt+5"
+     ],
+     "windows_terminal": [
+      "ctrl+alt+5"
+     ]
+    }
+   },
+   {
+    "label": "ctrl-alt-7",
+    "bytes": "\u001b\u001f",
+    "csiu": "\u001b[55;7u",
+    "legacy": {
+     "plain": [
+      "ctrl+alt+_",
+      "ctrl+alt+-"
+     ],
+     "windows_terminal": [
+      "ctrl+alt+_",
+      "ctrl+alt+-"
+     ]
+    },
+    "kitty": {
+     "plain": [
+      "ctrl+alt+7"
+     ],
+     "windows_terminal": [
+      "ctrl+alt+7"
+     ]
+    }
+   },
+   {
+    "label": "ctrl-a",
+    "bytes": "\u0001",
+    "csiu": "\u001b[97;5u",
+    "legacy": {
+     "plain": [
+      "ctrl+a"
+     ],
+     "windows_terminal": [
+      "ctrl+a"
+     ]
+    },
+    "kitty": {
+     "plain": [
+      "ctrl+a"
+     ],
+     "windows_terminal": [
+      "ctrl+a"
+     ]
+    }
+   },
+   {
+    "label": "ctrl-alt-a",
+    "bytes": "\u001b\u0001",
+    "csiu": "\u001b[97;7u",
+    "legacy": {
+     "plain": [
+      "ctrl+alt+a"
+     ],
+     "windows_terminal": [
+      "ctrl+alt+a"
+     ]
+    },
+    "kitty": {
+     "plain": [
+      "ctrl+alt+a"
+     ],
+     "windows_terminal": [
+      "ctrl+alt+a"
+     ]
+    }
+   },
+   {
+    "label": "ctrl-p",
+    "bytes": "\u0010",
+    "csiu": "\u001b[112;5u",
+    "legacy": {
+     "plain": [
+      "ctrl+p"
+     ],
+     "windows_terminal": [
+      "ctrl+p"
+     ]
+    },
+    "kitty": {
+     "plain": [
+      "ctrl+p"
+     ],
+     "windows_terminal": [
+      "ctrl+p"
+     ]
+    }
+   },
+   {
+    "label": "shift-p",
+    "bytes": "P",
+    "csiu": "\u001b[112;2u",
+    "legacy": {
+     "plain": [
+      "shift+p"
+     ],
+     "windows_terminal": [
+      "shift+p"
+     ]
+    },
+    "kitty": {
+     "plain": [
+      "shift+p"
+     ],
+     "windows_terminal": [
+      "shift+p"
+     ]
+    }
+   },
+   {
+    "label": "ctrl-shift-p",
+    "bytes": null,
+    "csiu": "\u001b[112;6u",
+    "legacy": {
+     "plain": null,
+     "windows_terminal": null
+    },
+    "kitty": {
+     "plain": [
+      "ctrl+shift+p",
+      "shift+ctrl+p"
+     ],
+     "windows_terminal": [
+      "ctrl+shift+p",
+      "shift+ctrl+p"
+     ]
+    }
+   },
+   {
+    "label": "tab",
+    "bytes": "\t",
+    "csiu": "\t",
+    "legacy": {
+     "plain": [
+      "tab",
+      "ctrl+i"
+     ],
+     "windows_terminal": [
+      "tab",
+      "ctrl+i"
+     ]
+    },
+    "kitty": {
+     "plain": [
+      "tab",
+      "ctrl+i"
+     ],
+     "windows_terminal": [
+      "tab",
+      "ctrl+i"
+     ]
+    }
+   },
+   {
+    "label": "back-tab",
+    "bytes": "\u001b[Z",
+    "csiu": "\u001b[9;2u",
+    "legacy": {
+     "plain": [
+      "shift+tab"
+     ],
+     "windows_terminal": [
+      "shift+tab"
+     ]
+    },
+    "kitty": {
+     "plain": [
+      "shift+tab"
+     ],
+     "windows_terminal": [
+      "shift+tab"
+     ]
+    }
+   },
+   {
+    "label": "alt-tab",
+    "bytes": "\u001b\t",
+    "csiu": "\u001b[9;3u",
+    "legacy": {
+     "plain": [
+      "ctrl+alt+i"
+     ],
+     "windows_terminal": [
+      "ctrl+alt+i"
+     ]
+    },
+    "kitty": {
+     "plain": [
+      "alt+tab"
+     ],
+     "windows_terminal": [
+      "alt+tab"
+     ]
+    }
+   },
+   {
+    "label": "enter",
+    "bytes": "\r",
+    "csiu": "\r",
+    "legacy": {
+     "plain": [
+      "enter",
+      "return",
+      "ctrl+m"
+     ],
+     "windows_terminal": [
+      "enter",
+      "return",
+      "ctrl+m"
+     ]
+    },
+    "kitty": {
+     "plain": [
+      "enter",
+      "return",
+      "ctrl+m"
+     ],
+     "windows_terminal": [
+      "enter",
+      "return",
+      "ctrl+m"
+     ]
+    }
+   },
+   {
+    "label": "alt-enter",
+    "bytes": "\u001b\r",
+    "csiu": "\u001b[13;3u",
+    "legacy": {
+     "plain": [
+      "alt+enter",
+      "ctrl+alt+m"
+     ],
+     "windows_terminal": [
+      "alt+enter",
+      "ctrl+alt+m"
+     ]
+    },
+    "kitty": {
+     "plain": [
+      "alt+enter"
+     ],
+     "windows_terminal": [
+      "alt+enter"
+     ]
+    }
+   },
+   {
+    "label": "ctrl-j",
+    "bytes": "\n",
+    "csiu": "\u001b[106;5u",
+    "legacy": {
+     "plain": [
+      "enter",
+      "return",
+      "ctrl+j"
+     ],
+     "windows_terminal": [
+      "enter",
+      "return",
+      "ctrl+j"
+     ]
+    },
+    "kitty": {
+     "plain": [
+      "ctrl+j"
+     ],
+     "windows_terminal": [
+      "ctrl+j"
+     ]
+    }
+   },
+   {
+    "label": "escape",
+    "bytes": "\u001b",
+    "csiu": "\u001b[27u",
+    "legacy": {
+     "plain": [
+      "escape",
+      "esc",
+      "ctrl+["
+     ],
+     "windows_terminal": [
+      "escape",
+      "esc",
+      "ctrl+["
+     ]
+    },
+    "kitty": {
+     "plain": [
+      "escape",
+      "esc"
+     ],
+     "windows_terminal": [
+      "escape",
+      "esc"
+     ]
+    }
+   },
+   {
+    "label": "alt-b",
+    "bytes": "\u001bb",
+    "csiu": "\u001b[98;3u",
+    "legacy": {
+     "plain": [
+      "alt+left",
+      "alt+b"
+     ],
+     "windows_terminal": [
+      "alt+left",
+      "alt+b"
+     ]
+    },
+    "kitty": {
+     "plain": [
+      "alt+b"
+     ],
+     "windows_terminal": [
+      "alt+b"
+     ]
+    }
+   },
+   {
+    "label": "alt-f",
+    "bytes": "\u001bf",
+    "csiu": "\u001b[102;3u",
+    "legacy": {
+     "plain": [
+      "alt+right",
+      "alt+f"
+     ],
+     "windows_terminal": [
+      "alt+right",
+      "alt+f"
+     ]
+    },
+    "kitty": {
+     "plain": [
+      "alt+f"
+     ],
+     "windows_terminal": [
+      "alt+f"
+     ]
+    }
+   },
+   {
+    "label": "alt-p",
+    "bytes": "\u001bp",
+    "csiu": "\u001b[112;3u",
+    "legacy": {
+     "plain": [
+      "alt+p",
+      "alt+up"
+     ],
+     "windows_terminal": [
+      "alt+p",
+      "alt+up"
+     ]
+    },
+    "kitty": {
+     "plain": [
+      "alt+p"
+     ],
+     "windows_terminal": [
+      "alt+p"
+     ]
+    }
+   },
+   {
+    "label": "alt-n",
+    "bytes": "\u001bn",
+    "csiu": "\u001b[110;3u",
+    "legacy": {
+     "plain": [
+      "alt+down",
+      "alt+n"
+     ],
+     "windows_terminal": [
+      "alt+down",
+      "alt+n"
+     ]
+    },
+    "kitty": {
+     "plain": [
+      "alt+n"
+     ],
+     "windows_terminal": [
+      "alt+n"
+     ]
+    }
+   },
+   {
+    "label": "alt-shift-b",
+    "bytes": "\u001bB",
+    "csiu": "\u001b[98;4u",
+    "legacy": {
+     "plain": [
+      "alt+left"
+     ],
+     "windows_terminal": [
+      "alt+left"
+     ]
+    },
+    "kitty": {
+     "plain": [
+      "alt+shift+b"
+     ],
+     "windows_terminal": [
+      "alt+shift+b"
+     ]
+    }
+   },
+   {
+    "label": "alt-shift-f",
+    "bytes": "\u001bF",
+    "csiu": "\u001b[102;4u",
+    "legacy": {
+     "plain": [
+      "alt+right"
+     ],
+     "windows_terminal": [
+      "alt+right"
+     ]
+    },
+    "kitty": {
+     "plain": [
+      "alt+shift+f"
+     ],
+     "windows_terminal": [
+      "alt+shift+f"
+     ]
+    }
+   },
+   {
+    "label": "alt-left",
+    "bytes": "\u001b[1;3D",
+    "csiu": "\u001b[1;3D",
+    "legacy": {
+     "plain": [
+      "alt+left"
+     ],
+     "windows_terminal": [
+      "alt+left"
+     ]
+    },
+    "kitty": {
+     "plain": [
+      "alt+left"
+     ],
+     "windows_terminal": [
+      "alt+left"
+     ]
+    }
+   },
+   {
+    "label": "ctrl-up",
+    "bytes": "\u001b[1;5A",
+    "csiu": "\u001b[1;5A",
+    "legacy": {
+     "plain": [
+      "ctrl+up"
+     ],
+     "windows_terminal": [
+      "ctrl+up"
+     ]
+    },
+    "kitty": {
+     "plain": [
+      "ctrl+up"
+     ],
+     "windows_terminal": [
+      "ctrl+up"
+     ]
+    }
+   },
+   {
+    "label": "bang",
+    "bytes": "!",
+    "csiu": "!",
+    "legacy": {
+     "plain": [
+      "!"
+     ],
+     "windows_terminal": [
+      "!"
+     ]
+    },
+    "kitty": {
+     "plain": [
+      "!"
+     ],
+     "windows_terminal": [
+      "!"
+     ]
+    }
+   },
+   {
+    "label": "shift-bang",
+    "bytes": null,
+    "csiu": "\u001b[33;2u",
+    "legacy": {
+     "plain": null,
+     "windows_terminal": null
+    },
+    "kitty": {
+     "plain": [
+      "shift+!"
+     ],
+     "windows_terminal": [
+      "shift+!"
+     ]
+    }
+   }
+  ]
+ },
+ "hotkeys": {
+  "linux": {
+   "defaults": "**Navigation**\n| Key | Action |\n|-----|--------|\n| `Up` / `Down` / `Left/Ctrl+B` / `Right/Ctrl+F` | Move cursor / browse history |\n| `Alt+Left/Ctrl+Left/Alt+B` / `Alt+Right/Ctrl+Right/Alt+F` | Move by word |\n| `Home/Ctrl+A` | Start of line |\n| `End/Ctrl+E` | End of line |\n| `Ctrl+]` | Jump forward to character |\n| `Ctrl+Alt+]` | Jump backward to character |\n| `PageUp/Ctrl+PageUp` / `PageDown/Ctrl+PageDown` | Scroll by page |\n\n**Editing**\n| Key | Action |\n|-----|--------|\n| `Enter` | Send message |\n| `Shift+Enter/Ctrl+J` | New line |\n| `Ctrl+W/Alt+Backspace` | Delete word backwards |\n| `Alt+D/Alt+Delete` | Delete word forwards |\n| `Ctrl+U` | Delete to start of line |\n| `Ctrl+K` | Delete to end of line |\n| `Ctrl+Y` | Paste the most-recently-deleted text |\n| `Alt+Y` | Cycle through the deleted text after pasting |\n| `Ctrl+-` | Undo |\n\n**Other**\n| Key | Action |\n|-----|--------|\n| `Tab` | Path completion / accept autocomplete |\n| `Escape/Ctrl+C` | Cancel autocomplete |\n| `Escape` | Abort streaming or running bash command |\n| `Ctrl+C` | Clear editor (first) / exit (second) |\n| `Ctrl+D` | Exit (when editor is empty) |\n| `Ctrl+Z` | Suspend to background |\n| `Shift+Tab` | Cycle thinking level |\n| `Ctrl+P` / `Shift+Ctrl+P` | Cycle models |\n| `Ctrl+L` | Open model selector |\n| `Ctrl+O` | Toggle tool output expansion |\n| `Ctrl+T` | Toggle thinking block visibility |\n| `Ctrl+G` | Edit message in external editor |\n| `Ctrl+X` | Copy selection or last assistant message |\n| `Alt+Enter` | Queue follow-up message |\n| `Alt+Up` | Restore queued messages |\n| `Ctrl+V` | Paste files on macOS, images, or text from clipboard |\n| `/` | Slash commands |\n| `!` | Run bash command |\n| `!!` | Run bash command (excluded from context) |",
+   "fixture": "**Navigation**\n| Key | Action |\n|-----|--------|\n| `Up/Ctrl+P` / `Down` / `Left/Ctrl+B` / `Right/Ctrl+F` | Move cursor / browse history |\n| `Alt+Left/Ctrl+Left/Alt+B` / `Alt+Right/Ctrl+Right/Alt+F` | Move by word |\n| `Home/Ctrl+A` | Start of line |\n| `` | End of line |\n| `Ctrl+]` | Jump forward to character |\n| `Ctrl+Alt+]` | Jump backward to character |\n| `PageUp/Ctrl+PageUp` / `PageDown/Ctrl+PageDown` | Scroll by page |\n\n**Editing**\n| Key | Action |\n|-----|--------|\n| `Enter` | Send message |\n| `Shift+Enter/Ctrl+J` | New line |\n| `Ctrl+W/Alt+Backspace` | Delete word backwards |\n| `Alt+D/Alt+Delete` | Delete word forwards |\n| `Ctrl+U` | Delete to start of line |\n| `Ctrl+K` | Delete to end of line |\n| `Ctrl+Y` | Paste the most-recently-deleted text |\n| `Alt+Y` | Cycle through the deleted text after pasting |\n| `Ctrl+-` | Undo |\n\n**Other**\n| Key | Action |\n|-----|--------|\n| `Tab` | Path completion / accept autocomplete |\n| `Escape/Ctrl+C` | Cancel autocomplete |\n| `Escape/Alt+C` | Abort streaming or running bash command |\n| `Ctrl+C` | Clear editor (first) / exit (second) |\n| `Ctrl+D` | Exit (when editor is empty) |\n| `Ctrl+Z` | Suspend to background |\n| `Shift+Tab/Esc` | Cycle thinking level |\n| `Ctrl+P` / `Shift+Ctrl+P` | Cycle models |\n| `Alt+M` | Open model selector |\n| `Ctrl+E` | Toggle tool output expansion |\n| `Ctrl+T` | Toggle thinking block visibility |\n| `Ctrl+G` | Edit message in external editor |\n| `Ctrl+X` | Copy selection or last assistant message |\n| `Alt+Enter` | Queue follow-up message |\n| `` | Restore queued messages |\n| `Ctrl+V` | Paste files on macOS, images, or text from clipboard |\n| `/` | Slash commands |\n| `!` | Run bash command |\n| `!!` | Run bash command (excluded from context) |"
+  },
+  "darwin": {
+   "defaults": "**Navigation**\n| Key | Action |\n|-----|--------|\n| `Up` / `Down` / `Left/Ctrl+B` / `Right/Ctrl+F` | Move cursor / browse history |\n| `Option+Left/Ctrl+Left/Option+B` / `Option+Right/Ctrl+Right/Option+F` | Move by word |\n| `Home/Ctrl+A` | Start of line |\n| `End/Ctrl+E` | End of line |\n| `Ctrl+]` | Jump forward to character |\n| `Ctrl+Option+]` | Jump backward to character |\n| `PageUp/Ctrl+PageUp` / `PageDown/Ctrl+PageDown` | Scroll by page |\n\n**Editing**\n| Key | Action |\n|-----|--------|\n| `Enter` | Send message |\n| `Shift+Enter/Ctrl+J` | New line |\n| `Ctrl+W/Option+Backspace` | Delete word backwards |\n| `Option+D/Option+Delete` | Delete word forwards |\n| `Ctrl+U` | Delete to start of line |\n| `Ctrl+K` | Delete to end of line |\n| `Ctrl+Y` | Paste the most-recently-deleted text |\n| `Option+Y` | Cycle through the deleted text after pasting |\n| `Ctrl+-` | Undo |\n\n**Other**\n| Key | Action |\n|-----|--------|\n| `Tab` | Path completion / accept autocomplete |\n| `Escape/Ctrl+C` | Cancel autocomplete |\n| `Escape` | Abort streaming or running bash command |\n| `Ctrl+C` | Clear editor (first) / exit (second) |\n| `Ctrl+D` | Exit (when editor is empty) |\n| `Ctrl+Z` | Suspend to background |\n| `Shift+Tab` | Cycle thinking level |\n| `Ctrl+P` / `Shift+Ctrl+P` | Cycle models |\n| `Ctrl+L` | Open model selector |\n| `Ctrl+O` | Toggle tool output expansion |\n| `Ctrl+T` | Toggle thinking block visibility |\n| `Ctrl+G` | Edit message in external editor |\n| `Ctrl+X` | Copy selection or last assistant message |\n| `Option+Enter` | Queue follow-up message |\n| `Option+Up` | Restore queued messages |\n| `Ctrl+V` | Paste files on macOS, images, or text from clipboard |\n| `/` | Slash commands |\n| `!` | Run bash command |\n| `!!` | Run bash command (excluded from context) |",
+   "fixture": "**Navigation**\n| Key | Action |\n|-----|--------|\n| `Up/Ctrl+P` / `Down` / `Left/Ctrl+B` / `Right/Ctrl+F` | Move cursor / browse history |\n| `Option+Left/Ctrl+Left/Option+B` / `Option+Right/Ctrl+Right/Option+F` | Move by word |\n| `Home/Ctrl+A` | Start of line |\n| `` | End of line |\n| `Ctrl+]` | Jump forward to character |\n| `Ctrl+Option+]` | Jump backward to character |\n| `PageUp/Ctrl+PageUp` / `PageDown/Ctrl+PageDown` | Scroll by page |\n\n**Editing**\n| Key | Action |\n|-----|--------|\n| `Enter` | Send message |\n| `Shift+Enter/Ctrl+J` | New line |\n| `Ctrl+W/Option+Backspace` | Delete word backwards |\n| `Option+D/Option+Delete` | Delete word forwards |\n| `Ctrl+U` | Delete to start of line |\n| `Ctrl+K` | Delete to end of line |\n| `Ctrl+Y` | Paste the most-recently-deleted text |\n| `Option+Y` | Cycle through the deleted text after pasting |\n| `Ctrl+-` | Undo |\n\n**Other**\n| Key | Action |\n|-----|--------|\n| `Tab` | Path completion / accept autocomplete |\n| `Escape/Ctrl+C` | Cancel autocomplete |\n| `Escape/Option+C` | Abort streaming or running bash command |\n| `Ctrl+C` | Clear editor (first) / exit (second) |\n| `Ctrl+D` | Exit (when editor is empty) |\n| `Ctrl+Z` | Suspend to background |\n| `Shift+Tab/Esc` | Cycle thinking level |\n| `Ctrl+P` / `Shift+Ctrl+P` | Cycle models |\n| `Option+M` | Open model selector |\n| `Ctrl+E` | Toggle tool output expansion |\n| `Ctrl+T` | Toggle thinking block visibility |\n| `Ctrl+G` | Edit message in external editor |\n| `Ctrl+X` | Copy selection or last assistant message |\n| `Option+Enter` | Queue follow-up message |\n| `` | Restore queued messages |\n| `Ctrl+V` | Paste files on macOS, images, or text from clipboard |\n| `/` | Slash commands |\n| `!` | Run bash command |\n| `!!` | Run bash command (excluded from context) |"
+  }
+ }
+}

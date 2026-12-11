@@ -1,7 +1,7 @@
 use crate::{
-    AssistantResponse, CompletionRequest, ErrorKind, ModelError, ModelEvent, PartialResponse,
-    ProviderProfile, ProviderProtocol, Result, StreamLimits, TokenCount, TokenCountExactness,
-    TransientCause,
+    AssistantResponse, CompletionRequest, ErrorKind, MemoryRejection, ModelError, ModelEvent,
+    PartialResponse, ProviderProfile, ProviderProtocol, Result, StreamLimits, TokenCount,
+    TokenCountExactness, TransientCause,
     assembler::Assembler,
     classify::{self, ErrorBody},
     request::{encode_request, encode_tokenize_request},
@@ -227,6 +227,31 @@ impl OpenAiProvider {
         &self.profile
     }
 
+    fn http_error(
+        &self,
+        status: u16,
+        bytes: &[u8],
+        redactor: &Redactor,
+        retry_after_ms: Option<u64>,
+    ) -> ModelError {
+        let protocol = self.profile.protocol;
+        let error = backend_error(Some(status), bytes, redactor, protocol, retry_after_ms);
+        if protocol == ProviderProtocol::LlamaCpp
+            && status == 400
+            && error.message == LLAMA_MODEL_NOT_LOADED
+        {
+            return ModelError {
+                status: Some(status),
+                ..ModelError::new(
+                    ErrorKind::Backend,
+                    "llama.cpp no longer has the model loaded; resume the run so Quip loads and \
+                     checks it again",
+                )
+            };
+        }
+        error
+    }
+
     pub fn supports_token_counting(&self) -> bool {
         self.config.tokenizer_endpoint.is_some()
     }
@@ -289,13 +314,7 @@ impl OpenAiProvider {
             let status = response.status().as_u16();
             let retry_after = retry_after(&response);
             let bytes = read_diagnostic(&mut response, self.config.read_timeout).await;
-            return Err(backend_error(
-                Some(status),
-                &bytes,
-                &Redactor::new(&self.config),
-                self.profile.protocol,
-                retry_after,
-            ));
+            return Err(self.http_error(status, &bytes, &Redactor::new(&self.config), retry_after));
         }
         let mut bytes = Vec::new();
         if response
@@ -393,13 +412,7 @@ impl OpenAiProvider {
             let status = response.status().as_u16();
             let retry_after = retry_after(&response);
             let bytes = read_diagnostic(&mut response, self.config.read_timeout).await;
-            return Err(backend_error(
-                Some(status),
-                &bytes,
-                &redactor,
-                protocol,
-                retry_after,
-            ));
+            return Err(self.http_error(status, &bytes, &redactor, retry_after));
         }
         let sse = response
             .headers()
@@ -954,6 +967,11 @@ fn add_raw_query_secrets(secrets: &mut Vec<String>, url: &Url) {
     }
 }
 
+/// The managed llama.cpp router runs without autoload, so it loads the model
+/// only when Quip asks before dispatch and checks the load. It refuses a
+/// request for a model whose worker has stopped since with this message.
+const LLAMA_MODEL_NOT_LOADED: &str = "model is not loaded";
+
 fn backend_error(
     status: Option<u16>,
     bytes: &[u8],
@@ -971,12 +989,38 @@ fn backend_error(
     // matched but never shown. The redacted message stops at 4 KiB and hides
     // URLs, which would move capacity wording late in a body to a retry.
     let (kind, transient) = classify::backend(status, &body, protocol);
+    let memory = (kind == ErrorKind::MemoryAdmission)
+        .then(|| memory_rejection(bytes))
+        .flatten()
+        .map(Box::new);
     ModelError {
         status,
         transient,
         retry_after_ms,
+        memory,
         ..ModelError::new(kind, message)
     }
+}
+
+/// The byte counts oMLX's prefill memory guard sent with its refusal. Only
+/// numbers are kept from the guard's structured fields.
+fn memory_rejection(bytes: &[u8]) -> Option<MemoryRejection> {
+    let value = serde_json::from_slice::<serde_json::Value>(bytes).ok()?;
+    let error = value.get("error").unwrap_or(&value);
+    let code = ["omlx_code", "code"]
+        .into_iter()
+        .find_map(|field| error.get(field).and_then(|value| value.as_str()))?;
+    let aborted = match code {
+        "prefill_memory_exceeded" => false,
+        "prefill_memory_aborted" => true,
+        _ => return None,
+    };
+    let bytes = |field: &str| error.get(field).and_then(serde_json::Value::as_u64);
+    Some(MemoryRejection {
+        aborted,
+        estimated_bytes: bytes("estimated_bytes"),
+        limit_bytes: bytes("limit_bytes"),
+    })
 }
 
 #[cfg(test)]
@@ -1004,6 +1048,50 @@ mod tests {
             assert!(!format!("{config:?} {error:?} {error}").contains(secret));
         }
         assert!(error.message.contains("redacted"));
+    }
+
+    /// The pinned llama.cpp server's context overflows are capacity
+    /// errors, so the executor compacts and the engine's health counts
+    /// them. Its `code` is the HTTP status, so the type names the error.
+    #[test]
+    fn llama_cpp_context_overflows_are_typed() {
+        let redactor = Redactor::new(&EndpointConfig::new("http://localhost/v1").unwrap());
+        for message in [
+            "request (190000 tokens) exceeds the available context size (184320 tokens), try \
+             increasing it",
+            "input (190000 tokens) is larger than the max context size (184320 tokens). skipping",
+        ] {
+            let body = serde_json::json!({
+                "error": {
+                    "code": 400,
+                    "message": message,
+                    "type": "exceed_context_size_error",
+                    "n_prompt_tokens": 190_000,
+                    "n_ctx": 184_320,
+                }
+            });
+            let error = backend_error(
+                Some(400),
+                body.to_string().as_bytes(),
+                &redactor,
+                ProviderProtocol::LlamaCpp,
+                None,
+            );
+            assert_eq!(error.kind, ErrorKind::ContextOverflow, "{message}");
+            assert_eq!(error.message, message);
+            // The type alone is enough.
+            let typed = serde_json::json!({
+                "error": {"code": 400, "message": "", "type": "exceed_context_size_error"}
+            });
+            let error = backend_error(
+                Some(400),
+                typed.to_string().as_bytes(),
+                &redactor,
+                ProviderProtocol::LlamaCpp,
+                None,
+            );
+            assert_eq!(error.kind, ErrorKind::ContextOverflow);
+        }
     }
 
     #[test]

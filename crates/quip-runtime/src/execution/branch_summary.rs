@@ -3,7 +3,10 @@ use quip_agent::{
     bridge::ProviderSummarizer,
     compaction::{self, CompactionReason},
     context::{ContextEstimator, LocalEstimator},
-    executor::{ImageSizes, InferenceRouter, LoadedContext, Routing, context_costs, load_context},
+    executor::{
+        ImageSizes, InferenceRouter, LoadedContext, Routing, SystemCount, blocked_image_costs,
+        context_costs, load_context, measure_system_costs,
+    },
 };
 use quip_store::Store;
 use std::collections::VecDeque;
@@ -36,6 +39,14 @@ pub(crate) enum SummaryRequest {
 }
 
 impl SummaryRequest {
+    /// The root span of the summary's work in the performance trace.
+    fn span_kind(&self) -> quip_agent::perf::Kind {
+        match self {
+            Self::Branch(_) => quip_agent::perf::Kind::BranchSummary,
+            Self::Compaction(_) => quip_agent::perf::Kind::Compaction,
+        }
+    }
+
     fn id(&self) -> CommandId {
         match self {
             Self::Branch(request) => request.id,
@@ -317,6 +328,9 @@ impl Supervisor {
         if !start {
             return Ok(request.terminal(SummaryState::Interrupted));
         }
+        if let Some(hold) = self.probe_hold() {
+            return Err(protocol(ErrorCode::Busy, hold));
+        }
         if self.branch_summaries.owns_session(session)
             || self.active.values().any(|run| run.session_id == session)
             || self.at_active_work_limit()
@@ -333,46 +347,46 @@ impl Supervisor {
             .clone();
         let private = ephemeral.is_some();
         let options = self.config.request_options.clone();
-        let mut policy = self.config.policy;
+        // A manual compaction takes the `[context]` settings a turn starting
+        // now would, so it keeps the same recent tail.
+        let turn = self.turn_settings();
+        let mut policy = turn.policy;
         policy.replay_thinking = options.replay_thinking;
+        // It also charges images as the next request would send them.
+        let block_images = self.images_blocked();
         // A Claude chat summarizes on its Claude model, with that route's
         // policy and estimator.
         let external = self
             .external_chat(&journal, session, ephemeral.as_ref())
             .await;
-        let inference = self.chat_inference(&journal).with_external(external);
+        let inference = self
+            .chat_inference_for(&journal, &turn)
+            .with_external(external);
+        let system_tokens = self.config.system_tokens.clone();
+        let security = self.security_sampler();
         let cancellation = Cancellation::new();
         let token = cancellation.clone();
         let candidate = request.clone();
-        let task = self.branch_summaries.tasks.spawn(async move {
-            // Summaries respect the chat's own context ceiling, like its turns.
-            let ceiling = inference
-                .context_ceiling(session)
+        let kind = request.span_kind();
+        let task = self.branch_summaries.tasks.spawn(quip_agent::perf::run(kind, move || async move {
+            // Summaries respect the generation's and the chat's own context
+            // ceilings, like its turns.
+            let base = policy;
+            let (limit, ceiling) = inference
+                .context_ceilings(session)
                 .await
                 .map_err(store_error)?;
-            let maximum = policy;
-            let policy = policy
-                .with_ceiling(ceiling)
+            let (maximum, policy) = base
+                .with_ceilings(Some(limit), Some(ceiling))
                 .map_err(|error| protocol(ErrorCode::InvalidRequest, error.to_string()))?;
             let source = tokio::select! {
                 biased;
                 _ = token.cancelled() => return Err(protocol(ErrorCode::Busy, "summary cancelled")),
                 result = load_source(&journal, &candidate, &options, policy) => result?,
             };
-            let source = match source {
-                SummarySource::Unchanged(result) => return Ok(result),
-                SummarySource::Compaction(loaded) => {
-                    // The shortfall compares only the system prompt and tool
-                    // schemas; images belong to messages that compaction frees.
-                    let fixed = LocalEstimator::for_policy(policy)
-                        .fixed_costs(&loaded.projection.system);
-                    if let Some(reason) = policy.ceiling_shortfall(maximum, fixed) {
-                        return Err(protocol(ErrorCode::InvalidRequest, reason));
-                    }
-                    SummarySource::Compaction(loaded)
-                }
-                source => source,
-            };
+            if let SummarySource::Unchanged(result) = source {
+                return Ok(result);
+            }
             let route = tokio::select! {
                 biased;
                 _ = token.cancelled() => return Err(summary_cancelled()),
@@ -381,19 +395,38 @@ impl Supervisor {
                     Routing::Blocked(reason) => return Err(protocol(ErrorCode::Busy, reason)),
                 },
             };
-            // An external model's route carries its own policy (EP §5.7).
-            let policy = route.policy.map_or(policy, |mut routed| {
-                routed.replay_thinking = policy.replay_thinking;
-                routed
-            });
-            let (provider, estimator, permit, gate, revoked, _assignment) = (
+            // An external model's route carries its own policy (EP §5.7),
+            // and its shortfall names one of its model's context choices.
+            let routed = route.policy.is_some();
+            let (maximum, policy) = match route.policy {
+                Some(mut routed) => {
+                    routed.replay_thinking = policy.replay_thinking;
+                    (maximum, routed)
+                }
+                // An engine restart since the ceilings were read can route
+                // to a generation with another limit; its requests follow
+                // that one.
+                None => base
+                    .with_ceilings(route.context_limit, route.context_tokens)
+                    .unwrap_or((maximum, policy)),
+            };
+            let model = route
+                .model
+                .unwrap_or_else(|| route.provider.model().to_owned());
+            let (provider, estimator, larger_policies, permit, gate, revoked, _assignment) = (
                 route.provider,
                 route.estimator,
+                route.larger_policies,
                 route.permit,
                 route.gate,
                 route.revoked,
                 route.assignment,
             );
+            // A large system prompt is counted as the chat's turn counts it.
+            let mut count_options = options.clone();
+            count_options.reasoning = route.reasoning;
+            count_options.max_output_tokens =
+                Some(u32::try_from(policy.output_tokens).unwrap_or(u32::MAX));
             let _engine = gate.as_ref().map(|gate| gate.acquire()).transpose().map_err(|message| {
                 if revoked.is_cancelled() { engine_disabled() } else { protocol(ErrorCode::Busy, message) }
             })?;
@@ -412,10 +445,22 @@ impl Supervisor {
                 }
             }
             let summarization_cancel = compaction::Cancellation::default();
-            let mut summarizer = ProviderSummarizer(&provider);
+            let marks = security().marks();
+            let mut summarizer = ProviderSummarizer::new(&provider).marking(marks);
             let estimator = estimator
                 .as_deref()
                 .unwrap_or(LocalEstimator::for_policy(policy));
+            let costs = CompactionCosts {
+                maximum,
+                larger_policies: routed.then_some(larger_policies.as_slice()),
+                block_images,
+                count: SystemCount {
+                    cache: &system_tokens,
+                    provider: &provider,
+                    model: &model,
+                    options: &count_options,
+                },
+            };
             let summary = summarize_source(
                 source,
                 &blobs,
@@ -423,6 +468,7 @@ impl Supervisor {
                 candidate.instructions().0,
                 &mut summarizer,
                 &summarization_cancel,
+                costs,
             );
             tokio::pin!(summary);
             let result = tokio::select! {
@@ -435,7 +481,7 @@ impl Supervisor {
                 result = &mut summary => result,
             };
             result.map_err(|error| protocol(ErrorCode::InvalidRequest, error.to_string()))
-        });
+        }));
         if let Some(chat) = &ephemeral {
             chat.set_active(true);
         }
@@ -477,7 +523,8 @@ fn check_identity(
 
 enum SummarySource {
     Branch(AbandonedEntries),
-    Compaction(Box<LoadedContext>),
+    /// The context to compact and the notes its checkpoint restates.
+    Compaction(Box<LoadedContext>, String),
     Unchanged(PreparedSummary),
 }
 
@@ -522,10 +569,31 @@ async fn load_source(
             {
                 SummarySource::Unchanged(PreparedSummary::Compaction(None))
             } else {
-                SummarySource::Compaction(Box::new(loaded))
+                let session = loaded.branch.session_id;
+                let notes = journal
+                    .call(move |store| store.checkpoint_notes(session))
+                    .await
+                    .map_err(store_error)?
+                    .unwrap_or_default();
+                SummarySource::Compaction(Box::new(loaded), notes)
             }
         }
     })
+}
+
+/// How a manual compaction charges a chat's fixed costs, as its turn does.
+struct CompactionCosts<'a> {
+    /// The daemon's policy, which a chat's lowered ceiling must leave room
+    /// for the system prompt and tool schemas below.
+    maximum: CompactionPolicy,
+    /// For a route with its own policy, such as an external model's, the
+    /// policies at its model's larger context choices, which a shortfall
+    /// suggests from instead of `maximum`.
+    larger_policies: Option<&'a [CompactionPolicy]>,
+    /// Images are sent as their placeholder text.
+    block_images: bool,
+    /// Where a large system prompt is counted.
+    count: SystemCount<'a>,
 }
 
 async fn summarize_source(
@@ -535,16 +603,19 @@ async fn summarize_source(
     instructions: Option<&str>,
     provider: &mut ProviderSummarizer<'_>,
     cancellation: &compaction::Cancellation,
+    charges: CompactionCosts<'_>,
 ) -> std::result::Result<PreparedSummary, compaction::CompactionError> {
     match source {
         SummarySource::Branch(entries) => {
-            let mut result = compaction::summarize_abandoned_branch(
+            let marks = provider.marks;
+            let mut result = compaction::summarize_abandoned_branch_marked(
                 &entries.nodes,
                 blobs,
                 policy,
                 instructions,
                 provider,
                 cancellation,
+                marks,
             )
             .await?;
             if entries.omitted_older
@@ -554,32 +625,66 @@ async fn summarize_source(
             }
             Ok(PreparedSummary::Branch(result))
         }
-        SummarySource::Compaction(loaded) => {
+        SummarySource::Compaction(loaded, notes) => {
+            // Blocked images cost the placeholder text that replaces them.
+            let mut costs = if charges.block_images {
+                blocked_image_costs(&loaded.projection, estimator)
+            } else {
+                context_costs(
+                    &loaded.projection,
+                    blobs,
+                    provider.provider.image_tokens(),
+                    estimator,
+                    &mut ImageSizes::default(),
+                )
+            };
+            // The notes follow the summary in every later request, so the
+            // plan makes room for them as it does for the system prompt.
+            costs.fixed.other = costs
+                .fixed
+                .other
+                .saturating_add(compaction::notes_tokens(&notes));
+            // As a turn does before it compacts, the system prompt and tools
+            // are counted first where the backend counts tokens.
+            measure_system_costs(&mut costs, &loaded.projection.system, charges.count).await;
+            // The shortfall compares the system prompt, tool schemas and
+            // notes; images belong to messages that compaction frees. As
+            // for a turn, a route with its own policy is checked with its
+            // estimator against its model's context choices, and a local
+            // chat against the daemon's window.
+            let shortfall = match charges.larger_policies {
+                Some(larger) => policy.choice_shortfall(larger, costs.fixed),
+                None => policy.ceiling_shortfall(charges.maximum, costs.fixed),
+            };
+            if let Some(reason) = shortfall {
+                return Err(compaction::CompactionError::CeilingTooSmall(reason));
+            }
+            // As a turn's request does, a configured reserve that crowds out
+            // the fixed costs gives way to the automatic one.
+            let policy = policy.with_fixed_costs(costs.fixed);
+            policy.check_fixed_fit(&costs)?;
             let Some(plan) = compaction::plan_compaction(
                 &loaded.projection,
                 loaded.branch.context_revision,
                 policy,
-                context_costs(
-                    &loaded.projection,
-                    blobs,
-                    provider.0.image_tokens(),
-                    estimator,
-                    &mut ImageSizes::default(),
-                ),
+                costs,
                 estimator,
                 CompactionReason::Manual,
             )?
             else {
                 return Ok(PreparedSummary::Compaction(None));
             };
+            let marks = provider.marks;
             let checkpoint = compaction::prepare_checkpoint(
-                plan.with_blob_store(blobs).with_instructions(instructions),
+                plan.with_blob_store(blobs)
+                    .with_instructions(instructions)
+                    .with_data_marking(marks),
                 provider,
                 cancellation,
             )
             .await?;
             Ok(PreparedSummary::Compaction(Some(Box::new(
-                checkpoint.into_payload(),
+                checkpoint.with_controller_notes(notes).into_payload(),
             ))))
         }
         SummarySource::Unchanged(result) => Ok(result),
@@ -620,7 +725,7 @@ async fn load_entries(
                 .map_err(|error| protocol(ErrorCode::Internal, error.to_string()))?
                 .len();
             inline_bytes = inline_bytes.saturating_add(node_bytes);
-            // Pi fits the recent end of a divergent path when the entire branch
+            // The summary fits the recent end of a divergent path when the entire branch
             // cannot fit. Keep bounded records here and expand verified blobs
             // incrementally inside the summarizer.
             if inline_bytes > MAX_INLINE_HISTORY_BYTES || entries.len() >= MAX_SOURCE_NODES {

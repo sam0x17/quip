@@ -90,6 +90,7 @@ impl Lifecycle {
                 admission_open: true,
                 operation: None,
                 settings: None,
+                goals_paused_at_startup: 0,
             },
             settings: None,
             admission: Admission::new(),
@@ -149,6 +150,11 @@ impl Lifecycle {
         supervisor: Option<&Supervisor>,
         engine: Option<&mut ManagedEngine>,
     ) -> Option<oneshot::Receiver<()>> {
+        // Startup recovery finishes before the daemon takes a command, so
+        // every reply reports the goals it paused.
+        if let Some(supervisor) = supervisor {
+            self.status.goals_paused_at_startup = supervisor.goals_paused_at_startup();
+        }
         // Reading the settings file can take a parse, so it happens off the
         // daemon loop, and the reply follows when it is done.
         if let (LifecycleCommand::Inspect, Some(live)) = (&control.command, &self.settings) {
@@ -234,9 +240,19 @@ impl Lifecycle {
                 if !force {
                     let pending = self.admission.pending() != 0
                         || supervisor.is_some_and(Supervisor::has_owners);
-                    match journal.call(|store| store.list_executing_runs(None, 1)).await {
+                    match journal
+                        .call(|store| store.list_executing_runs(None, 1))
+                        .await
+                    {
                         Ok(runs) if pending || !runs.is_empty() => {
-                            if self.transition(ShutdownPhase::Refused, Some("active or queued work prevents ordinary stop; use force to pause it".into())).is_ok() {
+                            let wait = engine.as_deref().and_then(ManagedEngine::gpu_wait);
+                            if self
+                                .transition(
+                                    ShutdownPhase::Refused,
+                                    Some(active_work(wait.as_deref())),
+                                )
+                                .is_ok()
+                            {
                                 self.admission.set_open(true);
                             }
                         }
@@ -247,8 +263,12 @@ impl Lifecycle {
                                     engine.prepare_stop(),
                                 )
                                 .await
-                                .map_err(|_| "could not establish idle backend activity in time".to_owned())
-                                .and_then(|result| result.map(Some).map_err(|error| error.to_string())),
+                                .map_err(|_| {
+                                    "could not establish idle backend activity in time".to_owned()
+                                })
+                                .and_then(|result| {
+                                    result.map(Some).map_err(|error| error.to_string())
+                                }),
                                 None => Ok(None),
                             };
                             match engine_result {
@@ -257,13 +277,18 @@ impl Lifecycle {
                                     let _ = self.transition(ShutdownPhase::Prepared, None);
                                 }
                                 Err(reason) => {
-                                    if self.transition(ShutdownPhase::Refused, Some(reason)).is_ok() {
+                                    if self
+                                        .transition(ShutdownPhase::Refused, Some(reason))
+                                        .is_ok()
+                                    {
                                         self.admission.set_open(true);
                                     }
                                 }
                             }
                         }
-                        Err(error) => { let _ = self.transition(ShutdownPhase::Failed, Some(error.to_string())); }
+                        Err(error) => {
+                            let _ = self.transition(ShutdownPhase::Failed, Some(error.to_string()));
+                        }
                     }
                 }
             }
@@ -425,6 +450,20 @@ impl Lifecycle {
         if self.status.operation.is_some() {
             let _ = self.transition(ShutdownPhase::Failed, Some(error.to_string()));
         }
+    }
+}
+
+/// Starts the reason for a refused ordinary stop while a turn waits for the
+/// GPU, so the service can tell the user how to end the wait.
+pub(crate) const GPU_WAIT_REFUSAL: &str = "a turn is waiting for the GPU: ";
+
+/// Why an ordinary stop is refused while work is active. A turn waiting for
+/// the GPU does not end while another process holds the memory, so the reason
+/// names the wait.
+fn active_work(gpu_wait: Option<&str>) -> String {
+    match gpu_wait {
+        Some(wait) => format!("{GPU_WAIT_REFUSAL}{wait}"),
+        None => "active or queued work prevents ordinary stop; use force to pause it".into(),
     }
 }
 

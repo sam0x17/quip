@@ -1,0 +1,20 @@
+   ⎿  56 checks, 4 failed
+
+ Two bugs: mean uses floor division and
+ round_money truncates. Fixing both.
+
+ Edited src/calc.py (+6 -4)
+
+ Adding edge-case tests.
+
+ Created tests/test_edge.py (32 lines)
+
+ Re-running the suite.
+
+ Ran sleep 3; python3… (62 lines, 3.1s)
+
+────────────────────────────────────────
+
+────────────────────────────────────────
+/work/fixture/project (main)
+↑10k ↓320 0.2%/1.0M (auto)  local-qwen4

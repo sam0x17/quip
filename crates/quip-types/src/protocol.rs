@@ -1,7 +1,12 @@
 use crate::*;
 use serde::{Deserialize, Serialize};
 
+mod mcp;
 mod prompt_text;
+mod resources;
+
+pub use mcp::*;
+pub use resources::*;
 
 /// Includes the terminating newline. Large tool output belongs in blob storage.
 pub const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
@@ -22,21 +27,6 @@ pub struct SessionCursor {
     pub id: SessionId,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ResourceInventory {
-    pub instructions: Vec<String>,
-    pub templates: Vec<PromptTemplateInfo>,
-    pub diagnostics: Vec<String>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PromptTemplateInfo {
-    pub name: String,
-    pub description: String,
-    pub argument_hint: Option<String>,
-    pub path: String,
-}
-
 /// Active inference settings safe to display in terminal clients.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DisplayProfile {
@@ -44,6 +34,65 @@ pub struct DisplayProfile {
     pub thinking: String,
     pub context_tokens: u64,
     pub automatic_compaction: bool,
+    /// The compaction budgets a turn starting now gets at `context_tokens`.
+    /// Daemons from before the `[context]` settings send none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_policy: Option<ContextPolicyView>,
+}
+
+/// The compaction policy a turn starting now would use, with the `[context]`
+/// settings applied.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextPolicyView {
+    /// The same as [`DisplayProfile::automatic_compaction`].
+    pub automatic: bool,
+    /// Automatic compaction starts above this many tokens.
+    pub trigger_tokens: u64,
+    /// Tokens kept free for the reply and compaction.
+    pub reserve: ContextBudget,
+    /// Recent tokens kept verbatim when compacting.
+    pub keep_recent: ContextBudget,
+    /// The tokens of the system prompt and tool schemas every request
+    /// carries, which compaction cannot remove. Daemons from before the
+    /// measured system cost send none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fixed_tokens: Option<u64>,
+    /// Whether the backend's tokenizer counted `fixed_tokens`; otherwise
+    /// they are a conservative estimate from their bytes.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub fixed_counted: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// One compaction budget: the tokens in effect and the configured value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextBudget {
+    pub tokens: u64,
+    /// `None` when the budget is sized automatically.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub configured: Option<u64>,
+    /// Set when `tokens` differs from `configured`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clamp: Option<ContextClamp>,
+}
+
+/// Why an effective budget differs from its configured value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContextClamp {
+    /// The context window bounds it: a reserve stays between the output
+    /// limit and a quarter of the window, a recent tail between one token
+    /// and a sixteenth of the window.
+    Backend,
+    /// The configured reserve leaves no room for the system prompt and tool
+    /// schemas, so the request uses the automatic reserve.
+    SystemPrompt,
+    /// A reason written by a newer Quip.
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -62,6 +111,14 @@ pub struct EngineStatus {
     pub process_id: Option<u32>,
     pub activity: Option<EngineActivity>,
     pub affected_runs: Vec<RunId>,
+    /// Why a dispatch is waiting for GPU memory or for another compute job
+    /// to finish, while one is. Older daemons omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_wait: Option<String>,
+    /// The capacity probe that runs as the engine's transition, which a
+    /// held model request waits for. Older daemons omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe: Option<Box<CapacityRun>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -103,12 +160,19 @@ pub struct McpServerStatus {
     pub enabled: bool,
     pub connected_sessions: u32,
     pub last_error: Option<String>,
+    /// Global settings, or a project folder's definition.
+    #[serde(default, skip_serializing_if = "ResourceSource::is_global")]
+    pub source: ResourceSource,
+    /// The folder of a project row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_root: Option<String>,
 }
 
 /// Raw text after an extension command's name.
 pub const MAX_EXTENSION_COMMAND_ARGUMENT_BYTES: usize = 16 * 1024;
 
-/// A globally configured native extension and its processes across chats.
+/// A native extension, from global settings or one project folder, and its
+/// processes across chats.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExtensionStatus {
     pub name: String,
@@ -122,6 +186,12 @@ pub struct ExtensionStatus {
     pub commands: Vec<String>,
     pub panels: Vec<String>,
     pub last_error: Option<String>,
+    /// Global settings, or a project folder's executable.
+    #[serde(default, skip_serializing_if = "ResourceSource::is_global")]
+    pub source: ResourceSource,
+    /// The folder of a project row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_root: Option<String>,
 }
 
 /// A slash command offered by an extension in one chat.
@@ -189,6 +259,10 @@ pub struct SessionCard {
     pub goal: Option<GoalCard>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<AgentCard>,
+    /// Agent mail that waits for the user or a rate limit, open questions
+    /// and turns that mail started; absent when there is none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mail: Option<MailBadges>,
 }
 
 /// Counts each recorded message in the session once, across every branch.
@@ -365,9 +439,34 @@ pub enum UserShellStatus {
 pub struct UserShellRecord {
     pub request: UserShellRequest,
     pub status: UserShellStatus,
+    /// While the command runs, the newest output decoded as UTF-8, with
+    /// invalid bytes replaced by U+FFFD as `String::from_utf8_lossy` does for
+    /// the whole output and a character still arriving left out. Once it
+    /// ends, its final display output.
     pub output: String,
     pub truncated: bool,
     pub artifact: Option<BlobRef>,
+    /// While the command runs, the decoded bytes dropped from the front of
+    /// `output`, so `output` covers bytes `output_offset..output_offset +
+    /// output.len()` of its decoded output. A finished command's `output`
+    /// continues no running tail and has 0. Older daemons omit it.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub output_offset: u64,
+    /// Once the command ends, how many bytes at the start of `output` are
+    /// its output; the notes Quip adds about how it ended follow them.
+    /// Running commands and older daemons omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub printed_bytes: Option<u64>,
+    /// While the command runs, the bytes of its raw output that its decoded
+    /// output up to the end of `output` came from. It differs from
+    /// `output_offset + output.len()` only where invalid bytes became
+    /// U+FFFD. Finished commands and older daemons omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_raw_end: Option<u64>,
+}
+
+fn is_zero(value: &u64) -> bool {
+    *value == 0
 }
 
 /// Base64 of NUL-terminated Unix environment entries. Values can be non-UTF-8.
@@ -400,6 +499,13 @@ pub enum ClientAction {
         session_id: SessionId,
         #[serde(with = "prompt_text")]
         input: String,
+        /// Expand `input` as a prompt template only, never as a `/skill:`
+        /// command. A `/skill:` command expands as a template after the
+        /// client reports that the named skill could not be loaded, so the
+        /// client asks again with this set. A daemon from before the field ignores it and
+        /// answers with the same error.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        templates_only: bool,
     },
     /// Create a memory-only root chat and bind this connection to its journal.
     OpenEphemeral {
@@ -441,8 +547,8 @@ pub enum ClientAction {
     /// Resolve one of the chat's external providers again and run its
     /// explicit checks with the chat's environment snapshot (EP §6.5's
     /// Recheck): the CLI's version, its own login cross-check and a free
-    /// reachability request. A daemon older than this request refuses it as
-    /// unreadable.
+    /// reachability request. Protocol 9 added it, so an older daemon
+    /// answers it with a version mismatch.
     CheckProvider {
         session_id: SessionId,
         provider: ExternalProviderId,
@@ -484,10 +590,35 @@ pub enum ClientAction {
         after: Option<AgentId>,
         limit: u32,
     },
+    /// Mail after `after` and, when given, before `before`, with each
+    /// item's acceptance time and state.
     ReadAgentInbox {
         session_id: SessionId,
         after: MailSequence,
         limit: u32,
+        /// Only mail its recipient's model has not answered after reading,
+        /// and the questions it still owes answers to.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        unread_only: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        newest_first: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        before: Option<MailSequence>,
+    },
+    /// The bounded summary of a chat's agent mail that its pending area
+    /// shows.
+    GetMailboxSummary {
+        session_id: SessionId,
+    },
+    /// Background jobs still running: one chat's, or every chat's.
+    ListJobs {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<SessionId>,
+    },
+    /// Kill a running background job's process group. Its chat hears that
+    /// the user killed it. Answers with the ended job.
+    KillJob {
+        job_id: JobId,
     },
     ListSessions {
         limit: u32,
@@ -525,6 +656,11 @@ pub enum ClientAction {
     GetActiveRun {
         session_id: SessionId,
     },
+    /// What started a run Quip started on its own, such as a turn woken by
+    /// agent mail. `None` for a run a user prompt started.
+    GetRunOrigin {
+        run_id: RunId,
+    },
     GetQueuedInputs {
         session_id: SessionId,
         branch_id: BranchId,
@@ -545,6 +681,21 @@ pub enum ClientAction {
         run_id: RunId,
         after: Option<ToolInvocationId>,
         limit: u32,
+    },
+    /// Display facts for up to [`MAX_TOOL_SUMMARY_IDS`] of a chat's tool
+    /// calls, without their arguments or output. Unknown IDs are left out.
+    /// A daemon too old for this request answers `InvalidRequest`.
+    GetToolSummaries {
+        session_id: SessionId,
+        call_ids: Vec<String>,
+    },
+    /// The patch an `edit` call displayed, cut to at most `max_bytes` (1 to
+    /// [`MAX_TOOL_PATCH_BYTES`]) at a line boundary. Its arguments and other
+    /// output are never sent. A daemon too old for this request answers
+    /// `InvalidRequest`.
+    GetToolPatch {
+        tool_id: ToolInvocationId,
+        max_bytes: u32,
     },
     ReadBranch {
         branch_id: BranchId,
@@ -575,6 +726,81 @@ pub enum ClientAction {
     GetMailbox {
         session_id: SessionId,
     },
+    // jsonl-rpc: the session RPC's long-poll. Additive, so no protocol bump:
+    // a daemon without it answers `InvalidRequest` with a restart hint.
+    /// This chat's journal events after `after`, with the newest preview of
+    /// the watched run past the watch's cursor. Answers at once when either
+    /// has something new, else waits up to `wait_ms` (at most
+    /// [`MAX_EVENT_WAIT_MS`]) for a commit to the chat or a newer snapshot.
+    /// `limit` bounds the events as [`ClientAction::ReadEvents`] does; 0
+    /// reads only the heads and answers at once. Holds no admission and no
+    /// journal job while it waits.
+    WaitEvents {
+        session_id: SessionId,
+        after: EventSequence,
+        limit: u32,
+        preview: Option<PreviewWatch>,
+        wait_ms: u32,
+    },
+    // jsonl-rpc: the session RPC's page reads, additive as `WaitEvents` is.
+    /// The model context of this chat's active branch, as the next turn's
+    /// executor projects it but without the system prompt: messages
+    /// `offset..offset + limit`, oldest first, in a page bounded as
+    /// [`ClientAction::ReadEvents`] pages are. `limit` 0 reads only the total.
+    /// Each read projects the whole context, so cache the total by branch and
+    /// context revision rather than polling it. A context the executor would
+    /// refuse, as one past its message or text bounds, answers
+    /// [`ErrorCode::Conflict`] with the executor's reason, as does a branch
+    /// that keeps changing while it is projected.
+    ReadContext {
+        session_id: SessionId,
+        offset: u32,
+        limit: u32,
+    },
+    /// This chat's nodes after `after`, on every branch, in the order they
+    /// were appended, so each comes after its parent. An `after` that is not
+    /// one of the chat's nodes answers [`ErrorCode::NotFound`]. Bounded as
+    /// [`ClientAction::ReadEvents`] pages are; continue from the last
+    /// returned node.
+    ReadSessionNodes {
+        session_id: SessionId,
+        after: Option<NodeId>,
+        limit: u32,
+    },
+    // env-robustness
+    /// A `RefreshSessionEnvironment` or `SetSessionCwdOverride` command. The
+    /// daemon checks the snapshot file and directory it names before the
+    /// command commits, and answers with the command's receipt.
+    SessionEnvironment(Box<CommandRequest>),
+    /// Snapshot files as a whole, such as a purge of those no chat names.
+    /// They belong to the persistent store, so a connection bound to an
+    /// ephemeral chat reaches them too.
+    Environments(EnvironmentAction),
+    // mcp-reload
+    /// Read or change one chat's MCP connections.
+    Mcp(Box<McpSessionRequest>),
+    // project-trust
+    /// Read the trust of a chat's folder and the resources it defines. Never
+    /// writes. The handshake does not say whether a daemon serves this
+    /// request and the next: one of this protocol version may refuse both
+    /// with `InvalidRequest`, and a client then reports project trust as
+    /// unavailable from that daemon.
+    GetProjectTrust {
+        session_id: SessionId,
+    },
+    /// Save a trust choice for a chat's folder, or for the chat alone.
+    SetProjectTrust(Box<ProjectTrustUpdate>),
+    // mcp-reload
+    /// Reload a chat's resources for `/reload`: restart its MCP connections
+    /// unless a turn runs in it, then read its inventory. Busy while the
+    /// daemon stops.
+    ReloadSessionResources {
+        session_id: SessionId,
+    },
+    // auto-probe
+    /// Start, watch or cancel a capacity probe. Daemons from before it
+    /// answer `invalid_request`.
+    Capacity(Box<CapacityCommand>),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -633,6 +859,8 @@ pub enum ServerResult {
     Agent(Box<AgentRecord>),
     Agents(Vec<AgentRecord>),
     AgentInbox(Vec<AgentInboxItem>),
+    MailboxSummary(Box<MailboxSummary>),
+    Jobs(Vec<JobRecord>),
     Sessions(Vec<Session>),
     BlobChunk {
         reference: BlobRef,
@@ -644,15 +872,54 @@ pub enum ServerResult {
     Branch(Branch),
     Run(Run),
     ActiveRun(Option<Run>),
+    RunOrigin(Option<RunOrigin>),
     /// None means unchanged or unavailable; durable run state takes precedence.
     TurnPreview(Option<TurnPreview>),
     Runs(Vec<Run>),
     Tool(ToolInvocation),
     Tools(Vec<ToolInvocation>),
+    /// `more` lists requested IDs left out to keep the summaries within
+    /// [`MAX_TOOL_SUMMARY_BYTES`]; ask for them again.
+    ToolSummaries {
+        summaries: Vec<ToolSummary>,
+        more: Vec<String>,
+    },
+    /// `patch` is `None` for a call that recorded none: another tool, a failed
+    /// edit, or one still running. `truncated` is set when the edit displayed
+    /// only the head of its patch or the reply was cut at `max_bytes`; `blob`
+    /// is the artifact holding the edit's whole patch, when it saved one.
+    /// `display` holds the edit's display facts, sent with a patch so a
+    /// client can number an edit's diff lines; an older daemon or edit has
+    /// none.
+    ToolPatch {
+        patch: Option<String>,
+        truncated: bool,
+        blob: Option<BlobRef>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        display: Option<ToolDisplay>,
+    },
     Nodes(Vec<ConversationNode>),
     Events(Vec<JournalEvent>),
     Mail(Vec<MailItem>),
     Mailbox(MailboxCursor),
+    // jsonl-rpc.
+    EventWait(Box<EventWait>),
+    Context(Box<ContextPage>),
+    SessionNodes(Vec<ConversationNode>),
+    // env-robustness
+    EnvironmentPurge(PurgeReport),
+    EnvironmentList(EnvironmentPage),
+    // mcp-reload
+    /// The chat's MCP servers after the requested action.
+    McpSession(Box<McpSessionView>),
+    // project-trust
+    /// A chat folder's trust, also after a choice was saved.
+    ProjectTrust(Box<ProjectTrustView>),
+    // mcp-reload
+    /// A chat's resources after a reload.
+    ResourcesReloaded(Box<ResourceReload>),
+    // auto-probe
+    Capacity(Box<CapacityStatus>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
@@ -660,6 +927,26 @@ pub enum ServerResult {
 pub struct ProtocolError {
     pub code: ErrorCode,
     pub message: String,
+    /// What a client can act on beyond the message, such as the chat whose
+    /// working directory is missing. Older daemons send none, and older
+    /// clients ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<ErrorDetail>,
+}
+
+impl ProtocolError {
+    pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            detail: None,
+        }
+    }
+
+    pub fn with_detail(mut self, detail: ErrorDetail) -> Self {
+        self.detail = Some(detail);
+        self
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -672,3 +959,120 @@ pub enum ErrorCode {
     Busy,
     Internal,
 }
+
+// jsonl-rpc: `ClientAction::WaitEvents`.
+
+/// The longest a [`ClientAction::WaitEvents`] waits, whatever it asks for. It
+/// keeps the answer inside the daemon's 30 s response write limit and 60 s
+/// idle limit.
+pub const MAX_EVENT_WAIT_MS: u32 = 25_000;
+
+/// The run whose preview a [`ClientAction::WaitEvents`] also watches.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreviewWatch {
+    pub run_id: RunId,
+    /// The newest snapshot the client holds, as for
+    /// [`ClientAction::GetTurnPreview`].
+    pub after: Option<PreviewCursor>,
+}
+
+/// An answer to [`ClientAction::WaitEvents`]. The events and both heads come
+/// from one journal read.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct EventWait {
+    /// The chat's events after the request's cursor, oldest first, bounded
+    /// as a [`ClientAction::ReadEvents`] page is.
+    pub events: Vec<JournalEvent>,
+    /// The journal's newest event at the read. Once `events` reaches
+    /// `session_head`, the chat has no other event up to `head`, so the next
+    /// wait may start from `head`.
+    pub head: EventSequence,
+    /// The chat's newest event at the read, or 0 if it has none.
+    pub session_head: EventSequence,
+    /// The watched run's newest snapshot past the watch's cursor. Unless it
+    /// only grew the generating stream the cursor names, it was taken before
+    /// the read, so everything the executor committed before storing it is
+    /// in `events` or at or before the request's cursor. Withheld until the
+    /// request's cursor or the last of `events` reaches `session_head`, so
+    /// with `limit` 0 until the cursor has.
+    pub preview: Option<TurnPreview>,
+    /// The wait ran out with nothing new.
+    pub timed_out: bool,
+}
+
+// jsonl-rpc: `ClientAction::ReadContext`.
+
+/// An answer to [`ClientAction::ReadContext`], from one projection.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ContextPage {
+    /// The branch projected: the chat's active branch at the read.
+    pub branch_id: BranchId,
+    /// That branch's context revision, which the whole context is of.
+    pub context_revision: Revision,
+    /// The number of messages in the whole context.
+    pub total: u32,
+    /// The requested messages, oldest first. A byte limit can end the page
+    /// before `limit`; continue from the offset after its last message.
+    pub messages: Vec<ContextMessage>,
+}
+
+/// One message of a chat's model context.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ContextMessage {
+    /// The node the message comes from. A compaction's summary comes from its
+    /// compaction node, and one node can give several messages, as received
+    /// agent mail gives a call and its result.
+    pub node_id: NodeId,
+    /// When that node was appended.
+    pub created_at: TimestampMs,
+    /// The message as the model reads it, after context edits.
+    pub message: Message,
+}
+
+/// Why a refusal happened, in a form a client can act on. It holds IDs,
+/// paths and kinds, never environment names or values. A kind from a newer
+/// daemon reads as `Unknown`, and the client shows the message.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ErrorDetail {
+    /// The directory the chat would run in does not exist: its override when
+    /// it has one, else its stored `cwd`.
+    MissingWorkingDirectory {
+        session_id: SessionId,
+        cwd: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd_override: Option<String>,
+    },
+    /// The chat's environment snapshot cannot be used, so nothing that needs
+    /// it runs; the daemon's own environment is never used instead.
+    EnvironmentUnavailable {
+        session_id: SessionId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        environment: Option<EnvironmentId>,
+        problem: EnvironmentProblem,
+    },
+    #[serde(other)]
+    Unknown,
+}
+
+/// What is wrong with a chat's environment snapshot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EnvironmentProblem {
+    /// The chat has no snapshot, as an imported chat before its first binding.
+    NotBound,
+    /// The snapshot file is gone.
+    Missing,
+    /// The file is not a private regular file of this user, or cannot be read.
+    Unreadable,
+    /// The file is not a snapshot this build can read.
+    Invalid,
+    /// The snapshot sets `SHELL` to something other than an existing absolute file.
+    InvalidShell,
+    #[serde(other)]
+    Unknown,
+}
+
+// env-robustness
+mod environments;
+pub use environments::*;

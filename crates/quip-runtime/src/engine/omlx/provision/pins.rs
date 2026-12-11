@@ -5,7 +5,8 @@ use sha2::{Digest, Sha256};
 
 // Release asset digests come from GitHub's release API. The CPython digest
 // also matches the pinned uv download metadata. Index wheels use their release
-// hashes from PyPI. Source archives are pinned by full commit and SHA-256.
+// hashes from the Python Package Index. Source archives are pinned by full
+// commit and SHA-256.
 const MAC_PINS: &str = include_str!("macos-aarch64.json");
 pub(super) const COMPAT: &str = include_str!("../compat.py");
 

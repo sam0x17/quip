@@ -1,0 +1,24 @@
+
+ - mean now uses true division and raises ValueError on an empty sequence.
+ - round_money goes through Decimal(str(x)) with ROUND_HALF_UP, matching the
+   README.
+ - New tests/test_edge.py covers the empty mean, a float mean, and three
+   half-up cases.
+
+
+ Check the notes against the sample data.
+
+
+ Read README.md:15
+
+ Thinking...
+
+ ⠸ Running wc -l data/sample.csv · 12s
+
+ ⠸ Working
+
+────────────────────────────────────────────────────────────────────────────────
+
+────────────────────────────────────────────────────────────────────────────────
+/work/fixture/project (main)
+↑16k ↓512 0.2%/1.0M (auto)                                    local-qwen4 • high

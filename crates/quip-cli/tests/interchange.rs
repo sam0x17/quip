@@ -6,6 +6,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::{Command, Output},
+    time::{Duration, SystemTime},
 };
 
 const SENTINEL: &str = "QUIP-INTERCHANGE-SENTINEL-5309";
@@ -139,6 +140,13 @@ fn write_lines(path: &Path, lines: &[Value]) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     let text: String = lines.iter().map(|line| format!("{line}\n")).collect();
     fs::write(path, text).unwrap();
+}
+
+/// Sets a file's modification time to `seconds` after the epoch.
+fn set_mtime(path: &Path, seconds: u64) {
+    let file = fs::OpenOptions::new().write(true).open(path).unwrap();
+    file.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(seconds))
+        .unwrap();
 }
 
 fn stdout(output: &Output) -> String {
@@ -361,18 +369,18 @@ fn secrets_in_listed_titles_and_branches_are_redacted() {
                "content":[{"type":"input_text","text":text}]}})
     };
     let cut = format!("{} {shape}", "x".repeat(495));
-    write_lines(
-        &home
-            .join("sessions/2026/12/09")
-            .join(format!("rollout-2026-12-09T09-00-00-{THREAD}.jsonl")),
-        &[meta(THREAD), prompt(&cut)],
-    );
-    write_lines(
-        &home.join("sessions/2026/12/09").join(format!(
-            "rollout-2026-12-09T08-00-00-{ARCHIVED_THREAD}.jsonl"
-        )),
-        &[meta(ARCHIVED_THREAD), prompt("Port the parser")],
-    );
+    let dated = home.join("sessions/2026/12/09");
+    let newer = dated.join(format!("rollout-2026-12-09T09-00-00-{THREAD}.jsonl"));
+    let older = dated.join(format!(
+        "rollout-2026-12-09T08-00-00-{ARCHIVED_THREAD}.jsonl"
+    ));
+    write_lines(&newer, &[meta(THREAD), prompt(&cut)]);
+    write_lines(&older, &[meta(ARCHIVED_THREAD), prompt("Port the parser")]);
+    // The listing is newest first by modification time. Two files written
+    // one after the other share a millisecond only by chance, and on Linux
+    // the second one is usually a millisecond newer, so the times are set.
+    set_mtime(&newer, 1_796_806_800); // 2026-12-09T09:00:00Z
+    set_mtime(&older, 1_796_803_200); // 2026-12-09T08:00:00Z
     let name = format!("Rotate ghp_{}", "D".repeat(36));
     write_lines(
         &home.join("session_index.jsonl"),
@@ -531,6 +539,7 @@ fn long_help_gives_examples_and_exit_codes_for_each_transfer_command() {
                 "3 refused",
                 "6 confirmation needed",
                 "7 store, session or file",
+                "8 no daemon",
             ][..],
         ),
         (
@@ -540,6 +549,7 @@ fn long_help_gives_examples_and_exit_codes_for_each_transfer_command() {
                 "3 the target cannot be",
                 "6 confirmation needed",
                 "7 store or chat",
+                "8 no daemon",
             ][..],
         ),
     ] {

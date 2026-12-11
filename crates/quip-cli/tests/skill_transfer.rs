@@ -215,6 +215,13 @@ fn number(value: &Value, pointer: &str) -> u64 {
         .unwrap_or_else(|| panic!("{pointer} is not a number in {value}"))
 }
 
+/// The embedded text of the conversation transfer skill.
+fn skill_markdown() -> &'static str {
+    quip_tools::skills::BuiltinSkill::named("conversation-transfer")
+        .unwrap()
+        .markdown
+}
+
 /// The `quip …` commands in the skill's text, in order.
 fn skill_commands(markdown: &str) -> Vec<String> {
     markdown
@@ -237,7 +244,7 @@ fn the_skill_drives_listing_importing_and_exporting_with_the_documented_exit_cod
     let file = quip_tools::skills::builtin_root(&fixture.path("state"))
         .join("conversation-transfer/SKILL.md");
     let markdown = std::fs::read_to_string(&file).unwrap();
-    assert_eq!(markdown, quip_tools::skills::BUILTIN_SKILLS[0].markdown);
+    assert_eq!(markdown, skill_markdown());
     let commands = skill_commands(&markdown);
     assert_eq!(
         commands,
@@ -485,14 +492,14 @@ impl FakeModel {
     }
 
     /// The text of every tool result the model was sent, oldest first, each
-    /// once.
+    /// once, without the untrusted-data delimiters Quip encloses it in.
     fn tool_outputs(&self) -> Vec<String> {
         let requests = self.requests.lock().unwrap();
         let mut outputs: Vec<String> = Vec::new();
         for request in requests.iter() {
             for message in request["messages"].as_array().into_iter().flatten() {
                 if message["role"] == "tool" {
-                    let text = message_text(message);
+                    let text = unwrap_untrusted(message_text(message));
                     if !outputs.contains(&text) {
                         outputs.push(text);
                     }
@@ -521,6 +528,21 @@ fn message_text(message: &Value) -> String {
             .collect(),
         other => other.to_string(),
     }
+}
+
+/// The data inside `<untrusted-ID …>` and `</untrusted-ID>`, which enclose
+/// every tool result under the default `[security]` settings with one newline
+/// after the header and one before the footer.
+fn unwrap_untrusted(text: String) -> String {
+    let Some(rest) = text.strip_prefix("<untrusted-") else {
+        return text;
+    };
+    let id = &rest[..rest.find([' ', '>']).expect("delimiter header")];
+    let footer = format!("\n</untrusted-{id}>");
+    let (_, body) = rest.split_once('\n').expect("delimiter header line");
+    body.strip_suffix(&footer)
+        .unwrap_or_else(|| panic!("unclosed delimiter: {text}"))
+        .to_owned()
 }
 
 fn read_request(stream: &TcpStream) -> Value {
@@ -557,8 +579,7 @@ fn respond(mut stream: TcpStream, event: &Value) {
 /// The skill's commands as a model following it runs them, keyed by the
 /// user's request.
 fn follow_the_skill(prompt: &str) -> Option<String> {
-    let markdown = quip_tools::skills::BUILTIN_SKILLS[0].markdown;
-    let commands = skill_commands(markdown);
+    let commands = skill_commands(skill_markdown());
     if prompt.contains("Import the Claude Code session") {
         let import = commands[1]
             .replace("<ID>", SESSION)

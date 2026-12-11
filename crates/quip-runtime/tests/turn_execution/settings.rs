@@ -1,18 +1,23 @@
 use super::*;
 use quip_runtime::{ServeOptions, Settings, SettingsBaseline, SettingsStore, lifecycle_status};
 
-fn system(request: &Value) -> String {
+pub(super) fn system(request: &Value) -> String {
     request["messages"][0]["content"]
         .as_str()
         .unwrap()
         .to_owned()
 }
 
-fn stop() -> String {
+pub(super) fn stop() -> String {
     delta(json!({"content":"done"}), json!("stop")) + "data: [DONE]\n\n"
 }
 
-async fn turn(client: &mut Client, session: &Session, text: &str) -> Run {
+pub(super) async fn turn(client: &mut Client, session: &Session, text: &str) -> Run {
+    begin(client, session, Message::text(Role::User, text)).await
+}
+
+/// Starts a turn with `message` as its user message.
+async fn begin(client: &mut Client, session: &Session, message: Message) -> Run {
     let ServerResult::Branch(branch) = ask(
         client,
         ClientAction::GetBranch {
@@ -24,10 +29,13 @@ async fn turn(client: &mut Client, session: &Session, text: &str) -> Run {
         panic!("expected branch");
     };
     let mut request = prompt(session, branch.context_revision);
-    let Command::BeginTurn { message, .. } = &mut request.command else {
+    let Command::BeginTurn {
+        message: prompted, ..
+    } = &mut request.command
+    else {
         unreachable!()
     };
-    *message = Message::text(Role::User, text);
+    *prompted = message;
     receipt_run(&command(
         ask(client, ClientAction::StartTurn(Box::new(request))).await,
     ))
@@ -208,13 +216,87 @@ async fn context_choices_follow_a_saved_prompt() {
         .await;
     let session = fixture.session(&mut client).await;
     let before = context_choices(&mut client, session.id).await;
-    assert_eq!(before.first(), Some(&16_384), "{before:?}");
+    assert_eq!(before, [16_384, 32_768, 65_536]);
+    // About 25,000 estimated tokens: with Quip's own prompt and tools, more
+    // than a 32,768-token ceiling's 24,576-token trigger holds beside room
+    // for a summary.
     let mut settings = startup.settings.clone();
     settings.system_prompt = "Follow the house style. ".repeat(2_600);
     store.update(&startup.stamp, settings).unwrap();
     let after = context_choices(&mut client, session.id).await;
-    assert!(!after.contains(&16_384), "{after:?}");
-    assert_eq!(after.last(), Some(&65_536));
+    assert_eq!(after, [65_536]);
+    drop(client);
+    daemon.stop().await;
+}
+
+/// The configured reserve decides the smallest usable ceiling too, so a
+/// saved reserve changes the choices offered in /model without a restart.
+#[tokio::test]
+async fn context_choices_follow_a_saved_reserve() {
+    use quip_agent::{
+        compaction::FixedContextCosts, context::SystemState, executor::coordinated_tool_definitions,
+    };
+    let fixture = Fixture::new();
+    let config = ExecutionConfig::qwen(
+        "http://127.0.0.1:9/v1/chat/completions",
+        "fixture-qwen",
+        std::env::current_exe().unwrap(),
+        65_536,
+        4096,
+    )
+    .unwrap();
+    // What every chat carries with `prompt` as the custom prompt, counted
+    // as the daemon counts it.
+    let fixed = |prompt: &str| {
+        let mut tools = quip_tools::native::NativeTools::new().definitions();
+        tools.extend(coordinated_tool_definitions());
+        let system = SystemState {
+            content: config.base_system_prompt.clone(),
+            sections: vec![("custom".into(), prompt.into())],
+            tools,
+        };
+        FixedContextCosts::from_system(&system, 0, 0).total()
+    };
+    // About 22,500 tokens, two for every five bytes of the prompt. A
+    // 32,768-token ceiling's automatic 8,192-token reserve leaves a
+    // 24,576-token trigger, which cannot hold them and room for a summary
+    // (4,252 tokens); the minimum 4,096-token reserve a configured 2,048 is
+    // clamped to leaves 28,672, which can.
+    let prompt = "x".repeat(usize::try_from((22_528 - fixed("")) * 5 / 2).unwrap());
+    let cost = fixed(&prompt);
+    assert!((20_325..=24_420).contains(&cost), "{cost}");
+
+    let store = SettingsStore::open(&fixture.paths.config).unwrap();
+    let startup = store
+        .initialize(Settings {
+            system_prompt: prompt,
+            ..Settings::default()
+        })
+        .unwrap();
+    let (daemon, mut client) = fixture
+        .start_options(ServeOptions {
+            execution: Some(config.clone()),
+            settings: Some(SettingsBaseline::new(
+                store.clone(),
+                Some(startup.clone()),
+                startup.settings.clone(),
+            )),
+            ..ServeOptions::default()
+        })
+        .await;
+    let session = fixture.session(&mut client).await;
+    assert_eq!(context_choices(&mut client, session.id).await, [65_536]);
+    save_context(
+        &store,
+        ContextPreferences {
+            reserve_tokens: Some(2_048),
+            ..ContextPreferences::default()
+        },
+    );
+    assert_eq!(
+        context_choices(&mut client, session.id).await,
+        [32_768, 65_536]
+    );
     drop(client);
     daemon.stop().await;
 }
@@ -228,4 +310,1062 @@ async fn a_daemon_without_a_settings_baseline_reports_no_live_settings() {
     assert_eq!(lifecycle_status(&mut client).await.unwrap().settings, None);
     drop(client);
     daemon.stop().await;
+}
+
+/// Whether `request` asks for a summary, whose system prompt ends with the
+/// data clause under the default `[security]` settings.
+fn summarizes(request: &Value) -> bool {
+    use quip_agent::compaction::{SUMMARY_DATA_CLAUSE, SUMMARY_SYSTEM};
+    system(request) == format!("{SUMMARY_SYSTEM}{SUMMARY_DATA_CLAUSE}")
+}
+
+fn answer(text: &str) -> String {
+    delta(json!({ "content": text }), json!("stop")) + "data: [DONE]\n\n"
+}
+
+/// A daemon over `endpoint` with a 65,536-token window and a 4,096-token
+/// output limit, which compacts automatically above 49,152 tokens, started
+/// from saved settings it reads again at each turn. Skills are off, so the
+/// fixed prompt is Quip's own prompt and tools, about 4,000 tokens.
+async fn context_daemon(fixture: &Fixture, endpoint: &str) -> (Daemon, Client, SettingsStore) {
+    let store = SettingsStore::open(&fixture.paths.config).unwrap();
+    let mut saved = Settings::default();
+    saved.skills.enabled = false;
+    let startup = store.initialize(saved).unwrap();
+    let mut config = ExecutionConfig::qwen(
+        endpoint,
+        "fixture-qwen",
+        std::env::current_exe().unwrap(),
+        65_536,
+        4096,
+    )
+    .unwrap();
+    config.skill_settings = startup.settings.skills.skill_settings();
+    let (daemon, client) = fixture
+        .start_options(ServeOptions {
+            execution: Some(config),
+            settings: Some(SettingsBaseline::new(
+                store.clone(),
+                Some(startup.clone()),
+                startup.settings.clone(),
+            )),
+            ..ServeOptions::default()
+        })
+        .await;
+    (daemon, client, store)
+}
+
+fn save_context(store: &SettingsStore, context: ContextPreferences) {
+    let current = store.load().unwrap();
+    let mut settings = current.settings.clone();
+    settings.context = context;
+    store.update(&current.stamp, settings).unwrap();
+}
+
+async fn display_profile(client: &mut Client) -> DisplayProfile {
+    let ServerResult::DisplayProfile(Some(profile)) =
+        ask(client, ClientAction::GetDisplayProfile).await
+    else {
+        panic!("expected a display profile");
+    };
+    profile
+}
+
+/// About 49,700 estimated tokens. With Quip's prompt and tools a request
+/// that carries it is above the automatic 49,152-token trigger, below the
+/// 61,440-token trigger a 4,096-token reserve leaves, and leaves room for
+/// the output in a 65,536-token window.
+fn long_answer() -> String {
+    "context-settings ".repeat(2_600)
+}
+
+/// With `[context].auto_compaction` off, a request over the trigger is sent
+/// as it is. A save while a turn runs leaves that turn's policy alone, the
+/// next turn uses it, and the display profiles follow the saved value.
+#[tokio::test]
+async fn automatic_compaction_follows_the_saved_setting_from_the_next_turn() {
+    use super::chat_models::state;
+    let (listener, endpoint) = listener().await;
+    let fixture = Fixture::new();
+    let (daemon, mut client, store) = context_daemon(&fixture, &endpoint).await;
+    let session = fixture.session(&mut client).await;
+    let initial = state(&mut client, session.id).await;
+    assert!(initial.display.automatic_compaction);
+    assert_eq!(
+        initial.display.context_policy.unwrap().trigger_tokens,
+        49_152
+    );
+    assert!(display_profile(&mut client).await.automatic_compaction);
+
+    let first = turn(&mut client, &session, "first").await;
+    let (mut stream, body) = request(&listener).await;
+    assert!(!summarizes(&body));
+    reply(&mut stream, &answer(&long_answer())).await;
+    assert_eq!(
+        finished_run(&mut client, first.id).await.state,
+        RunState::Completed
+    );
+
+    save_context(
+        &store,
+        ContextPreferences {
+            auto_compaction: false,
+            ..ContextPreferences::default()
+        },
+    );
+    let off = state(&mut client, session.id).await.display;
+    assert!(!off.automatic_compaction);
+    assert!(!off.context_policy.unwrap().automatic);
+    let profile = display_profile(&mut client).await;
+    assert!(!profile.automatic_compaction);
+    assert!(!profile.context_policy.unwrap().automatic);
+
+    let second = turn(&mut client, &session, "second").await;
+    let (mut stream, body) = request(&listener).await;
+    assert!(!summarizes(&body), "automatic compaction is off");
+    assert!(body.to_string().contains("context-settings"));
+    // Turning it back on while the turn runs changes the next turn only.
+    save_context(&store, ContextPreferences::default());
+    reply(
+        &mut stream,
+        &tool("read-missing", "read", json!({"path":"absent.txt"})),
+    )
+    .await;
+    let (mut stream, body) = request(&listener).await;
+    assert!(!summarizes(&body), "the running turn keeps its policy");
+    reply(&mut stream, &stop()).await;
+    assert_eq!(
+        finished_run(&mut client, second.id).await.state,
+        RunState::Completed
+    );
+    assert!(
+        state(&mut client, session.id)
+            .await
+            .display
+            .automatic_compaction
+    );
+    assert!(display_profile(&mut client).await.automatic_compaction);
+
+    let third = turn(&mut client, &session, "third").await;
+    let (mut stream, body) = request(&listener).await;
+    assert!(summarizes(&body), "the next turn compacts first");
+    reply(&mut stream, &answer("Summary of the earlier turns.")).await;
+    let (mut stream, body) = request(&listener).await;
+    assert!(!summarizes(&body));
+    assert!(!body.to_string().contains("context-settings"));
+    reply(&mut stream, &stop()).await;
+    assert_eq!(
+        finished_run(&mut client, third.id).await.state,
+        RunState::Completed
+    );
+    drop(client);
+    daemon.stop().await;
+}
+
+/// A saved reserve moves the trigger of the next turn and of the budgets
+/// clients show. A reserve above a quarter of the window, or of a chat's
+/// ceiling, is clamped there and shown as clamped.
+#[tokio::test]
+async fn a_saved_reserve_moves_the_trigger_and_a_chat_ceiling_clamps_it() {
+    use super::chat_models::{change, state};
+    let (listener, endpoint) = listener().await;
+    let fixture = Fixture::new();
+    let (daemon, mut client, store) = context_daemon(&fixture, &endpoint).await;
+    let session = fixture.session(&mut client).await;
+    save_context(
+        &store,
+        ContextPreferences {
+            reserve_tokens: Some(4_096),
+            ..ContextPreferences::default()
+        },
+    );
+    let shown = state(&mut client, session.id).await;
+    // Quip's own prompt and tools, estimated: no turn has counted them.
+    let fixed_tokens = shown.display.context_policy.unwrap().fixed_tokens;
+    assert!(
+        fixed_tokens.is_some_and(|tokens| (3_072..6_144).contains(&tokens)),
+        "{fixed_tokens:?}"
+    );
+    let configured = ContextPolicyView {
+        automatic: true,
+        trigger_tokens: 61_440,
+        reserve: ContextBudget {
+            tokens: 4_096,
+            configured: Some(4_096),
+            clamp: None,
+        },
+        keep_recent: ContextBudget {
+            tokens: 4_096,
+            configured: None,
+            clamp: None,
+        },
+        fixed_tokens,
+        fixed_counted: false,
+    };
+    assert_eq!(shown.display.context_policy, Some(configured));
+    assert_eq!(shown.context_choices, [16_384, 32_768, 65_536]);
+    assert_eq!(
+        display_profile(&mut client).await.context_policy,
+        Some(configured)
+    );
+
+    for (text, answer_text) in [("first", long_answer()), ("second", "done".into())] {
+        let run = turn(&mut client, &session, text).await;
+        let (mut stream, body) = request(&listener).await;
+        assert!(!summarizes(&body), "{text} is below the moved trigger");
+        reply(&mut stream, &answer(&answer_text)).await;
+        assert_eq!(
+            finished_run(&mut client, run.id).await.state,
+            RunState::Completed
+        );
+    }
+
+    save_context(
+        &store,
+        ContextPreferences {
+            reserve_tokens: Some(65_536),
+            ..ContextPreferences::default()
+        },
+    );
+    let clamped = state(&mut client, session.id).await;
+    let view = clamped.display.context_policy.unwrap();
+    assert_eq!(view.trigger_tokens, 49_152);
+    assert_eq!(
+        view.reserve,
+        ContextBudget {
+            tokens: 16_384,
+            configured: Some(65_536),
+            clamp: Some(ContextClamp::Backend),
+        }
+    );
+    let third = turn(&mut client, &session, "third").await;
+    let (mut stream, body) = request(&listener).await;
+    assert!(
+        summarizes(&body),
+        "the clamped reserve restores the trigger"
+    );
+    reply(&mut stream, &answer("Summary of the earlier turns.")).await;
+    let (mut stream, _) = request(&listener).await;
+    reply(&mut stream, &stop()).await;
+    assert_eq!(
+        finished_run(&mut client, third.id).await.state,
+        RunState::Completed
+    );
+
+    // A chat ceiling clamps the reserve again, to a quarter of the ceiling.
+    let small = change(
+        &mut client,
+        &clamped,
+        ChatModelChange::Context(Some(32_768)),
+    )
+    .await;
+    assert_eq!(small.display.context_tokens, 32_768);
+    assert_eq!(
+        small.display.context_policy,
+        Some(ContextPolicyView {
+            automatic: true,
+            trigger_tokens: 24_576,
+            reserve: ContextBudget {
+                tokens: 8_192,
+                configured: Some(65_536),
+                clamp: Some(ContextClamp::Backend),
+            },
+            keep_recent: ContextBudget {
+                tokens: 2_048,
+                configured: None,
+                clamp: None,
+            },
+            fixed_tokens,
+            fixed_counted: false,
+        })
+    );
+    // The daemon's profile stays at the daemon's ceiling.
+    assert_eq!(
+        display_profile(&mut client).await.context_policy,
+        Some(view)
+    );
+    drop(client);
+    daemon.stop().await;
+}
+
+/// `/compact` keeps the saved recent tail, as a turn's compaction does.
+#[tokio::test]
+async fn compact_keeps_the_saved_recent_tail() {
+    use super::chat_models::{compact, finish_turn_with};
+    let (listener, endpoint) = listener().await;
+    let fixture = Fixture::new();
+    let (daemon, mut client, store) = context_daemon(&fixture, &endpoint).await;
+    let session = fixture.session(&mut client).await;
+    // About 2,000 estimated tokens: inside the automatic 4,096-token tail,
+    // so there is nothing to compact until a smaller tail is saved.
+    let padding = "older-turn-padding|".repeat(95);
+    finish_turn_with(&mut client, &listener, &session, &padding).await;
+    finish_turn_with(&mut client, &listener, &session, "newest-turn-marker").await;
+    assert_eq!(compact(&mut client, &listener, &session, false).await, None);
+    save_context(
+        &store,
+        ContextPreferences {
+            keep_recent_tokens: Some(1_000),
+            ..ContextPreferences::default()
+        },
+    );
+    let summary = compact(&mut client, &listener, &session, true)
+        .await
+        .unwrap()
+        .to_string();
+    assert!(summary.contains("older-turn-padding|"));
+    assert!(!summary.contains("newest-turn-marker"), "{summary}");
+    drop(client);
+    daemon.stop().await;
+}
+
+/// A daemon over `endpoint` that routes the external models `primary` and
+/// `alternate`, each with Quip's four levels, started from saved settings
+/// it reads again at each turn. Skills are off.
+pub(super) async fn thinking_daemon(
+    fixture: &Fixture,
+    endpoint: &str,
+) -> (Daemon, Client, SettingsStore) {
+    use quip_runtime::settings::{CredentialMode, ExecutionSettings, ExternalQwenSettings};
+    let store = SettingsStore::open(&fixture.paths.config).unwrap();
+    let mut saved = Settings {
+        execution: ExecutionSettings::ExternalQwen(ExternalQwenSettings {
+            endpoint: endpoint.into(),
+            model: "primary".into(),
+            additional_models: vec!["alternate".into()],
+            ..ExternalQwenSettings::default()
+        }),
+        ..Settings::default()
+    };
+    saved.skills.enabled = false;
+    let startup = store.initialize(saved).unwrap();
+    let config = startup
+        .settings
+        .execution_config(std::env::current_exe().unwrap(), CredentialMode::Foreground)
+        .unwrap()
+        .unwrap();
+    let (daemon, client) = fixture
+        .start_options(ServeOptions {
+            execution: Some(config),
+            settings: Some(SettingsBaseline::new(
+                store.clone(),
+                Some(startup.clone()),
+                startup.settings.clone(),
+            )),
+            ..ServeOptions::default()
+        })
+        .await;
+    (daemon, client, store)
+}
+
+pub(super) fn save_thinking(store: &SettingsStore, thinking: ThinkingPreferences) {
+    let current = store.load().unwrap();
+    let mut settings = current.settings.clone();
+    settings.thinking = thinking;
+    store.update(&current.stamp, settings).unwrap();
+}
+
+/// The level each request asks for.
+fn effort(request: &Value) -> &str {
+    request["reasoning_effort"].as_str().unwrap()
+}
+
+/// A saved default or per-model level reaches the next turn without a
+/// restart, clamped to the levels the model offers, as any applied level
+/// is. A running turn keeps the levels it started with, and a chat's
+/// own level comes first.
+#[tokio::test]
+async fn saved_thinking_levels_apply_from_the_next_turn_clamped_to_the_model() {
+    use super::chat_models::{change, state};
+    let (listener, endpoint) = listener().await;
+    let fixture = Fixture::new();
+    let (daemon, mut client, store) = thinking_daemon(&fixture, &endpoint).await;
+    let session = fixture.session(&mut client).await;
+    let initial = state(&mut client, session.id).await;
+    assert_eq!(initial.display.thinking, "high");
+    assert_eq!(initial.default_thinking, Some(ReasoningLevel::High));
+    assert_eq!(initial.thinking_default.as_deref(), Some("high"));
+    assert_eq!(display_profile(&mut client).await.thinking, "high");
+
+    // Minimal is clamped up to the first level the model offers.
+    save_thinking(
+        &store,
+        ThinkingPreferences {
+            default: Some(ThinkingLevel::Minimal),
+            ..ThinkingPreferences::default()
+        },
+    );
+    let minimal = state(&mut client, session.id).await;
+    assert_eq!(minimal.display.thinking, "low");
+    assert_eq!(minimal.default_thinking, Some(ReasoningLevel::Low));
+    // The global default is marked as saved, so no Quip level is marked.
+    assert_eq!(minimal.thinking_default.as_deref(), Some("minimal"));
+    assert_eq!(minimal.preferences.thinking, None, "nothing is written");
+    assert_eq!(display_profile(&mut client).await.thinking, "low");
+
+    let first = turn(&mut client, &session, "first").await;
+    let (mut stream, body) = request(&listener).await;
+    assert_eq!(effort(&body), "low");
+    // A level saved for the chat's model while the turn runs waits for the
+    // next turn. Max is clamped down to the highest level offered.
+    save_thinking(
+        &store,
+        ThinkingPreferences {
+            default: Some(ThinkingLevel::Minimal),
+            models: [("primary".to_owned(), "max".to_owned())].into(),
+        },
+    );
+    reply(
+        &mut stream,
+        &tool("read-missing", "read", json!({"path":"absent.txt"})),
+    )
+    .await;
+    let (mut stream, body) = request(&listener).await;
+    assert_eq!(effort(&body), "low", "the running turn keeps its levels");
+    reply(&mut stream, &stop()).await;
+    assert_eq!(
+        finished_run(&mut client, first.id).await.state,
+        RunState::Completed
+    );
+    let per_model = state(&mut client, session.id).await;
+    assert_eq!(per_model.display.thinking, "xhigh");
+    assert_eq!(per_model.default_thinking, Some(ReasoningLevel::Xhigh));
+    assert_eq!(per_model.thinking_default.as_deref(), Some("minimal"));
+    assert_eq!(display_profile(&mut client).await.thinking, "xhigh");
+
+    let second = turn(&mut client, &session, "second").await;
+    let (mut stream, body) = request(&listener).await;
+    assert_eq!(effort(&body), "xhigh");
+    reply(&mut stream, &stop()).await;
+    assert_eq!(
+        finished_run(&mut client, second.id).await.state,
+        RunState::Completed
+    );
+
+    // The chat's own level comes before every saved one.
+    let own = change(
+        &mut client,
+        &per_model,
+        ChatModelChange::Thinking(ReasoningLevel::Off),
+    )
+    .await;
+    assert_eq!(own.display.thinking, "off");
+    assert_eq!(own.default_thinking, Some(ReasoningLevel::Xhigh));
+    let third = turn(&mut client, &session, "third").await;
+    let (mut stream, body) = request(&listener).await;
+    assert_eq!(effort(&body), "off");
+    reply(&mut stream, &stop()).await;
+    assert_eq!(
+        finished_run(&mut client, third.id).await.state,
+        RunState::Completed
+    );
+    drop(client);
+    daemon.stop().await;
+}
+
+/// A model switch without a level takes the level saved for the new model,
+/// or the saved default, in place of the chat's own level, as a model
+/// switch does. A switch that sets a level keeps it, and once the chat
+/// follows the saved levels a later save reaches it.
+#[tokio::test]
+async fn a_model_switch_takes_the_saved_level_for_the_new_model() {
+    use super::chat_models::{change, state};
+    let (listener, endpoint) = listener().await;
+    let fixture = Fixture::new();
+    let (daemon, mut client, store) = thinking_daemon(&fixture, &endpoint).await;
+    let session = fixture.session(&mut client).await;
+    let initial = state(&mut client, session.id).await;
+    let own = change(
+        &mut client,
+        &initial,
+        ChatModelChange::Thinking(ReasoningLevel::Low),
+    )
+    .await;
+
+    // Nothing saved applies, so the chat keeps its level.
+    let kept = change(
+        &mut client,
+        &own,
+        ChatModelChange::Model("alternate".into()),
+    )
+    .await;
+    assert_eq!(kept.preferences.thinking, Some(ReasoningLevel::Low));
+    assert_eq!(kept.display.thinking, "low");
+    // The chat's model state says what a switch would give.
+    assert_eq!(
+        kept.switch_thinking,
+        [("primary".to_owned(), ReasoningLevel::Low)].into()
+    );
+
+    save_thinking(
+        &store,
+        ThinkingPreferences {
+            default: None,
+            models: [("primary".to_owned(), "xhigh".to_owned())].into(),
+        },
+    );
+    // Saving changes no chat's own level, only what a switch would give.
+    let saved = state(&mut client, session.id).await;
+    assert_eq!(saved.display.thinking, "low");
+    assert_eq!(
+        saved.switch_thinking,
+        [("primary".to_owned(), ReasoningLevel::Xhigh)].into()
+    );
+    let switched = change(&mut client, &kept, ChatModelChange::Model("primary".into())).await;
+    assert_eq!(switched.preferences.thinking, None);
+    assert_eq!(switched.display.thinking, "xhigh");
+    let run = turn(&mut client, &session, "first").await;
+    let (mut stream, body) = request(&listener).await;
+    assert_eq!(
+        (body["model"].as_str(), effort(&body)),
+        (Some("primary"), "xhigh")
+    );
+    reply(&mut stream, &stop()).await;
+    assert_eq!(
+        finished_run(&mut client, run.id).await.state,
+        RunState::Completed
+    );
+
+    // A level in the same change is kept.
+    let chosen = change(
+        &mut client,
+        &switched,
+        ChatModelChange::Batch(vec![
+            ChatModelChange::Model("alternate".into()),
+            ChatModelChange::Thinking(ReasoningLevel::Off),
+        ]),
+    )
+    .await;
+    assert_eq!(chosen.preferences.thinking, Some(ReasoningLevel::Off));
+    assert_eq!(chosen.display.thinking, "off");
+
+    // A saved default applies to a model without its own saved level.
+    save_thinking(
+        &store,
+        ThinkingPreferences {
+            default: Some(ThinkingLevel::Minimal),
+            models: [("primary".to_owned(), "xhigh".to_owned())].into(),
+        },
+    );
+    let chosen = state(&mut client, session.id).await;
+    assert_eq!(chosen.display.thinking, "off");
+    let defaulted = change(
+        &mut client,
+        &chosen,
+        ChatModelChange::Model("alternate".into()),
+    )
+    .await;
+    assert_eq!(defaulted.preferences.thinking, None);
+    assert_eq!(defaulted.display.thinking, "low");
+    // The chat now follows the saved levels, so a later save reaches it.
+    save_thinking(
+        &store,
+        ThinkingPreferences {
+            default: Some(ThinkingLevel::Max),
+            models: [("primary".to_owned(), "xhigh".to_owned())].into(),
+        },
+    );
+    assert_eq!(
+        state(&mut client, session.id).await.display.thinking,
+        "xhigh"
+    );
+    drop(client);
+    daemon.stop().await;
+}
+
+/// `--model` without a level on a chat with its own level keeps that level,
+/// clamped to the model, as a resumed session keeps its level when
+/// `--continue --model X` gives none, even with saved levels that a model switch
+/// would apply. That holds when the flag names the model the chat already
+/// follows and when it names another one with a saved level of its own.
+#[tokio::test]
+async fn launch_flags_without_a_level_keep_the_chat_level() {
+    use super::chat_models::{change, state};
+    use quip_runtime::chat_setup::{self, ModelChoice, PreparedSetup};
+    let (listener, endpoint) = listener().await;
+    let fixture = Fixture::new();
+    let (daemon, mut client, store) = thinking_daemon(&fixture, &endpoint).await;
+    let session = fixture.session(&mut client).await;
+    let initial = state(&mut client, session.id).await;
+    assert_eq!(initial.preferences.model, None);
+    change(
+        &mut client,
+        &initial,
+        ChatModelChange::Thinking(ReasoningLevel::Xhigh),
+    )
+    .await;
+    save_thinking(
+        &store,
+        ThinkingPreferences {
+            default: Some(ThinkingLevel::Low),
+            models: [("alternate".to_owned(), "off".to_owned())].into(),
+        },
+    );
+    let launch = |model: &str| PreparedSetup {
+        models: ModelChoice {
+            model: Some(model.into()),
+            thinking: None,
+        },
+        name: None,
+        approve: None,
+    };
+    let shown = |state: &ChatModelState| {
+        (
+            state.display.model.clone(),
+            state.display.thinking.clone(),
+            state.preferences.thinking,
+        )
+    };
+
+    bounded(chat_setup::apply(
+        &mut client,
+        session.id,
+        &launch("primary"),
+        true,
+    ))
+    .await
+    .unwrap();
+    assert_eq!(
+        shown(&state(&mut client, session.id).await),
+        (
+            "primary".into(),
+            "xhigh".into(),
+            Some(ReasoningLevel::Xhigh)
+        )
+    );
+    bounded(chat_setup::apply(
+        &mut client,
+        session.id,
+        &launch("alternate"),
+        true,
+    ))
+    .await
+    .unwrap();
+    assert_eq!(
+        shown(&state(&mut client, session.id).await),
+        (
+            "alternate".into(),
+            "xhigh".into(),
+            Some(ReasoningLevel::Xhigh)
+        )
+    );
+
+    let run = turn(&mut client, &session, "first").await;
+    let (mut stream, body) = request(&listener).await;
+    assert_eq!(
+        (body["model"].as_str(), effort(&body)),
+        (Some("alternate"), "xhigh")
+    );
+    reply(&mut stream, &stop()).await;
+    assert_eq!(
+        finished_run(&mut client, run.id).await.state,
+        RunState::Completed
+    );
+    drop(client);
+    daemon.stop().await;
+}
+
+fn save_images(store: &SettingsStore, block_images: bool) {
+    let current = store.load().unwrap();
+    let mut settings = current.settings.clone();
+    settings.images.block_images = block_images;
+    store.update(&current.stamp, settings).unwrap();
+}
+
+/// Stores a PNG whose header declares 64 x 64 pixels. `seed` keeps copies
+/// distinct.
+async fn store_png(client: &mut Client, seed: u8) -> BlobRef {
+    store_png_of(client, (64, 64), seed).await
+}
+
+/// Stores a PNG whose header declares `width` x `height` pixels.
+async fn store_png_of(client: &mut Client, (width, height): (u32, u32), seed: u8) -> BlobRef {
+    use base64::Engine as _;
+    let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+    bytes.extend_from_slice(&13_u32.to_be_bytes());
+    bytes.extend_from_slice(b"IHDR");
+    bytes.extend_from_slice(&width.to_be_bytes());
+    bytes.extend_from_slice(&height.to_be_bytes());
+    bytes.extend_from_slice(&[8, 2, 0, 0, 0, 0, 0, 0, seed]);
+    let ServerResult::StoredBlob(reference) = ask(
+        client,
+        ClientAction::StoreImageBlob {
+            base64: base64::engine::general_purpose::STANDARD.encode(bytes),
+        },
+    )
+    .await
+    else {
+        panic!("expected a stored image");
+    };
+    reference
+}
+
+/// The images a request sends.
+fn image_parts(request: &Value) -> usize {
+    request["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|message| message["content"].as_array())
+        .flatten()
+        .filter(|part| part["type"] == "image_url")
+        .count()
+}
+
+/// The text parts of the newest user message in a request.
+fn prompt_parts(request: &Value) -> Vec<String> {
+    let messages = request["messages"].as_array().unwrap();
+    let prompt = messages
+        .iter()
+        .rev()
+        .find(|message| message["role"] == "user")
+        .unwrap();
+    prompt["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|part| part["text"].as_str().unwrap_or("<image>").to_owned())
+        .collect()
+}
+
+/// `[images].block_images` applies at the next model request, even in a
+/// running turn. Each image is sent as the placeholder text, consecutive
+/// copies merge, and the chat keeps its images, so a turn after the setting
+/// is turned off sends them again.
+#[tokio::test]
+async fn a_saved_image_block_applies_at_the_next_model_request() {
+    let (listener, endpoint) = listener().await;
+    let fixture = Fixture::new();
+    let (daemon, mut client, store) = context_daemon(&fixture, &endpoint).await;
+    let session = fixture.session(&mut client).await;
+    let first_image = store_png(&mut client, 1).await;
+    let second_image = store_png(&mut client, 2).await;
+    let image = |source: &BlobRef| ContentBlock::Image {
+        source: source.clone(),
+    };
+    let mut message = Message::text(Role::User, "Compare these");
+    message.content.extend([
+        image(&first_image),
+        image(&second_image),
+        ContentBlock::text("with this"),
+        image(&first_image),
+    ]);
+    let first = begin(&mut client, &session, message.clone()).await;
+    let (mut stream, body) = request(&listener).await;
+    assert_eq!(image_parts(&body), 3);
+    assert_eq!(
+        prompt_parts(&body),
+        [
+            "Compare these",
+            "<image>",
+            "<image>",
+            "with this",
+            "<image>"
+        ]
+    );
+
+    // Saved while the turn runs: the turn's next request blocks the images.
+    save_images(&store, true);
+    reply(
+        &mut stream,
+        &tool("read-missing", "read", json!({"path":"absent.txt"})),
+    )
+    .await;
+    let (mut stream, body) = request(&listener).await;
+    assert_eq!(image_parts(&body), 0);
+    let placeholder = quip_agent::bridge::BLOCKED_IMAGE_TEXT;
+    assert_eq!(
+        prompt_parts(&body),
+        ["Compare these", placeholder, "with this", placeholder]
+    );
+    reply(&mut stream, &stop()).await;
+    assert_eq!(
+        finished_run(&mut client, first.id).await.state,
+        RunState::Completed
+    );
+    let kept = history(&mut client, session.active_branch).await;
+    assert!(
+        kept.iter()
+            .any(|node| node.payload == NodePayload::Message(message.clone())),
+        "the chat keeps the images"
+    );
+    let status = lifecycle_status(&mut client).await.unwrap();
+    assert!(status.settings.unwrap().restart_pending.is_empty());
+
+    save_images(&store, false);
+    let second = turn(&mut client, &session, "again").await;
+    let (mut stream, body) = request(&listener).await;
+    assert_eq!(image_parts(&body), 3);
+    reply(&mut stream, &stop()).await;
+    assert_eq!(
+        finished_run(&mut client, second.id).await.state,
+        RunState::Completed
+    );
+    drop(client);
+    daemon.stop().await;
+}
+
+/// `/compact` charges images as the next request would send them. Four
+/// screenshots cost about 8,000 tokens of vision input, more than a saved
+/// 1,000-token recent tail, so their prompt is summarized. While images are
+/// blocked they cost one placeholder, and the prompt stays in the tail.
+#[tokio::test]
+async fn compact_charges_blocked_images_as_their_placeholder() {
+    use super::chat_models::{compact, finish_turn_with};
+    let (listener, endpoint) = listener().await;
+    let fixture = Fixture::new();
+    let (daemon, mut client, store) = context_daemon(&fixture, &endpoint).await;
+    save_context(
+        &store,
+        ContextPreferences {
+            keep_recent_tokens: Some(1_000),
+            ..ContextPreferences::default()
+        },
+    );
+    let mut chats = Vec::new();
+    for chat in 0..2_u8 {
+        let session = fixture.session(&mut client).await;
+        let padding = "older-turn-padding|".repeat(95);
+        finish_turn_with(&mut client, &listener, &session, &padding).await;
+        let mut message = Message::text(Role::User, "image-turn-marker");
+        for seed in 0..4 {
+            let source = store_png_of(&mut client, (1920, 1080), chat * 4 + seed).await;
+            message.content.push(ContentBlock::Image { source });
+        }
+        let run = begin(&mut client, &session, message).await;
+        let (mut stream, body) = request(&listener).await;
+        assert_eq!(image_parts(&body), 4);
+        reply(&mut stream, &stop()).await;
+        assert_eq!(
+            finished_run(&mut client, run.id).await.state,
+            RunState::Completed
+        );
+        finish_turn_with(&mut client, &listener, &session, "newest-turn-marker").await;
+        chats.push(session);
+    }
+
+    save_images(&store, true);
+    let blocked = compact(&mut client, &listener, &chats[0], true)
+        .await
+        .unwrap()
+        .to_string();
+    assert!(blocked.contains("older-turn-padding|"), "{blocked}");
+    assert!(
+        !blocked.contains("image-turn-marker"),
+        "the blocked images' prompt stays: {blocked}"
+    );
+
+    save_images(&store, false);
+    let sent = compact(&mut client, &listener, &chats[1], true)
+        .await
+        .unwrap()
+        .to_string();
+    assert!(
+        sent.contains("image-turn-marker"),
+        "the images' prompt is summarized: {sent}"
+    );
+    assert!(!sent.contains("newest-turn-marker"), "{sent}");
+    drop(client);
+    daemon.stop().await;
+}
+
+/// Starts a daemon from the settings saved now, as `quip daemon run` does.
+async fn goal_daemon(fixture: &Fixture, endpoint: &str, store: &SettingsStore) -> (Daemon, Client) {
+    let saved = store.load().unwrap();
+    let mut config = ExecutionConfig::qwen(
+        endpoint,
+        "fixture-qwen",
+        std::env::current_exe().unwrap(),
+        65_536,
+        4096,
+    )
+    .unwrap();
+    config.skill_settings = saved.settings.skills.skill_settings();
+    fixture
+        .start_options(ServeOptions {
+            execution: Some(config),
+            settings: Some(SettingsBaseline::new(
+                store.clone(),
+                Some(saved.clone()),
+                saved.settings.clone(),
+            )),
+            ..ServeOptions::default()
+        })
+        .await
+}
+
+/// The goals of three chats when their daemon stopped without warning.
+struct StoppedGoals {
+    /// Paused by the user.
+    held: (SessionId, GoalView),
+    /// Waiting for a timed retry after an unchanged attempt.
+    waiting: (SessionId, GoalView),
+    /// Its model request was in flight.
+    running: (SessionId, GoalId),
+}
+
+async fn goal_in_new_chat(fixture: &Fixture, client: &mut Client) -> (SessionId, GoalId) {
+    let session = fixture.session(client).await;
+    let create = goals::create(session.id);
+    goals::submit(client, &create).await;
+    (session.id, GoalId(create.id.0))
+}
+
+async fn stop_with_goals_in_flight(
+    fixture: &Fixture,
+    listener: &TcpListener,
+    endpoint: &str,
+    store: &SettingsStore,
+) -> StoppedGoals {
+    let (mut daemon, mut client) = goal_daemon(fixture, endpoint, store).await;
+
+    let (session, held) = goal_in_new_chat(fixture, &mut client).await;
+    let (call, _) = request(listener).await;
+    let current = goals::view(&mut client, session, held).await;
+    let pause = GoalRequest {
+        id: CommandId::new(),
+        session_id: session,
+        command: GoalUserCommand::Pause {
+            target: GoalTarget {
+                id: held,
+                revision: current.record.revision,
+            },
+        },
+    };
+    goals::submit(&mut client, &pause).await;
+    drop(call);
+    let paused = goals::await_status(&mut client, session, held, GoalStatusKind::Paused).await;
+    assert_eq!(paused.reason.as_deref(), Some("UserRequested"));
+    let held = (session, paused);
+
+    let (session, waiting) = goal_in_new_chat(fixture, &mut client).await;
+    let (mut call, _) = request(listener).await;
+    goals::say(&mut call, "All done.").await;
+    let view = goals::await_status(&mut client, session, waiting, GoalStatusKind::Waiting).await;
+    assert!(view.work_items[0].eligible_at.is_some());
+    let waiting = (session, view);
+
+    let running = goal_in_new_chat(fixture, &mut client).await;
+    let (call, _) = request(listener).await;
+    let task = daemon.task.take().unwrap();
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    drop(daemon);
+    drop(call);
+    drop(client);
+    // The journal worker keeps the state lock until its store has closed.
+    let guard = bounded(async {
+        loop {
+            if let Ok(guard) = quip_runtime::StateGuard::acquire(&fixture.paths) {
+                break guard;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    drop(guard);
+    StoppedGoals {
+        held,
+        waiting,
+        running,
+    }
+}
+
+/// With `resume_after_restart = false`, the next start pauses the goal whose
+/// request was in flight and the one waiting for a timed retry before it
+/// claims either, and reports how many it paused. A goal the user paused
+/// keeps its reason, and a paused goal runs again when the user resumes it.
+#[tokio::test]
+async fn goals_stay_paused_after_a_restart_when_saved_settings_say_so() {
+    let (listener, endpoint) = listener().await;
+    let fixture = Fixture::new();
+    let store = SettingsStore::open(&fixture.paths.config).unwrap();
+    let mut saved = Settings::default();
+    saved.skills.enabled = false;
+    store.initialize(saved).unwrap();
+    let stopped = stop_with_goals_in_flight(&fixture, &listener, &endpoint, &store).await;
+
+    let current = store.load().unwrap();
+    let mut settings = current.settings.clone();
+    settings.goals.resume_after_restart = false;
+    store.update(&current.stamp, settings).unwrap();
+    let (daemon, mut client) = goal_daemon(&fixture, &endpoint, &store).await;
+    let status = lifecycle_status(&mut client).await.unwrap();
+    assert_eq!(status.goals_paused_at_startup, 2);
+
+    let (session, held) = &stopped.held;
+    assert_eq!(
+        &goals::view(&mut client, *session, held.record.id).await,
+        held
+    );
+    for (session, goal) in [
+        (stopped.waiting.0, stopped.waiting.1.record.id),
+        stopped.running,
+    ] {
+        let view = goals::view(&mut client, session, goal).await;
+        assert_eq!(view.record.checkpoint.status, GoalStatusKind::Paused);
+        assert_eq!(view.reason.as_deref(), Some("RuntimeStopped"));
+        assert_eq!(view.record.checkpoint.attempt, None);
+        assert_eq!(view.record.checkpoint.wake_at, None);
+    }
+    // Past the retry's time, the scheduler still sends nothing.
+    let retry_at = stopped.waiting.1.work_items[0].eligible_at.unwrap();
+    sleep(Duration::from_millis(
+        retry_at.saturating_sub(quip_runtime::now_ms()) + 50,
+    ))
+    .await;
+    assert!(
+        timeout(Duration::from_millis(80), listener.accept())
+            .await
+            .is_err()
+    );
+
+    let (session, goal) = stopped.running;
+    let paused = goals::view(&mut client, session, goal).await;
+    let resume = GoalRequest {
+        id: CommandId::new(),
+        session_id: session,
+        command: GoalUserCommand::Resume {
+            target: GoalTarget {
+                id: goal,
+                revision: paused.record.revision,
+            },
+            retry_item: None,
+        },
+    };
+    goals::submit(&mut client, &resume).await;
+    let (mut call, body) = request(&listener).await;
+    assert!(body.to_string().contains("Cover the fixture's result."));
+    goals::say(
+        &mut call,
+        &goals::completion("Covered the fixture's result.", &[]),
+    )
+    .await;
+    goals::await_status(&mut client, session, goal, GoalStatusKind::Complete).await;
+    daemon.stop().await;
+}
+
+/// By default a restarted daemon continues the goals it stopped, as it did
+/// before `[goals]` existed, and leaves the user's pause alone.
+#[tokio::test]
+async fn goals_continue_after_a_restart_by_default() {
+    let (listener, endpoint) = listener().await;
+    let fixture = Fixture::new();
+    let store = SettingsStore::open(&fixture.paths.config).unwrap();
+    let mut saved = Settings::default();
+    saved.skills.enabled = false;
+    store.initialize(saved).unwrap();
+    let stopped = stop_with_goals_in_flight(&fixture, &listener, &endpoint, &store).await;
+
+    let (daemon, mut client) = goal_daemon(&fixture, &endpoint, &store).await;
+    let (call, _) = request(&listener).await;
+    let status = lifecycle_status(&mut client).await.unwrap();
+    assert_eq!(status.goals_paused_at_startup, 0);
+    let (session, held) = &stopped.held;
+    assert_eq!(
+        &goals::view(&mut client, *session, held.record.id).await,
+        held
+    );
+    daemon.stop().await;
+    drop(call);
 }

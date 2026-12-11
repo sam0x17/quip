@@ -70,6 +70,7 @@ fn family(c: &Connection, root: SessionId, archived: bool) -> Result<Vec<Session
 
 pub(super) fn archive(
     c: &Connection,
+    steps: schema::Steps<'_>,
     id: SessionId,
     expected: Revision,
     now: TimestampMs,
@@ -106,6 +107,7 @@ pub(super) fn archive(
         }
         goals::require_no_unfinished_goals(c, member.id)?;
     }
+    steps.archive()?;
     agents::cancel_descendants(c, id, DELETED_REASON, now)?;
     for run in dormant {
         commands::apply(
@@ -117,7 +119,7 @@ pub(super) fn archive(
             },
             now,
         )?;
-        agents::turns::settle_cancelled(c, run.id)?;
+        agents::turns::settle_cancelled(c, run.id, now)?;
     }
     let mut result = None;
     for member in members {
@@ -146,6 +148,7 @@ pub(super) fn archive(
 
 pub(super) fn unarchive(
     c: &Connection,
+    steps: schema::Steps<'_>,
     id: SessionId,
     expected: Revision,
     now: TimestampMs,
@@ -160,6 +163,7 @@ pub(super) fn unarchive(
         ));
     }
     commands::revision(root.metadata_revision, expected)?;
+    steps.archive()?;
     let mut result = None;
     for mut member in family(c, id, true)? {
         member.archived = false;

@@ -388,6 +388,7 @@ async fn a_calibrated_version_without_raw_events_takes_the_degrade_path() {
             call_id: call_id.into(),
             content: content.into(),
             images: Vec::new(),
+            image_frame: None,
         });
     }
     let mut second = provider

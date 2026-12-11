@@ -87,7 +87,7 @@ impl From<SpecArgs> for GoalSpec {
 }
 
 pub(crate) async fn run(paths: RuntimePaths, args: GoalArgs) -> Result<()> {
-    let mut client = Client::connect(&paths).await?;
+    let mut client = crate::exit::connect(&paths).await?;
     let session_id = args.session_id;
     let request_id = CommandId::new();
     let new_goal_id = GoalId(request_id.0);
@@ -276,13 +276,17 @@ mod notice_tests {
                 thinking: "medium".into(),
                 context_tokens: 400_000,
                 automatic_compaction: true,
+                context_policy: None,
             },
             models: vec![model],
             context_limit: 0,
             context_choices: Vec::new(),
             context_reason: String::new(),
             context_hint: String::new(),
+            context_conservative: false,
             default_thinking: None,
+            thinking_default: None,
+            switch_thinking: Default::default(),
             providers: Vec::new(),
         };
         let claude = |billing| ChatModel {

@@ -6,12 +6,18 @@
 
 mod linux_download;
 mod mac_download;
+mod quant;
 
 pub use linux_download::{
-    LINUX_PROJECTOR_QUANTIZATION, LINUX_WEIGHTS_QUANTIZATION, LinuxModelFiles,
-    linux_download_manifest, linux_model_files,
+    LINUX_PROJECTOR_QUANTIZATION, LINUX_WEIGHTS_QUANTIZATION, LinuxFileBytes, LinuxModelFiles,
+    linux_download_manifest, linux_ladder, linux_model_files, linux_setup_tier,
+    linux_tier_manifest,
 };
-pub use mac_download::mac_download_manifest;
+pub use mac_download::{mac_download_manifest, mac_ladder};
+pub use quant::{
+    InvalidQuantFormat, QuantEngine, QuantFormat, QuantTier, TierFile, TierFileRole, find_tier,
+    sort_ladder,
+};
 
 pub use quip_types::{ReasoningLevel, Sampling};
 
@@ -62,6 +68,9 @@ pub struct LinuxCandidate {
     pub backend: &'static str,
     pub backend_source_revision: &'static str,
     pub model_artifact: PinnedArtifact,
+    /// The `general.architecture` the GGUF files declare, which keys the
+    /// capacity planner's VRAM estimates.
+    pub gguf_architecture: &'static str,
     pub candidate_quantizations: &'static [&'static str],
     pub selected_quantization: Option<&'static str>,
     pub runtime_qualified: bool,
@@ -115,6 +124,21 @@ pub const MAC_QWEN_PROFILE: MacProfile = MacProfile {
 
 pub const LLAMA_CPP_CANDIDATE_REVISION: &str = "aa16847d7c49c1094d076dc8e1cdd2413b485a98";
 
+/// The GGUF architecture of both Qwen4 variants' weights.
+pub const QWEN4_GGUF_ARCHITECTURE: &str = "qwen4exp";
+
+const ABLITERATED_GGUF: PinnedArtifact = PinnedArtifact {
+    repository: "bartowski/OpenUncensored_Qwen4-35B-A3B-Uncensored-GGUF",
+    revision: "e5f9144f581c49e996fcd679039991ca77d894e1",
+    directory: None,
+};
+
+const STANDARD_GGUF: PinnedArtifact = PinnedArtifact {
+    repository: "bartowski/Qwen4-35B-A3B-GGUF",
+    revision: "beca70cfdea28322e3ed11e224848936fb0ccfc6",
+    directory: None,
+};
+
 pub const MODEL_CATALOG: [CatalogEntry; 2] = [
     CatalogEntry {
         id: "qwen4-abliterated",
@@ -130,11 +154,8 @@ pub const MODEL_CATALOG: [CatalogEntry; 2] = [
         linux_candidate: LinuxCandidate {
             backend: "llama.cpp",
             backend_source_revision: LLAMA_CPP_CANDIDATE_REVISION,
-            model_artifact: PinnedArtifact {
-                repository: "bartowski/OpenUncensored_Qwen4-35B-A3B-Uncensored-GGUF",
-                revision: "e5f9144f581c49e996fcd679039991ca77d894e1",
-                directory: None,
-            },
+            model_artifact: ABLITERATED_GGUF,
+            gguf_architecture: QWEN4_GGUF_ARCHITECTURE,
             candidate_quantizations: &["Q3_K_M", "Q4_K_M"],
             selected_quantization: None,
             runtime_qualified: false,
@@ -157,11 +178,8 @@ pub const MODEL_CATALOG: [CatalogEntry; 2] = [
         linux_candidate: LinuxCandidate {
             backend: "llama.cpp",
             backend_source_revision: LLAMA_CPP_CANDIDATE_REVISION,
-            model_artifact: PinnedArtifact {
-                repository: "bartowski/Qwen4-35B-A3B-GGUF",
-                revision: "beca70cfdea28322e3ed11e224848936fb0ccfc6",
-                directory: None,
-            },
+            model_artifact: STANDARD_GGUF,
+            gguf_architecture: QWEN4_GGUF_ARCHITECTURE,
             candidate_quantizations: &["Q3_K_M", "Q4_K_M"],
             selected_quantization: None,
             runtime_qualified: false,
@@ -211,7 +229,7 @@ mod tests {
     }
 
     #[test]
-    fn reasoning_wire_names_and_sampling_match_pi_configuration() {
+    fn reasoning_wire_names_and_sampling_match_the_reference_configuration() {
         assert_eq!(ReasoningLevel::default(), ReasoningLevel::High);
         assert_eq!(
             QWEN_REASONING_LEVELS.map(ReasoningLevel::as_str),
@@ -241,6 +259,23 @@ mod tests {
         }
     }
 
+    /// The Pirate Face planner maps each torrent file to one pin by SHA-256
+    /// and refuses a pin set with repeated content, so no manifest may have one.
+    #[test]
+    fn every_manifest_pins_distinct_content() {
+        for entry in &MODEL_CATALOG {
+            for manifest in [
+                mac_download_manifest(entry).unwrap(),
+                linux_download_manifest(entry).unwrap(),
+            ] {
+                let artifacts = manifest.artifacts();
+                let hashes: std::collections::BTreeSet<&str> =
+                    artifacts.iter().map(|artifact| artifact.sha256()).collect();
+                assert_eq!(hashes.len(), artifacts.len(), "{}", entry.id);
+            }
+        }
+    }
+
     #[test]
     fn linux_candidates_cannot_claim_a_measured_profile() {
         for entry in MODEL_CATALOG {
@@ -253,6 +288,47 @@ mod tests {
             assert_eq!(candidate.candidate_quantizations, ["Q3_K_M", "Q4_K_M"]);
             assert_eq!(candidate.backend_source_revision.len(), 40);
             assert_eq!(candidate.model_artifact.revision.len(), 40);
+            assert_eq!(candidate.gguf_architecture, "qwen4exp");
+        }
+    }
+
+    #[test]
+    fn ladders_offer_only_pinned_tiers_and_list_every_candidate() {
+        for entry in MODEL_CATALOG {
+            let ladder = linux_ladder(&entry);
+            let mut sorted = ladder.to_vec();
+            sort_ladder(&mut sorted);
+            assert_eq!(sorted, ladder, "ladders are written best quality first");
+            let mut ids: Vec<&str> = ladder.iter().map(|tier| tier.id).collect();
+            ids.sort_unstable();
+            assert_eq!(ids, entry.linux_candidate.candidate_quantizations);
+            let downloadable: Vec<&str> = ladder
+                .iter()
+                .filter(|tier| tier.downloadable())
+                .map(|tier| tier.id)
+                .collect();
+            assert_eq!(downloadable, [LINUX_WEIGHTS_QUANTIZATION]);
+            assert_eq!(linux_setup_tier(&entry).id, LINUX_WEIGHTS_QUANTIZATION);
+            let q4 = find_tier(ladder, "Q4_K_M").unwrap();
+            assert_eq!(q4.format, QuantFormat::GgufType("Q4_K_M"));
+            assert!(q4.quality_rank > linux_setup_tier(&entry).quality_rank);
+            assert!(q4.pins.is_none());
+            assert!(q4.file(TierFileRole::Weights).unwrap().sha256.is_none());
+            assert!(matches!(
+                linux_tier_manifest(&entry, q4),
+                Err(crate::download::DownloadError::InvalidManifest(_))
+            ));
+            for tier in ladder {
+                assert_eq!(tier.format.engine(), QuantEngine::LlamaCpp);
+                assert!(tier.linux_files().is_some());
+            }
+
+            let mac = mac_ladder(&entry);
+            assert_eq!(mac.len(), 1, "the 8-bit MLX snapshot is the only Mac tier");
+            assert!(mac[0].downloadable());
+            assert_eq!(mac[0].pins, Some(entry.mac_artifact));
+            assert_eq!(mac[0].format.engine(), QuantEngine::Mlx);
+            assert!(mac[0].linux_files().is_none());
         }
     }
 }

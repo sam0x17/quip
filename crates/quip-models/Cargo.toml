@@ -6,10 +6,34 @@ rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
-publish.workspace = true
-description = "Model transports, catalogs, and backend adapters for Quip"
+description = "Model transports, catalogs and backend adapters for the Quip coding agent"
+documentation = "https://docs.rs/quip-models"
+keywords = ["llm", "openai", "qwen", "inference", "quip"]
+categories = ["artificial-intelligence", "web-programming::http-client", "development-tools"]
 readme = "README.md"
-include = ["src/**", "tests/**", "Cargo.toml", "README.md", "LICENSE"]
+include = [
+    "src/**",
+    "tests/**",
+    # Tests that share quip-external-config's test support need the
+    # workspace; they run in CI, not from the package.
+    "!tests/anthropic_provider.rs",
+    "!tests/claude_session_gate.rs",
+    "!tests/claude_session_process.rs",
+    "!tests/claude_session_provider.rs",
+    "!tests/codex_pipe.rs",
+    "!tests/codex_pipe_audit.rs",
+    "!tests/codex_pipe_calibration.rs",
+    "!tests/codex_pipe_login.rs",
+    "!tests/codex_pipe_sessions.rs",
+    "!tests/credential_commands.rs",
+    "!tests/external_http.rs",
+    "!tests/harness.rs",
+    "!tests/responses_provider.rs",
+    "!tests/support/**",
+    "Cargo.toml",
+    "README.md",
+    "LICENSE",
+]
 
 [lints]
 workspace = true
@@ -96,6 +120,20 @@ sha2.workspace = true
 rustix = { workspace = true, features = ["fs"] }
 fs2.workspace = true
 tokio-util = { version = "0.7.18", features = ["rt"] }
+# Only for recognizing TLS failures in a transport error's source chain. The
+# provider stays reqwest's choice, so this enables no features.
+rustls = { version = "0.23.48", default-features = false }
+sha1 = { version = "0.11.0", default-features = false, optional = true }
+# BitTorrent for the Pirate Face fallback. `rust-tls` keeps OpenSSL out of the
+# Linux build; it brings aws-lc-rs, so quip-cli installs ring as the process
+# default rustls provider.
+librqbit = { version = "=9.1.0", default-features = false, features = ["rust-tls"], optional = true }
+# Only to name the piece index in librqbit's storage trait.
+librqbit-core = { version = "=9.1.0", default-features = false, optional = true }
+# The error type of librqbit's storage trait.
+anyhow = { version = "1.0.100", optional = true }
+# Only for the seeder of the `test-fixtures` feature.
+tempfile = { workspace = true, optional = true }
 # Step and instance names for the claude-session transport (CT §5.1).
 uuid = { workspace = true, features = ["v4"] }
 # The fake daemon's server side; the same versions the pipe client uses.
@@ -108,6 +146,16 @@ futures-util = { version = "0.3.34", default-features = false, features = ["sink
 libproc = "0.15.0"
 
 [features]
+# The Pirate Face lookup, torrent checks and swarm transfer for model downloads.
+mirror = ["dep:sha1", "dep:librqbit", "dep:librqbit-core", "dep:anyhow"]
+# Loopback fixtures for other crates' tests of the Pirate Face fallback: a
+# scripted HTTP server, a scripted Pirate Face site, a torrent builder, an
+# in-process seeder and a fetch that uses them instead of the public site and
+# swarm. Only quip-cli's dev-dependency enables it; no release build has it.
+test-fixtures = ["mirror", "dep:tempfile"]
+# The hidden `bench` module: the stream and request stages one at a time,
+# for the workspace's performance harness.
+bench = []
 # Builds `quip-fake-claude` and the claude-session tests that drive it.
 # Test builds only: nothing in the product enables it.
 fake-claude = []
@@ -117,5 +165,7 @@ fake-codex-appserver = ["dep:tokio-tungstenite", "dep:futures-util"]
 
 [dev-dependencies]
 tempfile.workspace = true
+# Only the self-signed TLS fixture, with the provider reqwest already uses.
+rustls = { version = "0.23.48", default-features = false, features = ["ring", "std"] }
 # `socket::verify_in`, to reach the fake daemon under a stand-in for `/tmp`.
 quip-codex-pipe = { workspace = true, features = ["test-support"] }

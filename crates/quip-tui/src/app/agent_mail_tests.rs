@@ -1,0 +1,293 @@
+//! The pending area's agent lines, below the upstream queued-input lines.
+
+use super::*;
+use ratatui::{Terminal, backend::TestBackend};
+
+fn screen(app: &mut App) -> Vec<String> {
+    let mut terminal = Terminal::new(TestBackend::new(100, 40)).unwrap();
+    terminal.draw(|frame| app.draw(frame)).unwrap();
+    let buffer = terminal.backend().buffer();
+    buffer
+        .content
+        .chunks(usize::from(buffer.area.width))
+        .map(|row| {
+            row.iter()
+                .map(|cell| cell.symbol())
+                .collect::<String>()
+                .trim_end()
+                .to_owned()
+        })
+        .collect()
+}
+
+fn row(screen: &[String], text: &str) -> usize {
+    screen
+        .iter()
+        .position(|row| row.contains(text))
+        .unwrap_or_else(|| panic!("{text:?} is not on screen:\n{}", screen.join("\n")))
+}
+
+fn line(kind: MailKind, from: &str, to: &str, preview: &str) -> MailLine {
+    MailLine {
+        id: MailId::new(),
+        kind,
+        origin: AgentMailOrigin::Agent,
+        from: SessionId::new(),
+        from_name: from.into(),
+        to: SessionId::new(),
+        to_name: to.into(),
+        preview: preview.into(),
+        accepted_at: None,
+        read: false,
+        undelivered: None,
+        waiting: false,
+    }
+}
+
+fn queue(app: &mut App) {
+    let branch_id = app.branch.as_ref().unwrap().id;
+    app.update(Update::InputQueue {
+        branch_id,
+        items: vec![
+            QueuedInputPreview {
+                kind: QueuedInputKind::Steering,
+                preview: "Check the tests too.".into(),
+            },
+            QueuedInputPreview {
+                kind: QueuedInputKind::FollowUp,
+                preview: "Then summarize.".into(),
+            },
+        ],
+    });
+}
+
+fn mailbox(app: &mut App, summary: MailboxSummary) {
+    let session_id = app.session.as_ref().unwrap().id;
+    app.update(Update::MailboxSummary {
+        session_id,
+        summary: Some(Box::new(summary)),
+    });
+}
+
+/// The queued-input block: its lines and the `Alt+Up` hint, in order.
+fn queue_block(screen: &[String]) -> Vec<String> {
+    let hint = row(screen, "↳ Alt+Up to edit all queued messages");
+    screen[hint - 2..=hint].to_vec()
+}
+
+#[test]
+fn pending_area_shows_an_agent_question_below_the_input_queue() {
+    let mut app = super::tests::attached();
+    queue(&mut app);
+    mailbox(
+        &mut app,
+        MailboxSummary {
+            questions: vec![line(
+                MailKind::Question,
+                "Builder",
+                "A chat",
+                "Should I keep the old API?",
+            )],
+            open_questions: 1,
+            unread: vec![line(MailKind::Update, "Tester", "A chat", "Tests pass.")],
+            unread_count: 2,
+            ..MailboxSummary::default()
+        },
+    );
+    let screen = screen(&mut app);
+    let hint = row(&screen, "↳ Alt+Up to edit all queued messages");
+    let question = row(&screen, "Agent question (Builder · ");
+    assert!(screen[question].ends_with("): Should I keep the old API?"));
+    assert!(question > hint, "{}", screen.join("\n"));
+    assert!(screen[question + 1].contains("↳ /agents reply <answer>"));
+    assert!(screen[question + 2].contains("Agent update (Tester): Tests pass."));
+}
+
+#[test]
+fn queue_lines_and_alt_up_hint_are_unchanged() {
+    let mut app = super::tests::attached();
+    queue(&mut app);
+    let before = screen(&mut app);
+    let expected = [
+        "Steering: Check the tests too.",
+        "Follow-up: Then summarize.",
+        "↳ Alt+Up to edit all queued messages",
+    ];
+    let block = queue_block(&before);
+    for (row, text) in block.iter().zip(expected) {
+        assert_eq!(row.trim(), text);
+    }
+    mailbox(
+        &mut app,
+        MailboxSummary {
+            questions: vec![line(MailKind::Question, "Builder", "A chat", "Which file?")],
+            open_questions: 1,
+            ..MailboxSummary::default()
+        },
+    );
+    let after = screen(&mut app);
+    assert_eq!(queue_block(&after), block);
+    // Agent lines never sit between the queue and its hint.
+    assert!(row(&after, "Agent question (Builder · ") > row(&after, "↳ Alt+Up"));
+}
+
+#[test]
+fn pending_area_shows_held_deferred_and_background_lines() {
+    let mut app = super::tests::attached();
+    let now = quip_runtime::now_ms();
+    let until = now + 30_000;
+    mailbox(
+        &mut app,
+        MailboxSummary {
+            held: Some(MailHold {
+                reason: HoldReason::UserPaused,
+                messages: 2,
+                detail: None,
+            }),
+            deferred: Some(MailDeferral {
+                until,
+                senders: vec!["Builder".into()],
+            }),
+            jobs: vec![BackgroundJob {
+                id: "0193f2a4-7c1e-7d3a-9b2f-1a2b3c4d5e6f".parse().unwrap(),
+                label: "cargo test".into(),
+                started_at: now - 45_200,
+            }],
+            ..MailboxSummary::default()
+        },
+    );
+    let shown = screen(&mut app);
+    row(&shown, "Held: chat paused. Resume to deliver 2 messages.");
+    row(
+        &shown,
+        &format!(
+            "Deferred until {}: rate limit (Builder)",
+            crate::agent_lines::clock(until)
+        ),
+    );
+    row(&shown, "Background: cargo test (job 3c4d5e6f, 45 s)");
+
+    for (reason, detail, text) in [
+        (
+            HoldReason::UnknownEffect,
+            Some("bash `cargo build`"),
+            "Held: reconcile bash `cargo build` to continue.",
+        ),
+        (
+            HoldReason::Blocked {
+                reason: "provider error".into(),
+            },
+            None,
+            "Held: chat blocked (provider error). Resume to retry.",
+        ),
+    ] {
+        mailbox(
+            &mut app,
+            MailboxSummary {
+                held: Some(MailHold {
+                    reason,
+                    messages: 1,
+                    detail: detail.map(Into::into),
+                }),
+                ..MailboxSummary::default()
+            },
+        );
+        row(&screen(&mut app), text);
+    }
+}
+
+#[test]
+fn sent_then_read_by_wording() {
+    let mut app = super::tests::attached();
+    let mut sent = line(MailKind::Update, "A chat", "Builder", "Use the new API.");
+    sent.origin = AgentMailOrigin::User;
+    mailbox(
+        &mut app,
+        MailboxSummary {
+            sent: vec![sent.clone()],
+            ..MailboxSummary::default()
+        },
+    );
+    let waiting = screen(&mut app);
+    row(&waiting, "Sent to Builder: Use the new API.");
+    sent.read = true;
+    mailbox(
+        &mut app,
+        MailboxSummary {
+            sent: vec![sent],
+            ..MailboxSummary::default()
+        },
+    );
+    let read = screen(&mut app);
+    row(&read, "Read by Builder: Use the new API.");
+    assert!(!read.iter().any(|row| row.contains("Sent to Builder")));
+    // A summary for another chat changes nothing here.
+    app.update(Update::MailboxSummary {
+        session_id: SessionId::new(),
+        summary: None,
+    });
+    row(&screen(&mut app), "Read by Builder: Use the new API.");
+}
+
+#[test]
+fn mail_a_cancelled_agent_never_read_is_not_delivered() {
+    let mut app = super::tests::attached();
+    let mut sent = line(MailKind::Update, "A chat", "Builder", "Use the new API.");
+    sent.origin = AgentMailOrigin::User;
+    sent.undelivered = Some(UndeliveredCause::Cancelled);
+    mailbox(
+        &mut app,
+        MailboxSummary {
+            sent: vec![sent],
+            ..MailboxSummary::default()
+        },
+    );
+    let shown = screen(&mut app);
+    row(
+        &shown,
+        "Not delivered to Builder (cancelled): Use the new API.",
+    );
+    assert!(!shown.iter().any(|row| row.contains("Sent to Builder")));
+    assert_eq!(
+        crate::agent_lines::state_label(&MailState::Undelivered {
+            cause: UndeliveredCause::Deleted
+        }),
+        "not delivered: recipient deleted"
+    );
+}
+
+#[test]
+fn resume_rows_show_mail_badges() {
+    let session = super::tests::attached().session.unwrap();
+    let mut app = App {
+        launch_cwd: session.cwd.clone().into(),
+        ..App::default()
+    };
+    let mut parent = PickerRow {
+        ephemeral: false,
+        shell: None,
+        session: Session {
+            name: "Parent chat".into(),
+            ..session
+        },
+        run: None,
+        goal: None,
+        first_prompt: None,
+        message_count: 4,
+        coordination: Default::default(),
+    };
+    parent.coordination.mail = Some(MailBadges {
+        held: 2,
+        open_questions: 1,
+        deferred: 0,
+        mail_turns: 0,
+    });
+    app.update(Update::Picker(vec![parent]));
+    let screen = screen(&mut app);
+    let chat = row(&screen, "Parent chat");
+    assert!(
+        screen[chat].contains("2 held messages · 1 open question · 4 "),
+        "{}",
+        screen.join("\n")
+    );
+}

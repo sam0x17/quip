@@ -8,7 +8,10 @@ mod tests;
 
 use crate::{
     service::{CommandRunner, ManagerCommand, SystemCommandRunner},
-    settings::{SettingsError, filesystem::Directory},
+    settings::{
+        SettingsError,
+        filesystem::{Directory, Lock},
+    },
 };
 use pins::Pins;
 use quip_models::download::{
@@ -163,6 +166,27 @@ fn receipt_name() -> String {
     format!("ready-{}.json", Pins::identity())
 }
 
+/// Identifies the pinned llama.cpp and CUDA build.
+pub fn environment_identity() -> String {
+    Pins::identity()
+}
+
+/// Identifies the pinned llama.cpp server and its GGML libraries.
+pub fn binary_identity() -> String {
+    component_identity(pins::Format::Oci)
+}
+
+/// Identifies the pinned CUDA user-space libraries.
+pub fn runtime_identity() -> String {
+    component_identity(pins::Format::Deb)
+}
+
+fn component_identity(kind: pins::Format) -> String {
+    // The catalog is compiled in and checked by tests, so a load failure means
+    // a broken build; the whole-catalog digest still names it.
+    Pins::load().map_or_else(|_| Pins::identity(), |pins| pins.component_identity(kind))
+}
+
 /// Locate a published generation without downloading anything. Check its files'
 /// identities and timestamps against the post-verification receipt.
 pub fn installed(root: &Path) -> Result<Option<LinuxEnvironment>, ProvisionError> {
@@ -174,6 +198,46 @@ pub fn installed(root: &Path) -> Result<Option<LinuxEnvironment>, ProvisionError
         return Ok(None);
     };
     verify_receipt(&root, &Pins::load()?, &data).map(Some)
+}
+
+/// Stand sparse files of the pinned sizes in for a provisioned generation
+/// under `root` and publish its receipt, as provisioning would after
+/// extraction. Nothing in it can run.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn sparse_installed_fixture(root: &Path) -> LinuxEnvironment {
+    use std::os::unix::fs::OpenOptionsExt;
+    let pins = Pins::load().unwrap();
+    let directory = Directory::create(root).unwrap();
+    let id = CommandId::new();
+    let generation = root.join(format!("generation-{id}"));
+    for path in [&generation, &generation.join("app")] {
+        DirBuilder::new().mode(0o700).create(path).unwrap();
+    }
+    for member in pins.members() {
+        fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(if member.name == "llama-server" {
+                0o700
+            } else {
+                0o600
+            })
+            .open(generation.join("app").join(&member.name))
+            .unwrap()
+            .set_len(member.bytes)
+            .unwrap();
+    }
+    let (environment, files) = inspect(root, id, &pins).unwrap();
+    let receipt = serde_json::to_vec(&Receipt {
+        version: 1,
+        generation: id,
+        files,
+    })
+    .unwrap();
+    directory
+        .write(&receipt_name(), &receipt, || Ok(()))
+        .unwrap();
+    environment
 }
 
 fn verify_receipt(
@@ -254,10 +318,7 @@ async fn install(
     validate_root(path)?;
     check_cancelled(cancel)?;
     let root = Directory::create(path)?;
-    let _lock = root.try_lock("provision.lock").map_err(|e| match e {
-        SettingsError::Io(e) if e.kind() == io::ErrorKind::WouldBlock => ProvisionError::Busy,
-        other => other.into(),
-    })?;
+    let _lock = operation_lock(&root)?;
     let pins = Pins::load()?;
     let previous = root.read(&receipt_name(), RECEIPT_LIMIT)?;
     if let Some(environment) = previous
@@ -342,6 +403,16 @@ async fn install(
     Ok(staged.environment.clone())
 }
 
+fn operation_lock(root: &Directory) -> Result<Lock, ProvisionError> {
+    root.try_lock("provision.lock")
+        .map_err(|error| match error {
+            SettingsError::Io(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                ProvisionError::Busy
+            }
+            other => other.into(),
+        })
+}
+
 struct StagedGeneration {
     environment: LinuxEnvironment,
     files: BTreeMap<String, Stamp>,
@@ -389,7 +460,7 @@ fn build_generation(
 }
 
 fn registry_unauthorized(error: &DownloadError) -> bool {
-    matches!(error, DownloadError::Artifact { path, source } if path.ends_with(".tar.gz")
+    matches!(error, DownloadError::Artifact { path, source, .. } if path.ends_with(".tar.gz")
         && matches!(source.as_ref(), DownloadError::HttpStatus(401)))
 }
 

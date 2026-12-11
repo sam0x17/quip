@@ -53,6 +53,210 @@ impl AgentPermissions {
             && (!requested.browser || self.browser)
             && (!requested.spawn || self.spawn)
     }
+
+    /// What these permissions leave out of full access, in words, such as
+    /// `read files, no shell commands`, or `full access`.
+    pub fn summary(self) -> String {
+        let mut parts = Vec::new();
+        match self.files {
+            AgentFileAccess::None => parts.push("no file access"),
+            AgentFileAccess::Read => parts.push("read files"),
+            AgentFileAccess::ReadWrite => {}
+        }
+        for (allowed, off) in [
+            (self.shell, "no shell commands"),
+            (self.browser, "no browser tools"),
+            (self.spawn, "no sub-agents"),
+        ] {
+            if !allowed {
+                parts.push(off);
+            }
+        }
+        if parts.is_empty() {
+            "full access".into()
+        } else {
+            parts.join(", ")
+        }
+    }
+
+    /// Files, the browser and sub-agents, without shell commands.
+    pub const NO_SHELL: Self = Self {
+        shell: false,
+        ..Self::FULL
+    };
+
+    /// The presets `/permissions` and `quip settings permissions` set, by
+    /// name. `read-only` is [`AgentPermissions::RESEARCH`].
+    pub const PRESETS: [(&'static str, Self); 3] = [
+        ("full", Self::FULL),
+        ("no-shell", Self::NO_SHELL),
+        ("read-only", Self::RESEARCH),
+    ];
+
+    /// The preset called `name`.
+    pub fn preset(name: &str) -> Option<Self> {
+        Self::PRESETS
+            .iter()
+            .find(|(preset, _)| *preset == name)
+            .map(|(_, permissions)| *permissions)
+    }
+
+    /// The name of the preset these permissions equal, if any.
+    pub fn preset_name(self) -> Option<&'static str> {
+        Self::PRESETS
+            .iter()
+            .find(|(_, permissions)| *permissions == self)
+            .map(|(name, _)| *name)
+    }
+
+    /// What the user should know after setting these permissions in place
+    /// of `previous` (`None` when those could not be read), as sentences:
+    /// that a narrowing stops no command already running, and that goals
+    /// cannot verify the files they change without shell commands. Empty
+    /// when there is nothing to add.
+    pub fn change_notes(self, previous: Option<Self>) -> String {
+        let narrowed = previous.map_or(self != Self::FULL, |previous| !self.allows(previous));
+        let mut notes = Vec::new();
+        if narrowed {
+            notes.push("Commands already running are not stopped.");
+        }
+        if self.files == AgentFileAccess::ReadWrite && !self.shell {
+            notes.push("Goals that change files need shell commands to verify them.");
+        }
+        notes.join(" ")
+    }
+}
+
+/// The permissions a spawn asks for. A field left out keeps the spawner's
+/// own, within the child's workspace, so a spawn that names only
+/// `{"shell": false}` restricts the shell and nothing else. A complete
+/// request reads and writes as [`AgentPermissions`] does.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentPermissionRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files: Option<AgentFileAccess>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shell: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spawn: Option<bool>,
+}
+
+impl AgentPermissionRequest {
+    /// The permissions asked for, with each field left out taken from
+    /// `limit`. A shell needs file writes, so a request for narrower file
+    /// access that leaves the shell out gets none.
+    pub fn within(self, limit: AgentPermissions) -> AgentPermissions {
+        let files = self.files.unwrap_or(limit.files);
+        AgentPermissions {
+            files,
+            shell: self
+                .shell
+                .unwrap_or(limit.shell && files == AgentFileAccess::ReadWrite),
+            browser: self.browser.unwrap_or(limit.browser),
+            spawn: self.spawn.unwrap_or(limit.spawn),
+        }
+    }
+
+    /// The cap a spawn stores for this request: the request
+    /// [`within`](Self::within) `limit`, except that a field that only
+    /// repeats what `settings` already take away keeps `limit`'s value. The
+    /// settings are never written into a cap, so a child whose request
+    /// copied them still widens with them; only a restriction below the
+    /// settings stays. A shell without file writes stays as asked, for the
+    /// checks to refuse.
+    pub fn cap(self, limit: AgentPermissions, settings: AgentPermissions) -> AgentPermissions {
+        let requested = self.within(limit);
+        if requested.shell && requested.files != AgentFileAccess::ReadWrite {
+            return requested;
+        }
+        let live = limit.intersect(settings);
+        let files = if requested.files == live.files {
+            limit.files
+        } else {
+            requested.files
+        };
+        let repeated = |requested: bool, live: bool, limit: bool| !requested && !live && limit;
+        AgentPermissions {
+            files,
+            shell: requested.shell
+                || (repeated(requested.shell, live.shell, limit.shell)
+                    && files == AgentFileAccess::ReadWrite),
+            browser: requested.browser || repeated(requested.browser, live.browser, limit.browser),
+            spawn: requested.spawn || repeated(requested.spawn, live.spawn, limit.spawn),
+        }
+    }
+
+    /// Whether `cap` may be what a spawn stored for this request: it has
+    /// each field the request names, or more where the request repeated
+    /// the settings.
+    pub fn admits(self, cap: AgentPermissions) -> bool {
+        cap.allows(self.within(cap))
+    }
+}
+
+impl From<AgentPermissions> for AgentPermissionRequest {
+    fn from(permissions: AgentPermissions) -> Self {
+        Self {
+            files: Some(permissions.files),
+            shell: Some(permissions.shell),
+            browser: Some(permissions.browser),
+            spawn: Some(permissions.spawn),
+        }
+    }
+}
+
+/// One thing the agent permissions allow or not, as a refusal names it.
+/// Serialized as its [`key`](Self::key).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentCapability {
+    FileRead,
+    FileWrite,
+    /// The shell flag alone. Running a command also needs `FileWrite`.
+    Shell,
+    Browser,
+    Spawn,
+    /// MCP and extension tools, which need every permission.
+    FullAccess,
+}
+
+impl AgentCapability {
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::FileRead => "file_read",
+            Self::FileWrite => "file_write",
+            Self::Shell => "shell",
+            Self::Browser => "browser",
+            Self::Spawn => "spawn",
+            Self::FullAccess => "full_access",
+        }
+    }
+
+    /// What the capability lets an agent use, in a sentence's words.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::FileRead => "reading files",
+            Self::FileWrite => "file writes",
+            Self::Shell => "shell commands",
+            Self::Browser => "browser tools",
+            Self::Spawn => "sub-agents",
+            Self::FullAccess => "MCP and extension tools",
+        }
+    }
+
+    pub fn allowed_by(self, permissions: AgentPermissions) -> bool {
+        match self {
+            Self::FileRead => permissions.files >= AgentFileAccess::Read,
+            Self::FileWrite => permissions.files == AgentFileAccess::ReadWrite,
+            Self::Shell => permissions.shell,
+            Self::Browser => permissions.browser,
+            Self::Spawn => permissions.spawn,
+            Self::FullAccess => permissions == AgentPermissions::FULL,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -121,6 +325,22 @@ pub struct AgentRecord {
     pub revision: Revision,
     pub created_at: TimestampMs,
     pub updated_at: TimestampMs,
+    /// The journal event sequence when the current assignment began: at spawn,
+    /// when a redirect reopened the finished child, and when the child read a
+    /// redirect. Only `result` mail sent after it reports on this assignment.
+    #[serde(default)]
+    pub assignment_event: EventSequence,
+    /// Why a paused agent is paused. A paused agent recorded before causes
+    /// existed reads as paused by the user.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pause_cause: Option<PauseCause>,
+}
+
+impl AgentRecord {
+    /// The cause of a paused agent's pause, or `None` when it is not paused.
+    pub fn paused_by(&self) -> Option<PauseCause> {
+        (self.state == AgentState::Paused).then(|| self.pause_cause.unwrap_or(PauseCause::User))
+    }
 }
 
 /// A bounded preview for interactive session lists.
@@ -146,11 +366,19 @@ pub struct SpawnAgent {
     pub workspace: AgentWorkspace,
 }
 
+/// Who wrote a message, on behalf of its `from` session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentMailOrigin {
+    /// The human, acting as the sender.
     User,
+    /// The sender's model.
     Agent,
+    /// Quip itself, reporting on the sender.
+    System,
+    /// An origin this build does not know.
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -158,12 +386,497 @@ pub struct AgentMailContext {
     pub id: MailId,
     pub correlation_id: MailId,
     pub origin: AgentMailOrigin,
+    /// What a `status` message reports.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event: Option<MailEvent>,
+    /// Set on mail sent from a one-turn answer run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sent_from: Option<SentFrom>,
+    /// Quiet mail never starts or continues a turn by itself; it is read at the
+    /// recipient's next model request for another reason.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub quiet: bool,
+    /// An answer Quip took from its sender's final message.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub captured: bool,
+}
+
+impl AgentMailContext {
+    /// The context of an ordinary message, which correlates with itself
+    /// unless it replies to earlier mail.
+    pub fn new(id: MailId, correlation_id: MailId, origin: AgentMailOrigin) -> Self {
+        Self {
+            id,
+            correlation_id,
+            origin,
+            event: None,
+            sent_from: None,
+            quiet: false,
+            captured: false,
+        }
+    }
+}
+
+/// The answer run a message was sent from, and how many answer runs led to it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SentFrom {
+    pub answer_run: RunId,
+    pub chain: u8,
+}
+
+/// The longest reason an agent's record keeps for its state, in bytes, such
+/// as the reason a parent gives for pausing its child.
+pub const AGENT_REASON_BYTES: usize = 4_096;
+
+/// The reason a requested pause records when its requester gave none.
+pub const REQUESTED_PAUSE_REASON: &str = "requested pause";
+
+/// Why an agent was paused, from the strongest to the weakest claim on it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PauseCause {
+    User,
+    Parent,
+    Ancestor,
+    System,
+    #[serde(other)]
+    Unknown,
+}
+
+impl PauseCause {
+    /// How strong a claim the cause has: a new pause never lowers it. A cause
+    /// this build does not know is treated as the user's.
+    pub fn rank(self) -> u8 {
+        match self {
+            Self::User | Self::Unknown => 3,
+            Self::Parent => 2,
+            Self::System => 1,
+            Self::Ancestor => 0,
+        }
+    }
+
+    /// The stronger of two causes.
+    pub fn max(self, other: Self) -> Self {
+        if other.rank() > self.rank() {
+            other
+        } else {
+            self
+        }
+    }
+
+    /// The run pause reason a boundary pause for this cause records.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::User | Self::Unknown => "user",
+            Self::Parent => "parent",
+            Self::Ancestor => "ancestor",
+            Self::System => "system",
+        }
+    }
+
+    /// The cause a run pause reason names, if it names one.
+    pub fn from_pause_reason(reason: &str) -> Option<Self> {
+        match reason {
+            "user" => Some(Self::User),
+            "parent" => Some(Self::Parent),
+            "ancestor" => Some(Self::Ancestor),
+            "system" => Some(Self::System),
+            _ => None,
+        }
+    }
+}
+
+/// What a `status` message reports about its sender.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum MailEvent {
+    /// The sender finished its assignment. `result_mail` names the result
+    /// message it sent, which the summary then does not repeat.
+    Completed {
+        summary: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        result_mail: Option<MailId>,
+    },
+    Failed {
+        reason: String,
+    },
+    Cancelled {
+        reason: String,
+    },
+    Paused {
+        cause: PauseCause,
+    },
+    Resumed {
+        by_user: bool,
+    },
+    /// Mail the recipient sent to the sender was never read, because the
+    /// sender was cancelled or its chat deleted.
+    Undelivered {
+        recipient: SessionId,
+        mail: Vec<MailId>,
+        reason: String,
+    },
+    /// Mail the sender's correspondent sent is held: the sender stopped in
+    /// a state that waits for the user.
+    Held {
+        mail: Vec<MailId>,
+        reason: HoldReason,
+    },
+    /// The user settled a tool call whose outcome was unknown.
+    Reconciled {
+        tool: ToolInvocationId,
+        name: String,
+        succeeded: bool,
+    },
+    /// The user, acting as the recipient, sent `mail` of `mail_kind` to
+    /// `peer`. The notice quotes it, so the recipient knows what was said
+    /// for it.
+    UserActed {
+        mail: MailId,
+        mail_kind: MailKind,
+        peer: SessionId,
+    },
+    /// The recipient's own wait timed out before it resolved.
+    WaitTimedOut {
+        wait: AgentWait,
+    },
+    /// `question` is unanswered while its asker and its recipient each wait
+    /// for the other. `path` runs from the asker to the recipient. Notices 1
+    /// and 2 go to the recipient; notice 3 tells the recipient's parent, or
+    /// the user when the recipient is a root chat.
+    Cycle {
+        question: MailId,
+        path: Vec<SessionId>,
+        notice: u8,
+    },
+    /// `question`, asked at `asked_at`, is still unanswered while its asker
+    /// waits. There are two reminders.
+    Reminder {
+        question: MailId,
+        asked_at: TimestampMs,
+        notice: u8,
+    },
+    /// A background command the recipient's `bash` call detached into
+    /// ended. `exit_code` is `None` when it could not be observed, as after
+    /// a restart. `tail` is the end of its output; `output`, when present,
+    /// is all of it.
+    JobExited {
+        job: JobId,
+        exit_code: Option<i32>,
+        timed_out: bool,
+        killed_by_user: bool,
+        tail: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output: Option<BlobRef>,
+    },
+    /// A background command the recipient's `bash` call detached into could
+    /// not be found after Quip restarted: its outcome is unknown.
+    JobLost {
+        job: JobId,
+    },
+    /// An event this build does not know.
+    #[serde(other)]
+    Unknown,
+}
+
+impl MailEvent {
+    /// Notices that never start or continue a turn by themselves.
+    pub fn quiet(&self) -> bool {
+        matches!(self, Self::Reconciled { .. } | Self::UserActed { .. })
+    }
+
+    /// Notes a session gets about itself that start its turn, where its other
+    /// notes to itself wait for a turn that starts for another reason.
+    pub fn wakes_its_subject(&self) -> bool {
+        matches!(
+            self,
+            Self::WaitTimedOut { .. } | Self::JobExited { .. } | Self::JobLost { .. }
+        )
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AgentMailEnvelope {
     pub item: MailItem,
     pub context: AgentMailContext,
+    /// What acceptance decided for the message, as its sender was told.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery: Option<MailDelivery>,
+}
+
+impl AgentMailEnvelope {
+    /// The identity and mailbox position a sender's tool result records.
+    pub fn receipt_details(&self) -> serde_json::Value {
+        serde_json::json!([self.context, self.item.sequence])
+    }
+
+    /// The text of a sender's tool result: what its delivery decided, then
+    /// the details.
+    pub fn receipt_text(&self) -> String {
+        let details = self.receipt_details().to_string();
+        match &self.delivery {
+            Some(delivery) => format!("{}\n{details}", delivery.text),
+            None => details,
+        }
+    }
+}
+
+/// What accepting a message decided, and the sentence its sender reads.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MailDelivery {
+    pub decision: DeliveryDecision,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DeliveryDecision {
+    /// The recipient has a live turn and reads it before its next model
+    /// request.
+    Boundary,
+    /// It starts a turn for the idle recipient.
+    Wake,
+    /// A rate limit holds that turn until `until`.
+    Deferred { until: TimestampMs },
+    /// It waits for a user action before any turn starts.
+    Held { reason: HoldReason },
+    /// It starts no turn by itself; the recipient reads it at its next turn.
+    Queued,
+    #[serde(other)]
+    Unknown,
+}
+
+/// Why accepted mail waits for the user.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum HoldReason {
+    /// The engine is stopped or the daemon is not admitting work.
+    EngineStopped,
+    /// The recipient chat is paused by the user.
+    UserPaused,
+    /// The recipient chat waits for the user to reconcile a tool call.
+    UnknownEffect,
+    /// The recipient chat's turn is blocked.
+    Blocked { reason: String },
+    /// The recipient chat's turn was interrupted and waits to be resumed.
+    Interrupted,
+    /// The recipient's latest mail-started turn ended before it read its
+    /// mail, so mail starts no turn for it until another turn starts.
+    RecipientBroken { reason: String },
+    /// The mail came from a chain of answer runs that reached its limit.
+    ChainLimit,
+    #[serde(other)]
+    Unknown,
+}
+
+/// Which tools a one-turn answer run may use.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AnswerTools {
+    /// Read-only file tools and the agent read and mail tools.
+    ReadAndMail,
+    /// Only the agent read and mail tools; the agent's worktree is gone.
+    MailOnly,
+}
+
+/// A one-turn run that lets a paused, finished or fenced agent read and
+/// answer its mail without continuing its task, or a chat whose shared
+/// directory is busy read and answer the mail that would start its turn.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnswerRun {
+    /// How many answer runs led to this one, counting it.
+    pub chain: u8,
+    pub tools: AnswerTools,
+    /// Model requests the run made; the executor bounds them.
+    #[serde(default)]
+    pub requests: u8,
+    /// The state the run returns to when the answer run resumed a stopped
+    /// run, or `None` when it began a new run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resumed: Option<RunReturn>,
+    /// The end of the branch when the answer run began. Every node the
+    /// answer run appends follows it, so its own final response is the one
+    /// after it; `None` when the branch was empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<NodeId>,
+    /// The run took the place of the work turn mail would have started,
+    /// because a shared agent that changes files kept the chat's directory
+    /// busy. When the run reads that mail and the user does not stop it, the
+    /// chat gets the work turn once the directory is free.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub busy: bool,
+}
+
+impl AnswerRun {
+    /// The most answer runs one chain of mail starts.
+    pub const CHAIN_LIMIT: u8 = 3;
+    /// The most model requests one answer run makes.
+    pub const REQUEST_LIMIT: u8 = 16;
+}
+
+/// Why the agent of a one-turn answer run is stopped, as the first sentence
+/// of the run's framing states it. The store writes the framing from it and
+/// the terminal reads it back to label the run, so the two cannot drift.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AnswerCause {
+    /// It finished its assignment, and failed when `failed`.
+    Finished { failed: bool },
+    /// It is paused: `why` says how, such as "paused by your parent".
+    Paused { why: String },
+    /// The chat's goal is blocked.
+    GoalBlocked,
+    /// The chat's directory is busy with other work: a shared agent that
+    /// changes files works there alone, so the chat may only read and send
+    /// mail until it is free.
+    Busy,
+}
+
+impl AnswerCause {
+    /// What follows the first sentence of an answer run's framing.
+    const WOKEN: &'static str = " Quip woke you for one turn to read and answer the mail below.";
+
+    /// The first sentence of the framing.
+    pub fn sentence(&self) -> String {
+        match self {
+            Self::Finished { failed } => format!(
+                "You finished your assignment ({}); your recorded result stays as it is.",
+                if *failed { "failed" } else { "complete" }
+            ),
+            Self::Paused { why } => format!("You are {why}."),
+            Self::GoalBlocked => {
+                "Your goal is blocked; it stays blocked until its blocker is resolved.".into()
+            }
+            Self::Busy => {
+                "Your working directory is busy with other work, and you can work there again once it is free.".into()
+            }
+        }
+    }
+
+    /// The framing that opens an answer run's mail: why the agent is
+    /// stopped, that it answers in one turn, and `tools`, the tools it may
+    /// use.
+    pub fn framing(&self, tools: &str) -> String {
+        self.framing_with(tools, None)
+    }
+
+    /// Like `framing`, with `note`, such as why the agent's parent paused
+    /// it, after the sentence that says it answers in one turn.
+    pub fn framing_with(&self, tools: &str, note: Option<&str>) -> String {
+        let note = note.map(|note| format!(" {note}")).unwrap_or_default();
+        format!(
+            "{}{}{note} Do not continue your task. You can use {tools}. End your turn when you have replied.",
+            self.sentence(),
+            Self::WOKEN
+        )
+    }
+
+    /// The cause `framing` states, when Quip wrote it.
+    pub fn parse(framing: &str) -> Option<Self> {
+        let (first, _) = framing.split_once(Self::WOKEN)?;
+        if let Some(rest) = first.strip_prefix("You finished your assignment (") {
+            return match rest.split_once(')')?.0 {
+                "complete" => Some(Self::Finished { failed: false }),
+                "failed" => Some(Self::Finished { failed: true }),
+                _ => None,
+            };
+        }
+        for cause in [Self::GoalBlocked, Self::Busy] {
+            if first == cause.sentence() {
+                return Some(cause);
+            }
+        }
+        let why = first.strip_prefix("You are ")?.strip_suffix('.')?;
+        Some(Self::Paused { why: why.into() })
+    }
+
+    /// The state the agent returns to once the run ends.
+    pub fn returns_to(&self) -> &'static str {
+        match self {
+            Self::Finished { failed: false } => "complete",
+            Self::Finished { failed: true } => "failed",
+            Self::Paused { .. } => "paused",
+            Self::GoalBlocked => "blocked",
+            Self::Busy => "waiting for the directory",
+        }
+    }
+}
+
+/// The stopped state an answer run restores when it ends.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunReturn {
+    pub state: RunState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pause_reason: Option<String>,
+    #[serde(default)]
+    pub pause_requested: bool,
+    /// The work run's final response before the answer run, which the
+    /// answer run's own final response must not replace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub final_response: Option<NodeId>,
+    /// The work run's automatic model-retry record. The answer run's own
+    /// requests retry with a fresh budget, and the work run gets its record
+    /// back when the answer run ends.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_retry: Option<ModelRetry>,
+}
+
+/// Why a coordinated turn started.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AgentTurnTrigger {
+    Initial,
+    ChildrenSettled,
+    /// Unread mail woke the session. `mail` is the first message that did.
+    Mailbox {
+        sequence: MailSequence,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mail: Option<MailId>,
+    },
+    WaitResolved {
+        wait: AgentWait,
+    },
+    /// An agent kept waiting for answers whose recipients can no longer reply.
+    AnswerWaitEnded {
+        questions: Vec<MailId>,
+    },
+    /// The session read this question and waits on its asker, which waits for
+    /// the answer, so neither would run again. It is woken once to answer.
+    AnswerOwed {
+        question: MailId,
+    },
+    /// The chat read its mail in a one-turn answer run while its shared
+    /// directory was busy; this is the turn that mail would have started,
+    /// now that the directory is free.
+    DirectoryFree,
+}
+
+/// A coordinated turn's kind: ordinary work, or a one-turn answer run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentTurnKind {
+    Work,
+    Answer,
+    #[serde(other)]
+    Unknown,
+}
+
+/// What started a run that Quip started for an agent or a woken chat, rather
+/// than for a user prompt. No user message is appended for such a run.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunOrigin {
+    pub trigger: AgentTurnTrigger,
+    pub kind: AgentTurnKind,
+    /// Whether unread mail started the turn.
+    pub mail_started: bool,
+    /// The sender of the first message that started it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender: Option<SessionId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<TimestampMs>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settled_at: Option<TimestampMs>,
 }
 
 /// Older mail positions have no coordinated-agent provenance.
@@ -171,6 +884,344 @@ pub struct AgentMailEnvelope {
 pub struct AgentInboxItem {
     pub item: MailItem,
     pub context: Option<AgentMailContext>,
+    /// When the message was accepted. Inbox reads fill it; mail nodes never
+    /// carry it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepted_at: Option<TimestampMs>,
+    /// Where the message stands now. Inbox reads fill it; mail nodes never
+    /// carry it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<MailState>,
+}
+
+impl AgentInboxItem {
+    /// An item as a mail node records it: the message and its provenance.
+    pub fn new(item: MailItem, context: Option<AgentMailContext>) -> Self {
+        Self {
+            item,
+            context,
+            accepted_at: None,
+            state: None,
+        }
+    }
+}
+
+/// Where a message in a mailbox stands, as an inbox read reports it. A
+/// message is unread until its recipient's model answers after reading it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum MailState {
+    /// Unread. The recipient reads it before its next model request, or in
+    /// the turn it starts.
+    Pending,
+    /// Unread. It starts no turn by itself; the recipient reads it at its
+    /// next turn.
+    Queued,
+    /// Unread. It waits for a user action before any turn starts.
+    Held { reason: HoldReason },
+    /// Unread. A rate limit holds the turn it starts until `until`.
+    Deferred { until: TimestampMs },
+    /// A turn has it in context and its model has not answered yet.
+    Staged,
+    /// The recipient's model answered after reading it.
+    Read,
+    /// A question that has an answer.
+    Answered { answer: MailId },
+    /// Never read: its recipient was cancelled or its chat deleted first.
+    Undelivered { cause: UndeliveredCause },
+    #[serde(other)]
+    Unknown,
+}
+
+impl MailState {
+    /// Whether the message still waits for its recipient's model to read
+    /// it. Mail that will never be read does not.
+    pub fn unread(&self) -> bool {
+        !matches!(
+            self,
+            Self::Read | Self::Answered { .. } | Self::Undelivered { .. } | Self::Unknown
+        )
+    }
+}
+
+/// Why accepted mail will never be read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UndeliveredCause {
+    /// Its recipient agent was cancelled.
+    Cancelled,
+    /// Its recipient's chat was deleted.
+    Deleted,
+    #[serde(other)]
+    Unknown,
+}
+
+/// What a chat's pending area shows about its agent mail. It is bounded to
+/// about 2 KiB, so the terminal can poll it on every tick.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MailboxSummary {
+    pub cursor: MailboxCursor,
+    /// Unanswered questions this chat was asked, oldest first, at most
+    /// [`MailboxSummary::LINES`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub questions: Vec<MailLine>,
+    /// How many questions this chat owes answers to.
+    #[serde(default)]
+    pub open_questions: u32,
+    /// Unread messages that are not questions, newest first, at most
+    /// [`MailboxSummary::LINES`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unread: Vec<MailLine>,
+    /// How many messages this chat has not read.
+    #[serde(default)]
+    pub unread_count: u32,
+    /// Why unread mail waits for the user, when it does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held: Option<MailHold>,
+    /// When a rate limit lets unread mail start a turn, when it holds one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deferred: Option<MailDeferral>,
+    /// Messages the user wrote on this chat's edges in the last few minutes
+    /// or still unread, newest first, with whether each was read. Mail
+    /// whose recipient was cancelled or deleted before reading it stays for
+    /// the same few minutes after that, as not delivered.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sent: Vec<MailLine>,
+    /// Tool processes running in the background for this chat.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub jobs: Vec<BackgroundJob>,
+}
+
+impl MailboxSummary {
+    /// The most lines of each kind a summary carries.
+    pub const LINES: usize = 2;
+    /// The most characters of a message a line previews.
+    pub const PREVIEW: usize = 96;
+}
+
+/// One message in a [`MailboxSummary`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MailLine {
+    pub id: MailId,
+    pub kind: MailKind,
+    pub origin: AgentMailOrigin,
+    pub from: SessionId,
+    pub from_name: String,
+    pub to: SessionId,
+    pub to_name: String,
+    /// The start of the body on one line.
+    pub preview: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepted_at: Option<TimestampMs>,
+    /// The recipient's model answered after reading it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read: bool,
+    /// Why an unread message will never be read: its recipient was
+    /// cancelled or its chat deleted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub undelivered: Option<UndeliveredCause>,
+    /// For a question: its asker waits for the answer.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub waiting: bool,
+}
+
+/// Unread mail that waits for the user, and what would release it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MailHold {
+    pub reason: HoldReason,
+    /// How many unread messages wait.
+    pub messages: u32,
+    /// For a tool call with an unknown outcome: its tool and the start of
+    /// its command.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// Unread mail whose turn a rate limit holds.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MailDeferral {
+    pub until: TimestampMs,
+    /// Who sent the mail that waits.
+    pub senders: Vec<String>,
+}
+
+/// What a `bash` call that detached into a background job tells its model.
+pub const JOB_DETACHED_NOTE: &str =
+    "Still running in the background. Its exit will be delivered to you automatically.";
+
+/// A tool process that keeps running in the background.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackgroundJob {
+    pub id: JobId,
+    /// The start of its command.
+    pub label: String,
+    pub started_at: TimestampMs,
+}
+
+/// A `bash` command that detached into a background job.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobRecord {
+    pub id: JobId,
+    pub session_id: SessionId,
+    pub run_id: RunId,
+    pub tool_id: ToolInvocationId,
+    pub command: String,
+    /// The identity recorded when the command started, which a restarted
+    /// daemon re-attaches by.
+    pub process: ProcessIdentity,
+    pub started_at: TimestampMs,
+    /// When the call's timeout stops it.
+    pub timeout_at: TimestampMs,
+    pub state: JobState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    /// All of its output, when the exit report's tail omits some.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<BlobRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<TimestampMs>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobState {
+    Running,
+    Exited,
+    /// The call's timeout stopped it.
+    TimedOut,
+    /// The user, a cancellation or a deletion stopped it.
+    Killed,
+    /// A restarted daemon could not find it: its outcome is unknown.
+    Lost,
+    #[serde(other)]
+    Unknown,
+}
+
+impl JobState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Exited => "exited",
+            Self::TimedOut => "timed_out",
+            Self::Killed => "killed",
+            Self::Lost => "lost",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// What `quip resume` shows beside a chat about its agent mail.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MailBadges {
+    /// Unread messages that wait for the user.
+    #[serde(default)]
+    pub held: u32,
+    /// Questions this chat owes answers to.
+    #[serde(default)]
+    pub open_questions: u32,
+    /// Unread messages whose turn a rate limit holds.
+    #[serde(default)]
+    pub deferred: u32,
+    /// Turns that agent mail started since the user last wrote here.
+    #[serde(default)]
+    pub mail_turns: u32,
+}
+
+impl MailBadges {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// What a mail node of format 2 or 3 shows beside its messages: who they
+/// are from, when they arrived and what the recipient owes and awaits. It is
+/// captured when the node is staged, so the node's text never changes.
+/// Nodes without it render as format 1. Format 3 names messages by the last
+/// eight characters of their IDs, which are random; format 2 named them by
+/// the first eight, which are the time an ID was made and are shared by IDs
+/// made within about a minute.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MailEnvelope {
+    pub format: u8,
+    pub staged_at: TimestampMs,
+    /// The sessions the messages and obligations name, as the recipient
+    /// sees them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parties: Vec<MailParty>,
+    /// When each message was accepted, where that is known.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub accepted: Vec<MailTime>,
+    /// Questions in this batch that were already answered when it was staged.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub answered: Vec<MailId>,
+    /// Questions the recipient owes answers to, oldest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub owed: Vec<MailObligation>,
+    /// Questions the recipient asked and still has no answer to.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub awaited: Vec<MailObligation>,
+    /// Which part of the recipient's run staged the batch. Nodes staged
+    /// before it was recorded have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub staging: Option<MailStaging>,
+}
+
+impl MailEnvelope {
+    pub const FORMAT: u8 = 3;
+}
+
+/// Which part of its recipient's run staged a mail node, so that a
+/// transcript can tell the turns apart without guessing from its nodes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MailStaging {
+    /// A work run, before one of its model requests: the mail opens a turn
+    /// when the run's earlier turn ended, and is read within it otherwise.
+    Turn,
+    /// A work run at its final boundary: the mail continues the turn whose
+    /// final response comes before it, rather than starting one.
+    FinalBoundary,
+    /// A one-turn answer run.
+    AnswerRun,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MailParty {
+    pub id: SessionId,
+    pub name: String,
+    pub relation: MailRelation,
+}
+
+/// How a mail recipient is related to a session its mail names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MailRelation {
+    /// The recipient itself.
+    Own,
+    Parent,
+    Child,
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MailTime {
+    pub mail: MailId,
+    pub at: TimestampMs,
+}
+
+/// A question between the recipient and `peer`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MailObligation {
+    pub question: MailId,
+    pub peer: SessionId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asked_at: Option<TimestampMs>,
+    /// The asker waits for the answer.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub waiting: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -190,6 +1241,18 @@ pub enum AgentCommand {
         result: Option<Box<AgentResult>>,
     },
     SendMail(Box<AgentMail>),
+    /// Reset the update-only exchange count on the edge between this child
+    /// and its parent.
+    Wake {
+        id: AgentId,
+    },
+    /// A parent resumes a child it paused, reopens a finished child, or
+    /// redirects a live one. `mail` carries the new objective as redirect
+    /// mail.
+    FollowUp {
+        id: AgentId,
+        mail: Option<Box<AgentMail>>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -230,6 +1293,8 @@ pub struct AgentSettings {
     pub max_depth: NonZeroU16,
     pub permissions: AgentPermissions,
     pub default_workspace: AgentWorkspaceChoice,
+    #[serde(skip_serializing_if = "AgentMailSettings::is_default")]
+    pub mail: AgentMailSettings,
 }
 
 impl Default for AgentSettings {
@@ -239,8 +1304,33 @@ impl Default for AgentSettings {
             max_depth: NonZeroU16::new(2).unwrap(),
             permissions: AgentPermissions::FULL,
             default_workspace: AgentWorkspaceChoice::Worktree,
+            mail: AgentMailSettings::default(),
         }
     }
+}
+
+/// How agent mail treats its recipients.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AgentMailSettings {
+    pub paused_root: PausedRootMail,
+}
+
+impl AgentMailSettings {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// What child mail does to a root chat the user paused.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PausedRootMail {
+    /// Hold it, visibly, until the user resumes the chat.
+    #[default]
+    Hold,
+    /// Wake the chat for one turn to answer, leaving it paused.
+    OneTurn,
 }
 
 impl AgentSettings {
@@ -265,13 +1355,18 @@ pub struct AgentSpawnArgs {
     pub objective: String,
     pub model: Option<String>,
     pub workspace: Option<AgentWorkspaceChoice>,
-    pub permissions: Option<AgentPermissions>,
+    /// Left out, the child gets the spawner's own permissions within its
+    /// workspace, and the settings limit it live like any agent.
+    pub permissions: Option<AgentPermissionRequest>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentSendArgs {
-    pub recipient: AgentId,
+    /// Required unless `reply_to` names the message this replies to, whose
+    /// other participant is then the recipient.
+    #[serde(default)]
+    pub recipient: Option<AgentId>,
     pub kind: MailKind,
     pub body: String,
     pub reply_to: Option<MailId>,
@@ -279,11 +1374,37 @@ pub struct AgentSendArgs {
     pub attachments: Vec<BlobRef>,
 }
 
+/// What an `agent_wait` call waits for. With `timeout_seconds`, the wait
+/// also ends that long after it was registered.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum AgentWait {
-    Child { agent_id: AgentId },
-    Answer { correlation_id: MailId },
+    Child {
+        agent_id: AgentId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_seconds: Option<u32>,
+    },
+    Answer {
+        correlation_id: MailId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_seconds: Option<u32>,
+    },
+}
+
+impl AgentWait {
+    /// The longest timeout a wait accepts: one day.
+    pub const MAX_TIMEOUT_SECONDS: u32 = 86_400;
+
+    pub fn timeout_seconds(&self) -> Option<u32> {
+        match self {
+            Self::Child {
+                timeout_seconds, ..
+            }
+            | Self::Answer {
+                timeout_seconds, ..
+            } => *timeout_seconds,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -312,9 +1433,13 @@ pub struct AgentWorkspaceChange {
 pub enum AgentUserCommand {
     Spawn(Box<AgentSpawnArgs>),
     Send(Box<AgentSendArgs>),
+    /// Pause at the agent's next boundary; `stop` aborts its turn now, as
+    /// Esc does.
     Pause {
         agent_id: AgentId,
         expected_revision: Revision,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        stop: bool,
     },
     Resume {
         agent_id: AgentId,
@@ -323,6 +1448,11 @@ pub enum AgentUserCommand {
     Cancel {
         agent_id: AgentId,
         expected_revision: Revision,
+    },
+    /// Let update and status mail on the edge with this child start turns
+    /// again after an exchange of update-only turns stopped them.
+    Wake {
+        agent_id: AgentId,
     },
     Workspace {
         agent_id: AgentId,

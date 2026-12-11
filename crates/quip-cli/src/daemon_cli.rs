@@ -2,14 +2,18 @@
 
 use clap::{Args, Subcommand};
 use quip_runtime::{
-    RuntimePaths, ServeOptions,
+    RebindChange, RebindOptions, RuntimePaths, ServeOptions, StateGuard,
     service::{ServiceManager, ServiceSpec, SystemCommandRunner, verify_managed_start},
     settings::{
         AuthReference, CredentialMode, ExecutionSettings, ExternalQwenSettings, Settings,
         SettingsError, SettingsSnapshot, SettingsStore,
     },
 };
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    io::{self, BufRead, IsTerminal, Write},
+    path::PathBuf,
+    sync::Arc,
+};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -35,12 +39,43 @@ pub enum DaemonAction {
     Status,
     /// Restore the prior owned registration, or remove the first installation; stop it first.
     Rollback,
+    /// Bind a moved state directory or another config home; no daemon may run.
+    ///
+    /// Records --state-dir and --config-dir as the state directory's binding, refusing
+    /// while the change would strand settings, a service or agent worktrees, and prints
+    /// a JSON report. --remove-stale-service and --rewrite-worktrees repair the service
+    /// and the worktrees instead of refusing.
+    Rebind(Rebind),
     /// Internal entry used by a verified per-user service registration.
     #[command(hide = true)]
     ServeManaged {
         #[arg(long)]
         service_id: String,
     },
+}
+
+#[derive(Args)]
+pub struct Rebind {
+    /// Required: rebind runs only while no daemon owns the state directory.
+    #[arg(long)]
+    pub offline: bool,
+    /// Rebind without asking for confirmation.
+    #[arg(long)]
+    pub yes: bool,
+    /// Bind a config directory without settings.toml although the previous one has it.
+    #[arg(long)]
+    pub allow_empty_config: bool,
+    /// Make a copied state directory a separate installation.
+    #[arg(long)]
+    pub independent_copy: bool,
+    /// Unload and remove the previous binding's user service, and set aside the service
+    /// directory it left in the new config; run `quip daemon install` afterwards.
+    #[arg(long)]
+    pub remove_stale_service: bool,
+    /// Move finished and deleted chats under a moved state directory, such as agents in
+    /// its worktrees, along with it; the report lists the `git worktree repair` commands.
+    #[arg(long)]
+    pub rewrite_worktrees: bool,
 }
 
 #[derive(Args, Default)]
@@ -85,6 +120,7 @@ pub async fn run(paths: RuntimePaths, action: DaemonAction) -> Result<()> {
         DaemonAction::Run(options) => {
             foreground(paths, options, CredentialMode::Foreground, None).await
         }
+        DaemonAction::Rebind(options) => rebind(paths, options).await,
         DaemonAction::ServeManaged { service_id } => {
             let executable = std::env::current_exe()?;
             if !verify_managed_start(&paths, &service_id, &executable)? {
@@ -116,14 +152,47 @@ pub async fn run(paths: RuntimePaths, action: DaemonAction) -> Result<()> {
                     CredentialMode::Service,
                 )?;
             }
+            // Settings this build reads may hold a table the build a
+            // rollback restores refuses.
+            let rollback_notice = matches!(action, DaemonAction::Rollback)
+                .then(|| load_settings(&paths).ok()?.1)
+                .flatten()
+                .and_then(|snapshot| rollback_notice(&snapshot.settings));
             let home = std::env::var_os("HOME")
                 .map(PathBuf::from)
                 .ok_or("HOME is unset; per-user service commands need the user's home directory")?;
             let spec = ServiceSpec::for_current_user(paths, std::env::current_exe()?, home)?;
             let manager = ServiceManager::new(spec, Arc::new(SystemCommandRunner))?;
-            service_action(&manager, action).await
+            service_action(&manager, action).await?;
+            if let Some(notice) = rollback_notice {
+                eprintln!("quip: {notice}");
+            }
+            Ok(())
         }
     }
+}
+
+/// What a rollback should say about saved settings that a build from before
+/// them refuses: a `[capacity]` table, which is written only when a value
+/// differs from its default, with the commands that remove it.
+fn rollback_notice(settings: &Settings) -> Option<String> {
+    let capacity = settings.capacity;
+    let mut commands = Vec::new();
+    if !capacity.auto_probe.is_prompt() {
+        commands.push("`quip settings set capacity.auto_probe prompt`");
+    }
+    if capacity.allow_partial_offload {
+        commands.push("`quip settings set capacity.allow_partial_offload false`");
+    }
+    if commands.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "settings.toml has a [capacity] table, which builds from before the table refuse to \
+         read. If the restored registration runs such a build, its daemon will not start until \
+         the table is gone; running {} removes it.",
+        commands.join(" and ")
+    ))
 }
 
 pub(crate) async fn service_action(manager: &ServiceManager, action: DaemonAction) -> Result<()> {
@@ -134,12 +203,106 @@ pub(crate) async fn service_action(manager: &ServiceManager, action: DaemonActio
         DaemonAction::Restart { force } => manager.restart(force).await?,
         DaemonAction::Status => manager.status().await?,
         DaemonAction::Rollback => manager.rollback().await?,
-        DaemonAction::Run(_) | DaemonAction::ServeManaged { .. } => {
+        DaemonAction::Run(_) | DaemonAction::ServeManaged { .. } | DaemonAction::Rebind(_) => {
             return Err("foreground entries are not service-control operations".into());
         }
     };
     println!("{}", serde_json::to_string_pretty(&status)?);
     Ok(())
+}
+
+async fn rebind(paths: RuntimePaths, options: Rebind) -> Result<()> {
+    if !options.offline {
+        return Err(
+            "Rebind runs only while no daemon owns this state directory; stop it and pass \
+                    --offline."
+                .into(),
+        );
+    }
+    let home = std::env::var_os("HOME").map(PathBuf::from).ok_or(
+        "HOME is unset; rebind needs the user's home directory to check for the previous \
+         binding's service",
+    )?;
+    let rebind = RebindOptions {
+        home,
+        allow_empty_config: options.allow_empty_config,
+        independent_copy: options.independent_copy,
+        remove_stale_service: options.remove_stale_service,
+        rewrite_worktrees: options.rewrite_worktrees,
+    };
+    let yes = options.yes;
+    let report = tokio::task::spawn_blocking(move || {
+        StateGuard::rebind(&paths, &rebind, |change| confirm_rebind(change, yes))
+    })
+    .await??;
+    println!("{}", serde_json::to_string_pretty(&report)?);
+    Ok(())
+}
+
+/// Ask on the terminal unless `--yes` was given. Without a terminal there is
+/// no one to ask, so `--yes` is required.
+fn confirm_rebind(change: &RebindChange, yes: bool) -> io::Result<bool> {
+    if yes {
+        return Ok(true);
+    }
+    if !io::stdin().is_terminal() || !io::stderr().is_terminal() {
+        return Err(io::Error::other(
+            "rebind asks for confirmation; pass --yes to rebind without a terminal",
+        ));
+    }
+    let mut prompt = io::stderr().lock();
+    let repairs = planned_repairs(change);
+    if !repairs.is_empty() {
+        writeln!(prompt, "Rebinding will also:")?;
+        for repair in repairs {
+            writeln!(prompt, "- {repair}")?;
+        }
+    }
+    write!(
+        prompt,
+        "Rebind {} to {}? [y/N] ",
+        change.state.display(),
+        change.config.display()
+    )?;
+    prompt.flush()?;
+    let mut answer = String::new();
+    io::stdin().lock().read_line(&mut answer)?;
+    Ok(matches!(
+        answer.trim().to_ascii_lowercase().as_str(),
+        "y" | "yes"
+    ))
+}
+
+/// What a confirmed rebind removes or moves besides the binding.
+fn planned_repairs(change: &RebindChange) -> Vec<String> {
+    let mut repairs = Vec::new();
+    if let Some(file) = &change.removed_service {
+        repairs.push(format!(
+            "unload and remove the user service registration {}",
+            file.display()
+        ));
+    }
+    if let Some(target) = &change.service_set_aside {
+        repairs.push(format!(
+            "set {} aside as {}",
+            change.config.join("service").display(),
+            target.display()
+        ));
+    }
+    match change.rewritten_sessions {
+        0 => {}
+        count => repairs.push(format!(
+            "move {} under {} to {}",
+            if count == 1 {
+                "1 chat".to_owned()
+            } else {
+                format!("{count} chats")
+            },
+            change.previous.state.display(),
+            change.state.display()
+        )),
+    }
+    repairs
 }
 
 fn load_settings(paths: &RuntimePaths) -> Result<(SettingsStore, Option<SettingsSnapshot>)> {
@@ -236,6 +399,11 @@ async fn foreground(
     // acquires its state directory or starts accepting any work.
     let executable = std::env::current_exe()?;
     let options = prepare_execution(&paths, &effective, executable.clone(), mode)?;
+    if let Some(plan) = &options.managed_llama {
+        for notice in plan.host_notices() {
+            eprintln!("quip: {notice}");
+        }
+    }
     let baseline =
         quip_runtime::SettingsBaseline::new(store.clone(), snapshot.clone(), effective.clone());
     let state = paths.state.clone();
@@ -319,6 +487,28 @@ mod tests {
         assert_eq!(external.output_tokens, 8_192);
     }
 
+    /// A rollback names the `[capacity]` keys a build from before the table
+    /// refuses, and the commands that remove the table; at the defaults
+    /// the table is not written and nothing is said.
+    #[test]
+    fn a_rollback_names_the_capacity_table_older_builds_refuse() {
+        let mut settings = Settings::default();
+        assert_eq!(rollback_notice(&settings), None);
+        settings.capacity.auto_probe = quip_types::AutoProbe::Idle;
+        assert_eq!(
+            rollback_notice(&settings).unwrap(),
+            "settings.toml has a [capacity] table, which builds from before the table refuse \
+             to read. If the restored registration runs such a build, its daemon will not \
+             start until the table is gone; running `quip settings set capacity.auto_probe \
+             prompt` removes it."
+        );
+        settings.capacity.allow_partial_offload = true;
+        assert!(rollback_notice(&settings).unwrap().ends_with(
+            "running `quip settings set capacity.auto_probe prompt` and `quip settings set \
+             capacity.allow_partial_offload false` removes it."
+        ));
+    }
+
     #[test]
     fn only_explicit_fields_override_saved_settings() {
         let Arguments {
@@ -383,6 +573,53 @@ mod tests {
             merge(&Settings::default(), options).unwrap().execution,
             ExecutionSettings::ExternalQwen(_)
         ));
+    }
+
+    #[test]
+    fn the_confirmation_names_what_a_rebind_removes_and_moves() {
+        let Arguments {
+            command: DaemonAction::Rebind(options),
+        } = Arguments::try_parse_from([
+            "daemon",
+            "rebind",
+            "--offline",
+            "--remove-stale-service",
+            "--rewrite-worktrees",
+        ])
+        .unwrap()
+        else {
+            panic!("expected rebind");
+        };
+        assert!(options.offline && options.remove_stale_service && options.rewrite_worktrees);
+        assert!(!options.yes && !options.allow_empty_config && !options.independent_copy);
+
+        let mut change = RebindChange {
+            previous: quip_runtime::binding::BoundPaths {
+                state: "/old/state".into(),
+                config: "/config".into(),
+            },
+            state: "/new/state".into(),
+            config: "/config".into(),
+            state_changed: true,
+            rewritten_sessions: 0,
+            removed_service: None,
+            service_set_aside: None,
+            warnings: Vec::new(),
+            next_steps: Vec::new(),
+        };
+        assert!(planned_repairs(&change).is_empty());
+        change.removed_service = Some("/home/LaunchAgents/io.quip.daemon.x.plist".into());
+        change.service_set_aside = Some("/config/service.rebound-7".into());
+        change.rewritten_sessions = 2;
+        assert_eq!(
+            planned_repairs(&change),
+            [
+                "unload and remove the user service registration \
+                 /home/LaunchAgents/io.quip.daemon.x.plist",
+                "set /config/service aside as /config/service.rebound-7",
+                "move 2 chats under /old/state to /new/state",
+            ]
+        );
     }
 
     #[test]

@@ -41,7 +41,7 @@ use crate::settings::{
 };
 use quip_agent::secrets::Credentials;
 use quip_agent::{
-    compaction::CompactionPolicy,
+    compaction::{CompactionPolicy, ContextOverrides},
     context::{ContextEstimator, ExternalChatState, ExternalEstimator, SystemState},
     executor::{InferenceRoute, Routing},
 };
@@ -91,7 +91,9 @@ pub(crate) const CLAUDE_PREFIX: &str = "claude/";
 
 /// Room for the next prompt and the first reply when fitting a conversation
 /// to a Claude model (interchange S12).
-#[cfg_attr(not(test), expect(dead_code, reason = "used by target_capacity"))]
+// `allow`, not `expect`: Rust 1.100 reports this constant of a dead
+// function as dead, and Rust 1.89 does not.
+#[cfg_attr(not(test), allow(dead_code, reason = "used by target_capacity"))]
 const FIRST_TURN_TOKENS: u64 = 16_000;
 
 /// Where a chat resolves: its snapshot and working directory.
@@ -193,7 +195,8 @@ impl ClaudeModel {
     /// Code compacts 33,000 tokens below the window. A window under
     /// [`MINIMUM_CLAUDE_CONTEXT`], which only an unknown model's
     /// `CLAUDE_CODE_MAX_CONTEXT_TOKENS` can give, would leave almost nothing
-    /// below that, so it uses Quip's own trigger.
+    /// below that, so it uses Quip's own trigger. A route applies the turn's
+    /// `[context]` settings with [`CompactionPolicy::with_overrides`].
     pub(crate) fn policy(&self, ceiling: u64) -> Option<CompactionPolicy> {
         if ceiling < MINIMUM_CLAUDE_CONTEXT {
             return CompactionPolicy::for_capacity(ceiling, self.traits.max_output).ok();
@@ -202,6 +205,7 @@ impl ClaudeModel {
             ceiling,
             self.traits.max_output,
             ceiling.saturating_sub(AUTOCOMPACT_BUFFER),
+            ContextOverrides::default(),
         )
         .ok()
     }
@@ -913,6 +917,7 @@ impl ExternalProviders {
         resolution: &ClaudeResolution,
         model: &ClaudeModel,
         preferences: &ChatModelPreferences,
+        overrides: ContextOverrides,
     ) -> Routing {
         let ClaudeState::Ready(ready) = &resolution.state else {
             return Routing::Blocked(
@@ -922,7 +927,12 @@ impl ExternalProviders {
             );
         };
         let ceiling = model.ceiling(preferences);
-        let Some(policy) = model.policy(ceiling) else {
+        // The `[context]` settings of the turn apply here too: they can make
+        // compaction earlier than the CLI's own threshold, never later.
+        let Some(policy) = model
+            .policy(ceiling)
+            .map(|policy| policy.with_overrides(overrides))
+        else {
             return Routing::Blocked(format!(
                 "the {ceiling}-token context ceiling cannot hold a Claude request"
             ));
@@ -950,8 +960,14 @@ impl ExternalProviders {
                     gate: None,
                     reasoning: None,
                     context_tokens: None,
+                    context_limit: None,
+                    model: Some(model.row.id.clone()),
                     policy: Some(policy),
-                    larger_policies: model.larger_policies(ceiling),
+                    larger_policies: model
+                        .larger_policies(ceiling)
+                        .into_iter()
+                        .map(|policy| policy.with_overrides(overrides))
+                        .collect(),
                     revoked: Cancellation::new(),
                     assignment: Box::new(()),
                     notices,
@@ -988,8 +1004,14 @@ impl ExternalProviders {
             gate: None,
             reasoning: None,
             context_tokens: None,
+            context_limit: None,
+            model: Some(model.row.id.clone()),
             policy: Some(policy),
-            larger_policies: model.larger_policies(ceiling),
+            larger_policies: model
+                .larger_policies(ceiling)
+                .into_iter()
+                .map(|policy| policy.with_overrides(overrides))
+                .collect(),
             revoked: Cancellation::new(),
             assignment: Box::new(()),
             notices: Vec::new(),

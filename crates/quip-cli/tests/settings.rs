@@ -70,8 +70,17 @@ fn init_show_and_long_prompt_update_preserve_private_state_and_cas() {
         ("system_prompt", "next_turn"),
         ("execution", "next_daemon_start"),
         ("agents", "next_use"),
+        ("agents.permissions", "immediate"),
+        ("lightpanda", "immediate"),
+        ("default_project_trust", "immediate"),
+        ("pirate_face_fallback", "next_use"),
         ("appearance", "client"),
-        ("ui", "unused"),
+        ("theme_paths", "client"),
+        ("context", "next_turn"),
+        ("thinking", "next_turn"),
+        ("ui", "client"),
+        ("images", "next_use"),
+        ("images.auto_resize", "unused"),
     ] {
         assert!(
             classes.contains(&serde_json::json!({"path": path, "class": class})),
@@ -249,6 +258,88 @@ fn stdin_documents_carry_preference_tables_up_to_eight_mebibytes() {
     assert_eq!(store.load().unwrap().toml, stored.toml);
 }
 
+#[test]
+fn a_stdin_document_saves_an_automatic_theme_for_the_terminal() {
+    let root = tempfile::tempdir().unwrap();
+    success(&cli(root.path(), &["init"], None));
+    let store = SettingsStore::open(root.path().join("config")).unwrap();
+    let initial = store.load().unwrap();
+    let document = format!(
+        "{}\n[appearance]\ntheme = \"light/dark\" # follow the terminal\n",
+        initial.toml
+    );
+    let saved = receipt(&cli(root.path(), &["update", "--stdin"], Some(&document)));
+    assert_eq!(saved["activation"], "client");
+    assert_eq!(
+        saved["changes"],
+        serde_json::json!([{"path": "appearance.theme", "class": "client"}])
+    );
+    assert!(
+        store
+            .load()
+            .unwrap()
+            .toml
+            .contains("theme = \"light/dark\" # follow the terminal")
+    );
+    let shown = cli(root.path(), &["show", "--json"], None);
+    success(&shown);
+    let shown: serde_json::Value = serde_json::from_slice(&shown.stdout).unwrap();
+    // Thinking is hidden by default.
+    assert_eq!(
+        shown["settings"]["appearance"],
+        serde_json::json!({
+            "hide_thinking": true,
+            "expand_tool_output": false,
+            "theme": "light/dark",
+        })
+    );
+
+    // A theme no file defines still saves; one over the bound does not.
+    receipt(&cli(
+        root.path(),
+        &["set", "appearance.theme", "a/b/c"],
+        None,
+    ));
+    assert_eq!(
+        store.load().unwrap().settings.appearance.theme.as_deref(),
+        Some("a/b/c")
+    );
+    let before = store.load().unwrap().toml;
+    let long = "x".repeat(quip_types::Appearance::MAX_THEME_BYTES + 1);
+    let output = cli(root.path(), &["set", "appearance.theme", &long], None);
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("at most 4096 bytes without NUL"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(store.load().unwrap().toml, before);
+}
+
+#[test]
+fn an_empty_theme_paths_list_written_by_hand_stays_and_reports_no_change() {
+    // Such a file still stops a build from before the key, so the rollback
+    // notes cannot rely on defaults never being written.
+    let root = tempfile::tempdir().unwrap();
+    success(&cli(root.path(), &["init"], None));
+    let store = SettingsStore::open(root.path().join("config")).unwrap();
+    let initial = store.load().unwrap();
+    let document = initial
+        .toml
+        .replace("revision = 0\n", "revision = 0\ntheme_paths = []\n");
+    assert_ne!(document, initial.toml);
+    let saved = receipt(&cli(root.path(), &["update", "--stdin"], Some(&document)));
+    assert_eq!(saved["activation"], "none");
+    assert_eq!(saved["changes"], serde_json::json!([]));
+    let stored = store.load().unwrap();
+    assert!(stored.settings.theme_paths.is_empty());
+    assert!(
+        stored.toml.contains("\ntheme_paths = []\n"),
+        "{}",
+        stored.toml
+    );
+}
+
 fn receipt(output: &Output) -> serde_json::Value {
     success(output);
     serde_json::from_slice(&output.stdout).unwrap()
@@ -269,31 +360,115 @@ fn set_changes_one_leaf_with_a_per_class_receipt_and_keeps_comments() {
     ));
 
     let set = receipt(&cli(root.path(), &["set", "ui.tui_mode", "regular"], None));
-    assert_eq!(set["activation"], "unused");
+    assert_eq!(set["activation"], "client");
     assert_eq!(
         set["changes"],
-        serde_json::json!([{"path": "ui.tui_mode", "class": "unused"}])
+        serde_json::json!([{"path": "ui.tui_mode", "class": "client"}])
     );
     let dotted = receipt(&cli(
         root.path(),
         &["set", "thinking.models.\"qwen3.5\"", "low"],
         None,
     ));
-    assert_eq!(dotted["changes"][0]["path"], "thinking.models.\"qwen3.5\"");
+    assert_eq!(
+        dotted["changes"],
+        serde_json::json!([{"path": "thinking.models.\"qwen3.5\"", "class": "next_turn"}])
+    );
     let prompt = receipt(&cli(root.path(), &["set", "system_prompt", "true"], None));
     assert_eq!(prompt["activation"], "next_turn");
+    let context = receipt(&cli(
+        root.path(),
+        &["set", "context.auto_compaction", "false"],
+        None,
+    ));
+    assert_eq!(
+        context["changes"],
+        serde_json::json!([{"path": "context.auto_compaction", "class": "next_turn"}])
+    );
     let switch = receipt(&cli(
         root.path(),
         &["set", "lightpanda_idle_timeout_seconds", "90"],
         None,
     ));
     assert_eq!(switch["activation"], "next_daemon_start");
+    let browser = receipt(&cli(root.path(), &["set", "lightpanda", "false"], None));
+    assert_eq!(browser["activation"], "immediate");
+    assert_eq!(
+        browser["changes"],
+        serde_json::json!([{"path": "lightpanda", "class": "immediate"}])
+    );
+    // The command the Pirate Face notice gives turns the fallback off for
+    // the next model download, and setting it on again removes the key.
+    let fallback = receipt(&cli(
+        root.path(),
+        &["set", "pirate_face_fallback", "false"],
+        None,
+    ));
+    assert_eq!(fallback["activation"], "next_use");
+    assert_eq!(
+        fallback["changes"],
+        serde_json::json!([{"path": "pirate_face_fallback", "class": "next_use"}])
+    );
+    let off = store.load().unwrap();
+    assert!(!off.settings.pirate_face_fallback);
+    assert!(off.toml.contains("pirate_face_fallback = false\n"));
+    success(&cli(
+        root.path(),
+        &["set", "pirate_face_fallback", "true"],
+        None,
+    ));
+    let on = store.load().unwrap();
+    assert!(on.settings.pirate_face_fallback);
+    assert!(!on.toml.contains("pirate_face_fallback"));
+    success(&cli(
+        root.path(),
+        &["set", "pirate_face_fallback", "false"],
+        None,
+    ));
+
     let saved = store.load().unwrap();
     assert!(saved.toml.starts_with("# keep this note\n"));
+    assert!(!saved.settings.pirate_face_fallback);
     assert_eq!(saved.settings.ui.tui_mode, quip_types::TuiMode::Regular);
     assert_eq!(saved.settings.thinking.models["qwen3.5"], "low");
     assert_eq!(saved.settings.system_prompt, "true");
+    assert!(!saved.settings.context.auto_compaction);
     assert_eq!(saved.settings.lightpanda_idle_timeout_seconds, 90);
+    assert!(!saved.settings.lightpanda);
+
+    // The daemon starts a browser only from an executable, so turning the
+    // switch on without one says what it needs, as /settings does. Other
+    // receipts have no notes.
+    assert!(browser.get("notes").is_none(), "{browser}");
+    let on = receipt(&cli(root.path(), &["set", "lightpanda", "true"], None));
+    assert_eq!(on["activation"], "immediate");
+    let notes = on["notes"].as_array().unwrap();
+    assert_eq!(notes.len(), 1, "{on}");
+    let note = notes[0].as_str().unwrap().to_owned();
+    assert!(
+        note.contains("no lightpanda_executable") && note.contains("quip setup"),
+        "{note}"
+    );
+    success(&cli(root.path(), &["set", "lightpanda", "false"], None));
+    let executable = receipt(&cli(
+        root.path(),
+        &[
+            "set",
+            "lightpanda_executable",
+            "/opt/lightpanda/bin/lightpanda",
+        ],
+        None,
+    ));
+    assert!(executable.get("notes").is_none(), "{executable}");
+    let on = receipt(&cli(root.path(), &["set", "lightpanda", "true"], None));
+    assert!(on.get("notes").is_none(), "{on}");
+    let removed = receipt(&cli(
+        root.path(),
+        &["set", "lightpanda_executable", "--unset"],
+        None,
+    ));
+    assert_eq!(removed["activation"], "next_daemon_start");
+    assert_eq!(removed["notes"], serde_json::json!([note]), "{removed}");
 
     let unset = receipt(&cli(root.path(), &["set", "ui.tui_mode", "--unset"], None));
     assert_eq!(unset["changes"][0]["path"], "ui.tui_mode");
@@ -341,6 +516,11 @@ impl Drop for Daemon {
 
 impl Daemon {
     fn start(root: &Path) -> Self {
+        Self::start_with(root, &[])
+    }
+
+    /// A foreground daemon given `overrides` on its command line.
+    fn start_with(root: &Path, overrides: &[&str]) -> Self {
         let socket = root.join("state").join("daemon.sock");
         let mut daemon = Self(
             Command::new(env!("CARGO_BIN_EXE_quip"))
@@ -351,6 +531,7 @@ impl Daemon {
                 .arg("--config-dir")
                 .arg(root.join("config"))
                 .args(["daemon", "run"])
+                .args(overrides)
                 .current_dir(root)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
@@ -415,7 +596,18 @@ fn apply_reports_hot_saves_as_applied_and_startup_settings_as_pending() {
         shown["live"]["settings"]["structural"]["revision"]
     );
 
-    // A setting read only at startup waits for a restart.
+    // The agent permissions and the Lightpanda switch apply at the daemon's
+    // next check, so it stays current.
+    success(&cli(root.path(), &["permissions", "no-shell"], None));
+    let browser = receipt(&cli(root.path(), &["set", "lightpanda", "false"], None));
+    assert_eq!(browser["activation"], "immediate");
+    let (code, report) = applied(root.path());
+    assert_eq!(code, Some(0), "{report}");
+    assert_eq!(report["applied"]["state"], "applied_live");
+    assert_eq!(report["live"]["hot"], browser["desired_stamp"]);
+    assert!(report["live"].get("restart_pending").is_none(), "{report}");
+
+    // A setting read only at startup waits for a restart, and it alone.
     receipt(&cli(
         root.path(),
         &["set", "lightpanda_idle_timeout_seconds", "5"],
@@ -437,6 +629,72 @@ fn apply_reports_hot_saves_as_applied_and_startup_settings_as_pending() {
     ] {
         assert!(!text.contains("quip-private-prompt-sentinel"));
     }
+}
+
+/// A daemon run with an override of `[execution]` reads the agent
+/// permissions from the file as any other does, so it reports a permission
+/// change in effect; only its overrides keep the saved settings from being
+/// applied, as they did before the change.
+#[test]
+fn apply_reports_a_permission_change_in_effect_on_a_daemon_run_with_overrides() {
+    let root = tempfile::tempdir_in("/tmp").unwrap();
+    success(&cli(root.path(), &["init"], None));
+    let _daemon = Daemon::start_with(
+        root.path(),
+        &["--endpoint", "http://127.0.0.1:1/v1/chat/completions"],
+    );
+    let in_effect = serde_json::json!({"state": "overrides", "changes_applied": true});
+    let (code, report) = applied(root.path());
+    assert_eq!(code, Some(3), "{report}");
+    assert_eq!(report["applied"], in_effect);
+
+    success(&cli(root.path(), &["permissions", "no-shell"], None));
+    let output = cli(root.path(), &["apply"], None);
+    assert_eq!(output.status.code(), Some(3));
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["applied"], in_effect, "{report}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("every change saved since it started is in effect"),
+        "{stderr}"
+    );
+    let doctor = Command::new(env!("CARGO_BIN_EXE_quip"))
+        .env_remove("SHELL")
+        .arg("--state-dir")
+        .arg(root.path().join("state"))
+        .arg("--config-dir")
+        .arg(root.path().join("config"))
+        .args(["doctor", "--json"])
+        .output()
+        .unwrap();
+    let doctor: serde_json::Value = serde_json::from_slice(&doctor.stdout).unwrap();
+    let check = doctor["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|check| check["name"] == "applied_settings")
+        .unwrap();
+    assert_eq!(check["status"], "notice", "{check}");
+    assert!(
+        check["detail"]
+            .as_str()
+            .unwrap()
+            .contains("with startup overrides and applied saved revision"),
+        "{check}"
+    );
+
+    // A setting read only at startup is not.
+    receipt(&cli(
+        root.path(),
+        &["set", "lightpanda_idle_timeout_seconds", "5"],
+        None,
+    ));
+    let (code, report) = applied(root.path());
+    assert_eq!(code, Some(3), "{report}");
+    assert_eq!(
+        report["applied"],
+        serde_json::json!({"state": "overrides", "changes_applied": false})
+    );
 }
 
 #[test]

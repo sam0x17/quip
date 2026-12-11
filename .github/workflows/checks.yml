@@ -22,7 +22,7 @@ jobs:
   foundation:
     name: ${{ matrix.platform.name }} / Rust ${{ matrix.toolchain }}
     runs-on: ${{ matrix.platform.runner }}
-    timeout-minutes: 25
+    timeout-minutes: 40
     env:
       RUSTUP_TOOLCHAIN: ${{ matrix.toolchain }}
     strategy:
@@ -60,6 +60,10 @@ jobs:
       - name: Workspace check
         run: cargo check --workspace --all-targets --all-features --locked
       - name: Workspace tests
+        env:
+          # quip-perf's live test runs the workspace's quip, which this step
+          # builds; fail rather than skip if it is ever missing.
+          QUIP_PERF_REQUIRE_QUIP: "1"
         run: cargo test --workspace --all-targets --all-features --locked
       - name: Documentation tests
         run: cargo test --workspace --doc --all-features --locked
@@ -185,13 +189,175 @@ jobs:
           check_tree("quip-runtime", "client", server, {"quip-external-config": "credentials"})
           native = {"ignore", "globset", "regex", "libproc", "sysctl", "yaml-rust2"}
           check_tree("quip-tools", "sdk", server | native | {"quip-runtime", "rmcp"})
+
+          # The mirror's loopback fixtures are for quip-cli's tests only; the
+          # command itself reaches only pirateface.co and the public swarm.
+          output = subprocess.check_output([
+              "cargo", "tree", "-p", "quip-cli", "--edges", "normal", "--prefix", "none",
+              "--format", "{p} features=[{f}]", "--locked", "--color", "never",
+          ], text=True)
+          rows = [row for row in output.splitlines() if row.split()[0] == "quip-models"]
+          assert rows, "quip-cli: missing dependency quip-models"
+          for row in rows:
+              features = row.removesuffix(" (*)").rpartition(" features=[")[2]
+              enabled = features.removesuffix("]").split(",")
+              assert "mirror" in enabled, f"quip-cli: quip-models without mirror: {row}"
+              assert "test-fixtures" not in enabled, f"quip-cli: quip-models enables test-fixtures: {row}"
+          print("quip-cli: mirror fixtures stay out of the command")
+
+          # The daemon is the same binary, so feature unification builds
+          # `mirror` into it too. It cannot show the privacy notice yet, so
+          # its code must not reach the fallback; model-install MIA2's jobs
+          # pass `Fallback::Off` until its protocol can carry the notice.
+          import re
+          from pathlib import Path
+          reach = re.compile(r"\bmirror::|::mirror\b|\bfetch_model\b|\bFallback::On\b")
+          daemon = sorted(Path("crates/quip-cli/src").glob("daemon_cli.rs"))
+          daemon += sorted(Path("crates/quip-cli/src").glob("daemon_cli/**/*.rs"))
+          for crate in ("quip-runtime", "quip-agent", "quip-store"):
+              daemon += sorted(Path("crates", crate, "src").rglob("*.rs"))
+          assert len(daemon) > 3, "daemon sources are missing"
+          for path in daemon:
+              for number, line in enumerate(path.read_text().splitlines(), 1):
+                  assert not reach.search(line), f"{path}:{number}: daemon code reaches the Pirate Face fallback: {line.strip()}"
+          print(f"daemon: {len(daemon)} source files never reach the Pirate Face fallback")
           PY
+      - name: Fault injection stays out of ordinary builds
+        run: |
+          # Without --all-features this builds quip-types alone, without the
+          # feature, and runs its feature-off tests.
+          cargo test -p quip-types --locked
+          python3 - <<'PY'
+          import subprocess
+
+          # Normal and build edges are what cargo build and cargo install
+          # resolve; development dependencies, which enable the feature for
+          # tests, are left out.
+          for scope in (["-p", "quip-cli"], ["--workspace"]):
+              output = subprocess.check_output([
+                  "cargo", "tree", *scope, "--edges", "normal,build", "--invert", "quip-types",
+                  "--prefix", "none", "--format", "{p} features=[{f}]", "--locked", "--color", "never",
+              ], text=True)
+              rows = output.splitlines()
+              if not rows or rows[0].split()[0] != "quip-types":
+                  raise SystemExit(f"{scope}: dependency tree is missing quip-types")
+              for row in rows:
+                  if row.split()[0] == "quip-types" and "fault-injection" in row:
+                      raise SystemExit(f"{scope}: an ordinary build enables fault injection: {row}")
+              print(f"{' '.join(scope)}: quip-types is built without fault-injection")
+          PY
+      - name: Every Rust source file belongs to a target
+        run: |
+          # A file that no target or `mod` declaration loads is never compiled,
+          # so its tests stop running without an error. A merge that keeps a
+          # module's tests.rs but drops its `mod tests;` does this.
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          import re
+          import subprocess
+
+          metadata = json.loads(subprocess.check_output([
+              "cargo", "metadata", "--locked", "--no-deps", "--format-version", "1",
+          ], text=True))
+          members = set(metadata["workspace_members"])
+          path_attribute = re.compile(r'#\[\s*path\s*=\s*"([^"]+)"\s*\]')
+          declaration = re.compile(r'(?:pub(?:\([^)]*\))?\s+)?mod\s+(?:r#)?(\w+)\s*;')
+          inline_declaration = re.compile(r'(?:pub(?:\([^)]*\))?\s+)?mod\s+(?:r#)?(\w+)\s*\{')
+
+          def split_attributes(line):
+              """The #[...] attributes a line starts with, and the rest of it."""
+              attributes, rest = [], line.strip()
+              while rest.startswith("#["):
+                  depth = 0
+                  for end, character in enumerate(rest[1:], start=1):
+                      depth += {"[": 1, "]": -1}.get(character, 0)
+                      if depth == 0:
+                          break
+                  else:
+                      # The attribute continues on the next line.
+                      return attributes + [rest], ""
+                  attributes.append(rest[: end + 1])
+                  rest = rest[end + 1 :].strip()
+              return attributes, rest
+
+          def submodules(source, root):
+              """The files that the `mod name;` declarations of `source` load.
+
+              Quip declares out-of-line modules only at the start of a line.
+              One inside an inline module, such as `mod probe;` in a `mod tests`
+              block, loads its file from a directory named after that module;
+              the block is followed by its rustfmt indentation, from its
+              `mod name {` line to the `}` line indented as far. A file loaded
+              any other way, or a block whose end this misreads, is reported,
+              never missed.
+              """
+              # A crate root or mod.rs holds its modules beside it; another file
+              # in a directory named after it.
+              directory = source.parent if root or source.name == "mod.rs" else source.with_suffix("")
+              path = None
+              # The open inline modules: their indentation and name.
+              inline = []
+              for line in source.read_text().splitlines():
+                  indent = len(line) - len(line.lstrip())
+                  if inline and line.strip() == "}" and indent == inline[-1][0]:
+                      inline.pop()
+                      path = None
+                      continue
+                  attributes, rest = split_attributes(line)
+                  for attribute in attributes:
+                      if match := path_attribute.fullmatch(attribute):
+                          path = match[1]
+                  here = directory.joinpath(*(name for _, name in inline))
+                  if match := declaration.fullmatch(rest):
+                      if path is not None:
+                          # #[path] is relative to the declaring file's
+                          # directory, or inside an inline module to its
+                          # directory.
+                          yield (here if inline else source.parent) / path
+                      else:
+                          yield here / f"{match[1]}.rs"
+                          yield here / match[1] / "mod.rs"
+                      path = None
+                  elif match := inline_declaration.fullmatch(rest):
+                      inline.append((indent, path if path is not None else match[1]))
+                      path = None
+                  elif rest and not rest.startswith("//"):
+                      path = None
+
+          orphans = []
+          for package in metadata["packages"]:
+              if package["id"] not in members:
+                  continue
+              directory = Path(package["manifest_path"]).parent
+              pending = [(Path(t["src_path"]).resolve(), True) for t in package["targets"]]
+              reached = set()
+              while pending:
+                  source, root = pending.pop()
+                  if source in reached or not source.is_file():
+                      continue
+                  reached.add(source)
+                  pending.extend((child.resolve(), False) for child in submodules(source, root))
+              for folder in ("src", "tests", "benches", "examples"):
+                  for source in sorted((directory / folder).rglob("*.rs")):
+                      if source.resolve() not in reached:
+                          orphans.append(source.relative_to(metadata["workspace_root"]))
+          for orphan in orphans:
+              print(f"{orphan}: no target or mod declaration loads this file")
+          if orphans:
+              raise SystemExit(f"{len(orphans)} Rust source files are never compiled")
+          print("every Rust source file belongs to a target")
+          PY
+      - name: Check the reference name
+        run: python3 scripts/check-reference-name.py
       - name: Check package manifests and contents
         if: matrix.platform.runner == 'ubuntu-24.04' && matrix.toolchain == '1.100.0'
         run: |
           python3 - <<'PY'
           import json
           from pathlib import Path, PurePosixPath
+          import posixpath
+          import re
           import subprocess
 
           metadata = json.loads(subprocess.check_output([
@@ -203,33 +369,157 @@ jobs:
           root = Path(metadata["workspace_root"])
           assert (root / "Cargo.lock").is_file(), "workspace lockfile is missing"
           generated = {".cargo_vcs_info.json", "Cargo.lock", "Cargo.toml", "Cargo.toml.orig"}
+          include = re.compile(r'include_(?:str|bytes)!\(\s*"([^"]*)"\s*\)')
+          # Quip puts #[path] only on out-of-line modules, which resolve from
+          # the declaring file's directory.
+          module_path = re.compile(r'#\[\s*path\s*=\s*"([^"]*)"\s*\]')
+          # Workspace-only test harnesses. Product crates may use them only as
+          # path-only development dependencies, which Cargo strips when packaging.
+          harnesses = {"quip-test-support", "quip-bench"}
 
+          # Every crate is published to crates.io except the example extension,
+          # the prompt-injection evaluation harness and the test harnesses.
+          unpublished = {"quip-hello-extension", "quip-inject-eval"} | harnesses
+          assert unpublished <= set(local), "an unpublished package is missing"
+          # quip-cli's crates.io page is the repository README.
+          readmes = {"quip-cli": "../../README.md"}
           for package in packages:
               name = package["name"]
+              published = name not in unpublished
               for key, expected in {
-                  "publish": [], "edition": "2024", "rust_version": "1.89",
-                  "authors": ["sam0x17"], "license": "MIT", "readme": "README.md",
+                  "publish": None if published else [], "edition": "2024",
+                  "rust_version": "1.89", "authors": ["sam0x17"], "license": "MIT",
+                  "readme": readmes.get(name, "README.md"),
                   "repository": "https://github.com/sam0x17/quip",
               }.items():
                   assert package[key] == expected, f"{name}: unexpected {key}: {package[key]!r}"
               assert package["description"], f"{name}: missing description"
+              if published:
+                  assert package["documentation"], f"{name}: missing documentation"
+                  assert 1 <= len(package["keywords"]) <= 5, f"{name}: keywords"
+                  assert 1 <= len(package["categories"]) <= 5, f"{name}: categories"
               directory = Path(package["manifest_path"]).parent
               assert (directory / "LICENSE").read_bytes() == (root / "LICENSE").read_bytes(), name
               for dependency in package["dependencies"]:
+                  if dependency["name"] in harnesses and name in harnesses:
+                      # Harnesses are never packaged, so one may use another
+                      # by path alone, of any kind.
+                      paired = "^" + local[dependency["name"]]["version"]
+                      assert dependency.get("path") and dependency["req"] in {"*", paired}, (
+                          f"{name}: {dependency['name']} must be a path dependency "
+                          "with no version or its own",
+                          dependency,
+                      )
+                      continue
+                  if dependency["name"] in harnesses:
+                      assert dependency.get("path") and dependency["kind"] == "dev", (
+                          f"{name}: {dependency['name']} may only be a development dependency",
+                          dependency,
+                      )
+                      assert dependency["req"] == "*", (
+                          f"{name}: {dependency['name']} must be a path-only dependency",
+                          dependency,
+                      )
+                      continue
                   if dependency.get("path"):
                       target = local[dependency["name"]]
                       assert dependency["req"] == "^" + target["version"], (name, dependency)
+                      # crates.io needs every dependency, including dev ones, to exist.
+                      assert not published or dependency["name"] not in unpublished, (name, dependency)
               files = set(subprocess.check_output([
                   "cargo", "package", "-p", name, "--list", "--locked", "--allow-dirty",
               ], text=True).splitlines())
+              # Tests that need the workspace are left out of the package and
+              # Cargo drops their targets, so only the shipped code is required.
               required = {"Cargo.toml", "README.md", "LICENSE"}
               required.update(Path(t["src_path"]).relative_to(directory).as_posix()
-                              for t in package["targets"])
+                              for t in package["targets"]
+                              if not {"test", "bench", "example"} & set(t["kind"]))
               assert required <= files, f"{name}: missing package files: {sorted(required - files)}"
               for filename in files:
                   path = PurePosixPath(filename)
                   assert not path.is_absolute() and ".." not in path.parts, (name, filename)
-                  allowed = filename in generated | {"README.md", "LICENSE"}
+                  # Target sources outside src/ and tests/, such as a build
+                  # script, are allowed because `required` names them.
+                  allowed = filename in generated | required
                   assert allowed or path.parts[0] in {"src", "tests"}, (name, filename)
+                  if path.suffix != ".rs":
+                      continue
+                  source = (directory / filename).read_text()
+                  # A packaged file may embed only files in the same package.
+                  for literal in include.findall(source):
+                      embedded = posixpath.normpath(path.parent / literal)
+                      assert embedded in files, f"{name}: {filename} embeds unpackaged {literal}"
+                  # And it may load modules only from the same package.
+                  for literal in module_path.findall(source):
+                      loaded = posixpath.normpath(path.parent / literal)
+                      assert loaded in files, f"{name}: {filename} loads unpackaged module {literal}"
+                  # Cargo strips a harness from the packaged manifest, so a
+                  # test that uses one must be left out of the package.
+                  if published:
+                      for harness in harnesses:
+                          crate = harness.replace("-", "_")
+                          assert crate not in source, f"{name}: {filename} uses {harness}"
               print(f"{name}: metadata and {len(files)} package paths checked")
+
+          # Dependency snippets in the documentation name the workspace version.
+          version = local["quip-cli"]["version"]
+          snippet = re.compile(r'^(quip-[a-z-]+) = (?:"([^"]*)"|\{.*\bversion = "([^"]*)")', re.M)
+          for pattern in ("*.md", "docs/**/*.md", "crates/*/*.md", "examples/*/*.md"):
+              for document in sorted(root.glob(pattern)):
+                  for match in snippet.finditer(document.read_text()):
+                      found = match[2] or match[3]
+                      assert found == version, f"{document}: {match[1]} {found}, expected {version}"
+          print(f"documentation dependency snippets name {version}")
           PY
+
+  perf-smoke:
+    name: ${{ matrix.platform.name }} / performance smoke
+    runs-on: ${{ matrix.platform.runner }}
+    timeout-minutes: 20
+    env:
+      RUSTUP_TOOLCHAIN: "1.100.0"
+    strategy:
+      fail-fast: false
+      matrix:
+        platform:
+          - name: macOS ARM64
+            runner: macos-15
+            architecture: arm64
+          - name: Linux x86_64
+            runner: ubuntu-24.04
+            architecture: x86_64
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Verify runner architecture
+        env:
+          EXPECTED_ARCHITECTURE: ${{ matrix.platform.architecture }}
+        run: test "$(uname -m)" = "$EXPECTED_ARCHITECTURE"
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: "1.100.0"
+      # The measured quip is built from quip-cli alone, so it carries none of
+      # the harness's features; the harness has its own target directory.
+      - name: Build quip
+        run: cargo build -p quip-cli --locked
+      - name: Build quip-perf
+        run: cargo build -p quip-bench --locked --target-dir target/perf
+      # Gates the deterministic checks only: predicates reached, terminals
+      # restored, clean exits and completed turns. Timings are recorded.
+      - name: Smoke scenarios
+        run: >-
+          target/perf/debug/quip-perf smoke --check --quip-bin target/debug/quip
+          --out "$RUNNER_TEMP/quip-perf"
+      - name: Upload the smoke report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: perf-smoke-${{ matrix.platform.runner }}
+          path: ${{ runner.temp }}/quip-perf
+          if-no-files-found: ignore
+          retention-days: 14

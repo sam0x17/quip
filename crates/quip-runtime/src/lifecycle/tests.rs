@@ -25,7 +25,7 @@ fn fixture() -> (tempfile::TempDir, Lifecycle, JournalHandle) {
             job(&mut store);
         }
     });
-    (directory, lifecycle, JournalHandle(sender, None))
+    (directory, lifecycle, JournalHandle::new(sender))
 }
 
 fn fail_after_rename(identity: &DaemonIdentity, operation: &ShutdownOperation) -> Result<()> {
@@ -230,4 +230,14 @@ async fn ordinary_managed_stop_gates_backend_admission_until_aborted_or_committe
         unreachable!()
     };
     assert!(owned.status().await.unwrap().is_none());
+}
+
+#[test]
+fn a_refusal_names_a_turn_waiting_for_the_gpu() {
+    let wait = "GPU has 1,100 MiB free; the 184,320-token context needs 23,968 MiB.";
+    assert_eq!(active_work(Some(wait)), format!("{GPU_WAIT_REFUSAL}{wait}"));
+    assert_eq!(
+        active_work(None),
+        "active or queued work prevents ordinary stop; use force to pause it"
+    );
 }

@@ -1,4 +1,5 @@
 use super::*;
+use quip_models::ModelEvent;
 
 impl Executor {
     pub(super) async fn generate(
@@ -9,12 +10,13 @@ impl Executor {
         revoked: Option<&Cancellation>,
         progress: &mut Progress,
     ) -> Generation {
+        let mut span = perf::span(perf::Kind::Generate);
         progress.generation();
         let result = tokio::select! {
             biased;
             _ = cancellation.cancelled() => return interrupted_cancel(PartialResponse::default()),
             _ = wait_for_engine_revoke(revoked) => return interrupted_cancel(PartialResponse::default()),
-            result = provider.stream(request) => result,
+            result = span.send(|| provider.stream(request)) => result,
         };
         let mut stream = match result {
             Ok(stream) => stream,
@@ -25,16 +27,20 @@ impl Executor {
                 };
             }
         };
+        span.opened();
         loop {
             let event = tokio::select! {
                 biased;
                 _ = cancellation.cancelled() => return interrupted_cancel(stream.partial().clone()),
                 _ = wait_for_engine_revoke(revoked) => return interrupted_cancel(stream.partial().clone()),
-                _ = progress.wait_for_flush() => { progress.flush(); continue; }
-                event = stream.next_event() => event,
+                _ = progress.wait_for_flush() => { span.preview(|| progress.flush()); continue; }
+                event = span.poll(|| stream.next_event()) => event,
             };
             match event {
-                Ok(Some(event)) => progress.event(&event),
+                Ok(Some(event)) => {
+                    span.event(event_bytes(&event));
+                    span.preview(|| progress.event(&event));
+                }
                 Ok(None) => break,
                 Err(error) => {
                     return Generation::Interrupted {
@@ -45,27 +51,73 @@ impl Executor {
             }
         }
         let partial = stream.partial().clone();
-        progress.flush();
+        span.preview(|| progress.flush());
         match stream.into_result() {
-            Ok(response) => Generation::Complete(response),
+            Ok(response) => {
+                span.finish();
+                Generation::Complete(response)
+            }
             Err(error) => Generation::Interrupted { partial, error },
         }
     }
 
+    /// Summarize older context into a checkpoint. `fixed` is the fixed
+    /// prompt of the request that needs the room; where the engine counts
+    /// tokens, the plan uses its count instead of the estimate in `costs`.
     pub(super) async fn compact(
         &self,
-        (lease, provider, estimator): (RunLease, &ModelProvider, &dyn ContextEstimator),
+        (lease, provider, estimator, fixed): (
+            RunLease,
+            &ModelProvider,
+            &dyn ContextEstimator,
+            &FixedPrompt,
+        ),
         loaded: &LoadedContext,
         policy: CompactionPolicy,
         costs: &ContextCosts,
         reason: CompactionReason,
         (cancellation, revoked): (&Cancellation, Option<&Cancellation>),
     ) -> Result<Compacted, ExecutorError> {
+        let span = perf::span(perf::Kind::Compaction);
+        let mut costs = costs.clone();
+        if !costs.system_counted {
+            match self
+                .count_fixed(provider, fixed, (cancellation, revoked))
+                .await
+            {
+                FixedCount::Counted(tokens) => costs.count_system(tokens),
+                FixedCount::Unavailable => {}
+                FixedCount::Cancelled => {
+                    return Err(ExecutorError::Invariant("compaction cancelled".into()));
+                }
+                FixedCount::Revoked => return Err(ExecutorError::EngineDisabled),
+            }
+        }
+        // The notes follow the summary in every later request, so the plan
+        // makes room for them as it does for the system prompt.
+        let notes = self
+            .journal
+            .controller_notes(loaded.branch.session_id)
+            .await?
+            .unwrap_or_default();
+        costs.fixed.other = costs
+            .fixed
+            .other
+            .saturating_add(compaction::notes_tokens(&notes));
+        // As `/compact` does, fit the policy again to the costs with the
+        // count and the notes: a configured reserve that now crowds them out
+        // gives way to the automatic one.
+        let policy = policy.with_fixed_costs(costs.fixed);
+        // Say why when no summary can fit beside the system prompt and the
+        // notes.
+        policy
+            .check_fixed_fit(&costs)
+            .map_err(|error| ExecutorError::Context(error.to_string()))?;
         let plan = compaction::plan_compaction(
             &loaded.projection,
             loaded.branch.context_revision,
             policy,
-            costs.clone(),
+            costs,
             estimator,
             reason,
         )
@@ -76,11 +128,15 @@ impl Executor {
             error => ExecutorError::Invariant(error.to_string()),
         })?;
         let Some(plan) = plan else {
+            span.finish();
             return Ok(Compacted::Skipped);
         };
-        let plan = plan.with_blob_store(&self.blobs);
+        // The summarizer's input is marked like an agent request, so data
+        // cannot forge its turns or pass as the user's request.
+        let marks = self.current_security().marks();
+        let plan = plan.with_blob_store(&self.blobs).with_data_marking(marks);
         let summary_cancellation = compaction::Cancellation::default();
-        let mut summarizer = InTurnSummarizer::new(provider);
+        let mut summarizer = InTurnSummarizer::new(provider).marking(marks);
         let prepared = {
             let preparation =
                 compaction::prepare_checkpoint(plan, &mut summarizer, &summary_cancellation);
@@ -110,6 +166,7 @@ impl Executor {
                 return Err(failure);
             }
         };
+        let prepared = prepared.with_controller_notes(notes);
         if cancellation.is_cancelled() {
             return Err(ExecutorError::Invariant("compaction cancelled".into()));
         }
@@ -118,7 +175,44 @@ impl Executor {
         }
         self.append(lease, &loaded.branch, prepared.into_payload())
             .await?;
+        span.finish();
         Ok(Compacted::Committed)
+    }
+
+    /// Whether the compaction a request limit starts would bring the request
+    /// within its limits. It summarizes everything before the newest message
+    /// or tool group, so a limit that group exceeds on its own remains.
+    pub(super) fn compaction_clears_limit(
+        &self,
+        loaded: &LoadedContext,
+        policy: CompactionPolicy,
+        costs: &ContextCosts,
+        (estimator, options): (&dyn ContextEstimator, &RequestOptions),
+    ) -> bool {
+        let projection = &loaded.projection;
+        let Ok(Some(plan)) = compaction::plan_compaction(
+            projection,
+            loaded.branch.context_revision,
+            policy,
+            costs.clone(),
+            estimator,
+            CompactionReason::RequestLimit,
+        ) else {
+            return false;
+        };
+        let kept = plan
+            .first_kept
+            .and_then(|kept| projection.message_source_ids().position(|id| id == kept))
+            .unwrap_or(projection.messages.len());
+        bridge::prepare_request_from(projection, kept, &self.blobs, options).is_ok()
+    }
+
+    /// Whether the next model request blocks images.
+    pub(super) fn images_blocked(&self) -> bool {
+        match &self.image_policy {
+            Some(blocked) => blocked(),
+            None => self.request_options.block_images,
+        }
     }
 
     pub(super) async fn compaction_failure(
@@ -156,11 +250,12 @@ impl ImageSizes {
 }
 
 /// Prompt costs outside the serialized conversation text. The system prompt
-/// and tool schemas are fixed, sized by the route's estimator. Each image in a user message, tool result, or
-/// delivered queued input is charged to its message as its Qwen4 vision
-/// expansion for the provider's preprocessing, using the size in the stored
-/// header, so compaction frees it with the message. An unreadable header is
-/// charged that backend's largest image, never the blob's byte length.
+/// and tool schemas are fixed, sized by the route's estimator. Each image in
+/// a user message, tool result, or delivered queued input is charged to its
+/// message as its Qwen4 vision expansion for the provider's preprocessing,
+/// using the size in the stored header, so compaction frees it with the
+/// message. An unreadable header is charged that backend's largest image,
+/// never the blob's byte length.
 pub fn context_costs(
     projection: &NativeProjection,
     blobs: &BlobStore,
@@ -187,8 +282,32 @@ pub fn context_costs(
     ContextCosts {
         fixed: estimator.fixed_costs(&projection.system),
         message_images,
+        system_counted: false,
     }
 }
+
+/// [`context_costs`] for a request that blocks images. Each message is
+/// charged the [`bridge::BLOCKED_IMAGE_TEXT`] placeholders the request sends
+/// in place of its images, instead of their vision tokens, and no image is
+/// read.
+pub fn blocked_image_costs(
+    projection: &NativeProjection,
+    estimator: &dyn ContextEstimator,
+) -> ContextCosts {
+    let placeholder = compaction::estimate_text(bridge::BLOCKED_IMAGE_TEXT).tokens;
+    ContextCosts {
+        fixed: estimator.fixed_costs(&projection.system),
+        message_images: projection
+            .messages
+            .iter()
+            .map(|message| {
+                placeholder.saturating_mul(bridge::blocked_image_placeholders(message) as u64)
+            })
+            .collect(),
+        system_counted: false,
+    }
+}
+
 /// The result of an in-turn compaction.
 pub(super) enum Compacted {
     /// A checkpoint was appended; reload the context.
@@ -197,6 +316,20 @@ pub(super) enum Compacted {
     Skipped,
     /// A summary request failed transiently. Nothing was appended.
     Transient(ModelFailure),
+}
+
+/// The text, reasoning or argument bytes of a model event. A block boundary,
+/// a thinking block's opaque seal and a provider's notice carry none.
+fn event_bytes(event: &ModelEvent) -> usize {
+    match event {
+        ModelEvent::Text(text) | ModelEvent::Thinking(text) => text.len(),
+        ModelEvent::ToolCallFragment { arguments, .. } => arguments.len(),
+        ModelEvent::Usage(_)
+        | ModelEvent::Finish(_)
+        | ModelEvent::Boundary(_)
+        | ModelEvent::Seal(_)
+        | ModelEvent::Notice(_) => 0,
+    }
 }
 
 pub(super) fn is_capacity(error: &ModelError) -> bool {

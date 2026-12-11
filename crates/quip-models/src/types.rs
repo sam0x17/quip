@@ -38,6 +38,10 @@ pub struct ModelError {
     /// The server's requested minimum delay from a delta-seconds `Retry-After`,
     /// at most ten minutes.
     pub retry_after_ms: Option<u64>,
+    /// The numbers a backend's memory guard sent with a
+    /// [`ErrorKind::MemoryAdmission`] refusal, when it sent any. Boxed, as
+    /// only a local engine's refusal carries them, to keep every error small.
+    pub memory: Option<Box<MemoryRejection>>,
     /// When a [`ErrorKind::QuotaExhausted`] plan limit ends, in Unix
     /// milliseconds, if the provider said.
     pub resets_at: Option<TimestampMs>,
@@ -54,6 +58,7 @@ impl ModelError {
             status: None,
             transient: None,
             retry_after_ms: None,
+            memory: None,
             resets_at: None,
             provider_code: None,
         }
@@ -84,6 +89,20 @@ impl ModelError {
     }
 }
 
+/// The byte counts oMLX's prefill memory guard reports beside its message
+/// when it refuses a prompt (`prefill_memory_exceeded`) or stops one during
+/// prefill (`prefill_memory_aborted`). Clients read these instead of the
+/// rounded figures in the message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MemoryRejection {
+    /// The guard stopped a prompt it had admitted, during prefill.
+    pub aborted: bool,
+    /// The peak memory the guard predicted for the request.
+    pub estimated_bytes: Option<u64>,
+    /// The guard's limit at the time.
+    pub limit_bytes: Option<u64>,
+}
+
 impl fmt::Display for ModelError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{:?}: {}", self.kind, self.message)
@@ -112,6 +131,11 @@ pub struct ProviderProfile {
     pub require_done: bool,
     /// Vision preprocessing used to charge image prompt tokens before dispatch.
     pub image_tokens: ImageTokenProfile,
+    /// Chat-template control-token spellings this backend turns into real
+    /// tokens when they appear in text. Quip's injection defenses neutralise
+    /// them in every request string. `None` for APIs that separate roles
+    /// structurally.
+    pub control_tokens: Option<&'static [&'static str]>,
 }
 
 impl ProviderProfile {
@@ -126,6 +150,7 @@ impl ProviderProfile {
             stream_usage: true,
             require_done: true,
             image_tokens: ImageTokenProfile::Qwen4Omlx,
+            control_tokens: Some(crate::control_tokens::QWEN_CONTROL_TOKENS),
         }
     }
 
@@ -153,6 +178,7 @@ impl ProviderProfile {
             stream_usage: false,
             require_done: true,
             image_tokens: ImageTokenProfile::Qwen4Conservative,
+            control_tokens: None,
         }
     }
 }

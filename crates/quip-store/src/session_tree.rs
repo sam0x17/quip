@@ -197,7 +197,7 @@ pub(super) fn set_label(
         )));
     }
     commands::own_node(c, session.id, target)?;
-    pi_import::require_executable(c, session, active)?;
+    legacy_import::require_executable(c, session, active)?;
     if commands::live_run(c, session.id)?.is_some() {
         return Err(StoreError::Conflict(
             "finish the unfinished turn before editing tree labels".into(),
@@ -221,17 +221,36 @@ pub(super) fn set_label(
     )
 }
 
-pub(super) fn fork(
-    c: &Connection,
-    source: &Session,
-    active: &Branch,
-    target: SessionForkTarget,
-    id: SessionId,
-    branch_id: BranchId,
-    now: TimestampMs,
-) -> Result<CommandResult> {
+pub(super) struct Fork<'a> {
+    pub source: &'a Session,
+    pub active: &'a Branch,
+    pub target: SessionForkTarget,
+    pub id: SessionId,
+    pub branch_id: BranchId,
+    /// Stored directory of the copy; the source's effective one when absent.
+    pub cwd: Option<&'a str>,
+    /// Snapshot of the copy; the source's when absent.
+    pub environment: Option<EnvironmentId>,
+}
+
+/// Copy a path into a new chat. A fork writes no binding, so it starts at
+/// revision 1 and takes no schema step.
+pub(super) fn fork(c: &Connection, fork: Fork<'_>, now: TimestampMs) -> Result<CommandResult> {
+    let Fork {
+        source,
+        active,
+        target,
+        id,
+        branch_id,
+        cwd,
+        environment,
+    } = fork;
     require_idle(c, source.id)?;
-    if source.environment.is_none() && pi_import::is_imported_session(c, source.id)? {
+    // A snapshot supplied for the copy is the binding the source lacked.
+    if environment.is_none()
+        && source.environment.is_none()
+        && legacy_import::is_imported_session(c, source.id)?
+    {
         return Err(StoreError::Conflict(
             "bind this imported session to a working directory and environment before copying it"
                 .into(),
@@ -248,7 +267,7 @@ pub(super) fn fork(
             }
             // A fork can pick a message outside the active branch. Consult the
             // immutable provenance of that exact message.
-            pi_import::require_editable(
+            legacy_import::require_editable(
                 c,
                 &Branch {
                     id: branch_id,
@@ -260,7 +279,7 @@ pub(super) fn fork(
             (selected.parent, String::new())
         }
         SessionForkTarget::ActiveLeaf => {
-            pi_import::require_editable(c, active)?;
+            legacy_import::require_editable(c, active)?;
             let head = active
                 .head
                 .ok_or_else(|| StoreError::Invalid("nothing to clone yet".into()))?;
@@ -273,9 +292,11 @@ pub(super) fn fork(
             id,
             branch_id,
             parent_id: None,
-            cwd: &source.cwd,
+            // A chat running under an override is copied where the user has
+            // been working, as a fork from the runtime directory would be.
+            cwd: cwd.unwrap_or(source.effective_cwd()),
             name: &name,
-            environment: source.environment,
+            environment: environment.or(source.environment),
             copied_from: Some(SessionCopySource {
                 session_id: source.id,
                 head,
@@ -661,7 +682,7 @@ pub(crate) fn preview(
         NodePayload::BranchSummary { summary, .. } => {
             (TreeEntryKind::BranchSummary, shorten(&summary))
         }
-        NodePayload::AgentMail { items } => {
+        NodePayload::AgentMail { items, .. } => {
             let count = items.len();
             let preview = if count == 1 {
                 "1 agent message".to_owned()

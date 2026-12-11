@@ -573,6 +573,7 @@ async fn the_projection_and_codex_records_of_it_match_the_goldens() {
                 call_id: "toolu_01GoldenImported".into(),
                 content: "written".into(),
                 images: vec![image(&png(2, 2), "image/png")],
+                image_frame: None,
             },
             RequestMessage::user("Go on."),
         ],

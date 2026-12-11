@@ -111,7 +111,7 @@ pub(super) fn record(
             }
             // The policy is sampled at every failure, so a ceiling lowered or
             // disabled during a retried request may fall below the retries
-            // already scheduled (Pi's final `attempt >= maxAttempts`).
+            // already scheduled (the final `attempt >= maxAttempts`).
             bounds(*attempt, *max_attempts, error)?;
             run.model_retry = Some(ModelRetry {
                 attempt: *attempt,

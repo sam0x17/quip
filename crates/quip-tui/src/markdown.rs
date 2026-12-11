@@ -6,7 +6,7 @@ use ratatui::{
     style::{Modifier, Style},
     text::{Line, Span},
 };
-use std::ops::Range;
+use std::{cell::Cell, ops::Range};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
@@ -17,13 +17,21 @@ const MAX_TABLE_CELLS: usize = 256 * 1024;
 #[derive(Clone, Copy, Default)]
 pub(crate) struct MarkdownOptions {
     preserve_source_markers: bool,
+    text: Style,
 }
 
 impl MarkdownOptions {
     pub(crate) fn user() -> Self {
         Self {
             preserve_source_markers: true,
+            ..Self::default()
         }
+    }
+
+    /// The upstream default text style: `text` is drawn over plain text only. Headings, quotes and code
+    /// keep their own styles, as in the upstream `Markdown` with a default text color.
+    pub(crate) fn text(self, text: Style) -> Self {
+        Self { text, ..self }
     }
 }
 
@@ -41,6 +49,7 @@ pub(crate) fn render_markdown(
     let renderer = Renderer {
         source: &source,
         options,
+        text: Cell::new(options.text),
         escapes: if options.preserve_source_markers {
             escape_offsets(&source)
         } else {
@@ -49,7 +58,7 @@ pub(crate) fn render_markdown(
     };
     let mut lines = match parse(&source) {
         Some(nodes) => renderer.blocks(&nodes, width, style, true),
-        None => wrap(vec![Span::styled(source, style)], width),
+        None => wrap(vec![Span::styled(source, style.patch(options.text))], width),
     };
     if lines.is_empty() {
         lines.push(Line::default());
@@ -99,6 +108,8 @@ fn parse(source: &str) -> Option<Vec<Node<'_>>> {
 struct Renderer<'a> {
     source: &'a str,
     options: MarkdownOptions,
+    /// The default text style where it applies: none inside headings and quotes.
+    text: Cell<Style>,
     escapes: Vec<usize>,
 }
 
@@ -190,16 +201,19 @@ impl Renderer<'_> {
                         heading_style,
                     );
                 }
-                self.append_inline(&node.children, heading_style, &mut cells, &mut false);
+                self.without_text(|| {
+                    self.append_inline(&node.children, heading_style, &mut cells, &mut false);
+                });
                 wrap(cells, width)
             }
             Event::Start(Tag::CodeBlock(kind)) => self.code(node, kind, width, style),
             Event::Start(Tag::BlockQuote(_)) => {
                 let quote = style.patch(role("mdQuote")).add_modifier(Modifier::ITALIC);
                 if width < 3 {
-                    return self.blocks(&node.children, width, quote, false);
+                    return self.without_text(|| self.blocks(&node.children, width, quote, false));
                 }
-                let mut lines = self.blocks(&node.children, width - 2, quote, false);
+                let mut lines =
+                    self.without_text(|| self.blocks(&node.children, width - 2, quote, false));
                 for line in &mut lines {
                     let border = if line.spans.is_empty() { "│" } else { "│ " };
                     line.spans
@@ -214,7 +228,10 @@ impl Renderer<'_> {
                 if html.trim().is_empty() {
                     Vec::new()
                 } else {
-                    wrap(vec![Span::styled(html.trim().to_owned(), style)], width)
+                    wrap(
+                        vec![Span::styled(html.trim().to_owned(), self.text_style(style))],
+                        width,
+                    )
                 }
             }
             Event::Rule => vec![Line::styled(
@@ -223,6 +240,19 @@ impl Renderer<'_> {
             )],
             _ => wrap(self.inline(std::slice::from_ref(node), style), width),
         }
+    }
+
+    /// Render without the default text style, as upstream does inside headings and quotes.
+    fn without_text<R>(&self, render: impl FnOnce() -> R) -> R {
+        let text = self.text.replace(Style::default());
+        let rendered = render();
+        self.text.set(text);
+        rendered
+    }
+
+    /// The style of plain text drawn in `style`.
+    fn text_style(&self, style: Style) -> Style {
+        style.patch(self.text.get())
     }
 
     fn inline(&self, nodes: &[Node<'_>], style: Style) -> Cells {
@@ -238,6 +268,7 @@ impl Renderer<'_> {
         cells: &mut Cells,
         drop_space: &mut bool,
     ) {
+        let text_style = self.text_style(style);
         for node in nodes {
             let raw = &self.source[node.range.clone()];
             match &node.event {
@@ -249,7 +280,7 @@ impl Renderer<'_> {
                             style.add_modifier(Modifier::CROSSED_OUT)
                         }
                         Tag::Strikethrough => {
-                            push(cells, raw, style);
+                            push(cells, raw, text_style);
                             continue;
                         }
                         Tag::Link { .. } => style
@@ -262,14 +293,14 @@ impl Renderer<'_> {
                 Event::Text(_) => {
                     // Offset events skip the backslash in escaped punctuation and keep an entity's raw range.
                     if self.escapes.binary_search(&node.range.start).is_ok() {
-                        push(cells, "\\", style);
+                        push(cells, "\\", text_style);
                     }
                     let text = if *drop_space {
                         raw.trim_start_matches([' ', '\t'])
                     } else {
                         raw
                     };
-                    push(cells, text, style);
+                    push(cells, text, text_style);
                     *drop_space = false;
                 }
                 Event::Code(text) => push(cells, text, style.patch(role("mdCode"))),
@@ -278,10 +309,10 @@ impl Renderer<'_> {
                         .last()
                         .is_none_or(|span| span.content.ends_with([' ', '\t']));
                 }
-                Event::InlineHtml(_) | Event::Html(_) => push(cells, raw, style),
-                Event::SoftBreak | Event::HardBreak => push(cells, "\n", style),
+                Event::InlineHtml(_) | Event::Html(_) => push(cells, raw, text_style),
+                Event::SoftBreak | Event::HardBreak => push(cells, "\n", text_style),
                 Event::TaskListMarker(_) => {}
-                _ => push(cells, raw, style),
+                _ => push(cells, raw, text_style),
             }
         }
     }
@@ -598,7 +629,7 @@ impl Renderer<'_> {
         let raw = self.source[node.range.clone()]
             .trim_end_matches('\n')
             .to_owned();
-        wrap(vec![Span::styled(raw, style)], width)
+        wrap(vec![Span::styled(raw, self.text_style(style))], width)
     }
 }
 
@@ -797,7 +828,7 @@ mod tests {
     }
 
     #[test]
-    fn pi_blocks_and_inline_syntax() {
+    fn upstream_blocks_and_inline_syntax() {
         let text = "# Title\n\n## Subtitle\n### Heading 3\n\nFirst **bold** _italic_ ~~strike~~ `code` and [site](https://example.invalid).\nSecond physical line.\n\n- alpha\n- beta\n  - nested\n\n> a quote\n>\n> another line\n\n---";
         assert_eq!(
             plain(text, 70, MarkdownOptions::default()),
@@ -850,7 +881,60 @@ mod tests {
     }
 
     #[test]
-    fn pi_list_markers_and_backslash_escapes() {
+    fn a_default_text_style_colors_text_but_not_headings_quotes_or_code() {
+        use ratatui::style::Color;
+        // The upstream Markdown draws its default text color over plain text only. Headings and quotes
+        // have their own style, and code never takes it.
+        let base = Style::new().bg(Color::Indexed(100));
+        let text = Style::new()
+            .fg(Color::Indexed(200))
+            .add_modifier(Modifier::DIM);
+        let rendered = render_markdown(
+            "# Head\n\nBody **Strong** `Code` [Link](https://example.invalid)\n\n> Quote\n\n- Item\n\n```\nBlock\n```",
+            70,
+            base,
+            MarkdownOptions::default().text(text),
+        );
+        let style = |word: &str| {
+            rendered
+                .iter()
+                .flat_map(|line| &line.spans)
+                .find(|span| span.content.contains(word))
+                .map(|span| span.style)
+                .unwrap_or_else(|| panic!("{word:?} was not drawn"))
+        };
+        assert_eq!(
+            style("Head"),
+            base.patch(role("mdHeading"))
+                .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+        );
+        assert_eq!(style("Body"), base.patch(text));
+        assert_eq!(
+            style("Strong"),
+            base.patch(text).add_modifier(Modifier::BOLD)
+        );
+        assert_eq!(style("Code"), base.patch(role("mdCode")));
+        // A link's text keeps the default text color inside the link's underline, as the upstream
+        // nested escapes draw it.
+        assert_eq!(
+            style("Link"),
+            base.patch(role("mdLink"))
+                .add_modifier(Modifier::UNDERLINED)
+                .patch(text)
+        );
+        assert_eq!(
+            style("Quote"),
+            base.patch(role("mdQuote")).add_modifier(Modifier::ITALIC)
+        );
+        assert_eq!(style("Item"), base.patch(text));
+        assert_eq!(style("Block"), base.patch(role("mdCodeBlock")));
+        // Without a default text style, text takes the base style.
+        let plain = render_markdown("Body", 70, base, MarkdownOptions::default());
+        assert_eq!(plain[0].spans[0].style, base);
+    }
+
+    #[test]
+    fn upstream_list_markers_and_backslash_escapes() {
         let list = "Top\n\n+ alpha\n+ beta\n\n7) one\n8) two\n10) three\n\n- [x] done\n- [ ] todo";
         assert_eq!(
             plain(list, 50, MarkdownOptions::default()),
@@ -896,7 +980,7 @@ mod tests {
     }
 
     #[test]
-    fn pi_code_and_partial_fences() {
+    fn upstream_code_and_partial_fences() {
         let text = "Text\n\n```rust\nfn main() {\n    let x = 42;\n}\n```\n\n    indented\n\nlast";
         assert_eq!(
             plain(text, 40, MarkdownOptions::default()),
@@ -944,7 +1028,7 @@ mod tests {
     }
 
     #[test]
-    fn pi_tables_and_unicode_wrapping() {
+    fn upstream_tables_and_unicode_wrapping() {
         let table = "Overview\n\n| City | Score |\n| --- | ---: |\n| New York | 13 |\n| Québec | 99 |\n\nDone.";
         assert_eq!(
             plain(table, 45, MarkdownOptions::default()),
@@ -987,7 +1071,7 @@ mod tests {
     }
 
     #[test]
-    fn pi_blank_lines_html_and_terminal_safety() {
+    fn upstream_blank_lines_html_and_terminal_safety() {
         let options = MarkdownOptions::default();
         let text = "a <!-- comment --> b\n\n<!-- block comment -->\n\n<script>alert(1)</script>\n\n![caption](https://example.invalid/hidden.png)\n\nA &amp; B";
         assert_eq!(

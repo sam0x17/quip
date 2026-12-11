@@ -1,31 +1,63 @@
+#[cfg(test)]
+mod agent_mail_tests;
 mod attachments;
+#[cfg(feature = "bench")]
+pub mod bench;
+mod collate;
 mod compaction;
 pub(crate) mod completion;
+mod debug;
 mod delete;
+mod dialog;
+mod directory;
+mod environment;
 mod extensions;
+mod focus;
+mod frame_trace;
+#[cfg(test)]
+mod golden;
 mod input;
+mod keys;
+pub(crate) mod listing;
 mod login;
+mod mcp;
 mod models;
+mod patches;
+mod permissions;
 mod picker;
+mod preferences;
+mod probe;
+pub(crate) mod reload;
 pub(crate) mod render;
+mod retry;
 mod scroll;
 mod search;
+mod selection;
 mod service;
 mod settings;
 mod shell;
+mod steps;
 mod transfer;
 mod tree;
+mod trust;
 
 use crate::{
     Launch, LaunchMode, TerminalMode, TuiError, agents,
     editor::{Editor, MAX_INPUT_BYTES},
     external_editor, goal,
+    keymap::{Keymap, Platform},
     network::{self, Action, PickerRow, Update},
-    palette::{Probe, role},
+    palette::Probe,
+    presentation,
     terminal::TerminalGuard,
+    theme::{
+        controller::{self, ThemeController},
+        registry::Registry,
+    },
     transcript::{Transcript, TranscriptTheme, safe_text},
 };
 use crossterm::event::{Event, EventStream, KeyCode, KeyEventKind, KeyModifiers, MouseEventKind};
+use frame_trace::Cause;
 use futures_util::StreamExt;
 use quip_runtime::{RuntimePaths, prompt::UserPrompt};
 use quip_types::*;
@@ -42,29 +74,30 @@ use tokio::{
 
 /// Transcript rows per mouse wheel event.
 const WHEEL_ROWS: isize = 3;
+/// Image headers the worker reads per request, each at most 64 KiB.
+const IMAGE_READS_PER_BATCH: usize = 8;
 
 pub(crate) async fn run(
     paths: RuntimePaths,
     launch: Launch,
-    terminal_mode: TerminalMode,
+    requested_mode: Option<TerminalMode>,
     settings_source: Option<Arc<dyn crate::settings::Source>>,
+    presentation: crate::Presentation,
 ) -> Result<(), TuiError> {
+    // Ends the trace, if QUIP_PERF_TRACE started one, however the client exits.
+    let _trace = quip_runtime::perf_trace::start("tui");
     let mut client = tokio::time::timeout(
         Duration::from_secs(2),
         quip_runtime::Client::connect(&paths),
     )
     .await
     .map_err(|_| {
-        TuiError::Message(
+        TuiError::Unreachable(
             "daemon connection timed out; start quip daemon run --endpoint URL in another terminal"
                 .into(),
         )
     })?
-    .map_err(|error| {
-        TuiError::Message(format!(
-            "{error}; start quip daemon run --endpoint URL in another terminal"
-        ))
-    })?;
+    .map_err(|error| network::binding::daemon_unavailable(&paths, error))?;
     let profile = match tokio::time::timeout(
         Duration::from_millis(250),
         client.request(ClientAction::GetDisplayProfile),
@@ -74,6 +107,7 @@ pub(crate) async fn run(
         Ok(Ok(ServerResult::DisplayProfile(profile))) => profile,
         _ => None,
     };
+    let directory_question = network::asks_at_launch(&mut client, &launch.mode).await;
     drop(client);
     let ephemeral = matches!(
         launch.mode,
@@ -83,7 +117,11 @@ pub(crate) async fn run(
         }
     );
     let standalone_picker = matches!(launch.mode, LaunchMode::Resume { session: None });
-    let mut layout = if standalone_picker {
+    // Read the settings before the terminal changes: `[ui].tui_mode` picks
+    // the layout when the command line names none.
+    let startup_settings = settings_source.as_deref().map(|source| source.open(&paths));
+    let mut terminal_mode = preferences::startup_layout(requested_mode, startup_settings.as_ref());
+    let mut layout = if standalone_picker || directory_question {
         TerminalMode::Regular
     } else {
         terminal_mode
@@ -104,6 +142,7 @@ pub(crate) async fn run(
     let mut app = App {
         ephemeral,
         profile,
+        probe: probe::Probe::new(Some(&paths.state)),
         paths: Some(paths),
         settings_source,
         screen: if standalone_picker {
@@ -111,44 +150,94 @@ pub(crate) async fn run(
         } else {
             Screen::Chat
         },
+        // Nothing is drawn before the question.
+        directory_startup: directory_question,
         ..App::default()
     };
     app.fullscreen = layout == TerminalMode::Fullscreen;
-    // Resolve display preferences before the first frame, including on resume.
-    if let (Some(source), Some(paths)) = (&app.settings_source, &app.paths)
-        && let Ok(snapshot) = source.open(paths)
-    {
-        app.apply_appearance(snapshot.draft.appearance);
+    // Key bindings, display preferences and the theme apply before the first frame, including
+    // on resume. A file theme shows at once; the system theme is solved when the terminal
+    // reports its colors.
+    let platform = Platform::detect();
+    app.keymap = Keymap::defaults(platform);
+    // The settings read before the terminal changed name the theme and the saved
+    // `theme_paths`; settings that cannot be read load the theme directories and flags only.
+    let saved = startup_settings
+        .as_ref()
+        .and_then(|settings| settings.as_ref().ok());
+    let loaded = app
+        .paths
+        .as_ref()
+        .map(|paths| presentation::load(paths, saved, &presentation, platform, &[]));
+    let setting = saved.and_then(|snapshot| snapshot.draft.appearance.theme.clone());
+    let mut registry = Registry::default();
+    if let Some(loaded) = loaded {
+        app.apply_keybindings(loaded.keybindings);
+        app.client_resources = reload::theme_resources(&loaded.themes);
+        registry = loaded.themes;
+        app.theme_paths = loaded.theme_paths;
     }
-    let mut palette = Probe::query();
+    if let Some(snapshot) = startup_settings {
+        app.apply_startup_settings(snapshot);
+    }
+    app.refresh_security();
+    app.theme = ThemeController::new(
+        registry,
+        setting,
+        presentation.use_theme.clone(),
+        std::env::var("COLORFGBG").ok(),
+    );
+    // `/reload` reads the theme files again with the same flags.
+    app.presentation = presentation;
+    let mut probe = Probe::query();
+    app.truecolor = probe.truecolor();
+    app.theme.set_truecolor(app.truecolor);
+    app.apply_theme();
     let mut events = EventStream::new();
     let mut draw = tokio::time::interval(Duration::from_millis(33));
     draw.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut expiry = tokio::time::interval(Duration::from_secs(1));
     expiry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut theme_watch = tokio::time::interval(controller::WATCH_INTERVAL);
+    theme_watch.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut theme_read: Option<tokio::task::JoinHandle<controller::Reloaded>> = None;
+    // Saved agent permissions another terminal changed reach this chat's
+    // extension commands within a second, also while it is idle.
+    let mut settings_watch = tokio::time::interval(Duration::from_secs(1));
+    settings_watch.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut dirty = true;
+    let mut frames = frame_trace::Frames::new(quip_runtime::perf_trace::get());
     let mut paste_read: Option<attachments::Read> = None;
     'ui: loop {
         let (frame, next_logo_frame) = logo_timing(app.started.elapsed());
         if app.logo_visible && app.logo_frame != frame {
+            frames.receive(Cause::Logo, dirty);
             app.logo_frame = frame;
             dirty = true;
         }
+        let pointer_deadline = app.pointer_deadline();
         tokio::select! {
             _ = tokio::time::sleep(next_logo_frame), if app.logo_visible => {},
+            _ = sleep_until(pointer_deadline), if pointer_deadline.is_some() => {
+                frames.receive(Cause::Tick, dirty);
+                dirty |= app.poll_pointer(Instant::now());
+            }
             _ = interrupts.recv() => break,
             _ = suspends.recv() => app.input.suspend = true,
             insert_single = app.input.menu.wait_for_paths(&app.editor.text()[..app.editor.cursor()]) => {
+                frames.receive(Cause::Update, dirty);
                 if insert_single {
                     app.complete_selection();
                 }
                 dirty = true;
             }
             _ = input::Input::wait_for_close_hint(app.input.close_hint_until) => {
+                frames.receive(Cause::Tick, dirty);
                 app.input.close_hint_until = None;
                 dirty = true;
             }
             result = async { paste_read.as_mut().expect("active paste").future.as_mut().await }, if paste_read.is_some() => {
+                frames.receive(Cause::Paste, dirty);
                 let read = paste_read.take().expect("completed paste");
                 if app.session.as_ref().is_some_and(|s| s.id == read.target) {
                     match result {
@@ -173,61 +262,89 @@ pub(crate) async fn run(
             _ = expiry.tick(), if app.screen == Screen::Picker && !app.pending && !app.switching && app.rows.iter().any(|row| row.ephemeral) => {
                 let _ = actions.try_send(Action::CheckEphemeral);
             }
+            // The theme watcher: look at the shown custom theme's file, and read it again off
+            // the UI thread once a change has settled.
+            _ = theme_watch.tick(), if theme_read.is_none() && app.theme.watching() => {
+                let mut stamps = Vec::new();
+                for file in app.theme.watched_files() {
+                    let metadata = tokio::fs::metadata(&file).await.ok();
+                    stamps.push(metadata.as_ref().and_then(controller::Stamp::of));
+                }
+                if let Some(read) = app.theme.watch_tick(&stamps) {
+                    theme_read = Some(tokio::task::spawn_blocking(move || read.run()));
+                }
+            }
+            reloaded = async { theme_read.as_mut().expect("a theme read").await }, if theme_read.is_some() => {
+                theme_read = None;
+                frames.receive(Cause::Settings, dirty);
+                if let Ok(reloaded) = reloaded {
+                    dirty |= app.theme_file_changed(reloaded);
+                }
+            }
+            _ = settings_watch.tick(), if app.screen == Screen::Chat && !app.switching => {
+                frames.receive(Cause::Settings, dirty);
+                dirty |= app.watch_permissions();
+            }
             event = events.next() => match event {
                 Some(Ok(event)) => {
                     let mut exit = false;
-                    let changed = palette.filter(event, |event| {
+                    probe.filter(event, |event| {
+                        frames.receive(Cause::of(&event), dirty);
                         let (quit, redraw) = app.event(event, &actions);
                         exit |= quit;
                         dirty |= redraw;
                     });
                     if exit { break; }
-                    if changed {
-                        app.update_theme();
-                        dirty = true;
-                    }
+                    frames.receive(Cause::Palette, dirty);
+                    dirty |= app.take_palette(&mut probe);
                 }
                 Some(Err(error)) => return Err(error.into()),
                 None => break,
             },
             update = update_rx.recv() => match update {
                 Some(update) => {
+                    frames.receive(Cause::Update, dirty);
                     if matches!(update, Update::Attached { .. }) && layout != terminal_mode {
                         terminal.activate_fullscreen()?;
                         layout = terminal_mode;
                         app.fullscreen = layout == TerminalMode::Fullscreen;
                     }
-                    app.update(update);
-                    app.apply_requested_chat_model(&actions);
-                    app.apply_login(&actions);
+                    app.worker_update(update, &actions);
                     dirty = true;
                 },
                 None => return Err(TuiError::Message("terminal client worker stopped".into())),
             },
-            _ = draw.tick(), if dirty || app.is_working() || app.running_shell().is_some() || app.branch_summary_working() || app.compaction.is_some() || palette.needs_tick() || app.settings_pending() || app.picker_flash.is_some() => {
+            _ = draw.tick(), if dirty || app.is_working() || app.running_shell().is_some() || app.branch_summary_working() || app.compaction.is_some() || probe.needs_tick() || app.settings_pending() || app.preference_writes.saving() || app.reloading() || app.picker_flash.is_some() || app.prefetch.is_some() || app.probe_animating() => {
                 let mut exit = false;
-                let changed = palette.tick(|event| {
+                probe.tick(|event| {
+                    frames.receive(Cause::of(&event), dirty);
                     let (quit, redraw) = app.event(event, &actions);
                     exit |= quit;
                     dirty |= redraw;
                 });
                 if exit { break; }
-                if changed {
-                    app.update_theme();
-                    dirty = true;
-                }
-                dirty |= app.poll_settings(&actions);
-                dirty |= app.poll_flash();
-                if dirty || app.is_working() || app.running_shell().is_some() || app.branch_summary_working() || app.compaction.is_some() {
+                frames.receive(Cause::Palette, dirty);
+                dirty |= app.take_palette(&mut probe);
+                app.draw_tick(&actions, &mut frames, dirty, |app, frames, dirty| {
                     if layout == TerminalMode::Regular {
                         let size = terminal.terminal.size()?;
-                        terminal.draw_inline(size.width, size.height, app.inline_document(size.width, size.height))?;
+                        frames.draw_inline(app, size, dirty, |lines| {
+                            terminal.draw_inline(size.width, size.height, lines)
+                        })
                     } else {
-                        terminal.terminal.draw(|frame| app.draw(frame))?;
+                        Ok(frames.draw(&mut terminal.terminal, app, dirty)?)
                     }
-                    dirty = false;
-                }
+                })?;
+                dirty = false;
             },
+        }
+        dirty |= app.sync_theme_preview();
+        // `/reload` asks the terminal for its colors again, keeping those it reported before.
+        if std::mem::take(&mut app.query_colors) {
+            probe.requery(app.theme.reports().clone());
+        }
+        if app.directory_step(&actions, &mut terminal, layout)? {
+            break;
         }
         if !app.attachments.reading {
             paste_read = None;
@@ -236,6 +353,7 @@ pub(crate) async fn run(
                 && !app.input.suspend
                 && let Some(event) = app.attachments.next_event()
             {
+                frames.receive(Cause::of(&event), dirty);
                 let (exit, changed) = app.event(event, &actions);
                 if exit {
                     break 'ui;
@@ -246,6 +364,7 @@ pub(crate) async fn run(
         if let Some(paste) = app.attachments.paste.take()
             && let Some(session) = &app.session
         {
+            frames.receive(Cause::Paste, dirty);
             app.attachments.reading = true;
             app.status = "Reading attachment…".into();
             paste_read = Some(attachments::Read::start(session.id, paste));
@@ -259,6 +378,7 @@ pub(crate) async fn run(
             terminal = TerminalGuard::enter(layout)?;
             events = EventStream::new();
             dirty = true;
+            frames.resumed();
         }
         if std::mem::take(&mut app.input.edit_external) {
             match app.prepare_external_editor() {
@@ -284,15 +404,28 @@ pub(crate) async fn run(
                 Err(error) => app.notice(error),
             }
             dirty = true;
+            frames.resumed();
+        }
+        if app.switch_layout(&mut terminal, &mut layout, &mut terminal_mode)? {
+            dirty = true;
+            frames.resumed();
         }
     }
-    app.logo_frame = 0;
+    app.finish_preference_writes(&actions).await;
     let size = terminal.terminal.size()?;
     terminal.finish(
         size.width,
         size.height,
         app.exit_document(size.width, size.height),
     )
+}
+
+/// Sleep until `deadline`, or forever without one.
+async fn sleep_until(deadline: Option<Instant>) {
+    match deadline {
+        Some(deadline) => tokio::time::sleep_until(deadline.into()).await,
+        None => std::future::pending().await,
+    }
 }
 
 /// Hold the front face between turns. The event loop sleeps until the next
@@ -372,26 +505,61 @@ struct App {
     paths: Option<RuntimePaths>,
     settings_source: Option<Arc<dyn crate::settings::Source>>,
     settings: Option<settings::Modal>,
+    /// The `/mcp` manager and the server messages it keeps for the chat.
+    mcp: mcp::Manager,
+    /// The `/reload` waiting for the daemon and the terminal's own files.
+    reload: Option<reload::Reload>,
+    /// The saved Show thinking choice last applied or saved here: at
+    /// startup, by a `/settings` save, or by a save of Ctrl+T or Show
+    /// thinking that landed. Such a save can be refused, which leaves only
+    /// `thinking` changed, so `/reload` applies the saved choice only when
+    /// the file changed it since.
+    saved_hide_thinking: Option<bool>,
     models: models::Controls,
     /// `/login`'s selector or provider panel, and the chat's Rechecks.
     login: login::Login,
+    permissions: permissions::Permissions,
     tree: Option<tree::Picker>,
+    preference_writes: settings::immediate::PreferenceWrites,
     compaction: Option<compaction::State>,
     shells: Vec<UserShellRecord>,
     rename_dialog: Option<Editor>,
     /// The chat pinned when `/delete` opened its confirmation.
     delete_dialog: Option<Session>,
     import_prompt: Option<transfer::Prompt>,
+    /// The question for a chat whose directory is missing.
+    directory_prompt: Option<directory::Prompt>,
+    /// The question was asked at launch, so until a chat is shown the
+    /// surface holds only it.
+    directory_startup: bool,
+    /// How the launch question ended the client before any chat was shown.
+    launch_end: Option<directory::LaunchEnd>,
+    /// A command refused for a missing directory, sent again once the
+    /// chat chosen for it is shown.
+    directory_resend: Option<directory::Resend>,
+    /// Project trust: the question, `/trust` and the chat's latest view.
+    trust: trust::Trust,
     editor: Editor,
     transcript: Transcript,
+    /// The history page the transcript was built from, oldest first. `/debug` writes it.
+    nodes: Vec<ConversationNode>,
     session: Option<Session>,
     branch: Option<Branch>,
     run: Option<Run>,
     goal: Option<GoalCard>,
     agent: Option<AgentCard>,
+    /// The attached chat's agent mail, for the pending area.
+    mailbox: Option<Box<MailboxSummary>>,
     preview: Option<TurnPreview>,
     /// The provider notices already shown for a run attempt (CP §3.4).
     preview_notices: (Option<RunLease>, Vec<String>),
+    /// Why the run's model dispatch waits for the GPU.
+    gpu_wait: Option<String>,
+    /// The conservative context ceiling and reason this process last
+    /// announced, so each is said once.
+    conservative_context: Option<(u64, String)>,
+    /// Capacity, the `/probe` modal, its footer segment and the banner.
+    probe: probe::Probe,
     rows: Vec<PickerRow>,
     selected: usize,
     screen: Screen,
@@ -416,6 +584,11 @@ struct App {
     extension_commands: Vec<ExtensionCommandInfo>,
     /// Sanitized extension diagnostics, shown under `[Extension issues]`.
     extension_issues: Vec<String>,
+    /// The terminal's own theme and keybinding loads: their files, and
+    /// their diagnostics, listed after the chat's resources.
+    client_resources: listing::ClientResources,
+    /// The listing's rows from the last frame.
+    listing: listing::ListingCache,
     /// The extension command waiting for its outcome. Escape cancels it.
     extension_running: Option<String>,
     git_branch: Option<String>,
@@ -433,13 +606,73 @@ struct App {
     /// A picker delete's outcome, shown for a moment in the picker header.
     picker_flash: Option<delete::Flash>,
     started: Instant,
+    /// The clock drawing and the retry countdown read.
+    clock: render::Clock,
+    /// The retry-end error, until the History that may hold the run's last attempt.
+    retry_end: Option<retry::RetryEnd>,
+    /// When the call the run is executing was first seen executing, as
+    /// `clock.since(started)`.
+    live_seen: HashMap<String, Duration>,
+    /// Each call last drawn live, with its first document row and the time
+    /// it was drawn at, which regular mode keeps while the row is in
+    /// scrollback, where a change would take a reprint.
+    live_drawn: HashMap<String, (usize, Duration)>,
     logo_frame: usize,
     logo_visible: bool,
     /// The live layout: the standalone picker stays on the main screen
     /// until it attaches, even when the chat will be fullscreen.
     fullscreen: bool,
+    /// The terminal's last known columns and rows. A zero width during a resize keeps the
+    /// previous size.
+    screen_size: Option<(u16, u16)>,
     search: Option<search::Search>,
     view: render::TranscriptView,
+    preferences: preferences::Preferences,
+    /// Display facts for the window's tool calls, by call ID. They arrive
+    /// with the history they describe.
+    tool_summaries: HashMap<String, ToolSummary>,
+    /// The window's edit patches.
+    patches: patches::Patches,
+    /// A change waiting for the patches of the edits it shows.
+    prefetch: Option<patches::Prefetch>,
+    /// The transcript item Alt+O focused.
+    focus: Option<focus::Focus>,
+    /// The rows regular mode's last draw highlighted for that focus.
+    printed: focus::Printed,
+    /// The fullscreen mouse selection over the transcript.
+    selection: selection::Selection,
+    /// Fullscreen flashes at the top right, oldest first.
+    flashes: Vec<selection::Flash>,
+    /// The pending copy of the last reply came from Ctrl+X in fullscreen,
+    /// which is confirmed with a flash.
+    copy_flash: bool,
+    /// The theme setting, the loaded themes and the terminal's color reports, which together
+    /// decide the styles drawn.
+    theme: ThemeController,
+    /// Errors raised while the picker hides the transcript, such as the startup theme fallback.
+    /// Opening a chat clears the transcript's notices, so these are shown after that, ahead of
+    /// the chat's history, where upstream shows them after its own picker.
+    held_errors: Vec<String>,
+    /// Whether the terminal renders 24-bit color.
+    truecolor: bool,
+    /// This run's theme flags, which `/reload` reads the theme files with again.
+    presentation: crate::Presentation,
+    /// The saved `theme_paths` the themes in use were loaded from, which `/reload` loads again
+    /// when the settings cannot be read, as the reference agent keeps its last settings.
+    theme_paths: Vec<PathBuf>,
+    /// Set when the terminal's colors should be asked for again, as `/reload` does.
+    query_colors: bool,
+    /// The keybinding actions and their keys. Key handling and the header's
+    /// `[Keybinding issues]` read these next; until then the app only holds them.
+    #[allow(dead_code)]
+    keymap: Keymap,
+    /// The keybinding file the keymap came from.
+    #[allow(dead_code)]
+    keybinding_file: Option<PathBuf>,
+    /// What is wrong with the keybinding file, without its path: `keybinding_file` heads the
+    /// list wherever it is shown.
+    #[allow(dead_code)]
+    keybinding_issues: Vec<String>,
 }
 
 impl Default for App {
@@ -451,23 +684,44 @@ impl Default for App {
             paths: None,
             settings_source: None,
             settings: None,
+            mcp: mcp::Manager::default(),
+            reload: None,
+            saved_hide_thinking: None,
             models: models::Controls::default(),
             login: login::Login::default(),
+            permissions: permissions::Permissions::default(),
             tree: None,
+            preference_writes: settings::immediate::PreferenceWrites::default(),
             compaction: None,
             shells: Vec::new(),
             rename_dialog: None,
             delete_dialog: None,
             import_prompt: None,
+            directory_prompt: None,
+            directory_startup: false,
+            launch_end: None,
+            directory_resend: None,
+            trust: trust::Trust::default(),
             editor: Editor::new(),
-            transcript: Transcript::new(),
+            transcript: {
+                let mut transcript = Transcript::new();
+                let appearance = quip_types::Appearance::default();
+                transcript.set_visibility(!appearance.hide_thinking, appearance.expand_tool_output);
+                transcript.set_collapse(appearance.collapse);
+                transcript
+            },
+            nodes: Vec::new(),
             session: None,
             branch: None,
             run: None,
             goal: None,
             agent: None,
+            mailbox: None,
             preview: None,
             preview_notices: (None, Vec::new()),
+            gpu_wait: None,
+            conservative_context: None,
+            probe: probe::Probe::default(),
             rows: Vec::new(),
             selected: 0,
             screen: Screen::Chat,
@@ -476,8 +730,8 @@ impl Default for App {
             input_queue: None,
             restoring_inputs: false,
             scroll: scroll::Scroll::default(),
-            thinking: true,
-            tools: false,
+            thinking: !quip_types::Appearance::default().hide_thinking,
+            tools: quip_types::Appearance::default().expand_tool_output,
             older: false,
             drafts: HashMap::new(),
             switching: false,
@@ -489,6 +743,8 @@ impl Default for App {
             resources: ResourceInventory::default(),
             extension_commands: Vec::new(),
             extension_issues: Vec::new(),
+            client_resources: listing::ClientResources::default(),
+            listing: listing::ListingCache::default(),
             extension_running: None,
             git_branch: None,
             picker_all: false,
@@ -504,48 +760,189 @@ impl Default for App {
             picker_notice: None,
             picker_flash: None,
             started: Instant::now(),
+            clock: render::Clock::System,
+            retry_end: None,
+            live_seen: HashMap::new(),
+            live_drawn: HashMap::new(),
             logo_frame: 0,
             logo_visible: false,
             fullscreen: false,
+            screen_size: None,
             search: None,
             view: render::TranscriptView::default(),
+            preferences: preferences::Preferences::default(),
+            tool_summaries: HashMap::new(),
+            patches: Default::default(),
+            prefetch: None,
+            focus: None,
+            printed: Default::default(),
+            selection: selection::Selection::default(),
+            flashes: Vec::new(),
+            copy_flash: false,
+            theme: ThemeController::default(),
+            held_errors: Vec::new(),
+            truecolor: false,
+            presentation: crate::Presentation::default(),
+            theme_paths: Vec::new(),
+            query_colors: false,
+            // `run` replaces this with the detected platform's keymap before the first frame.
+            keymap: Keymap::defaults(Platform::default()),
+            keybinding_file: None,
+            keybinding_issues: Vec::new(),
         }
     }
 }
 
 impl App {
+    /// Use a freshly read keybinding file. A file that cannot be read keeps the current keymap
+    /// (the platform's defaults at startup) and becomes the last issue.
+    fn apply_keybindings(&mut self, loaded: presentation::Keybindings) {
+        let mut issues = loaded.issues;
+        match loaded.keymap {
+            Ok(keymap) => self.keymap = keymap,
+            Err(error) => issues.push(error),
+        }
+        self.keybinding_file = loaded.path;
+        self.keybinding_issues = issues;
+    }
+
+    /// Apply the terminal's color reports when they changed. Returns whether the styles did.
+    fn take_palette(&mut self, probe: &mut Probe) -> bool {
+        let Some(reports) = probe.take_changed() else {
+            return false;
+        };
+        self.theme.on_reports(reports);
+        self.update_theme();
+        true
+    }
+
+    /// Install the theme the setting names, or the system theme with the upstream notice when
+    /// it cannot load, and redraw the transcript with it.
+    fn apply_theme(&mut self) {
+        let notice = self.theme.apply();
+        self.theme_applied(notice);
+    }
+
+    /// Show the theme just installed, and the upstream notice when the setting's theme could
+    /// not load.
+    fn theme_applied(&mut self, notice: Option<String>) {
+        if let Some(notice) = notice {
+            let error = format!("Error: {notice}");
+            if self.screen == Screen::Picker {
+                self.held_errors.push(error);
+            } else {
+                self.transcript.add_error(error);
+            }
+        }
+        self.update_theme();
+    }
+
+    /// The theme watch read the shown theme's file again. Returns whether the styles changed.
+    fn theme_file_changed(&mut self, reloaded: controller::Reloaded) -> bool {
+        let changed = self.theme.reloaded(reloaded);
+        if changed {
+            self.update_theme();
+        }
+        changed
+    }
+
     fn update_theme(&mut self) {
-        self.transcript.set_theme(TranscriptTheme {
-            user: role("userMessageBg").patch(role("userMessageText")),
-            custom: role("customMessageBg").patch(role("customMessageText")),
-            tool_pending: role("toolPendingBg"),
-            tool_success: role("toolSuccessBg"),
-            tool_error: role("toolErrorBg"),
-            thinking: role("thinkingText").add_modifier(ratatui::style::Modifier::ITALIC),
-            tool_output: role("toolOutput"),
-            tool_title: role("toolTitle").add_modifier(ratatui::style::Modifier::BOLD),
-            accent: role("accent"),
-            error: role("error"),
-            warning: role("warning"),
-        });
+        self.transcript.set_theme(TranscriptTheme::current());
+    }
+
+    /// Reads `[security]` so its notice toggles apply from the next prompt,
+    /// as the runtime applies them from the next model request.
+    fn refresh_security(&mut self) {
+        if let (Some(source), Some(paths)) = (&self.settings_source, &self.paths)
+            && let Some(security) = source.security(paths)
+        {
+            self.transcript.set_security(security);
+        }
     }
 
     fn apply_appearance(&mut self, appearance: quip_types::Appearance) {
+        self.saved_hide_thinking = Some(appearance.hide_thinking);
         self.thinking = !appearance.hide_thinking;
         self.tools = appearance.expand_tool_output;
         self.transcript.set_visibility(self.thinking, self.tools);
+        self.transcript.set_collapse(appearance.collapse);
+    }
+
+    /// Send the capacity requests the probe state queued, read the open
+    /// chat's limits again after a probe applied a new ceiling, and ask for
+    /// the daemon's capacity in the background once a chat is open, for
+    /// the banner, and whenever the probe state wants it read again.
+    fn send_probe_requests(&mut self, actions: &mpsc::Sender<Action>) {
+        if self.probe.status.is_none()
+            && !self.probe.asked
+            && self.session.is_some()
+            && self.paths.is_some()
+        {
+            self.probe.asked = true;
+            self.probe.check = true;
+        }
+        for command in std::mem::take(&mut self.probe.requests) {
+            let _ = actions.try_send(Action::Capacity(command));
+        }
+        if std::mem::take(&mut self.probe.check) {
+            let _ = actions.try_send(Action::CapacityCheck);
+        }
+        if std::mem::take(&mut self.probe.refetch)
+            && let Some(session) = &self.session
+        {
+            let _ = actions.try_send(Action::ReadChatModels(session.id));
+        }
+    }
+
+    /// The probe modal's loader turns while a probe runs.
+    fn probe_animating(&self) -> bool {
+        self.probe.modal.is_some() && self.probe.running().is_some()
+    }
+
+    /// Open the probe's plan, as `/probe` does, for the re-probe actions of
+    /// /settings and /model: it shows the disruption, and only Enter starts
+    /// the probe. /model stays open beneath it, so Escape returns to the
+    /// panel as it was.
+    fn open_probe_plan(&mut self, actions: &mpsc::Sender<Action>) {
+        self.probe.plan();
+        self.send_probe_requests(actions);
+    }
+
+    /// The `/probe instances` decision `quip probe --instances-only` makes,
+    /// when the host can make it here.
+    fn probe_instances(&mut self) {
+        let check = match (self.paths.as_ref(), self.settings_source.as_deref()) {
+            (Some(paths), Some(source)) => source.instances_only(paths),
+            _ => None,
+        };
+        match self.probe.instances(check) {
+            Ok(Some(message)) => self.notice(safe_text(&message)),
+            Ok(None) => {}
+            Err(error) => self.status = safe_text(&error),
+        }
     }
 
     fn settings_pending(&self) -> bool {
-        self.settings.as_ref().is_some_and(settings::Modal::pending)
+        let attached = self.session.is_some();
+        self.settings
+            .as_ref()
+            .is_some_and(|modal| modal.polling(attached))
+            || self.permissions_pending()
     }
 
     fn poll_settings(&mut self, actions: &mpsc::Sender<Action>) -> bool {
+        let polled = self.poll_preference_writes(actions) | self.poll_permissions(actions);
         let Some(modal) = self.settings.as_mut() else {
-            return false;
+            return polled;
         };
         let Some(outcome) = modal.take_outcome() else {
-            return modal.progress_changed();
+            return modal.progress_changed() || polled;
+        };
+        // A partial save keeps the modal open and shows what it saved now.
+        let appearance = if outcome.close {
+            modal.changed_appearance()
+        } else {
+            outcome.appearance
         };
         if let Some(profile) = outcome.profile {
             self.profile = Some(profile);
@@ -554,13 +951,54 @@ impl App {
             }
         }
         if outcome.close {
-            let appearance = modal.changed_appearance();
             self.settings = None;
-            if let Some(appearance) = appearance {
-                self.apply_appearance(appearance);
-            }
-            self.notice(safe_text(&outcome.message));
         }
+        // The save may have changed the agent permissions.
+        self.check_permissions();
+        if let Some(appearance) = appearance {
+            self.change_display(patches::Change::Appearance(appearance));
+        }
+        // A theme chosen in the panel applies once a save wrote it, a partial
+        // save too, and ends `--use-theme`, as the reference agent's
+        // `onThemeChange` does. A save that chose none leaves the theme
+        // alone; `sync_theme_preview` ends the panel's preview.
+        if let Some(theme) = outcome.theme {
+            if let Some(notice) = self.theme.save(theme) {
+                self.transcript.add_error(format!("Error: {notice}"));
+            }
+            self.update_theme();
+        }
+        if outcome.close {
+            self.refresh_security();
+            let message = safe_text(&outcome.message);
+            // "Apply saved settings / reload resources" reloads as `/reload`
+            // does; any other save reads the chat's resources again quietly.
+            if outcome.reload {
+                self.reload_after_apply(actions, message);
+            } else {
+                self.read_resources_after_save(actions);
+                self.notice(message);
+            }
+        }
+        // A save may restart the daemon or change its memory mode.
+        self.probe.check = true;
+        self.send_probe_requests(actions);
+        true
+    }
+
+    /// Show the settings panel's theme preview: the Theme submenu's highlight, or a theme
+    /// chosen there and not saved yet. Once the panel closes or the preview ends, the theme the
+    /// settings name shows again. Returns whether the styles changed.
+    fn sync_theme_preview(&mut self) -> bool {
+        let wanted = self
+            .settings
+            .as_ref()
+            .and_then(settings::Modal::theme_preview);
+        if wanted.as_deref() == self.theme.previewing() {
+            return false;
+        }
+        self.theme.preview(wanted);
+        self.update_theme();
         true
     }
 
@@ -571,12 +1009,46 @@ impl App {
             return;
         };
         match settings::Modal::open(source, paths, self.profile.as_ref()) {
-            Ok(modal) => {
+            Ok(mut modal) => {
+                modal.set_themes(self.settings_themes());
+                modal.follow_daemon(self.models.state(), source.display_profile(paths));
+                modal.wait_for_writes(self.preference_writes.watch());
                 self.settings = Some(modal);
+                self.prepare_preferences();
                 self.status.clear();
             }
             Err(error) => self.status = safe_text(&error),
         }
+    }
+
+    /// The themes, terminal appearance and theme setting in use that the settings panel's
+    /// Appearance page shows.
+    fn settings_themes(&self) -> settings::Themes {
+        settings::Themes {
+            names: self
+                .theme
+                .registry()
+                .names()
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            terminal: self.theme.terminal_appearance(),
+            run_theme: self
+                .theme
+                .run_override()
+                .or(self.theme.setting())
+                .map(str::to_owned),
+        }
+    }
+
+    /// The agent permissions the settings allow now, read from the saved
+    /// file each time, as the daemon reads them.
+    fn agent_permissions(&self) -> Option<AgentPermissions> {
+        let (Some(paths), Some(source)) = (self.paths.as_ref(), self.settings_source.as_deref())
+        else {
+            return None;
+        };
+        source.agent_permissions(paths)
     }
 
     fn prepare_external_editor(&self) -> Result<external_editor::Edit, String> {
@@ -663,10 +1135,22 @@ impl App {
             }
         }
         match event {
-            Event::Key(key) if key.kind != KeyEventKind::Release => (self.key(key, actions), true),
+            Event::Key(key) if key.kind != KeyEventKind::Release => {
+                let quit = self.key(key, actions);
+                // Such as the read when /model opens.
+                self.send_probe_requests(actions);
+                (quit, true)
+            }
             Event::Paste(text) => {
+                // A paste is input other than a focus key, so it leaves
+                // Alt+O's item focus, as a typed character does.
+                self.focus = None;
                 let had_hint = self.input.close_hint_until.take().is_some();
                 if self.restoring_inputs {
+                    return (false, had_hint);
+                }
+                if self.directory_prompt.is_some() || self.trust_open() {
+                    // The selector ignores pasted text.
                     return (false, had_hint);
                 }
                 if let Some(search) = &mut self.search {
@@ -682,7 +1166,7 @@ impl App {
                         }
                     }
                 } else if self.import_prompt.is_some() {
-                    // Pi's selector ignores pasted text. It must not reach the
+                    // The selector ignores pasted text. It must not reach the
                     // editor hidden behind the question either.
                 } else if self.delete_dialog.is_some() || self.picker_delete.is_some() {
                     // Pasted or dropped text is never a confirmation, and it must
@@ -694,12 +1178,16 @@ impl App {
                     self.paste_login_search(&text);
                 } else if self.models.modal.is_some() && self.screen != Screen::Picker {
                     self.paste_model_search(&text);
+                } else if self.permissions.selector.is_some() && self.screen != Screen::Picker {
+                    self.paste_permissions_search(&text);
                 } else if let Some(modal) = self
                     .settings
                     .as_mut()
                     .filter(|_| self.screen != Screen::Picker)
                 {
                     modal.paste(&text);
+                } else if self.mcp_takes_paste() || self.reload_shown() {
+                    // The `/mcp` manager and the reload box ignore it.
                 } else if let Some(tree) = &mut self.tree
                     && tree.summary_progress().is_none()
                 {
@@ -723,23 +1211,37 @@ impl App {
                 if consumed {
                     return (false, true);
                 }
-                (false, self.mouse(mouse) || hover)
+                let redraw = self.mouse(mouse, actions) || hover;
+                // A click on the settings probe row opens the plan.
+                self.send_probe_requests(actions);
+                (false, redraw)
             }
-            Event::Resize(_, _) => (false, true),
+            Event::Resize(width, height) => {
+                self.note_size(width, height);
+                (false, true)
+            }
+            Event::FocusLost => (false, self.focus_lost()),
             _ => (false, false),
         }
     }
 
-    /// Pi closes transcript search before the terminal leaves fullscreen for
-    /// a suspend or an external editor.
+    /// Close transcript search and drop the mouse selection and flashes
+    /// before the terminal leaves fullscreen for a suspend or an external
+    /// editor.
     fn before_terminal_stop(&mut self) {
         self.search = None;
+        self.reset_pointer();
     }
 
-    /// Settings modal clicks and wheel, then the jump button and transcript
-    /// wheel scrolling. Returns whether the screen needs a redraw.
-    fn mouse(&mut self, mouse: crossterm::event::MouseEvent) -> bool {
-        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton};
+    /// Settings modal clicks and wheel, then the jump button, mouse selection
+    /// and transcript wheel scrolling. Returns whether the screen needs a
+    /// redraw.
+    fn mouse(
+        &mut self,
+        mouse: crossterm::event::MouseEvent,
+        actions: &mpsc::Sender<Action>,
+    ) -> bool {
+        use crossterm::event::MouseButton;
         if let Some(modal) = self
             .settings
             .as_mut()
@@ -747,19 +1249,11 @@ impl App {
         {
             let effect = match mouse.kind {
                 MouseEventKind::Down(MouseButton::Left) => modal.click(mouse.row),
-                MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
-                    let code = if mouse.kind == MouseEventKind::ScrollUp {
-                        KeyCode::Up
-                    } else {
-                        KeyCode::Down
-                    };
-                    modal.key(KeyEvent::new(code, KeyModifiers::NONE))
-                }
+                MouseEventKind::ScrollUp => modal.wheel(false),
+                MouseEventKind::ScrollDown => modal.wheel(true),
                 _ => return false,
             };
-            if effect == settings::Effect::Close {
-                self.settings = None;
-            }
+            self.settings_effect(effect, actions);
             return true;
         }
         if mouse.kind == MouseEventKind::Down(MouseButton::Left)
@@ -770,12 +1264,32 @@ impl App {
             self.scroll.scroll_to_end();
             return true;
         }
+        if let Some(redraw) = self.select_mouse(mouse, actions) {
+            return redraw;
+        }
         match mouse.kind {
             MouseEventKind::ScrollUp => self.scroll.scroll_by(-WHEEL_ROWS),
             MouseEventKind::ScrollDown => self.scroll.scroll_by(WHEEL_ROWS),
             _ => return false,
         }
         true
+    }
+
+    /// Show one more level of the transcript item at a fullscreen cell: a
+    /// row opens into its boxes, and a settled tool box, thinking run, or
+    /// skill, compaction or branch-summary card toggles as the upstream click does.
+    /// Returns whether one was there.
+    fn click(&mut self, column: u16, row: u16) -> bool {
+        let clickable = self.view.width - u16::from(self.view.scrollbar);
+        if self.screen != Screen::Chat || !self.fullscreen || column >= clickable {
+            return false;
+        }
+        let row = self.view.shown.start + usize::from(row);
+        if row >= self.view.shown.end || !self.view.transcript.contains(&row) {
+            return false;
+        }
+        self.transcript
+            .click(row - self.view.transcript.start, column, self.view.width)
     }
 
     fn is_working(&self) -> bool {
@@ -792,6 +1306,8 @@ impl App {
                 branch,
                 nodes,
                 run,
+                summaries,
+                names,
             } => {
                 if (self.ephemeral || ephemeral)
                     && self
@@ -810,11 +1326,16 @@ impl App {
                     .is_none_or(|current| current.id != session.id)
                 {
                     self.extension_running = None;
+                    // The worker stops polling another chat's manager.
+                    self.mcp = Default::default();
+                    // A reload of the chat left ends without a message.
+                    self.reload = None;
                 }
                 self.ephemeral = ephemeral;
+                self.transcript.set_ephemeral(ephemeral);
                 self.shells.clear();
                 self.resources = ResourceInventory::default();
-                self.input.menu.set_templates(&[]);
+                self.input.menu.set_inventory(&self.resources);
                 self.extension_commands.clear();
                 self.extension_issues.clear();
                 self.input.menu.set_extension_commands(&[]);
@@ -830,6 +1351,7 @@ impl App {
                 self.picker_delete = None;
                 self.picker_notice = None;
                 self.picker_flash = None;
+                self.focus = None;
                 if self.session.is_some() || self.screen == Screen::Picker {
                     self.transcript.clear_notices();
                     if !keep_summary_draft {
@@ -843,7 +1365,7 @@ impl App {
                 self.usage = None;
                 self.totals = TokenUsage::default();
                 self.usage_tail = None;
-                self.git_branch = git_branch(Path::new(&session.cwd));
+                self.git_branch = git_branch(Path::new(session.effective_cwd()));
                 self.observe_messages(&nodes);
                 self.session = Some(*session);
                 self.branch = Some(branch);
@@ -851,22 +1373,35 @@ impl App {
                 self.input_queue = None;
                 self.goal = None;
                 self.agent = None;
+                self.mailbox = None;
+                self.transcript.set_agent_names(&names);
                 self.transcript.replace(&nodes);
+                self.replace_tool_summaries(summaries);
+                for error in std::mem::take(&mut self.held_errors) {
+                    self.transcript.add_error_before_history(error);
+                }
+                self.reset_selection();
+                self.nodes = nodes;
                 self.preview = None;
                 self.screen = Screen::Chat;
                 self.scroll.scroll_to_end();
                 self.older = false;
                 self.pending = false;
+                self.permissions_attached();
                 self.status = "Attached. /quit detaches; Esc pauses active work.".into();
+                self.show_startup_error();
                 self.switching = false;
+                self.directory_attached();
             }
             Update::History {
                 branch,
                 nodes,
                 older,
+                summaries,
+                names,
             } => {
                 // New nodes on the live branch leave a scrolled or held view
-                // where it is, as in Pi. Another branch or history page
+                // where it is. Another branch or history page
                 // starts at its end.
                 let live = !older
                     && !self.older
@@ -892,10 +1427,15 @@ impl App {
                         && !nodes.iter().any(|node| node.id.0 == record.request.id.0)
                 });
                 self.branch = Some(branch);
+                self.transcript.set_agent_names(&names);
                 self.transcript.replace(&nodes);
+                self.place_retry_end(&nodes, older);
+                self.replace_tool_summaries(summaries);
+                self.nodes = nodes;
                 self.older = older;
                 if !live {
                     self.scroll.scroll_to_end();
+                    self.reset_selection();
                 }
                 if older {
                     self.status = "Older history page. /older continues backward; /latest returns to the live tail.".into();
@@ -950,10 +1490,18 @@ impl App {
                 }
             }
             Update::Renamed(session) => {
-                self.transcript.add_notice(
-                    format!("Chat renamed to {}", safe_text(&session.name)),
-                    true,
-                );
+                // The picker renames another chat without a word in the open one, which keeps
+                // an ephemeral chat's new name out of a persistent chat's debug log.
+                if self
+                    .session
+                    .as_ref()
+                    .is_some_and(|current| current.id == session.id)
+                {
+                    self.transcript.add_notice(
+                        format!("Chat renamed to {}", safe_text(&session.name)),
+                        true,
+                    );
+                }
                 self.update_session_metadata(session);
                 self.rename_dialog = None;
                 self.finish_picker_rename();
@@ -963,17 +1511,56 @@ impl App {
                 self.forget_deleted_chat(&session, &notice);
             }
             Update::Branch(branch) => self.branch = Some(branch),
+            Update::ToolSummaries(summaries) => {
+                for summary in summaries {
+                    self.tool_summaries.insert(summary.call_id.clone(), summary);
+                }
+                self.transcript.set_summaries(&self.tool_summaries);
+            }
+            Update::ToolPatch {
+                tool_id,
+                view,
+                serial,
+            } => self.patches.insert(tool_id, view, serial),
+            Update::ToolPatchFailed(tool_id) => self.patches.failed(tool_id),
+            Update::ToolPatchSupport(supported) => {
+                self.patches.unsupported = !supported;
+                if supported {
+                    self.patches.retry();
+                }
+                self.patches.resend();
+            }
             Update::Run(run) => {
+                self.observe_retry_end(run.as_ref());
+                self.permissions_after_run(run.as_ref());
                 if run
                     .as_ref()
                     .is_none_or(|run| !matches!(run.state, RunState::Running | RunState::Waiting))
                 {
                     self.preview = None;
-                }
-                if let Some(message) = retry_failure(self.run.as_ref(), run.as_ref()) {
-                    self.transcript.add_error(message);
+                    self.gpu_wait = None;
                 }
                 self.run = run;
+            }
+            Update::GpuWait(message) => self.gpu_wait = message,
+            Update::Capacity {
+                status,
+                generation,
+                requested,
+            } => {
+                match self.probe.update(status, generation, requested) {
+                    Some(probe::Said::Notice(message))
+                        if self.probe.modal.is_none() && self.models.modal.is_none() =>
+                    {
+                        self.notice(safe_text(&message));
+                    }
+                    Some(probe::Said::Notice(message) | probe::Said::Status(message)) => {
+                        self.status = safe_text(&message);
+                    }
+                    None => {}
+                }
+                self.models.probing = self.probe.running().is_some();
+                self.models.memory = self.probe.memory();
             }
             Update::Preview(preview) => {
                 let Some(run) = self.run.as_ref().filter(|run| run.lease() == preview.lease) else {
@@ -1023,7 +1610,6 @@ impl App {
             Update::Resources {
                 session_id,
                 inventory,
-                reloaded,
             } => {
                 if self
                     .session
@@ -1031,25 +1617,20 @@ impl App {
                     .is_some_and(|session| session.id == session_id)
                 {
                     let menu_open = self.input.menu.open();
-                    self.input.menu.set_templates(&inventory.templates);
+                    self.input.menu.set_inventory(&inventory);
                     if menu_open {
                         self.refresh_completion();
-                    }
-                    if reloaded {
-                        self.pending = false;
-                        self.status = if let Some(diagnostic) = inventory.diagnostics.first() {
-                            format!("Resource reload: {}", safe_text(diagnostic))
-                        } else {
-                            format!(
-                                "Reloaded {} context files and {} prompt templates.",
-                                inventory.instructions.len(),
-                                inventory.templates.len()
-                            )
-                        };
                     }
                     self.resources = inventory;
                 }
             }
+            Update::Reloaded { session_id, result } => self.reload_answered(session_id, result),
+            update @ (Update::TrustQuestion { .. }
+            | Update::TrustAnswered(_)
+            | Update::TrustDialog { .. }
+            | Update::TrustSaved { .. }
+            | Update::Trust { .. }) => self.trust_update(update),
+            Update::McpSession { session_id, update } => self.mcp_update(session_id, update),
             Update::ExtensionCommands { session_id, result } => {
                 if self
                     .session
@@ -1057,6 +1638,15 @@ impl App {
                     .is_some_and(|session| session.id == session_id)
                 {
                     self.set_extension_commands(result);
+                }
+            }
+            Update::ExtensionCommandsRefreshed { session_id, result } => {
+                if self
+                    .session
+                    .as_ref()
+                    .is_some_and(|session| session.id == session_id)
+                {
+                    self.refresh_extension_commands(result);
                 }
             }
             Update::ExtensionCommandCancelled {
@@ -1130,9 +1720,15 @@ impl App {
             Update::TreeApplied { .. } => {}
             Update::Shell(record) => self.update_shell(*record),
             Update::ShellProblem { request, message } => self.shell_problem(request, message),
-            Update::Clipboard(message) => {
+            Update::Clipboard { message, copied } => {
                 self.pending = false;
-                self.notice(safe_text(&message));
+                // Ctrl+X in fullscreen confirms with a flash; `/copy`, the
+                // tree and every failure keep the transcript notice.
+                if std::mem::take(&mut self.copy_flash) && copied {
+                    self.screen_flash("Copied!", selection::FLASH_DURATION);
+                } else {
+                    self.notice(safe_text(&message));
+                }
             }
             Update::TreeLabelSaved { node, branch } => self.tree_label_saved(*node, branch),
             Update::BranchSummary { id, state } => self.update_branch_summary(id, state),
@@ -1220,11 +1816,24 @@ impl App {
                     self.agent = agent;
                 }
             }
+            Update::MailboxSummary {
+                session_id,
+                summary,
+            } => {
+                if self
+                    .session
+                    .as_ref()
+                    .is_some_and(|session| session.id == session_id)
+                {
+                    self.mailbox = summary;
+                }
+            }
             Update::Error { message, draft } => {
                 self.compaction = None;
                 self.delete_dialog = None;
+                self.copy_flash = false;
                 if self.picker_delete.take().is_some() && self.screen == Screen::Picker {
-                    // Pi shows a failed picker delete in red in the header.
+                    // A failed picker delete shows in red in the header.
                     self.pending = false;
                     self.switching = false;
                     self.flash(safe_text(&message), delete::FlashKind::Error);
@@ -1253,6 +1862,7 @@ impl App {
                 }
             }
             Update::Status(status) => self.status = safe_text(&status),
+            Update::SkillLoadFailed(message) => self.transcript.add_error(message),
             Update::Transferred(message) => {
                 self.pending = false;
                 self.switching = false;
@@ -1268,15 +1878,39 @@ impl App {
             Update::ImportDirectoryMissing { recorded, fallback } => {
                 self.ask_import_directory(recorded, fallback);
             }
+            Update::ImageDimensions(read) => self.transcript.set_image_dimensions(read),
+            Update::Copied(result) => self.copied(result),
+            Update::DirectoryMissing(question) => self.ask_directory(question),
+            Update::DirectoryFailed { message, startup } => {
+                self.directory_failed(message, startup);
+            }
+            Update::StatusNotice(message) => self.directory_notice(message),
+            Update::Environment(report) => self.show_environment(*report),
+            Update::EnvironmentRefreshed(message) => self.environment_refreshed(message),
+        }
+        self.transcript.set_streaming_reply(self.streaming_reply());
+    }
+
+    /// Ask the worker to read the dimensions of tool-result images that entered the
+    /// transcript, one batch at a time, when its queue has room.
+    fn read_image_dimensions(&mut self, actions: &mpsc::Sender<Action>) {
+        if let Ok(permit) = actions.try_reserve() {
+            let sources = self.transcript.image_reads(IMAGE_READS_PER_BATCH);
+            if !sources.is_empty() {
+                permit.send(Action::ImageDimensions(sources));
+            }
         }
     }
 
-    fn copy_last_assistant(&mut self, actions: &mpsc::Sender<Action>) -> bool {
+    /// Copy the last assistant reply. With `flash`, a successful copy flashes
+    /// `Copied!` instead of adding a notice, as Ctrl+X does in fullscreen.
+    fn copy_last_assistant(&mut self, actions: &mpsc::Sender<Action>, flash: bool) -> bool {
         if self.pending {
             return false;
         }
         if let Some(session) = &self.session {
             self.pending = self.send(actions, Action::CopyLastAssistant(session.id));
+            self.copy_flash = self.pending && flash;
             self.pending
         } else {
             self.notice("No agent messages to copy yet.".into());
@@ -1293,6 +1927,10 @@ impl App {
     fn forget_deleted_chat(&mut self, session: &Session, notice: &str) {
         let family =
             |row: &PickerRow| row.session.id == session.id || row.session.root_id == session.id;
+        let ephemeral = self
+            .rows
+            .iter()
+            .any(|row| row.session.id == session.id && row.ephemeral);
         let removed: Vec<_> = self
             .rows
             .iter()
@@ -1327,6 +1965,7 @@ impl App {
             self.run = None;
             self.goal = None;
             self.agent = None;
+            self.mailbox = None;
             self.preview = None;
             self.input_queue = None;
             self.restoring_inputs = false;
@@ -1340,16 +1979,19 @@ impl App {
             self.totals = TokenUsage::default();
             self.usage_tail = None;
             self.resources = ResourceInventory::default();
-            self.input.menu.set_templates(&[]);
+            self.input.menu.set_inventory(&self.resources);
             self.extension_commands.clear();
             self.extension_issues.clear();
             self.extension_running = None;
             self.input.menu.set_extension_commands(&[]);
             self.input.menu.close();
             self.transcript.replace(&[]);
+            self.reset_selection();
+            self.nodes.clear();
             self.transcript.clear_notices();
             self.editor = Editor::new();
             self.ephemeral = false;
+            self.transcript.set_ephemeral(false);
             self.git_branch = None;
             self.older = false;
             self.scroll.scroll_to_end();
@@ -1359,7 +2001,11 @@ impl App {
             // its modal, which closes itself when the save finishes.
             self.search = None;
             self.import_prompt = None;
+            self.mcp = Default::default();
             self.login = login::Login::default();
+            self.directory_prompt = None;
+            // The saves of settings that save at once still finish, and a
+            // refused one still restores the value it replaced.
             if !self.settings_pending() {
                 self.settings = None;
             }
@@ -1377,13 +2023,13 @@ impl App {
         self.switching = false;
         // Leaving the attached chat reloads the picker, which would replace
         // the notice. A picker row delete keeps the picker, its query, scope,
-        // and nearest selection, as Pi does, so no reload follows it, and
+        // and nearest selection, so no reload follows it, and
         // its result shows for a moment in the header.
         if left {
             self.status = notice.to_owned();
             self.picker_notice = Some(notice.to_owned());
         } else {
-            self.flash(notice, delete::FlashKind::Done);
+            self.flash_naming(notice, delete::FlashKind::Done, ephemeral);
         }
     }
 
@@ -1395,13 +2041,27 @@ impl App {
         {
             row.session = session.clone();
         }
-        if self
+        if let Some(current) = self
             .session
             .as_ref()
-            .is_some_and(|current| current.id == session.id)
+            .filter(|current| current.id == session.id)
         {
+            // Another client continued the chat in another directory, or a
+            // refresh moved it: the footer's branch follows where it runs.
+            if current.effective_cwd() != session.effective_cwd() {
+                self.git_branch = git_branch(Path::new(session.effective_cwd()));
+            }
             self.session = Some(session);
         }
+    }
+
+    /// The facts sent with a history window replace those of the last one.
+    fn replace_tool_summaries(&mut self, summaries: Vec<ToolSummary>) {
+        self.tool_summaries = summaries
+            .into_iter()
+            .map(|summary| (summary.call_id.clone(), summary))
+            .collect();
+        self.transcript.set_summaries(&self.tool_summaries);
     }
 
     fn observe_messages(&mut self, nodes: &[ConversationNode]) {
@@ -1495,6 +2155,7 @@ impl App {
                 | Action::Picker
                 | Action::Import { .. }
                 | Action::CommitImport
+                | Action::AnswerDirectory { .. }
         );
         if switching && self.screen == Screen::Chat && !self.save_draft() {
             return false;
@@ -1530,20 +2191,45 @@ impl App {
     }
 
     fn submit(&mut self, actions: &mpsc::Sender<Action>, kind: QueuedInputKind) -> bool {
-        if (!self.pending || self.compaction.is_some())
-            && !(kind == QueuedInputKind::FollowUp
-                && (self.is_working() || self.compaction.is_some()))
-            && self.submit_shell(actions)
+        // Alt+Enter during a turn or compaction is the upstream `handleFollowUp`, which passes the text
+        // on as a follow-up message, so neither `/debug` nor `!` runs there.
+        let follow_up =
+            kind == QueuedInputKind::FollowUp && (self.is_working() || self.compaction.is_some());
+        // Otherwise `/debug` is handled before every other command, template and prompt,
+        // whatever the chat is doing, and leaves it out of the input history.
+        if !follow_up && debug::is_command(self.editor.text()) {
+            // Upstream always has a session here. Without a chat, the screen may still name one just
+            // deleted, which must not reach the file if it was ephemeral.
+            if self.session.is_none() {
+                self.status = debug::NO_CHAT.into();
+                return false;
+            }
+            self.input.menu.close();
+            self.editor.take();
+            self.write_debug_log();
+            return false;
+        }
+        if (!self.pending || self.compaction.is_some()) && !follow_up && self.submit_shell(actions)
         {
             return false;
         }
         if self.pending {
-            if self.compaction.is_some() && self.editor.text().trim() == "/quit" {
+            let input = self.editor.text().trim();
+            if self.compaction.is_some() && input == "/quit" {
                 return true;
+            }
+            // `/permissions` writes the settings itself, without the daemon.
+            if input.split(char::is_whitespace).next() == Some("/permissions") {
+                let input = input.to_owned();
+                return self.command(&input, actions);
+            }
+            if let Some(quit) = self.reload_while_pending(actions) {
+                return quit;
             }
             self.status = "Waiting for the command receipt; your draft is preserved.".into();
             return false;
         }
+        self.refresh_security();
         let text = self.editor.text().to_owned();
         if text.trim().is_empty() {
             return false;
@@ -1555,17 +2241,22 @@ impl App {
             .unwrap_or_default();
         let input = text.trim_start();
         if input.starts_with('/') && !UserPrompt::starts_with_attachment(input, &files) {
-            // Pi resolves built-ins first, then extension commands, then templates.
+            // Built-ins resolve first, then extension commands, then templates.
             if let Some((extension, command, arguments)) = self.extension_command(input) {
                 return self.run_extension_command(extension, command, arguments, actions);
             }
+            // The reference agent sends every `/skill:` command for expansion,
+            // also one for a skill the listing does not have.
             let template = crate::prompt_template_name(input).is_some_and(|name| {
-                self.resources
-                    .templates
-                    .iter()
-                    .any(|template| template.name == name)
+                name.starts_with("skill:")
+                    || self
+                        .resources
+                        .templates
+                        .iter()
+                        .any(|template| template.name == name)
             });
-            if !template {
+            // `/debug` is not one of Quip's commands, and it queues as text.
+            if !template && !(follow_up && debug::is_command(input)) {
                 return self.command(input, actions);
             }
         }
@@ -1651,18 +2342,17 @@ impl App {
         match command {
             "/quit" => return true,
             "/reload" => {
-                let Some(session) = &self.session else {
-                    self.status = "Open a chat before reloading its resources.".into();
-                    return false;
-                };
-                if !self.send(actions, Action::ReloadResources(session.id)) {
+                if !self.start_reload(actions) {
                     return false;
                 }
-                self.pending = true;
-                self.status = "Reloading resources...".into();
             }
-            "/agents" => {
-                let action = match agents::Action::parse(argument) {
+            "/agents" | "/reconcile" | "/jobs" => {
+                let parsed = match command {
+                    "/reconcile" => agents::parse_reconcile(argument),
+                    "/jobs" => agents::parse_jobs(argument),
+                    _ => agents::Action::parse(argument),
+                };
+                let action = match parsed {
                     Ok(action) => action,
                     Err(message) => {
                         self.status = message.into();
@@ -1670,8 +2360,12 @@ impl App {
                     }
                 };
                 let Some(session) = self.session.clone() else {
-                    self.status = "Open a chat before using /agents.".into();
+                    self.status = format!("Open a chat before using {command}.");
                     return false;
+                };
+                let ceiling = match action {
+                    agents::Action::List(_) => self.agent_permissions(),
+                    _ => None,
                 };
                 if !self.send(
                     actions,
@@ -1679,6 +2373,7 @@ impl App {
                         session,
                         action,
                         draft: text.into(),
+                        ceiling,
                     },
                 ) {
                     return false;
@@ -1717,17 +2412,38 @@ impl App {
                     self.status = "Contacting the goal controller...".into();
                 }
             }
-            "/settings" | "/qwen-settings" => self.open_settings(),
+            "/mcp" => {
+                if !self.open_mcp(argument, actions) {
+                    return false;
+                }
+            }
+            "/settings" => self.open_settings(),
+            "/trust" => {
+                if !self.open_trust(actions) {
+                    return false;
+                }
+            }
+            "/probe" => {
+                self.settings = None;
+                self.models.modal = None;
+                if matches!(argument, "instances" | "--instances-only") {
+                    self.probe_instances();
+                } else if let Some(message) = self.probe.command(argument) {
+                    self.status = message;
+                }
+                self.send_probe_requests(actions);
+            }
             "/model" => self.request_chat_model(actions, models::Request::Model(argument.into())),
             "/effort" => self.request_chat_model(actions, models::Request::Effort(argument.into())),
             "/thinking" => {
                 self.request_chat_model(actions, models::Request::Thinking(argument.into()))
             }
+            "/permissions" => self.permissions_command(argument),
             "/scoped-models" if argument.is_empty() => {
                 self.request_chat_model(actions, models::Request::Scope);
             }
             "/scoped-models" => self.status = "Usage: /scoped-models".into(),
-            "/appearance" | "/pi-settings" => {
+            "/appearance" => {
                 self.open_settings();
                 if let Some(modal) = &mut self.settings {
                     modal.open_appearance();
@@ -1752,7 +2468,7 @@ impl App {
                 self.transcript.show_hotkeys(self.fullscreen);
             }
             "/copy" if argument.is_empty() => {
-                if !self.copy_last_assistant(actions) {
+                if !self.copy_last_assistant(actions, false) {
                     return false;
                 }
             }
@@ -1794,7 +2510,9 @@ impl App {
             }
             "/new" => {
                 let cwd = match self.session.as_ref() {
-                    Some(session) => PathBuf::from(&session.cwd),
+                    // Where the chat runs, as the upstream runtime directory after
+                    // "Continue in".
+                    Some(session) => PathBuf::from(session.effective_cwd()),
                     None => match std::env::current_dir() {
                         Ok(cwd) => cwd,
                         Err(error) => {
@@ -1841,7 +2559,7 @@ impl App {
                         "Failed to export session: ephemeral chats are not saved",
                     );
                 }
-                // Pi expands `~` and `file://` and writes relative paths here.
+                // `~` and `file://` expand, and relative paths are written here.
                 let path = path_argument(argument).map(|path| quip_runtime::normalize_path(&path));
                 let format = path
                     .as_deref()
@@ -1885,6 +2603,11 @@ impl App {
                     self.notice("No chat attached.".into());
                 }
             }
+            "/env" => {
+                if !self.environment_command(argument, actions) {
+                    return false;
+                }
+            }
             "/older" => {
                 if let Some(id) = self.transcript.oldest_id() {
                     self.send(actions, Action::Older(id));
@@ -1899,6 +2622,12 @@ impl App {
             {
                 self.status = format!("{command} is unavailable in this build.");
             }
+            _ if self.relisting_extension_commands(actions) => {
+                self.status = format!(
+                    "Agent permissions changed; listing extension commands again. Try {command} again in a moment."
+                );
+                return false;
+            }
             _ => {
                 self.status = format!("Unknown command {command}. Type / for commands.");
                 return false;
@@ -1909,7 +2638,7 @@ impl App {
         false
     }
 
-    /// Pi's `showError` for a command it refuses: a red line in the
+    /// The upstream `showError` for a command it refuses: a red line in the
     /// transcript, and the editor clears.
     fn command_error(&mut self, text: &str, message: &str) -> bool {
         self.status.clear();
@@ -1918,29 +2647,6 @@ impl App {
         self.editor.take();
         false
     }
-}
-
-/// Pi's final retry error (EP §9.3), once, when a retry this client saw in
-/// progress fails: `Error: Retry failed after 3 attempts: Claude is
-/// overloaded`.
-fn retry_failure(before: Option<&Run>, after: Option<&Run>) -> Option<String> {
-    let (before, after) = (before?, after?);
-    let live = before.id == after.id
-        && before
-            .model_retry
-            .as_ref()
-            .is_some_and(quip_types::ModelRetry::is_live);
-    let retry = after.model_retry.as_ref()?;
-    (live
-        && matches!(retry.status, quip_types::ModelRetryStatus::Failed { .. })
-        && retry.attempt > 0)
-        .then(|| {
-            format!(
-                "Error: Retry failed after {} attempts: {}",
-                retry.attempt,
-                crate::transcript::safe_text(&retry.error)
-            )
-        })
 }
 
 fn git_branch(cwd: &Path) -> Option<String> {
@@ -1955,7 +2661,7 @@ fn git_branch(cwd: &Path) -> Option<String> {
         .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
-/// Pi's path argument: a quoted path up to its closing quote, or the first
+/// The path argument: a quoted path up to its closing quote, or the first
 /// whitespace-separated word. An unclosed quote yields no path.
 fn path_argument(argument: &str) -> Option<String> {
     let argument = argument.trim_start();
@@ -1980,8 +2686,29 @@ fn path_argument(argument: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::palette::role;
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-    use ratatui::{Terminal, backend::TestBackend, style::Modifier};
+    use ratatui::{
+        Terminal,
+        backend::TestBackend,
+        style::{Modifier, Style},
+    };
+
+    /// A chat opened with no daemon listening fails before it touches the
+    /// terminal, with the error the CLI exits 8 for.
+    #[tokio::test]
+    async fn opening_a_chat_without_a_daemon_is_unreachable() {
+        let root = tempfile::tempdir().unwrap();
+        let paths =
+            RuntimePaths::new(root.path().join("state"), root.path().join("config")).unwrap();
+        let error = crate::run(paths, crate::LaunchMode::Resume { session: None })
+            .await
+            .expect_err("no daemon is running");
+        assert!(matches!(error, TuiError::Unreachable(_)), "{error}");
+        assert!(error.to_string().contains("quip daemon run"), "{error}");
+    }
+
+    mod probe;
 
     #[test]
     fn logo_holds_the_front_face_then_wraps_after_one_turn() {
@@ -2017,6 +2744,7 @@ mod tests {
                 created_at: 1,
                 updated_at: 2,
                 archived: false,
+                binding: None,
             }),
             branch: Branch {
                 id: branch_id,
@@ -2026,6 +2754,8 @@ mod tests {
             },
             nodes: Vec::new(),
             run: None,
+            summaries: Vec::new(),
+            names: Default::default(),
         });
         app
     }
@@ -2039,6 +2769,7 @@ mod tests {
             reason: None,
             pause_requested: false,
             pause_reason: None,
+            final_response: None,
             model_retry: None,
         }
     }
@@ -2083,24 +2814,120 @@ mod tests {
                 thinking: "high".into(),
                 context_tokens: 1_048_576,
                 automatic_compaction: true,
+                context_policy: None,
             },
             context_limit: 1_048_576,
             context_choices: vec![16_384, 32_768, 65_536, 131_072, 262_144, 524_288, 1_048_576],
             context_reason: "configured backend limit".into(),
-            context_hint: "Raising it requires a larger context_tokens in the backend settings and a daemon restart."
+            context_hint: "Raising it requires a larger context_tokens in the backend settings."
                 .into(),
+            context_conservative: false,
             default_thinking: Some(ReasoningLevel::High),
+            thinking_default: Some("high".into()),
+            switch_thinking: Default::default(),
             providers: Vec::new(),
         }
     }
 
-    fn chat_model_update(app: &mut App, state: &ChatModelState, change: Option<ChatModelChange>) {
+    pub(super) fn chat_model_update(
+        app: &mut App,
+        state: &ChatModelState,
+        change: Option<ChatModelChange>,
+    ) {
         app.update(Update::ChatModels {
             session_id: state.session_id,
             state: Some(Box::new(state.clone())),
             change,
             error: None,
         });
+    }
+
+    /// A daemon at an unmeasured host's conservative ceiling is announced
+    /// once, with the compaction it causes and `quip probe`, including one
+    /// that an automatic update relaunched below the previous limit; a
+    /// measured or configured ceiling is not.
+    #[test]
+    fn a_conservative_context_ceiling_is_announced_once_per_ceiling() {
+        let announced = |app: &mut App| -> Vec<String> {
+            app.transcript
+                .rows(2_000)
+                .iter()
+                .map(ToString::to_string)
+                .filter(|row| row.contains("conservative default"))
+                .collect()
+        };
+        let mut app = attached();
+        let mut state = model_state(&app);
+        // The daemon before the update ran the configured limit.
+        chat_model_update(&mut app, &state, None);
+        assert!(announced(&mut app).is_empty());
+
+        // The relaunched daemon runs the fallback; refreshes repeat it.
+        let conservative = |state: &mut ChatModelState| {
+            state.context_limit = 262_144;
+            state.display.context_tokens = 262_144;
+            state.context_choices = vec![16_384, 32_768, 65_536, 131_072, 262_144];
+            state.context_reason =
+                "conservative automatic limit; not measured on this host; configured 1,048,576"
+                    .into();
+            state.context_conservative = true;
+        };
+        conservative(&mut state);
+        chat_model_update(&mut app, &state, None);
+        chat_model_update(&mut app, &state, None);
+        let shown = announced(&mut app);
+        assert_eq!(shown.len(), 1, "{shown:?}");
+        assert!(
+            shown[0].contains(
+                "Context ceiling: 262,144 tokens, a conservative default until `quip probe` \
+                 measures this hardware (conservative automatic limit; not measured on this \
+                 host; configured 1,048,576). A chat longer than 262,144 tokens compacts at its \
+                 next turn, which replaces older messages with a summary. Run `quip probe` in a \
+                 terminal"
+            ),
+            "{}",
+            shown[0]
+        );
+
+        // A measurement ends it, and a later fallback is announced again.
+        state.context_conservative = false;
+        state.context_reason = "measured on 2026-12-09; configured 1,048,576".into();
+        chat_model_update(&mut app, &state, None);
+        assert_eq!(announced(&mut app).len(), 1);
+        conservative(&mut state);
+        chat_model_update(&mut app, &state, None);
+        assert_eq!(announced(&mut app).len(), 2);
+    }
+
+    #[test]
+    fn the_footer_shows_why_a_working_run_waits_for_the_gpu() {
+        let mut app = attached();
+        let location = |app: &mut App| {
+            let output = app.inline_document(240, 32);
+            output[output.len() - 2].to_string()
+        };
+        let message = "GPU has 21,300 MiB free; the 184,320-token context needs 23,968 MiB. \
+                       Process 48213 (python3) uses 2,600 MiB.";
+        app.update(Update::Run(Some(running(&app))));
+        app.update(Update::GpuWait(Some(message.into())));
+        assert!(
+            location(&mut app).ends_with(&format!(" • waiting for GPU: {message}")),
+            "{}",
+            location(&mut app)
+        );
+        // The segment is truncated with the rest of the line.
+        let narrow = app.inline_document(60, 32);
+        let narrow = narrow[narrow.len() - 2].to_string();
+        assert!(narrow.ends_with("..."), "{narrow}");
+
+        app.update(Update::GpuWait(None));
+        assert!(!location(&mut app).contains("waiting for GPU"));
+        app.update(Update::GpuWait(Some(message.into())));
+        let mut paused = running(&app);
+        paused.state = RunState::Paused;
+        app.update(Update::Run(Some(paused)));
+        assert_eq!(app.gpu_wait, None);
+        assert!(!location(&mut app).contains("waiting for GPU"));
     }
 
     #[test]
@@ -2181,7 +3008,7 @@ mod tests {
         );
     }
 
-    fn panel_text(app: &App, width: u16) -> String {
+    pub(super) fn panel_text(app: &App, width: u16) -> String {
         app.model_rows(width, 40)
             .unwrap()
             .0
@@ -2191,7 +3018,7 @@ mod tests {
             .join("\n")
     }
 
-    fn sent_change(messages: &mut mpsc::Receiver<Action>) -> ChatModelChange {
+    pub(super) fn sent_change(messages: &mut mpsc::Receiver<Action>) -> ChatModelChange {
         let Action::SetChatModels(update) = messages.try_recv().unwrap() else {
             panic!("expected a chat model update");
         };
@@ -2212,8 +3039,9 @@ mod tests {
             "→ ✓ qwen-abliterated",
             "  Effort   off · low · ●high · xhigh",
             "  Context  16k ─ 33k ─ 66k ─ 131k ─ 262k ─ 524k ─ ●1.0M (max)",
-            "Effective ceiling 1,048,576 tokens (configured backend limit). Raising it requires a larger",
-            "in the backend settings and a daemon restart.",
+            "Effective ceiling 1,048,576 tokens (configured backend limit). Raising it requires a larger \
+             context_tokens",
+            "in the backend settings.",
         ] {
             assert!(text.contains(expected), "missing {expected:?} in\n{text}");
         }
@@ -2327,7 +3155,7 @@ mod tests {
         state.display.thinking = "low".into();
         chat_model_update(&mut app, &state, Some(change));
         assert_eq!(app.status, "Effort: low");
-        // /thinking keeps Pi's wording and its own selector.
+        // /thinking keeps the upstream wording and its own selector.
         app.command("/thinking", &actions);
         assert!(panel_text(&app, 110).contains("Thinking Level"));
     }
@@ -2360,7 +3188,7 @@ mod tests {
     }
 
     /// `model_state` with Claude Opus 5.5 listed through a gateway (EP §6.2).
-    fn claude_state(app: &App) -> ChatModelState {
+    pub(super) fn claude_state(app: &App) -> ChatModelState {
         let mut state = model_state(app);
         state.models.push(ChatModel {
             id: "claude/claude-opus-5-5".into(),
@@ -2412,7 +3240,7 @@ mod tests {
     }
 
     /// The chat on Claude Opus 5.5 at its default effort and ceiling.
-    fn on_claude(state: &mut ChatModelState) {
+    pub(super) fn on_claude(state: &mut ChatModelState) {
         state.preferences.model = Some("claude/claude-opus-5-5".into());
         state.display.model = "claude/claude-opus-5-5".into();
         state.display.thinking = "medium".into();
@@ -2712,7 +3540,7 @@ mod tests {
     }
 
     #[test]
-    fn a_scheduled_retry_counts_down_and_a_failed_one_leaves_pi_error() {
+    fn a_scheduled_retry_counts_down_and_a_failed_one_leaves_an_error() {
         let mut app = attached();
         let mut run = running(&app);
         run.state = RunState::Waiting;
@@ -2728,10 +3556,6 @@ mod tests {
                 eligible_at: now + 4_500,
             },
         });
-        assert_eq!(
-            render::retry_message(&run, now).as_deref(),
-            Some("Retrying (1/3) in 5s... (escape to cancel)")
-        );
         app.update(Update::Run(Some(run.clone())));
         let dock = app
             .inline_document(120, 32)
@@ -2763,7 +3587,18 @@ mod tests {
             "{text}"
         );
         // A refresh of the same failed run adds nothing.
-        assert_eq!(retry_failure(Some(&failed), Some(&failed)), None);
+        app.update(Update::Run(Some(failed.clone())));
+        let text = app
+            .inline_document(160, 40)
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(
+            text.matches("Error: Retry failed after 3 attempts").count(),
+            1,
+            "{text}"
+        );
     }
 
     #[test]
@@ -2775,7 +3610,7 @@ mod tests {
         chat_model_update(&mut app, &state, None);
         let (actions, mut messages) = mpsc::channel(4);
         app.command("/model", &actions);
-        // Up from the first model wraps to the context row, like Pi's lists.
+        // Up from the first model wraps to the context row, like the other lists.
         app.key(key(KeyCode::Up, KeyModifiers::NONE), &actions);
         let text = panel_text(&app, 110);
         assert!(
@@ -3184,6 +4019,8 @@ mod tests {
             branch,
             nodes: vec![node],
             older: false,
+            summaries: Vec::new(),
+            names: Default::default(),
         });
         assert!(app.shells.is_empty());
         app.update(Update::Shell(Box::new(record.clone())));
@@ -3191,6 +4028,183 @@ mod tests {
         record.request.branch_id = BranchId::new();
         app.update(Update::Shell(Box::new(record)));
         assert!(app.shells.is_empty());
+    }
+
+    #[test]
+    fn tool_facts_follow_the_history_window_and_merge_later_changes() {
+        let mut app = attached();
+        let branch = app.branch.clone().unwrap();
+        let summary = |call_id: &str, state| ToolSummary {
+            call_id: call_id.into(),
+            tool_id: ToolInvocationId::new(),
+            run_id: None,
+            name: "bash".into(),
+            state,
+            is_error: None,
+            uncertain: false,
+            exit_code: None,
+            wall_ms: None,
+            lines: None,
+            diff: None,
+            created: None,
+            has_patch: false,
+            job: None,
+        };
+        let history = |summaries| Update::History {
+            branch: branch.clone(),
+            nodes: Vec::new(),
+            older: false,
+            summaries,
+            names: Default::default(),
+        };
+        app.update(history(vec![
+            summary("a", ToolState::Settled),
+            summary("b", ToolState::Started),
+        ]));
+        app.update(Update::ToolSummaries(vec![summary(
+            "b",
+            ToolState::Settled,
+        )]));
+        let mut states = app
+            .tool_summaries
+            .values()
+            .map(|summary| (summary.call_id.as_str(), summary.state))
+            .collect::<Vec<_>>();
+        states.sort_unstable_by_key(|(call_id, _)| *call_id);
+        assert_eq!(
+            states,
+            [("a", ToolState::Settled), ("b", ToolState::Settled)]
+        );
+        app.update(history(vec![summary("c", ToolState::Prepared)]));
+        assert_eq!(
+            app.tool_summaries.keys().collect::<Vec<_>>(),
+            [&"c".to_owned()]
+        );
+    }
+
+    /// Only an ephemeral chat's unknown outcome names `quip run
+    /// reconcile-effect`, which reads ephemeral effects only.
+    #[test]
+    fn an_unknown_outcome_names_the_reconcile_command_only_in_an_ephemeral_chat() {
+        let existing = attached();
+        let session = existing.session.unwrap();
+        let branch = existing.branch.unwrap();
+        let mut message = Message::text(Role::Assistant, "");
+        message.content = vec![ContentBlock::ToolCall {
+            call_id: "u1".into(),
+            name: "bash".into(),
+            arguments: serde_json::json!({"command": "make migrate"}),
+            item: None,
+        }];
+        let node = ConversationNode {
+            id: NodeId::new(),
+            session_id: session.id,
+            branch_id: branch.id,
+            parent: None,
+            payload: NodePayload::Message(message),
+            created_at: 1,
+        };
+        let summary = ToolSummary {
+            call_id: "u1".into(),
+            tool_id: ToolInvocationId::new(),
+            run_id: Some(RunId::new()),
+            name: "bash".into(),
+            state: ToolState::OutcomeUnknown,
+            is_error: None,
+            uncertain: true,
+            exit_code: None,
+            wall_ms: None,
+            lines: None,
+            diff: None,
+            created: None,
+            has_patch: false,
+            job: None,
+        };
+        let mut app = App::default();
+        for ephemeral in [true, false, true] {
+            app.update(Update::Attached {
+                ephemeral,
+                session: Box::new(session.clone()),
+                branch: branch.clone(),
+                nodes: vec![node.clone()],
+                run: None,
+                summaries: vec![summary.clone()],
+                names: Default::default(),
+            });
+            let shown = drawn_screen(&mut app, 200, 24);
+            assert!(shown.contains("Outcome unknown."), "{shown}");
+            assert_eq!(
+                shown.contains("quip run reconcile-effect"),
+                ephemeral,
+                "{shown}"
+            );
+        }
+    }
+
+    #[test]
+    fn tool_result_images_are_sized_through_the_worker_one_batch_at_a_time() {
+        let mut app = attached();
+        // Full boxes, which Ctrl+O expands to the image line; with `reads`
+        // on, a read keeps its collapsed header.
+        app.apply_appearance(quip_types::Appearance::full());
+        let (tx, mut rx) = mpsc::channel(16);
+        let branch = app.branch.clone().unwrap();
+        let source = BlobRef {
+            sha256: "a".repeat(64),
+            byte_length: 2_048,
+            media_type: "image/png".into(),
+        };
+        let mut call = Message::text(Role::Assistant, "");
+        call.content = vec![ContentBlock::ToolCall {
+            call_id: "call".into(),
+            name: "read".into(),
+            arguments: serde_json::json!({"path": "chart.png"}),
+            item: None,
+        }];
+        let mut result = Message::text(Role::Tool, "");
+        result.content = vec![ContentBlock::Image {
+            source: source.clone(),
+        }];
+        result.tool_call_id = Some("call".into());
+        let nodes = [call, result]
+            .into_iter()
+            .map(|message| ConversationNode {
+                id: NodeId::new(),
+                session_id: branch.session_id,
+                branch_id: branch.id,
+                parent: None,
+                payload: NodePayload::Message(message),
+                created_at: 1,
+            })
+            .collect();
+        app.update(Update::History {
+            branch,
+            nodes,
+            older: false,
+            summaries: Vec::new(),
+            names: Default::default(),
+        });
+        app.read_image_dimensions(&tx);
+        assert!(
+            matches!(rx.try_recv(), Ok(Action::ImageDimensions(sources)) if sources == [source.clone()])
+        );
+        app.read_image_dimensions(&tx);
+        assert!(rx.try_recv().is_err());
+        app.event(
+            Event::Key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL)),
+            &tx,
+        );
+        assert!(drawn_screen(&mut app, 80, 20).contains(" [Image: [image/png]] "));
+        app.update(Update::ImageDimensions(vec![(
+            source.sha256.clone(),
+            Some(quip_types::image::ImageDimensions {
+                width: 800,
+                height: 600,
+            }),
+        )]));
+        app.read_image_dimensions(&tx);
+        assert!(rx.try_recv().is_err());
+        assert!(drawn_screen(&mut app, 80, 20).contains(" [Image: [image/png] 800x600] "));
     }
 
     #[test]
@@ -3204,6 +4218,8 @@ mod tests {
             branch: existing.branch.unwrap(),
             nodes: Vec::new(),
             run: None,
+            summaries: Vec::new(),
+            names: Default::default(),
         });
         assert_eq!(app.editor.text(), "edited draft");
     }
@@ -3265,6 +4281,7 @@ mod tests {
             goal: Some(GoalCard {
                 objective: "Fix the λ parser".into(),
                 status: GoalStatusKind::Waiting,
+                blocked_on: None,
             }),
             first_prompt: None,
             message_count: 0,
@@ -3439,14 +4456,15 @@ mod tests {
                 name: "review".into(),
                 description: "Review changes".into(),
                 argument_hint: Some("<branch>".into()),
-                path: "/project/.pi/prompts/review.md".into(),
+                path: "/project/.quip/prompts/review.md".into(),
+                scope: None,
             }],
             diagnostics: vec!["fixture warning".into()],
+            ..Default::default()
         };
         app.update(Update::Resources {
             session_id: id,
             inventory,
-            reloaded: false,
         });
         app.run = Some(running(&app));
         let (tx, mut rx) = mpsc::channel(2);
@@ -3456,18 +4474,57 @@ mod tests {
             matches!(rx.try_recv().unwrap(), Action::QueueInput {kind: QueuedInputKind::FollowUp, text, ..} if text == "/review feature")
         );
         app.update(Update::Accepted);
+        app.run = None;
         app.editor.set_text("/reload").unwrap();
         app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
-        assert!(matches!(rx.try_recv().unwrap(), Action::ReloadResources(s) if s == id));
-        app.update(Update::Resources {
+        assert!(matches!(rx.try_recv().unwrap(), Action::Reload(s) if s == id));
+        app.update(Update::Reloaded {
             session_id: id,
-            inventory: Default::default(),
-            reloaded: true,
+            result: Ok(ResourceReload {
+                inventory: Default::default(),
+                mcp: McpReload::Restarted,
+                settings: Default::default(),
+            }),
         });
+        assert!(app.poll_reload(&tx));
+        assert!(matches!(rx.try_recv().unwrap(), Action::ReadChatModels(s) if s == id));
+        assert!(matches!(rx.try_recv().unwrap(), Action::McpReloaded(s) if s == id));
         app.editor.set_text("/review now").unwrap();
         app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
         assert!(app.status.contains("Unknown command"));
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn skill_commands_go_to_the_daemon_without_a_listed_skill() {
+        let mut app = attached();
+        let (tx, mut rx) = mpsc::channel(2);
+        // The listing has no skills, and the reference agent still expands or
+        // sends the command, while a turn runs too.
+        app.editor.set_text("/skill:fixture go").unwrap();
+        app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+        assert!(
+            matches!(rx.try_recv().unwrap(), Action::Submit { text, .. } if text == "/skill:fixture go")
+        );
+        app.update(Update::Accepted);
+        app.run = Some(running(&app));
+        app.editor.set_text("/skill:").unwrap();
+        app.key(key(KeyCode::Enter, KeyModifiers::ALT), &tx);
+        assert!(
+            matches!(rx.try_recv().unwrap(), Action::QueueInput {kind: QueuedInputKind::FollowUp, text, ..} if text == "/skill:")
+        );
+        // The reference agent's error line for a skill that could not be read
+        // stays in the transcript after the command is accepted.
+        let message = "Skill \"fixture\" could not be loaded: skill body exceeds its byte limit";
+        app.update(Update::SkillLoadFailed(message.into()));
+        app.update(Update::Accepted);
+        assert!(app.status.is_empty());
+        let rows: Vec<String> = app
+            .inline_document(100, 40)
+            .iter()
+            .map(|line| line.to_string().trim_end().to_owned())
+            .collect();
+        assert!(rows.contains(&format!(" {message}")), "{rows:#?}");
     }
 
     #[test]
@@ -3655,7 +4712,8 @@ mod tests {
 
     #[test]
     fn hotkeys_are_local_and_copy_shortcut_preserves_the_composer() {
-        // Regular mode lists only Pi's tables; its keys are the ones that work.
+        // Regular mode lists only the upstream tables, plus Alt+O (D21), its one
+        // per-item key; its keys are the ones that work.
         let mut app = attached();
         let (tx, _rx) = mpsc::channel(4);
         app.fullscreen = false;
@@ -3670,6 +4728,12 @@ mod tests {
             .join("\n");
         assert!(table.contains("Keyboard Shortcuts") && table.contains("Slash commands"));
         assert!(!table.contains("Fullscreen") && !table.contains("Search transcript"));
+        let alt_o = if cfg!(target_os = "macos") {
+            "Option+O"
+        } else {
+            "Alt+O"
+        };
+        assert!(table.contains(alt_o) && table.contains("Inspect items"));
 
         let mut app = attached();
         let (tx, mut rx) = mpsc::channel(4);
@@ -3687,6 +4751,7 @@ mod tests {
             assert!(table.contains("Keyboard Shortcuts") && table.contains("Navigation"));
             assert!(table.contains("Ctrl+X") && table.contains("Ctrl+G"));
             if width == 140 {
+                assert!(table.contains("Inspect items"));
                 assert!(table.contains("Fullscreen") && table.contains("Search transcript"));
                 assert!(table.contains("Ctrl+Home") && table.contains("Jump to previous"));
             }
@@ -3699,9 +4764,10 @@ mod tests {
         );
         app.key(key(KeyCode::Char('x'), KeyModifiers::CONTROL), &tx);
         assert!(rx.try_recv().is_err());
-        app.update(Update::Clipboard(
-            "Copied last agent message to clipboard".into(),
-        ));
+        app.update(Update::Clipboard {
+            message: "Copied last agent message to clipboard".into(),
+            copied: true,
+        });
         assert!(!app.pending);
         assert_eq!(app.editor.text(), "λ unfinished");
     }
@@ -3779,7 +4845,7 @@ mod tests {
     }
 
     #[test]
-    fn path_arguments_follow_pi_quoting() {
+    fn path_arguments_follow_upstream_quoting() {
         assert_eq!(path_argument(""), None);
         assert_eq!(path_argument("out.html extra"), Some("out.html".into()));
         assert_eq!(
@@ -3792,7 +4858,7 @@ mod tests {
     }
 
     #[test]
-    fn export_command_chooses_pi_paths_and_formats() {
+    fn export_command_chooses_upstream_paths_and_formats() {
         let mut app = attached();
         let id = app.session.as_ref().unwrap().id;
         let (tx, mut rx) = mpsc::channel(4);
@@ -3842,7 +4908,7 @@ mod tests {
         ));
         app.update(Update::Transferred("done".into()));
 
-        // Refusals are Pi's error lines, and the command leaves the editor.
+        // Refusals are error lines, and the command leaves the editor.
         app.ephemeral = true;
         app.editor.set_text("/export").unwrap();
         app.command("/export", &tx);
@@ -3863,7 +4929,7 @@ mod tests {
         );
     }
 
-    fn drawn_screen(app: &mut App, width: u16, height: u16) -> String {
+    pub(super) fn drawn_screen(app: &mut App, width: u16, height: u16) -> String {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal.draw(|frame| app.draw(frame)).unwrap();
         let buffer = terminal.backend().buffer();
@@ -3875,8 +4941,327 @@ mod tests {
             .join("\n")
     }
 
+    /// The style of the first cell of `text` on the drawn screen.
+    fn cell_style(app: &mut App, width: u16, height: u16, text: &str) -> Style {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        let rows = screen(&terminal);
+        let (y, x) = rows
+            .iter()
+            .enumerate()
+            .find_map(|(y, row)| {
+                let byte = row.find(text)?;
+                Some((y, row[..byte].chars().count()))
+            })
+            .unwrap_or_else(|| panic!("{text:?} is not on screen:\n{}", rows.join("\n")));
+        terminal.backend().buffer()[(x as u16, y as u16)].style()
+    }
+
     #[test]
-    fn export_paths_expand_like_pi() {
+    fn color_replies_repaint_the_transcript_with_the_solved_system_theme() {
+        use crate::palette::fixtures;
+        let mut app = attached();
+        let nodes = vec![message(&app, Role::User, "Prompt about opal")];
+        let branch = app.branch.clone().unwrap();
+        app.update(Update::History {
+            branch,
+            nodes,
+            older: false,
+            summaries: Vec::new(),
+            names: Default::default(),
+        });
+        let mut probe = fixtures::probe(app.theme.reports().clone());
+        app.truecolor = probe.truecolor();
+        app.theme.set_truecolor(app.truecolor);
+        app.apply_theme();
+        let fallback = cell_style(&mut app, 60, 20, "Prompt about opal");
+        assert_eq!(fallback.bg, Some(ratatui::style::Color::Reset));
+
+        // No reply: the fallback stays.
+        probe.tick(|event| panic!("no keys were pending, yet {event:?} arrived"));
+        assert!(!app.take_palette(&mut probe));
+        assert_eq!(cell_style(&mut app, 60, 20, "Prompt about opal"), fallback);
+
+        for event in fixtures::replies(&fixtures::dark()) {
+            probe.filter(event, |event| panic!("a color reply leaked as {event:?}"));
+        }
+        assert!(app.take_palette(&mut probe));
+        assert_eq!(app.theme.reports(), &fixtures::dark());
+        let solved = role("userMessageBg").bg.unwrap();
+        assert!(matches!(solved, ratatui::style::Color::Rgb(..)));
+        assert_eq!(
+            cell_style(&mut app, 60, 20, "Prompt about opal").bg,
+            Some(solved)
+        );
+    }
+
+    /// A registry whose config theme directory holds `fixture`, the upstream light theme with its own
+    /// user message background, dim text and editor border.
+    fn fixture_themes() -> (tempfile::TempDir, crate::theme::ResolvedTheme) {
+        let root = tempfile::tempdir().unwrap();
+        let mut document: serde_json::Value =
+            serde_json::from_str(crate::theme::BUILTINS[1].1).unwrap();
+        document["name"] = "fixture".into();
+        document["colors"]["userMessageBg"] = "#102030".into();
+        document["colors"]["dim"] = "#405060".into();
+        document["colors"]["thinkingOff"] = "#708090".into();
+        let text = document.to_string();
+        std::fs::create_dir_all(root.path().join("themes")).unwrap();
+        std::fs::write(root.path().join("themes/fixture.json"), &text).unwrap();
+        let theme = crate::theme::file::parse("fixture", text.as_bytes()).unwrap();
+        (root, theme)
+    }
+
+    fn themed_chat(config: &Path, setting: Option<&str>) -> (App, Terminal<TestBackend>) {
+        use crate::theme::registry::{self, Sources};
+        let mut app = attached();
+        app.fullscreen = true;
+        let nodes = vec![message(&app, Role::User, "Prompt about opal")];
+        let branch = app.branch.clone().unwrap();
+        app.update(Update::History {
+            branch,
+            nodes,
+            older: false,
+            names: Default::default(),
+            summaries: Default::default(),
+        });
+        let themes = registry::build(&Sources {
+            config,
+            agent_dir: None,
+            home: None,
+            cwd: config,
+            settings: &[],
+            cli: &[],
+            no_themes: false,
+        });
+        app.theme = ThemeController::new(themes, setting.map(str::to_owned), None, None);
+        app.truecolor = true;
+        app.theme.set_truecolor(true);
+        app.apply_theme();
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        (app, terminal)
+    }
+
+    #[test]
+    fn a_saved_theme_colors_the_first_frame_and_leaves_the_logo_alone() {
+        use crate::theme::tokens;
+        use ratatui::style::Color;
+        let (root, fixture) = fixture_themes();
+        let cells = |terminal: &Terminal<TestBackend>| -> Vec<(String, Option<Color>)> {
+            terminal
+                .backend()
+                .buffer()
+                .content
+                .iter()
+                .map(|cell| (cell.symbol().to_owned(), cell.style().fg))
+                .collect()
+        };
+        // The logo's cells under the system theme, before any terminal reply.
+        let (_, terminal) = themed_chat(root.path(), None);
+        let logo_colors = crate::palette::logo().map(|style| style.fg);
+        let system = cells(&terminal);
+        let logo: Vec<usize> = (0..system.len())
+            .filter(|&index| logo_colors.contains(&system[index].1) && system[index].0 != " ")
+            .collect();
+        assert!(logo.len() > 10, "{logo:?}");
+        for (setting, theme) in [
+            ("dark", crate::theme::builtin("dark").unwrap()),
+            ("light", crate::theme::builtin("light").unwrap()),
+            ("fixture", fixture),
+        ] {
+            let (mut app, terminal) = themed_chat(root.path(), Some(setting));
+            assert_eq!(app.theme.active(), setting);
+            let color = |token| theme.color(tokens::find(token).unwrap()).terminal(true);
+            let rows = screen(&terminal);
+            let at = |text: &str| {
+                let (y, row) = rows
+                    .iter()
+                    .enumerate()
+                    .find(|(_, row)| row.contains(text))
+                    .unwrap_or_else(|| panic!("{text:?} is not on screen:\n{}", rows.join("\n")));
+                let x = row[..row.find(text).unwrap()].chars().count();
+                terminal.backend().buffer()[(x as u16, y as u16)].style()
+            };
+            assert_eq!(
+                at("Prompt about opal").bg,
+                Some(color("userMessageBg")),
+                "{setting}"
+            );
+            let version = format!("v{}", env!("CARGO_PKG_VERSION"));
+            assert_eq!(at(&version).fg, Some(color("dim")), "{setting}");
+            let border = rows
+                .iter()
+                .rposition(|row| row.chars().all(|ch| ch == '─'))
+                .unwrap();
+            assert_eq!(
+                terminal.backend().buffer()[(0, border as u16)].style().fg,
+                Some(color("thinkingOff")),
+                "{setting}"
+            );
+            let themed = cells(&terminal);
+            for &index in &logo {
+                assert_eq!(themed[index], system[index], "{setting}: logo cell {index}");
+            }
+            // The cached transcript rows follow a later theme change too.
+            app.theme = ThemeController::new(Registry::default(), None, None, None);
+            app.apply_theme();
+            assert_eq!(
+                cell_style(&mut app, 100, 30, "Prompt about opal").bg,
+                Some(Color::Reset)
+            );
+        }
+    }
+
+    #[test]
+    fn a_saved_theme_that_cannot_load_falls_back_with_the_upstream_error() {
+        let mut app = attached();
+        app.theme = ThemeController::new(
+            Registry::default(),
+            Some("absent\u{1b}]0;title\u{7}".into()),
+            None,
+            None,
+        );
+        app.apply_theme();
+        assert_eq!(app.theme.active(), "system");
+        let shown = drawn_screen(&mut app, 100, 20);
+        assert!(!shown.contains('\u{1b}'));
+        assert!(
+            shown.contains(" Error: Failed to load theme \"absent\": Theme not found: absent"),
+            "{shown}"
+        );
+        assert!(shown.contains(" Fell back to the system theme."), "{shown}");
+        // Without a saved theme there is nothing to report.
+        let mut app = attached();
+        app.apply_theme();
+        assert!(!drawn_screen(&mut app, 100, 20).contains("Error:"));
+    }
+
+    #[test]
+    fn a_theme_error_raised_over_the_picker_shows_in_the_chat_it_opens() {
+        // `quip resume` starts on the picker, which hides the transcript, and opening a chat
+        // clears the transcript's notices. Upstream runs its picker first and shows the error after.
+        let existing = attached();
+        let nodes = vec![message(&existing, Role::User, "Prompt about opal")];
+        let mut app = App {
+            screen: Screen::Picker,
+            ..App::default()
+        };
+        app.theme = ThemeController::new(Registry::default(), Some("absent".into()), None, None);
+        app.apply_theme();
+        assert_eq!(app.theme.active(), "system");
+        app.update(Update::Attached {
+            ephemeral: false,
+            session: Box::new(existing.session.clone().unwrap()),
+            branch: existing.branch.clone().unwrap(),
+            nodes,
+            run: None,
+            names: Default::default(),
+            summaries: Default::default(),
+        });
+        let shown = drawn_screen(&mut app, 100, 30);
+        let error = shown
+            .find(" Error: Failed to load theme \"absent\": Theme not found: absent")
+            .unwrap_or_else(|| panic!("{shown}"));
+        assert!(shown.contains(" Fell back to the system theme."), "{shown}");
+        // As in upstream, the error comes before the chat's history.
+        assert!(error < shown.find("Prompt about opal").unwrap(), "{shown}");
+        assert!(app.held_errors.is_empty());
+    }
+
+    #[test]
+    fn diagnostic_rows_draw_with_the_upstream_tokens() {
+        use crate::palette::{ActiveStyles, fixtures, with_styles};
+        use ratatui::style::Color;
+        // Rows Quip once drew in fixed colors use the token of each row's upstream counterpart, with
+        // the ANSI fallback and with colors solved from the terminal's reports.
+        let mut app = attached();
+        let branch = app.branch.clone().unwrap();
+        let node = |payload| ConversationNode {
+            id: NodeId::new(),
+            parent: None,
+            session_id: branch.session_id,
+            branch_id: branch.id,
+            created_at: 1,
+            payload,
+        };
+        let mut first = message(&app, Role::User, "Prompt about opal");
+        first.parent = Some(NodeId::new());
+        let nodes = vec![
+            first,
+            node(NodePayload::InterruptedAssistant {
+                run_id: RunId::new(),
+                content: vec![
+                    ContentBlock::text("partial answer"),
+                    ContentBlock::ToolCall {
+                        call_id: "incomplete".into(),
+                        name: "write".into(),
+                        arguments: serde_json::json!({"path": "not-executed"}),
+                        item: None,
+                    },
+                ],
+                model: None,
+                usage: None,
+                reason: "stream ended".into(),
+                partial_response: serde_json::json!({"raw": "fragment"}),
+                failure: None,
+            }),
+            node(NodePayload::CustomMessage {
+                kind: "note".into(),
+                content: vec![ContentBlock::text("## Custom heading\n\ncustom body")],
+                display: true,
+            }),
+            node(NodePayload::ImportedOpaque {
+                source_format: "other-x".into(),
+                original: serde_json::json!({}),
+            }),
+        ];
+        app.update(Update::History {
+            branch: branch.clone(),
+            nodes,
+            older: false,
+            summaries: Vec::new(),
+            names: Default::default(),
+        });
+        let check = |app: &mut App| {
+            let bold = |name| role(name).add_modifier(Modifier::BOLD);
+            for (text, token) in [
+                ("[Earlier saved history", role("dim")),
+                ("Interrupted assistant output", bold("error")),
+                ("stream ended", role("error")),
+                ("Unexecuted tool fragment: write", bold("warning")),
+                ("not-executed", role("warning")),
+                ("Incomplete provider details", role("dim")),
+                ("[note]", bold("customMessageLabel")),
+                ("Custom heading", bold("mdHeading")),
+                ("custom body", role("customMessageText")),
+                ("Imported entry", bold("dim")),
+                ("Unsupported other-x payload", role("dim")),
+            ] {
+                let cell = cell_style(app, 100, 60, text);
+                assert_eq!(cell.fg, Some(token.fg.unwrap_or(Color::Reset)), "{text}");
+                assert_eq!(cell.add_modifier, token.add_modifier, "{text}: {cell:?}");
+            }
+        };
+        app.update_theme();
+        assert_eq!(role("dim").add_modifier, Modifier::DIM);
+        check(&mut app);
+        with_styles(ActiveStyles::system(&fixtures::dark(), true), || {
+            app.update_theme();
+            assert_eq!(role("dim").fg, Some(Color::Rgb(127, 127, 127)));
+            check(&mut app);
+        });
+        // The upstream themes share colors between some tokens; a theme with one color per token tells
+        // custom labels from the accent and dim text from muted text.
+        with_styles(fixtures::distinct(), || {
+            app.update_theme();
+            assert_ne!(role("customMessageLabel"), role("accent"));
+            check(&mut app);
+        });
+    }
+
+    #[test]
+    fn export_paths_expand_like_upstream() {
         let mut app = attached();
         let (tx, mut rx) = mpsc::channel(4);
         let home = std::env::home_dir().unwrap();
@@ -3910,7 +5295,7 @@ mod tests {
     }
 
     #[test]
-    fn import_command_requires_a_path_and_confirms_like_pi() {
+    fn import_command_requires_a_path_and_confirms_like_upstream() {
         let mut app = attached();
         let (tx, mut rx) = mpsc::channel(4);
         app.editor.set_text("/import").unwrap();
@@ -3924,7 +5309,7 @@ mod tests {
             "{shown}"
         );
 
-        // Pi asks before replacing the open chat; No, Escape, and Ctrl+C cancel.
+        // The command asks before replacing the open chat; No, Escape, and Ctrl+C cancel.
         for cancel in [
             vec![
                 key(KeyCode::Down, KeyModifiers::NONE),
@@ -4016,7 +5401,7 @@ mod tests {
     }
 
     #[test]
-    fn import_questions_wrap_long_paths_like_pi_text() {
+    fn import_questions_wrap_long_paths_like_text_components() {
         let mut app = attached();
         let (tx, _rx) = mpsc::channel(4);
         let path = "/archive/projects/session-transfer-importer/staging/export-2026-12-09.jsonl";
@@ -4056,7 +5441,7 @@ mod tests {
     }
 
     #[test]
-    fn missing_import_directory_offers_pi_fork_or_cancel() {
+    fn missing_import_directory_offers_upstream_fork_or_cancel() {
         let mut app = attached();
         let (tx, mut rx) = mpsc::channel(4);
         let missing = || Update::ImportDirectoryMissing {
@@ -4101,6 +5486,59 @@ mod tests {
     }
 
     #[test]
+    fn the_footer_session_report_new_and_branch_follow_where_the_chat_runs() {
+        let root = tempfile::tempdir().unwrap();
+        let elsewhere = root.path().join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        let git = std::process::Command::new("git")
+            .args(["init", "--quiet", "-b", "moved-branch"])
+            .current_dir(&elsewhere)
+            .status()
+            .unwrap();
+        assert!(git.success());
+        let elsewhere = elsewhere.canonicalize().unwrap();
+        let mut app = attached();
+        let shown = drawn_screen(&mut app, 120, 24);
+        assert!(shown.contains("/project with spaces"), "{shown}");
+        // "Continue in" another directory: the stored directory stays the
+        // chat's identity, and everything that shows where it runs follows
+        // the override.
+        let mut session = app.session.clone().unwrap();
+        session.binding = Some(SessionBinding {
+            environment_revision: 1,
+            environment_bound_at: 5,
+            environment_source: EnvironmentSource::Created,
+            cwd_override: Some(elsewhere.to_str().unwrap().into()),
+        });
+        session.metadata_revision += 1;
+        app.update(Update::Session(session.clone()));
+        let shown = drawn_screen(&mut app, 120, 24);
+        let footer = shown
+            .lines()
+            .find(|row| row.contains("elsewhere"))
+            .unwrap_or_else(|| panic!("{shown}"));
+        assert!(footer.contains("(moved-branch)"), "{shown}");
+        assert!(!shown.contains("/project with spaces"), "{shown}");
+
+        app.update(Update::SessionStats {
+            session_id: session.id,
+            stats: SessionStats::default(),
+        });
+        let shown = drawn_screen(&mut app, 200, 40);
+        assert!(
+            shown.contains(&format!("Directory: {}", elsewhere.display())),
+            "{shown}"
+        );
+
+        let (tx, mut rx) = mpsc::channel(1);
+        app.command("/new", &tx);
+        assert!(
+            matches!(rx.try_recv(), Ok(Action::New { cwd, .. }) if cwd == elsewhere),
+            "/new starts where the chat runs"
+        );
+    }
+
+    #[test]
     fn renders_untrusted_labels_and_small_terminals_without_control_sequences() {
         let mut app = attached();
         app.session.as_mut().unwrap().name = "evil\x1b]52;c;secret\x07 title".into();
@@ -4134,7 +5572,11 @@ mod tests {
     }
 
     /// A fullscreen chat of `turns` prompts and three-line replies, drawn once.
-    fn fullscreen_chat(turns: usize, width: u16, height: u16) -> (App, Terminal<TestBackend>) {
+    pub(super) fn fullscreen_chat(
+        turns: usize,
+        width: u16,
+        height: u16,
+    ) -> (App, Terminal<TestBackend>) {
         let mut app = attached();
         app.fullscreen = true;
         let nodes = chat_nodes(&app, turns);
@@ -4143,6 +5585,8 @@ mod tests {
             branch,
             nodes,
             older: false,
+            summaries: Vec::new(),
+            names: Default::default(),
         });
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal.draw(|frame| app.draw(frame)).unwrap();
@@ -4164,7 +5608,7 @@ mod tests {
             .collect()
     }
 
-    fn screen(terminal: &Terminal<TestBackend>) -> Vec<String> {
+    pub(super) fn screen(terminal: &Terminal<TestBackend>) -> Vec<String> {
         let buffer = terminal.backend().buffer();
         (0..buffer.area.height)
             .map(|y| {
@@ -4175,7 +5619,7 @@ mod tests {
             .collect()
     }
 
-    fn redraw(app: &mut App, terminal: &mut Terminal<TestBackend>) {
+    pub(super) fn redraw(app: &mut App, terminal: &mut Terminal<TestBackend>) {
         terminal.draw(|frame| app.draw(frame)).unwrap();
     }
 
@@ -4185,7 +5629,7 @@ mod tests {
         }
     }
 
-    fn wheel(kind: MouseEventKind, column: u16, row: u16) -> Event {
+    pub(super) fn wheel(kind: MouseEventKind, column: u16, row: u16) -> Event {
         Event::Mouse(crossterm::event::MouseEvent {
             kind,
             column,
@@ -4330,7 +5774,7 @@ mod tests {
                 .modifier
                 .contains(Modifier::UNDERLINED)
         );
-        // Like Pi, navigation applies once per frame.
+        // Navigation applies once per frame.
         app.event(wheel(left, next, 3), &tx);
         app.event(wheel(left, next, 3), &tx);
         redraw(&mut app, &mut terminal);
@@ -4338,12 +5782,14 @@ mod tests {
         app.event(wheel(left, next, 3), &tx);
         redraw(&mut app, &mut terminal);
         assert!(screen(&terminal)[2].contains(" 12/12 │"));
-        // Leaving a label clears its hover; other clicks fall through.
+        // Leaving a label clears its hover; other clicks fall through to the
+        // transcript selection.
         assert_eq!(
             app.event(wheel(MouseEventKind::Moved, 2, 10), &tx),
             (false, true)
         );
-        assert_eq!(app.event(wheel(left, 2, 10), &tx), (false, false));
+        assert_eq!(app.event(wheel(left, 2, 10), &tx), (false, true));
+        assert!(app.search.is_some());
     }
 
     #[test]
@@ -4430,7 +5876,7 @@ mod tests {
         };
         let first = selected(&app);
         let top = app.scroll.top();
-        // Like Pi's `Editor.capturesViewportInput`, the menu pages instead
+        // Like the upstream `Editor.capturesViewportInput`, the menu pages instead
         // of the transcript.
         app.key(key(KeyCode::PageDown, KeyModifiers::NONE), &tx);
         assert_ne!(selected(&app), first);
@@ -4461,7 +5907,8 @@ mod tests {
         assert_eq!(row[59], '│');
         assert_eq!(app.view.jump_button, Some((13, 11..48)));
         let left = MouseEventKind::Down(crossterm::event::MouseButton::Left);
-        assert_eq!(app.event(wheel(left, 10, 13), &tx), (false, false));
+        // Beside the button, a press starts a selection instead.
+        assert_eq!(app.event(wheel(left, 10, 13), &tx), (false, true));
         assert_eq!(app.scroll.top(), 80);
         assert_eq!(app.event(wheel(left, 11, 13), &tx), (false, true));
         assert!(app.scroll.following());
@@ -4506,6 +5953,48 @@ mod tests {
     }
 
     #[test]
+    fn a_turn_waiting_for_settings_names_what_cannot_be_read() {
+        let (mut app, mut terminal) = fullscreen_chat(2, 100, 20);
+        let run = running(&app);
+        app.run = Some(run.clone());
+        app.preview = Some(TurnPreview {
+            lease: run.lease(),
+            stream_id: "held".into(),
+            revision: 1,
+            phase: TurnPhase::WaitingForSettings,
+            text: String::new(),
+            thinking: String::new(),
+            tools: Vec::new(),
+            usage: TokenUsage::default(),
+            truncated: false,
+            notices: Vec::new(),
+            text_offset: 0,
+            thinking_offset: 0,
+            settings_keys: Some("invalid TOML at line 3".into()),
+        });
+        redraw(&mut app, &mut terminal);
+        assert!(
+            screen(&terminal).iter().any(|row| row.contains(
+                "Waiting for settings.toml (invalid TOML at line 3). quip doctor shows the problem."
+            )),
+            "{:#?}",
+            screen(&terminal)
+        );
+        // A file read in part: the turn works, and says what waits.
+        let preview = app.preview.as_mut().unwrap();
+        preview.phase = TurnPhase::Generating;
+        preview.settings_keys = Some("agents.permission is unknown".into());
+        redraw(&mut app, &mut terminal);
+        assert!(
+            screen(&terminal).iter().any(|row| row.contains(
+                "Working. settings.toml (agents.permission is unknown): wider permissions wait until it is fixed."
+            )),
+            "{:#?}",
+            screen(&terminal)
+        );
+    }
+
+    #[test]
     fn prompt_jumps_stop_at_a_streaming_reply_without_tool_calls() {
         let (mut app, mut terminal) = fullscreen_chat(12, 60, 20);
         let (tx, _rx) = mpsc::channel(4);
@@ -4526,6 +6015,9 @@ mod tests {
             usage: TokenUsage::default(),
             truncated: false,
             notices: Vec::new(),
+            text_offset: 0,
+            thinking_offset: 0,
+            settings_keys: None,
         };
         app.preview = Some(preview.clone());
         redraw(&mut app, &mut terminal);
@@ -4535,12 +6027,13 @@ mod tests {
         redraw(&mut app, &mut terminal);
         assert_eq!(app.scroll.top(), streaming);
         assert!(screen(&terminal)[1].starts_with(" Streaming line 01 "));
-        // A streaming tool call removes the mark, as in Pi.
+        // A streaming tool call removes the mark.
         preview.tools.push(PreviewToolCall {
             index: 0,
             call_id: "call-1".into(),
             name: "read".into(),
             arguments: "{\"path\":\"a.txt\"}".into(),
+            arguments_offset: 0,
         });
         app.preview = Some(preview);
         redraw(&mut app, &mut terminal);
@@ -4606,6 +6099,8 @@ mod tests {
             branch: branch.clone(),
             nodes: nodes.clone(),
             older: false,
+            summaries: Vec::new(),
+            names: Default::default(),
         });
         redraw(&mut app, &mut terminal);
         assert_eq!((app.scroll.top(), app.scroll.following()), (80, false));
@@ -4614,6 +6109,8 @@ mod tests {
             branch: branch.clone(),
             nodes: nodes[..4].to_vec(),
             older: true,
+            summaries: Vec::new(),
+            names: Default::default(),
         });
         assert!(app.scroll.following());
         app.scroll.scroll_by(-1);
@@ -4621,17 +6118,19 @@ mod tests {
             branch,
             nodes,
             older: false,
+            summaries: Vec::new(),
+            names: Default::default(),
         });
         assert!(app.scroll.following());
     }
 
     #[test]
-    fn searching_while_following_holds_the_view_like_pi() {
+    fn searching_while_following_holds_the_view_like_upstream() {
         let (mut app, mut terminal) = fullscreen_chat(12, 60, 20);
         let (tx, _rx) = mpsc::channel(4);
         let previous = KeyModifiers::CONTROL | KeyModifiers::SHIFT;
         // Wrapping to a match that reveals onto the last page stops
-        // following, as Pi's `scrollTo(row, { disableFollow: true })` does.
+        // following, as the upstream `scrollTo(row, { disableFollow: true })` does.
         app.key(key(KeyCode::Char('f'), SEARCH), &tx);
         type_text(&mut app, "opal", &tx);
         app.key(key(KeyCode::Home, KeyModifiers::CONTROL), &tx);
@@ -4696,6 +6195,9 @@ mod tests {
                 usage: TokenUsage::default(),
                 truncated: false,
                 notices: vec!["Quip is using your Codex login through the Codex pipe.".into()],
+                text_offset: 0,
+                thinking_offset: 0,
+                settings_keys: None,
             }));
         }
         let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
@@ -4724,6 +6226,9 @@ mod tests {
             usage: TokenUsage::default(),
             truncated: false,
             notices: vec!["Quip is using your Codex login through the Codex pipe.".into()],
+            text_offset: 0,
+            thinking_offset: 0,
+            settings_keys: None,
         };
         app.update(Update::Preview(preview(RunLease {
             run_id: RunId::new(),
@@ -4755,7 +6260,242 @@ mod tests {
             usage: TokenUsage::default(),
             truncated: false,
             notices: Vec::new(),
+            text_offset: 0,
+            thinking_offset: 0,
+            settings_keys: None,
         }));
         assert!(app.preview.is_none());
+    }
+
+    #[test]
+    fn a_click_on_a_settled_box_toggles_it_in_fullscreen() {
+        let (mut app, mut terminal) = fullscreen_chat(1, 60, 30);
+        // Full boxes, which a successful read is only with `reads` off.
+        app.apply_appearance(quip_types::Appearance::full());
+        let (tx, _rx) = mpsc::channel(4);
+        let mut request = message(&app, Role::Assistant, "");
+        let NodePayload::Message(call) = &mut request.payload else {
+            unreachable!()
+        };
+        call.content = vec![ContentBlock::ToolCall {
+            call_id: "call_read".into(),
+            name: "read".into(),
+            arguments: serde_json::json!({"path": "a.txt"}),
+            item: None,
+        }];
+        let mut result = message(
+            &app,
+            Role::Tool,
+            &(1..=12).map(|n| format!("line {n}\n")).collect::<String>(),
+        );
+        let NodePayload::Message(output) = &mut result.payload else {
+            unreachable!()
+        };
+        output.tool_call_id = Some("call_read".into());
+        app.transcript.append(&request);
+        app.transcript.append(&result);
+        redraw(&mut app, &mut terminal);
+        let title = screen(&terminal)
+            .iter()
+            .position(|row| row.starts_with(" read a.txt"))
+            .unwrap() as u16;
+        let left = crossterm::event::MouseButton::Left;
+        // A click goes through the mouse selection, which redraws on every
+        // press and release, so what a click toggled is read from the rows.
+        let click = |app: &mut App, column, row, drag: bool| {
+            app.event(wheel(MouseEventKind::Down(left), column, row), &tx);
+            if drag {
+                app.event(wheel(MouseEventKind::Drag(left), column + 1, row), &tx);
+            }
+            app.event(wheel(MouseEventKind::Up(left), column, row), &tx);
+        };
+        let expanded = |app: &mut App, terminal: &mut Terminal<TestBackend>| {
+            redraw(app, terminal);
+            screen(terminal).iter().any(|row| row.contains("line 12"))
+        };
+        assert!(!expanded(&mut app, &mut terminal));
+        // A release elsewhere, a padding column and a drag are not clicks. The
+        // drag comes last because it forgets the press count, so the click
+        // after it is a single click, not the upstream double-click word selection.
+        app.event(wheel(MouseEventKind::Down(left), 5, title), &tx);
+        app.event(wheel(MouseEventKind::Up(left), 6, title), &tx);
+        assert!(!expanded(&mut app, &mut terminal));
+        click(&mut app, 0, title, false);
+        assert!(!expanded(&mut app, &mut terminal));
+        click(&mut app, 5, title, true);
+        assert!(!expanded(&mut app, &mut terminal));
+        click(&mut app, 5, title, false);
+        assert!(expanded(&mut app, &mut terminal));
+        // A click's one-cell selection is dropped, so nothing is copied.
+        assert_eq!(app.selection.bounds(), None);
+        // Ctrl+O resets it.
+        app.key(key(KeyCode::Char('o'), KeyModifiers::CONTROL), &tx);
+        app.key(key(KeyCode::Char('o'), KeyModifiers::CONTROL), &tx);
+        assert!(!expanded(&mut app, &mut terminal));
+        // Regular mode has no mouse capture, so no click.
+        app.fullscreen = false;
+        click(&mut app, 5, title, false);
+        assert!(
+            !app.transcript
+                .rows(60)
+                .iter()
+                .any(|row| row.to_string().contains("line 12"))
+        );
+    }
+
+    #[test]
+    fn a_preview_draws_nothing_its_committed_message_already_shows() {
+        let (mut app, mut terminal) = fullscreen_chat(1, 60, 20);
+        // Visible thinking and full boxes, which count each copy.
+        app.apply_appearance(quip_types::Appearance::full());
+        let run = running(&app);
+        app.run = Some(run.clone());
+        let mut node = message(&app, Role::Assistant, "");
+        let NodePayload::Message(request) = &mut node.payload else {
+            unreachable!()
+        };
+        request.content = vec![
+            ContentBlock::Thinking {
+                text: "Plan the build.".into(),
+                seal: None,
+            },
+            ContentBlock::ToolCall {
+                call_id: "call_build".into(),
+                name: "bash".into(),
+                arguments: serde_json::json!({"command": "make build"}),
+                item: None,
+            },
+        ];
+        app.transcript.append(&node);
+        let call = |call_id: &str, command: &str| PreviewToolCall {
+            index: 0,
+            call_id: call_id.into(),
+            name: "bash".into(),
+            arguments: serde_json::json!({ "command": command }).to_string(),
+            arguments_offset: 0,
+        };
+        let mut preview = TurnPreview {
+            lease: run.lease(),
+            stream_id: "live".into(),
+            revision: 1,
+            phase: TurnPhase::Generating,
+            text: "Streaming reply".into(),
+            thinking: "Plan the build.".into(),
+            tools: vec![call("backend-1", "make build")],
+            usage: TokenUsage::default(),
+            truncated: false,
+            notices: Vec::new(),
+            text_offset: 0,
+            thinking_offset: 0,
+            settings_keys: None,
+        };
+        let count = |app: &mut App, terminal: &mut Terminal<TestBackend>, text: &str| {
+            redraw(app, terminal);
+            screen(terminal)
+                .iter()
+                .filter(|row| row.contains(text))
+                .count()
+        };
+        // While the model streams, the preview is the only copy of its text
+        // and its calls.
+        app.preview = Some(preview.clone());
+        assert_eq!(count(&mut app, &mut terminal, "Streaming reply"), 1);
+        assert_eq!(count(&mut app, &mut terminal, "$ make build"), 2);
+        // Once the generation ends, the committed message holds them: while
+        // the call runs, and after it settles while the executor waits for
+        // the model, counts tokens or compacts before the next generation
+        // clears the preview.
+        for phase in [
+            TurnPhase::ExecutingTool,
+            TurnPhase::WaitingForModel,
+            TurnPhase::CountingTokens,
+            TurnPhase::Compacting,
+            TurnPhase::Completed,
+            TurnPhase::Paused,
+            TurnPhase::Blocked,
+        ] {
+            preview.phase = phase;
+            preview.tools = vec![
+                call("call_build", "make build"),
+                call("call_next", "make next"),
+            ];
+            app.preview = Some(preview.clone());
+            assert_eq!(count(&mut app, &mut terminal, "Streaming reply"), 0);
+            assert_eq!(count(&mut app, &mut terminal, "Thinking"), 0);
+            assert_eq!(count(&mut app, &mut terminal, "$ make build"), 1);
+            assert_eq!(count(&mut app, &mut terminal, "$ make next"), 0);
+            // A running call the window lacks is drawn from the preview.
+            preview.tools = vec![call("call_paged", "make paged")];
+            app.preview = Some(preview.clone());
+            assert_eq!(count(&mut app, &mut terminal, "$ make paged"), 1);
+        }
+        // After the call settles, the executor loops back with the committed
+        // message's text, thinking and settled call still in the preview
+        // until the next generation clears it. None of it is drawn again.
+        let mut result = message(&app, Role::Tool, "built");
+        let NodePayload::Message(output) = &mut result.payload else {
+            unreachable!()
+        };
+        output.tool_call_id = Some("call_build".into());
+        app.transcript.append(&result);
+        for phase in [
+            TurnPhase::WaitingForModel,
+            TurnPhase::CountingTokens,
+            TurnPhase::Compacting,
+        ] {
+            preview.phase = phase;
+            preview.tools = vec![call("call_build", "make build")];
+            app.preview = Some(preview.clone());
+            assert_eq!(count(&mut app, &mut terminal, "Streaming reply"), 0);
+            assert_eq!(count(&mut app, &mut terminal, "Thinking"), 0);
+            assert_eq!(count(&mut app, &mut terminal, "$ make build"), 1);
+            assert_eq!(count(&mut app, &mut terminal, "built"), 1);
+        }
+        // The next generation starts from an empty preview and streams anew.
+        preview.phase = TurnPhase::Generating;
+        preview.text = "Next reply".into();
+        preview.thinking.clear();
+        preview.tools.clear();
+        app.preview = Some(preview);
+        assert_eq!(count(&mut app, &mut terminal, "Next reply"), 1);
+        assert_eq!(count(&mut app, &mut terminal, "$ make build"), 1);
+    }
+
+    #[test]
+    fn keybindings_load_and_a_broken_file_keeps_the_current_keymap() {
+        let raw = |app: &App, action: crate::keymap::Action| -> Vec<String> {
+            app.keymap
+                .keys(action)
+                .iter()
+                .map(|key| key.raw().to_owned())
+                .collect()
+        };
+        let config = tempfile::tempdir().unwrap();
+        let file = config.path().join("keybindings.json");
+        std::fs::write(&file, r#"{"app.exit": "ctrl+q", "app.clear": 5}"#).unwrap();
+        let mut app = App::default();
+        let platform = Platform::default();
+        app.apply_keybindings(presentation::keybindings(config.path(), None, platform));
+        assert_eq!(raw(&app, crate::keymap::Action::AppExit), ["ctrl+q"]);
+        assert_eq!(raw(&app, crate::keymap::Action::AppClear), ["ctrl+c"]);
+        assert_eq!(app.keybinding_file.as_deref(), Some(file.as_path()));
+        assert_eq!(
+            app.keybinding_issues,
+            [r#""app.clear": expected a key or a list of keys; using the default"#]
+        );
+
+        std::fs::write(&file, r#"{"app.exit": "ctrl+w",}"#).unwrap();
+        app.apply_keybindings(presentation::keybindings(config.path(), None, platform));
+        assert_eq!(raw(&app, crate::keymap::Action::AppExit), ["ctrl+q"]);
+        assert_eq!(
+            app.keybinding_issues,
+            ["trailing comma at line 1 column 23"]
+        );
+
+        std::fs::remove_file(&file).unwrap();
+        app.apply_keybindings(presentation::keybindings(config.path(), None, platform));
+        assert_eq!(raw(&app, crate::keymap::Action::AppExit), ["ctrl+d"]);
+        assert_eq!(app.keybinding_file, None);
+        assert!(app.keybinding_issues.is_empty());
     }
 }

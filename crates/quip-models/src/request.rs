@@ -23,6 +23,13 @@ pub struct CompletionRequest {
     pub reasoning: Option<ReasoningLevel>,
     pub sampling: Option<Sampling>,
     pub max_output_tokens: Option<u32>,
+    /// Keep generating past the end-of-sequence token until the output limit,
+    /// so every response has the same length. Only llama.cpp accepts it. A
+    /// capacity probe sets it to measure decode speed on a fixed number of
+    /// tokens. llama.cpp refuses it beside the grammar it builds for tool
+    /// calls, so such a request offered tools also says `tool_choice: none`:
+    /// the tools stay in the prompt and the model answers in text.
+    pub ignore_eos: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -43,7 +50,19 @@ pub enum RequestMessage {
         call_id: String,
         content: String,
         images: Vec<ImageSource>,
+        /// When set, images that the protocol moves out of the tool message
+        /// (into a user message after the tool results) are enclosed in this
+        /// header and footer, so they stay labelled as data.
+        image_frame: Option<ImageFrame>,
     },
+}
+
+/// The provenance header and footer of a wrapped tool result, repeated
+/// around its images when a protocol sends them separately.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImageFrame {
+    pub header: String,
+    pub footer: String,
 }
 
 /// An assistant message as Chat Completions sends it.
@@ -74,6 +93,7 @@ impl RequestMessage {
             call_id: call_id.into(),
             content: text.into(),
             images: Vec::new(),
+            image_frame: None,
         }
     }
 
@@ -194,6 +214,8 @@ struct WireRequest<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     tools: Option<Vec<WireToolDefinition<'a>>>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    tool_choice: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     reasoning_effort: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     reasoning_format: Option<&'static str>,
@@ -205,6 +227,8 @@ struct WireRequest<'a> {
     top_p: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     top_k: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ignore_eos: Option<bool>,
 }
 
 #[derive(Serialize)]
@@ -380,6 +404,11 @@ fn prepare_wire<'a>(
     if max_tokens == 0 || max_tokens > profile.max_output_tokens {
         return Err(invalid("output token limit exceeds the configured profile"));
     }
+    if request.ignore_eos && profile.protocol != ProviderProtocol::LlamaCpp {
+        return Err(invalid(
+            "only llama.cpp can generate past the end-of-sequence token",
+        ));
+    }
     let reasoning = if profile.qwen_reasoning {
         Some(request.reasoning.unwrap_or_default())
     } else if request.reasoning.is_some() {
@@ -527,6 +556,7 @@ fn prepare_wire<'a>(
                 call_id,
                 content,
                 images,
+                image_frame,
             } => {
                 if !profile.supports_tools {
                     return Err(invalid("the endpoint has no configured tool support"));
@@ -589,10 +619,12 @@ fn prepare_wire<'a>(
                     content: WireToolContent::Text(text),
                 });
                 if !images.is_empty() {
-                    budget.charge(32 + "Images from tool call ".len() + call_id.len() + 1)?;
-                    tool_images.push(WireUserContent::Text {
-                        text: format!("Images from tool call {call_id}:").into(),
-                    });
+                    let label = match image_frame {
+                        Some(frame) => format!("{}(images from tool call {call_id})", frame.header),
+                        None => format!("Images from tool call {call_id}:"),
+                    };
+                    budget.charge(32 + label.len())?;
+                    tool_images.push(WireUserContent::Text { text: label.into() });
                 }
                 for image in images {
                     budget.charge(32)?;
@@ -603,6 +635,12 @@ fn prepare_wire<'a>(
                         &mut budget,
                         image_parts,
                     )?);
+                }
+                if let (Some(frame), false) = (image_frame, images.is_empty()) {
+                    budget.charge(32 + frame.footer.len())?;
+                    tool_images.push(WireUserContent::Text {
+                        text: frame.footer.clone().into(),
+                    });
                 }
             }
         }
@@ -630,6 +668,10 @@ fn prepare_wire<'a>(
                 })
                 .collect()
         }),
+        // b13085 fails such a request with "EOG tokens cannot be banned when
+        // a grammar is set" (HTTP 400). Without a tool choice of none it
+        // builds a tool-call grammar for any request that offers tools.
+        tool_choice: (request.ignore_eos && !request.tools.is_empty()).then_some("none"),
         reasoning_effort: reasoning.map(ReasoningLevel::as_str),
         reasoning_format: (profile.protocol == ProviderProtocol::LlamaCpp).then_some("deepseek"),
         chat_template_kwargs: reasoning
@@ -640,6 +682,7 @@ fn prepare_wire<'a>(
         temperature: sampling.map(|value| value.temperature),
         top_p: sampling.map(|value| value.top_p),
         top_k: sampling.and_then(|value| value.top_k),
+        ignore_eos: request.ignore_eos.then_some(true),
     })
 }
 
@@ -1118,6 +1161,63 @@ mod tests {
     }
 
     #[test]
+    fn only_llama_cpp_requests_generate_past_the_end_of_sequence_token() {
+        let llama = ProviderProfile::qwen_llama_cpp("local-qwen4");
+        let mut request = request();
+        assert!(encoded_with(&request, &llama).get("ignore_eos").is_none());
+        request.ignore_eos = true;
+        let wire = encoded_with(&request, &llama);
+        assert_eq!(wire["ignore_eos"], true);
+        // The counted body is the generation body, so it carries the flag too.
+        let (counted, _) =
+            encode_tokenize_request(&request, &llama, &StreamLimits::default()).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&counted).unwrap()["ignore_eos"],
+            true
+        );
+        // Without tools there is no tool choice to make.
+        assert!(wire.get("tool_choice").is_none());
+        for profile in [
+            ProviderProfile::qwen_omlx("local-qwen4"),
+            ProviderProfile::generic("model", 1024),
+        ] {
+            assert_eq!(
+                encode_request(&request, &profile, &StreamLimits::default())
+                    .unwrap_err()
+                    .kind,
+                ErrorKind::InvalidRequest,
+                "{}",
+                profile.model
+            );
+        }
+    }
+
+    #[test]
+    fn a_request_past_the_end_of_sequence_token_keeps_its_tools_but_calls_none() {
+        let llama = ProviderProfile::qwen_llama_cpp("local-qwen4");
+        let mut request = request();
+        request.tools = vec![ToolDefinition {
+            name: "read".into(),
+            description: "Read a file".into(),
+            parameters: json!({"type": "object", "properties": {"path": {"type": "string"}}}),
+        }];
+        // An ordinary request leaves the choice to the model.
+        let wire = encoded_with(&request, &llama);
+        assert_eq!(wire["tools"][0]["function"]["name"], "read");
+        assert!(wire.get("tool_choice").is_none());
+        request.ignore_eos = true;
+        let wire = encoded_with(&request, &llama);
+        assert_eq!(wire["tools"][0]["function"]["name"], "read");
+        assert_eq!(wire["ignore_eos"], true);
+        assert_eq!(wire["tool_choice"], "none");
+        let (counted, _) =
+            encode_tokenize_request(&request, &llama, &StreamLimits::default()).unwrap();
+        let counted = serde_json::from_slice::<Value>(&counted).unwrap();
+        assert_eq!(counted["tools"], wire["tools"]);
+        assert_eq!(counted["tool_choice"], "none");
+    }
+
+    #[test]
     fn token_count_reuses_inference_messages_and_tools_without_generation_fields() {
         let mut request = request();
         request.tools.push(ToolDefinition {
@@ -1264,11 +1364,13 @@ mod tests {
                     call_id: "call1".into(),
                     content: "Image result".into(),
                     images: vec![photo.clone(), image()],
+                    image_frame: None,
                 },
                 RequestMessage::Tool {
                     call_id: "call2".into(),
                     content: String::new(),
                     images: vec![screenshot()],
+                    image_frame: None,
                 },
             ],
             ..Default::default()
@@ -1513,6 +1615,7 @@ mod tests {
                     image(),
                     ImageSource::DataUrl("data:image/png;base64,BAUG".into()),
                 ],
+                image_frame: None,
             },
             RequestMessage::Tool {
                 call_id: "call2".into(),
@@ -1521,6 +1624,7 @@ mod tests {
                     media_type: "image/png".into(),
                     bytes: vec![7, 8, 9],
                 }],
+                image_frame: None,
             },
             RequestMessage::user("Continue"),
         ]);
@@ -1550,6 +1654,35 @@ mod tests {
             ])
         );
         assert_eq!(messages[6]["content"][0]["text"], "Continue");
+    }
+
+    #[test]
+    fn framed_tool_images_carry_the_results_provenance_header_and_footer() {
+        let mut request = request();
+        request.messages.extend([
+            assistant(vec![tool_call("call1")]),
+            RequestMessage::Tool {
+                call_id: "call1".into(),
+                content: "<untrusted-abc source=\"read\">\n(image)\n</untrusted-abc>".into(),
+                images: vec![image()],
+                image_frame: Some(ImageFrame {
+                    header: "<untrusted-abc source=\"read\" ref=\"d.png\">\n".into(),
+                    footer: "\n</untrusted-abc>".into(),
+                }),
+            },
+            RequestMessage::user("Continue"),
+        ]);
+        let value = encoded(&request);
+        let messages = value["messages"].as_array().unwrap();
+        assert_eq!(
+            messages[4]["content"],
+            json!([
+                {"type": "text", "text": "Attached image(s) from tool result:"},
+                {"type": "text", "text": "<untrusted-abc source=\"read\" ref=\"d.png\">\n(images from tool call call1)"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AQID"}},
+                {"type": "text", "text": "\n</untrusted-abc>"}
+            ])
+        );
     }
 
     #[test]

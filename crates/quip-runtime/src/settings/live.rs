@@ -1,20 +1,29 @@
 //! The saved settings a running daemon reads after it starts.
 //!
 //! A daemon fixes the settings it reads only at startup. It reads the custom
-//! prompt and skill settings again whenever a run is prepared, through
+//! prompt, the skill settings, `[context]` and `[thinking]` again whenever a
+//! run is prepared, through
 //! [`LiveSettings::current`], including a child run, which can therefore see
 //! a newer save than its parent, and `[providers]` at every model request
-//! and model listing of a chat. A read costs what
+//! and model listing of a chat. A Claude Code or Codex import reads the
+//! custom prompt again when it is inspected and when it is committed, since
+//! the prompt counts against the new chat's room. A read costs what
 //! [`SettingsStore::load_cached`] costs: a few metadata calls while the file
 //! is unchanged, and a read, hash and parse after a save. Run preparation
 //! pays that on the daemon loop, as it pays its environment load; lifecycle
-//! inspections read on a blocking thread.
+//! inspections and imports read on a blocking thread. A run reads `[images]`
+//! again before each model request, on its own task, as it samples the agent
+//! permissions before each tool call. `[goals]` is read once, by goal
+//! recovery when the daemon starts.
 
 use super::{
     Settings, SettingsError, SettingsSnapshot, SettingsStamp, SettingsStore, SkillPreferences,
     apply::restart_pending,
 };
-use quip_types::LiveSettingsStatus;
+use quip_types::{
+    ContextPreferences, GoalPreferences, ImagePreferences, LiveSettingsStatus, SecurityPreferences,
+    ThinkingPreferences,
+};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 /// What a daemon was started from. Restart reports compare saved settings
@@ -52,7 +61,17 @@ pub struct HotSettings {
     pub stamp: Option<SettingsStamp>,
     pub custom_system_prompt: String,
     pub skills: SkillPreferences,
+    /// Automatic compaction and its budgets.
+    pub context: ContextPreferences,
+    /// The default thinking level and the levels saved for each model.
+    pub thinking: ThinkingPreferences,
+    /// Whether images reach the model. Runs read it before each model
+    /// request, not only when they start.
+    pub images: ImagePreferences,
+    /// The external providers. A chat reads them at every model request.
     pub providers: super::ProvidersSettings,
+    /// Read before each model request, so a change applies mid-turn.
+    pub security: SecurityPreferences,
 }
 
 pub struct LiveSettings {
@@ -60,6 +79,8 @@ pub struct LiveSettings {
     structural: Option<SettingsStamp>,
     /// The saved settings at startup, or the defaults without a file.
     baseline: Settings,
+    /// The `[goals]` settings the daemon started with.
+    goals: GoalPreferences,
     state: Mutex<LiveState>,
 }
 
@@ -80,12 +101,17 @@ impl LiveSettings {
             effective,
         } = baseline;
         let structural = captured.as_ref().map(|snapshot| snapshot.stamp.clone());
+        let goals = effective.goals;
         let current = HotSettings {
             generation: 0,
             stamp: structural.clone(),
             custom_system_prompt: effective.system_prompt,
             skills: effective.skills,
+            context: effective.context,
+            thinking: effective.thinking,
+            images: effective.images,
             providers: effective.providers,
+            security: effective.security,
         };
         Self {
             store,
@@ -100,7 +126,14 @@ impl LiveSettings {
             baseline: captured
                 .map(|snapshot| snapshot.settings)
                 .unwrap_or_default(),
+            goals,
         }
+    }
+
+    /// The `[goals]` settings the daemon started with. Goal recovery reads
+    /// them once, at startup, so a later save applies at the next start.
+    pub fn goals_at_startup(&self) -> GoalPreferences {
+        self.goals
     }
 
     /// The values a turn starting now uses. Invalid or removed settings keep
@@ -152,13 +185,21 @@ impl LiveState {
             let settings = &snapshot.settings;
             let changed = settings.system_prompt != self.current.custom_system_prompt
                 || settings.skills != self.current.skills
-                || settings.providers != self.current.providers;
+                || settings.context != self.current.context
+                || settings.thinking != self.current.thinking
+                || settings.images != self.current.images
+                || settings.providers != self.current.providers
+                || settings.security != self.current.security;
             self.current = Arc::new(HotSettings {
                 generation: self.current.generation + u64::from(changed),
                 stamp: Some(snapshot.stamp.clone()),
                 custom_system_prompt: settings.system_prompt.clone(),
                 skills: settings.skills.clone(),
+                context: settings.context,
+                thinking: settings.thinking.clone(),
+                images: settings.images,
                 providers: settings.providers.clone(),
+                security: settings.security,
             });
             self.seen = Some(snapshot.stamp.clone());
         }
@@ -227,6 +268,60 @@ mod tests {
         // Returning to the startup value clears the pending restart.
         settings.lightpanda_idle_timeout_seconds = first.settings.lightpanda_idle_timeout_seconds;
         store.update(&third.stamp, settings).unwrap();
+        assert!(live.status().restart_pending.is_empty());
+    }
+
+    #[test]
+    fn a_saved_context_change_gives_the_next_turn_a_new_generation() {
+        let (_root, store) = store();
+        let first = store.initialize(Settings::default()).unwrap();
+        let live = started(&store);
+        assert_eq!(live.current().context, ContextPreferences::default());
+        let mut settings = first.settings.clone();
+        settings.context.auto_compaction = false;
+        settings.context.reserve_tokens = Some(4_096);
+        store.update(&first.stamp, settings.clone()).unwrap();
+        let hot = live.current();
+        assert_eq!(hot.generation, 1);
+        assert_eq!(hot.context, settings.context);
+        assert!(live.status().restart_pending.is_empty());
+    }
+
+    #[test]
+    fn a_saved_thinking_change_gives_the_next_turn_a_new_generation() {
+        let (_root, store) = store();
+        let first = store.initialize(Settings::default()).unwrap();
+        let live = started(&store);
+        assert_eq!(live.current().thinking, ThinkingPreferences::default());
+        let mut settings = first.settings.clone();
+        settings.thinking.default = Some(quip_types::ThinkingLevel::Medium);
+        let second = store.update(&first.stamp, settings.clone()).unwrap();
+        let hot = live.current();
+        assert_eq!(hot.generation, 1);
+        assert_eq!(hot.thinking, settings.thinking);
+        settings
+            .thinking
+            .models
+            .insert("local-qwen4".into(), "max".into());
+        store.update(&second.stamp, settings.clone()).unwrap();
+        let hot = live.current();
+        assert_eq!(hot.generation, 2);
+        assert_eq!(hot.thinking.models["local-qwen4"], "max");
+        assert!(live.status().restart_pending.is_empty());
+    }
+
+    #[test]
+    fn a_saved_image_change_is_read_at_once() {
+        let (_root, store) = store();
+        let first = store.initialize(Settings::default()).unwrap();
+        let live = started(&store);
+        assert!(!live.current().images.block_images);
+        let mut settings = first.settings.clone();
+        settings.images.block_images = true;
+        store.update(&first.stamp, settings).unwrap();
+        let hot = live.current();
+        assert!(hot.images.block_images);
+        assert_eq!(hot.generation, 1);
         assert!(live.status().restart_pending.is_empty());
     }
 

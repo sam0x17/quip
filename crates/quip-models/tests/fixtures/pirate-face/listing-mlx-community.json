@@ -1,0 +1,47 @@
+{
+  "repoId": "mlx-community/Qwen4-35B-A3B-oQ8e-mtp",
+  "revision": "a6ecad024f2202ba0f0969d5f98d2e4498494619",
+  "source": "community",
+  "status": "approved",
+  "seeders": 0,
+  "leechers": 0,
+  "files": [
+    {
+      "path": ".gitattributes",
+      "sha256": "11ad7efa24975ee4b0c3c3a38ed18737f0658a5f75a0a96787b576a78a023361"
+    },
+    {
+      "path": "README.md",
+      "sha256": "18ba404f560d10cc1dc20d8d793fff96b379f1b639bfa50cb59a4c2584bb5b92"
+    },
+    {
+      "path": "config.json",
+      "sha256": "4c7777e8bf37ce6c362e5824b1216797c05d27f4f87d1853f00af4b4c13eee84"
+    }
+  ],
+  "hf": true,
+  "quant": "9784f851be4fbf5206c7eff2ff709925",
+  "quants": [
+    {
+      "quant": "9784f851be4fbf5206c7eff2ff709925",
+      "revision": "a6ecad024f2202ba0f0969d5f98d2e4498494619",
+      "files": [
+        {
+          "path": ".gitattributes",
+          "sha256": "11ad7efa24975ee4b0c3c3a38ed18737f0658a5f75a0a96787b576a78a023361"
+        },
+        {
+          "path": "README.md",
+          "sha256": "18ba404f560d10cc1dc20d8d793fff96b379f1b639bfa50cb59a4c2584bb5b92"
+        },
+        {
+          "path": "config.json",
+          "sha256": "4c7777e8bf37ce6c362e5824b1216797c05d27f4f87d1853f00af4b4c13eee84"
+        }
+      ]
+    }
+  ],
+  "infohash": "848c7bcebda7c8cc9a9b201532bf4ab14aa5637f",
+  "magnet": "magnet:?xt=urn:btih:848c7bcebda7c8cc9a9b201532bf4ab14aa5637f&xt=urn:btmh:122051def873f08203030f4956f34108554d7f243af9630a818c0074c0e341264f02&tr=udp%3A%2F%2Ftracker.pirateface.co%3A6969%2Fannounce&tr=http%3A%2F%2Ftracker.pirateface.co%3A6969%2Fannounce&ws=https%3A%2F%2Fpirateface.co%2Fapi%2Fws%2Fmlx-community%2FQwen4-35B-A3B-oQ8e-mtp%2Fa6ecad024f2202ba0f0969d5f98d2e4498494619%2F",
+  "torrent": "/api/torrents/848c7bcebda7c8cc9a9b201532bf4ab14aa5637f.torrent"
+}

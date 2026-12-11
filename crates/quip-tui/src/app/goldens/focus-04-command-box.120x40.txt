@@ -1,0 +1,40 @@
+                                                                                                                       │
+ $ python3 tests/run_tests.py                                                                                          │
+                                                                                                                       │
+ ... (56 earlier lines, ctrl+o to expand)                                                                              │
+                                                                                                                       │
+ 56 checks, 4 failed                                                                                                   │
+                                                                                                                       │
+                                                                                                                       │
+ Command exited with code 1                                                                                            │
+                                                                                                                       │
+                                                                                                                       │
+ Two bugs: mean uses floor division and round_money truncates. Fixing both.                                            │
+                                                                                                                       █
+ Edited src/calc.py (+6 -4)                                                                                            █
+                                                                                                                       █
+ Adding edge-case tests.                                                                                               █
+                                                                                                                       █
+ Created tests/test_edge.py (32 lines)                                                                                 █
+                                                                                                                       █
+ Re-running the suite.                                                                                                 █
+                                                                                                                       █
+ Ran sleep 3; python3 tests/run_tests.py && python3 tests/test_edge.py (62 lines, 3.1s)                                █
+                                                                                                                       █
+ Thinking...                                                                                                           █
+                                                                                                                       █
+ Fixed both bugs in src/calc.py and added edge-case tests.                                                             █
+                                                                                                                       █
+ What was wrong                                                                                                        █
+                                                                                                                       █
+ 1. mean truncated. It used floor division (//), so mean([1, 2]) returned 1 instead of 1.5.                            █
+ 2. round_money rounded half down. int(x * 100) / 100 truncates, so 2.675 came back as 2.67.                           █
+                                                                                                                       █
+ What I changed                                                                                                        │
+                                          ↓ Jump to latest message · Ctrl+End                                          │
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+/work/fixture/project (main)
+↑12k ↓384 0.2%/1.0M (auto)                                                                            local-qwen4 • high

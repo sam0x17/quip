@@ -703,6 +703,114 @@ async fn a_child_spawned_on_claude_runs_on_claude() {
     daemon.stop().await;
 }
 
+/// The `[context]` reserve, tail and automatic settings reach a Claude
+/// model's policy: a reserve can only make it compact earlier than Claude
+/// Code's own threshold, never later.
+#[tokio::test]
+async fn context_settings_apply_to_a_claude_models_policy() {
+    use quip_agent::compaction::ContextOverrides;
+    let (_listener, endpoint) = listener().await;
+    let claude = FakeAnthropic::start().await;
+    let fixture = Fixture::new();
+    let mut config = local_config(&endpoint);
+    config.providers.claude.enabled = quip_runtime::settings::ProviderEnabled::On;
+    config.policy = config.policy.with_overrides(ContextOverrides {
+        automatic: false,
+        reserve: Some(50_000),
+        keep_recent: Some(20_000),
+    });
+    let (daemon, mut client) = fixture.start_config(Some(config)).await;
+    let session = fixture
+        .session_with_environment(
+            &mut client,
+            environment(
+                &home(&fixture, "context home"),
+                &[
+                    ("ANTHROPIC_BASE_URL", &claude.base_url()),
+                    ("ANTHROPIC_AUTH_TOKEN", SNAPSHOT_TOKEN),
+                ],
+            ),
+        )
+        .await;
+    let initial = state(&mut client, session.id).await;
+    let chosen = change(&mut client, &initial, ChatModelChange::Model(OPUS.into()))
+        .await
+        .unwrap();
+    assert_eq!(chosen.display.context_tokens, 400_000);
+    let policy = chosen.display.context_policy.expect("a Claude policy");
+    // Claude Code compacts at 367,000 of 400,000; the reserve lowers that.
+    assert_eq!(policy.trigger_tokens, 350_000);
+    assert_eq!(policy.reserve.tokens, 50_000);
+    assert_eq!(policy.reserve.configured, Some(50_000));
+    assert_eq!(policy.keep_recent.tokens, 20_000);
+    assert!(!policy.automatic);
+    // At 1M the 50,000-token reserve is still larger than Claude Code's
+    // 33,000, so it lowers the trigger to 950,000.
+    let larger = change(
+        &mut client,
+        &chosen,
+        ChatModelChange::Context(Some(1_000_000)),
+    )
+    .await
+    .unwrap();
+    let policy = larger.display.context_policy.expect("a Claude policy");
+    assert_eq!(policy.trigger_tokens, 950_000);
+    daemon.stop().await;
+}
+
+/// The effort `[thinking.models]` saves for a Claude model is the chat's
+/// effort there until the chat picks one of its own (EP §6.3).
+#[tokio::test]
+async fn a_saved_model_effort_applies_until_the_chat_picks_its_own() {
+    let (_listener, endpoint) = listener().await;
+    let claude = FakeAnthropic::start().await;
+    let fixture = Fixture::new();
+    let mut config = local_config(&endpoint);
+    config.providers.claude.enabled = quip_runtime::settings::ProviderEnabled::On;
+    config.thinking.models.insert(OPUS.into(), "low".into());
+    let (daemon, mut client) = fixture.start_config(Some(config)).await;
+    let session = fixture
+        .session_with_environment(
+            &mut client,
+            environment(
+                &home(&fixture, "saved effort home"),
+                &[
+                    ("ANTHROPIC_BASE_URL", &claude.base_url()),
+                    ("ANTHROPIC_AUTH_TOKEN", SNAPSHOT_TOKEN),
+                ],
+            ),
+        )
+        .await;
+    let initial = state(&mut client, session.id).await;
+    let chosen = change(&mut client, &initial, ChatModelChange::Model(OPUS.into()))
+        .await
+        .unwrap();
+    assert_eq!(chosen.preferences.effort, None);
+    assert_eq!(chosen.display.thinking, "low");
+    claude.push(anthropic::text("claude-opus-5-5", "Saved."));
+    let run = turn(&mut client, &session, "first").await;
+    finished_run(&mut client, run.id).await;
+    let own = change(
+        &mut client,
+        &chosen,
+        ChatModelChange::Effort(Some("high".into())),
+    )
+    .await
+    .unwrap();
+    assert_eq!(own.display.thinking, "high");
+    claude.push(anthropic::text("claude-opus-5-5", "Own."));
+    let run = turn(&mut client, &session, "second").await;
+    finished_run(&mut client, run.id).await;
+    let efforts: Vec<_> = claude
+        .requests()
+        .iter()
+        .filter(|request| request.path() == "/v1/messages")
+        .map(|request| request.json()["output_config"]["effort"].clone())
+        .collect();
+    assert_eq!(efforts, [json!("low"), json!("high")]);
+    daemon.stop().await;
+}
+
 /// A tool that prints its environment on a Claude chat journals and sends
 /// the snapshot's credential only as its name (EP §11.4).
 #[tokio::test]
@@ -1295,5 +1403,115 @@ async fn the_claude_session_notice_reaches_the_first_turns_preview_only() {
         "{:?}",
         again.notices
     );
+    daemon.stop().await;
+}
+
+/// A Claude chat's `/compact` checks the system prompt and tool schemas
+/// against its route's context, as its turns do, not against the daemon's
+/// own window: a custom prompt the 32K local context cannot hold with a
+/// summary still fits Claude's 200K, so the chat compacts on Claude.
+#[tokio::test]
+async fn a_claude_chat_compacts_with_a_prompt_the_local_context_cannot_hold() {
+    let (_listener, endpoint) = listener().await;
+    let claude = FakeAnthropic::start().await;
+    let fixture = Fixture::new();
+    let mut config = ExecutionConfig::qwen(
+        &endpoint,
+        "fixture-qwen",
+        std::env::current_exe().unwrap(),
+        32_768,
+        4096,
+    )
+    .unwrap();
+    config.providers.claude.enabled = quip_runtime::settings::ProviderEnabled::On;
+    // About 29,000 estimated tokens: more than the 32K window's 24,576-token
+    // trigger holds with room for a summary.
+    config.custom_system_prompt = "Follow this house rule. ".repeat(3_000);
+    let (daemon, mut client) = fixture.start_config(Some(config)).await;
+    let base = claude.base_url();
+    let session = fixture
+        .session_with_environment(
+            &mut client,
+            environment(
+                &home(&fixture, "home"),
+                &[
+                    ("ANTHROPIC_BASE_URL", &base),
+                    ("ANTHROPIC_AUTH_TOKEN", SNAPSHOT_TOKEN),
+                ],
+            ),
+        )
+        .await;
+    let initial = state(&mut client, session.id).await;
+    change(&mut client, &initial, ChatModelChange::Model(OPUS.into()))
+        .await
+        .unwrap();
+    // More history than the 12,500 recent tokens Claude's 200K context
+    // keeps, so there is something to summarize.
+    for answer in [
+        "older-answer-padding|".repeat(4_000),
+        "newest-turn-marker".into(),
+    ] {
+        claude.push(anthropic::text("claude-opus-5-5", &answer));
+        let run = turn(&mut client, &session, "next").await;
+        let run = finished_run(&mut client, run.id).await;
+        assert_eq!(run.state, RunState::Completed, "{:?}", run.reason);
+    }
+
+    claude.push(anthropic::text(
+        "claude-opus-5-5",
+        "Summary of the earlier turns.",
+    ));
+    let ServerResult::Session(current) = ask(
+        &mut client,
+        ClientAction::GetSession {
+            session_id: session.id,
+        },
+    )
+    .await
+    else {
+        panic!("expected the session");
+    };
+    let ServerResult::Branch(branch) = ask(
+        &mut client,
+        ClientAction::GetBranch {
+            branch_id: session.active_branch,
+        },
+    )
+    .await
+    else {
+        panic!("expected the active branch");
+    };
+    let compaction = CompactionRequest {
+        id: CommandId::new(),
+        session_id: session.id,
+        expected_revision: current.metadata_revision,
+        expected_context_revision: branch.context_revision,
+        summary_node_id: NodeId::new(),
+        instructions: None,
+    };
+    let action = |action: fn(CompactionRequest) -> CompactionAction| {
+        ClientAction::Compact(Box::new(action(compaction.clone())))
+    };
+    let started = ask(&mut client, action(CompactionAction::Start)).await;
+    assert!(
+        matches!(started, ServerResult::Compaction(CompactionStatus::Running)),
+        "{started:?}"
+    );
+    bounded(async {
+        loop {
+            match ask(&mut client, action(CompactionAction::Inspect)).await {
+                ServerResult::Compaction(CompactionStatus::Completed(_)) => break,
+                ServerResult::Compaction(CompactionStatus::Running) => {
+                    sleep(Duration::from_millis(5)).await;
+                }
+                other => panic!("unexpected compaction status: {other:?}"),
+            }
+        }
+    })
+    .await;
+    // The summary request went to Claude with the older answer.
+    let requests = claude.requests();
+    assert_eq!(requests.len(), 3);
+    assert!(requests[2].text().contains("older-answer-padding|"));
     daemon.stop().await;
 }

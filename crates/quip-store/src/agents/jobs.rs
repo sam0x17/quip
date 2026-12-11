@@ -1,0 +1,455 @@
+//! Detached shell jobs: the record a long `bash` call leaves when its command
+//! keeps running in the background, and the status mail its end sends to the
+//! call's chat.
+
+use super::*;
+
+/// A job to record as its call detaches.
+#[derive(Clone, Debug)]
+pub struct NewJob {
+    pub id: JobId,
+    pub session_id: SessionId,
+    pub run_id: RunId,
+    pub tool_id: ToolInvocationId,
+    pub command: String,
+    pub process: ProcessIdentity,
+    /// When its call started the command.
+    pub started_at: TimestampMs,
+    pub timeout_at: TimestampMs,
+}
+
+/// How a running job ended.
+#[derive(Clone, Debug, PartialEq)]
+pub enum JobEnding {
+    /// The command ended: by itself, at its timeout, or killed.
+    Exited {
+        /// `None` when it could not be observed, as after a restart.
+        exit_code: Option<i32>,
+        timed_out: bool,
+        killed: bool,
+        /// Whether the user asked for the kill.
+        by_user: bool,
+        tail: String,
+        output: Option<BlobRef>,
+        /// What its stop could not verify or keep.
+        notes: Vec<String>,
+    },
+    /// A restarted daemon could not find it running.
+    Lost { reason: String },
+}
+
+/// How many jobs one session, and one root chat with all its agents, may
+/// run at once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct JobLimits {
+    pub per_session: u16,
+    pub per_root: u16,
+}
+
+impl Default for JobLimits {
+    fn default() -> Self {
+        Self {
+            per_session: 4,
+            per_root: 16,
+        }
+    }
+}
+
+/// The most of a command a job's notice quotes, in characters.
+const COMMAND_CHARS: usize = 120;
+/// The most running jobs one listing returns.
+const LISTED: u32 = 256;
+
+const COLUMNS: &str = "job_id, session_id, run_id, tool_id, command, pid, process_group,
+     start_identity, boot_identity, started_at, timeout_at, state, exit_code, output_blob,
+     ended_at";
+
+impl Store {
+    /// Record a job as its call detaches, unless its session or its root
+    /// chat already runs as many jobs as `limits` allow. Returns whether it
+    /// was recorded; a job that was not stays in the foreground.
+    pub fn record_job(
+        &mut self,
+        job: &NewJob,
+        limits: JobLimits,
+        now: TimestampMs,
+    ) -> Result<bool> {
+        sql_integer(now)?;
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let chat = session(&tx, job.session_id)?;
+        if chat.archived {
+            return Ok(false);
+        }
+        let running = tool(&tx, job.tool_id)?;
+        if running.state != ToolState::Started
+            || running.run_id != job.run_id
+            || running.session_id != job.session_id
+        {
+            return Err(StoreError::Conflict(
+                "only a started tool call of the job's run can detach".into(),
+            ));
+        }
+        schema::activate_jobs(&tx, self.path.as_deref())?;
+        let (in_session, in_root): (u32, u32) = tx.query_row(
+            "SELECT count(*) FILTER (WHERE session_id = ?1), count(*) FROM tool_jobs
+             WHERE root_id = ?2 AND state = 'running'",
+            params![job.session_id.to_string(), chat.root_id.to_string()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        if in_session >= u32::from(limits.per_session) || in_root >= u32::from(limits.per_root) {
+            return Ok(false);
+        }
+        tx.execute(
+            "INSERT INTO tool_jobs(job_id, session_id, root_id, run_id, tool_id, command, pid,
+                 process_group, start_identity, boot_identity, started_at, timeout_at, state)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 'running')",
+            params![
+                job.id.to_string(),
+                job.session_id.to_string(),
+                chat.root_id.to_string(),
+                job.run_id.to_string(),
+                job.tool_id.to_string(),
+                job.command,
+                job.process.pid,
+                job.process.process_group,
+                job.process.start_identity,
+                job.process.boot_identity,
+                sql_integer(job.started_at.min(now))?,
+                sql_integer(job.timeout_at.max(now))?,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    pub fn get_job(&self, id: JobId) -> Result<Option<JobRecord>> {
+        get_job(&self.connection, id)
+    }
+
+    /// Jobs still running, oldest first: one session's, or every session's.
+    pub fn running_jobs(&self, session_id: Option<SessionId>) -> Result<Vec<JobRecord>> {
+        running_jobs(&self.connection, session_id)
+    }
+
+    /// A job of the session that is still running, if any.
+    pub fn running_job(&self, session_id: SessionId) -> Result<Option<JobId>> {
+        running_job(&self.connection, session_id)
+    }
+
+    /// Whether mail that needs a reply waits unread for the session: a
+    /// question, a redirect, or anything the user sent, other than a quiet
+    /// note. It makes a long `bash` call of the session detach.
+    pub fn reply_needed_mail(&self, session_id: SessionId) -> Result<bool> {
+        if !schema_available(&self.connection)? {
+            return Ok(false);
+        }
+        Ok(self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM mail m JOIN agent_mail a ON a.id = m.id
+                 JOIN mailbox_cursors b ON b.session_id = m.recipient
+             WHERE m.recipient = ?1 AND m.sequence > b.consumed AND m.sender != m.recipient
+               AND coalesce(json_extract(a.record, '$.quiet'), 0) = 0
+               AND (json_extract(m.record, '$.mail.kind') IN ('question','redirect')
+                    OR json_extract(a.record, '$.origin') = 'user'))",
+            [session_id.to_string()],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// Running jobs whose chat was deleted or whose agent was cancelled.
+    /// Their process groups are to be killed.
+    pub fn orphaned_jobs(&self) -> Result<Vec<JobId>> {
+        if !available(&self.connection)? {
+            return Ok(Vec::new());
+        }
+        let mut statement = self.connection.prepare(
+            "SELECT j.job_id FROM tool_jobs j JOIN sessions s ON s.id = j.session_id
+             WHERE j.state = 'running'
+               AND (s.archived = 1
+                    OR EXISTS(SELECT 1 FROM agents a WHERE a.id = j.session_id
+                              AND a.state = 'cancelled'))
+             ORDER BY j.job_id LIMIT ?1",
+        )?;
+        statement
+            .query_map([LISTED], |row| row.get::<_, String>(0))?
+            .map(|id| parse_job_id(&id?))
+            .collect()
+    }
+
+    /// End a running job and tell its chat how, in one transaction. A job
+    /// that already ended is returned unchanged and sends nothing more.
+    pub fn end_job(
+        &mut self,
+        id: JobId,
+        ending: &JobEnding,
+        now: TimestampMs,
+    ) -> Result<Option<JobRecord>> {
+        sql_integer(now)?;
+        let limits = self.limits;
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let Some(mut job) = get_job(&tx, id)? else {
+            return Ok(None);
+        };
+        if job.state != JobState::Running {
+            return Ok(Some(job));
+        }
+        let (event, body, attachments) = match ending {
+            JobEnding::Exited {
+                exit_code,
+                timed_out,
+                killed,
+                by_user,
+                tail,
+                output,
+                notes,
+            } => {
+                job.state = if *timed_out {
+                    JobState::TimedOut
+                } else if *killed {
+                    JobState::Killed
+                } else {
+                    JobState::Exited
+                };
+                job.exit_code = *exit_code;
+                job.output = output.clone();
+                let event = MailEvent::JobExited {
+                    job: id,
+                    exit_code: *exit_code,
+                    timed_out: *timed_out,
+                    killed_by_user: *killed && *by_user,
+                    tail: tail.clone(),
+                    output: output.clone(),
+                };
+                let body = exit_text(&job, *by_user, tail, notes);
+                (event, body, output.iter().cloned().collect())
+            }
+            JobEnding::Lost { reason } => {
+                job.state = JobState::Lost;
+                let body = format!(
+                    "Your background command {} (job {id}) was lost when Quip restarted: {reason}, so its outcome is unknown. Check what it changed before you rely on it.",
+                    quoted(&job.command)
+                );
+                (MailEvent::JobLost { job: id }, body, Vec::new())
+            }
+        };
+        job.ended_at = Some(now.max(job.started_at));
+        tx.execute(
+            "UPDATE tool_jobs SET state = ?2, exit_code = ?3, output_blob = ?4, ended_at = ?5
+             WHERE job_id = ?1",
+            params![
+                id.to_string(),
+                job.state.as_str(),
+                job.exit_code,
+                job.output.as_ref().map(json).transpose()?,
+                sql_integer(job.ended_at.unwrap_or(now))?,
+            ],
+        )?;
+        notices::send_job_notice(
+            &tx,
+            &limits,
+            DEFAULT_PENDING_MAIL,
+            job.session_id,
+            event,
+            &format!("job:{id}"),
+            body,
+            attachments,
+            now,
+        )?;
+        tx.commit()?;
+        Ok(Some(job))
+    }
+}
+
+/// Whether the journal has taken the jobs step.
+pub(crate) fn available(c: &Connection) -> Result<bool> {
+    Ok(schema::version(c)? >= schema::JOB_SCHEMA_VERSION)
+}
+
+pub(crate) fn running_job(c: &Connection, session_id: SessionId) -> Result<Option<JobId>> {
+    if !available(c)? {
+        return Ok(None);
+    }
+    c.query_row(
+        "SELECT job_id FROM tool_jobs WHERE session_id = ?1 AND state = 'running'
+         ORDER BY job_id LIMIT 1",
+        [session_id.to_string()],
+        |row| row.get::<_, String>(0),
+    )
+    .optional()?
+    .map(|id| parse_job_id(&id))
+    .transpose()
+}
+
+/// The job a tool call detached into, if any.
+pub(crate) fn job_of_tool(c: &Connection, tool_id: ToolInvocationId) -> Result<Option<JobRecord>> {
+    if !available(c)? {
+        return Ok(None);
+    }
+    c.query_row(
+        &format!("SELECT {COLUMNS} FROM tool_jobs WHERE tool_id = ?1"),
+        [tool_id.to_string()],
+        record,
+    )
+    .optional()?
+    .transpose()
+}
+
+fn get_job(c: &Connection, id: JobId) -> Result<Option<JobRecord>> {
+    if !available(c)? {
+        return Ok(None);
+    }
+    c.query_row(
+        &format!("SELECT {COLUMNS} FROM tool_jobs WHERE job_id = ?1"),
+        [id.to_string()],
+        record,
+    )
+    .optional()?
+    .transpose()
+}
+
+pub(crate) fn running_jobs(
+    c: &Connection,
+    session_id: Option<SessionId>,
+) -> Result<Vec<JobRecord>> {
+    if !available(c)? {
+        return Ok(Vec::new());
+    }
+    let mut statement = c.prepare(&format!(
+        "SELECT {COLUMNS} FROM tool_jobs
+         WHERE state = 'running' AND (?1 IS NULL OR session_id = ?1)
+         ORDER BY started_at, job_id LIMIT ?2"
+    ))?;
+    statement
+        .query_map(params![session_id.map(|id| id.to_string()), LISTED], record)?
+        .map(|row| row?)
+        .collect()
+}
+
+fn record(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<JobRecord>> {
+    let id: String = row.get(0)?;
+    let session_id: String = row.get(1)?;
+    let run_id: String = row.get(2)?;
+    let tool_id: String = row.get(3)?;
+    let state: String = row.get(11)?;
+    let output: Option<String> = row.get(13)?;
+    let started_at: i64 = row.get(9)?;
+    let timeout_at: i64 = row.get(10)?;
+    let ended_at: Option<i64> = row.get(14)?;
+    let process = ProcessIdentity {
+        pid: row.get(5)?,
+        start_identity: row.get(7)?,
+        boot_identity: row.get(8)?,
+        process_group: row.get(6)?,
+    };
+    let command: String = row.get(4)?;
+    let exit_code: Option<i32> = row.get(12)?;
+    Ok((|| {
+        Ok(JobRecord {
+            id: parse_job_id(&id)?,
+            session_id: session_id
+                .parse()
+                .map_err(|_| StoreError::Corrupt("invalid job session".into()))?,
+            run_id: run_id
+                .parse()
+                .map_err(|_| StoreError::Corrupt("invalid job run".into()))?,
+            tool_id: tool_id
+                .parse()
+                .map_err(|_| StoreError::Corrupt("invalid job tool".into()))?,
+            command,
+            process,
+            started_at: started_at.max(0) as u64,
+            timeout_at: timeout_at.max(0) as u64,
+            state: serde_json::from_value(serde_json::Value::String(state))?,
+            exit_code,
+            output: output
+                .map(|output| serde_json::from_str(&output))
+                .transpose()?,
+            ended_at: ended_at.map(|at| at.max(0) as u64),
+        })
+    })())
+}
+
+fn parse_job_id(raw: &str) -> Result<JobId> {
+    raw.parse()
+        .map_err(|_| StoreError::Corrupt("invalid job ID".into()))
+}
+
+/// A job's end notice as one line, outcome first, at most `chars`
+/// characters: what a summary line shows of it. `None` for other mail.
+pub(crate) fn notice_preview(
+    c: &Connection,
+    event: &MailEvent,
+    chars: usize,
+) -> Result<Option<String>> {
+    let (id, outcome) = match event {
+        MailEvent::JobExited {
+            job,
+            exit_code,
+            timed_out,
+            killed_by_user,
+            ..
+        } => {
+            let killed = get_job(c, *job)?.is_some_and(|job| job.state == JobState::Killed);
+            let outcome = match exit_code {
+                _ if *timed_out => "timed out".to_owned(),
+                _ if *killed_by_user => "was killed by you".to_owned(),
+                _ if killed => "was stopped".to_owned(),
+                Some(0) => "finished".to_owned(),
+                Some(code) => format!("failed with exit code {code}"),
+                None => "ended, exit code unknown".to_owned(),
+            };
+            (*job, outcome)
+        }
+        MailEvent::JobLost { job } => (*job, "was lost when Quip restarted".to_owned()),
+        _ => return Ok(None),
+    };
+    let command = get_job(c, id)?.map(|job| job.command).unwrap_or_default();
+    Ok(Some(preview(
+        &format!("Background job {} {outcome}: {command}", short_id(id)),
+        chars,
+    )))
+}
+
+fn quoted(command: &str) -> String {
+    format!("`{}`", preview(command, COMMAND_CHARS))
+}
+
+/// The notice for a job that ended: how, what the stop could not verify,
+/// the end of its output, and whether all of it is attached.
+fn exit_text(job: &JobRecord, by_user: bool, tail: &str, notes: &[String]) -> String {
+    let name = format!(
+        "background command {} (job {})",
+        quoted(&job.command),
+        job.id
+    );
+    let seconds = job.timeout_at.saturating_sub(job.started_at).div_ceil(1000);
+    let mut text = match (job.state, job.exit_code) {
+        (JobState::TimedOut, _) => format!(
+            "Your {name} reached its timeout and was stopped, a failure. Its call's {seconds}-second limit still applied after it moved to the background. Changes it made before the stop remain."
+        ),
+        (JobState::Killed, _) if by_user => format!("The user killed your {name}."),
+        (JobState::Killed, _) => format!("Your {name} was stopped."),
+        (_, Some(0)) => format!("Your {name} finished successfully (exit code 0)."),
+        (_, Some(code)) => format!("Your {name} failed with exit code {code}."),
+        (_, None) => format!(
+            "Your {name} ended. Its exit code is unknown: Quip restarted while it ran. Check its effects before you rely on them."
+        ),
+    };
+    for note in notes {
+        text.push(' ');
+        text.push_str(note);
+    }
+    if tail.trim().is_empty() {
+        text.push_str("\nIt printed nothing.");
+    } else {
+        text.push_str("\nThe end of its output:\n");
+        text.push_str(tail.trim_end_matches('\n'));
+    }
+    if job.output.is_some() {
+        text.push_str("\nIts full output is attached.");
+    }
+    text
+}

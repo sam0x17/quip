@@ -1,11 +1,11 @@
 use super::{ArtifactSink, Cancellation, ToolContext, ToolLimits};
 use crate::{ToolError, ToolResult};
-use quip_types::ContentBlock;
+use quip_types::{BlobRef, ContentBlock, ToolDisplay};
 use serde_json::Value;
 use std::{
     collections::VecDeque,
     fs::File,
-    io::{Cursor, Read, Seek, Write},
+    io::{BufWriter, Cursor, Read, Seek, Write},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -53,6 +53,11 @@ pub(crate) fn resolve_path(context: &ToolContext, path: &str) -> Result<PathBuf,
     })
 }
 
+/// The `display` object of a result's structured content.
+pub(crate) fn display(facts: ToolDisplay) -> Value {
+    serde_json::to_value(facts).unwrap_or_default()
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum DisplayMode {
     Head,
@@ -60,8 +65,28 @@ pub(crate) enum DisplayMode {
 }
 
 enum CaptureBuffer {
-    File(File),
+    /// Buffered: a patch arrives a few bytes at a time, and a system call for
+    /// each made a long edit take seconds on a busy machine.
+    File(BufWriter<File>),
     Memory(Cursor<Vec<u8>>),
+}
+
+impl CaptureBuffer {
+    /// Everything written so far, from its start.
+    fn reader(&mut self) -> std::io::Result<&mut dyn Read> {
+        Ok(match self {
+            Self::File(file) => {
+                file.flush()?;
+                let file = file.get_mut();
+                file.rewind()?;
+                file
+            }
+            Self::Memory(buffer) => {
+                buffer.set_position(0);
+                buffer
+            }
+        })
+    }
 }
 
 /// Stage at most max_artifact_bytes of raw output under the sink's storage policy.
@@ -72,6 +97,8 @@ pub(crate) struct OutputCapture {
     mode: DisplayMode,
     limits: ToolLimits,
     bytes: u64,
+    newlines: u64,
+    ends_line: bool,
     limited: bool,
     utf8: Utf8Validation,
 }
@@ -82,13 +109,15 @@ impl OutputCapture {
             raw: if context.artifacts.is_ephemeral() {
                 CaptureBuffer::Memory(Cursor::new(Vec::new()))
             } else {
-                CaptureBuffer::File(tempfile::tempfile()?)
+                CaptureBuffer::File(BufWriter::new(tempfile::tempfile()?))
             },
             artifacts: context.artifacts.clone(),
             display: VecDeque::new(),
             mode,
             limits: context.limits.clone(),
             bytes: 0,
+            newlines: 0,
+            ends_line: true,
             limited: false,
             utf8: Utf8Validation::default(),
         })
@@ -107,6 +136,10 @@ impl OutputCapture {
         }
         self.utf8.push(kept);
         self.bytes += count as u64;
+        if let Some(&last) = kept.last() {
+            self.newlines += kept.iter().filter(|&&byte| byte == b'\n').count() as u64;
+            self.ends_line = last == b'\n';
+        }
         match self.mode {
             DisplayMode::Head => {
                 let remaining = self
@@ -141,8 +174,54 @@ impl OutputCapture {
     pub(crate) fn captured_bytes(&self) -> u64 {
         self.bytes
     }
+    /// Lines in everything captured so far, counting a final unterminated one.
+    pub(crate) fn captured_lines(&self) -> u64 {
+        self.newlines + u64::from(!self.ends_line)
+    }
     pub(crate) fn is_limited(&self) -> bool {
         self.limited
+    }
+
+    /// The newest displayed output, at most `max_bytes`, starting at a
+    /// character boundary. Invalid UTF-8 is replaced.
+    pub(crate) fn tail(&self, max_bytes: usize) -> String {
+        let skip = self.display.len().saturating_sub(max_bytes);
+        let mut bytes: Vec<u8> = self.display.iter().skip(skip).copied().collect();
+        if skip > 0 {
+            let start = bytes
+                .iter()
+                .position(|byte| byte & 0xc0 != 0x80)
+                .unwrap_or(bytes.len());
+            bytes.drain(..start);
+        }
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    /// Whether `tail` showing `shown` bytes leaves captured output out.
+    pub(crate) fn omits(&self, shown: usize) -> bool {
+        self.bytes > shown as u64 || self.limited || self.utf8.invalid
+    }
+
+    /// Write every captured byte to `writer`.
+    pub(crate) fn copy_to(&mut self, writer: &mut dyn Write) -> std::io::Result<()> {
+        let reader = self.raw.reader()?;
+        std::io::copy(reader, writer)?;
+        Ok(())
+    }
+
+    /// Where captured output is stored, and the most it keeps.
+    pub(crate) fn storage(&self) -> (Arc<dyn ArtifactSink>, u64) {
+        (self.artifacts.clone(), self.limits.max_artifact_bytes)
+    }
+
+    /// Store every captured byte as one artifact.
+    pub(crate) fn store_all(&mut self) -> Result<BlobRef, ToolError> {
+        let reader = self.raw.reader()?;
+        self.artifacts.store(
+            "application/octet-stream",
+            reader,
+            self.limits.max_artifact_bytes,
+        )
     }
 
     pub(crate) fn finish(
@@ -211,16 +290,7 @@ impl OutputCapture {
             || shortened_bytes
             || self.limited;
         let full_output = if truncated || invalid_utf8 {
-            let reader: &mut dyn Read = match &mut self.raw {
-                CaptureBuffer::File(file) => {
-                    file.rewind()?;
-                    file
-                }
-                CaptureBuffer::Memory(buffer) => {
-                    buffer.set_position(0);
-                    buffer
-                }
-            };
+            let reader = self.raw.reader()?;
             Some(self.artifacts.store(
                 "application/octet-stream",
                 reader,

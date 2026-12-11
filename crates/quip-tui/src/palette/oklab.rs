@@ -1,4 +1,4 @@
-//! OKLab and OKHSL conversions follow Pi's port of Björn Ottosson's
+//! OKLab and OKHSL conversions follow the upstream port of Björn Ottosson's
 //! color picker reference implementation.
 //!
 //! Copyright (c) 2021 Björn Ottosson
@@ -187,11 +187,26 @@ fn chroma_stops(l: f64, a: f64, b: f64) -> (f64, f64, f64) {
 }
 
 pub(super) fn from_hsl(hue: f64, saturation: f64, lightness: f64) -> Rgb {
+    hsl_at(|| hue.to_radians().sin_cos(), saturation, lightness)
+}
+
+/// The upstream `okhslColor` for theme files: the hue wraps into 0-360 degrees and is
+/// converted exactly as upstream converts it, so the rounded channels match.
+pub(crate) fn okhsl(hue: f64, saturation: f64, lightness: f64) -> Rgb {
+    let hue = ((hue % 360.0) + 360.0) % 360.0;
+    hsl_at(
+        || (std::f64::consts::TAU * hue / 360.0).sin_cos(),
+        saturation,
+        lightness,
+    )
+}
+
+fn hsl_at(direction: impl FnOnce() -> (f64, f64), saturation: f64, lightness: f64) -> Rgb {
     let l = (lightness * lightness + TOE_K1 * lightness) / (TOE_K3 * (lightness + TOE_K2));
     if l <= 0.0 || l >= 1.0 || saturation <= 0.0 {
         return encode(to_linear_rgb([l, 0.0, 0.0]));
     }
-    let (b, a) = hue.to_radians().sin_cos();
+    let (b, a) = direction();
     let (zero, mid, max) = chroma_stops(l, a, b);
     let (start, t, k1, limit) = if saturation < 0.8 {
         (0.0, 1.25 * saturation, 0.8 * zero, mid)
@@ -232,7 +247,24 @@ pub(super) fn to_hsl(rgb: Rgb) -> Vector {
 }
 
 pub(super) fn from_lch(l: f64, chroma: f64, hue: f64) -> Rgb {
-    let (b, a) = hue.to_radians().sin_cos();
+    lch_at(l, chroma, hue.to_radians().sin_cos())
+}
+
+/// Half a turn in radians: `TAU / 2` is exact, so this equals the f64 half-turn constant.
+const HALF_TURN: f64 = std::f64::consts::TAU / 2.0;
+
+/// The upstream `oklchColor` for theme files, with its hue wrap and degree conversion.
+pub(crate) fn oklch(l: f64, chroma: f64, hue: f64) -> Rgb {
+    let hue = ((hue % 360.0) + 360.0) % 360.0;
+    lch_at(l, chroma, (hue * HALF_TURN / 180.0).sin_cos())
+}
+
+/// OKLab lightness of an sRGB color, as the upstream `colorToOklch` reports it.
+pub(crate) fn lightness(rgb: Rgb) -> f64 {
+    to_lab(rgb)[0]
+}
+
+fn lch_at(l: f64, chroma: f64, (b, a): (f64, f64)) -> Rgb {
     let at = |c| to_linear_rgb([l, c * a, c * b]);
     let in_gamut = |rgb: Vector| rgb.into_iter().all(|v| (-1e-7..=1.0000001).contains(&v));
     let direct = at(chroma);

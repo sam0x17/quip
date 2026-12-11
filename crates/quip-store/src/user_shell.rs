@@ -40,7 +40,7 @@ impl Store {
                 "the selected shell branch changed".into(),
             ));
         }
-        pi_import::require_executable(&tx, &session, &branch)?;
+        legacy_import::require_executable(&tx, &session, &branch)?;
         schema::activate_user_shell(&tx, self.path.as_deref())?;
         commands::unused(&tx, "nodes", &request.id.to_string())?;
         commands::unused(&tx, "queued_inputs", &request.id.to_string())?;
@@ -55,6 +55,9 @@ impl Store {
             output: String::new(),
             truncated: false,
             artifact: None,
+            output_offset: 0,
+            printed_bytes: None,
+            output_raw_end: None,
         };
         let encoded = json(&record)?;
         if encoded.len() > MAX_ENCODED_INTENT_BYTES {

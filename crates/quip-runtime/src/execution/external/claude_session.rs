@@ -889,6 +889,7 @@ mod tests {
             resolution,
             model,
             &ChatModelPreferences::default(),
+            ContextOverrides::default(),
         ) {
             Routing::Ready(route) => *route,
             Routing::Blocked(reason) => panic!("blocked: {reason}"),

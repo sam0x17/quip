@@ -1,5 +1,9 @@
 # quip-external-session
 
+> Part of [Quip](https://github.com/sam0x17/quip), a local coding agent. To install Quip, run
+> `cargo install --locked quip-cli`. This crate serves Quip's own crates, and
+> its API may change in any 0.x release.
+
 Claude Code session files and Codex rollouts as data: naming, discovery and
 bounded scans.
 

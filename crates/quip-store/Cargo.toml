@@ -6,8 +6,10 @@ rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
-publish.workspace = true
-description = "Durable session journal and projections for Quip"
+description = "SQLite session journal and projections for the Quip coding agent"
+documentation = "https://docs.rs/quip-store"
+keywords = ["sqlite", "journal", "agent", "llm", "quip"]
+categories = ["database", "development-tools", "artificial-intelligence"]
 readme = "README.md"
 include = ["src/**", "tests/**", "Cargo.toml", "README.md", "LICENSE"]
 
@@ -26,3 +28,7 @@ thiserror.workspace = true
 rustix = { workspace = true, features = ["fs"] }
 uuid.workspace = true
 tempfile.workspace = true
+
+[dev-dependencies]
+# The thread CPU clock that the maximum import test reads.
+rustix = { workspace = true, features = ["time"] }

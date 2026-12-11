@@ -9,7 +9,7 @@
 //!   only before a message or call of the same turn, as the API returned
 //!   it; any other thinking is left out.
 //! - A message keeps the `phase` its item had (`commentary` for a preamble,
-//!   `final_answer`), as Codex and Pi send it back: without it the model
+//!   `final_answer`), as Codex sends it back: without it the model
 //!   can take an earlier preamble for a final answer. A message's or call's
 //!   own item id goes back, with `status: "completed"`, only when the
 //!   reasoning item that led to it in the same turn is replayed: the API
@@ -156,6 +156,12 @@ fn leading_system(request: &CompletionRequest) -> usize {
 
 /// Builds the Responses request for `request`.
 pub fn build(request: &CompletionRequest, plan: &RequestPlan<'_>) -> Result<ResponsesRequest> {
+    if request.ignore_eos {
+        return Err(ModelError::new(
+            ErrorKind::InvalidRequest,
+            "only llama.cpp can generate past the end-of-sequence token",
+        ));
+    }
     let leading = leading_system(request);
     let instructions = request.messages[..leading]
         .iter()
@@ -337,10 +343,13 @@ impl<'a> Items<'a> {
                     self.items.push(item);
                 }
             }
+            // Images stay in the output after its text, wrapped or not, so a
+            // frame for images sent apart is not needed here.
             RequestMessage::Tool {
                 call_id,
                 content,
                 images,
+                ..
             } => {
                 let output = if images.is_empty() {
                     json!(content)

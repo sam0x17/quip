@@ -8,8 +8,8 @@ use quip_runtime::{
     SettingsSnapshot, SettingsStore,
 };
 use quip_types::{
-    CommandId, ContextPreferences, DaemonIdentity, DoubleEscapeAction, QuietStartup,
-    ReasoningLevel, TreeFilterMode, TuiMode,
+    CommandId, ContextPreferences, DaemonIdentity, DoubleEscapeAction, QuietStartup, ThinkingLevel,
+    TreeFilterMode, TuiMode,
 };
 use std::{fs, os::unix::fs::DirBuilderExt, path::Path};
 
@@ -44,7 +44,7 @@ fn schema_one_documents_load_with_and_without_the_preference_tables() {
     assert!(!settings.context.auto_compaction);
     assert_eq!(settings.context.reserve_tokens, Some(32_768));
     assert_eq!(settings.context.keep_recent_tokens, None);
-    assert_eq!(settings.thinking.default, Some(ReasoningLevel::Xhigh));
+    assert_eq!(settings.thinking.default, Some(ThinkingLevel::Xhigh));
     assert_eq!(
         settings.thinking.models.get("qwen3.5").map(String::as_str),
         Some("medium")
@@ -70,6 +70,19 @@ fn schema_one_documents_load_with_and_without_the_preference_tables() {
         assert_eq!(
             Settings::from_toml(&document).unwrap().ui.quiet_startup,
             expected
+        );
+    }
+
+    // The saved default takes the levels that Quip's models lack, too.
+    for level in ["minimal", "medium", "max"] {
+        let document = format!("{COMMENTED}\n[thinking]\ndefault = \"{level}\"\n");
+        let settings = Settings::from_toml(&document).unwrap();
+        assert_eq!(settings.thinking.default, ThinkingLevel::parse(level));
+        assert!(
+            settings
+                .to_toml()
+                .unwrap()
+                .contains(&format!("default = \"{level}\""))
         );
     }
 
@@ -153,7 +166,7 @@ fn typed_updates_write_only_changed_preference_leaves_and_keep_comments() {
     // A commented value returned to its default loses only its key.
     let commented = changed.toml.replace(
         "tui_mode = \"regular\"",
-        "# Regular scrollback for this terminal.\ntui_mode = \"regular\" # Pi's name",
+        "# Regular scrollback for this terminal.\ntui_mode = \"regular\" # Upstream name",
     );
     let commented = store.update_document(&changed.stamp, &commented).unwrap();
     let mut settings = commented.settings.clone();
@@ -165,7 +178,7 @@ fn typed_updates_write_only_changed_preference_leaves_and_keep_comments() {
             .toml
             .contains("# Regular scrollback for this terminal.")
     );
-    assert!(restored.toml.contains("# Pi's name"));
+    assert!(restored.toml.contains("# Upstream name"));
     assert!(restored.toml.contains("keep_recent_tokens = 4096"));
     assert!(restored.settings.ui.is_default());
 }
@@ -245,6 +258,41 @@ fn nested_preference_maps_merge_by_leaf_and_keep_their_comments() {
 }
 
 #[test]
+fn the_pirate_face_fallback_is_on_unless_the_file_turns_it_off() {
+    // A file from before the key, and a new one, leave the fallback on and
+    // never write the key.
+    assert!(Settings::default().pirate_face_fallback);
+    let settings = Settings::from_toml(PREFERENCES).unwrap();
+    assert!(settings.pirate_face_fallback);
+    assert!(!settings.to_toml().unwrap().contains("pirate_face_fallback"));
+
+    // Schema 1 takes the key as an addition, written only when it is off.
+    let document = PREFERENCES.replace(
+        "revision = 4\n",
+        "revision = 4\npirate_face_fallback = false # No BitTorrent.\n",
+    );
+    let off = Settings::from_toml(&document).unwrap();
+    assert!(!off.pirate_face_fallback);
+    assert_eq!(off.schema_version, SETTINGS_SCHEMA_VERSION);
+    let toml = off.to_toml().unwrap();
+    assert!(toml.contains("pirate_face_fallback = false"), "{toml}");
+    assert_eq!(Settings::from_toml(&toml).unwrap(), off);
+
+    // Turning it back on keeps the user's other values and comments and
+    // removes only the key.
+    let root = tempfile::tempdir().unwrap();
+    let (store, saved) = store_with(root.path(), &document);
+    assert!(!saved.settings.pirate_face_fallback);
+    let mut settings = saved.settings.clone();
+    settings.pirate_face_fallback = true;
+    let restored = store.update(&saved.stamp, settings).unwrap();
+    assert!(!restored.toml.contains("pirate_face_fallback"));
+    assert!(restored.toml.contains("# Per-model levels."));
+    assert!(restored.toml.contains("reserve_tokens = 32768"));
+    assert!(restored.settings.pirate_face_fallback);
+}
+
+#[test]
 fn documents_up_to_eight_mebibytes_are_accepted() {
     assert_eq!(MAX_SETTINGS_BYTES, 8 * 1024 * 1024);
     let root = tempfile::tempdir().unwrap();
@@ -305,4 +353,29 @@ fn applied_records_keep_their_own_format_version() {
     fs::write(&path, &bytes).unwrap();
     assert!(store.load_applied(&state).is_err());
     assert_eq!(fs::read(&path).unwrap(), bytes);
+}
+
+#[test]
+fn an_external_endpoint_can_name_the_llama_cpp_wire_format() {
+    use quip_runtime::{ExecutionSettings, ExternalProtocol};
+    let base = "schema_version = 1\nrevision = 0\n\n[execution]\nmode = \"external_qwen\"\nendpoint = \"http://127.0.0.1:8090/v1/chat/completions\"\nmodel = \"m\"\n";
+    let plain = Settings::from_toml(base).unwrap();
+    let ExecutionSettings::ExternalQwen(external) = &plain.execution else {
+        panic!("external settings");
+    };
+    assert_eq!(external.protocol, ExternalProtocol::OpenAi);
+    // The default is never written, so older binaries still read the file.
+    assert!(!plain.to_toml().unwrap().contains("protocol"));
+    let llama = Settings::from_toml(&format!("{base}protocol = \"llama_cpp\"\n")).unwrap();
+    let ExecutionSettings::ExternalQwen(external) = &llama.execution else {
+        panic!("external settings");
+    };
+    assert_eq!(external.protocol, ExternalProtocol::LlamaCpp);
+    assert!(
+        llama
+            .to_toml()
+            .unwrap()
+            .contains("protocol = \"llama_cpp\"")
+    );
+    assert!(Settings::from_toml(&format!("{base}protocol = \"grpc\"\n")).is_err());
 }

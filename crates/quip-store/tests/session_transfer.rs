@@ -2,8 +2,8 @@
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use quip_store::{
-    BlobStore, HtmlHeader, IMPORTED_SYSTEM_PROMPT, InspectedSessionExport, MAX_EXPORT_BRANCHES,
-    MAX_EXPORT_NODES, MAX_RECORD_BYTES, PiImportRequest, PiImportRevision, PreparedImport,
+    BlobStore, HtmlHeader, IMPORTED_SYSTEM_PROMPT, InspectedSessionExport, LegacyImportRequest,
+    LegacyImportRevision, MAX_EXPORT_BRANCHES, MAX_EXPORT_NODES, MAX_RECORD_BYTES, PreparedImport,
     PreparedImportEntry, SessionImportRequest, Store, StoreError, inspect_session_export,
     is_session_export_header,
 };
@@ -15,8 +15,8 @@ use std::{collections::BTreeMap, io::Read, os::unix::fs::PermissionsExt};
 use tempfile::TempDir;
 
 const PNG: &[u8] = b"\x89PNG\r\n\x1a\nsynthetic image bytes";
-const PI_SOURCE: &str = concat!(
-    "{\"type\":\"session\",\"version\":3,\"id\":\"pi-source\",\"cwd\":\"/pi/project\"}\n",
+const LEGACY_SOURCE: &str = concat!(
+    "{\"type\":\"session\",\"version\":3,\"id\":\"legacy-source\",\"cwd\":\"/legacy/project\"}\n",
     "{\"type\":\"message\",\"id\":\"a1\",\"parentId\":null,\"message\":{\"role\":\"user\",\"content\":\"hello  \\u00e9\"}}\n",
 );
 
@@ -221,6 +221,7 @@ fn rich_chat(journal: &mut Journal, environment: EnvironmentId) -> Session {
                 sections: vec![("base".into(), Some("Synthetic base prompt".into()))],
                 ..SystemPatch::default()
             },
+            controller_notes: None,
         },
     );
     store.get_session(chat.id).unwrap()
@@ -532,9 +533,9 @@ fn references_between_entries_point_into_the_copy() {
 }
 
 #[test]
-fn every_revision_of_a_followed_pi_import_round_trips() {
+fn every_revision_of_a_followed_legacy_import_round_trips() {
     let mut source = journal();
-    let original = pi_revisions(&mut source);
+    let original = legacy_revisions(&mut source);
     let chat = source.store.get_session(original.session_id).unwrap();
     let bytes = export(&source, chat.id);
     let inspected = inspect_session_export(&bytes[..]).unwrap();
@@ -549,16 +550,16 @@ fn every_revision_of_a_followed_pi_import_round_trips() {
         projection(&target.store, imported.id),
         projection(&source.store, chat.id)
     );
-    let copied = target.store.session_pi_import(imported.id).unwrap();
+    let copied = target.store.session_legacy_import(imported.id).unwrap();
     assert_eq!(copied.revision, 4);
     let identity = format!("transfer:{}", imported.id);
     assert_eq!(copied.source_identity, identity);
     for revision in 1..=4 {
         let before = source
             .store
-            .get_pi_import(&original.source_identity, revision)
+            .get_legacy_import(&original.source_identity, revision)
             .unwrap();
-        let after = target.store.get_pi_import(&identity, revision).unwrap();
+        let after = target.store.get_legacy_import(&identity, revision).unwrap();
         assert_eq!(after.source, before.source);
         assert_eq!(after.entry_count, before.entry_count);
         let mut restored = Vec::new();
@@ -571,7 +572,7 @@ fn every_revision_of_a_followed_pi_import_round_trips() {
         assert_eq!(digest(&restored), before.source.sha256);
         let mappings = target
             .store
-            .pi_import_entry_mappings(&identity, revision)
+            .legacy_import_entry_mappings(&identity, revision)
             .unwrap();
         assert_eq!(mappings.len(), revision as usize + 2);
         for mapping in &mappings {
@@ -589,7 +590,7 @@ fn every_revision_of_a_followed_pi_import_round_trips() {
         }
         let branches = target
             .store
-            .pi_import_branches(&identity, revision, None, 10)
+            .legacy_import_branches(&identity, revision, None, 10)
             .unwrap();
         assert_eq!(branches.len(), 2);
     }
@@ -657,6 +658,7 @@ fn transferred_history_needs_a_new_user_turn_before_it_runs() {
                 expected_revision: revision,
                 user_node_id: NodeId::new(),
                 message: Message::text(Role::User, "continue here"),
+                supersede: None,
             }),
             9_200,
         )
@@ -754,6 +756,7 @@ fn imported_system_prompts_become_inert_markers() {
                 sections: vec![("base".into(), Some(attacker.into()))],
                 ..SystemPatch::default()
             },
+            controller_notes: None,
         },
     );
     let bytes = export(&source, chat.id);
@@ -1041,6 +1044,89 @@ fn bounded_failed_attempts_import_with_their_classification() {
 }
 
 #[test]
+fn html_ends_a_failed_attempt_with_an_error_line() {
+    let mut source = journal();
+    let chat = rich_chat(&mut source, EnvironmentId::new());
+    let exported = export(&source, chat.id);
+    let page = |failure: Value| {
+        let mut target = journal();
+        let (imported, _) = import(
+            &mut target,
+            &failed_attempt(&exported, failure),
+            EnvironmentId::new(),
+        )
+        .unwrap();
+        html(&target, imported.id)
+    };
+
+    let failed = page(json!({
+        "message": "Service <Unavailable>",
+        "cause": "server_error",
+        "retry_attempt": 1,
+    }));
+    let body = transcript(&failed);
+    in_order(
+        body,
+        &[
+            "Alternate answer",
+            "<div class=\"error-text\">Error: Service &lt;Unavailable&gt;</div></div>",
+        ],
+    );
+    assert!(!body.contains("Interrupted (not executed)"), "{body}");
+
+    // Interrupted output without a model failure keeps its own line.
+    let interrupted = page(Value::Null);
+    let body = transcript(&interrupted);
+    in_order(
+        body,
+        &[
+            "Alternate answer",
+            "<div class=\"error-text\">Interrupted (not executed): Backend: Service Unavailable</div>",
+        ],
+    );
+    assert!(!body.contains("Error: "), "{body}");
+
+    // The calls a failed attempt had started, as the executor saves them,
+    // precede the error as boxes for calls without a result.
+    let mut target = journal();
+    let started = rewrite(
+        &failed_attempt(
+            &exported,
+            json!({"message": "stream ended before [DONE]", "cause": "stream_truncated"}),
+        ),
+        |_, record| {
+            if record["payload"]["type"] == "interrupted_assistant" {
+                record["payload"]["data"]["partial_response"] = json!({
+                    "tool_calls": [{
+                        "index": 0,
+                        "id": "fragment-1",
+                        "name": "write<x>",
+                        "arguments_blob": {
+                            "sha256": "a".repeat(64),
+                            "byte_length": 24,
+                            "media_type": "text/plain",
+                        },
+                    }],
+                    "finish_reason": "None",
+                });
+            }
+        },
+    );
+    let (imported, _) = import(&mut target, &started, EnvironmentId::new()).unwrap();
+    let page = html(&target, imported.id);
+    let body = transcript(&page);
+    in_order(
+        body,
+        &[
+            "Alternate answer",
+            "<div class=\"tool-execution pending\"><div class=\"tool-header\"><span class=\"tool-name\">write&lt;x&gt;</span></div></div>",
+            "<div class=\"error-text\">Error: stream ended before [DONE]</div></div>",
+        ],
+    );
+    assert!(!body.contains("fragment-1"), "{body}");
+}
+
+#[test]
 fn rejected_imports_back_up_the_journal_at_most_once() {
     let mut source = journal();
     let chat = rich_chat(&mut source, EnvironmentId::new());
@@ -1222,30 +1308,30 @@ fn limits_are_enforced_before_reading_unbounded_input() {
     ));
 }
 
-fn pi_source(blobs: &BlobStore) -> BlobRef {
+fn legacy_source(blobs: &BlobStore) -> BlobRef {
     blobs
-        .put(PI_SOURCE.as_bytes(), "application/x-ndjson", 1 << 20)
+        .put(LEGACY_SOURCE.as_bytes(), "application/x-ndjson", 1 << 20)
         .unwrap()
 }
 
-fn pi_import(journal: &mut Journal, read_only: bool) -> PiImportRevision {
-    let source = pi_source(&journal.blobs);
+fn legacy_import(journal: &mut Journal, read_only: bool) -> LegacyImportRevision {
+    let source = legacy_source(&journal.blobs);
     let root = NodeId::new();
     let mut payload = NodePayload::Message(Message::text(Role::User, "hello  é"));
     if read_only {
         payload = NodePayload::ImportedOpaque {
-            source_format: "pi-v3".into(),
+            source_format: quip_types::LEGACY_SOURCE_FORMAT.into(),
             original: json!({"type": "unknown", "value": 1.5e300}),
         };
     }
     let prepared = PreparedImport {
-        source_identity: "qwen-pi:transfer-fixture".into(),
+        source_identity: "legacy:transfer-fixture".into(),
         format_version: 3,
         converter_version: 1,
         source,
-        original_session_id: "pi-source".into(),
-        name: Some("Pi chat".into()),
-        source_cwd: Some("/pi/project".into()),
+        original_session_id: "legacy-source".into(),
+        name: Some("Imported chat".into()),
+        source_cwd: Some("/legacy/project".into()),
         parent_session: None,
         created_at: Some(7),
         entries: vec![PreparedImportEntry {
@@ -1265,8 +1351,8 @@ fn pi_import(journal: &mut Journal, read_only: bool) -> PiImportRevision {
     };
     journal
         .store
-        .import_pi(
-            &PiImportRequest {
+        .import_legacy(
+            &LegacyImportRequest {
                 command_id: CommandId::new(),
                 expected_revision: None,
                 cwd_override: None,
@@ -1278,9 +1364,9 @@ fn pi_import(journal: &mut Journal, read_only: bool) -> PiImportRevision {
         .revision
 }
 
-/// A Pi chat followed across four revisions of a growing source file. Each
+/// An imported chat followed across four revisions of a growing source file. Each
 /// revision keeps two leaves and adds one entry, reusing earlier nodes.
-fn pi_revisions(journal: &mut Journal) -> PiImportRevision {
+fn legacy_revisions(journal: &mut Journal) -> LegacyImportRevision {
     // (source ID, parent position)
     const SHAPE: [(&str, Option<usize>); 6] = [
         ("root", None),
@@ -1294,10 +1380,10 @@ fn pi_revisions(journal: &mut Journal) -> PiImportRevision {
     const REVISIONS: [(usize, [usize; 2]); 4] =
         [(3, [1, 2]), (4, [3, 2]), (5, [3, 4]), (6, [5, 4])];
     let ids: Vec<NodeId> = SHAPE.iter().map(|_| NodeId::new()).collect();
-    let mut latest: Option<PiImportRevision> = None;
+    let mut latest: Option<LegacyImportRevision> = None;
     for (number, (count, leaves)) in REVISIONS.into_iter().enumerate() {
         let mut text = String::from(
-            "{\"type\":\"session\",\"version\":3,\"id\":\"pi-grown\",\"cwd\":\"/pi/project\"}\n",
+            "{\"type\":\"session\",\"version\":3,\"id\":\"legacy-grown\",\"cwd\":\"/legacy/project\"}\n",
         );
         for (name, _) in &SHAPE[..count] {
             text.push_str(&format!("{{\"type\":\"message\",\"id\":\"{name}\"}}\n"));
@@ -1328,13 +1414,13 @@ fn pi_revisions(journal: &mut Journal) -> PiImportRevision {
             })
             .collect();
         let prepared = PreparedImport {
-            source_identity: "qwen-pi:followed".into(),
+            source_identity: "legacy:followed".into(),
             format_version: 3,
             converter_version: 1,
             source,
-            original_session_id: "pi-grown".into(),
-            name: Some("Followed Pi chat".into()),
-            source_cwd: Some("/pi/project".into()),
+            original_session_id: "legacy-grown".into(),
+            name: Some("Followed imported chat".into()),
+            source_cwd: Some("/legacy/project".into()),
             parent_session: None,
             created_at: Some(7),
             entries,
@@ -1345,8 +1431,8 @@ fn pi_revisions(journal: &mut Journal) -> PiImportRevision {
         };
         let outcome = journal
             .store
-            .import_pi(
-                &PiImportRequest {
+            .import_legacy(
+                &LegacyImportRequest {
                     command_id: CommandId::new(),
                     expected_revision: latest.as_ref().map(|latest| latest.revision),
                     cwd_override: None,
@@ -1361,18 +1447,18 @@ fn pi_revisions(journal: &mut Journal) -> PiImportRevision {
 }
 
 #[test]
-fn original_pi_sources_pass_through_byte_for_byte() {
+fn original_legacy_sources_pass_through_byte_for_byte() {
     for read_only in [false, true] {
         let mut source = journal();
-        let original = pi_import(&mut source, read_only);
+        let original = legacy_import(&mut source, read_only);
         let bytes = export(&source, original.session_id);
         let mut target = journal();
         let (imported, _) = import(&mut target, &bytes, EnvironmentId::new()).unwrap();
-        let copied = target.store.session_pi_import(imported.id).unwrap();
+        let copied = target.store.session_legacy_import(imported.id).unwrap();
         assert_eq!(copied.source, original.source);
         assert_eq!(copied.read_only, read_only);
         assert_eq!(copied.format_version, 3);
-        assert_eq!(copied.original_session_id, "pi-source");
+        assert_eq!(copied.original_session_id, "legacy-source");
         assert_eq!(copied.session_id, imported.id);
         assert_eq!(copied.source_identity, format!("transfer:{}", imported.id));
         let mut restored = Vec::new();
@@ -1382,11 +1468,11 @@ fn original_pi_sources_pass_through_byte_for_byte() {
             .unwrap()
             .read_to_end(&mut restored)
             .unwrap();
-        assert_eq!(restored, PI_SOURCE.as_bytes());
+        assert_eq!(restored, LEGACY_SOURCE.as_bytes());
         assert_eq!(
             target
                 .store
-                .pi_import_entry_mappings(&copied.source_identity, copied.revision)
+                .legacy_import_entry_mappings(&copied.source_identity, copied.revision)
                 .unwrap()
                 .len(),
             1
@@ -1405,7 +1491,7 @@ fn original_pi_sources_pass_through_byte_for_byte() {
                 .session_stats(original.session_id, &source.blobs)
                 .unwrap()
         );
-        // A read-only Pi verdict survives the transfer, so the copy cannot run.
+        // A read-only import verdict survives the transfer, so the copy cannot run.
         let revision = target
             .store
             .get_branch(imported.active_branch)
@@ -1419,6 +1505,7 @@ fn original_pi_sources_pass_through_byte_for_byte() {
                 expected_revision: revision,
                 user_node_id: NodeId::new(),
                 message: Message::text(Role::User, "continue"),
+                supersede: None,
             }),
             9_500,
         );
@@ -1470,7 +1557,7 @@ fn html_escapes_recorded_text_and_shows_every_branch_in_a_tree() {
     assert!(page.contains("data:image/png;base64,"));
     assert!(page.contains("class=\"tool-execution success\""));
 
-    // The tree lists every entry, with Pi's filters and the label.
+    // The tree lists every entry, with the tree filters and the label.
     let entries = source
         .store
         .read_session_tree(chat.id, None, 100)
@@ -1822,6 +1909,52 @@ fn imports_apply_the_seal_rules_of_native_appends() {
 }
 
 #[test]
+fn html_shows_a_system_md_override_in_place_of_the_replaced_base_text() {
+    let mut source = journal();
+    let chat = create(&mut source.store, "Overridden", EnvironmentId::new());
+    append(
+        &mut source.store,
+        chat.id,
+        NodePayload::SystemPatch(SystemPatch {
+            text: Some("Replaced product policy".into()),
+            sections: vec![
+                (
+                    SYSTEM_OVERRIDE_SECTION.into(),
+                    Some("User system file".into()),
+                ),
+                ("custom_prompt".into(), Some("Custom rule".into())),
+            ],
+            ..SystemPatch::default()
+        }),
+    );
+    append(
+        &mut source.store,
+        chat.id,
+        message(Role::User, vec![ContentBlock::text("Go")]),
+    );
+    append(
+        &mut source.store,
+        chat.id,
+        NodePayload::SystemPatch(SystemPatch {
+            sections: vec![(SYSTEM_OVERRIDE_SECTION.into(), None)],
+            ..SystemPatch::default()
+        }),
+    );
+    let page = html(&source, chat.id);
+    let body = transcript(&page);
+    in_order(
+        body,
+        &[
+            "System Prompt",
+            "User system file\n\nCustom rule",
+            "Go",
+            "Removed system prompt section &quot;quip:system&quot;.",
+        ],
+    );
+    assert!(!page.contains("Replaced product policy"));
+}
+
+#[test]
 fn html_renders_markdown_system_prompts_and_tools() {
     let mut source = journal();
     let chat = create(&mut source.store, "Prompted", EnvironmentId::new());
@@ -1924,4 +2057,259 @@ fn html_renders_markdown_system_prompts_and_tools() {
     assert!(page.contains("<h1>Session: original-session</h1>"));
     assert!(!page.contains(&chat.id.to_string()));
     assert!(!page.contains("Updated:"));
+}
+
+#[test]
+fn html_shows_a_skill_command_as_a_skill_card_and_its_arguments_as_the_message() {
+    let mut source = journal();
+    let chat = create(&mut source.store, "Skills", EnvironmentId::new());
+    let block = |name: &str, body: &str| {
+        format!(
+            "<skill name=\"{name}\" location=\"/skills/{name}/SKILL.md\">\nReferences are relative to /skills/{name}.\n\n{body}\n</skill>"
+        )
+    };
+    let image = source.blobs.put(PNG, "image/png", 1024).unwrap();
+    append(
+        &mut source.store,
+        chat.id,
+        message(
+            Role::User,
+            vec![ContentBlock::text(format!(
+                "{}\n\n  fix the **docs**\n",
+                block("fixture", "Use *care*.")
+            ))],
+        ),
+    );
+    append(
+        &mut source.store,
+        chat.id,
+        message(Role::Assistant, vec![ContentBlock::text("Done.")]),
+    );
+    // A name is escaped, and an image after a block without arguments still
+    // gets the user's message.
+    append(
+        &mut source.store,
+        chat.id,
+        message(
+            Role::User,
+            vec![
+                ContentBlock::text(block("<b>x</b>", "Plain.")),
+                ContentBlock::Image {
+                    source: image.clone(),
+                },
+            ],
+        ),
+    );
+    // A message saved as a text blob is read back whole.
+    let long = block("long", &"word ".repeat(60 * 1024));
+    let long = format!("{long}\n\nafter the long skill");
+    let saved = source
+        .blobs
+        .put(long.as_bytes(), "text/plain", 1024 * 1024)
+        .unwrap();
+    append(
+        &mut source.store,
+        chat.id,
+        message(
+            Role::User,
+            vec![ContentBlock::TextBlob {
+                source: saved,
+                preview: long[..1024].into(),
+                kind: TextBlobKind::Text,
+                seal: None,
+                item: None,
+            }],
+        ),
+    );
+    // Text that only resembles a block stays an ordinary message.
+    append(
+        &mut source.store,
+        chat.id,
+        message(
+            Role::User,
+            vec![ContentBlock::text(format!(
+                "{}\nafter",
+                block("near", "Miss.")
+            ))],
+        ),
+    );
+    let page = html(&source, chat.id);
+    let body = transcript(&page);
+    let card = |name: &str| {
+        format!(
+            "<details class=\"skill-invocation\"><summary><span class=\"skill-invocation-label\">[skill]</span> {name}</summary><div class=\"skill-invocation-content\">"
+        )
+    };
+    in_order(
+        body,
+        &[
+            "<div class=\"skill-user-entry\" id=\"e-",
+            "<div class=\"message-timestamp\">",
+            &card("fixture"),
+            "<div class=\"markdown-content\"><p>References are relative to /skills/fixture.</p><p>Use <em>care</em>.</p></div>",
+            "</div></details><div class=\"user-message\"><div class=\"assistant-text\"><div class=\"markdown-content\"><p>fix the <strong>docs</strong></p></div></div></div></div>",
+            "Done.",
+            &card("&lt;b&gt;x&lt;/b&gt;"),
+            "<p>Plain.</p></div></div></details><div class=\"user-message\">",
+            "data:image/png;base64,",
+            &card("long"),
+            "word word",
+            "</details><div class=\"user-message\"><div class=\"assistant-text\"><div class=\"markdown-content\"><p>after the long skill</p>",
+            "<div class=\"user-message\" id=\"e-",
+            "&lt;skill name=&quot;near&quot;",
+        ],
+    );
+    assert_eq!(body.matches("class=\"skill-user-entry\"").count(), 3);
+    assert!(!body.contains("&lt;skill name=&quot;fixture"));
+    assert!(!body.contains("&lt;/skill&gt;\n\nafter the long"));
+    // The tree names the skill and the arguments, and links each to its
+    // entry.
+    for expected in [
+        "<span class=\"tree-role-skill\">skill:</span> fixture \u{b7} <span class=\"tree-role-user\">user:</span> fix the **docs**</span></a>",
+        "<span class=\"tree-role-skill\">skill:</span> &lt;b&gt;x&lt;/b&gt;</span></a>",
+        "<span class=\"tree-role-skill\">skill:</span> long \u{b7} <span class=\"tree-role-user\">user:</span> after the long skill</span></a>",
+        "<span class=\"tree-role-user\">user:</span> &lt;skill name=&quot;near&quot;",
+    ] {
+        assert!(page.contains(expected), "missing {expected}");
+    }
+    assert!(page.contains(".tree-role-skill { color: var(--customMessageLabel); }"));
+    for link in page.split("href=\"#").skip(1) {
+        let anchor = &link[..link.find('"').unwrap()];
+        assert!(
+            body.contains(&format!("id=\"{anchor}\"")),
+            "{anchor} has no target"
+        );
+    }
+}
+
+#[test]
+fn html_keeps_saved_text_after_a_skill_commands_arguments() {
+    let mut source = journal();
+    let chat = create(&mut source.store, "Skills", EnvironmentId::new());
+    let block = |name: &str| {
+        format!(
+            "<skill name=\"{name}\" location=\"/skills/{name}/SKILL.md\">\nbody of {name}\n</skill>"
+        )
+    };
+    let pasted = |label: &str| {
+        let text = format!("{label}-START {} {label}-END", "x".repeat(300));
+        let saved = source
+            .blobs
+            .put(text.as_bytes(), "text/plain", 1024 * 1024)
+            .unwrap();
+        ContentBlock::TextBlob {
+            source: saved,
+            preview: format!("{label}-PREVIEW"),
+            kind: TextBlobKind::Text,
+            seal: None,
+            item: None,
+        }
+    };
+    // Pasted text saved as a blob after the command.
+    let first_paste = pasted("PASTED");
+    append(
+        &mut source.store,
+        chat.id,
+        message(
+            Role::User,
+            vec![
+                ContentBlock::text(format!("{}\n\nargs-here", block("fx"))),
+                first_paste,
+            ],
+        ),
+    );
+    // A message saved whole as a blob, then more saved text.
+    let whole = format!("{}\n\nsaved-args", block("saved"));
+    let whole = ContentBlock::TextBlob {
+        source: source
+            .blobs
+            .put(whole.as_bytes(), "text/plain", 1024 * 1024)
+            .unwrap(),
+        preview: whole,
+        kind: TextBlobKind::Text,
+        seal: None,
+        item: None,
+    };
+    let second_paste = pasted("SECOND");
+    append(
+        &mut source.store,
+        chat.id,
+        message(Role::User, vec![whole, second_paste]),
+    );
+    let page = html(&source, chat.id);
+    let body = transcript(&page);
+    in_order(
+        body,
+        &[
+            "[skill]</span> fx</summary>",
+            "<p>body of fx</p>",
+            "</details><div class=\"user-message\">",
+            "<p>args-here</p>",
+            "<div class=\"assistant-text plain-text\">PASTED-START ",
+            " PASTED-END</div></div></div>\n",
+            "[skill]</span> saved</summary>",
+            "<p>body of saved</p>",
+            "</details><div class=\"user-message\">",
+            "<p>saved-args</p>",
+            "<div class=\"assistant-text plain-text\">SECOND-START ",
+            " SECOND-END</div></div></div>\n",
+        ],
+    );
+    assert_eq!(body.matches("class=\"skill-user-entry\"").count(), 2);
+}
+
+#[test]
+fn html_tree_names_a_saved_skill_message_only_when_its_entry_shows_the_card() {
+    let mut source = journal();
+    let chat = create(&mut source.store, "Skills", EnvironmentId::new());
+    let saved = |source: &mut Journal, text: &str| {
+        let blob = source
+            .blobs
+            .put(text.as_bytes(), "text/plain", 8 * 1024 * 1024)
+            .unwrap();
+        ContentBlock::TextBlob {
+            source: blob,
+            preview: text[..1024].into(),
+            kind: TextBlobKind::Text,
+            seal: None,
+            item: None,
+        }
+    };
+    let block = |name: &str, body: &str| {
+        format!("<skill name=\"{name}\" location=\"/skills/{name}/SKILL.md\">\n{body}\n</skill>")
+    };
+    // Over the page's 4 MiB text limit, the entry shows only the preview.
+    let huge = format!(
+        "{}\n\nhuge-args",
+        block("huge", &"word ".repeat(1024 * 1024))
+    );
+    let huge = saved(&mut source, &huge);
+    append(&mut source.store, chat.id, message(Role::User, vec![huge]));
+    // A preview that opens a block whose text never closes it.
+    let open = format!(
+        "<skill name=\"open\" location=\"/x\">\n{}",
+        "word ".repeat(1024)
+    );
+    let open = saved(&mut source, &open);
+    append(&mut source.store, chat.id, message(Role::User, vec![open]));
+    let page = html(&source, chat.id);
+    let body = transcript(&page);
+    assert!(!body.contains("class=\"skill-user-entry\""));
+    in_order(
+        body,
+        &[
+            "<div class=\"user-message\" id=\"e-",
+            "&lt;skill name=&quot;huge&quot;",
+            "only the preview is shown",
+            "<div class=\"user-message\" id=\"e-",
+            "&lt;skill name=&quot;open&quot;",
+        ],
+    );
+    assert!(!page.contains("tree-role-skill\">skill:</span>"));
+    for name in ["huge", "open"] {
+        let row = format!(
+            "<span class=\"tree-role-user\">user:</span> &lt;skill name=&quot;{name}&quot;"
+        );
+        assert!(page.contains(&row), "missing {row}");
+    }
 }
