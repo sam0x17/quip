@@ -84,28 +84,30 @@ journal format or the library APIs.
   read `[ui]` when they start. Save receipts and `quip settings show --json`
   report these as the apply classes `next_turn`, `next_use` and `client`.
   [Saved settings and user services](https://github.com/sam0x17/quip/blob/main/docs/development.md#saved-settings-and-user-services)
-- `/pi-settings` opens Pi's settings list with the rows Quip implements:
-  Auto-compact, Block images, Editor padding, Autocomplete max items, Hide
-  thinking, Quiet startup, Double-escape action, Tree filter mode, Default
-  thinking level per model and TUI mode. Each change applies at once and is
-  saved at once. Its saves and Ctrl+T's run one at a time in the order they
-  were made. Like Ctrl+S in `/thinking`, they change only their own key, keep
-  the file's comments and never create a settings file. A change to a key
-  that another client changed meanwhile is not saved, and the row goes back.
+- Some `/settings` rows save at once instead of with the draft: Automatic
+  compaction and Block images under Context policy, Show thinking under
+  Appearance, the levels under the new Thinking per model row, and the new
+  Terminal interface page with Editor padding, Autocomplete rows, Quiet
+  startup, Double Escape, Tree filter and TUI mode. Each change applies at
+  once and is saved at once. These saves and Ctrl+T's run one at a time in
+  the order they were made, change only their own key, keep the file's
+  comments and never create a settings file. A change to a key that another
+  client changed meanwhile is not saved, and the row goes back. A draft saved
+  afterwards keeps them.
   [Terminal preferences](https://github.com/sam0x17/quip/blob/main/docs/development.md#terminal-preferences)
 - A chat without a thinking level of its own takes the level saved for its
   model in `[thinking.models]`, else `[thinking].default`, else the backend's
   `high`, clamped to the model's levels as Pi clamps them, and
   `[thinking].default` takes any of Pi's seven levels. Ctrl+S in `/thinking`
-  saves the selected level as the default, and `/thinking` marks the default
-  level. Each chat's model state reports the default level it would take and
+  opens the default thinking level in `/settings` on the selected level, and
+  `/thinking` marks the default level. Each chat's model state reports the default level it would take and
   the context policy at its own ceiling: whether compaction is automatic,
   the trigger, and the reserve and recent tail in effect and as configured.
   `GetDisplayProfile` reports the daemon's, and the footer's ` (auto)`
   follows a saved change at once.
 - `/settings` shows the inference backend, the context policy and its
-  budgets, the default thinking level, goal recovery, MCP servers and
-  extensions, and hands over to `/pi-settings`.
+  budgets, the default thinking level, the thinking level per model, goal
+  recovery, MCP servers and extensions.
 - `quip setup --import-qwen-pi` imports Pi's thinking, compaction, terminal
   and image preferences.
 - A failed model request shows as Pi's failed reply, with a red `Error:`
@@ -155,8 +157,9 @@ journal format or the library APIs.
   2 commands`. Agent tools and agent mail have rows in words instead of JSON.
   Ctrl+O shows or hides every call's box, and in fullscreen a click shows or
   hides one item; Alt+O does the same from the keyboard. Thinking is hidden by
-  default, and Ctrl+T shows or hides it. The `Pi 1.8` transcript preset in
-  `/settings` and the `[appearance.collapse]` switches bring back Pi's boxes.
+  default, and Ctrl+T shows or hides it. The `full` transcript preset in
+  `/settings` and the `[appearance.collapse]` switches bring back the tool
+  boxes.
 - Without `--tui-mode`, a terminal chat starts in `[ui] tui_mode`, fullscreen
   unless the settings say `regular`. The flag never changes the setting.
 - Earlier builds refuse a settings file whose `[thinking].default` is

@@ -127,10 +127,11 @@ is sent as it is, as in Pi. A request that would need compaction to fit blocks
 instead: a token count or generation that reports the context over capacity, a
 request over a size limit that compaction would clear, or an estimate that
 leaves no room for the output. The run stops with "Context exceeds the model's
-capacity and auto-compaction is off. Run /compact, or turn on Auto-compact in
-/pi-settings." Compaction keeps the newest message or tool group, so a request
-whose newest message exceeds a size limit on its own blocks with that limit
-instead, as it does after automatic compaction. `/compact` still works.
+capacity and auto-compaction is off. Run /compact, or turn on Automatic
+compaction under Context policy in /settings." Compaction keeps the newest
+message or tool group, so a request whose newest message exceeds a size limit
+on its own blocks with that limit instead, as it does after automatic
+compaction. `/compact` still works.
 
 The daemon reads `[context]` again whenever a turn starts, goal and child
 turns included, so a saved change applies from the next turn without a
@@ -289,7 +290,7 @@ to an apply class:
 
 | Class | Settings | Takes effect |
 |---|---|---|
-| `client` | `auto_update`, `external_editor`, `[appearance]`, `[ui]` | In the terminal that saved it; other terminals when they start. Terminals read `[ui]` when they start, and `/pi-settings` applies its changes at once in the terminal that makes them |
+| `client` | `auto_update`, `external_editor`, `[appearance]`, `[ui]` | In the terminal that saved it; other terminals when they start. Terminals read `[ui]` when they start, and `/settings` applies a change of `[ui]` or `appearance.hide_thinking` at once in the terminal that makes it |
 | `immediate` | `[agents.permissions]`, `lightpanda` | At the daemon's next check: the next tool call and the tool list of the next model request, also in running chats and for a request already waiting for an inference slot. A goal blocked on a permission resumes when it is granted |
 | `next_use` | the rest of `[agents]` (with its own row for `[agents.mail]`), `[mcp]`, `[extensions]`, `prompt_paths`, `pirate_face_fallback`, `[goals]`, `[images]` except `auto_resize` | The next time the daemon uses it, such as before a tool call, the next mail decision or, for `[images]`, a model request; `pirate_face_fallback` at the start of the next model download; `[goals]` at the next daemon start's goal recovery, with no restart reported as pending |
 | `next_turn` | `system_prompt`, `[skills]`, `[context]`, `[thinking]` | When the next turn starts; a running turn keeps its prompt, skills, compaction policy and thinking levels |
@@ -372,21 +373,23 @@ busy. Retry Save and apply after the current work finishes.` **Discard changes
 and close** then discards only the rest.
 **Appearance** (also available as `/appearance`) sets the defaults for showing
 thinking blocks and expanding tool output, and how compact the transcript is.
-Thinking is hidden by default, as in Claude Code; Pi shows it. Ctrl-T and
-Ctrl-O toggle those views in the current client. Ctrl-T also saves its choice
-as the thinking default, as Pi saves `hideThinkingBlock`: only that field
-changes, the latest choice is saved last, and a failed save is silent. It
-saves on the same queue as `/pi-settings`, as Pi's settings writes share one,
-so a Ctrl-T and a **Hide thinking** change there land in the order they were
-made. Without a settings file, Ctrl-T creates none, since a new file would
-hold every default; its choice holds for the current client. Ctrl-O is not
-saved, as in Pi.
+Thinking is hidden by default, as in Claude Code. Ctrl-T and Ctrl-O toggle
+those views in the current client. **Show thinking** saves at once, outside
+the draft, as "Terminal preferences" below describes, and Ctrl-T saves its
+choice the same way: only `appearance.hide_thinking` changes, the latest
+choice is saved last, and a failed Ctrl-T save is silent. Both save on one
+queue, so a Ctrl-T and a **Show thinking** change land in the order they were
+made, and **Save and apply changes** never writes the draft's copy. Without a
+settings file, Ctrl-T creates none, since a new file would hold every
+default; its choice holds for the current client. Ctrl-O is not saved.
 
 The **Transcript** row chooses a preset: `compact`, the default, turns every
-collapse switch on and hides thinking, and `Pi 1.8` turns every switch off and
-shows thinking, which draws the transcript exactly as Pi 1.8 does. Enter moves
-between them; the row reads `custom` when the values match neither. Five
-checkboxes set the switches one by one, each saved in `[appearance.collapse]`:
+collapse switch on and hides thinking, and `full` turns every switch off and
+shows thinking. Enter moves between them; the row reads `custom` when the
+values match neither, and Enter there chooses `compact`. The switches change
+in the draft, and whether thinking shows saves at once, as **Show thinking**
+does. Five checkboxes set the switches one by one, each saved in
+`[appearance.collapse]`:
 
 ```toml
 [appearance]
@@ -407,10 +410,12 @@ is written only when a switch differs from its default.
 
 The panel also lists the settings that new turns and goal recovery read.
 **Context policy** shows `automatic compaction` or `compaction off` and opens a
-page with the **Automatic compaction** checkbox and the **Reserve tokens** and
-**Recent tail tokens** budgets. A budget reads `auto (N)` when the daemon sizes
-it, the saved number otherwise, and `(clamped to N for this backend)` or
-`(clamped to N to fit the system prompt)` when the daemon uses less. Type a
+page with the **Automatic compaction** and **Block images** checkboxes, which
+save at once as "Terminal preferences" below describes, and the **Reserve
+tokens** and **Recent tail tokens** budgets. A budget reads `auto (N)` when
+the daemon sizes it, the saved number otherwise, and `(clamped to N for this
+backend)` or `(clamped to N to fit the system prompt)` when the daemon uses
+less. Type a
 whole number from 1 to 16,777,216 or leave the field empty to restore
 automatic sizing. The page's first lines give the daemon's effective limit,
 where compaction starts and the counted or estimated tokens of the system
@@ -421,9 +426,13 @@ number until it is saved. **Default thinking** shows the chosen level, or
 model state reports, as `/thinking` marks it ` · default`; a draft that drops a
 saved default reads `backend default` until it is saved. It opens the list
 titled `Default thinking level for new chats`: Quip's levels with their
-descriptions, a level only Pi has when one is saved, such as an imported
-`medium`, and **Use backend default**, which removes `[thinking].default`. The
-draft's choice is marked `(current)`. **Resume goals after restart** is
+descriptions, a level Quip's models do not offer when one is saved, such as an
+imported `medium`, and **Use backend default**, which removes
+`[thinking].default`. The draft's choice is marked `(current)`. Ctrl+S in
+`/thinking` opens this list with the selector's level selected. **Thinking per
+model** reads `none` or `N configured` and opens the pages that set
+`[thinking.models]`, which save at once, as "Terminal preferences" below
+describes. **Resume goals after restart** is
 `[goals].resume_after_restart`. A save of context or thinking settings reports
 `Settings saved. New turns use them.` and reads the daemon's display profile
 again, so the footer's ` (auto)` follows at once; a save of only the goals
@@ -436,10 +445,8 @@ an external endpoint, the configured context and output tokens, the ceiling
 the daemon uses and why, and the system prompt's and tools' tokens; change the
 backend with `quip setup`. The MCP and extension pages list each entry as
 enabled or disabled; change them in `[mcp.servers]` and `[extensions]` with
-`quip settings edit`. **Pi appearance and session preferences**, after the
-save row, closes the panel and opens `/pi-settings`. Unsaved changes are
-discarded, and the transcript says `Unsaved Quip changes were discarded.`
-"Terminal preferences" below describes `/pi-settings`.
+`quip settings edit`. **Terminal interface**, after **Appearance**, opens the
+`[ui]` rows that "Terminal preferences" below describes.
 
 With managed oMLX, `/settings` also selects the model, sets the RAM-limited
 instance count, and sets the idle unload interval in seconds. Use `0` to keep
@@ -538,8 +545,8 @@ compaction section above describes, and `[thinking]` at the next turn, as the
 chat model section below describes. It reads `[goals]` when it starts, as
 "Persistent goals" below describes, and `[images] block_images` before each
 model request, as the image section above describes. Chat terminals read
-`[ui]` when they start, and `/pi-settings` changes it at once, as "Terminal
-preferences" below describes.
+`[ui]` when they start, and the **Terminal interface** page of `/settings`
+changes it at once, as "Terminal preferences" below describes.
 `images.auto_resize` is validated and saved, but no behavior reads it yet, and
 its apply class is `unused` until one does. Defaults are never written. The
 same rollback limit applies: a build from before these tables refuses a file
@@ -3078,7 +3085,7 @@ reconcile-effect RUN_ID TOOL_ID succeeded|failed`, which reads only the
 ephemeral chats' effects. A saved chat's call has no such command yet, and a
 call recorded as settled whose result still reports an unknown effect has
 nothing left to settle, so for those the line says to check the effect before
-you continue. With every switch off, as in the `Pi 1.8` preset, the call is
+you continue. With every switch off, as in the `full` preset, the call is
 Pi's box as Pi draws it, with no line.
 
 While a run is live, a call that has not settled is a live row at the end of
@@ -3113,7 +3120,7 @@ its `read <path>` header without the file or the page's first ten lines, while
 the `reads` switch is on, so Ctrl-O never prints a whole file; with `reads`
 off it shows the file, as Pi does. An edit's box shows its diff. A second
 Ctrl-O folds every row again, and each Ctrl-O clears what clicks opened, as
-Pi's does. With every switch off, as in the `Pi 1.8` preset, there are no
+Pi's does. With every switch off, as in the `full` preset, there are no
 rows but agent rows, and Ctrl-O is Pi's.
 
 A click shows one more level of one item, as a click on a folded row does in
@@ -3160,7 +3167,7 @@ in scrollback keep it, as a live row there keeps its spinner frame, until a
 full reprint for another reason, such as Ctrl-O, draws them again.
 
 Agent tools have rows of their own, as Claude Code's background agents do.
-Pi has no agent tools, so no switch governs these rows, and the `Pi 1.8`
+Pi has no agent tools, so no switch governs these rows, and the `full`
 preset draws them too. Each is drawn from the call, its result and the names
 of the chat's parent and children alone, never from an agent's current state,
 so it never changes once drawn and reads the same after a restart. A spawn is
@@ -3220,7 +3227,7 @@ Reviewer answered: …`. A question shows its body under its row, up to ten
 lines and Pi's hint. A parent's redirect, `⏺ main redirected you:`, and your
 own message to a child, `⏺ You, from main:`, show their whole body, from its
 first line that is not blank. With
-`mail` off, as in the `Pi 1.8` preset, each message is Pi's custom card titled
+`mail` off, as in the `full` preset, each message is Pi's custom card titled
 `Agent activity`, over its origin (`Agent`, `User`, or `Legacy` for mail
 older than coordinated agents), kind, sender and short ID, and the Markdown
 body. Ctrl-O or a click opens a mail row into that card.
@@ -3287,7 +3294,7 @@ no longer fetched ahead.
 
 In regular mode, a box that appears above the screen changes rows in
 scrollback, which takes a full render, and so would each diff arriving after
-it. So there Ctrl-O, an appearance saved in `/settings` such as the `Pi 1.8`
+it. So there Ctrl-O, an appearance saved in `/settings` such as the `full`
 preset, and Alt-O's Enter or Space first fetch the diffs of the edits whose
 boxes they show, newest first and before any other, and change the transcript
 once they are in, or after two seconds at most. A second Ctrl-O while the
@@ -3371,8 +3378,7 @@ Quip can import. `/bug` asks for `quip doctor` output in a GitHub
 issue. `/login` and `/logout` describe endpoint credentials in
 `[execution.auth]`, since Quip has no provider login. `/changelog` shows the
 installed version and source revision with a link to the commit history.
-`/pi-settings` opens Pi's settings list, which "Terminal preferences"
-describes, and `/appearance` opens the Appearance page of `/settings`.
+`/appearance` opens the Appearance page of `/settings`.
 
 `/hotkeys` and `/help` show the keyboard shortcuts in the transcript. Pi's
 Other table gains one row, Alt-O's, since it works in both modes. In
@@ -3447,25 +3453,13 @@ your changes. `/model ID` switches directly when the ID matches one model.
 level directly. `/thinking` keeps Pi's thinking selector, with Pi's
 "Shift+Tab cycles thinking levels in-session" line and key hint, and it marks
 the default level, the chat model state's `thinking_default`, with ` · default`.
-Enter sets the chat's level. Ctrl+S, as in Pi, also saves the selected level
-as `[thinking].default`. Pi sets the session's level and then queues the
-settings write without waiting for it, so Quip sends the chat's change at
-once, as Enter does, and writes the default beside it. The chat's model
-controls wait only for the change's receipt, never for the settings file, so a
-write that waits for the settings lock while `quip setup` or a settings
-activation holds it does not hold them. Once both the receipt and the write
-are in, the status reads `Default thinking level: LEVEL`, or `Thinking level:
-LEVEL · default not saved: REASON` when the write fails; the chat's level is
-set either way. A saved default makes the client read the chat's model state
-again, so the selector marks it. A refused chat change, or another model
-change made while the write waits, reports itself instead. Ctrl+S never writes
-`[thinking.models]`. The write changes only that key in the settings file,
-keeping comments, and goes to the newest saved revision: when another writer
-saves between its read and its write, it reads again, up to three more times.
-Preference writes land in the order they were made, as Pi queues its settings
-writes, so a second Ctrl+S saves the second level. Without a settings file the
-write is refused and creates none; a save from `/settings` or `quip settings
-init` creates the file. Ctrl+P and Shift+Tab still cycle models and levels.
+Enter sets the chat's level. Ctrl+S closes the selector and opens `/settings`
+on the **Default thinking** list with the same level selected, so the panel's
+save is the only writer of `[thinking].default`: Enter there puts the level in
+the draft, and **Save and apply changes** saves it. Ctrl+S changes
+neither the chat's level nor the settings file. When `/settings` cannot open,
+the status says why and the selector stays open. Ctrl+P and Shift+Tab still
+cycle models and levels.
 
 A chat without a level of its own uses the level saved for its model in
 `[thinking.models]`, when that is one of Pi's levels, else `[thinking].default`,
@@ -3492,11 +3486,10 @@ model without its own, and `thinking_default`, the saved default as saved, or
 the backend's default, which Pi's selector marks. Its `switch_thinking` gives
 the level a switch to each other model with levels would leave the chat,
 which `/model` shows. `GetDisplayProfile` reports the level a new chat gets on
-the daemon's default model. Besides Ctrl+S in `/thinking`, save them in the
-settings file or with `quip settings set thinking.default medium` and
-`quip settings set thinking.models.ID LEVEL`, quoting an ID that contains a
-dot, or choose a model's level under **Default thinking level per model** in
-`/pi-settings`.
+the daemon's default model. Choose them under **Default thinking** and
+**Thinking per model** in `/settings`, or save them in the settings file or
+with `quip settings set thinking.default medium` and `quip settings set
+thinking.models.ID LEVEL`, quoting an ID that contains a dot.
 
 The launch flags choose a model and level before the chat's first turn, as
 Pi's do. `--model PATTERN` takes an exact model ID, `provider/ID` or a pattern
@@ -3583,72 +3576,83 @@ In-chat MCP server controls are in development.
 ### Terminal preferences
 
 Chat terminals read the `[ui]` table of `~/.quip/settings.toml` when they
-start. The keys and values are Pi's. `/pi-settings` changes them at once in
-the terminal that runs it, as Pi's settings list does. `quip settings set`, as
-in `quip settings set ui.quiet_startup true`, or an edit of the file changes
-them for terminals started afterward; an open chat keeps the values it started
-with. If the settings cannot be read, the terminal uses the defaults and says
-why once a chat opens.
+start. The **Terminal interface** page of `/settings` changes it at once in
+the terminal that uses it. `quip settings set`, as in `quip settings set
+ui.quiet_startup true`, or an edit of the file changes them for terminals
+started afterward; an open chat keeps the values it started with. If the
+settings cannot be read, the terminal uses the defaults and says why once a
+chat opens.
 
 | Key | Values | Effect |
 |---|---|---|
 | `tui_mode` | `fullscreen` (default), `regular` | The screen chat uses. `--tui-mode` overrides it for one launch |
-| `double_escape_action` | `tree` (default), `fork`, `none` | What two Esc presses less than 500 ms apart do on an idle chat with an empty draft. As in Pi, Esc during a turn still interrupts it, and Esc with a draft opens nothing |
+| `double_escape_action` | `tree` (default), `fork`, `none` | What two Esc presses less than 500 ms apart do on an idle chat with an empty draft. Esc during a turn still interrupts it, and Esc with a draft opens nothing |
 | `tree_filter_mode` | `default` (default), `no-tools`, `user-only`, `labeled-only`, `all` | The filter `/tree` opens with. The filter keys still change it, and `/fork` lists every user message |
-| `quiet_startup` | `false` (default), `"header"`, `true` | `"header"` keeps the logo, version and key hints but never lists the loaded `[Context]` and `[Prompts]`, even with Ctrl+O. `true` draws no header. Both show `[Resource diagnostics]` and `[Extension issues]` below the header, or at the top of the chat without one, whether or not Ctrl+O is pressed, as Pi does. With `false`, they still appear only when Ctrl+O expands the header |
-| `editor_padding_x` | 0 (default) to 3 | Columns of space on each side of the draft and the completion menu, narrowed on a small terminal as Pi narrows them. As in Pi, a cursor at the end of a full row stands in the right padding, or without padding in the last column, instead of starting a new row |
+| `quiet_startup` | `false` (default), `"header"`, `true` | `"header"` keeps the logo, version and key hints but never lists the loaded `[Context]` and `[Prompts]`, even with Ctrl+O. `true` draws no header. Both show `[Resource diagnostics]` and `[Extension issues]` below the header, or at the top of the chat without one, whether or not Ctrl+O is pressed. With `false`, they still appear only when Ctrl+O expands the header |
+| `editor_padding_x` | 0 (default) to 3 | Columns of space on each side of the draft and the completion menu, narrowed on a small terminal. A cursor at the end of a full row stands in the right padding, or without padding in the last column, instead of starting a new row |
 | `autocomplete_max_visible` | 3 to 20, default 5 | Rows the completion menu shows. Page Up and Page Down move its selection by that many |
 
-`/pi-settings` opens Pi's settings list in place of the editor, with the rows
-Quip implements in Pi's order: **Auto-compact** (`[context] auto_compaction`),
-**Block images** (`[images] block_images`), **Editor padding**,
-**Autocomplete max items**, **Hide thinking** (`[appearance] hide_thinking`,
-the switch on the Appearance page), **Quiet startup**, **Double-escape
-action**, **Tree filter mode**, **Default thinking level per model**
-(`[thinking.models]`) and **TUI mode**. Pi's other rows join at their
-positions when Quip has what they change. Typing filters the rows. Up and Down
-move and wrap, Page Up and Page Down move by ten, Enter, or Space with an empty
-search, takes the row's next value, and Esc or Ctrl+C closes the list. In
-fullscreen the wheel moves the selection and a click changes the row. Hide
-thinking and TUI mode show what the terminal shows, as Pi's list does; the
-other rows show the saved values, read again each time the list opens.
+Some rows of `/settings` save at once instead of with the draft. Each is the
+only writer of its key in the panel:
+
+| Row | Page | Key |
+|---|---|---|
+| **Automatic compaction** | Context policy | `context.auto_compaction` |
+| **Block images** | Context policy | `images.block_images` |
+| **Show thinking** | Appearance | `appearance.hide_thinking`, inverted; Ctrl-T saves it on the same queue |
+| **Editor padding** | Terminal interface | `ui.editor_padding_x` |
+| **Autocomplete rows** | Terminal interface | `ui.autocomplete_max_visible` |
+| **Quiet startup** | Terminal interface | `ui.quiet_startup`, shown as `off`, `header only` or `on` |
+| **Double Escape** | Terminal interface | `ui.double_escape_action`, shown as `open /tree`, `open /fork` or `nothing` |
+| **Tree filter** | Terminal interface | `ui.tree_filter_mode` |
+| **TUI mode** | Terminal interface | `ui.tui_mode` |
+| a model's level | Thinking per model | `thinking.models.ID` |
+
+Enter or Space takes the row's next value, a click changes it in fullscreen,
+and the selected row's description says what it changes. Show thinking and
+TUI mode show what the terminal shows; the other rows show the saved values,
+read again each time the panel opens, with any save still on its way. These
+rows never count as unsaved changes: **Save and apply changes** leaves their
+keys alone, and **Discard changes and close** does not undo them.
 
 Each change applies at once and is saved at once, one save at a time, and a
-newer change to a key replaces its save that has not started. Auto-compact
-changes the footer's `(auto)` and the next turn's compaction, Block images the
-next model request, Editor padding and Autocomplete max items the editor and
-its menu, and Hide thinking the transcript. The double-Escape action and the
-tree filter apply when they are next used, and Quiet startup when a terminal
-next starts, as in Pi. TUI mode switches the layout and says `TUI mode:
+newer change to a key replaces its save that has not started. Automatic
+compaction changes the footer's `(auto)` and the next turn's compaction, Block
+images the next model request, Editor padding and Autocomplete rows the editor
+and its menu, and Show thinking the transcript. The double-Escape action and
+the tree filter apply when they are next used, and Quiet startup when a
+terminal next starts. TUI mode switches the layout and says `TUI mode:
 regular` or `TUI mode: fullscreen`; while transcript search, the model panel,
-`/settings`, `/tree` or a dialog is open, the row keeps its value and the
-status says `Close active overlays before changing TUI mode`. Leaving
-fullscreen returns to the regular screen as it was, and the chat continues
-below it. Quitting from fullscreen after a switch prints the chat over that
-regular screen, so the scrollback holds it once. Successful saves print
-nothing else. A save goes through only while the file still holds the value
-the list showed: if another client changed that key, the row and its effect
-revert and the status says `Settings changed elsewhere. Reopen /pi-settings.`
-Any other failure reverts them with `Could not save settings: <reason>`. Saves
-still running when the list closes finish, and report a failure the same way.
-Quitting waits up to five seconds for the saves not finished yet.
+`/tree` or a dialog is open, the row keeps its value and the status says
+`Close active overlays before changing TUI mode`. Leaving fullscreen returns
+to the regular screen as it was, and the chat continues below it. Quitting
+from fullscreen after a switch prints the chat over that regular screen, so
+the scrollback holds it once. Successful saves print nothing else. A save goes
+through only while the file still holds the value the panel showed: if
+another client changed that key, the row and its effect revert and the status
+says `Settings changed elsewhere. Reopen /settings.` Any other failure reverts
+them with `Could not save settings: <reason>`. Saves still running when the
+panel closes finish, and report a failure the same way. Quitting waits up to
+five seconds for the saves not finished yet. The panel's draft moves past
+each save this terminal makes, so a later **Save and apply changes** neither
+conflicts with it nor writes over it; a change another client saves in the
+same table still makes that save stop with a conflict.
 
-**Default thinking level per model** opens Pi's two-step submenu. Step 1
-lists the chat's models as `<id> [<provider>]`, the chat's model first, then
-the daemon's default model, then by provider, with a model's saved level as
-its description; typing filters them. Step 2 lists the model's levels, or
-`off` alone for a model without reasoning, with `✓` on the saved one, and
-`(clear override)` when one is saved, which names the global default it
-reverts to. Choosing a level saves `[thinking.models]` and returns to step 1;
-Esc on step 2 returns to step 1, and Esc on step 1 returns to the list, whose
-row reads `none` or `N configured`. A level chosen for the chat's model also
-becomes the chat's level, and clearing it gives the chat the global default
-clamped to the model's levels, as Pi does, without a status. When that save
-is refused, the chat returns to the level it had, unless its level changed
-again in the meantime. Clearing the last level removes the emptied
-`[thinking.models]` and `[thinking]` tables unless a comment is attached to
-them. Without models from the daemon, step 1 shows `No models available` and
-says to start the daemon or run `quip setup`.
+**Thinking per model** opens the page `Thinking level per model`, which lists
+the chat's models as `<id> [<provider>]: <level>`, with `default` for a model
+without a level, the chat's model first, then the daemon's default model,
+then by provider. A model opens its levels, or `off` alone for a model
+without reasoning, with `(current)` on the saved level and the selection on
+it, and **Use the default (LEVEL)** when a level is saved, which names the
+default it reverts to. Choosing a level saves `[thinking.models]` and returns
+to the list; Esc on a model's page returns to the list, and Esc on the list
+returns to the main page. A level chosen for the chat's model also becomes
+the chat's level, and clearing it gives the chat the default clamped to the
+model's levels, without a status. When that save is refused, the chat returns
+to the level it had, unless its level changed again in the meantime. Clearing
+the last level removes the emptied `[thinking.models]` and `[thinking]` tables
+unless a comment is attached to them. Without models from the daemon, the list
+says `No models available.` and to start the daemon or run `quip setup`.
 
 ### Print, piped input, and JSONL
 
@@ -4515,7 +4519,7 @@ checks that the pending, success, custom message and user message backgrounds
 appear on given screens, so the goldens cannot lose them unnoticed. They record
 the transcript as it was before the transcript-ui work, except for the Pi
 parity fixes: a running tool call shows once, and an edit shows its diff. The
-walk applies the `Pi 1.8` preset, sends the calls' display facts with each
+walk applies the `full` preset, sends the calls' display facts with each
 history page and answers the patch the terminal asks for, so the edit shows
 its diff. The `compact-baseline-*` goldens take the same walk with the default
 appearance; there the edit's patch is asked for only once Ctrl-O shows its box.
@@ -4558,7 +4562,7 @@ render) and then writes it. Tests in `crates/quip-tui/src/terminal/model.rs`
 and the baseline walk, which draws after every update and key as the run loop
 does, feed the written bytes to a small terminal with scrollback and check that
 it shows exactly the document, scrollback included, after each update (TX-16).
-Further tests check that Ctrl-O and the `Pi 1.8` preset each take one full
+Further tests check that Ctrl-O and the `full` preset each take one full
 render with the diff already shown, that late diffs take at most one more,
 that a live row in scrollback holds still (TX-12), and that Alt-O's focus
 stays inside the window, toggles boxes there without a full render, toggles
@@ -4608,7 +4612,7 @@ logs in `out/<scenario>/`. `fixture.py` turns the baseline and compact
 scenarios' recorded histories into `goldens/baseline.json` and
 `goldens/compact.json`, with the local user name replaced. The `baseline`,
 `clicks`, `edit_diffs` and `regular` scenarios, and `pi_oracle.py`, run with
-the `Pi 1.8` preset written by `quip settings init --stdin`. The `compact`
+the `full` preset written by `quip settings init --stdin`. The `compact`
 scenario runs without settings: the calc turn as rows, absorbed thinking,
 Ctrl-T creating no settings file, and Ctrl-T's saved choice holding in a new
 terminal. `showhide` (TX-02 to TX-04) also runs without settings: a check held
