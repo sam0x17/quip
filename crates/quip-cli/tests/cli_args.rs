@@ -297,6 +297,29 @@ fn other_commands_and_conflicts_keep_the_parsers_error() {
             &["--no-session", "-c"],
             "'--ephemeral' cannot be used with '--continue'",
         ),
+        (&["-c", "-r"], "'--continue' cannot be used with '--resume'"),
+        (
+            &["--ephemeral", "-c"],
+            "'--ephemeral' cannot be used with '--continue'",
+        ),
+        (
+            &["--session", "abc", "-c"],
+            "'--session <PATH|ID>' cannot be used with '--continue'",
+        ),
+        (
+            &["--no-session", "--session", "abc"],
+            "'--ephemeral' cannot be used with '--session <PATH|ID>'",
+        ),
+        // The chat flags after another subcommand, where they are not its
+        // options.
+        (
+            &["session", "list", "--model", "x"],
+            "unexpected argument '--model'",
+        ),
+        (
+            &["session", "list", "--no-mcp"],
+            "unexpected argument '--no-mcp'",
+        ),
         (&["resume", "not-an-id"], "invalid value 'not-an-id'"),
         (
             &["--export", "a.jsonl", "--fork", "b"],
@@ -358,6 +381,19 @@ fn another_subcommand_refuses_the_chat_flags_and_aliases() {
         (
             &["-n", "x", "status"][..],
             "quip: chat flags apply to chat commands only\n",
+        ),
+        (
+            &["--model", "x", "session", "list"],
+            "quip: chat flags apply to chat commands only\n",
+        ),
+        (
+            &["--no-mcp", "session", "list"],
+            "quip: chat flags apply to chat commands only\n",
+        ),
+        // A flag Quip does not support prints its own refusal instead.
+        (
+            &["-e", "foo", "session", "list"],
+            "Error: --extension is not supported yet\n",
         ),
         (
             &["-c", "status"],
