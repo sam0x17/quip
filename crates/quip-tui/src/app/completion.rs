@@ -616,18 +616,35 @@ mod tests {
 
     /// The shared matcher's captured rows from the types crate's tests, or
     /// `None` outside a Git checkout, such as in this crate's package, which
-    /// does not include them; the caller then skips.
+    /// does not include them; the caller then skips. The rows are the one
+    /// fixture whose name ends in `-fuzzy.json`, so a rename that keeps that
+    /// ending needs no change here.
     fn captured_fuzzy_rows() -> Option<serde_json::Value> {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let path = root.join("crates/quip-types/tests/fixtures/pi-fuzzy.json");
-        match std::fs::read_to_string(&path) {
-            Ok(text) => Some(serde_json::from_str(&text).unwrap()),
-            Err(error)
-                if error.kind() == std::io::ErrorKind::NotFound && !root.join(".git").exists() =>
-            {
-                None
+        let directory = root.join("crates/quip-types/tests/fixtures");
+        let paths: Vec<_> = match std::fs::read_dir(&directory) {
+            Ok(entries) => entries
+                .map(|entry| entry.unwrap().path())
+                .filter(|path| {
+                    path.file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| name.ends_with("-fuzzy.json"))
+                })
+                .collect(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(error) => panic!("read {}: {error}", directory.display()),
+        };
+        match paths.as_slice() {
+            [path] => {
+                let text = std::fs::read_to_string(path)
+                    .unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
+                Some(serde_json::from_str(&text).unwrap())
             }
-            Err(error) => panic!("read {}: {error}", path.display()),
+            [] if !root.join(".git").exists() => None,
+            _ => panic!(
+                "expected one file ending in -fuzzy.json in {}, found {paths:?}",
+                directory.display()
+            ),
         }
     }
 
