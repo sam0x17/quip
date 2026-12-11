@@ -174,6 +174,11 @@ pub struct ServeOptions {
     /// the custom prompt and skill settings from the saved file when they
     /// start, and inspections report both applied revisions.
     pub settings: Option<SettingsBaseline>,
+    /// Closes a client connection that sends nothing for this long, instead
+    /// of after 60 seconds. Tests of clients that keep their connections
+    /// open, such as the session RPC's keepalive, shorten it.
+    #[doc(hidden)]
+    pub client_idle_limit: Option<Duration>,
     /// Probes run this script instead of measuring.
     #[cfg(test)]
     pub(crate) probe_script: Option<Arc<crate::engine::ProbeScript>>,
@@ -304,6 +309,7 @@ async fn serve_inner(
     let guard = Arc::new(StateGuard::acquire(&paths)?);
     let paths = guard.paths.clone();
     let socket_path = guard.paths.socket();
+    let client_idle_limit = options.client_idle_limit;
     if let Ok(meta) = std::fs::symlink_metadata(&socket_path) {
         if !meta.file_type().is_socket() || meta.uid() != rustix::process::geteuid().as_raw() {
             return Err(RuntimeError::State(
@@ -759,6 +765,7 @@ async fn serve_inner(
                         admission: admission.clone(),
                         lifecycle: lifecycle_sender.clone(),
                         engine: engine_sender.clone(),
+                        idle_limit: client_idle_limit,
                         transfer: TransferServices {
                             database: paths.database(),
                             state: paths.state.clone(),
@@ -833,6 +840,8 @@ struct ConnectionServices {
     admission: Admission,
     lifecycle: mpsc::Sender<LifecycleControl>,
     engine: mpsc::Sender<EngineControl>,
+    /// Replaces the 60-second idle limit, for tests.
+    idle_limit: Option<Duration>,
     transfer: TransferServices,
     /// The canonical state directory, whose snapshot files commands name.
     state: PathBuf,
@@ -862,6 +871,7 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
         admission,
         lifecycle,
         engine,
+        idle_limit,
         transfer: transfer_services,
         state,
     } = services;
@@ -873,7 +883,10 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
     let mut tool_summaries = RequestPace::default();
     let mut stream = BufReader::new(stream);
     loop {
-        let frame = tokio::time::timeout(transfer.idle_timeout(), framing::read_frame(&mut stream))
+        let idle = idle_limit.map_or(transfer.idle_timeout(), |limit| {
+            limit.min(transfer.idle_timeout())
+        });
+        let frame = tokio::time::timeout(idle, framing::read_frame(&mut stream))
             .await
             .map_err(|_| RuntimeError::State("idle local client timed out".into()))??;
         let Some(frame) = frame else {

@@ -50,9 +50,13 @@ pub(crate) fn resolve(setting: &str, terminal: Appearance) -> Option<&str> {
     ThemeSelection::parse(setting).map(|selection| selection.name(terminal))
 }
 
-/// The value of `--use-theme`. The flag is refused without a theme name.
-pub(crate) fn parse_use_theme(text: &str) -> Result<String, String> {
-    if text.is_empty() {
+/// Check the value of `--use-theme`, a theme name or `light/dark`, which is used as written.
+///
+/// The flag is refused with `--use-theme requires a theme name` when no value follows it or the
+/// next argument starts with `-`, which is read as the next flag. An empty value gets the same
+/// message, where upstream would try to load a theme named `""` and fall back to `system`.
+pub fn parse_use_theme(text: &str) -> Result<String, String> {
+    if text.is_empty() || text.starts_with('-') {
         Err("--use-theme requires a theme name".into())
     } else {
         Ok(text.to_owned())
@@ -80,11 +84,17 @@ mod tests {
 
     #[test]
     fn use_theme_needs_a_name() {
-        assert_eq!(
-            parse_use_theme(""),
-            Err("--use-theme requires a theme name".into())
-        );
-        assert_eq!(parse_use_theme("light/dark"), Ok("light/dark".into()));
+        for refused in ["", "-", "-x", "--no-themes"] {
+            assert_eq!(
+                parse_use_theme(refused),
+                Err("--use-theme requires a theme name".into()),
+                "{refused:?}"
+            );
+        }
+        // Names are kept as written, as upstream keeps them; the controller reads them later.
+        for name in ["light", "light/dark", " light ", "a/b/c", "dark-"] {
+            assert_eq!(parse_use_theme(name), Ok(name.into()));
+        }
     }
 
     #[test]

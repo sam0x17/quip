@@ -7,12 +7,27 @@
 //! The upstream MIT notice is the license file in this crate's `src`
 //! directory.
 
-use super::{App, Screen, listing::ClientResources};
-use crate::{network::Action, palette::role, settings::Source, transcript::text_rows};
+use super::{
+    App, Screen,
+    listing::{ClientDiagnostic, ClientResources, ClientSection, ClientSource},
+};
+use crate::{
+    Presentation,
+    keymap::Platform,
+    network::Action,
+    palette::role,
+    presentation::{self, Keybindings},
+    settings::{Snapshot, Source},
+    theme::registry::{self, Registry},
+    transcript::text_rows,
+};
 use quip_runtime::RuntimePaths;
-use quip_types::{Appearance, McpReload, ResourceReload, SessionId, TurnPhase};
+use quip_types::{
+    Appearance, DiagnosticSeverity, McpReload, ResourceCollision, ResourceDiagnostic,
+    ResourceReload, ResourceScope, SessionId, TurnPhase,
+};
 use ratatui::text::Line;
-use std::sync::Arc;
+use std::{path::PathBuf, sync::Arc};
 use tokio::sync::{
     mpsc,
     oneshot::{self, error::TryRecvError},
@@ -32,25 +47,95 @@ const WAIT_FOR_COMPACTION: &str = "Wait for compaction to finish before reloadin
 /// [`App::send`]'s status when the worker's queue is full.
 const QUEUE_BUSY: &str = "Client queue is busy; try again shortly.";
 
-/// What the terminal reads itself on `/reload`, off the UI thread.
-/// themes-keybindings adds its keymap and theme registry here.
-#[derive(Debug, Default)]
+/// What the terminal reads itself on `/reload`, off the UI thread: the
+/// keybinding file, the saved settings and the theme files.
 pub(crate) struct ClientLoad {
-    /// The saved appearance, or `None` when the settings could not be read,
-    /// which keeps the current one.
+    /// The saved appearance with its theme setting, or `None` when the
+    /// settings could not be read, which keeps the current one.
     pub(crate) appearance: Option<Appearance>,
+    /// The keybinding file read again.
+    pub(crate) keybindings: Keybindings,
+    /// The theme files loaded again, in precedence order.
+    pub(crate) themes: Registry,
+    /// The saved `theme_paths` those theme files were loaded from.
+    pub(crate) theme_paths: Vec<PathBuf>,
     /// The listing's entries and diagnostics from the terminal's own loads.
     pub(crate) resources: ClientResources,
 }
 
-/// Reads the terminal's own files for `/reload`. It blocks, so call it off
-/// the UI thread.
-pub(crate) fn load_client(paths: &RuntimePaths, source: Option<&dyn Source>) -> ClientLoad {
-    ClientLoad {
-        appearance: source
-            .and_then(|source| source.open(paths).ok())
-            .map(|snapshot| snapshot.draft.appearance),
-        resources: ClientResources::default(),
+/// Reads the terminal's own files for `/reload`. Settings that cannot be
+/// read load the themes of `kept_theme_paths`, the saved `theme_paths` in
+/// use, so the last settings that loaded stay in use. It blocks, so call it
+/// off the UI thread.
+pub(crate) fn load_client(
+    paths: &RuntimePaths,
+    source: Option<&dyn Source>,
+    options: &Presentation,
+    platform: Platform,
+    kept_theme_paths: &[PathBuf],
+) -> ClientLoad {
+    let settings = source.and_then(|source| source.open(paths).ok());
+    let loaded = presentation::load(
+        paths,
+        settings.as_ref(),
+        options,
+        platform,
+        kept_theme_paths,
+    );
+    ClientLoad::new(settings, loaded)
+}
+
+impl ClientLoad {
+    /// What `/reload` read: `settings`, or `None` when they could not be
+    /// read, and the presentation files `loaded` with them.
+    pub(crate) fn new(settings: Option<Snapshot>, loaded: presentation::Loaded) -> Self {
+        Self {
+            appearance: settings.map(|settings| settings.draft.appearance),
+            keybindings: loaded.keybindings,
+            resources: theme_resources(&loaded.themes),
+            themes: loaded.themes,
+            theme_paths: loaded.theme_paths,
+        }
+    }
+}
+
+/// What the theme files add to the listing: each loaded theme file with the
+/// label of where it came from, and `[Theme conflicts]`: each path that
+/// loaded nothing and each file a name's first file kept from loading.
+pub(crate) fn theme_resources(themes: &Registry) -> ClientResources {
+    let text = |path: &std::path::Path| path.to_string_lossy().into_owned();
+    let sources = themes
+        .sources()
+        .map(|source| ClientSource {
+            path: text(source.path),
+            scope: match source.label {
+                registry::LABEL_PROJECT => ResourceScope::Project,
+                registry::LABEL_TEMPORARY => ResourceScope::Path,
+                _ => ResourceScope::User,
+            },
+            label: Some(source.label),
+        })
+        .collect();
+    let diagnostics = themes
+        .diagnostics()
+        .into_iter()
+        .map(|diagnostic| ClientDiagnostic {
+            section: ClientSection::ThemeConflicts,
+            diagnostic: ResourceDiagnostic {
+                severity: DiagnosticSeverity::Warning,
+                path: Some(text(diagnostic.path)),
+                message: diagnostic.message,
+                collision: diagnostic.collision.map(|collision| ResourceCollision {
+                    name: collision.name.to_owned(),
+                    winner_path: text(collision.winner_path),
+                    loser_path: text(collision.loser_path),
+                }),
+            },
+        })
+        .collect();
+    ClientResources {
+        sources,
+        diagnostics,
     }
 }
 
@@ -87,12 +172,19 @@ pub(super) struct Reload {
     /// The daemon's answer, once it arrived.
     daemon: Option<Result<ResourceReload, String>>,
     client: Client,
+    /// The settings panel's message when its "Apply saved settings /
+    /// reload resources" row started this reload. It shows once the
+    /// rebuild has dropped the earlier lines, ahead of the reload's
+    /// warnings and status, or before the error when the reload fails.
+    notice: Option<String>,
 }
 
 /// The terminal's half.
 enum Client {
     Reading(oneshot::Receiver<ClientLoad>),
-    Read(ClientLoad),
+    /// Read, or `None` when the terminal has no files to read, as in tests
+    /// without paths, or the read stopped.
+    Read(Option<Box<ClientLoad>>),
 }
 
 impl App {
@@ -120,16 +212,44 @@ impl App {
         self.close_mcp_dialogs();
         self.input.menu.close();
         self.status.clear();
-        let client = match (self.paths.clone(), self.settings_source.clone()) {
-            (Some(paths), Some(source)) => Client::Reading(read_client(paths, source)),
-            _ => Client::Read(ClientLoad::default()),
+        let client = match self.paths.clone() {
+            Some(paths) => Client::Reading(read_client(
+                paths,
+                self.settings_source.clone(),
+                self.presentation.clone(),
+                self.keymap.platform(),
+                self.theme_paths.clone(),
+            )),
+            None => Client::Read(None),
         };
         self.reload = Some(Reload {
             session_id,
             daemon: None,
             client,
+            notice: None,
         });
         true
+    }
+
+    /// The settings panel's "Apply saved settings / reload resources"
+    /// applied the saved settings: run `/reload`'s path, with the panel's
+    /// `message` shown where the reload leaves it, or at once when no
+    /// reload starts.
+    pub(super) fn reload_after_apply(&mut self, actions: &mpsc::Sender<Action>, message: String) {
+        if self.reload_refusal().is_some() {
+            // The refusal answers the reload that follows the panel's
+            // message.
+            self.notice(message);
+            self.start_reload(actions);
+            return;
+        }
+        if self.reload.is_none() && !self.start_reload(actions) {
+            self.notice(message);
+            return;
+        }
+        if let Some(reload) = &mut self.reload {
+            reload.notice = Some(message);
+        }
     }
 
     /// `/reload` while a command's receipt is pending. The reference agent's
@@ -175,9 +295,10 @@ impl App {
         }
     }
 
-    /// After a `/settings` save: the daemon lists a chat's prompt paths and
-    /// extensions from the saved settings, so the listing reads them again,
-    /// quietly.
+    /// After a `/settings` save of a draft: the daemon lists a chat's prompt
+    /// paths and extensions from the saved settings, so the listing reads
+    /// them again, quietly. "Apply saved settings / reload resources" runs
+    /// [`App::reload_after_apply`] instead.
     pub(super) fn read_resources_after_save(&self, actions: &mpsc::Sender<Action>) {
         if let Some(session) = &self.session {
             let _ = actions.try_send(Action::ReadResources(session.id));
@@ -203,10 +324,10 @@ impl App {
         }
         if let Client::Reading(receiver) = &mut reload.client {
             reload.client = Client::Read(match receiver.try_recv() {
-                Ok(load) => load,
+                Ok(load) => Some(Box::new(load)),
                 Err(TryRecvError::Empty) => return false,
                 // The read stopped; nothing of the terminal's changes.
-                Err(TryRecvError::Closed) => ClientLoad::default(),
+                Err(TryRecvError::Closed) => None,
             });
         }
         if reload.session_id.is_some() && reload.daemon.is_none() {
@@ -224,6 +345,9 @@ impl App {
         };
         let daemon = match reload.daemon {
             Some(Err(message)) => {
+                if let Some(notice) = reload.notice {
+                    self.notice(notice);
+                }
                 self.transcript
                     .add_error(format!("Error: Reload failed: {message}"));
                 self.scroll.scroll_to_end();
@@ -239,15 +363,31 @@ impl App {
         // so this terminal's choice stays unless the saved one changed since
         // it was last applied or saved here.
         self.transcript.clear_notices();
-        if let Some(appearance) = client.appearance
-            && self.saved_hide_thinking != Some(appearance.hide_thinking)
-        {
-            self.saved_hide_thinking = Some(appearance.hide_thinking);
-            self.thinking = !appearance.hide_thinking;
-            self.transcript.set_visibility(self.thinking, self.tools);
+        if let Some(notice) = reload.notice {
+            self.notice(notice);
         }
-        // themes-keybindings swaps the keymap, the theme registry and the
-        // terminal's color probe here.
+        if let Some(client) = client {
+            let client = *client;
+            if let Some(appearance) = &client.appearance
+                && self.saved_hide_thinking != Some(appearance.hide_thinking)
+            {
+                self.saved_hide_thinking = Some(appearance.hide_thinking);
+                self.thinking = !appearance.hide_thinking;
+                self.transcript.set_visibility(self.thinking, self.tools);
+            }
+            // The keybinding file read again. A file that cannot be read
+            // keeps the keymap in use.
+            self.apply_keybindings(client.keybindings);
+            // The theme files and the saved setting read again, with
+            // `--use-theme` kept, and the terminal asked for its colors
+            // again, keeping those it reported before.
+            let setting = client.appearance.map(|appearance| appearance.theme);
+            self.theme_paths = client.theme_paths;
+            self.client_resources = client.resources;
+            let notice = self.theme.reload(client.themes, setting);
+            self.theme_applied(notice);
+            self.query_colors = true;
+        }
         let mut warnings = Vec::new();
         if let Some(reload) = daemon {
             let menu_open = self.input.menu.open();
@@ -263,7 +403,6 @@ impl App {
             warnings = reload_warnings(error, pending, &reload.mcp);
             self.resources = reload.inventory;
         }
-        self.client_resources = client.resources;
         for warning in warnings {
             self.transcript.add_warning(warning);
         }
@@ -314,10 +453,22 @@ impl App {
 }
 
 /// Reads the terminal's files on a blocking worker.
-fn read_client(paths: RuntimePaths, source: Arc<dyn Source>) -> oneshot::Receiver<ClientLoad> {
+fn read_client(
+    paths: RuntimePaths,
+    source: Option<Arc<dyn Source>>,
+    options: Presentation,
+    platform: Platform,
+    kept_theme_paths: Vec<PathBuf>,
+) -> oneshot::Receiver<ClientLoad> {
     let (sender, receiver) = oneshot::channel();
     tokio::task::spawn_blocking(move || {
-        let _ = sender.send(load_client(&paths, Some(source.as_ref())));
+        let _ = sender.send(load_client(
+            &paths,
+            source.as_deref(),
+            &options,
+            platform,
+            &kept_theme_paths,
+        ));
     });
     receiver
 }

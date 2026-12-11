@@ -452,6 +452,17 @@ pub struct UserShellRecord {
     /// continues no running tail and has 0. Older daemons omit it.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub output_offset: u64,
+    /// Once the command ends, how many bytes at the start of `output` are
+    /// its output; the notes Quip adds about how it ended follow them.
+    /// Running commands and older daemons omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub printed_bytes: Option<u64>,
+    /// While the command runs, the bytes of its raw output that its decoded
+    /// output up to the end of `output` came from. It differs from
+    /// `output_offset + output.len()` only where invalid bytes became
+    /// U+FFFD. Finished commands and older daemons omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_raw_end: Option<u64>,
 }
 
 fn is_zero(value: &u64) -> bool {

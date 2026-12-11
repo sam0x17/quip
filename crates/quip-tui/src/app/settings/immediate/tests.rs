@@ -82,6 +82,7 @@ impl Source for Host {
             session: self.session.clone(),
             preferences: self.preferences.clone(),
             overview: Default::default(),
+            theme_paths: Vec::new(),
         })
     }
 

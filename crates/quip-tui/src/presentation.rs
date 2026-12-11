@@ -1,7 +1,13 @@
 //! The client's presentation files, loaded before the first frame: the keybinding file with its
-//! diagnostics. Reads are blocking and bounded by each file's cap.
+//! diagnostics, and the theme files with their diagnostics. Reads are blocking and bounded by each file's
+//! cap.
 
-use crate::keymap::{Keymap, Platform, conflicts, file};
+use crate::{
+    Presentation,
+    keymap::{Keymap, Platform, conflicts, file},
+    settings::Snapshot,
+    theme::registry::{self, Registry, Sources},
+};
 use quip_runtime::RuntimePaths;
 use quip_types::compat::{AGENT_DIR_VAR, HOME_AGENT_DIR};
 use std::{
@@ -13,6 +19,11 @@ use std::{
 /// Everything [`load`] read.
 pub(crate) struct Loaded {
     pub keybindings: Keybindings,
+    /// The theme files of the saved `theme_paths`, the theme directories and `--theme`.
+    pub themes: Registry,
+    /// The saved `theme_paths` the themes were loaded from: those of the settings read, or the
+    /// ones kept from the last settings read when these could not be read.
+    pub theme_paths: Vec<PathBuf>,
 }
 
 /// The keybinding file in use, what it sets, and what is wrong with it. Messages leave out the
@@ -28,12 +39,62 @@ pub(crate) struct Keybindings {
     pub issues: Vec<String>,
 }
 
-/// Read the presentation files for `paths`, finding the compatible agent directory from this process's
-/// environment.
-pub(crate) fn load(paths: &RuntimePaths, platform: Platform) -> Loaded {
-    let agent_dir = compat_agent_dir(|name| env::var_os(name));
+/// Read the presentation files for `paths` with `settings`, the saved settings just read,
+/// finding the compatible agent directory and the home directory from this process's
+/// environment. Without settings, or with settings that could not be read, themes still load
+/// from the theme directories and `--theme`, and from `kept_theme_paths`, the saved
+/// `theme_paths` of the last settings read, so the last settings that loaded stay in use when
+/// they cannot be read again.
+pub(crate) fn load(
+    paths: &RuntimePaths,
+    settings: Option<&Snapshot>,
+    options: &Presentation,
+    platform: Platform,
+    kept_theme_paths: &[PathBuf],
+) -> Loaded {
+    let cwd = env::current_dir().unwrap_or_default();
+    load_in(
+        paths,
+        settings,
+        options,
+        platform,
+        kept_theme_paths,
+        |name| env::var_os(name),
+        &cwd,
+    )
+}
+
+/// [`load`] with the environment and working directory given.
+pub(crate) fn load_in(
+    paths: &RuntimePaths,
+    settings: Option<&Snapshot>,
+    options: &Presentation,
+    platform: Platform,
+    kept_theme_paths: &[PathBuf],
+    var: impl Fn(&str) -> Option<OsString>,
+    cwd: &Path,
+) -> Loaded {
+    let agent_dir = compat_agent_dir(&var);
+    let home = var("HOME")
+        .filter(|home| !home.is_empty())
+        .map(PathBuf::from);
+    let theme_paths = settings.map_or_else(
+        || kept_theme_paths.to_vec(),
+        |settings| settings.theme_paths.clone(),
+    );
+    let themes = registry::build(&Sources {
+        config: &paths.config,
+        agent_dir: agent_dir.as_deref(),
+        home: home.as_deref(),
+        cwd,
+        settings: &theme_paths,
+        cli: &options.theme_paths,
+        no_themes: options.no_themes,
+    });
     Loaded {
         keybindings: keybindings(&paths.config, agent_dir.as_deref(), platform),
+        themes,
+        theme_paths,
     }
 }
 
@@ -127,6 +188,127 @@ mod tests {
             Some(PathBuf::from("/srv/agent"))
         );
         assert_eq!(compat_agent_dir(env(&[])), None);
+    }
+
+    struct Unsaved;
+
+    impl crate::settings::Session for Unsaved {
+        fn validate(&self, _draft: &crate::settings::Draft) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn save(
+            self: std::sync::Arc<Self>,
+            _draft: Option<crate::settings::Draft>,
+        ) -> crate::settings::SaveFuture {
+            Box::pin(async { Err("unused".into()) })
+        }
+    }
+
+    /// Saved settings whose theme is `setting` and whose `theme_paths` are `paths`.
+    fn saved(setting: Option<&str>, paths: Vec<PathBuf>) -> Snapshot {
+        let mut draft = crate::settings::Draft::default();
+        draft.appearance.theme = setting.map(str::to_owned);
+        Snapshot {
+            draft,
+            models: Vec::new(),
+            max_instances: None,
+            instance_report: None,
+            memory: None,
+            hardware_probe: None,
+            session: std::sync::Arc::new(Unsaved),
+            theme_paths: paths,
+            preferences: Default::default(),
+            overview: Default::default(),
+        }
+    }
+
+    #[test]
+    fn themes_load_from_saved_paths_both_theme_directories_and_flags() {
+        let root = tempfile::tempdir().unwrap();
+        let theme = |name: &str| {
+            let mut document: serde_json::Value =
+                serde_json::from_str(crate::theme::BUILTINS[0].1).unwrap();
+            document["name"] = name.into();
+            document.to_string()
+        };
+        for (path, name) in [
+            ("config/saved/a.json", "saved"),
+            ("config/themes/a.json", "configured"),
+            ("agent/themes/a.json", "from-agent"),
+            ("home/flag.json", "flag"),
+        ] {
+            let path = root.path().join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, theme(name)).unwrap();
+        }
+        let paths =
+            RuntimePaths::new(root.path().join("state"), root.path().join("config")).unwrap();
+        let home = root.path().join("home");
+        let agent = root.path().join("agent");
+        let var = |name: &str| match name {
+            "HOME" => Some(home.clone().into_os_string()),
+            AGENT_DIR_VAR => Some(agent.clone().into_os_string()),
+            _ => None,
+        };
+        let options = Presentation {
+            theme_paths: vec!["~/flag.json".into()],
+            ..Presentation::default()
+        };
+        let settings = saved(Some("saved"), vec!["saved".into()]);
+        let names = |loaded: &Loaded| -> Vec<String> {
+            loaded
+                .themes
+                .themes()
+                .iter()
+                .map(|entry| entry.name.clone())
+                .collect()
+        };
+        let kept = [PathBuf::from("kept")];
+        let loaded = load_in(
+            &paths,
+            Some(&settings),
+            &options,
+            Platform::default(),
+            &kept,
+            var,
+            root.path(),
+        );
+        assert_eq!(
+            names(&loaded),
+            ["saved", "configured", "from-agent", "flag"]
+        );
+        assert_eq!(loaded.theme_paths, [PathBuf::from("saved")]);
+        // Settings that cannot be read keep the `theme_paths` of the last ones read.
+        let loaded = load_in(
+            &paths,
+            None,
+            &options,
+            Platform::default(),
+            &[PathBuf::from("saved")],
+            var,
+            root.path(),
+        );
+        assert_eq!(
+            names(&loaded),
+            ["saved", "configured", "from-agent", "flag"]
+        );
+        assert_eq!(loaded.theme_paths, [PathBuf::from("saved")]);
+        // Without settings or kept `theme_paths`, everything else still loads.
+        let loaded = load_in(
+            &paths,
+            None,
+            &options,
+            Platform::default(),
+            &[],
+            var,
+            root.path(),
+        );
+        assert_eq!(names(&loaded), ["configured", "from-agent", "flag"]);
+        assert_eq!(
+            loaded.keybindings.keymap.unwrap().keys(Action::AppExit)[0].raw(),
+            "ctrl+d"
+        );
     }
 
     #[test]

@@ -123,15 +123,18 @@ packages the crate; CI refuses any other dependency on one.
    The rehearsal packages every published crate, runs each package's tests from
    its archive and installs `quip-cli` from a temporary local registry. The dry
    run packages each crate, builds its library and binaries (not its tests)
-   against the packages before it, and stops short of uploading. It needs a
-   new, empty target directory: Cargo unpacks the packages it builds against
-   under `~/.cargo/registry/src`, in a directory named by a hash of the target
-   directory's path, and reuses whatever an earlier dry run from the same path
-   left there. In a reused target directory the dry run can build those older
-   sources and fail, or pass, on them. Fix any
+   against the packages before it, and stops short of uploading. Fix any
    warning, such as a yanked dependency in `Cargo.lock`, before going on. The
    exception is Cargo's "ignoring test ... is not included in the published
    package" for each test that a crate's `include` list leaves out.
+
+   The dry run unpacks the packages under `~/.cargo/registry/src/`, in a
+   directory whose name Cargo derives from the target directory's path, and a
+   later dry run in the same target directory reuses those sources even when
+   the packages changed since. It can then build a crate against an older copy
+   of its dependency and fail, or pass, on it. Run the dry run in a target
+   directory that no earlier dry run used, as the commands above do, or first
+   delete the `quip-*` directories under `~/.cargo/registry/src/-*/`.
 
 4. **Publish.**
 

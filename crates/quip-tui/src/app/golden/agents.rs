@@ -521,7 +521,7 @@ fn hidden_thinking_screens_match_their_goldens() {
     let mut appearance = Appearance::full();
     appearance.hide_thinking = true;
     for (width, height) in SIZES {
-        let mut app = chat.attached(appearance, &family.names);
+        let mut app = chat.attached(appearance.clone(), &family.names);
         goldens.check("agents-thinking-01-hidden", &mut app, width, height);
         let rows = transcript_text(&mut app, width);
         let labels = |rows: &[String]| {

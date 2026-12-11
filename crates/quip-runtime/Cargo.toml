@@ -21,6 +21,7 @@ include = [
     "!tests/external_export.rs",
     "!tests/foreign_import.rs",
     "!tests/read_pages.rs",
+    "!tests/rpc_extensions.rs",
     "!tests/session_transfer.rs",
     "!tests/turn_execution.rs",
     "!tests/turn_execution/**",

@@ -321,6 +321,13 @@ pub struct Snapshot {
     /// `measured 2026-12-09`, for a managed engine a probe can measure.
     pub hardware_probe: Option<String>,
     pub session: Arc<dyn Session>,
+    /// The saved `theme_paths`, as written. A relative entry starts at the
+    /// config directory and a leading `~` names the home directory; the
+    /// terminal resolves them when it loads themes. Each entry is a plain
+    /// path, without glob patterns or `!`, `+` and `-` entries. Entries, like
+    /// `draft.appearance.theme`, may hold control characters, so the
+    /// terminal draws them only through `safe_text`.
+    pub theme_paths: Vec<PathBuf>,
     /// The saved preference tables, defaults included, as the snapshot read
     /// them.
     pub preferences: Preferences,

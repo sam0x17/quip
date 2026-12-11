@@ -37,6 +37,8 @@ pub(super) enum Cause {
     Palette,
     Logo,
     Flash,
+    /// A settings save's outcome, agent permissions another terminal saved,
+    /// and a custom theme's file read again after it changed.
     Settings,
 }
 

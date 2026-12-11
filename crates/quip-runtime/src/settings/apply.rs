@@ -53,6 +53,7 @@ pub const APPLY_CLASSES: &[(&str, ApplyClass)] = &[
     ("auto_update", ApplyClass::Client),
     ("external_editor", ApplyClass::Client),
     ("appearance", ApplyClass::Client),
+    ("theme_paths", ApplyClass::Client),
     ("lightpanda", ApplyClass::Immediate),
     // The longest entry wins, so the rest of `[agents]` keeps its own class.
     ("agents.permissions", ApplyClass::Immediate),
@@ -129,6 +130,7 @@ pub fn changes(before: &Settings, after: &Settings) -> SettingsResult<Vec<Settin
         capacity: _,
         system_prompt: _,
         prompt_paths: _,
+        theme_paths: _,
         external_editor: _,
         appearance: _,
         skills: _,
@@ -432,6 +434,7 @@ mod tests {
 auto_update = false
 system_prompt = "prompt"
 prompt_paths = ["prompts"]
+theme_paths = ["themes"]
 external_editor = "editor"
 lightpanda = false
 lightpanda_executable = "/bin/lightpanda"
@@ -515,6 +518,7 @@ enabled = "auto"
         ("auto_update", ApplyClass::Client),
         ("external_editor", ApplyClass::Client),
         ("appearance", ApplyClass::Client),
+        ("theme_paths", ApplyClass::Client),
         ("lightpanda", ApplyClass::Immediate),
         ("default_project_trust", ApplyClass::Immediate),
         ("agents", ApplyClass::NextUse),
@@ -637,6 +641,7 @@ enabled = "auto"
             ApplyClass::NextTurn
         );
         assert_eq!(class_of(&path("appearance.theme")), ApplyClass::Client);
+        assert_eq!(class_of(&path("theme_paths")), ApplyClass::Client);
         assert_eq!(
             class_of(&path("lightpanda_executable")),
             ApplyClass::DaemonStart

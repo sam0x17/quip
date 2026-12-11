@@ -38,10 +38,14 @@ pub(crate) struct ExportColors {
 
 impl ResolvedTheme {
     /// The color of the token at `index` in [`TOKENS`].
+    // Tests compare these with the upstream colors; an HTML export that adopts theme colors reads them
+    // and `export` (design Q10).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn color(&self, index: usize) -> ColorValue {
         self.colors[index]
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn export(&self) -> &ExportColors {
         &self.export
     }
@@ -59,11 +63,6 @@ impl ResolvedTheme {
         }
         table
     }
-}
-
-/// Read and resolve a theme file, labelled by its path.
-pub(crate) fn load(path: &Path) -> Result<ResolvedTheme, String> {
-    parse(&path.to_string_lossy(), &read(path)?)
 }
 
 /// Read at most [`MAX_FILE_BYTES`] from a regular file.
@@ -608,6 +607,7 @@ mod tests {
 
     #[test]
     fn files_are_bounded_at_256_kib() {
+        let load = |path: &Path| parse(&path.to_string_lossy(), &read(path)?);
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("big.json");
         let mut document = minimal("big");

@@ -266,7 +266,7 @@ fn spawns_are_a_launch_block_or_tree_that_never_changes() {
             false,
         );
     for appearance in [Appearance::default(), Appearance::full()] {
-        let mut transcript = chat.transcript(appearance, &family.names);
+        let mut transcript = chat.transcript(appearance.clone(), &family.names);
         assert_eq!(
             shown(&mut transcript, 120, "⏺"),
             [
@@ -1123,7 +1123,7 @@ fn failed_agent_calls_are_error_boxes() {
         .assistant(vec![spawn("s1", "Reviewer", REVIEW)])
         .result("s1", "Spawning agents is not allowed in this chat.", true);
     for appearance in [Appearance::default(), Appearance::full()] {
-        let mut transcript = chat.transcript(appearance, &family.names);
+        let mut transcript = chat.transcript(appearance.clone(), &family.names);
         let rows = shown(&mut transcript, 120, "agent_spawn");
         assert_eq!(
             rows,
@@ -1171,7 +1171,7 @@ fn hidden_thinking_before_an_agent_row_keeps_its_label() {
     let mut custom = Appearance::full();
     custom.hide_thinking = true;
     for (appearance, last) in [(custom, " $ true"), (Appearance::default(), " Ran true")] {
-        let mut transcript = chat.transcript(appearance, &family.names);
+        let mut transcript = chat.transcript(appearance.clone(), &family.names);
         let rows = shown(&mut transcript, 120, "Thinking...");
         assert_eq!(
             rows[..2],
@@ -1354,7 +1354,7 @@ fn plan_rows_state_the_outcome_and_open_into_the_grant() {
             .assistant(vec![plan(children.clone())])
             .result("plan", result, failed);
         for appearance in [Appearance::default(), Appearance::full()] {
-            let mut transcript = chat.transcript(appearance, &family.names);
+            let mut transcript = chat.transcript(appearance.clone(), &family.names);
             assert_eq!(shown(&mut transcript, 120, "⏺"), [row], "{appearance:?}");
         }
     }
@@ -1570,7 +1570,7 @@ fn agent_rows_read_the_same_on_replay_and_piece_by_piece() {
 
     for appearance in [Appearance::default(), Appearance::full()] {
         for width in [20, 80, 120] {
-            let mut fresh = chat.transcript(appearance, &names);
+            let mut fresh = chat.transcript(appearance.clone(), &names);
             let rows = fresh.rows(width).to_vec();
             let mut incremental = Transcript::new();
             incremental.set_visibility(!appearance.hide_thinking, false);
@@ -1587,7 +1587,7 @@ fn agent_rows_read_the_same_on_replay_and_piece_by_piece() {
             for index in (0..clicks).chain([0]) {
                 let start = incremental.regions()[index].rows.start;
                 assert!(incremental.click(start, 1, width));
-                let mut fresh = chat.transcript(appearance, &names);
+                let mut fresh = chat.transcript(appearance.clone(), &names);
                 fresh.overrides.clone_from(&incremental.overrides);
                 let rows = incremental.rows(width).to_vec();
                 assert_eq!(
@@ -1688,7 +1688,10 @@ fn drawn_agent_rows_never_change_as_nodes_arrive() {
             }
             transcript.set_live(false);
             let rows = text(&mut transcript, width);
-            assert_eq!(rows, text(&mut chat.transcript(appearance, &names), width));
+            assert_eq!(
+                rows,
+                text(&mut chat.transcript(appearance.clone(), &names), width)
+            );
         }
     }
     let mut transcript = chat.transcript(Appearance::default(), &names);

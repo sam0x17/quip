@@ -314,7 +314,7 @@ to an apply class:
 
 | Class | Settings | Takes effect |
 |---|---|---|
-| `client` | `auto_update`, `external_editor`, `[appearance]`, `[ui]` | In the terminal that saved it; other terminals when they start. Terminals read `[ui]` when they start, and `/settings` applies a change of `[ui]` or `appearance.hide_thinking` at once in the terminal that makes it |
+| `client` | `auto_update`, `external_editor`, `[appearance]`, `[ui]`, `theme_paths` | In the terminal that saved it; other terminals when they start, and for the theme, `theme_paths` and Show thinking also at `/reload`. Terminals read `[ui]` when they start, and `/settings` applies a change of `[ui]` or `appearance.hide_thinking` at once in the terminal that makes it |
 | `immediate` | `[agents.permissions]`, `lightpanda`, `default_project_trust` | At the daemon's next check: the next tool call and the tool list of the next model request, also in running chats and for a request already waiting for an inference slot, and `default_project_trust` at the next project-trust read. A goal blocked on a permission resumes when it is granted |
 | `next_use` | the rest of `[agents]` (with its own row for `[agents.mail]`), `[mcp]`, `[extensions]`, `prompt_paths`, `pirate_face_fallback`, `[goals]`, `[images]` except `auto_resize`, `[providers]` | The next time the daemon uses it, such as before a tool call, the next mail decision or, for `[images]`, a model request; `pirate_face_fallback` at the start of the next model download; `[goals]` at the next daemon start's goal recovery, with no restart reported as pending; a chat reads `[providers]` again at each model request, so turning a provider off stops a running turn at its next request |
 | `next_turn` | `system_prompt`, `[skills]`, `[context]`, `[thinking]` | When the next turn starts; a running turn keeps its prompt, skills, compaction policy and thinking levels |
@@ -398,7 +398,8 @@ permissions applied. The model change was not applied because the daemon is
 busy. Retry Save and apply after the current work finishes.` **Discard changes
 and close** then discards only the rest.
 **Appearance** (also available as `/appearance`) sets the defaults for showing
-thinking blocks and expanding tool output, and how compact the transcript is.
+thinking blocks and expanding tool output, how compact the transcript is, and
+the theme.
 Thinking is hidden by default, as in Claude Code. Ctrl-T and Ctrl-O toggle
 those views in the current client. **Show thinking** saves at once, outside
 the draft, as "Terminal preferences" below describes, and Ctrl-T saves its
@@ -433,6 +434,31 @@ A switch that is on draws its kind's successful calls as one-line rows (see
 [Terminal controls](#terminal-controls)); one that is off draws each in its
 box. Settings apply in the terminal as soon as the panel saves them. The table
 is written only when a switch differs from its default.
+
+**Theme** opens the theme submenu, as in the reference agent: `system`, then
+**automatic**, then every other theme the terminal found, with the current one
+checked. Moving the highlight previews that theme across the terminal, and Esc
+or Ctrl-C goes back to the theme shown before. **automatic** opens the
+automatic menu, which picks one theme for a light terminal and one for a dark
+one; each list previews the highlighted theme alone, **Apply** keeps the pair,
+and **Change mode** returns to a single theme, the one the pair shows now.
+These menus take the reference agent's keys: the arrows, which wrap around,
+Page Up, Page Down, Enter, Esc and Ctrl-C, Space in the automatic menu, and
+clicks and the mouse wheel in fullscreen; `j` and `k` do not move them. A
+chosen theme stays on screen while the panel is open and goes into the draft,
+and choosing `system` removes the setting. **Save and apply changes** applies
+it at once in this terminal, also when the save applies only part of the draft
+and the theme is in that part; other terminals use it when they start.
+Discarding the draft returns to the theme shown before. While this terminal
+shows another theme than the file names, because `--use-theme` selects one for
+the run or the file was edited since the terminal started or last ran
+`/reload`, the row reads, for example, `Theme: dark (this run: light)`.
+Opening the panel keeps the theme shown rather than previewing the file's, so
+it never undoes `--use-theme` or applies a hand edit by itself. Saving a theme
+chosen in the submenu, even the saved one, applies it and ends `--use-theme`,
+as in the reference agent. The read-only **Keybindings** row reads `defaults`
+for now, even when the terminal loaded a keybinding file; a later batch will
+make it name the file in use and how many issues it has.
 
 The panel also lists the settings that new turns and goal recovery read.
 **Context policy** shows `automatic compaction` or `compaction off` and opens a
@@ -513,6 +539,13 @@ fails to start, Quip restores the prior settings and service. Foreground
 daemons apply saved `next_daemon_start` changes on restart. External inference uses its own model
 alias, instance count, and unload policy. Select a catalog entry for the
 command to switch to managed oMLX.
+
+When the draft has no changes, the row above **Close** reads **Apply saved
+settings / reload resources**. It applies the saved settings and then reloads
+as `/reload` does. The panel's message shows above the reload's warnings and
+status, or above its error when the reload fails. A reload it cannot start,
+while a response streams or compaction runs, gets the same warning as
+`/reload`, below the panel's message.
 
 Until the setup transaction finishes, it keeps the settings documents from
 before and after the change in a private record, `service/setup.json` in the
@@ -1358,6 +1391,45 @@ context to the model. After rolling back to one, continue only chats whose
 images may reach the model, and attach no images that must not.
 `applied-settings.json` keeps its own record format, version 1, so a rolled-back
 daemon still reads it.
+
+`theme` under `[appearance]` holds the theme setting: a theme name such as
+`"dark"` or `"light"`, or two names as `"light/dark"`, the first for a light
+terminal and the second for a dark one. Leaving it out means the generated
+`system` theme. Only its length is checked, at most 4096 bytes without NUL, so
+a misspelled or missing theme never makes the settings unreadable. The terminal
+applies the theme when it starts, before the first frame. For a pair it takes
+the light or dark name from the background color the terminal reports, else
+from `COLORFGBG`, else dark, and chooses again when the terminal's reply
+arrives. A name it cannot load falls back to `system` with the reference
+agent's notice:
+
+```text
+Error: Failed to load theme "solarized": Theme not found: solarized
+Fell back to the system theme.
+```
+
+The top-level `theme_paths = ["~/themes", "work/solarized.json"]` lists more
+theme files or directories in the reference agent's theme format. Unlike the
+reference agent's `themes` setting, each entry is a plain path: glob entries
+(with `*` or `?`) and `!pattern`, `+path` and `-path` overrides are not
+supported yet. Such an entry still loads and is kept as written, so a list
+copied from the reference agent never makes the settings unreadable. A
+relative entry starts at the config directory, not at the chat's working
+directory as `prompt_paths` does, and a leading `~` names the home directory.
+It takes at most 128 nonempty UTF-8 paths of at most 4096 bytes each, without
+NUL. The terminal reads both keys when it starts and at `/reload`; when the
+settings cannot be read at `/reload`, it keeps the theme setting and the
+`theme_paths` it read last. A theme chosen in the settings panel and saved
+also applies at once in the terminal that saved it; a hand edit, or a change
+to `theme_paths`, takes effect at the next `/reload`, at **Apply saved settings
+/ reload resources** in `/settings`, or in the next terminal, even when the
+panel saves a changed draft in the meantime. Theme names and
+paths are drawn without their control characters. Neither key is written at
+its default, but a `theme_paths = []` written by hand stays in the file, and
+saving it reports no change. A build from before these keys refuses a file
+that contains either key, even `theme_paths = []`, so remove them before
+rolling back to one. [Theme files](#theme-files) describes where the terminal
+looks for themes and how it reports problems with them.
 
 A chat that uses a global `SYSTEM.md` keeps its text in a separate system
 prompt section on each branch. A build without `SYSTEM.md` support sends that
@@ -4472,16 +4544,21 @@ three times in a row, with no image read in between, also keeps the line
 without a size. Images in user messages keep the
 `[Image: <type>, <bytes> bytes, blob <hash>]` line. The terminal does not draw images inline yet.
 
-Colors follow a generated `system` theme. At startup the client asks the
-terminal for its foreground, background and 16 palette colors. It draws with
-ANSI fallback colors until they arrive, then repaints everything, including
-saved Markdown, with colors solved from them. Transcript notices and labels
-use these theme tokens: status and history notices,
-truncation notes and imported-entry notes use `dim`, interrupted output `error`,
-unexecuted tool fragments `warning`, and the labels of custom messages, skills,
-panels and agent activity a bold `customMessageLabel`. The text of
-those cards uses `customMessageText`, but their labels and the headings, quotes
-and code in their Markdown do not. The Q logo keeps its own colors.
+Colors follow the theme that `[appearance] theme` names, or a generated
+`system` theme without one. A theme file, or the built-in `dark` or `light`,
+colors the first frame. For the `system` theme, the client asks the terminal at
+startup, and again at `/reload`, for its foreground, background and 16 palette
+colors. It draws with ANSI fallback colors until they first arrive, then
+repaints everything, including saved Markdown, with colors solved from them. A
+color the terminal does not report again at `/reload` keeps its earlier value.
+Transcript notices and labels use these theme tokens: status and history
+notices, truncation notes and imported-entry notes use `dim`, interrupted
+output `error`, unexecuted tool fragments `warning`, and the labels of custom
+messages, skills, panels and agent activity a bold `customMessageLabel`. The
+text of those cards uses `customMessageText`, but their labels and the
+headings, quotes and code in their Markdown do not. The Q logo keeps its own
+colors under every theme, and picks them from the background the terminal
+reports.
 
 | Control | Behavior |
 | --- | --- |
@@ -5221,7 +5298,8 @@ any other `/reload` waits for a pending receipt with the draft kept. Otherwise
 it closes the `/mcp` manager and shows `Reloading keybindings, extensions,
 skills, prompts, themes, and context files...` in the editor's place, which
 takes every key but a double Ctrl+C, while the daemon reloads the chat's
-resources and the terminal reads its settings file again off the UI thread.
+resources and the terminal reads its settings, keybinding and theme files
+again off the UI thread, with the run's theme flags.
 The daemon restarts the chat's MCP connections, unless a turn runs in the
 chat, and its extension processes, and lists the chat's context files,
 templates, skills and extensions again. Other chats keep their MCP connections
@@ -5230,8 +5308,12 @@ above describes. Nothing changes until both halves answer. Then the chat is
 rebuilt: earlier status, warning and error lines leave the transcript, a Show
 thinking choice changed in the settings file since this terminal last applied
 or saved one takes effect, while a Ctrl+T choice whose save was refused (for
-example without a settings file) and the Ctrl+O state stay, and the startup
-listing and the slash menu follow the new resources. A warning
+example without a settings file) and the Ctrl+O state stay, the keymap and
+the theme files are replaced and the saved theme applies, with `--use-theme`
+kept and the fallback notice for a theme that cannot load, the terminal asks
+for its colors again and keeps the earlier value of any it does not report,
+and the startup listing, with its `[Theme conflicts]`, and the slash menu
+follow the new resources. A warning
 says when the MCP servers were not restarted because a turn runs, and
 `Reloaded keybindings, extensions, skills, prompts, themes, and context files`
 follows. The terminal then reads the chat's models again and connects its MCP
@@ -5242,7 +5324,7 @@ anyway, since the listing request restarts them alongside, but the transcript,
 the listing and the slash menu stay as they were, and an inventory read still
 in flight, such as the one after attaching, arrives as usual; after a
 successful reload such a read never replaces the reload's inventory. Without
-an open chat only the settings file is read. Leaving the chat ends its reload
+an open chat only the terminal's own files are read. Leaving the chat ends its reload
 without a message. A persistent chat's reload goes on a connection of its own,
 so it does not wait for a command's receipt, and a slow skill tree does not
 hold up the terminal's other requests. Before the warning about MCP servers,
@@ -5253,9 +5335,10 @@ restart to apply: <paths>. Choose "Apply saved settings / reload resources" in
 settings before it lists the resources, so the listing shows what the chat's
 next turn reads, and a daemon that runs without inference reports neither.
 
-After a `/settings` save the terminal reads the chat's resources again
+After any other `/settings` save the terminal reads the chat's resources again
 without a status, so the listing and the slash menu follow changed
-`prompt_paths` and extensions without `/reload`.
+`prompt_paths` and extensions without `/reload`. **Apply saved settings /
+reload resources** runs the whole reload instead.
 
 ### Terminal preferences
 
@@ -5350,6 +5433,93 @@ the last level removes the emptied `[thinking.models]` and `[thinking]` tables
 unless a comment is attached to them. Without models from the daemon, the list
 says `No models available.` and to start the daemon or run `quip setup`.
 
+### Theme files
+
+When it starts, the terminal gathers theme files in the reference agent's order, and the
+first file to claim a name keeps it:
+
+1. each `theme_paths` entry, in order. An entry that does not exist is skipped
+   without a note;
+2. the `.json` files in `themes` under the config directory, `~/.quip/themes`
+   by default;
+3. the `.json` files in `themes` under the compatible agent directory (see
+   [Project instructions and prompt
+   templates](#project-instructions-and-prompt-templates));
+4. each `--theme PATH`, in the order given. A path that does not exist gets
+   the note `theme path does not exist`, and one that is neither a directory
+   nor a `.json` file gets `theme path is not a json file`.
+
+The reference agent's three theme flags apply to the terminal chat that `quip`, `resume`,
+`continue` or `--session` opens, and only for that run:
+
+```sh
+"$QUIP_DEV_BIN" --theme ~/themes/solarized.json --use-theme solarized
+"$QUIP_DEV_BIN" --use-theme light/dark
+"$QUIP_DEV_BIN" resume --no-themes --theme ./work-theme
+```
+
+`--theme PATH` loads a theme file or directory and can repeat. Because these
+paths load last, a theme whose name the earlier sources already claim keeps
+their file, as in the reference agent. A relative path starts at the working directory, and a
+leading `~` and a `file://` URL expand. `--use-theme NAME` or
+`--use-theme LIGHT/DARK` replaces the saved theme setting for the run without
+saving it; a theme that cannot load falls back to `system` with the reference agent's notice,
+and saving a theme in `/settings` ends it. `--no-themes` loads neither the
+`theme_paths` setting nor the two `themes` directories, while `--theme` paths
+still load, and a name can still be found in a `themes` directory, as the reference agent
+finds one in its own. A `--use-theme` without a theme name, or followed by an
+argument that starts with `-`, prints the reference agent's `Error: --use-theme requires a
+theme name`, in command-line order with any `--thinking` warnings, and exits 1
+before anything starts. Print mode accepts the flags and ignores them, as the reference agent
+applies them only to its terminal. Like the model flags, they may also follow
+`resume` or `continue`, the last `--use-theme` wins, `--theme` paths add up,
+and other subcommands refuse them.
+
+A directory loads its `.json` files in name order. It follows symlinks to
+files and skips subdirectories and names that start with a dot. A `themes`
+directory that cannot be read, or is a file, is skipped without a note, as the reference agent
+skips its own. A file reached twice loads once. A theme named `system` is ignored, because `system` always
+means the reference agent's generated theme, and a theme named `dark` or `light` replaces the reference agent's
+built-in one. A name that none of these files claims is looked up as
+`<name>.json` in the two `themes` directories, as the reference agent looks in its own, and a
+name found nowhere fails with the reference agent's `Theme not found: <name>`.
+
+When two files claim one name, or a file cannot be read or loaded, a
+`[Theme conflicts]` section follows the header, whether or not the header is
+expanded. It uses the reference agent's layout and colors, with paths under the home directory
+shortened to `~`:
+
+```text
+[Theme conflicts]
+  "solarized" collision:
+    ✓ user ~/work/solarized.json
+    ✗ ~/.quip/themes/solarized.json (skipped)
+  compatible agent directory/themes/broken.json
+    Variable reference not found: base03
+```
+
+A path that is a loaded theme's file starts with the reference agent's label for where it came
+from: `user` for a `theme_paths` file and `auto (user)` for a file found in
+either `themes` directory. Other paths, such as a skipped copy, have no label.
+A `--theme` file takes the label of the `theme_paths` or
+`themes` file at the same path, even when `--no-themes` keeps those from
+loading. Otherwise they are `user` under either `themes` directory, `project`
+under `themes` in the working directory's `.quip` or legacy project directory, and
+`path (temp)` elsewhere, as in the reference agent. Escape sequences and
+other control characters are removed from theme names and paths before they
+are drawn, so a theme file cannot send them to the terminal.
+
+While a custom theme is on screen, the terminal watches its file as the reference agent's theme
+watcher does: `<name>.json` in `themes` under the config directory, else in
+`themes` under the compatible agent directory, whichever exists when the theme is shown,
+whatever file the theme was loaded from. It looks four times a second, and once
+a change has held for one look it reads the file again away from the screen's
+work and repaints with it. A file that is missing or does not load keeps the
+last theme that did, without a note. `system`, the built-in `dark` and `light`,
+a custom theme of either name and a theme with no file in either directory are
+not watched. `/reload` reads every theme file again and lists the problems it
+finds under `[Theme conflicts]`.
+
 ### Print, piped input, and JSONL
 
 Print mode waits for its requested turn and writes only its final assistant text
@@ -5433,6 +5603,211 @@ A session-level JSONL RPC is in development. Its records,
 error codes and limits are `quip-rpc` version 1 in `quip_types::rpc`, versioned
 separately from the daemon's local protocol. It refuses an `id` that is not a string of at most 256
 bytes with an `invalid_request` failure that names the command but has no `id`.
+`quip_runtime::rpc::serve_rpc`, in the client build, serves it over any pair
+of byte streams; the command line does not start it yet. It checks the daemon
+with `Status`, reporting one that does not answer within 5 s as `busy`, as at
+its 64-connection cap, and asks for `WaitEvents` heads, so a daemon from before
+that action fails with a `quip restart` hint before any chat is made. It then
+creates a new chat with the model flags and name, binds a saved chat by ID or
+continues the newest saved chat in the working directory, applies the flags,
+and only then writes one `rpc_ready` record; a failed start writes nothing to
+stdout and returns the reason. As the reference agent's `--continue` does,
+continuing in a directory without a saved chat starts a new saved chat there,
+named by the name flag, where print mode's `--continue` fails as not found.
+Each input line runs in its own task and gets
+one response with its `id` when it finishes, in any order. `hello`, `ping`,
+`cancel`, `subscribe` and `abort_bash` answer at once. The read commands share at most two general daemon
+connections, closed after 45 s unused, before the daemon's 60 s idle limit,
+and at most two of `get_messages`, `get_entries`, `get_tree`,
+`get_fork_messages`, `get_last_assistant_text` and `read_blob` run at a time:
+`get_state`, `get_available_models`, `get_available_thinking_levels`,
+`get_session_stats`, `get_commands`, `get_queue`, and the steering and
+follow-up modes, which accept only `one-at-a-time`. As in the reference agent 1.8,
+`get_fork_messages` lists the user messages of every branch in the order they
+were written, and `get_last_assistant_text` passes over replies that only
+call tools and stopped or failed replies without text. Other commands answer
+`Unknown command` until they are served. At most 32 requests are in flight
+beside `hello`, `ping`, `cancel`, `subscribe` and `abort_bash`; `cancel` drops a read's daemon request,
+which closes that connection. Results have the reference agent's shapes: `AgentMessage` values,
+session entries with ISO times, and models with zero costs and no `baseUrl`.
+Stored text and images are inline unless a read asks for `blobs: "ref"`, and a
+result over the 64 MiB record limit fails `too_large` with a paging hint,
+before stored text past that limit is read. The
+control connection holds an ephemeral chat for the process and sends `Status`
+whenever it has been idle for 30 s, whatever stdout is doing. Other
+connections bind to the chat by replaying its creation request, which the
+daemon answers from the chat's stored receipt. A chat the daemon made again
+that way, as after the control connection was lost, has the replay's creation
+time, so chat reads then fail `session_unavailable`; so do they after a replay
+refused as a conflict, while one refused as `busy`, as while the daemon
+prepares a shutdown it may still refuse, fails only that read.
+One task writes stdout from bounded queues: responses wait within 128 MiB, so
+a host that stops reading in time stops the reading of stdin. The daemon's
+`ServeOptions::client_idle_limit` shortens its 60 s idle limit for tests of
+the keepalive.
+The process streams the bound chat as event records over a daemon connection
+of its own, bound to an ephemeral chat as the others are, whose `WaitEvents`
+long poll of 15 s keeps it busy while the host reads. It asks only for as many
+events as the event queue, 1,024 records and 16 MiB, has room for, so a host
+that stops reading holds the stream back without losing an event, and the
+daemon keeps nothing for it. While the queue is full the stream asks for
+nothing, so its connection may idle out and only the control connection's
+keepalive holds an ephemeral chat. `RpcTuning` sizes the queue, which tests
+make small. Each journal event becomes records in the session events' shapes:
+`agent_start` and `turn_start` when a run starts, starts again at a higher
+epoch or begins a scheduled retry; `message_start` and `message_end` for user
+messages and tool results; `tool_execution_start` and `tool_execution_end`,
+with `durationMs` from the events' times and `outcome: "unknown"` for a call
+whose outcome is unknown; `queue_update`, `session_info_changed`,
+`thinking_level_changed` and the compaction records, with reason `threshold`,
+or `manual` for a compaction this process runs; and, when a run stops
+working, the open reply ended `aborted`, `turn_end` with the results so far,
+`agent_end` with at most 8 MiB of messages (`messagesOmitted` counts the
+rest) and `agent_settled`, unless a scheduled retry or an active goal goes on,
+which `agent_end` says with `willRetry` or `goalContinues`. A reply streams
+from the live run's previews: `message_start` when its stream begins, then
+deltas taken exactly from the previews' byte offsets, with `resync {reason:
+"stream_gap"}` where bytes fell between two previews. Its journal node ends
+each block with the stored content, giving a block no preview streamed its
+start there, and later previews of that stream are ignored. Records from the
+journal carry its `seq`. Quip's own records are `run_state` for a run waiting
+without a retry, `session_archived`, `session_unarchived`, `model_changed`,
+`branch_changed`, followed by `resync {reason: "branch_changed"}` when a reply
+was streaming, `goal_changed` and, under `subscribe {journal: true}`,
+`journal_event` with each event in its native form. Images in events are blob
+references unless `subscribe {images: "inline"}`. A record over the 64 MiB
+limit is written with each content field replaced by `{"type": "omitted",
+"bytes": N}`, then `resync {reason: "record_omitted", seq}`. `subscribe` turns
+session events (`sessionEvents`), journal events, previews and inline images on
+or off, keeping what it leaves out, and answers the cursor the stream continues
+from and the chat's head; with `after`, a cursor no later than that head, it
+rewinds the stream there and writes `resync {reason: "replay"}`, and session
+events resume at the next run that starts, with that run's messages even when
+another branch was selected since. The stream's cursor never passes the chat's
+head, however far other chats move the journal, so every cursor the process
+reports, in `rpc_ready`, `get_state`, `ping`, `subscribe` and resync records,
+can rewind it. `get_events` pages the chat's
+journal events in their native form, at most 256 at a time, with the chat's
+head. A lost daemon connection writes `connection_state {state: "lost"}`; the
+stream connects again after 100 ms, doubling to 2 s, writes
+`connection_state {state: "restored", daemonPid}`, and `resync {reason:
+"reconnected"}` when a reply was streaming, and continues from its cursor. An
+ephemeral chat gone with its daemon writes `resync {reason: "session_lost"}`,
+after which chat commands fail `session_unavailable`, and a daemon that comes
+back speaking another protocol ends the process with `RpcExit::DaemonIncompatible`,
+exit code 3. After each page the writer publishes the cursor it has written
+through, so a response can wait, for at most 10 s, until the event records
+its command caused are written, and is otherwise written with
+`eventsPending`; the commands that change the chat use it.
+The commands that change the chat run one at a time in the order they were
+read, each answered before the next starts: `new_session`, `switch_session`,
+`fork`, `clone`, `set_session_name`, `delete_session`, `set_model`,
+`cycle_model`, `set_thinking_level`, `cycle_thinking_level` and
+`set_context_tokens`. `cancel` stops one until it sends its durable command;
+after that it answers `too_late` and the command completes. A read waits for
+the changes read before it, though not for other reads, and holds up no change
+read after it, so it describes the chat those changes bound and what they
+changed and is answered after them: a `get_state` or `get_messages` sent right
+after `switch_session` reads the new chat, and one sent after a rename has the
+new name. `hello`, `ping`, `cancel`, `subscribe` and `abort_bash` wait for nothing. Renames, deletion
+and model changes read the chat's revision just before they send and, when
+another client changed the chat in between, read it and send once more, so the
+last writer wins; with `expectedRevision`, the `sessionRevision` or
+`modelRevision` that `get_state` reports, a change is compare-and-set and a
+stale revision fails `conflict`. A change's response carries `commandId` and
+`events` when the daemon journaled a command, and follows the event records of
+what it changed. `set_session_name` trims the name. `delete_session` archives
+the bound chat, which stays bound, as when another client archives it:
+`session_archived` is written, reads keep working and changes fail `conflict`
+with the daemon's `session is archived`. `set_model` takes a model the daemon
+routes by provider and ID. `cycle_model` moves to the next model of the chat's
+scope, or of every model, giving it the scope's level for it or the chat's
+level clamped to it in the same revision, and answers `null` when there is no
+other model. `set_thinking_level` takes one of `off`, `minimal`, `low`,
+`medium`, `high`, `xhigh` and `max` and clamps it to the model's levels: that
+level, else the nearest above, else the nearest below. `cycle_thinking_level`
+moves to the model's next level and answers `null` for a model without
+thinking. `set_context_tokens` takes one of the sizes the daemon offers, or
+`null` for automatic sizing.
+Binding another chat opens a new control connection first, so a daemon at its
+connection cap fails the command before anything changes. `new_session`
+creates a chat in the working directory, ephemeral when the process started
+with one. `switch_session` binds a chat named by ID, in `sessionPath` or
+`sessionId`; any other `sessionPath` is a file, relative to the working
+directory, which it imports first: a Quip export or session file, or a Claude
+Code or Codex transcript through the interchange importer. Importing the same
+file again binds the chat the first import created. Switching to the chat
+already bound changes nothing, unless it was deleted: a deleted chat, bound or
+not, fails `not_found` with the daemon's `This chat was deleted.`. `fork` copies the history
+before a user message and answers that message's text, and `clone` copies the
+active path; both refuse an ephemeral chat as `unsupported`. The new chat gets
+the process's model flags but not its name. Commands already running finish on
+the chat and connections they took, and the last chat's connections close when
+they finish, which ends an ephemeral chat nothing else holds. The event stream
+drops what it knew, writes `resync {reason: "session_changed"}` and
+`session_bound`, and streams the new chat from its head; the switch's response
+follows them, and a `subscribe {after}` read before the switch fails
+`conflict`. `export_html` and `export_jsonl` wait for the changes read before
+them, then write the bound chat to `outputPath`, relative to the working
+directory, or to `quip-session-<chat ID>.html` or `.jsonl` there, over a
+general connection of their own. Cancelling one closes that connection, which
+discards what the daemon staged, and removes the partial file. An ephemeral
+chat cannot be exported.
+`compact`, `bash` and the extension commands that `prompt` names take their
+place in that order only to start: once the daemon runs the job they give it
+up, so later changes and reads go on while it runs, and `cancel` then asks the
+job to stop instead of answering `too_late`. A host that leaves leaves its
+compaction or shell running. Every request about a job names it, so a poll
+the daemon cannot be reached for, or is too busy to take, is sent again until
+it answers, and a start is sent again a few times while the daemon's queue is
+full; a job that may have started never fails `retryable`, since sending the
+command again would start another job, and its error says to check what it
+did. `compact` summarizes the bound chat's older
+context into a checkpoint, as `/compact` does, following `customInstructions`
+of at most 8,192 bytes. It writes `compaction_start {reason: "manual"}` when
+the job starts, follows the job every 250 ms on a general connection, and
+answers `{summary, firstKeptEntryId, tokensBefore: null,
+estimatedTokensAfter: null}` after the checkpoint's `compaction_end`. A job
+that ends without a checkpoint writes `compaction_end` with `aborted: true`
+when `cancel` stopped it, and the command fails `cancelled` with `Compaction
+cancelled`; otherwise the record has an `errorMessage` and the command fails
+`conflict` with `Nothing to compact (session too small)` or `Already
+compacted`, or with the daemon's reason. `get_state` reports `isCompacting`
+while the process's own compaction runs. `bash` runs `command` in the chat's
+directory as a `!` command does, kept out of the model's context with
+`excludeFromContext`, and follows it every 100 ms. Its output arrives as
+`bash_execution_update {id, delta}` records carrying the command's `id`,
+deltas taken exactly from the running output's offsets, and a record after
+output that fell between two polls has `"gap": true`. When the command ends,
+the records finish its output from the final output, up to the notes Quip
+adds about how it ended, or, when that is shortened, from the full captured
+output at the raw byte the daemon says the last poll's output ended on, or
+with a last `{delta: "", gap: true}` when neither can continue them exactly,
+as when a poll fails. The answer is `{output,
+exitCode, cancelled, truncated}` with the final output: `exitCode` only for a
+command that exited, a `failure` reason for one that did not finish normally,
+and `fullOutput`, a blob reference `read_blob` reads, when the output was
+shortened or not valid UTF-8. `cancel` stops the shell and the command
+succeeds with `cancelled: true`; `abort_bash` cancels every shell command the
+process runs, as `cancel` does, and the one running on the chat's active
+branch, whichever client started it, and succeeds when none runs. A `prompt`
+whose message is `/name arguments`, the name ending at the first space,
+naming one of the chat's extension commands as `get_commands` last listed
+them, runs that command at once on a daemon connection of its own, waiting up
+to 15 minutes for the extension; arguments over 16 KiB fail
+`invalid_request`. The first such message of a binding before any
+`get_commands` lists the commands itself, once for messages sent together, and
+holds up no change read after it. Its output becomes an
+`extension_ui_request` with method `notify`, `message` and `notifyType`
+`info` or `error`; its panel one with method `setWidget`, `widgetKey`
+`<extension>:<panel>`, `widgetLines` and `widgetTitle`; and a failure
+`extension_error {extensionPath: "command:<name>", event: "command", error,
+extension}`. These records precede the answer, `{disposition: "handled"}`.
+`cancel` closes the command's connection, which cancels it in the daemon.
+`steer` and `follow_up` refuse an extension command with `Extension command
+"/<name>" cannot be queued. Use prompt() or execute the command when not
+streaming.`; other prompts and queued messages fail `unsupported` until turns
+are served.
 The daemon already serves that RPC's long-poll as the local action
 `WaitEvents`: one chat's journal events after a cursor, with the newest preview
 of a watched run, answered as soon as either has something new and otherwise
@@ -5458,8 +5833,11 @@ command runs, the daemon decodes its output as UTF-8 read by read, replacing
 invalid bytes with U+FFFD as a lossy decode of the whole output would and
 holding back a character until its last byte arrives, and keeps the newest
 16 KiB on character boundaries. Its record's `output_offset` counts the decoded bytes
-dropped before `output`, so successive polls give exact deltas; a finished
-command's record has its final output and no offset.
+dropped before `output`, so successive polls give exact deltas, and
+`output_raw_end` names the raw byte the decoded output ends on, which differs
+only where invalid bytes were replaced. A finished command's record has its
+final output, no offset, and `printed_bytes`, how much of the output the
+command printed before Quip's notes about how it ended.
 These actions are additive, so the local protocol version is unchanged; a daemon
 from before them answers with a `quip restart` hint. The TUI, print mode and
 `quip rpc` still poll.
@@ -6631,6 +7009,40 @@ The theme reader differs from the reference agent's in three ways:
 - Quip skips theme files over 256 KiB and rejects names over 1024 bytes, which
   the reference agent does not.
 
+Theme discovery follows the reference agent 1.8.0's resource loader
+(`resource-loader.js` and `package-manager.js`), with its precedence, source
+labels and diagnostic text. It differs in these ways:
+
+- Quip also reads `themes` under its own config directory, between
+  `theme_paths` and the compatible agent directory, and looks up a theme by
+  name there as well as in that directory.
+- `theme_paths` entries are plain paths, without the reference agent's
+  patterns and overrides.
+- The reference agent searches a directory named in its `themes` setting
+  recursively, skipping `node_modules`. It also honours `.gitignore`, `.ignore`
+  and `.fdignore` files there and in its own `themes` directory. Quip reads
+  only a directory's top level and ignores those files.
+- The reference agent reads a directory in the order the file system returns.
+  Quip sorts by file name, so which file wins a collision does not depend on
+  the file system.
+- One directory loads at most 256 theme files and one startup reads at most
+  4 MiB of theme files. Past either limit the rest are skipped, with a note
+  under `[Theme conflicts]` that the reference agent has no counterpart for. A
+  file over 256 KiB is skipped with the note `theme file exceeds 256 KiB`.
+- `--use-theme ""` gets the `--use-theme requires a theme name` error. The
+  reference agent starts instead, tries to load a theme named `""` and falls
+  back to `system` with its notice.
+- The theme flags also take clap's `--theme=PATH` and `--use-theme=NAME`
+  forms, which the reference agent reads as unknown flags.
+- A Quip subcommand name after `--theme` or `--use-theme`, such as `resume`,
+  `stop` or `doctor`, is read as the subcommand, as it is after the model
+  flags. `--theme stop` stops with clap's `a value is required` error and exit
+  status 2, where the reference agent loads a theme path named `stop`, and
+  `--use-theme doctor` gets the `--use-theme requires a theme name` error.
+- `--use-theme -` takes the `-` as the theme name and prints the
+  `--use-theme requires a theme name` error once. The reference agent prints
+  it and then `Unknown option: -`.
+
 The terminal's key bindings follow the reference agent 1.8.0's keybinding code,
 recorded in `crates/quip-tui/tests/fixtures/reference-keys.json` by the
 `reference-keys.mjs` script next to it. The reference agent picks its default
@@ -6675,16 +7087,18 @@ Alt+Up and Alt+Down. In addition, a key such as `!` that a terminal types with
 Shift also matches when the terminal reports the Shift, which the reference
 agent's CSI-u reading does not.
 
-At startup the terminal reads `keybindings.toml` or `keybindings.json` from the
-config directory, or else `keybindings.json` from the compatible agent directory
-(see [Project instructions and prompt
+At startup and at `/reload` the terminal reads `keybindings.toml` or
+`keybindings.json` from the config directory, or else `keybindings.json` from
+the compatible agent directory (see [Project instructions and prompt
 templates](#project-instructions-and-prompt-templates)). It notes each entry
-that the reference agent would ignore, and each key that two actions on the same screen both claim when the
-file set one of them. A file that cannot be read or parsed leaves the
-default keys in place, and a parse error gives the parser's line and column. The
+that the reference agent would ignore, and each key that two actions on the
+same screen both claim when the file set one of them. A file that cannot be
+read or parsed leaves the default keys in place at startup and the keymap in
+use at `/reload`, and a parse error gives the parser's line and column. The
 notes leave out the file's path, which is kept beside them to head the list, as
-a theme file's diagnostics are listed under its path. Key handling does not read
-this keymap yet, so the file has no effect.
+a theme file's diagnostics are listed under its path. Key handling does not
+read this keymap yet, so the file has no effect, and the Keybindings row of
+`/settings` → Appearance reads `defaults`.
 
 Model downloads, backend installation, live browser checks, long-context tests,
 memory measurements, and NVIDIA qualification run separately from this workflow.

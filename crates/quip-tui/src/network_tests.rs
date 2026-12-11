@@ -588,7 +588,8 @@ async fn shell_lost_start_reuses_its_exact_request_and_cancel_survives_reconnect
         let scope = request.scope();
         let id = request.id;
         let record = UserShellRecord { request: request.clone(), status: UserShellStatus::Running,
-            output: "seen".into(), truncated: false, artifact: None, output_offset: 0 };
+            output: "seen".into(), truncated: false, artifact: None, output_offset: 0, printed_bytes: None,
+            output_raw_end: None };
         let server = tokio::spawn(async move {
             let mut conn = BufReader::new(listener.accept().await.unwrap().0);
             let req = read_request(&mut conn).await;
@@ -639,7 +640,8 @@ async fn shell_discovers_a_detached_process_and_cancels_by_its_original_id() {
             let active = read_request(&mut conn).await;
             assert!(matches!(&active.action, ClientAction::UserShell(action) if **action == UserShellAction::Active(scope)));
             let record = UserShellRecord { request, status: UserShellStatus::Running,
-                output: "resumed".into(), truncated: false, artifact: None, output_offset: 0 };
+                output: "resumed".into(), truncated: false, artifact: None, output_offset: 0, printed_bytes: None,
+            output_raw_end: None };
             reply(&mut conn, &active, ServerResult::UserShell(Some(Box::new(record.clone())))).await;
             let cancel = read_request(&mut conn).await;
             assert!(matches!(&cancel.action, ClientAction::UserShell(action) if **action == (UserShellAction::Cancel { scope, id })));

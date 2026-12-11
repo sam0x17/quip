@@ -3,14 +3,20 @@ mod context;
 pub(super) mod immediate;
 mod info;
 mod levels;
+mod theme;
 mod thinking;
 
+use super::dialog::joined_lines;
 use super::models::grouped;
 use crate::{
     editor::Editor,
     settings::{
         Draft, InstanceReport, InstanceRow, MemoryChoices, ModelSummary, Overview, ProfileFuture,
         SaveControl, SaveStatus, Session, Snapshot, Source,
+    },
+    theme::{
+        Appearance,
+        registry::{Registry, SYSTEM},
     },
     transcript::safe_text,
 };
@@ -163,6 +169,83 @@ pub(super) struct Outcome {
     /// The appearance a partial save wrote, to show now: the modal stays
     /// open and no longer counts it as a change.
     pub appearance: Option<quip_types::Appearance>,
+    /// The theme setting chosen in the Theme submenu that this save wrote,
+    /// with `None` inside for `system`. The modal sets it, for a partial
+    /// save too: the theme then applies at once and ends `--use-theme`.
+    pub theme: Option<Option<String>>,
+    /// Whether the save sent no draft: the row above Close, named "Apply
+    /// saved settings / reload resources" while nothing changed, applied
+    /// the saved settings, and the app then reloads as `/reload` does.
+    pub reload: bool,
+}
+
+/// The terminal's themes, which the Appearance page shows beside the draft and the app fills
+/// in when the panel opens.
+pub(super) struct Themes {
+    /// The themes the Theme submenu offers, `system` first.
+    pub(super) names: Vec<String>,
+    /// The terminal's appearance, which picks the theme of a `light/dark` pair.
+    pub(super) terminal: Appearance,
+    /// The theme setting this run applies, `None` for `system`: `--use-theme`, else the saved
+    /// theme the terminal started with or last saved from this panel. It differs from the
+    /// file's theme while `--use-theme` names another or after a hand edit of the file, and
+    /// the terminal keeps showing it until a theme is chosen in the panel.
+    pub(super) run_theme: Option<String>,
+}
+
+impl Default for Themes {
+    fn default() -> Self {
+        Self {
+            names: Registry::default()
+                .names()
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            terminal: Appearance::Dark,
+            run_theme: None,
+        }
+    }
+}
+
+/// The Appearance page's rows, in order. Code finds a row by what it is,
+/// never by its position, as on the main page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AppearanceRow {
+    /// Saves at once, as Ctrl+T does.
+    ShowThinking,
+    ExpandTools,
+    /// The transcript preset: compact or full sets the switches below.
+    Preset,
+    CollapseReads,
+    CollapseShell,
+    CollapseChanges,
+    CollapseOther,
+    CollapseMail,
+    Theme,
+    /// Read only: the keybindings in use, the upstream defaults until key
+    /// handling reads the keymap.
+    Keybindings,
+    Back,
+}
+
+const APPEARANCE_ROWS: [AppearanceRow; 11] = [
+    AppearanceRow::ShowThinking,
+    AppearanceRow::ExpandTools,
+    AppearanceRow::Preset,
+    AppearanceRow::CollapseReads,
+    AppearanceRow::CollapseShell,
+    AppearanceRow::CollapseChanges,
+    AppearanceRow::CollapseOther,
+    AppearanceRow::CollapseMail,
+    AppearanceRow::Theme,
+    AppearanceRow::Keybindings,
+    AppearanceRow::Back,
+];
+
+impl AppearanceRow {
+    fn index(self) -> usize {
+        APPEARANCE_ROWS.iter().position(|row| *row == self).unwrap()
+    }
 }
 
 pub(super) struct Modal {
@@ -192,6 +275,10 @@ pub(super) struct Modal {
     external_alias: Option<String>,
     error: Option<String>,
     result: Option<PendingSave>,
+    themes: Themes,
+    /// Whether a theme was chosen in the Theme submenu, even the saved one. Saving then ends
+    /// `--use-theme`, as choosing a theme in the upstream submenu does.
+    theme_chosen: bool,
     /// Whether this terminal still runs or queues a save of a row that
     /// saves at once. A draft save waits until none is left, so the
     /// session has moved past each of them before it compares the file.
@@ -225,6 +312,7 @@ enum Mode {
     Note(&'static str, String),
     Appearance,
     Interface,
+    Theme(Box<theme::Menu>),
     Agents(agents::Page),
     Context,
     Thinking,
@@ -289,6 +377,7 @@ impl Modal {
             memory,
             hardware_probe,
             session,
+            theme_paths: _,
             preferences,
             overview,
         } = source.open(paths)?;
@@ -320,8 +409,16 @@ impl Modal {
             external_alias: profile.map(|profile| profile.model.clone()),
             error: None,
             result: None,
+            themes: Themes::default(),
+            theme_chosen: false,
             writes: None,
         })
+    }
+
+    /// Show the app's themes, terminal appearance and theme setting in use on the Appearance
+    /// page.
+    pub(super) fn set_themes(&mut self, themes: Themes) {
+        self.themes = themes;
     }
 
     /// Makes a draft save wait for the saves of the rows that save at
@@ -435,7 +532,9 @@ impl Modal {
         match (&self.mode, self.selected) {
             (Mode::Context, 0) => Some(Setting::AutoCompact),
             (Mode::Context, 1) => Some(Setting::BlockImages),
-            (Mode::Appearance, 0) => Some(Setting::HideThinking),
+            (Mode::Appearance, row) if row == AppearanceRow::ShowThinking.index() => {
+                Some(Setting::HideThinking)
+            }
             (Mode::Interface, row) => Setting::INTERFACE.get(row).copied(),
             _ => None,
         }
@@ -448,7 +547,49 @@ impl Modal {
     }
 
     pub(super) fn changed_appearance(&self) -> Option<quip_types::Appearance> {
-        (self.draft.appearance != self.original.appearance).then_some(self.draft.appearance)
+        (self.draft.appearance != self.original.appearance).then(|| self.draft.appearance.clone())
+    }
+
+    /// The theme setting the terminal shows while the panel is open: the Theme submenu's
+    /// highlight once it has moved, else a theme chosen in this panel and not saved yet. Until
+    /// then the terminal keeps the theme this run applies, even when the file names another,
+    /// so opening the panel neither undoes `--use-theme` nor applies a hand edit; the Theme
+    /// row notes the difference.
+    pub(super) fn theme_preview(&self) -> Option<String> {
+        if let Mode::Theme(menu) = &self.mode
+            && let Some(preview) = menu.preview()
+        {
+            return Some(preview.to_owned());
+        }
+        self.theme_chosen.then(|| self.theme_setting().to_owned())
+    }
+
+    /// The draft's theme setting, `system` without one, as the upstream `getThemeSelection() ||
+    /// SYSTEM_THEME_NAME`.
+    fn theme_setting(&self) -> &str {
+        self.draft
+            .appearance
+            .theme
+            .as_deref()
+            .filter(|theme| !theme.is_empty())
+            .unwrap_or(SYSTEM)
+    }
+
+    /// `Theme: <setting>`, and ` (this run: <name>)` while the terminal applies another
+    /// setting: `--use-theme`, or the theme it started with when the file was edited since.
+    fn theme_label(&self) -> String {
+        let setting = self.theme_setting();
+        let mut label = format!("Theme: {}", joined_lines(setting));
+        let run = self
+            .themes
+            .run_theme
+            .as_deref()
+            .filter(|run| !run.is_empty())
+            .unwrap_or(SYSTEM);
+        if run != setting {
+            label.push_str(&format!(" (this run: {})", joined_lines(run)));
+        }
+        label
     }
 
     /// Whether a save is in flight. Its outcome closes the panel or shows
@@ -516,20 +657,33 @@ impl Modal {
                 profile: None,
                 saved: None,
                 appearance: None,
+                theme: None,
+                reload: false,
             },
         };
         self.result = None;
         // The saved part is no longer an unsaved change; the rest stays in
         // the draft for a retry.
+        let partial = outcome.saved.is_some();
         if let Some(mut saved) = outcome.saved.take() {
             // The rows that save at once keep what the panel shows, which
             // the host never saves from the draft.
             saved.appearance.hide_thinking = self.draft.appearance.hide_thinking;
             saved.context.auto_compaction = self.draft.context.auto_compaction;
             outcome.appearance =
-                (saved.appearance != self.original.appearance).then_some(saved.appearance);
+                (saved.appearance != self.original.appearance).then(|| saved.appearance.clone());
             self.original = saved;
             self.sync_preferences();
+        }
+        // A theme chosen in the submenu applies once a save wrote it: the
+        // whole draft, or a partial save whose saved part holds it. The Theme
+        // row then names no other theme for this run.
+        let wrote_theme = outcome.close
+            || (partial && self.original.appearance.theme == self.draft.appearance.theme);
+        if self.theme_chosen && wrote_theme {
+            self.theme_chosen = false;
+            self.themes.run_theme = self.draft.appearance.theme.clone();
+            outcome.theme = Some(self.draft.appearance.theme.clone());
         }
         if !outcome.close {
             self.error = Some(outcome.message.clone());
@@ -542,10 +696,30 @@ impl Modal {
             return Effect::Stay;
         };
         if let Some(&(_, index)) = self.hit_rows.iter().find(|(y, _)| *y == relative) {
+            if self.result.is_none()
+                && let Mode::Theme(menu) = &mut self.mode
+            {
+                let outcome = menu.click(index);
+                self.theme_outcome(outcome);
+                return Effect::Stay;
+            }
             self.selected = index;
             return self.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         }
         Effect::Stay
+    }
+
+    /// One mouse wheel step. The upstream theme lists move without wrapping; the other pages take it
+    /// as an arrow key.
+    pub(super) fn wheel(&mut self, down: bool) -> Effect {
+        if self.result.is_none()
+            && let Mode::Theme(menu) = &mut self.mode
+        {
+            menu.wheel(down);
+            return Effect::Stay;
+        }
+        let code = if down { KeyCode::Down } else { KeyCode::Up };
+        self.key(KeyEvent::new(code, KeyModifiers::NONE))
     }
 
     pub(super) fn key(&mut self, key: KeyEvent) -> Effect {
@@ -559,6 +733,11 @@ impl Modal {
             return Effect::Stay;
         }
         self.error = None;
+        if let Mode::Theme(menu) = &mut self.mode {
+            let outcome = menu.key(key);
+            self.theme_outcome(outcome);
+            return Effect::Stay;
+        }
         if cancel {
             if matches!(self.mode, Mode::Main) {
                 return Effect::Close;
@@ -592,7 +771,7 @@ impl Modal {
                 .memory
                 .as_ref()
                 .map_or(0, |memory| memory.options.len()),
-            Mode::Appearance => 9,
+            Mode::Appearance => APPEARANCE_ROWS.len(),
             Mode::Interface => Setting::INTERFACE.len() + 1,
             Mode::Context => context::ROWS,
             Mode::Thinking => self.thinking_choices().len() + 1,
@@ -600,7 +779,7 @@ impl Modal {
             Mode::ModelLevel(model) => self.level_rows(model),
             Mode::Info(page) => self.info_entries(page).len() + 1,
             Mode::Unavailable(..) | Mode::Note(..) => 1,
-            Mode::Edit(_) => unreachable!(),
+            Mode::Theme(_) | Mode::Edit(_) => unreachable!(),
         };
         self.selected = self
             .selected
@@ -628,12 +807,20 @@ impl Modal {
                     MainRow::AutoUpdate => Some(&mut self.draft.auto_update),
                     _ => None,
                 },
-                (Mode::Appearance, 1) => Some(&mut self.draft.appearance.expand_tool_output),
-                (Mode::Appearance, 3) => Some(&mut self.draft.appearance.collapse.reads),
-                (Mode::Appearance, 4) => Some(&mut self.draft.appearance.collapse.shell),
-                (Mode::Appearance, 5) => Some(&mut self.draft.appearance.collapse.changes),
-                (Mode::Appearance, 6) => Some(&mut self.draft.appearance.collapse.other),
-                (Mode::Appearance, 7) => Some(&mut self.draft.appearance.collapse.mail),
+                (Mode::Appearance, row) => {
+                    let collapse = &mut self.draft.appearance.collapse;
+                    match APPEARANCE_ROWS[row] {
+                        AppearanceRow::ExpandTools => {
+                            Some(&mut self.draft.appearance.expand_tool_output)
+                        }
+                        AppearanceRow::CollapseReads => Some(&mut collapse.reads),
+                        AppearanceRow::CollapseShell => Some(&mut collapse.shell),
+                        AppearanceRow::CollapseChanges => Some(&mut collapse.changes),
+                        AppearanceRow::CollapseOther => Some(&mut collapse.other),
+                        AppearanceRow::CollapseMail => Some(&mut collapse.mail),
+                        _ => None,
+                    }
+                }
                 _ => None,
             };
             if let Some(value) = toggle {
@@ -717,35 +904,77 @@ impl Modal {
             Mode::InstanceChange(_) => self.confirm_instances(),
             Mode::Memory => self.select_memory(),
             Mode::MemoryChange(_) => self.confirm_memory(),
-            // The preset row goes from compact to full and back; custom
-            // switches go to compact. The switches change in the draft, and
-            // whether thinking shows saves at once, as Show thinking does.
-            Mode::Appearance if self.selected == 2 => {
-                let mut appearance = self.draft.appearance;
-                appearance.apply(match appearance.preset() {
-                    Some(TranscriptPreset::Compact) => TranscriptPreset::Full,
-                    Some(TranscriptPreset::Full) | None => TranscriptPreset::Compact,
-                });
-                self.draft.appearance.collapse = appearance.collapse;
-                if appearance.hide_thinking != self.shown.flag(Setting::HideThinking) {
-                    let previous = self.shown.cycle(Setting::HideThinking);
-                    self.sync_preferences();
-                    return Effect::Change {
-                        setting: Setting::HideThinking,
-                        previous,
-                    };
+            Mode::Appearance => match APPEARANCE_ROWS[self.selected] {
+                // The preset row goes from compact to full and back; custom
+                // switches go to compact. The switches change in the draft,
+                // and whether thinking shows saves at once, as Show thinking
+                // does.
+                AppearanceRow::Preset => {
+                    let mut appearance = self.draft.appearance.clone();
+                    appearance.apply(match appearance.preset() {
+                        Some(TranscriptPreset::Compact) => TranscriptPreset::Full,
+                        Some(TranscriptPreset::Full) | None => TranscriptPreset::Compact,
+                    });
+                    self.draft.appearance.collapse = appearance.collapse;
+                    if appearance.hide_thinking != self.shown.flag(Setting::HideThinking) {
+                        let previous = self.shown.cycle(Setting::HideThinking);
+                        self.sync_preferences();
+                        return Effect::Change {
+                            setting: Setting::HideThinking,
+                            previous,
+                        };
+                    }
                 }
-            }
-            Mode::Appearance | Mode::Interface => self.show(Mode::Main),
+                AppearanceRow::Theme => {
+                    let menu = theme::Menu::open(
+                        self.theme_setting(),
+                        self.themes.names.clone(),
+                        self.themes.terminal,
+                    );
+                    self.show(Mode::Theme(Box::new(menu)));
+                }
+                AppearanceRow::Keybindings => {}
+                AppearanceRow::Back => self.show(Mode::Main),
+                // Show thinking saves at once and the checkboxes change
+                // above.
+                AppearanceRow::ShowThinking
+                | AppearanceRow::ExpandTools
+                | AppearanceRow::CollapseReads
+                | AppearanceRow::CollapseShell
+                | AppearanceRow::CollapseChanges
+                | AppearanceRow::CollapseOther
+                | AppearanceRow::CollapseMail => unreachable!(),
+            },
+            Mode::Interface => self.show(Mode::Main),
             Mode::Agents(page) => self.select_agent_option(page),
             Mode::Context => self.select_context_option(),
             Mode::Thinking => self.select_thinking_default(),
             Mode::Models => self.select_model(),
             Mode::ModelLevel(model) => return self.select_level(model),
             Mode::Info(_) | Mode::Unavailable(..) | Mode::Note(..) => self.show(Mode::Main),
-            Mode::Edit(_) => unreachable!(),
+            Mode::Theme(_) | Mode::Edit(_) => unreachable!(),
         }
         Effect::Stay
+    }
+
+    /// Act on what the Theme submenu returned. A chosen theme goes into the draft, `system`
+    /// as no setting, and the page returns to its Theme row, as the upstream `SettingsList` does.
+    fn theme_outcome(&mut self, outcome: theme::Outcome) {
+        match outcome {
+            theme::Outcome::Stay => {}
+            theme::Outcome::Cancel => self.show(Mode::Appearance),
+            theme::Outcome::Choose(setting) => {
+                let mut candidate = self.draft.clone();
+                candidate.appearance.theme = (setting != SYSTEM).then_some(setting);
+                if let Err(error) = self.session.validate(&candidate) {
+                    self.error = Some(error);
+                    return;
+                }
+                self.draft = candidate;
+                self.theme_chosen = true;
+                self.show(Mode::Appearance);
+            }
+        }
     }
 
     pub(super) fn paste(&mut self, text: &str) {
@@ -773,6 +1002,7 @@ impl Modal {
             Mode::Edit(edit) if matches!(edit.field, Field::AgentLimit(_)) => {
                 Mode::Agents(agents::Page::Permissions)
             }
+            Mode::Theme(_) => Mode::Appearance,
             Mode::InstanceChange(_) => Mode::Instances,
             Mode::MemoryChange(_) => Mode::Memory,
             Mode::Edit(edit) if matches!(edit.field, Field::Budget(_)) => Mode::Context,
@@ -796,6 +1026,9 @@ impl Modal {
             _ => {}
         }
         self.selected = match mode {
+            // Leaving the Theme submenu returns to its row, as the reference
+            // agent's `SettingsList` does.
+            Mode::Appearance if matches!(self.mode, Mode::Theme(_)) => AppearanceRow::Theme.index(),
             Mode::Main => self.main_selection,
             Mode::Agents(page) => page.selected(self.draft.agents, self.agents_selection),
             Mode::Context => self.context_selection,
@@ -1436,30 +1669,48 @@ impl Modal {
                 page(agent_page.title(), agent_page.options(self.draft.agents))
             }
             Mode::Appearance => {
-                let appearance = self.draft.appearance;
+                let appearance = &self.draft.appearance;
                 let collapse = appearance.collapse;
                 let preset = match appearance.preset() {
                     Some(TranscriptPreset::Compact) => "compact",
                     Some(TranscriptPreset::Full) => "full",
                     None => "custom",
                 };
-                let mut page = page(
-                    "Appearance",
-                    vec![
-                        checkbox(
+                let options = APPEARANCE_ROWS
+                    .iter()
+                    .map(|row| match row {
+                        AppearanceRow::ShowThinking => checkbox(
                             Setting::HideThinking.label(),
                             !self.shown.flag(Setting::HideThinking),
                         ),
-                        checkbox("Expand tool output", appearance.expand_tool_output),
-                        format!("Transcript: {preset}"),
-                        checkbox("Collapse reads and searches", collapse.reads),
-                        checkbox("Collapse shell commands", collapse.shell),
-                        checkbox("Collapse edits and writes", collapse.changes),
-                        checkbox("Collapse other tools", collapse.other),
-                        checkbox("Collapse agent mail", collapse.mail),
-                        "Back to settings".into(),
-                    ],
-                );
+                        AppearanceRow::ExpandTools => {
+                            checkbox("Expand tool output", appearance.expand_tool_output)
+                        }
+                        AppearanceRow::Preset => format!("Transcript: {preset}"),
+                        AppearanceRow::CollapseReads => {
+                            checkbox("Collapse reads and searches", collapse.reads)
+                        }
+                        AppearanceRow::CollapseShell => {
+                            checkbox("Collapse shell commands", collapse.shell)
+                        }
+                        AppearanceRow::CollapseChanges => {
+                            checkbox("Collapse edits and writes", collapse.changes)
+                        }
+                        AppearanceRow::CollapseOther => {
+                            checkbox("Collapse other tools", collapse.other)
+                        }
+                        AppearanceRow::CollapseMail => {
+                            checkbox("Collapse agent mail", collapse.mail)
+                        }
+                        AppearanceRow::Theme => self.theme_label(),
+                        // Key handling uses the upstream defaults until it
+                        // reads the keymap, which brings the file and its
+                        // issues here.
+                        AppearanceRow::Keybindings => "Keybindings: defaults".into(),
+                        AppearanceRow::Back => "Back to settings".into(),
+                    })
+                    .collect();
+                let mut page = page("Appearance", options);
                 page.note = self.preference_note();
                 page
             }
@@ -1487,7 +1738,7 @@ impl Modal {
             Mode::Models => self.models_page(),
             Mode::ModelLevel(model) => self.level_page(*model),
             Mode::Info(info_page) => self.info_page(*info_page),
-            Mode::Unavailable(..) | Mode::Note(..) | Mode::Edit(_) => return None,
+            Mode::Theme(_) | Mode::Unavailable(..) | Mode::Note(..) | Mode::Edit(_) => return None,
         })
     }
 
@@ -1658,6 +1909,17 @@ impl Modal {
                     rows.push(Line::raw(""));
                     rows.push(footer);
                 }
+                Mode::Theme(menu) => {
+                    let room = usize::from(height)
+                        .saturating_sub(2 + error_height(self.error.as_deref(), width, muted));
+                    let (lines, hits) = menu.rows(width, room);
+                    let start = rows.len();
+                    self.hit_rows = hits
+                        .into_iter()
+                        .map(|(row, index)| (start + row, index))
+                        .collect();
+                    rows.extend(lines);
+                }
                 Mode::Unavailable(title, explanation) => {
                     push_text(&mut rows, title, " ", width, accent);
                     rows.push(Line::raw(""));
@@ -1724,6 +1986,7 @@ impl Modal {
     fn start_save(&mut self, probe: bool) {
         let session = Arc::clone(&self.session);
         let draft = (self.draft != self.original).then(|| self.draft.clone());
+        let applies_saved = draft.is_none();
         let (sender, receiver) = oneshot::channel();
         let (control, progress) = SaveControl::new();
         self.result = Some(PendingSave {
@@ -1745,6 +2008,8 @@ impl Modal {
                             profile: None,
                             saved: None,
                             appearance: None,
+                            theme: None,
+                            reload: false,
                         });
                         return;
                     }
@@ -1762,6 +2027,8 @@ impl Modal {
                     profile: applied.profile,
                     saved: applied.retry,
                     appearance: None,
+                    theme: None,
+                    reload: applies_saved,
                 },
                 Err(message) => Outcome {
                     message,
@@ -1769,6 +2036,8 @@ impl Modal {
                     profile: None,
                     saved: None,
                     appearance: None,
+                    theme: None,
+                    reload: false,
                 },
             };
             let _ = sender.send(outcome);
@@ -2119,6 +2388,8 @@ pub(super) fn saved_modal() -> Modal {
         profile: None,
         saved: None,
         appearance: None,
+        theme: None,
+        reload: false,
     });
     modal.result = Some(PendingSave {
         result,
@@ -2190,6 +2461,7 @@ mod tests {
                 memory: self.memory.clone(),
                 hardware_probe: self.hardware_probe.clone(),
                 session: self.session.clone(),
+                theme_paths: Vec::new(),
                 preferences: Default::default(),
                 overview: self.overview.clone(),
             })
@@ -2551,6 +2823,48 @@ mod tests {
     }
 
     #[test]
+    fn appearance_lists_its_rows_with_the_theme_and_the_default_keybindings_by_name() {
+        let (_, mut modal) = fixture(false);
+        modal.open_appearance();
+        let shown = |modal: &mut Modal| -> Vec<String> {
+            modal
+                .rows(100, 32, Style::default(), Style::default())
+                .0
+                .iter()
+                .map(|line| line.to_string().trim_end().to_owned())
+                .filter(|line| !line.is_empty())
+                .collect()
+        };
+        let rows = shown(&mut modal);
+        let theme = rows
+            .iter()
+            .position(|row| row.starts_with("   Theme"))
+            .unwrap_or_else(|| panic!("{rows:?}"));
+        assert_eq!(
+            rows[theme..theme + 3],
+            [
+                "   Theme         system",
+                "   Keybindings   defaults",
+                "   Back to settings",
+            ],
+            "{rows:?}"
+        );
+        // The keybinding row is read only.
+        select(&mut modal, AppearanceRow::Keybindings.index());
+        assert!(matches!(modal.mode, Mode::Appearance));
+        assert_eq!(modal.selected, AppearanceRow::Keybindings.index());
+        // The Theme row opens the submenu, which returns to the Theme row.
+        select(&mut modal, AppearanceRow::Theme.index());
+        assert!(matches!(modal.mode, Mode::Theme(_)));
+        modal.key(key(KeyCode::Esc));
+        assert!(matches!(modal.mode, Mode::Appearance));
+        assert_eq!(modal.selected, AppearanceRow::Theme.index());
+        select(&mut modal, AppearanceRow::Back.index());
+        assert!(matches!(modal.mode, Mode::Main));
+        assert_eq!(modal.selected, modal.main_index(MainRow::Appearance));
+    }
+
+    #[test]
     fn the_transcript_preset_sets_thinking_and_every_switch_and_checkboxes_make_it_custom() {
         use quip_types::{Appearance, Collapse};
         let (_, mut modal) = fixture(false);
@@ -2664,7 +2978,7 @@ mod tests {
             modal.key(key(KeyCode::Char(' ')));
             assert!(switch(modal.draft.appearance.collapse), "row {index}");
         }
-        select(&mut modal, 8);
+        select(&mut modal, AppearanceRow::Back.index());
         assert!(matches!(modal.mode, Mode::Main));
     }
 
@@ -2718,6 +3032,8 @@ mod tests {
                     profile: None,
                     saved: None,
                     appearance: None,
+                    theme: None,
+                    reload: false,
                 })
                 .is_ok()
         );
@@ -3230,7 +3546,7 @@ mod tests {
         .unwrap();
 
         assert!(!outcome.close);
-        assert_eq!(outcome.appearance, Some(modal.draft.appearance));
+        assert_eq!(outcome.appearance, Some(modal.draft.appearance.clone()));
         assert_eq!(modal.error.as_deref(), Some(outcome.message.as_str()));
         assert_eq!(modal.original.agents, modal.draft.agents);
         assert_eq!(modal.original.appearance, modal.draft.appearance);
@@ -3263,6 +3579,9 @@ mod tests {
             assert!(!modal.pending());
             assert_eq!(outcome.close, !fail);
             assert!(outcome.profile.is_none());
+            // Only "Apply saved settings / reload resources", which saves no
+            // draft, reloads.
+            assert!(!outcome.reload);
             assert!(outcome.message.starts_with(if fail {
                 "Settings changed"
             } else {
@@ -3275,6 +3594,35 @@ mod tests {
             let saved = host.session.saved.lock().unwrap();
             assert_eq!(saved.len(), 1);
             assert!(saved[0].as_ref() == Some(&modal.draft));
+        }
+    }
+
+    #[tokio::test]
+    async fn applying_the_saved_settings_sends_no_draft_and_asks_for_a_reload() {
+        for fail in [false, true] {
+            let (host, mut modal) = fixture(fail);
+            assert_eq!(
+                option(&modal, MainRow::Save),
+                "Apply saved settings / reload resources"
+            );
+            select_row(&mut modal, MainRow::Save);
+            let outcome = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+                loop {
+                    if let Some(outcome) = modal.take_outcome() {
+                        break outcome;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+
+            // A refused apply keeps the panel open and reloads nothing.
+            assert_eq!(outcome.close, !fail);
+            assert_eq!(outcome.reload, !fail);
+            let saved = host.session.saved.lock().unwrap();
+            assert_eq!(saved.len(), 1);
+            assert!(saved[0].is_none());
         }
     }
 

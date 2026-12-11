@@ -56,6 +56,8 @@ impl Store {
             truncated: false,
             artifact: None,
             output_offset: 0,
+            printed_bytes: None,
+            output_raw_end: None,
         };
         let encoded = json(&record)?;
         if encoded.len() > MAX_ENCODED_INTENT_BYTES {

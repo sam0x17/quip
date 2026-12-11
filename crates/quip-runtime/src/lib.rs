@@ -62,6 +62,8 @@ mod preparation;
 pub mod prompt;
 #[cfg(feature = "server")]
 mod resources;
+#[cfg(feature = "client")]
+pub mod rpc;
 #[cfg(feature = "server")]
 mod server;
 /// Claude as this process's environment and working directory resolve it,

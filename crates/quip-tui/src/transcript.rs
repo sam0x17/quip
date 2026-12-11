@@ -1176,6 +1176,20 @@ impl Transcript {
         self.cached_width = None;
     }
 
+    /// An error shown ahead of the chat's history, as a startup error shows
+    /// before the messages rendered after it.
+    pub(crate) fn add_error_before_history(&mut self, message: String) {
+        self.cached_width = None;
+        if self.notices.len() == 32 {
+            self.notices.pop_front();
+        }
+        self.notices.push_back(Notice {
+            after: None,
+            place: Place::After,
+            content: NoticeContent::Error(safe_text(&message)),
+        });
+    }
+
     /// Panel lines are untrusted display text; each is sanitized and kept on one row.
     pub(crate) fn add_panel(&mut self, label: &str, title: &str, lines: &[String]) {
         self.push_notice(NoticeContent::Panel(Panel {
@@ -2582,6 +2596,32 @@ pub(crate) fn text_rows(text: &str, width: u16, style: Style) -> Vec<Line<'stati
     let width = width.max(1);
     let mut rows = Rows::default();
     rows.padded(&safe_text(text), width, style, Style::default(), true);
+    rows.finish(width)
+}
+
+/// Rows for a `Text` component with no padding: each span made terminal-safe and kept in its style,
+/// each line break starting a new row in the same style, and long rows wrapped at word
+/// boundaries.
+pub(crate) fn text_lines(spans: &[Span<'_>], width: u16) -> Vec<Line<'static>> {
+    let width = width.max(1);
+    let mut logical = vec![Vec::new()];
+    for span in spans {
+        for (index, part) in safe_text(&span.content).split('\n').enumerate() {
+            if index > 0 {
+                logical.push(Vec::new());
+            }
+            if !part.is_empty() {
+                logical
+                    .last_mut()
+                    .expect("one line at least")
+                    .push(Span::styled(part.to_owned(), span.style));
+            }
+        }
+    }
+    let mut rows = Rows::default();
+    for spans in &logical {
+        rows.wrap_spans(spans, width, Style::default(), true, false);
+    }
     rows.finish(width)
 }
 

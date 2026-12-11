@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 /// The defaults are the compact transcript: thinking hidden and every kind of
 /// successful tool call folded into one-line rows. [`Appearance::full`] is the
 /// full transcript.
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Appearance {
     pub hide_thinking: bool,
@@ -15,6 +15,14 @@ pub struct Appearance {
     /// than the switches.
     #[serde(skip_serializing_if = "Collapse::is_default")]
     pub collapse: Collapse,
+    /// A theme name, or `light/dark` to follow the terminal's appearance. Only
+    /// the terminal client interprets it, and absent means the generated
+    /// `system` theme. Any bounded string is accepted, so a theme that is
+    /// missing or unknown never makes the settings unreadable; the client
+    /// falls back to `system` instead. That includes control characters such
+    /// as ESC, so a client draws the value only after removing them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub theme: Option<String>,
 }
 
 impl Default for Appearance {
@@ -23,6 +31,7 @@ impl Default for Appearance {
             hide_thinking: true,
             expand_tool_output: false,
             collapse: Collapse::default(),
+            theme: None,
         }
     }
 }
@@ -37,12 +46,28 @@ pub enum TranscriptPreset {
 }
 
 impl Appearance {
+    /// The longest theme setting accepted, in bytes.
+    pub const MAX_THEME_BYTES: usize = 4096;
+
+    /// Checks bounds only: the client decides what a theme name means.
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self
+            .theme
+            .as_ref()
+            .is_some_and(|theme| theme.len() > Self::MAX_THEME_BYTES || theme.contains('\0'))
+        {
+            return Err("appearance theme must be at most 4096 bytes without NUL");
+        }
+        Ok(())
+    }
+
     /// The full transcript: no folded rows, and thinking shown.
     pub fn full() -> Self {
         Self {
             hide_thinking: false,
             expand_tool_output: false,
             collapse: Collapse::none(),
+            theme: None,
         }
     }
 
@@ -120,6 +145,35 @@ impl Collapse {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_theme_is_checked_for_its_bounds_only() {
+        let theme = |text: &str| Appearance {
+            theme: Some(text.into()),
+            ..Appearance::default()
+        };
+        for accepted in [
+            "",
+            "dark",
+            "light/dark",
+            "a/b/c",
+            " padded ",
+            "no such theme",
+            // Escape sequences load too; the client strips them when it draws.
+            "\u{1b}[31mred",
+            "\u{1b}]52;c;aGk=\u{7}",
+            &"é".repeat(Appearance::MAX_THEME_BYTES / 2),
+        ] {
+            assert_eq!(theme(accepted).validate(), Ok(()), "{accepted:?}");
+        }
+        assert_eq!(Appearance::default().validate(), Ok(()));
+        for refused in ["x".repeat(Appearance::MAX_THEME_BYTES + 1), "dark\0".into()] {
+            assert_eq!(
+                theme(&refused).validate(),
+                Err("appearance theme must be at most 4096 bytes without NUL")
+            );
+        }
+    }
 
     #[test]
     fn defaults_are_compact_and_the_full_preset_is_full() {
