@@ -258,9 +258,7 @@ pub(super) fn take(
     let bytes = inputs.iter().map(|input| input.text.len()).sum::<usize>()
         + inputs.len().saturating_sub(1) * 2;
     if bytes > max_bytes {
-        return Err(StoreError::Invalid(
-            "the queued messages exceed the remaining editor space".into(),
-        ));
+        return Err(StoreError::Invalid(QUEUED_INPUTS_TOO_LARGE.into()));
     }
     if !inputs.is_empty() {
         c.execute(
@@ -424,7 +422,11 @@ mod tests {
                 max_bytes,
             })
         };
-        assert!(store.execute(&take(1), 10).is_err());
+        assert!(matches!(
+            store.execute(&take(1), 10),
+            Err(StoreError::Invalid(message)) if message == QUEUED_INPUTS_TOO_LARGE
+        ));
+        assert_eq!(store.queued_inputs(session_id, branch_id).unwrap().len(), 1);
         let retrieval = take(100);
         let receipt = store.execute(&retrieval, 11).unwrap();
         assert!(

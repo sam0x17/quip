@@ -9,6 +9,11 @@ use serde_json::Value;
 pub const EXECUTOR_FINISHING: &str =
     "previous executor is still finishing; retry the same command ID";
 
+/// Why the daemon refuses `TakeQueuedInputs` with `InvalidRequest` when the
+/// branch's queued messages, joined by blank lines, are longer than
+/// `max_bytes`. Nothing was taken: the queue stays as it was.
+pub const QUEUED_INPUTS_TOO_LARGE: &str = "the queued messages exceed the remaining editor space";
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CommandRequest {
     pub id: CommandId,
@@ -183,6 +188,8 @@ pub enum Command {
         lease: RunLease,
         input: QueuedInput,
     },
+    /// Take every input queued on the branch, all or none: refused with
+    /// [`QUEUED_INPUTS_TOO_LARGE`] when they would not fit `max_bytes`.
     TakeQueuedInputs {
         session_id: SessionId,
         branch_id: BranchId,
