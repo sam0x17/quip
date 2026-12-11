@@ -129,7 +129,7 @@ fn help_version_and_usage_errors() {
     let sandbox = Sandbox::new();
     let help = sandbox.quip_perf(&["--help"]);
     assert!(help.status.success(), "{}", text(&help));
-    for command in ["smoke", "run", "report", "baseline", "fixtures"] {
+    for command in ["smoke", "run", "live", "report", "baseline", "fixtures"] {
         assert!(stdout(&help).contains(command), "{}", text(&help));
         let help = sandbox.quip_perf(&["help", command]);
         assert!(help.status.success(), "{}", text(&help));
@@ -182,6 +182,75 @@ fn help_version_and_usage_errors() {
             "--profile-id",
             "Bad ID",
         ],
+        &["live"],
+        &["live", "--quip-bin", "/bin/sh"],
+        &["live", "--quip-bin", "/no/such/quip", "--fake-engine"],
+        &[
+            "live",
+            "--quip-bin",
+            "/bin/sh",
+            "--upstream",
+            "http://192.0.2.7:8000/v1/chat/completions",
+        ],
+        &[
+            "live",
+            "--quip-bin",
+            "/bin/sh",
+            "--upstream",
+            "https://127.0.0.1:8000/v1/chat/completions",
+        ],
+        &[
+            "live",
+            "--quip-bin",
+            "/bin/sh",
+            "--upstream",
+            "http://127.0.0.1:8000/v1/chat/completions",
+            "--upstream-tokenizer",
+            "http://example.com/v1/tokenize",
+        ],
+        &[
+            "live",
+            "--quip-bin",
+            "/bin/sh",
+            "--fake-engine",
+            "--upstream",
+            "http://127.0.0.1:8000/v1/chat/completions",
+        ],
+        &[
+            "live",
+            "--quip-bin",
+            "/bin/sh",
+            "--fake-engine",
+            "--auth-env",
+            "QUIP_PERF_NO_SUCH_VARIABLE",
+        ],
+        &[
+            "live",
+            "--quip-bin",
+            "/bin/sh",
+            "--fake-engine",
+            "--auth-env",
+            "HOME",
+            "--auth-file",
+            "key",
+        ],
+        &[
+            "live",
+            "--quip-bin",
+            "/bin/sh",
+            "--fake-engine",
+            "--turns",
+            "0",
+        ],
+        &[
+            "live",
+            "--quip-bin",
+            "/bin/sh",
+            "--fake-engine",
+            "--context-tokens",
+            "x",
+        ],
+        &["live", "--quip-bin", "/bin/sh", "--fake-engine", "extra"],
         &["report", "--bogus"],
         &["report"],
         &["report", "--publish", "only-one"],
@@ -802,4 +871,110 @@ fn a_quip_binary_that_changes_during_a_run_is_refused() {
     assert!(ran("check.attach.resume_direct"));
     assert!(!ran("check.attach.continue") && !ran("check.attach.picker_open"));
     assert!(ran("pty.exec_calibration"));
+}
+
+/// `quip-perf live --fake-engine` runs the whole live path, the probe
+/// daemon, the `active@N` sized from its ceiling, the proxy, the traced
+/// daemon and its turns, with the fake backend standing in for the engine.
+/// It needs the workspace's `quip` beside `quip-perf`, which
+/// `cargo test --workspace` builds; without it the test says so and passes.
+#[test]
+fn a_live_run_against_the_fake_engine_divides_each_turn() {
+    let quip = Path::new(env!("CARGO_BIN_EXE_quip-perf")).with_file_name("quip");
+    if !quip.is_file() {
+        eprintln!(
+            "skipped: {} is not built; run the workspace's tests",
+            quip.display()
+        );
+        return;
+    }
+    let sandbox = Sandbox::new();
+    let out = sandbox.base.join("out");
+    let cache = sandbox.base.join("fixture cache");
+    let output = sandbox.quip_perf(&[
+        "live",
+        "--quip-bin",
+        quip.to_str().unwrap(),
+        "--fake-engine",
+        "--context-tokens",
+        "65536",
+        "--turns",
+        "2",
+        "--allow-shared-host",
+        "--out",
+        out.to_str().unwrap(),
+        "--fixture-cache",
+        cache.to_str().unwrap(),
+        "--check",
+    ]);
+    assert!(output.status.success(), "{}", text(&output));
+    let runs: Vec<PathBuf> = fs::read_dir(&out)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    let [run] = runs.as_slice() else {
+        panic!("{runs:?}");
+    };
+    let report = Report::load(&run.join("report.json")).unwrap();
+    assert_eq!(report.mode, quip_bench::report::Mode::Live);
+    let live = report.live.as_ref().expect("a live section");
+    assert_eq!(live.context_limit, Some(65_536));
+    assert_eq!(live.engines.len(), 1, "{:?}", live.engines);
+    assert_eq!(live.engines[0].name, "quip-perf fake backend");
+    assert_eq!(live.cold_samples, 0);
+    // 90% of 65,536 is above the trigger's limit (49,152 less 2%), so the
+    // limit, less the fixed costs and 1%, sizes the fixture.
+    let [fixture] = report.environment.fixtures.as_slice() else {
+        panic!("{:?}", report.environment.fixtures);
+    };
+    let tokens: u64 = fixture
+        .profile
+        .strip_prefix("active@")
+        .and_then(|tokens| tokens.parse().ok())
+        .unwrap_or_else(|| panic!("{}", fixture.profile));
+    assert!((32_000..48_169).contains(&tokens), "{tokens}");
+    let result = |id: &str| {
+        report
+            .results
+            .iter()
+            .find(|result| result.id == id)
+            .unwrap_or_else(|| panic!("{id} in {:?}", report.results))
+    };
+    for id in ["check.live", "check.trace", "check.trace.timing"] {
+        assert_eq!(result(id).max, Some(0.0), "{id}: {}", report.notes);
+    }
+    assert_eq!(result("live.turn").n, 2);
+    assert_eq!(result("live.warmup_turn").n, 1);
+    // The fake backend waits 200 ms before its first token.
+    let ttfd = result("live.time_to_first_delta");
+    assert_eq!(ttfd.n, 2);
+    assert!(ttfd.p50.unwrap() >= 200.0, "{ttfd:?}");
+    assert!(result("live.request").n >= 2);
+    assert!(result("live.harness").p50.unwrap() > 0.0);
+    assert!(result("timing.generate_agreement").n >= 2);
+    // Live results are reported, never gated.
+    assert!(
+        report
+            .results
+            .iter()
+            .all(|result| result.status == Status::Info),
+        "{:?}",
+        report.results
+    );
+    let [timing] = report.timings.as_slice() else {
+        panic!("{:?}", report.timings);
+    };
+    assert_eq!(timing.scenario, format!("turn.active-{tokens}"));
+    assert!(timing.backend_ms.contains_key("generate"), "{timing:?}");
+    let rows = fs::read_to_string(run.join("samples/live.jsonl")).unwrap();
+    let turns: Vec<serde_json::Value> = rows
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .filter(|row: &serde_json::Value| row.get("turn").is_some())
+        .collect();
+    assert_eq!(turns.len(), 3, "{rows}");
+    assert_eq!(turns[0]["warmup"], json!(true));
+    assert!(turns.iter().all(|turn| turn["state"] == json!("Completed")));
+    let markdown = fs::read_to_string(run.join("report.md")).unwrap();
+    assert!(markdown.contains("## Live"), "{markdown}");
 }

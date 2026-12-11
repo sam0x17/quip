@@ -37,6 +37,7 @@
 
 use crate::{
     fake_backend::{RequestRecord, Route},
+    proxy::{Outcome, ProxyRecord},
     report::{Measurement, Timing, tidy},
     trace_read::TraceFile,
 };
@@ -102,7 +103,7 @@ impl Clock {
     }
 
     /// `instant` on the trace clock.
-    fn at(&self, instant: Instant) -> u64 {
+    pub(super) fn at(&self, instant: Instant) -> u64 {
         if instant >= self.instant {
             self.t_us
                 .saturating_add(perf_trace::micros(instant - self.instant))
@@ -138,6 +139,22 @@ pub fn served(records: &[RequestRecord], clock: Clock) -> Vec<Served> {
                 received_us: clock.at(record.received),
                 last_us: clock.at(record.last_byte?),
             })
+        })
+        .collect();
+    served.sort_by_key(|served| served.received_us);
+    served
+}
+
+/// The exchanges of `records` on the proxy's `route` that the engine
+/// finished, from each request's arrival at the proxy to the end of its
+/// reply.
+pub fn served_by_proxy(records: &[ProxyRecord], route: usize, clock: Clock) -> Vec<Served> {
+    let mut served: Vec<Served> = records
+        .iter()
+        .filter(|record| record.route == Some(route) && record.outcome == Outcome::Complete)
+        .map(|record| Served {
+            received_us: clock.at(record.received),
+            last_us: clock.at(record.ended),
         })
         .collect();
     served.sort_by_key(|served| served.received_us);
@@ -196,6 +213,18 @@ fn milliseconds(sums: BTreeMap<String, u64>) -> BTreeMap<String, Option<f64>> {
 /// The breakdown of the daemon's runs in `spans`, against the requests the
 /// backend `served`.
 pub fn breakdown(scenario: &str, spans: &[&Span], served: &[Served]) -> Breakdown {
+    breakdown_with(scenario, spans, served, &TURN_KINDS)
+}
+
+/// [`breakdown`], counting a problem for each kind of `required` that no
+/// span of the runs has: a live engine decides itself whether a turn calls
+/// a tool.
+pub fn breakdown_with(
+    scenario: &str,
+    spans: &[&Span],
+    served: &[Served],
+    required: &[Kind],
+) -> Breakdown {
     let mut result = Breakdown::default();
     let roots: Vec<&Span> = spans
         .iter()
@@ -333,7 +362,7 @@ pub fn breakdown(scenario: &str, spans: &[&Span], served: &[Served]) -> Breakdow
                                 .push(tidy((generated - backend).abs() / allowance));
                         }
                         None => result.problems.push(format!(
-                            "generate span {} of run {} has no request the fake backend served",
+                            "generate span {} of run {} has no request the backend served",
                             span.seq, span.run
                         )),
                     }
@@ -350,7 +379,7 @@ pub fn breakdown(scenario: &str, spans: &[&Span], served: &[Served]) -> Breakdow
         covered += run_covered;
     }
     if !roots.is_empty() {
-        for kind in TURN_KINDS {
+        for &kind in required {
             if !seen.contains(&kind.name()) {
                 result
                     .problems
@@ -574,7 +603,7 @@ mod tests {
         assert_eq!(
             breakdown.problems,
             [
-                "generate span 16 of run 1 has no request the fake backend served",
+                "generate span 16 of run 1 has no request the backend served",
                 "the turn recorded no count_tokens span",
                 "the turn recorded no tool_execute span",
             ]

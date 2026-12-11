@@ -576,6 +576,23 @@ pub fn parse_meminfo(text: &str) -> Option<u64> {
     })
 }
 
+/// `MemAvailable` in bytes: what the kernel estimates new work can use
+/// without swapping.
+pub fn parse_mem_available(text: &str) -> Option<u64> {
+    text.lines().find_map(|line| {
+        let kib = line
+            .strip_prefix("MemAvailable:")?
+            .split_whitespace()
+            .next()?;
+        Some(kib.parse::<u64>().ok()? * 1024)
+    })
+}
+
+/// `MemAvailable` of this Linux host, in bytes.
+pub fn available_memory() -> Option<u64> {
+    parse_mem_available(&std::fs::read_to_string("/proc/meminfo").ok()?)
+}
+
 /// `some avg10=` of a PSI file.
 pub fn parse_psi_some_avg10(text: &str) -> Option<f64> {
     let line = text.lines().find(|line| line.starts_with("some "))?;
@@ -799,6 +816,11 @@ mod tests {
             parse_meminfo("MemTotal:       131072000 kB\nMemFree: 1 kB\n"),
             Some(131_072_000 * 1024)
         );
+        assert_eq!(
+            parse_mem_available("MemTotal: 8 kB\nMemFree: 1 kB\nMemAvailable:    6291456 kB\n"),
+            Some(6_291_456 * 1024)
+        );
+        assert_eq!(parse_mem_available("MemTotal: 8 kB\n"), None);
         let psi = "some avg10=0.52 avg60=0.10 avg300=0.02 total=1234\n\
                    full avg10=0.00 avg60=0.00 avg300=0.00 total=0\n";
         assert_eq!(parse_psi_some_avg10(psi), Some(0.52));

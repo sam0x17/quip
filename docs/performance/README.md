@@ -7,14 +7,15 @@ compares, checks and publishes reports. Raw runs stay in `.local/perf/`, which
 Git ignores.
 
 Status: nothing has been measured on a qualified host yet. `quip-perf` has
-the `smoke` and `run` commands, which run the terminal scenarios (B1-B3), the
+the `smoke` and `run` commands, which run the terminal scenarios (B1-B3),
+the `live` command, which times turns against a real engine, the
 `report`, `baseline` and `fixtures` commands and the internal `__daemon`,
 `__alloc-probe` and `__pty-exec`. The harness has the fake backend, the
 recording proxy, process metrics, the qualification sampling, the
 microbenchmarks and the allocation gates B4 and B4a, which every test run
 checks, and a traced pass that measures B2f, B4i, the idle-frame gate and
 a turn's timing breakdown. CI's `perf-smoke` job runs
-`quip-perf smoke` on macOS and Linux. The `live` mode comes later.
+`quip-perf smoke` on macOS and Linux.
 The first qualified baselines will fill in the calibration table and the
 hardware requirements below.
 
@@ -462,6 +463,54 @@ limit: an older `quip-perf` refuses a sidecar holding a value it does not know
 (a new status, say), and rewriting a report with `--keep-verdicts` drops the
 fields the rewriting build does not know. Rewrite published reports only with
 a `quip-perf` at least as new as the one that published them.
+
+`quip-perf live --quip-bin <PATH> --upstream <URL>` times turns against an
+engine that already listens on this machine, an OpenAI-compatible
+chat-completions URL on a loopback host (`--upstream-tokenizer` adds its
+tokenizer, `--model` names its model, and `--auth-env` or `--auth-file`
+gives the daemon its credential):
+
+1. It starts the recording proxy in front of the engine and an isolated
+   daemon of the measured `quip` against the proxy, on a copy of `tail`,
+   and reads the chat's effective context ceiling and its reason from
+   `GetChatModels`. The ceiling is the daemon's: `--context-tokens`, or its
+   default, which the isolated state holds no capacity receipt to change.
+2. It builds `active@N` at 90% of the ceiling, kept 2% below that ceiling's
+   compaction trigger with the system prompt and tool schemas counted,
+   less 1% for the generator, and rounded down to a thousand, so the
+   fixture passes the admission check at the ceiling. A ceiling that holds
+   less than the smallest `active@N` (32,000 tokens, as Linux's default
+   32,768 does, whose trigger is 24,576) runs the turns in a new chat with
+   no history instead, and the notes say why.
+3. It starts a traced daemon on a copy of that fixture, reads the engine's
+   version from its read-only status endpoints (llama.cpp's `/props`,
+   oMLX's `/api/status`, sent the `--auth-env` credential if there is one),
+   and runs one warm-up turn and `--turns` measured turns (5) of one short
+   prompt that asks for no tools, each until it ends (`--turn-timeout`,
+   30 minutes). The daemon's output limit is `--output-tokens` (4,096).
+4. It stops the daemon and divides each turn as the traced pass does, with
+   the proxy's timestamps in place of the fake backend's.
+
+A measured turn whose time to first delta exceeds 5 times the median of the
+measured turns is a cold load (the engine can unload an idle model): it is
+left out of the results and counted in the live section. The results are
+`live.warmup_turn`, and over the warm turns `live.turn`, `live.harness`
+(the harness spans' share of each turn), `live.time_to_first_delta`,
+`live.request` (each completion request's arrival at the proxy to the end of
+its reply) and, from llama.cpp's `timings`, `live.prompt_tokens_per_s` and
+`live.decode_tokens_per_s`; the timing row `turn.active-<N>` and its
+residual and request agreement; `check.live` (turns that did not complete,
+exchanges that failed or got an error status, a run count that differs from
+the turns') and `check.trace`. The live section records the engine
+versions, the ceiling and its reason, and the cold samples. Nothing is gated
+or compared with a baseline; `--check` exits 1 when a check counted a
+problem. The engine is never started, stopped or reconfigured. On Linux the
+command needs `--allow-shared-host` (the qualification host is shared, so
+run it in a coordinated window), lowers its own priority, and that of the
+daemons it starts, to niceness 10, and keeps `N` within a quarter of the
+available memory at 1 KiB per token. `--fake-engine` puts the harness's
+fake backend behind the proxy in place of an engine, which is how the tests
+run the mode without a model.
 
 `quip-perf baseline --accept <REPORT>` writes `<baselines>/<profile-id>.json`
 from a qualified full run (`--force` accepts an unqualified one, leaves out

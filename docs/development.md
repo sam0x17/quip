@@ -2639,9 +2639,15 @@ writes the dated Markdown page and JSON sidecar and refreshes the index.
 `--force`; commit the new baseline in a reviewed change. `report --check` fails on a publication
 that is renamed, edited, unredacted or missing from the index. `fixtures`
 builds or verifies cached fixture stores. `smoke` and `run` measure (see
-[Terminal scenarios](#terminal-scenarios)); `live`, against a real engine,
-comes later. `quip-perf help __daemon` and `quip-perf help __alloc-probe`
-describe the internal commands below.
+[Terminal scenarios](#terminal-scenarios)). `live` times turns against a
+real engine on this machine through the recording proxy, on an `active@N`
+sized from the isolated daemon's context ceiling, and reports backend time
+apart from harness time without gating anything (see
+[Commands](performance/README.md#commands)). Its tests and
+`quip-perf live --fake-engine` put the fake backend behind the proxy in
+place of an engine; a run against a real engine needs the owner's window.
+`quip-perf help __daemon` and `quip-perf help __alloc-probe` describe the
+internal commands below.
 
 Their parts are in `quip-bench`. `fake_backend::FakeBackend` streams scripted
 chat completions at a set time to first token and token rate, answers

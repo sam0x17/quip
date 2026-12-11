@@ -5,6 +5,8 @@
 //! `/tmp` whose name contains a space, binds the copy ([`daemon::adopt`]),
 //! starts the fake backend and runs `quip daemon run` against it with an
 //! empty environment apart from `PATH`, `SHELL` and a temporary `HOME`.
+//! In live mode the daemon talks to an engine through the recording proxy
+//! instead ([`Upstream::Engine`]), and the bench starts no fake backend.
 //! Terminals run `quip` under a new pseudo-terminal through
 //! `quip-perf __pty-exec`, in the fixture's project directory. In the
 //! traced pass the daemon and terminals also get `QUIP_PERF_TRACE`.
@@ -20,6 +22,7 @@ use quip_test_support::pty::{Replies, Size, Spawn, Terminal};
 use quip_types::{ClientAction, Run, RunId, ServerResult, Session, SessionCursor, SessionId};
 use std::{
     ffi::OsString,
+    fmt,
     fs::{self, DirBuilder, File},
     io::{self, Read, Seek, SeekFrom},
     os::unix::{fs::DirBuilderExt, process::CommandExt},
@@ -55,6 +58,56 @@ impl TuiMode {
     }
 }
 
+/// Where a bench's daemon sends its model requests.
+#[derive(Clone, Debug, Default)]
+pub enum Upstream {
+    /// A fake backend of the bench's own, with the synthetic model's window
+    /// and output limit.
+    #[default]
+    Fake,
+    /// An engine behind the live mode's recording proxy.
+    Engine(Engine),
+}
+
+/// The model flags of a daemon whose engine is behind the recording proxy.
+#[derive(Clone, Debug)]
+pub struct Engine {
+    /// The proxy's chat-completions URL (`--endpoint`).
+    pub endpoint: String,
+    /// The proxy's tokenizer URL (`--tokenizer-endpoint`).
+    pub tokenizer: Option<String>,
+    /// The engine's model name (`--model`).
+    pub model: Option<String>,
+    /// `--context-tokens`; the daemon's default when absent.
+    pub context_tokens: Option<u64>,
+    /// `--output-tokens`; the daemon's default when absent.
+    pub output_tokens: Option<u32>,
+    pub auth: Option<Auth>,
+}
+
+/// How a daemon authenticates to its engine.
+#[derive(Clone)]
+pub enum Auth {
+    /// `--auth-env NAME`, with the harness's own value of `NAME` passed on
+    /// in the daemon's otherwise empty environment.
+    Environment { name: String, value: OsString },
+    /// `--auth-file PATH`, which the daemon reads itself.
+    File(PathBuf),
+}
+
+impl fmt::Debug for Auth {
+    /// Never shows the credential.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Auth::Environment { name, .. } => f
+                .debug_struct("Environment")
+                .field("name", name)
+                .finish_non_exhaustive(),
+            Auth::File(path) => f.debug_tuple("File").field(path).finish(),
+        }
+    }
+}
+
 /// What a bench needs from the run.
 #[derive(Clone, Debug)]
 pub struct BenchOptions {
@@ -66,6 +119,7 @@ pub struct BenchOptions {
     /// The directory the daemon and every terminal write their performance
     /// traces to (`QUIP_PERF_TRACE`), in the traced pass only.
     pub trace: Option<PathBuf>,
+    pub upstream: Upstream,
 }
 
 /// A fixture copy, the fake backend and the daemon serving them.
@@ -76,7 +130,8 @@ pub struct Bench {
     pub marker: String,
     paths: RuntimePaths,
     home: PathBuf,
-    backend: FakeBackend,
+    /// The bench's own fake backend; none when its daemon talks to an engine.
+    backend: Option<FakeBackend>,
     daemon: Option<Child>,
     daemon_log: PathBuf,
     options: BenchOptions,
@@ -93,11 +148,22 @@ impl Bench {
         options: &BenchOptions,
         home: bool,
     ) -> Result<Self, Error> {
-        let mut fixture = if admission::runs_turns(profile) {
+        let fixture = if admission::runs_turns(profile) {
             cache.fixture_at(profile, options.seed, MODEL_CONTEXT_TOKENS)?
         } else {
             cache.fixture(profile, options.seed)?
         };
+        Self::start_on(fixture, profile, options, home)
+    }
+
+    /// [`start`](Self::start) on a fixture the caller built, such as an
+    /// `active@N` admitted at a live chat's ceiling.
+    pub fn start_on(
+        mut fixture: Fixture,
+        profile: Profile,
+        options: &BenchOptions,
+        home: bool,
+    ) -> Result<Self, Error> {
         fixture.reset_cwd()?;
         let root = tempfile::Builder::new()
             .prefix("quip perf ")
@@ -115,7 +181,10 @@ impl Bench {
             .worker_threads(2)
             .enable_all()
             .build()?;
-        let backend = runtime.block_on(FakeBackend::start(BackendConfig::default()));
+        let backend = match options.upstream {
+            Upstream::Fake => Some(runtime.block_on(FakeBackend::start(BackendConfig::default()))),
+            Upstream::Engine(_) => None,
+        };
         // The log stays in the private root; a run keeps its redacted end.
         let daemon_log = root_path.join("daemon.log");
         let log = File::create(&daemon_log)?;
@@ -125,14 +194,8 @@ impl Bench {
             .arg(&paths.state)
             .arg("--config-dir")
             .arg(&paths.config)
-            .args(["daemon", "run", "--endpoint"])
-            .arg(backend.endpoint())
-            .arg("--tokenizer-endpoint")
-            .arg(backend.tokenizer_endpoint())
-            .arg("--context-tokens")
-            .arg(MODEL_CONTEXT_TOKENS.to_string())
-            .arg("--output-tokens")
-            .arg(OUTPUT_TOKENS.to_string())
+            .args(["daemon", "run"])
+            .args(model_arguments(&options.upstream, backend.as_ref()))
             .env_clear()
             .env("PATH", PATH)
             .env("SHELL", "/bin/sh")
@@ -146,6 +209,13 @@ impl Bench {
         }
         if let Some(trace) = &options.trace {
             command.env(quip_runtime::perf_trace::VARIABLE, trace);
+        }
+        if let Upstream::Engine(Engine {
+            auth: Some(Auth::Environment { name, value }),
+            ..
+        }) = &options.upstream
+        {
+            command.env(name, value);
         }
         let child = command.spawn()?;
         let target = fixture.manifest.target.session_id;
@@ -287,16 +357,20 @@ impl Bench {
 
     /// Queues the fake backend's answers to the next completion requests.
     pub fn script(&self, responses: impl IntoIterator<Item = Response>) {
-        self.backend.extend(responses);
+        self.backend().extend(responses);
     }
 
     /// Completion responses still queued.
     pub fn scripted(&self) -> usize {
-        self.backend.remaining()
+        self.backend().remaining()
     }
 
+    /// The bench's fake backend. Only scenarios on a bench started with
+    /// [`Upstream::Fake`] script or read it.
     pub fn backend(&self) -> &FakeBackend {
-        &self.backend
+        self.backend
+            .as_ref()
+            .expect("a bench whose daemon talks to an engine has no fake backend")
     }
 
     /// Starts `quip [--tui-mode regular] ARGS...` on a new terminal of
@@ -384,6 +458,46 @@ impl Drop for Bench {
     fn drop(&mut self) {
         self.stop();
     }
+}
+
+/// `quip daemon run`'s model flags for `upstream`; `backend` is the bench's
+/// own fake backend for [`Upstream::Fake`].
+fn model_arguments(upstream: &Upstream, backend: Option<&FakeBackend>) -> Vec<OsString> {
+    let mut arguments: Vec<OsString> = Vec::new();
+    let mut flag = |name: &str, value: OsString| {
+        arguments.push(name.into());
+        arguments.push(value);
+    };
+    match (upstream, backend) {
+        (Upstream::Engine(engine), _) => {
+            flag("--endpoint", engine.endpoint.clone().into());
+            if let Some(tokenizer) = &engine.tokenizer {
+                flag("--tokenizer-endpoint", tokenizer.into());
+            }
+            if let Some(model) = &engine.model {
+                flag("--model", model.into());
+            }
+            if let Some(tokens) = engine.context_tokens {
+                flag("--context-tokens", tokens.to_string().into());
+            }
+            if let Some(tokens) = engine.output_tokens {
+                flag("--output-tokens", tokens.to_string().into());
+            }
+            match &engine.auth {
+                Some(Auth::Environment { name, .. }) => flag("--auth-env", name.into()),
+                Some(Auth::File(path)) => flag("--auth-file", path.into()),
+                None => {}
+            }
+        }
+        (Upstream::Fake, Some(backend)) => {
+            flag("--endpoint", backend.endpoint().into());
+            flag("--tokenizer-endpoint", backend.tokenizer_endpoint().into());
+            flag("--context-tokens", MODEL_CONTEXT_TOKENS.to_string().into());
+            flag("--output-tokens", OUTPUT_TOKENS.to_string().into());
+        }
+        (Upstream::Fake, None) => {}
+    }
+    arguments
 }
 
 fn unexpected(action: &str, result: &ServerResult) -> Error {

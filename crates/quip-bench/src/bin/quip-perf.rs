@@ -1,9 +1,9 @@
 //! `quip-perf`, Quip's performance harness (performance design 4.2, 4.13).
 //!
-//! `smoke` and `run` measure the terminal scenarios; `report`, `baseline`
-//! and `fixtures` render, accept and prepare. The internal `__daemon`,
-//! `__alloc-probe` and `__pty-exec` are processes the scenarios and tests
-//! start; `live` comes with the live-mode work.
+//! `smoke` and `run` measure the terminal scenarios and `live` a real
+//! engine's turns; `report`, `baseline` and `fixtures` render, accept and
+//! prepare. The internal `__daemon`, `__alloc-probe` and `__pty-exec` are
+//! processes the scenarios and tests start.
 
 use quip_bench::{
     Error,
@@ -18,7 +18,10 @@ use quip_bench::{
         criterion,
         redact::Redactor,
     },
-    scenarios::{self, Plan, RunOptions},
+    scenarios::{
+        self, Auth, Plan, RunOptions,
+        live::{self, LiveEngine, LiveOptions},
+    },
     stats::RegressionStatus,
     synth::{DEFAULT_SEED, Profile},
 };
@@ -47,6 +50,8 @@ Commands:
             only deterministic checks gate)
   run       Run the terminal scenarios of a mode (full: release builds on a
             qualified host, budgets and baselines gate)
+  live      Time turns against a real engine on this machine through a
+            recording proxy, backend apart from harness (reported only)
   report    Render a run's report, ingest criterion output, compare it with
             its baseline and publish it; or check published reports
   baseline  Accept a qualified full run as its hardware profile's baseline
@@ -135,6 +140,58 @@ Options:
       --fixture-cache <DIR>      The fixture cache root
       --seed <N>                 The generator seed [default: 1]
   -h, --help                     Show this help";
+
+const LIVE_USAGE: &str = "\
+Usage: quip-perf live --quip-bin <PATH> --upstream <URL> [OPTIONS]
+       quip-perf live --quip-bin <PATH> --fake-engine [OPTIONS]
+
+Times turns against a real engine (performance design 4.13). Puts a
+recording proxy between <URL>, an OpenAI-compatible chat-completions
+endpoint on a loopback host, and an isolated daemon of <PATH> (cargo build
+--release --locked -p quip-cli). Reads the chat's effective context ceiling
+from that daemon and builds active@N at 0.9 of it, 2% below its compaction
+trigger, or uses a new chat with no history when the ceiling holds no
+active@N. Then runs one warm-up turn and the measured turns of a
+one-sentence prompt with the daemon traced, and divides each turn into
+backend, harness, queue, retry and tool time from the proxy's timestamps
+and the daemon's spans. A measured turn whose time to first delta exceeds 5
+times the median is a cold load: left out and counted. The engine is never
+started, stopped or reconfigured; its version comes from its read-only
+status endpoints. Nothing is gated or compared with a baseline. On Linux it
+needs --allow-shared-host and runs at niceness 10, with the fixture within a
+quarter of the available memory. Writes <OUT>/<report id>/ with
+report.json, report.md, samples/live.jsonl, the daemons' logs and the trace.
+
+Options:
+      --quip-bin <PATH>           The quip binary to measure
+      --upstream <URL>            The engine's chat-completions URL
+      --upstream-tokenizer <URL>  The engine's tokenizer URL, so the daemon
+                                  counts tokens with the engine's tokenizer
+      --model <NAME>              The engine's model name [default: the
+                                  daemon's]
+      --context-tokens <N>        The engine's context window [default: the
+                                  daemon's]
+      --output-tokens <N>         The daemon's output limit [default: 4096]
+      --auth-env <NAME>           Give the daemon the engine credential in
+                                  this variable; the status queries send it
+                                  too
+      --auth-file <PATH>          Have the daemon read the credential here
+      --turns <N>                 Measured turns after the warm-up [default:
+                                  5]
+      --turn-timeout <SECONDS>    How long one turn may take [default: 1800]
+      --allow-shared-host         Run on a shared Linux host, in a window
+                                  coordinated with its other work
+      --fake-engine               Put the harness's fake backend behind the
+                                  proxy in place of an engine, to test the
+                                  mode without a model
+      --check                     Exit 1 when a check counts a problem
+      --out <DIR>                 Where the run directory goes [default:
+                                  .local/perf in the checkout]
+      --profile-id <ID>           The hardware profile [default: suggested
+                                  from the host]
+      --fixture-cache <DIR>       The fixture cache root
+      --seed <N>                  The generator seed [default: 1]
+  -h, --help                      Show this help";
 
 const PTY_EXEC_USAGE: &str = "\
 Usage: quip-perf __pty-exec <PROGRAM> [ARGS...]
@@ -283,6 +340,7 @@ fn run(args: Vec<OsString>) -> Result<ExitCode, Failure> {
     match command.to_str() {
         Some("smoke") => scenarios_command(rest, Some(Mode::Smoke), SMOKE_USAGE),
         Some("run") => scenarios_command(rest, None, RUN_USAGE),
+        Some("live") => live_command(rest),
         Some("__pty-exec") => Ok(quip_test_support::pty_exec::run(
             "quip-perf __pty-exec",
             rest.iter().cloned(),
@@ -296,6 +354,7 @@ fn run(args: Vec<OsString>) -> Result<ExitCode, Failure> {
             let usage = match rest.first().and_then(|topic| topic.to_str()) {
                 Some("smoke") => SMOKE_USAGE,
                 Some("run") => RUN_USAGE,
+                Some("live") => LIVE_USAGE,
                 Some("__pty-exec") => PTY_EXEC_USAGE,
                 Some("report") => REPORT_USAGE,
                 Some("baseline") => BASELINE_USAGE,
@@ -540,7 +599,7 @@ fn scenarios_command(
         (None, Some("full")) => Mode::Full,
         (None, Some("smoke")) => Mode::Smoke,
         (None, Some("live")) => {
-            return Err(fail("live mode is not available in this build"));
+            return Err(fail("live runs are `quip-perf live`"));
         }
         (None, Some(other)) => return Err(fail(&format!("no mode {other:?}"))),
         (None, None) => return Err(fail("--mode is required")),
@@ -599,20 +658,7 @@ fn scenarios_command(
     if !only.is_empty() && mode == Mode::Full {
         unqualified.push(format!("only {} ran (--only)", only.join(", ")));
     }
-    let profile_id = match options.values.get("--profile-id") {
-        Some(id) => {
-            let id = id.to_string_lossy().into_owned();
-            if !report::valid_profile_id(&id) {
-                return Err(fail(&format!("invalid profile ID {id:?}")));
-            }
-            id
-        }
-        None => {
-            fs::create_dir_all(&out)?;
-            let hardware = hostinfo::collect("host", &out);
-            hostinfo::suggested_profile_id(hostinfo::Platform::current(), &hardware)
-        }
-    };
+    let profile_id = profile_id(&options, &out, usage)?;
     let fixture_cache = match options.path("--fixture-cache") {
         Some(root) => root,
         None => FixtureCache::default_root()?,
@@ -654,6 +700,207 @@ fn scenarios_command(
         return Ok(ExitCode::FAILURE);
     }
     Ok(if options.flag("--check") && !failures.is_empty() {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    })
+}
+
+/// A positive number from an option, or the usage error.
+fn number<T: std::str::FromStr + PartialOrd + Default>(
+    options: &Options,
+    name: &str,
+    usage: &'static str,
+) -> Result<Option<T>, Failure> {
+    options
+        .values
+        .get(name)
+        .map(|value| {
+            value
+                .to_str()
+                .and_then(|value| value.parse::<T>().ok())
+                .filter(|value| *value > T::default())
+                .ok_or_else(|| Failure::Usage(format!("{name} takes a positive number"), usage))
+        })
+        .transpose()
+}
+
+/// The hardware profile `--profile-id` names, or the one suggested for this
+/// host.
+fn profile_id(options: &Options, out: &Path, usage: &'static str) -> Result<String, Failure> {
+    match options.values.get("--profile-id") {
+        Some(id) => {
+            let id = id.to_string_lossy().into_owned();
+            if !report::valid_profile_id(&id) {
+                return Err(Failure::Usage(format!("invalid profile ID {id:?}"), usage));
+            }
+            Ok(id)
+        }
+        None => {
+            fs::create_dir_all(out)?;
+            let hardware = hostinfo::collect("host", out);
+            Ok(hostinfo::suggested_profile_id(
+                hostinfo::Platform::current(),
+                &hardware,
+            ))
+        }
+    }
+}
+
+fn live_command(args: &[OsString]) -> Result<ExitCode, Failure> {
+    let options = Options::parse(
+        args,
+        &["--check", "--allow-shared-host", "--fake-engine"],
+        &[
+            "--quip-bin",
+            "--upstream",
+            "--upstream-tokenizer",
+            "--model",
+            "--context-tokens",
+            "--output-tokens",
+            "--auth-env",
+            "--auth-file",
+            "--turns",
+            "--turn-timeout",
+            "--out",
+            "--profile-id",
+            "--fixture-cache",
+            "--seed",
+        ],
+        LIVE_USAGE,
+    )?;
+    if options.help {
+        println!("{LIVE_USAGE}");
+        return Ok(ExitCode::SUCCESS);
+    }
+    let fail = |message: &str| Failure::Usage(message.into(), LIVE_USAGE);
+    if !options.positionals.is_empty() {
+        return Err(fail("unexpected argument"));
+    }
+    let text = |name: &str| -> Result<Option<String>, Failure> {
+        options
+            .values
+            .get(name)
+            .map(|value| {
+                value
+                    .to_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| fail(&format!("{name} must be UTF-8")))
+            })
+            .transpose()
+    };
+    let upstream = text("--upstream")?;
+    let tokenizer = text("--upstream-tokenizer")?;
+    let engine = match (options.flag("--fake-engine"), upstream) {
+        (true, None) if tokenizer.is_none() => LiveEngine::Fake,
+        (true, _) => {
+            return Err(fail(
+                "--fake-engine replaces the engine; it takes no --upstream or \
+                 --upstream-tokenizer",
+            ));
+        }
+        (false, Some(completions)) => {
+            live::loopback_authority(&completions).map_err(|error| fail(&error))?;
+            if let Some(tokenizer) = &tokenizer {
+                live::loopback_authority(tokenizer).map_err(|error| fail(&error))?;
+            }
+            LiveEngine::Upstream {
+                completions,
+                tokenizer,
+            }
+        }
+        (false, None) => return Err(fail("--upstream or --fake-engine is required")),
+    };
+    let auth = match (text("--auth-env")?, options.path("--auth-file")) {
+        (Some(_), Some(_)) => return Err(fail("give --auth-env or --auth-file, not both")),
+        (Some(name), None) => {
+            let value = env::var_os(&name)
+                .ok_or_else(|| fail(&format!("--auth-env names {name}, which is not set")))?;
+            Some(Auth::Environment { name, value })
+        }
+        (None, Some(path)) => {
+            Some(Auth::File(std::path::absolute(&path).map_err(|error| {
+                fail(&format!("{}: {error}", path.display()))
+            })?))
+        }
+        (None, None) => None,
+    };
+    let quip_bin = options
+        .path("--quip-bin")
+        .ok_or_else(|| fail("--quip-bin is required"))?;
+    let quip_bin = fs::canonicalize(&quip_bin)
+        .map_err(|error| fail(&format!("{}: {error}", quip_bin.display())))?;
+    let checkout = checkout();
+    let out = match options.path("--out") {
+        Some(out) => out,
+        None => checkout
+            .as_ref()
+            .map(|checkout| checkout.join(".local/perf"))
+            .ok_or_else(|| fail("not in a checkout; pass --out"))?,
+    };
+    let fixture_cache = match options.path("--fixture-cache") {
+        Some(root) => root,
+        None => FixtureCache::default_root()?,
+    };
+    let turn_timeout = number::<u64>(&options, "--turn-timeout", LIVE_USAGE)?
+        .map_or(live::DEFAULT_TURN_TIMEOUT, Duration::from_secs);
+    let seed = match options.values.get("--seed") {
+        Some(seed) => seed
+            .to_str()
+            .and_then(|seed| seed.parse::<u64>().ok())
+            .ok_or_else(|| fail("--seed takes a number"))?,
+        None => DEFAULT_SEED,
+    };
+    let model = text("--model")?;
+    let context_tokens = number(&options, "--context-tokens", LIVE_USAGE)?;
+    let output_tokens =
+        number(&options, "--output-tokens", LIVE_USAGE)?.unwrap_or(live::DEFAULT_OUTPUT_TOKENS);
+    let turns = number(&options, "--turns", LIVE_USAGE)?.unwrap_or(live::DEFAULT_TURNS);
+    let profile_id = profile_id(&options, &out, LIVE_USAGE)?;
+    let command = std::iter::once("quip-perf".to_owned())
+        .chain(env::args().skip(1))
+        .collect();
+    let outcome = live::run(&LiveOptions {
+        quip_bin,
+        quip_perf: env::current_exe()?,
+        out,
+        fixture_cache,
+        profile_id,
+        seed,
+        command,
+        checkout,
+        engine,
+        model,
+        context_tokens,
+        output_tokens,
+        auth,
+        turns,
+        turn_timeout,
+        allow_shared_host: options.flag("--allow-shared-host"),
+    })?;
+    let report = &outcome.report;
+    println!("{}", summary(report));
+    let problems: Vec<&str> = report
+        .results
+        .iter()
+        .filter(|result| result.id.starts_with("check.") && result.max.unwrap_or(1.0) > 0.0)
+        .map(|result| result.id.as_str())
+        .collect();
+    for id in &problems {
+        println!("  {id}: counted problems");
+    }
+    if !report.notes.is_empty() {
+        println!("notes:\n{}", report.notes);
+    }
+    println!(
+        "wrote {}",
+        scenarios::report_path(&outcome.directory).display()
+    );
+    if let Some(reason) = &outcome.refused {
+        eprintln!("quip-perf: refused the quip binary: {reason}");
+        return Ok(ExitCode::FAILURE);
+    }
+    Ok(if options.flag("--check") && !problems.is_empty() {
         ExitCode::FAILURE
     } else {
         ExitCode::SUCCESS

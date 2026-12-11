@@ -10,7 +10,9 @@
 //! pseudo-terminal and waits for screen predicates ([`crate::screen`]).
 //! Latencies run from just before the harness acts (a spawn or a write) to
 //! the arrival of the output after which the predicate held. The mail case
-//! talks to the daemon's socket instead (`mail.rs`).
+//! talks to the daemon's socket instead (`mail.rs`). `quip-perf live`
+//! ([`live`]) runs its turns over the socket on a bench whose daemon talks to
+//! a real engine through the recording proxy.
 //!
 //! Besides its measurements each case reports a `check.<case>` count: the
 //! predicates that timed out, terminals that were not restored, clients that
@@ -21,11 +23,12 @@ mod attach;
 mod bench;
 mod idle;
 mod keys;
+pub mod live;
 mod mail;
 mod timing;
 mod traced;
 
-pub use bench::{Bench, BenchOptions, TuiMode, file_label, log_tail};
+pub use bench::{Auth, Bench, BenchOptions, Engine, TuiMode, Upstream, file_label, log_tail};
 pub use mail::WAKE_CLAIM_BOUND_MS;
 pub use traced::Traced;
 
@@ -540,6 +543,7 @@ pub fn run(options: &RunOptions) -> Result<Outcome, Error> {
         replies: options.replies,
         seed: options.seed,
         trace: None,
+        upstream: Upstream::Fake,
     };
     let mut notes = Vec::new();
     report.results.push(calibrate(
