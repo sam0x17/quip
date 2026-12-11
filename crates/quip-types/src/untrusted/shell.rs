@@ -3,7 +3,8 @@
 //! It is not a shell. It splits a command line into simple commands
 //! (pipelines and lists), each with its words and redirections, removes
 //! quoting, and also returns the commands nested in `$(...)`, backticks and
-//! `sh -c '...'` arguments. Variables are not expanded except that `~`,
+//! `sh -c '...'` arguments. A word keeps a substitution's text, a backtick
+//! one spelled as `$(...)`. Variables are not expanded except that `~`,
 //! `$HOME` and `${HOME}` at the start of a word become `~`.
 
 /// Commands longer than this are classified by their first part only.
@@ -31,6 +32,12 @@ impl SimpleCommand {
             .map(|index| basename(&self.words[index]))
     }
 
+    /// The program's word as written, with its directory: `$(which quip)`
+    /// or `"$QUIP"` stay whole.
+    pub fn program_word(&self) -> Option<&str> {
+        self.program_index().map(|index| self.words[index].as_str())
+    }
+
     /// The arguments after the program.
     pub fn args(&self) -> &[String] {
         match self.program_index() {
@@ -39,20 +46,36 @@ impl SimpleCommand {
         }
     }
 
+    /// Whether the program runs under `xargs`, which appends words read
+    /// from standard input to [`args`](Self::args).
+    pub fn appends_input(&self) -> bool {
+        let end = self.program_index().unwrap_or(self.words.len());
+        self.words[..end]
+            .iter()
+            .any(|word| basename(word) == "xargs")
+    }
+
     fn program_index(&self) -> Option<usize> {
         let mut index = 0;
         while let Some(word) = self.words.get(index) {
-            match basename(word) {
+            let wrapper = basename(word);
+            match wrapper {
+                // Reserved words that may stand before a command, such as
+                // `if true; then quip …; fi`.
+                "!" | "if" | "then" | "else" | "elif" | "while" | "until" | "do" => index += 1,
                 "sudo" | "env" | "nohup" | "time" | "command" | "exec" | "nice" | "xargs"
                 | "timeout" => {
                     index += 1;
-                    // Skip the wrapper's own options and a timeout's duration.
-                    while self
-                        .words
-                        .get(index)
-                        .is_some_and(|word| word.starts_with('-') || is_duration(word))
-                    {
-                        index += 1;
+                    // Skip the wrapper's own options, the value of one that
+                    // takes it in the next word, and a timeout's duration.
+                    while let Some(word) = self.words.get(index) {
+                        if word.starts_with('-') {
+                            index += if takes_value(wrapper, word) { 2 } else { 1 };
+                        } else if is_duration(word) {
+                            index += 1;
+                        } else {
+                            break;
+                        }
                     }
                 }
                 _ => return Some(index),
@@ -60,6 +83,20 @@ impl SimpleCommand {
         }
         None
     }
+}
+
+/// Whether `option` of `wrapper` takes its value in the next word, as
+/// `sudo -u user` and `xargs -I {}` do.
+fn takes_value(wrapper: &str, option: &str) -> bool {
+    let short: &[&str] = match wrapper {
+        "sudo" => &["-u", "-g", "-C", "-D", "-h", "-p", "-r", "-t", "-U", "-T"],
+        "env" => &["-u", "-C"],
+        "nice" => &["-n"],
+        "timeout" => &["-s", "-k"],
+        "xargs" => &["-I", "-L", "-n", "-P", "-s", "-d", "-E", "-a"],
+        _ => &[],
+    };
+    short.contains(&option)
 }
 
 fn is_duration(word: &str) -> bool {
@@ -203,6 +240,7 @@ fn split(command: &str) -> (Vec<SimpleCommand>, Vec<String>) {
                         continue;
                     } else if chars[index] == '`' {
                         let (inner, next) = substitution(&chars, index + 1, '`');
+                        word.push_str(&format!("$({inner})"));
                         nested.push(inner);
                         index = next;
                         continue;
@@ -241,6 +279,7 @@ fn split(command: &str) -> (Vec<SimpleCommand>, Vec<String>) {
             '`' => {
                 in_word = true;
                 let (inner, next) = substitution(&chars, index + 1, '`');
+                word.push_str(&format!("$({inner})"));
                 nested.push(inner);
                 index = next;
                 continue;
@@ -294,8 +333,18 @@ fn split(command: &str) -> (Vec<SimpleCommand>, Vec<String>) {
                 }
                 continue;
             }
-            '(' | ')' | '{' | '}' if !in_word => {
+            // `{` and `}` group commands only as words of their own, so
+            // `xargs -I {}` keeps its `{}`.
+            '(' | ')' if !in_word => {
                 finish_word(&mut word, &mut in_word, &mut current, &mut pending_redirect);
+                end_command(&mut current, &mut commands, false, &mut pipeline_index);
+            }
+            '{' | '}'
+                if !in_word
+                    && chars.get(index + 1).is_none_or(|next| {
+                        next.is_whitespace() || (character == '}' && ";|&)".contains(*next))
+                    }) =>
+            {
                 end_command(&mut current, &mut commands, false, &mut pipeline_index);
             }
             other => {
@@ -404,6 +453,37 @@ mod tests {
             commands("FOO=1 sudo -E env timeout 5 /usr/bin/curl -d @f https://h.example.com");
         assert_eq!(parsed[0].program(), Some("curl"));
         assert_eq!(parsed[0].args()[0], "-d");
+    }
+
+    #[test]
+    fn reserved_words_wrapper_values_and_substitutions_leave_the_program() {
+        for (command, program) in [
+            ("if quip trust allow; then x; fi", "quip"),
+            ("if true; then quip trust allow; fi", "quip"),
+            ("while true; do quip -a; done", "quip"),
+            ("! quip -a", "quip"),
+            ("sudo -u me quip -a", "quip"),
+            ("xargs -I {} quip trust {} --yes", "quip"),
+            ("xargs -n 1 quip", "quip"),
+        ] {
+            let parsed = commands(command);
+            assert!(
+                parsed
+                    .iter()
+                    .any(|simple| simple.program() == Some(program)),
+                "{command}: {parsed:?}"
+            );
+        }
+        let parsed = commands("echo allow | xargs -I {} quip trust {} --yes");
+        assert!(parsed[1].appends_input());
+        assert_eq!(parsed[1].args(), ["trust", "{}", "--yes"]);
+        assert!(!parsed[0].appends_input());
+        // A backtick substitution keeps its text, as `$(...)` does.
+        let parsed = commands("`which quip` trust allow; \"$(command -v quip)\" -a");
+        assert_eq!(parsed[0].program_word(), Some("$(which quip)"));
+        assert_eq!(parsed[1].program_word(), Some("$(command -v quip)"));
+        // Braces still group commands as words of their own.
+        assert_eq!(words("{ echo a; } && b"), [vec!["echo", "a"], vec!["b"]]);
     }
 
     #[test]
