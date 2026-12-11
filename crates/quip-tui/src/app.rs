@@ -1547,6 +1547,7 @@ impl App {
             Update::Environment(report) => self.show_environment(*report),
             Update::EnvironmentRefreshed(message) => self.environment_refreshed(message),
         }
+        self.transcript.set_streaming_reply(self.streaming_reply());
     }
 
     /// Ask the worker to read the dimensions of tool-result images that entered the
@@ -1558,7 +1559,6 @@ impl App {
                 permit.send(Action::ImageDimensions(sources));
             }
         }
-        self.transcript.set_streaming_reply(self.streaming_reply());
     }
 
     /// Copy the last assistant reply. With `flash`, a successful copy flashes
