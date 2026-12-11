@@ -1,5 +1,7 @@
 //! Recognize the user text that Pi 1.8.0's `/skill:name` command sends, so
-//! clients and exports can show it as a skill block.
+//! clients and exports can show it as a skill block. The command's split and
+//! the error for a skill that could not be read are here too, so the daemon
+//! that expands the command and the clients that send it agree on both.
 //!
 //! [`parse_skill_block`] ports Pi's `parseSkillBlock`
 //! (`dist/core/agent-session.js`) and its regular expression
@@ -29,6 +31,34 @@ pub struct SkillHeader<'a> {
 }
 
 const CLOSE: &str = "\n</skill>";
+
+/// Split `/skill:name args` as Pi's `_expandSkillCommand` does: `None` unless
+/// `input` starts with `/skill:`. The name runs to the first space, U+0020
+/// only, so a tab or a newline stays part of it, and the arguments are the
+/// rest, untrimmed.
+pub fn split_skill_command(input: &str) -> Option<(&str, &str)> {
+    let command = input.strip_prefix("/skill:")?;
+    Some(command.split_once(' ').unwrap_or((command, "")))
+}
+
+const LOAD_ERROR_NAME: &str = "Skill \"";
+const LOAD_ERROR_REASON: &str = "\" could not be loaded: ";
+
+/// The error a daemon answers `/skill:name` with when the skill exists but
+/// its file could not be read. Pi reports such an error and then sends the
+/// command as typed, so a client that recognizes it with
+/// [`is_skill_load_error`] does the same.
+pub fn skill_load_error(name: &str, reason: &str) -> String {
+    format!("{LOAD_ERROR_NAME}{name}{LOAD_ERROR_REASON}{reason}")
+}
+
+/// Whether `message` is the [`skill_load_error`] for the skill `name`.
+pub fn is_skill_load_error(name: &str, message: &str) -> bool {
+    message
+        .strip_prefix(LOAD_ERROR_NAME)
+        .and_then(|rest| rest.strip_prefix(name))
+        .is_some_and(|rest| rest.starts_with(LOAD_ERROR_REASON))
+}
 
 /// Match the whole of `text` as Pi's skill-block pattern does.
 ///
@@ -227,6 +257,51 @@ mod tests {
         ] {
             assert_eq!(parse_skill_block(text), None, "{text:?}");
         }
+    }
+
+    // Each expectation is the `skillName` and `args` that Pi 1.8.0's
+    // `_expandSkillCommand` computes for the same text, before it trims the
+    // arguments.
+    #[test]
+    fn skill_commands_split_at_the_first_ascii_space() {
+        assert_eq!(
+            split_skill_command("/skill:fixture do  it "),
+            Some(("fixture", "do  it "))
+        );
+        assert_eq!(split_skill_command("/skill:fixture"), Some(("fixture", "")));
+        assert_eq!(split_skill_command("/skill:"), Some(("", "")));
+        assert_eq!(split_skill_command("/skill: args"), Some(("", "args")));
+        assert_eq!(
+            split_skill_command("/skill:a\tb\nc d"),
+            Some(("a\tb\nc", "d"))
+        );
+        assert_eq!(
+            split_skill_command("/skill:a\u{3000}b c"),
+            Some(("a\u{3000}b", "c"))
+        );
+        for text in ["/skills:a", " /skill:a", "skill:a", "/Skill:a", "/review x"] {
+            assert_eq!(split_skill_command(text), None, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn load_errors_are_recognized_for_their_skill_only() {
+        let message = skill_load_error("edit", "skill body is not UTF-8");
+        assert_eq!(
+            message,
+            "Skill \"edit\" could not be loaded: skill body is not UTF-8"
+        );
+        assert!(is_skill_load_error("edit", &message));
+        assert!(!is_skill_load_error("edi", &message));
+        assert!(!is_skill_load_error("edit2", &message));
+        assert!(!is_skill_load_error("edit", "skill body is not UTF-8"));
+        assert!(!is_skill_load_error(
+            "edit",
+            "Skill \"edit\" could not be found"
+        ));
+        let quoted = skill_load_error("a\" b", "reason");
+        assert!(is_skill_load_error("a\" b", &quoted));
+        assert!(!is_skill_load_error("a", &quoted));
     }
 
     #[test]

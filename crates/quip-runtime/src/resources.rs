@@ -14,7 +14,10 @@ use budget::Omitted;
 use quip_tools::{
     native::Cancellation,
     resources::ProjectResources,
-    skills::{self, DiscoveryLimits, SkillDiagnostic, SkillPaths, SkillSettings, SkillSource},
+    skills::{
+        self, DiscoveryLimits, Invocation, SkillCatalog, SkillDiagnostic, SkillError, SkillPaths,
+        SkillSettings, SkillSource,
+    },
 };
 use quip_types::*;
 use std::{
@@ -85,6 +88,44 @@ impl TurnSkills {
             },
         }
     }
+
+    /// The discovery a chat's next turn runs: the daemon's own with
+    /// inference, even while the settings file is invalid, and otherwise
+    /// the settings file's. `None` when neither can be had.
+    fn for_chat(
+        turns: Option<&TurnResources>,
+        settings: &Result<Option<Settings>, String>,
+    ) -> Option<Self> {
+        match (turns, settings) {
+            (Some(turns), _) => Some(turns.skills.clone()),
+            (None, Ok(settings)) => Some(Self::from_settings(settings.as_ref())),
+            (None, Err(_)) => None,
+        }
+    }
+
+    /// The skills a turn of the chat with `environment` would find. `None`
+    /// when skills are off or the chat has no global sources, since turns
+    /// then run no discovery.
+    fn catalog(
+        &self,
+        environment: &[(OsString, OsString)],
+        cancelled: &AtomicBool,
+    ) -> Result<Option<SkillCatalog>, SkillError> {
+        if !self.settings.enabled {
+            return Ok(None);
+        }
+        let paths = match &self.paths {
+            Some(paths) => paths.clone(),
+            None => match SkillPaths::from_environment_snapshot(environment)? {
+                Some(paths) => paths,
+                None => return Ok(None),
+            },
+        };
+        #[cfg(test)]
+        slow_discovery(environment, cancelled);
+        skills::discover_with_cancellation(&paths, &self.settings, &self.limits, cancelled)
+            .map(Some)
+    }
 }
 
 #[derive(Clone)]
@@ -109,7 +150,7 @@ impl SessionResources {
     }
 
     /// The chat's inventory without `input`, or the expansion of `input` as
-    /// a prompt template.
+    /// a `/skill:` command or a prompt template.
     pub async fn query(
         &self,
         journal: &JournalHandle,
@@ -179,10 +220,23 @@ impl SessionResources {
                     .build()
                 };
                 match request {
-                    // Without its `prompt_paths` a template from them would go
-                    // to the model as plain text, so expansion still needs
-                    // valid settings.
                     Request::Expand(input) => {
+                        // Pi expands `/skill:name` before templates, and a
+                        // name no skill has reaches them unchanged, so a
+                        // template named `skill:x` still expands. Skills are
+                        // found as the inventory finds them, so with
+                        // inference they expand while the settings file is
+                        // invalid.
+                        if let Some(command) = skill_block::split_skill_command(&input)
+                            && let Some(turn) = TurnSkills::for_chat(turns.as_deref(), &settings)
+                            && let Some(text) =
+                                expand_skill(&turn, &environment, cancelled, command)?
+                        {
+                            return Ok(ServerResult::ExpandedPrompt(Some(text)));
+                        }
+                        // Without its `prompt_paths` a template from them
+                        // would go to the model as plain text, so template
+                        // expansion still needs valid settings.
                         let settings = settings?;
                         let resources = load(cwd, &paths, &environment, settings.as_ref())?;
                         resources
@@ -234,6 +288,50 @@ fn load(
         .map_err(|e| e.to_string())
 }
 
+/// The text Pi's `/skill:name args` sends in place of the command: the
+/// skill's block, as [`skills::invocation_text`] writes it, for a skill the
+/// chat's next turn would find. `None` when no such skill has the name,
+/// which includes every skill while skills are off or disabled by name, so
+/// the command reaches templates and then the model as typed. A skill that is
+/// found but cannot be read, for example because its file changed since
+/// discovery, is [`skill_block::skill_load_error`], which clients report
+/// before they send the command as typed, as Pi does.
+fn expand_skill(
+    turn: &TurnSkills,
+    environment: &[(OsString, OsString)],
+    cancelled: &AtomicBool,
+    (name, args): (&str, &str),
+) -> Result<Option<String>, String> {
+    let catalog = match turn.catalog(environment, cancelled) {
+        Ok(Some(catalog)) => catalog,
+        Err(SkillError::Cancelled) => return Err("skill discovery was cancelled".into()),
+        // Discovery that fails offers the chat's turns no skills either; the
+        // listing names why under `[Skill warnings]`.
+        Ok(None) | Err(_) => return Ok(None),
+    };
+    if !catalog.skills.iter().any(|skill| skill.name == name) {
+        return Ok(None);
+    }
+    // A skill the model may not load is still the user's to send.
+    let text = catalog
+        .load(name, Invocation::User)
+        .and_then(|loaded| {
+            let location = loaded.skill.origin();
+            skills::invocation_text(
+                &loaded.skill.name,
+                location,
+                location.parent().unwrap_or(location),
+                &skills::body(&loaded.markdown),
+                args,
+            )
+        })
+        .map_err(|error| skill_block::skill_load_error(name, &error.to_string()))?;
+    if text.len() > MAX_STORED_TEXT_BYTES {
+        return Err("expanded skill command exceeds its byte limit".into());
+    }
+    Ok(Some(text))
+}
+
 /// One inventory query, on a resource worker.
 struct Inventory<'a> {
     cwd: &'a Path,
@@ -277,12 +375,7 @@ impl Inventory<'_> {
                 },
             );
         }
-        let turn = match (self.turns, &self.settings) {
-            (Some(turns), _) => Some(turns.skills.clone()),
-            (None, Ok(settings)) => Some(TurnSkills::from_settings(settings.as_ref())),
-            (None, Err(_)) => None,
-        };
-        if let Some(turn) = turn {
+        if let Some(turn) = TurnSkills::for_chat(self.turns, &self.settings) {
             omitted.skill_diagnostics = self.list_skills(&turn, &mut inventory)?;
         }
         // Extensions start only in a root chat's turns, and only while the
@@ -326,30 +419,10 @@ impl Inventory<'_> {
         };
         // Turns run no discovery when skills are off, and have no global
         // sources without a captured HOME.
-        if !turn.settings.enabled {
-            return Ok(0);
-        }
-        let paths = match &turn.paths {
-            Some(paths) => paths.clone(),
-            None => match SkillPaths::from_environment_snapshot(self.environment) {
-                Ok(Some(paths)) => paths,
-                Ok(None) => return Ok(0),
-                Err(problem) => {
-                    inventory.skill_diagnostics.push(error(problem.to_string()));
-                    return Ok(0);
-                }
-            },
-        };
-        #[cfg(test)]
-        slow_discovery(self.environment, self.cancelled);
-        let catalog = match skills::discover_with_cancellation(
-            &paths,
-            &turn.settings,
-            &turn.limits,
-            self.cancelled,
-        ) {
-            Ok(catalog) => catalog,
-            Err(skills::SkillError::Cancelled) => {
+        let catalog = match turn.catalog(self.environment, self.cancelled) {
+            Ok(Some(catalog)) => catalog,
+            Ok(None) => return Ok(0),
+            Err(SkillError::Cancelled) => {
                 return Err("skill discovery was cancelled".into());
             }
             Err(problem) => {

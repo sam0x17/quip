@@ -848,3 +848,239 @@ async fn skill_warnings_past_discoverys_limit_are_counted() {
     drop(client);
     daemon.stop().await;
 }
+
+/// What the daemon answers a `/skill:` command or template with.
+async fn expand(
+    client: &mut Client,
+    session_id: SessionId,
+    input: &str,
+) -> Result<Option<String>, ProtocolError> {
+    let request = ClientAction::ExpandPromptTemplate {
+        session_id,
+        input: input.into(),
+    };
+    match bounded(client.request(request)).await {
+        Ok(ServerResult::ExpandedPrompt(text)) => Ok(text),
+        Err(RuntimeError::Remote(error)) => Err(error),
+        other => panic!("expected a prompt expansion, got {other:?}"),
+    }
+}
+
+/// Pi's block for `/skill:<name> <args>`, naming the file where discovery
+/// found it and that file's directory.
+fn pi_block(name: &str, location: &str, body: &str, args: &str) -> String {
+    let directory = std::path::Path::new(location).parent().unwrap().display();
+    let block = format!(
+        "<skill name=\"{name}\" location=\"{location}\">\nReferences are relative to {directory}.\n\n{body}\n</skill>"
+    );
+    if args.is_empty() {
+        block
+    } else {
+        format!("{block}\n\n{args}")
+    }
+}
+
+#[tokio::test]
+async fn skill_commands_expand_to_pis_block_before_templates() {
+    let f = Fixture::new();
+    let home = f.paths.config.parent().unwrap().join("home");
+    let fixture = home.join(".codex/skills/fixture/SKILL.md");
+    write(
+        &fixture,
+        "\u{feff}---\r\nname: fixture\r\ndescription: Fixture\r\n---\r\n\r\nUse the fixture.\r\nThen stop.\r\n",
+    );
+    let manual = skill(
+        &home,
+        ".claude/skills/manual",
+        "name: manual\ndescription: By hand only\ndisable-model-invocation: true",
+    );
+    // The skill shadows a template of the same command, and a template named
+    // after a missing skill still expands.
+    write(
+        &f.cwd.join(".quip/prompts/skill:fixture.md"),
+        "template body",
+    );
+    write(
+        &f.cwd.join(".quip/prompts/skill:other.md"),
+        "other template $1",
+    );
+    let (daemon, mut client, _listener) = inference_daemon(&f).await;
+    let session = f
+        .session_with_environment(&mut client, vec![("HOME".into(), home.into())])
+        .await;
+    let fixture = fixture.to_string_lossy().into_owned();
+    let body = "Use the fixture.\nThen stop.";
+    assert_eq!(
+        expand(&mut client, session.id, "/skill:fixture do it").await,
+        Ok(Some(pi_block("fixture", &fixture, body, "do it")))
+    );
+    // Arguments are trimmed as JavaScript trims.
+    assert_eq!(
+        expand(&mut client, session.id, "/skill:fixture \u{3000}do\n it\t").await,
+        Ok(Some(pi_block("fixture", &fixture, body, "do\n it")))
+    );
+    assert_eq!(
+        expand(&mut client, session.id, "/skill:fixture").await,
+        Ok(Some(pi_block("fixture", &fixture, body, "")))
+    );
+    // A tab stays part of the name, which no skill has, and the templates
+    // split at any whitespace, as Pi's do.
+    assert_eq!(
+        expand(&mut client, session.id, "/skill:fixture\tdo it").await,
+        Ok(Some("template body".into()))
+    );
+    // A skill the model may not load is still the user's to send.
+    assert_eq!(
+        expand(&mut client, session.id, "/skill:manual").await,
+        Ok(Some(pi_block("manual", &manual, "body", "")))
+    );
+    assert_eq!(
+        expand(&mut client, session.id, "/skill:other first").await,
+        Ok(Some("other template first".into()))
+    );
+    for unknown in ["/skill:missing now", "/skill:", "/skill: fixture"] {
+        assert_eq!(expand(&mut client, session.id, unknown).await, Ok(None));
+    }
+    // The block and its arguments must fit one stored message, as a
+    // template's expansion must.
+    let args = "a".repeat(MAX_STORED_TEXT_BYTES - 64);
+    assert_eq!(
+        expand(&mut client, session.id, &format!("/skill:fixture {args}")).await,
+        Err(ProtocolError {
+            code: ErrorCode::InvalidRequest,
+            message: "expanded skill command exceeds its byte limit".into(),
+        })
+    );
+    drop(client);
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn a_skill_that_cannot_be_read_answers_with_the_reason() {
+    let f = Fixture::new();
+    let home = f.paths.config.parent().unwrap().join("home");
+    // Discovery reads only the frontmatter, so the file is offered, and
+    // loading it fails.
+    let broken = home.join(".codex/skills/broken/SKILL.md");
+    fs::create_dir_all(broken.parent().unwrap()).unwrap();
+    fs::write(
+        &broken,
+        b"---\nname: broken\ndescription: Broken\n---\n\xff\xfe body\n",
+    )
+    .unwrap();
+    let (daemon, mut client, _listener) = inference_daemon(&f).await;
+    let session = f
+        .session_with_environment(&mut client, vec![("HOME".into(), home.into())])
+        .await;
+    assert_eq!(
+        expand(&mut client, session.id, "/skill:broken now").await,
+        Err(ProtocolError {
+            code: ErrorCode::InvalidRequest,
+            message: "Skill \"broken\" could not be loaded: skill body is not UTF-8".into(),
+        })
+    );
+    assert!(skill_block::is_skill_load_error(
+        "broken",
+        &expand(&mut client, session.id, "/skill:broken")
+            .await
+            .unwrap_err()
+            .message
+    ));
+    drop(client);
+    daemon.stop().await;
+}
+
+#[tokio::test]
+async fn skill_commands_find_only_the_skills_the_chats_turns_would() {
+    let f = Fixture::new();
+    let home = f.paths.config.parent().unwrap().join("home");
+    let edit = skill(&home, ".codex/skills/edit", "name: edit\ndescription: Edit");
+    let review = skill(
+        &home,
+        ".claude/skills/review",
+        "name: review\ndescription: Review",
+    );
+    let mut settings = Settings::default();
+    settings.skills.codex = false;
+    settings.skills.disabled_skills = vec!["review".into()];
+    let store = SettingsStore::open(&f.paths.config).unwrap();
+    let snapshot = store.initialize(settings).unwrap();
+    // Without inference, the settings file decides, read at each command.
+    let (daemon, mut client) = f.start_config(None).await;
+    let session = f
+        .session_with_environment(&mut client, vec![("HOME".into(), home.clone().into())])
+        .await;
+    for name in ["edit", "review"] {
+        assert_eq!(
+            expand(&mut client, session.id, &format!("/skill:{name}")).await,
+            Ok(None)
+        );
+    }
+    let mut settings = snapshot.settings.clone();
+    settings.skills.codex = true;
+    settings.skills.disabled_skills.clear();
+    store.update(&snapshot.stamp, settings).unwrap();
+    assert_eq!(
+        expand(&mut client, session.id, "/skill:edit").await,
+        Ok(Some(pi_block("edit", &edit, "body", "")))
+    );
+    assert_eq!(
+        expand(&mut client, session.id, "/skill:review").await,
+        Ok(Some(pi_block("review", &review, "body", "")))
+    );
+    // A chat without a captured HOME has no global skills.
+    let homeless = f.session(&mut client).await;
+    assert_eq!(
+        expand(&mut client, homeless.id, "/skill:edit").await,
+        Ok(None)
+    );
+    drop(client);
+    daemon.stop().await;
+
+    // With inference, the daemon's own skill settings decide, also while the
+    // settings file is invalid, and a name no skill has then reaches the
+    // templates, which need valid settings.
+    let inference = |enabled: bool| async move {
+        let (listener, endpoint) = listener().await;
+        let mut config = ExecutionConfig::qwen(
+            &endpoint,
+            "fixture",
+            std::env::current_exe().unwrap(),
+            65_536,
+            4096,
+        )
+        .unwrap();
+        config.skill_settings.enabled = enabled;
+        config.skill_settings.claude = false;
+        (listener, config)
+    };
+    let (listener, config) = inference(true).await;
+    let (daemon, mut client) = f.start_config(Some(config)).await;
+    break_settings(&f);
+    assert_eq!(
+        expand(&mut client, session.id, "/skill:edit").await,
+        Ok(Some(pi_block("edit", &edit, "body", "")))
+    );
+    assert!(matches!(
+        expand(&mut client, session.id, "/skill:review").await,
+        Err(ProtocolError {
+            code: ErrorCode::InvalidRequest,
+            ..
+        })
+    ));
+    drop(client);
+    daemon.stop().await;
+    drop(listener);
+
+    // With skills off, every `/skill:` command reaches the templates.
+    fs::remove_file(f.paths.config.join("settings.toml")).unwrap();
+    let (listener, config) = inference(false).await;
+    let (daemon, mut client) = f.start_config(Some(config)).await;
+    assert_eq!(
+        expand(&mut client, session.id, "/skill:edit").await,
+        Ok(None)
+    );
+    drop(client);
+    daemon.stop().await;
+    drop(listener);
+}
