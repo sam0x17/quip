@@ -348,6 +348,9 @@ jobs:
           assert (root / "Cargo.lock").is_file(), "workspace lockfile is missing"
           generated = {".cargo_vcs_info.json", "Cargo.lock", "Cargo.toml", "Cargo.toml.orig"}
           include = re.compile(r'include_(?:str|bytes)!\(\s*"([^"]*)"\s*\)')
+          # Quip puts #[path] only on out-of-line modules, which resolve from
+          # the declaring file's directory.
+          module_path = re.compile(r'#\[\s*path\s*=\s*"([^"]*)"\s*\]')
           # Workspace-only test harnesses. Product crates may use them only as
           # path-only development dependencies, which Cargo strips when packaging.
           harnesses = {"quip-test-support", "quip-bench"}
@@ -423,6 +426,10 @@ jobs:
                   for literal in include.findall(source):
                       embedded = posixpath.normpath(path.parent / literal)
                       assert embedded in files, f"{name}: {filename} embeds unpackaged {literal}"
+                  # And it may load modules only from the same package.
+                  for literal in module_path.findall(source):
+                      loaded = posixpath.normpath(path.parent / literal)
+                      assert loaded in files, f"{name}: {filename} loads unpackaged module {literal}"
                   # Cargo strips a harness from the packaged manifest, so a
                   # test that uses one must be left out of the package.
                   if published:

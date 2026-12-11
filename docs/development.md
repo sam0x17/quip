@@ -4858,10 +4858,10 @@ requirements on local path dependencies, and refuses a published crate that
 depends on an unpublished one. It lists each package's files, requires the
 library and binary sources, README, and the MIT license, rejects files outside
 the declared source/test and package-metadata paths, and requires every
-`include_str!` and `include_bytes!` in a packaged file to name a file in the
-same package. It also requires every `quip-*` dependency snippet in the
-Markdown documentation to name the workspace version. `quip-cli` packages the
-repository README as its own.
+`include_str!`, `include_bytes!` and `#[path]` module in a packaged file to
+name a file in the same package. It also requires every `quip-*` dependency
+snippet in the Markdown documentation to name the workspace version.
+`quip-cli` packages the repository README as its own.
 
 `quip-test-support` and `quip-bench` are workspace-only test harnesses.
 A product crate may list a harness only as a development dependency with a path
@@ -4876,15 +4876,16 @@ cargo package --workspace --list --locked --allow-dirty
 ```
 
 Packages leave out the integration tests that need the workspace: those that
-read the shared `fixtures/` directory, build the example extension or use a
-test harness. Each such test file has a `!tests/...` entry in its crate's
-`include` list, and Cargo drops its target from the packaged manifest with an
-"ignoring test" warning. Add one when a new integration test reads outside its
-crate. Cargo also strips the harness from the packaged manifest, so a test that
-uses one must be such an integration test: CI refuses a packaged source file of
-a published crate that names `quip_test_support` or `quip_bench`. Unit tests in
-`src/` therefore do without the harnesses. A unit test that reads a shared fixture returns early when
-the fixture is missing outside a Git checkout, as
+read the shared `fixtures/` directory, build the example extension, load
+another crate's test files through `#[path]` or use a test harness. Each such
+test file has a `!tests/...` entry in its crate's `include` list, and Cargo
+drops its target from the packaged manifest with an "ignoring test" warning.
+Add one when a new integration test reads outside its crate. Cargo also strips
+the harness from the packaged manifest, so a test that uses one must be such an
+integration test: CI refuses a packaged source file of a published crate that
+names `quip_test_support` or `quip_bench`. Unit tests in `src/` therefore do
+without the harnesses. A unit test that reads a shared fixture returns early
+when the fixture is missing outside a Git checkout, as
 `packaged_pins_match_the_repository_evidence` in `quip-models` does.
 
 To build, test and install from the archives, run the package rehearsal with
