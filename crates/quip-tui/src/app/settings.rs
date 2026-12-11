@@ -243,9 +243,11 @@ impl Modal {
         self.theme_chosen.then(|| self.theme_setting().to_owned())
     }
 
-    /// The theme setting a save wrote, and whether a theme was chosen in this panel.
-    pub(super) fn saved_theme(&self) -> (Option<String>, bool) {
-        (self.draft.appearance.theme.clone(), self.theme_chosen)
+    /// The theme setting chosen in this panel's Theme submenu, with `None` inside for
+    /// `system`, or `None` when no theme was chosen and a save leaves the theme alone.
+    pub(super) fn chosen_theme(&self) -> Option<Option<String>> {
+        self.theme_chosen
+            .then(|| self.draft.appearance.theme.clone())
     }
 
     /// The draft's theme setting, `system` without one, as Pi's `getThemeSelection() ||

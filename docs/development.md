@@ -329,9 +329,10 @@ as written, so a list copied from Pi never makes the settings unreadable. A
 relative entry starts at the config directory, not at the chat's working
 directory as `prompt_paths` does, and a leading `~` names the home directory.
 It takes at most 128 nonempty UTF-8 paths of at most 4096 bytes each, without
-NUL. The terminal reads both keys when it starts. A theme saved from the
-settings panel also applies at once in the terminal that saved it; a hand edit,
-or a change to `theme_paths`, takes effect in the next terminal. Neither is
+NUL. The terminal reads both keys when it starts. A theme chosen in the
+settings panel and saved also applies at once in the terminal that saved it; a
+hand edit, or a change to `theme_paths`, takes effect in the next terminal, even
+when the panel saves other settings in the meantime. Neither is
 written at its default, but a `theme_paths = []` written by hand stays in the
 file, and saving it reports no change. A build from before these keys refuses a
 file that contains either key, even `theme_paths = []`, so remove them before

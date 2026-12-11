@@ -3,7 +3,7 @@ use crate::{
     app::{
         App,
         settings::{Modal, tests::fixture},
-        tests::attached,
+        tests::{attached, drawn_screen},
     },
     network::Action,
     palette::{ActiveStyles, Reports, with_styles},
@@ -556,6 +556,39 @@ async fn saving_other_settings_keeps_the_run_theme() {
     assert_eq!(app.theme.run_override(), Some("light"));
     assert_eq!(accent(), accent_of("light"));
     assert!(!app.thinking);
+}
+
+#[tokio::test]
+async fn a_save_that_chose_no_theme_leaves_the_terminal_s_theme_alone() {
+    let notices = |app: &mut App| {
+        drawn_screen(app, 100, 40)
+            .matches("Error: Failed to load theme \"absent\"")
+            .count()
+    };
+    // A saved theme that cannot load reports once, at startup, and saving another setting
+    // does not apply the theme again, as Pi re-applies it only when one is chosen.
+    let (_root, mut app) = chat(Some("absent"), None, false);
+    let modal = app.settings.take();
+    assert_eq!(notices(&mut app), 1);
+    app.settings = modal;
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Char(' '));
+    save_and_wait(&mut app).await;
+    assert!(app.settings.is_none());
+    assert!(!app.thinking);
+    assert_eq!(notices(&mut app), 1);
+    // A theme edited by hand after the terminal started takes effect in the next terminal,
+    // even when another setting is saved from the panel.
+    let (_root, mut app) = chat(Some("dark"), None, false);
+    let modal = app.settings.as_mut().unwrap();
+    modal.draft.appearance.theme = Some("light".into());
+    modal.original = modal.draft.clone();
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Char(' '));
+    save_and_wait(&mut app).await;
+    assert!(app.settings.is_none());
+    assert_eq!(app.theme.active(), "dark");
+    assert_eq!(accent(), accent_of("dark"));
 }
 
 #[test]

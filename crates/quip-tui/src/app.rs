@@ -673,18 +673,21 @@ impl App {
         }
         if outcome.close {
             let appearance = modal.changed_appearance();
-            let (theme, chosen) = modal.saved_theme();
+            let chosen = modal.chosen_theme();
             self.settings = None;
             if let Some(appearance) = appearance {
                 self.apply_appearance(appearance);
             }
             self.notice(safe_text(&outcome.message));
-            // The saved theme applies at once, ending the panel's preview, and a theme chosen
-            // there ends `--use-theme`.
-            if let Some(notice) = self.theme.save(theme, chosen) {
-                self.transcript.add_error(format!("Error: {notice}"));
+            // A theme chosen in the panel applies at once and ends `--use-theme`, as Pi's
+            // `onThemeChange` does. A save that chose none leaves the theme alone, as Pi
+            // re-applies it only from there; `sync_theme_preview` ends the panel's preview.
+            if let Some(theme) = chosen {
+                if let Some(notice) = self.theme.save(theme) {
+                    self.transcript.add_error(format!("Error: {notice}"));
+                }
+                self.update_theme();
             }
-            self.update_theme();
         }
         true
     }
@@ -3723,7 +3726,7 @@ mod tests {
         );
     }
 
-    fn drawn_screen(app: &mut App, width: u16, height: u16) -> String {
+    pub(super) fn drawn_screen(app: &mut App, width: u16, height: u16) -> String {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal.draw(|frame| app.draw(frame)).unwrap();
         let buffer = terminal.backend().buffer();

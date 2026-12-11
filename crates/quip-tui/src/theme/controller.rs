@@ -114,14 +114,12 @@ impl ThemeController {
         self.refresh(false);
     }
 
-    /// A theme saved from the settings panel, which ends any preview. `chosen` says the user
-    /// picked a theme in the Theme submenu before saving, even the saved one: Pi's
-    /// `onThemeChange` then calls `setThemeSetting`, which ends `--use-theme`. A save that
-    /// picked no theme keeps `--use-theme`, as Pi keeps it across a reload of its settings.
-    pub(crate) fn save(&mut self, setting: Option<String>, chosen: bool) -> Option<String> {
-        if chosen {
-            self.run_override = None;
-        }
+    /// A theme chosen in the settings panel's Theme submenu and saved, even the saved one:
+    /// Pi's `onThemeChange` calls `setThemeSetting`, which ends `--use-theme`, and the preview
+    /// ends. The panel calls this only for a chosen theme, so a save of other settings keeps
+    /// the theme and `--use-theme` as they are, as Pi keeps them.
+    pub(crate) fn save(&mut self, setting: Option<String>) -> Option<String> {
+        self.run_override = None;
         self.setting = setting;
         self.preview = None;
         self.apply()
@@ -357,25 +355,24 @@ mod tests {
     fn saving_a_chosen_theme_ends_the_run_override() {
         let (_root, mut controller) = make(Some("mint"), Some("rose"));
         controller.apply();
-        // A save that picked no theme keeps `--use-theme`, even when the saved theme changed
-        // on disk, and ends the preview.
+        // Saving ends the preview and `--use-theme`.
         controller.preview(Some("dark".into()));
-        assert_eq!(controller.save(Some("light".into()), false), None);
-        assert_eq!(controller.active(), "rose");
-        assert_eq!(accent(), ROSE);
-        // Choosing the saved theme again ends it, as Pi's submenu does.
-        assert_eq!(controller.save(Some("light".into()), true), None);
+        assert_eq!(controller.save(Some("light".into())), None);
+        assert_eq!(controller.previewing(), None);
+        assert_eq!(controller.run_override(), None);
         assert_eq!(controller.active(), "light");
         assert_eq!(accent(), builtin_accent("light"));
+        // Choosing the saved theme again ends it too, as Pi's submenu does.
         let (_root, mut controller) = make(Some("mint"), Some("rose"));
         controller.apply();
-        assert_eq!(controller.save(Some("mint".into()), true), None);
+        assert_eq!(accent(), ROSE);
+        assert_eq!(controller.save(Some("mint".into())), None);
         assert_eq!(controller.active(), "mint");
         assert_eq!(accent(), MINT);
-        // Saving `system` (no setting) after that keeps the override cleared.
-        assert_eq!(controller.save(None, false), None);
+        // `system` is no setting, and a chosen theme that cannot load reports.
+        assert_eq!(controller.save(None), None);
         assert_eq!(controller.active(), "system");
-        assert!(controller.save(Some("absent".into()), false).is_some());
+        assert!(controller.save(Some("absent".into())).is_some());
     }
 
     #[test]
@@ -384,7 +381,7 @@ mod tests {
         controller.on_reports(fixtures::dark());
         let dark_logo = logo();
         for setting in ["light", "dark", "rose", "system"] {
-            controller.save(Some(setting.into()), true);
+            controller.save(Some(setting.into()));
             assert_eq!(logo(), dark_logo, "{setting}");
         }
         assert_eq!(dark_logo[0].fg, Some(Color::Rgb(0xa1, 0x78, 0xff)));
