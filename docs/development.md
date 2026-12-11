@@ -814,7 +814,10 @@ saves an override for the selected model under `[model_storage.locations]`.
 
 The terminal shows aggregate progress, transfer rate, and ETA. Ctrl-C keeps
 verifiable partial downloads. Run the same model command again to resume in the
-saved directory. Downloading stages the files for future activation.
+saved directory. Downloading stages the files for future activation. When
+Hugging Face is unreachable or refuses the download, it can continue from the
+Pirate Face BitTorrent swarm after a privacy notice; see
+[Model downloads and the Pirate Face fallback](#model-downloads-and-the-pirate-face-fallback).
 
 ### Download retries and transport failures
 
@@ -867,9 +870,78 @@ failures, it says the DNS lookup "failed twice", while the error itself says
 
 The `mirror` feature of `quip-models`, which `quip-cli` enables, holds the
 Pirate Face client, planner, torrent checks, the swarm transfer and the fetch
-below that joins them to the HTTP downloader. The CLI does not call the fetch
-yet; the `pirate_face_fallback` setting, the notice prompt and the commands
-come with batch MM4.
+below that joins them to the HTTP downloader.
+
+#### Model downloads and the Pirate Face fallback
+
+`quip model download`, the model step of `quip setup` and `/settings` model
+staging on the Mac all download through `mirror::fetch_model`. Each reads
+`pirate_face_fallback` from the stored settings when the download starts
+(default `true`; `quip settings set pirate_face_fallback false` turns it off).
+Hugging Face stays the only source unless it fails in one of the ways
+`fallback_reason` lists above. Lightpanda, the oMLX environment and Linux
+backend files keep the plain downloader and never fall back. The daemon
+downloads no models today and does not build the `mirror` feature; when
+daemon jobs download models (model-install MIA2), they pass
+`Fallback::Off` until the protocol can carry the notice to a client and its
+answer back.
+
+When the fallback applies, the CLI prints on their own lines, above the
+progress bar:
+
+```
+Hugging Face refused access to this model (HTTP 403). Looking for Qwen4 35B A3B Standard (8-bit) on Pirate Face…
+Found 28 of 28 files on Pirate Face in mlx-community/Qwen4-35B-A3B-oQ8e-mtp (listed seeders: 0).
+Hugging Face refused access to this model (HTTP 403), so Quip is downloading Qwen4 35B A3B Standard (8-bit) (62.1 GB) from the Pirate Face BitTorrent swarm.
+Trackers, DHT nodes and peers in the swarm can see your IP address and which model you are downloading.
+Quip checks every file against its own pinned SHA-256 before installing it, and stops sharing each file as soon as it is verified.
+To turn this fallback off: quip settings set pirate_face_fallback false
+```
+
+The last four lines are the privacy notice, shown once per download before
+any swarm contact. On a terminal the bar then counts down
+`Starting in 5 s. Press Ctrl-C to cancel.` one second at a time; Ctrl-C
+during the countdown exits 130 before a BitTorrent session exists. Without a
+terminal on stderr the notice is printed and the download continues at
+once. `/settings` shows the same messages as muted rows above its bar and
+runs the countdown in its detail line, where Escape or Ctrl-C cancels the
+save; its title reads `Downloading from Pirate Face` during the swarm phase.
+
+The bar's text, and the line printed every 10 seconds without a terminal,
+show what the swarm is doing, with the connected peers and seeders:
+
+- `Pirate Face: checking existing data  files 20/28`;
+- `Pirate Face: looking for peers (01:45 left) · 0 peers, 0 seeders · listed seeders 0  files 20/28`;
+- `Pirate Face: 5 peers, 2 seeders · 41.00 GB/62.06 GB  12.30 MB/s  ETA 28:16  files 20/28`.
+
+Without a terminal, a line is also printed at once after each message and
+whenever the swarm moves to another of these phases. Download sizes are in
+decimal units, as in the notice.
+
+A model download that fails exits with one of these codes:
+
+| Code | When | First line of the message |
+| --- | --- | --- |
+| 7 | Pirate Face does not have every file still needed | `Hugging Face <how>, and Pirate Face does not have every file of <model>. Missing: …` |
+| 3 | A licence-gated listing or torrent is the first route to a file | `Pirate Face lists <repository> only for signed-in users who accepted its licence (HTTP 403).`, or `… but publishes no torrent for it to anonymous clients.`, then the sign-in steps |
+| 8 | No source could serve the files: Hugging Face failed with the fallback off, Pirate Face is unavailable, no peer sent data within 2 minutes, or the swarm stalled for 10 minutes | The Hugging Face error and `Pirate Face fallback is off (pirate_face_fallback = false).`; `… and Pirate Face is unavailable too (…). Try again later.`; `No data from Pirate Face peers for <model> after 2 minutes (…)`; `The Pirate Face swarm sent no verified data for <model> in 10 minutes (…)` |
+| 1 | A file failed its pinned size or SHA-256 (from Hugging Face or the swarm), a Hugging Face failure that allows no mirror (404, 410, 429), a local error, or a swarm session that could not start | The error; a Hugging Face integrity failure adds `This is an integrity failure; Quip does not fall back to a mirror for it.` |
+| 130 | Ctrl-C, also during the countdown | `download cancelled` |
+
+Files already verified, and partial files, are kept in every case. Today
+Pirate Face lists the standard model on the Mac and the abliterated GGUF on
+Linux; the default abliterated Mac model and the standard GGUF on Linux are
+not listed, so for them the fallback ends with exit 7 unless another listing
+holds every file. Both listed torrents reported no seeders when last read,
+so exit 8 after two minutes is likely until someone seeds them.
+
+The tests of these paths in `quip-cli` (`asset_download/tests.rs` and the
+`/settings` staging tests) run the real fetch against loopback fixtures: a
+scripted Hugging Face server, a scripted Pirate Face site and an in-process
+seeder. They come from the `test-fixtures` feature of `quip-models`, which
+only `quip-cli`'s dev-dependency enables; CI checks that the `quip` command's
+own dependency tree never has it, so the command can reach only
+`pirateface.co` and the public swarm.
 
 #### Fetch with the Pirate Face fallback
 
@@ -1904,11 +1976,11 @@ user shell command.
 | 0 | Done. |
 | 1 | An error, with a message on stderr (for an export, another file with the same name). |
 | 2 | Usage error; in print mode, the run paused. |
-| 3 | Blocked or unusable: the daemon refused, a limit was hit, or the target cannot be used. |
+| 3 | Blocked or unusable: the daemon refused, a limit was hit, the target cannot be used, or Pirate Face lists a model only for signed-in users. |
 | 4, 5 | Print mode only: interrupted, cancelled. |
 | 6 | A choice is needed and there is no terminal or `--yes`. |
-| 7 | Not found: an external store, a session id, a chat or a file. |
-| 8 | Unreachable: no daemon is running. |
+| 7 | Not found: an external store, a session id, a chat or a file, or model files Pirate Face does not mirror. |
+| 8 | Unreachable: no daemon is running, or no source could serve a model download. |
 | 9 | Reserved: a provider rejected the credentials. |
 | 130 | This client received Ctrl-C. |
 

@@ -181,6 +181,21 @@ jobs:
           check_tree("quip-runtime", "client", server, {"quip-external-config": "credentials"})
           native = {"ignore", "globset", "regex", "libproc", "sysctl", "yaml-rust2"}
           check_tree("quip-tools", "sdk", server | native | {"quip-runtime", "rmcp"})
+
+          # The mirror's loopback fixtures are for quip-cli's tests only; the
+          # command itself reaches only pirateface.co and the public swarm.
+          output = subprocess.check_output([
+              "cargo", "tree", "-p", "quip-cli", "--edges", "normal", "--prefix", "none",
+              "--format", "{p} features=[{f}]", "--locked",
+          ], text=True)
+          rows = [row for row in output.splitlines() if row.split()[0] == "quip-models"]
+          assert rows, "quip-cli: missing dependency quip-models"
+          for row in rows:
+              features = row.removesuffix(" (*)").rpartition(" features=[")[2]
+              enabled = features.removesuffix("]").split(",")
+              assert "mirror" in enabled, f"quip-cli: quip-models without mirror: {row}"
+              assert "test-fixtures" not in enabled, f"quip-cli: quip-models enables test-fixtures: {row}"
+          print("quip-cli: mirror fixtures stay out of the command")
           PY
       - name: Check package manifests and contents
         if: matrix.platform.runner == 'ubuntu-24.04' && matrix.toolchain == '1.100.0'

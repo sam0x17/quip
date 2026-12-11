@@ -56,6 +56,8 @@ tempfile.workspace = true
 time = { workspace = true, features = ["local-offset"] }
 
 [dev-dependencies]
+# The mirror's loopback fixtures, for the model download tests.
+quip-models = { workspace = true, features = ["mirror", "test-fixtures"] }
 quip-external-session.workspace = true
 quip-store.workspace = true
 rusqlite.workspace = true

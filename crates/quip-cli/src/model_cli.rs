@@ -1,16 +1,18 @@
-use crate::asset_download::{self, ProgressDisplay};
+use crate::asset_download::{self, ModelFetch, ProgressDisplay};
 use clap::{Args, Subcommand, builder::PossibleValuesParser};
 #[cfg(target_os = "linux")]
 pub(crate) use quip_models::catalog::linux_download_manifest as platform_manifest;
 #[cfg(not(target_os = "linux"))]
 pub(crate) use quip_models::catalog::mac_download_manifest as platform_manifest;
-use quip_models::catalog::{CatalogEntry, DEFAULT_MODEL_ID, MODEL_CATALOG, catalog_entry};
+use quip_models::catalog::{
+    CatalogEntry, DEFAULT_MODEL_ID, MODEL_CATALOG, PinnedArtifact, catalog_entry,
+};
 use quip_models::download::{DownloadCancellation, DownloadError};
 #[cfg(target_os = "linux")]
 pub(crate) use quip_runtime::engine::llama_weights as platform_weights;
 #[cfg(not(target_os = "linux"))]
 pub(crate) use quip_runtime::engine::omlx as platform_weights;
-use quip_runtime::settings::{SettingsError, SettingsStore};
+use quip_runtime::settings::{Settings, SettingsError, SettingsStore};
 use std::{
     fs, io,
     path::{Path, PathBuf},
@@ -19,7 +21,7 @@ use std::{
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod settings_transfer;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-pub(crate) use settings_transfer::stage_settings_model;
+pub(crate) use settings_transfer::{Stage, stage_settings_model};
 
 pub(crate) fn model_name(entry: &CatalogEntry) -> &'static str {
     if cfg!(target_os = "linux") {
@@ -29,6 +31,16 @@ pub(crate) fn model_name(entry: &CatalogEntry) -> &'static str {
         }
     } else {
         entry.name
+    }
+}
+
+/// The catalog pin of `entry` on this platform. Pirate Face is asked for its
+/// repository first when a download falls back.
+pub(crate) fn platform_source(entry: &CatalogEntry) -> &PinnedArtifact {
+    if cfg!(target_os = "linux") {
+        &entry.linux_candidate.model_artifact
+    } else {
+        &entry.mac_artifact
     }
 }
 
@@ -74,10 +86,17 @@ pub(crate) async fn run(config: &Path, action: &ModelAction) -> Result<()> {
     };
     let destination = destination(&store, &config, model, args.destination.as_deref())?;
     if platform_weights::verified_model_path(&config, model.id, &destination).is_err() {
+        let fallback = stored_fallback(&store)?;
         let token = DownloadCancellation::new();
         let operation = async {
-            asset_download::run_cancellable(&manifest, &destination, model_name(model), &token)
-                .await?;
+            let fetch = ModelFetch {
+                manifest: &manifest,
+                source: platform_source(model),
+                destination: &destination,
+                label: model_name(model),
+                fallback,
+            };
+            asset_download::run_model_fetch(fetch, &token).await?;
             verify_model(&config, model, &destination, manifest.total_bytes(), &token).await
         };
         tokio::pin!(operation);
@@ -95,6 +114,16 @@ pub(crate) async fn run(config: &Path, action: &ModelAction) -> Result<()> {
     }
     println!("Model files ready in {}", destination.display());
     Ok(())
+}
+
+/// `pirate_face_fallback` as the settings file says when the download
+/// starts, and its default without a settings file.
+fn stored_fallback(store: &SettingsStore) -> Result<bool> {
+    match store.load() {
+        Ok(snapshot) => Ok(snapshot.settings.pirate_face_fallback),
+        Err(SettingsError::Missing) => Ok(Settings::default().pirate_face_fallback),
+        Err(error) => Err(error.into()),
+    }
 }
 
 fn destination(
@@ -266,6 +295,34 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn downloads_read_the_fallback_setting_from_the_settings_file() {
+        let root = tempfile::tempdir().unwrap();
+        let store = SettingsStore::open(root.path().join("config")).unwrap();
+        // No settings file yet: the default, on.
+        assert!(stored_fallback(&store).unwrap());
+        let initial = store.initialize(Settings::default()).unwrap();
+        assert!(stored_fallback(&store).unwrap());
+        let document = initial.toml.replace(
+            "revision = 0\n",
+            "revision = 0\npirate_face_fallback = false\n",
+        );
+        assert!(
+            document.contains("pirate_face_fallback = false"),
+            "{document}"
+        );
+        store.update_document(&initial.stamp, &document).unwrap();
+        assert!(!stored_fallback(&store).unwrap());
+        // Each platform falls back to the repository it downloads from.
+        let model = catalog_entry(DEFAULT_MODEL_ID).unwrap();
+        let source = platform_source(model);
+        if cfg!(target_os = "linux") {
+            assert_eq!(*source, model.linux_candidate.model_artifact);
+        } else {
+            assert_eq!(*source, model.mac_artifact);
+        }
     }
 
     #[test]
