@@ -500,7 +500,12 @@ impl Executor {
                 {
                     return self.block(lease, error.to_string()).await;
                 }
-                self.tool_scope_patch(&loaded.projection, &mut patch, permissions, &filter);
+                self.tool_scope_patch(
+                    &loaded.projection,
+                    &mut patch,
+                    (permissions, &filter),
+                    initialized_scope.as_ref(),
+                );
                 initialized_scope = Some((permissions, filter.clone()));
                 if patch != SystemPatch::default() {
                     self.append(lease, &loaded.branch, NodePayload::SystemPatch(patch))

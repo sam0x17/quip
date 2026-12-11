@@ -282,6 +282,50 @@ async fn a_selection_change_between_passes_patches_once_each_way() {
     assert!(patches[2].tools_removed.is_empty());
 }
 
+/// An executor without permissions, as an SDK's may be, keeps the native
+/// tools its context has while its selection is unrestricted: a tool that
+/// its own patch removed stays out, though its journal keeps selections.
+#[tokio::test]
+async fn without_permissions_an_unrestricted_selection_keeps_the_context_tools() {
+    let server = FakeServer::start(vec![answer("One."), answer("Two.")]).await;
+    let mut fixture = Fixture::new(server.endpoint.clone());
+    assert_eq!(run(&fixture).await, TurnOutcome::Completed);
+    {
+        let mut store = fixture.journal.store.lock().unwrap();
+        let expected_revision = store
+            .get_branch(fixture.run.branch_id)
+            .unwrap()
+            .context_revision;
+        store
+            .execute(
+                &CommandRequest::new(Command::AppendNode {
+                    session_id: fixture.run.session_id,
+                    branch_id: fixture.run.branch_id,
+                    expected_revision,
+                    id: NodeId::new(),
+                    payload: NodePayload::SystemPatch(SystemPatch {
+                        tools_removed: vec!["bash".into()],
+                        ..SystemPatch::default()
+                    }),
+                    lease: None,
+                    consume_mail: None,
+                }),
+                1_000,
+            )
+            .unwrap();
+    }
+    begin_followup(&mut fixture, "And again.");
+    assert_eq!(run(&fixture).await, TurnOutcome::Completed);
+    let requests = server.finish().await;
+    assert_eq!(tool_names(&requests[0]), natives_except(&[]));
+    assert_eq!(tool_names(&requests[1]), natives_except(&["bash"]));
+    assert_eq!(
+        system_patches(&fixture).len(),
+        2,
+        "the fixture's and the one removing bash"
+    );
+}
+
 /// A call to a tool the selection turned off after the model was offered
 /// it is refused before it starts, with the selection named, and settles
 /// from prepared. The next request no longer offers it.

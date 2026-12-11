@@ -361,7 +361,12 @@ impl Executor {
             {
                 return Ok(Recheck::Blocked(error.to_string()));
             }
-            self.tool_scope_patch(&loaded.projection, &mut patch, latest, &filter);
+            self.tool_scope_patch(
+                &loaded.projection,
+                &mut patch,
+                (latest, &filter),
+                initialized.as_ref(),
+            );
             *initialized = Some((latest, filter.clone()));
         }
         for name in off.into_iter().flat_map(|off| off.tools_removed) {
@@ -418,19 +423,21 @@ impl Executor {
 
     /// Patches the tools `permissions` and `filter` add or remove, and the
     /// section that describes the permissions while they are restricted.
-    /// An executor without permissions whose journal keeps no tool
-    /// selections, as an SDK's may be, keeps the native tools its context
-    /// has. One whose journal keeps them adds back what a selection it
-    /// relaxed had removed.
+    /// `previous` is the scope this turn last patched the tools for. An
+    /// executor without permissions, as an SDK's may be, keeps the native
+    /// tools its context has while its selection is unrestricted, except
+    /// that a selection relaxed during the turn adds back what it removed.
+    /// Every production executor has permissions, so it always adds them.
     pub(super) fn tool_scope_patch(
         &self,
         projection: &NativeProjection,
         patch: &mut SystemPatch,
-        permissions: Option<AgentPermissions>,
-        filter: &ToolFilter,
+        (permissions, filter): (Option<AgentPermissions>, &ToolFilter),
+        previous: Option<&Scope>,
     ) {
         let existing = &projection.system.tools;
-        if permissions.is_some() || !filter.is_unrestricted() || !filter.chain().is_empty() {
+        let relaxed = previous.is_some_and(|(_, previous)| !previous.is_unrestricted());
+        if permissions.is_some() || !filter.is_unrestricted() || relaxed {
             patch
                 .tools_added
                 .retain(|tool| self.tool_enabled(&tool.name, permissions, filter));
