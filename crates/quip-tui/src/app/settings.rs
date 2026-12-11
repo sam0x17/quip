@@ -153,7 +153,7 @@ impl Modal {
     }
 
     pub(super) fn open_appearance(&mut self) {
-        self.selected = 9;
+        self.selected = 11;
         self.show(Mode::Appearance);
     }
 
@@ -238,7 +238,7 @@ impl Modal {
             _ => 0,
         };
         let size = match self.mode {
-            Mode::Main => 14,
+            Mode::Main => 16,
             Mode::Agents(page) => page.len(),
             Mode::Model => self.model_choice_count(),
             Mode::Instances => self.max_instances.unwrap_or_default() as usize,
@@ -260,7 +260,9 @@ impl Modal {
                 (Mode::Main, 5) => Some(&mut self.draft.skills_enabled),
                 (Mode::Main, 6) => Some(&mut self.draft.codex_skills),
                 (Mode::Main, 7) => Some(&mut self.draft.claude_skills),
-                (Mode::Main, 11) => Some(&mut self.draft.auto_update),
+                (Mode::Main, 8) => Some(&mut self.draft.user_skills),
+                (Mode::Main, 9) => Some(&mut self.draft.project_skills),
+                (Mode::Main, 13) => Some(&mut self.draft.auto_update),
                 (Mode::Appearance, 0) => Some(&mut self.draft.appearance.hide_thinking),
                 (Mode::Appearance, 1) => Some(&mut self.draft.appearance.expand_tool_output),
                 _ => None,
@@ -294,11 +296,11 @@ impl Modal {
                     "Configure the Lightpanda executable in settings.toml.",
                 )),
                 4 => self.edit(Field::Prompt),
-                8 => self.edit(Field::Directories),
-                9 => self.open_appearance(),
-                10 => self.show(Mode::Agents(agents::Page::Permissions)),
-                12 => self.save(),
-                13 => return Effect::Close,
+                10 => self.edit(Field::Directories),
+                11 => self.open_appearance(),
+                12 => self.show(Mode::Agents(agents::Page::Permissions)),
+                14 => self.save(),
+                15 => return Effect::Close,
                 _ => unreachable!(),
             },
             Mode::Model if self.draft.managed_omlx.is_some() => {
@@ -597,6 +599,8 @@ impl Modal {
             checkbox("Skill discovery", self.draft.skills_enabled),
             checkbox("Codex skills", self.draft.codex_skills),
             checkbox("Claude skills", self.draft.claude_skills),
+            checkbox("User skills", self.draft.user_skills),
+            checkbox("Project skills", self.draft.project_skills),
             format!(
                 "Additional skill directories: {}",
                 self.draft.additional_skill_dirs.len()
@@ -1070,6 +1074,8 @@ mod tests {
                 skills_enabled: true,
                 codex_skills: true,
                 claude_skills: true,
+                user_skills: true,
+                project_skills: true,
                 ..Draft::default()
             },
             max_instances: None,
@@ -1113,6 +1119,20 @@ mod tests {
         assert_eq!(text[5], "");
         assert!(text[6].contains("Separate model instances"));
         assert!(text.iter().any(|row| row.contains("[✔]  Codex skills")));
+        let skills: Vec<_> = text
+            .iter()
+            .filter(|row| row.contains(" skills"))
+            .map(|row| row.trim_start_matches([' ', '▸']).trim_end())
+            .collect();
+        assert_eq!(
+            skills,
+            [
+                "[✔]  Codex skills",
+                "[✔]  Claude skills",
+                "[✔]  User skills",
+                "[✔]  Project skills",
+            ]
+        );
         select(&mut modal, 0);
         assert_eq!(modal.model_options().len(), 3);
         modal.key(key(KeyCode::Enter));
@@ -1186,7 +1206,7 @@ mod tests {
         select(&mut modal, 4);
         modal.key(key(KeyCode::Enter));
         assert_eq!(modal.draft.system_prompt, host.initial.system_prompt);
-        select(&mut modal, 8);
+        select(&mut modal, 10);
         modal.paste("relative/prompt");
         modal.key(key(KeyCode::Enter));
         assert!(modal.error.is_some());
@@ -1194,6 +1214,13 @@ mod tests {
         modal.key(key(KeyCode::Esc));
         select(&mut modal, 6);
         assert!(!modal.draft.codex_skills);
+        select(&mut modal, 8);
+        assert!(!modal.draft.user_skills);
+        assert_eq!(modal.main_options()[8], "[ ]  User skills");
+        select(&mut modal, 9);
+        assert!(!modal.draft.project_skills);
+        assert_eq!(modal.main_options()[9], "[ ]  Project skills");
+        assert!(modal.draft.claude_skills && modal.draft.skills_enabled);
         assert!(host.session.saved.lock().unwrap().is_empty());
         assert_eq!(modal.key(key(KeyCode::Esc)), Effect::Close);
     }
@@ -1217,7 +1244,7 @@ mod tests {
     fn agent_permissions_have_nested_navigation_and_keep_shell_within_file_access() {
         use quip_types::{AgentFileAccess, AgentPermissions, AgentWorkspaceChoice};
         let (host, mut modal) = fixture(false);
-        select(&mut modal, 10);
+        select(&mut modal, 12);
         assert_eq!(modal.draft.agents.permissions, AgentPermissions::FULL);
         select(&mut modal, 0);
         assert_eq!(modal.selected, 2);
@@ -1251,7 +1278,7 @@ mod tests {
         modal.key(key(KeyCode::Esc));
         assert_eq!(modal.selected, 6);
         modal.key(key(KeyCode::Esc));
-        assert_eq!(modal.selected, 10);
+        assert_eq!(modal.selected, 12);
         assert_eq!(modal.key(key(KeyCode::Esc)), Effect::Close);
         assert!(host.session.saved.lock().unwrap().is_empty());
     }
@@ -1259,7 +1286,7 @@ mod tests {
     #[test]
     fn agent_limits_validate_before_returning_to_the_focused_row() {
         let (_, mut modal) = fixture(false);
-        select(&mut modal, 10);
+        select(&mut modal, 12);
         for (row, invalid, valid) in [(4, "65", "64"), (5, "0", "16")] {
             select(&mut modal, row);
             let original = modal.draft.agents;
@@ -1284,19 +1311,19 @@ mod tests {
         let (_, mut modal) = fixture(false);
         modal.draft.auto_update = true;
         modal.original.auto_update = true;
-        select(&mut modal, 11);
-        assert_eq!(modal.main_options()[11], "[ ]  Automatic Quip updates");
+        select(&mut modal, 13);
+        assert_eq!(modal.main_options()[13], "[ ]  Automatic Quip updates");
         modal.key(key(KeyCode::Char(' ')));
-        assert_eq!(modal.main_options()[11], "[✔]  Automatic Quip updates");
+        assert_eq!(modal.main_options()[13], "[✔]  Automatic Quip updates");
 
         modal.rows(40, 18, Style::default(), Style::default());
         let &(row, _) = modal
             .hit_rows
             .iter()
-            .find(|(_, index)| *index == 11)
+            .find(|(_, index)| *index == 13)
             .unwrap();
         assert_eq!(modal.click(row as u16), Effect::Stay);
-        assert_eq!(modal.selected, 11);
+        assert_eq!(modal.selected, 13);
         assert!(!modal.draft.auto_update);
         assert!(modal.original.auto_update);
     }
@@ -1383,7 +1410,7 @@ mod tests {
         for fail in [false, true] {
             let (host, mut modal) = fixture(fail);
             modal.draft.codex_skills = false;
-            select(&mut modal, 12);
+            select(&mut modal, 14);
             assert!(modal.pending());
             let outcome = tokio::time::timeout(std::time::Duration::from_secs(1), async {
                 loop {

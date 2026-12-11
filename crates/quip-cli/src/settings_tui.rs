@@ -94,6 +94,8 @@ impl Source for SettingsSource {
             skills_enabled: original.skills.enabled,
             codex_skills: original.skills.codex,
             claude_skills: original.skills.claude,
+            user_skills: original.skills.user,
+            project_skills: original.skills.project,
             additional_skill_dirs: original.skills.additional_dirs.clone(),
         };
         let models = MODEL_CATALOG
@@ -377,6 +379,8 @@ impl EditSession {
         settings.skills.enabled = draft.skills_enabled;
         settings.skills.codex = draft.codex_skills;
         settings.skills.claude = draft.claude_skills;
+        settings.skills.user = draft.user_skills;
+        settings.skills.project = draft.project_skills;
         settings
             .skills
             .additional_dirs
@@ -749,12 +753,18 @@ url = "https://example.invalid/mcp"
         assert_eq!(first.models.len(), 2);
         assert!(first.draft.managed_omlx.is_none());
         assert!(first.max_instances.is_none());
+        assert!(first.draft.user_skills && first.draft.project_skills);
         first.draft.system_prompt = "Preserve the formatter's output.".into();
         first.draft.codex_skills = false;
+        first.draft.project_skills = false;
         first.session.save(Some(first.draft.clone())).await.unwrap();
         let stored = store.load().unwrap();
         assert_eq!(stored.settings.system_prompt, first.draft.system_prompt);
         assert!(!stored.settings.skills.codex);
+        assert!(stored.settings.skills.user && !stored.settings.skills.project);
+        assert!(stored.toml.contains("project = false"), "{}", stored.toml);
+        assert!(!stored.toml.contains("user ="), "{}", stored.toml);
+        assert!(!SettingsSource.open(&paths).unwrap().draft.project_skills);
         assert_eq!(stored.settings.skills.disabled_skills, ["example"]);
         assert!(!stored.settings.skills.claude_plugins);
         assert_eq!(stored.settings.execution, settings.execution);

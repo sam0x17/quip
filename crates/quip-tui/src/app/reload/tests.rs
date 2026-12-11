@@ -509,7 +509,7 @@ async fn a_settings_save_reads_the_chats_inventory_again_quietly() {
     let (tx, mut rx) = mpsc::channel(4);
     app.open_settings();
     // "Apply saved settings / reload resources".
-    for _ in 0..12 {
+    for _ in 0..14 {
         app.key(key(KeyCode::Down, KeyModifiers::NONE), &tx);
     }
     app.key(key(KeyCode::Enter, KeyModifiers::NONE), &tx);

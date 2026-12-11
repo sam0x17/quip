@@ -151,9 +151,11 @@ reject concurrent changes to the underlying file. Saved settings apply when the
 daemon next starts. The custom prompt is limited to 64 KiB and is applied to
 existing chats when their next execution begins.
 
-In chat, `/settings` edits the system prompt and global skill discovery.
-Use the arrow keys to move and Space or Enter to toggle a checkbox. Fullscreen
-mode also accepts clicks. Choose **Save and apply changes** to save the draft.
+In chat, `/settings` edits the system prompt and global skill discovery,
+including the Codex, Claude, User and Project skill sources described under
+Skills. Use the arrow keys to move and Space or Enter to toggle a checkbox.
+Fullscreen mode also accepts clicks. Choose **Save and apply changes** to save
+the draft.
 **Appearance** (also available as `/appearance`) sets the defaults for showing
 thinking blocks and expanding tool output. Ctrl-T and Ctrl-O toggle those views
 in the current client.
