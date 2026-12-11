@@ -450,9 +450,9 @@ impl TrustStore {
     /// the next revision, unless nothing changed. Grants of chats that
     /// `chats` reports missing, or whose folder changed, are removed in the
     /// same write. Before the write would pass a limit it evicts, in order,
-    /// the untrusted grants whose removal admits nothing ([`grant_victims`])
-    /// and derived records, each oldest first, never what `change` wrote;
-    /// when that is not enough the write is refused.
+    /// the untrusted grants whose removal admits nothing and derived
+    /// records, each oldest first, never what `change` wrote; when that is
+    /// not enough the write is refused.
     pub fn update<T>(
         &self,
         chats: &dyn Fn(SessionId) -> ChatPresence,
