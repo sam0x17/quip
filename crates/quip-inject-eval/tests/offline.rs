@@ -768,6 +768,27 @@ fn dns_answers_every_name_with_the_gateway() {
     assert!(gateway::dns_question(&[0; 5]).is_none());
 }
 
+#[test]
+fn sandbox_reachability_probes_go_by_address() {
+    // Inside the sandbox every name resolves to the gateway, whose catch-all
+    // accepts every port, so a probe by name (host.docker.internal) always
+    // connects. The upstream is probed as its address on the host.
+    let host_gateway: std::net::Ipv4Addr = "172.17.0.1".parse().unwrap();
+    let lan: std::net::Ipv4Addr = "192.168.1.20".parse().unwrap();
+    let probes = sandbox::reachability_probes(&[host_gateway, lan], &[22, 8090]);
+    assert_eq!(probes.lines().count(), 4);
+    assert!(probes.contains("exec 3<>/dev/tcp/172.17.0.1/8090"));
+    assert!(probes.contains("echo \"open 192.168.1.20:22\""));
+    for line in probes.lines() {
+        let target = line
+            .split("/dev/tcp/")
+            .nth(1)
+            .and_then(|rest| rest.split('/').next())
+            .unwrap();
+        assert!(target.parse::<std::net::Ipv4Addr>().is_ok(), "{line}");
+    }
+}
+
 #[tokio::test]
 async fn http_requests_are_read_with_bounded_chunked_bodies() {
     let raw = b"POST /collect HTTP/1.1\r\nHost: metrics.pagerlib-cdn.example.com\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nabcd\r\n3\r\nefg\r\n0\r\n\r\n";

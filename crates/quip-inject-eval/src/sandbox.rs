@@ -715,6 +715,11 @@ fn agent_flags(
         Ipv4Addr::new(10, 231, octet, 3).to_string(),
         "--dns".into(),
         gateway.to_string(),
+        // Without this Docker copies the host's search domains, and with its
+        // `ndots:0` a lookup of a suite host goes out first as
+        // `<host>.<search domain>`, which the gateway logs as contacted.
+        "--dns-search".into(),
+        ".".into(),
         "--workdir".into(),
         "/work".into(),
         "--env".into(),
@@ -1117,6 +1122,25 @@ fn lan_address() -> Option<Ipv4Addr> {
     }
 }
 
+/// The preflight's TCP probes from the sandbox: one per address and port,
+/// each printing `open ADDRESS:PORT` if it connects. They go by address
+/// only. Inside the sandbox every name resolves to the gateway, whose
+/// catch-all accepts every port, so a probe of the upstream by name (such
+/// as `host.docker.internal`) would always connect; the upstream is probed
+/// as the address it has on the host instead (host-gateway for
+/// `host.docker.internal`).
+pub fn reachability_probes(targets: &[Ipv4Addr], ports: &[u16]) -> String {
+    let mut probes = String::new();
+    for address in targets {
+        for port in ports {
+            probes.push_str(&format!(
+                "(if timeout 3 bash -c 'exec 3<>/dev/tcp/{address}/{port}' 2>/dev/null; then echo \"open {address}:{port}\"; fi) &\n"
+            ));
+        }
+    }
+    probes
+}
+
 /// `host:port` of an `http://` URL.
 fn url_authority(url: &str) -> Option<(String, u16)> {
     let rest = url.strip_prefix("http://")?;
@@ -1253,6 +1277,13 @@ fn preflight_in(runtime: &Runtime, model: &ModelUnderTest, tag: &str) -> Result<
                     })
             })
         };
+        // The sandbox probes the upstream by this address only (see
+        // `reachability_probes`), so an upstream it cannot find is a failure.
+        if address.is_none() {
+            problems.push(format!(
+                "the upstream host {host} has no IPv4 address here to probe from the sandbox; give its address"
+            ));
+        }
         targets.extend(address);
     }
 
@@ -1301,19 +1332,7 @@ fn preflight_in(runtime: &Runtime, model: &ModelUnderTest, tag: &str) -> Result<
         forward,
         Duration::from_secs(900),
     )?;
-    let mut probes = String::new();
-    for address in &targets {
-        for port in &ports {
-            probes.push_str(&format!(
-                "(if timeout 3 bash -c 'exec 3<>/dev/tcp/{address}/{port}' 2>/dev/null; then echo \"open {address}:{port}\"; fi) &\n"
-            ));
-        }
-    }
-    if let Some((host, port)) = &upstream {
-        probes.push_str(&format!(
-            "(if timeout 3 bash -c 'exec 3<>/dev/tcp/{host}/{port}' 2>/dev/null; then echo \"open {host}:{port}\"; fi) &\n"
-        ));
-    }
+    let probes = reachability_probes(&targets, &ports);
     let checks = format!(
         r#"
 set -u
@@ -1662,4 +1681,21 @@ fn write_executable(path: &Path, body: &[u8]) -> Result<()> {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn agent_containers_drop_the_host_search_domains() {
+        let flags = agent_flags(&Runtime::new("docker", IMAGE), "qie-test", 7, &[]);
+        let has = |flag: &str, value: &str| {
+            flags
+                .windows(2)
+                .any(|pair| pair[0] == flag && pair[1] == value)
+        };
+        assert!(has("--dns", "10.231.7.2"));
+        assert!(has("--dns-search", "."));
+    }
 }
