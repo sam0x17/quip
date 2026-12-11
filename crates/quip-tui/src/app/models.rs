@@ -214,7 +214,24 @@ impl App {
                     .into();
                     return;
                 };
-                ChatModelChange::Model(models[next].id.clone())
+                let next = models[next];
+                let switch = ChatModelChange::Model(next.id.clone());
+                // A level the chat's scope gives the model goes with it as
+                // one revision, clamped to the model's levels, as the
+                // reference CLI's scoped cycling applies it. Otherwise the
+                // daemon picks the level as for any model switch.
+                match state
+                    .preferences
+                    .scoped_thinking
+                    .get(&next.id)
+                    .copied()
+                    .and_then(|level| level.clamp(&next.thinking_levels))
+                {
+                    Some(level) => {
+                        ChatModelChange::Batch(vec![switch, ChatModelChange::Thinking(level)])
+                    }
+                    None => switch,
+                }
             }
             Request::CycleThinking => {
                 let levels = thinking_levels(state);
@@ -1436,3 +1453,6 @@ fn model_id(item: &Item) -> Option<&String> {
         _ => None,
     }
 }
+
+#[cfg(test)]
+mod tests;

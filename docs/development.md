@@ -3422,7 +3422,10 @@ change, including the model, follow the other client's save, and Enter
 applies only your changes. `/model ID` switches directly when the ID matches
 one model. `/effort` opens the same panel on the effort row, and
 `/effort LEVEL` sets the level directly. `/thinking` keeps Pi's thinking
-selector. Ctrl+P and Shift+Tab still cycle models and levels.
+selector. Ctrl+P and Shift+Tab still cycle models and levels. With a saved
+scope, Ctrl+P cycles the scoped models. A level that `--models` gave the next
+model goes with it as one change, clamped to the model's levels. Without one,
+the daemon picks the level as it does for any model switch.
 
 The launch flags choose a model and level before the chat's first turn, as
 Pi's do. `--model PATTERN` takes an exact model ID, `provider/ID` or a pattern
