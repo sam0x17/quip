@@ -6,6 +6,7 @@ use crate::{
     vision::ImageTokenProfile,
     wire::{
         anthropic::AnthropicProvider,
+        codex_pipe::CodexPipeProvider,
         responses::{ResponsesProvider, request::COMPACT_AT_ITEMS},
     },
 };
@@ -23,6 +24,9 @@ pub enum ModelProvider {
     Anthropic(AnthropicProvider),
     /// A model over the OpenAI Responses API, such as a Codex provider's.
     Responses(ResponsesProvider),
+    /// A Codex model through the user's own Codex app-server daemon, one
+    /// ephemeral thread per step (the codex-pipe transport, CP).
+    CodexPipe(CodexPipeProvider),
 }
 
 impl From<OpenAiProvider> for ModelProvider {
@@ -43,6 +47,12 @@ impl From<ResponsesProvider> for ModelProvider {
     }
 }
 
+impl From<CodexPipeProvider> for ModelProvider {
+    fn from(provider: CodexPipeProvider) -> Self {
+        Self::CodexPipe(provider)
+    }
+}
+
 impl ModelProvider {
     /// The model id messages from this provider carry: the wire id for a
     /// local backend, and the route's internal id, such as
@@ -60,6 +70,11 @@ impl ModelProvider {
                 .id
                 .as_deref()
                 .unwrap_or(provider.model()),
+            Self::CodexPipe(provider) => provider
+                .settings()
+                .id
+                .as_deref()
+                .unwrap_or(provider.model()),
         }
     }
 
@@ -69,6 +84,7 @@ impl ModelProvider {
             Self::OpenAiChat(provider) => provider.profile().image_tokens,
             Self::Anthropic(provider) => provider.image_tokens(),
             Self::Responses(provider) => provider.image_tokens(),
+            Self::CodexPipe(provider) => provider.image_tokens(),
         }
     }
 
@@ -76,11 +92,12 @@ impl ModelProvider {
     /// before every request. Never for Claude: its `count_tokens` is a round
     /// trip that the external estimator makes only without a usage anchor
     /// (EP §5.5, A23), through [`AnthropicProvider::counts_tokens`]. Never
-    /// for the Responses API, which has no counting call in v1.
+    /// for the Responses API, which has no counting call in v1, nor for the
+    /// Codex pipe, which reaches the same API.
     pub fn supports_token_counting(&self) -> bool {
         match self {
             Self::OpenAiChat(provider) => provider.supports_token_counting(),
-            Self::Anthropic(_) | Self::Responses(_) => false,
+            Self::Anthropic(_) | Self::Responses(_) | Self::CodexPipe(_) => false,
         }
     }
 
@@ -90,7 +107,7 @@ impl ModelProvider {
     /// request or none, by [`Self::supports_token_counting`].
     pub fn counts_unanchored(&self) -> bool {
         match self {
-            Self::OpenAiChat(_) | Self::Responses(_) => false,
+            Self::OpenAiChat(_) | Self::Responses(_) | Self::CodexPipe(_) => false,
             Self::Anthropic(provider) => provider.counts_tokens(),
         }
     }
@@ -104,6 +121,10 @@ impl ModelProvider {
                 crate::ErrorKind::Unsupported,
                 format!("{} has no token counting call", provider.model()),
             )),
+            Self::CodexPipe(provider) => Err(crate::ModelError::new(
+                crate::ErrorKind::Unsupported,
+                format!("{} has no token counting call", provider.model()),
+            )),
         }
     }
 
@@ -113,13 +134,14 @@ impl ModelProvider {
             Self::OpenAiChat(provider) => provider.stream(request).await,
             Self::Anthropic(provider) => provider.stream(request).await.map(CompletionStream::from),
             Self::Responses(provider) => provider.stream(request).await.map(CompletionStream::from),
+            Self::CodexPipe(provider) => provider.stream(request).await.map(CompletionStream::from),
         }
     }
 
     pub async fn complete(&self, request: CompletionRequest) -> Result<AssistantResponse> {
         match self {
             Self::OpenAiChat(provider) => provider.complete(request).await,
-            Self::Anthropic(_) | Self::Responses(_) => {
+            Self::Anthropic(_) | Self::Responses(_) | Self::CodexPipe(_) => {
                 let mut stream = self.stream(request).await?;
                 while stream.next_event().await?.is_some() {}
                 stream.into_result()
@@ -136,7 +158,7 @@ impl ModelProvider {
                 .qwen_reasoning
                 .then_some(ReasoningLevel::Off),
             // Effort is the provider's setting, not a reasoning level.
-            Self::Anthropic(_) | Self::Responses(_) => None,
+            Self::Anthropic(_) | Self::Responses(_) | Self::CodexPipe(_) => None,
         }
     }
 
@@ -144,22 +166,25 @@ impl ModelProvider {
     /// and the request's estimated input tokens, or `None` to send none.
     /// Chat Completions always sends the reserve, so local requests keep
     /// their bytes; Claude sizes `max_tokens` from the input (EP §5.7). A
-    /// Responses request sends none, as Codex sends none (EP §5.3.1).
+    /// Responses request sends none, as Codex sends none (EP §5.3.1), and
+    /// the Codex pipe can't send one.
     pub fn request_output_tokens(&self, output_reserve: u64, input_tokens: u64) -> Option<u64> {
         match self {
             Self::OpenAiChat(_) => Some(output_reserve),
             Self::Anthropic(provider) => Some(provider.request_max_tokens(input_tokens)),
-            Self::Responses(_) => None,
+            Self::Responses(_) | Self::CodexPipe(_) => None,
         }
     }
 
     /// Whether `request` reaches the provider's item trigger, which
     /// compacts a chat before its input items reach the API's cap (EP
-    /// §7.4): [`COMPACT_AT_ITEMS`] for a Responses request. Other wire
-    /// protocols have no item cap.
+    /// §7.4): [`COMPACT_AT_ITEMS`] for a Responses request, and for a pipe
+    /// step, whose items Codex sends to the same API. Other wire protocols
+    /// have no item cap.
     pub fn reaches_item_trigger(&self, request: &CompletionRequest) -> bool {
         match self {
             Self::Responses(provider) => provider.count_items(request) >= COMPACT_AT_ITEMS,
+            Self::CodexPipe(provider) => provider.count_items(request) >= COMPACT_AT_ITEMS,
             Self::OpenAiChat(_) | Self::Anthropic(_) => false,
         }
     }
@@ -170,11 +195,12 @@ impl ModelProvider {
     /// other (EP §7.1): its prompt cache lives minutes in the API and is not
     /// durable content, and dropping its breakpoints would bill every turn's
     /// whole prefix at the full input rate. A Responses request always
-    /// sends `store: false`, so a private one is identical too.
+    /// sends `store: false`, so a private one is identical too, and a pipe
+    /// step runs on an ephemeral thread that Codex never writes down.
     pub fn without_cache_store(self) -> Self {
         match self {
             Self::OpenAiChat(provider) => Self::OpenAiChat(provider.without_cache_store()),
-            hosted @ (Self::Anthropic(_) | Self::Responses(_)) => hosted,
+            hosted @ (Self::Anthropic(_) | Self::Responses(_) | Self::CodexPipe(_)) => hosted,
         }
     }
 }

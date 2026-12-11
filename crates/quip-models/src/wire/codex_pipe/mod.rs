@@ -23,9 +23,17 @@
 
 mod catalog;
 mod project;
+mod provider;
+mod stream;
 
 pub use catalog::{PURE_CONTEXT_WINDOW, PURE_TRUNCATION_BYTES, PureCatalog, pure_entry};
 pub use project::{
     CHUNK_BYTES, INJECT_ENVELOPE_BYTES, ITEM_TOO_LARGE, MAX_ITEM_BYTES, Projected, check_items,
     chunk, history_name, limits_for, measure, project,
 };
+pub use provider::{
+    BUILT_IN_PROVIDERS, CodexPipe, CodexPipeProvider, CodexPipeSettings, Expected,
+    GLOBAL_INSTRUCTIONS, check_started,
+};
+pub use quip_codex_pipe::ServiceTier;
+pub use stream::{CodexPipeStream, ECHO_TURN, HeldCall, PURITY, SETTLE, foreign_name};
