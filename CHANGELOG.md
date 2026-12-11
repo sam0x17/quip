@@ -70,6 +70,48 @@ journal format or the library APIs.
   move finished agents' worktrees. A daemon, print mode, a terminal chat and
   `quip doctor` on a moved directory print the rebind command.
   [Move a state or config directory](https://github.com/sam0x17/quip/blob/main/docs/development.md#move-a-state-or-config-directory)
+- Pi's `SYSTEM.md` and `APPEND_SYSTEM.md` files shape the system prompt. A
+  global `SYSTEM.md` in `~/.quip` or Pi's agent directory replaces Quip's
+  built-in instructions, a global `APPEND_SYSTEM.md` follows the custom
+  prompt, and a project `APPEND_SYSTEM.md` comes first among the project
+  instructions. A project `SYSTEM.md` only produces a diagnostic.
+- Pi's preferences apply without a restart. A turn reads `[context]`
+  (automatic compaction, the reserve and the recent tail) and `[thinking]`
+  (the default level and a level per model) when it starts.
+  `[images] block_images` sends Pi's `Image reading is disabled.` in place of
+  images from the next model request, `[goals] resume_after_restart = false`
+  pauses running and waiting goals when the daemon next starts, and terminals
+  read `[ui]` when they start. Save receipts and `quip settings show --json`
+  report these as the apply classes `next_turn`, `next_use` and `client`.
+  [Saved settings and user services](https://github.com/sam0x17/quip/blob/main/docs/development.md#saved-settings-and-user-services)
+- `/pi-settings` opens Pi's settings list with the rows Quip implements:
+  Auto-compact, Block images, Editor padding, Autocomplete max items, Hide
+  thinking, Quiet startup, Double-escape action, Tree filter mode, Default
+  thinking level per model and TUI mode. Each change applies at once and is
+  saved at once. Its saves and Ctrl+T's run one at a time in the order they
+  were made. Like Ctrl+S in `/thinking`, they change only their own key, keep
+  the file's comments and never create a settings file. A change to a key
+  that another client changed meanwhile is not saved, and the row goes back.
+  [Terminal preferences](https://github.com/sam0x17/quip/blob/main/docs/development.md#terminal-preferences)
+- A chat without a thinking level of its own takes the level saved for its
+  model in `[thinking.models]`, else `[thinking].default`, else the backend's
+  `high`, clamped to the model's levels as Pi clamps them, and
+  `[thinking].default` takes any of Pi's seven levels. Ctrl+S in `/thinking`
+  saves the selected level as the default, and `/thinking` marks the default
+  level. Each chat's model state reports the default level it would take and
+  the context policy at its own ceiling: whether compaction is automatic,
+  the trigger, and the reserve and recent tail in effect and as configured.
+  `GetDisplayProfile` reports the daemon's, and the footer's ` (auto)`
+  follows a saved change at once.
+- `/settings` shows the inference backend, the context policy and its
+  budgets, the default thinking level, goal recovery, MCP servers and
+  extensions, and hands over to `/pi-settings`.
+- `quip setup --import-qwen-pi` imports Pi's thinking, compaction, terminal
+  and image preferences.
+- A failed model request shows as Pi's failed reply, with a red `Error:`
+  line, and a scheduled retry counts down in the dock as Pi's does.
+- With automatic compaction off, a run that outgrows the model's context
+  blocks instead of compacting, and `/compact` still works.
 
 ### Changed
 
@@ -115,6 +157,14 @@ journal format or the library APIs.
   hides one item; Alt+O does the same from the keyboard. Thinking is hidden by
   default, and Ctrl+T shows or hides it. The `Pi 1.8` transcript preset in
   `/settings` and the `[appearance.collapse]` switches bring back Pi's boxes.
+- Without `--tui-mode`, a terminal chat starts in `[ui] tui_mode`, fullscreen
+  unless the settings say `regular`. The flag never changes the setting.
+- Earlier builds refuse a settings file whose `[thinking].default` is
+  `minimal`, `medium` or `max`, and ignore
+  `[goals] resume_after_restart = false` and `[images] block_images = true`.
+  Before rolling back, set another default level, pause the goals that
+  should stay stopped, and continue only chats whose images may reach the
+  model.
 
 ### Fixed
 
@@ -124,17 +174,23 @@ journal format or the library APIs.
   schemas 1.125 tokens per byte, about 30,800 tokens, above the 24,576-token
   compaction trigger, where the Qwen4 tokenizer counts about 7,300. They are
   now estimated at two tokens per five bytes. With a `tokenizer_endpoint`,
-  Quip counts them exactly when a compaction needs them, once per prompt and
-  tool set. A context too small for them stops the turn before calling the
-  model and names the context that fits, the browser's share and the
-  tokenizer setting.
+  the backend's tokenizer counts them before a turn's first request when the
+  estimate is above 32,768 tokens or leaves the chat's context ceiling no
+  room, and before a turn or `/compact` compacts. The daemon keeps up to 32
+  counts in memory until it stops, each for one prompt and tool set, model,
+  request protocol, reasoning setting and output limit, and does not retry a
+  failed count for a minute. A context too small for them stops the turn
+  before calling the model and names the context that fits, the browser's
+  share and the tokenizer setting.
   [Development chats](https://github.com/sam0x17/quip/blob/main/docs/development.md#development-chats)
 - `quip session import` into a 32,768-token chat now has about 12,500 usable
   tokens. It had about 5,300, below the 8,192 an import needs, so every import
   was refused.
-
-### Fixed
-
+- `quip setup` no longer refuses a change between two large settings
+  documents: the record it keeps until the change finishes may now be four
+  times the settings document limit plus 512 KiB. Earlier builds refuse a
+  record over 512 KiB, so finish or undo an interrupted setup before rolling
+  back.
 - A settings save, or a step of a Quip update, could keep its lock for a
   moment after it finished if Quip was starting another process at the time.
   A `quip setup` or update right after it could then fail, saying that another
