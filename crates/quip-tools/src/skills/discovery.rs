@@ -350,17 +350,14 @@ impl Walker<'_> {
         }
     }
 
+    /// Stops the walk at a limit: while project roots are walked only them,
+    /// so the roots searched after them still load, and otherwise every root.
     fn exhaust(&mut self, path: &Path, message: &'static str) {
-        self.exhausted = true;
-        self.warn(path, message);
-    }
-
-    /// Stops the project roots, and only them.
-    fn exhaust_project(&mut self, path: &Path) {
-        if let Some(project) = &mut self.project {
-            project.exhausted = true;
+        match &mut self.project {
+            Some(project) => project.exhausted = true,
+            None => self.exhausted = true,
         }
-        self.warn(path, PROJECT_LIMIT);
+        self.warn(path, message);
     }
 
     /// Whether traversal of the current root must stop.
@@ -375,8 +372,8 @@ impl Walker<'_> {
 
     /// Charges `amount` against a limit of which `used` is spent and, while
     /// project roots are walked, against their quarter of it, which
-    /// `project` selects. Running out of the quarter stops only the project
-    /// roots.
+    /// `project` selects. Running out of either while project roots are
+    /// walked stops only them.
     fn charge(
         &mut self,
         path: &Path,
@@ -391,7 +388,7 @@ impl Walker<'_> {
         if let Some(share) = &mut self.project {
             let spent = project(share);
             if amount > quarter(limit).saturating_sub(*spent) {
-                self.exhaust_project(path);
+                self.exhaust(path, PROJECT_LIMIT);
                 return false;
             }
             *spent += amount;
@@ -438,8 +435,9 @@ impl Walker<'_> {
     }
 
     /// Walks the chat's project roots within their share of the limits.
-    /// Running out of it stops only the project roots, so roots searched
-    /// before or after them are not starved, whichever comes first.
+    /// Reaching a limit, their share or what is left of a limit, stops only
+    /// the project roots, so roots searched before or after them are not
+    /// starved, whichever comes first.
     fn visit_projects(&mut self, roots: &[Root]) -> Result<(), SkillError> {
         self.project = Some(ProjectUse::default());
         for root in roots {
@@ -760,7 +758,7 @@ impl Walker<'_> {
             .as_ref()
             .is_some_and(|project| project.skills >= quarter(self.limits.max_skills))
         {
-            self.exhaust_project(origin);
+            self.exhaust(origin, PROJECT_LIMIT);
             return Ok(());
         }
         let descriptor = SkillDescriptor {

@@ -4466,11 +4466,13 @@ Project roots may use at most a quarter of each discovery limit, 128 skills,
 repository cannot crowd out the global roots, also when a trusted folder's
 come first; past that, `project skill limit
 reached; later project skills were not loaded` appears under `[Skill
-warnings]`, naming the first project skill left out. The 64 KiB the
-model's skill index may take is not divided: once it is full, discovery
-stops with `skill metadata index byte limit reached`, and the roots it would
-have searched next, which for a trusted folder can be the user's, offer
-nothing. A file that is not a
+warnings]`, naming the first project skill left out. Reaching what is left
+of a shared limit while the project roots are searched stops only them too,
+so the roots searched after them, the built-in skills for any folder and
+every other root for a trusted one, still load what fits. The 64 KiB the model's
+skill index may take is not divided: a skill that does not fit is reported
+with `skill metadata index byte limit reached`, and outside the project
+roots discovery stops there. A file that is not a
 skill, a disabled skill or a duplicate name never counts toward a skill limit.
 Discovery runs when each turn starts, so a new project skill reaches the model
 at the chat's next turn, and the slash menu when the chat opens or after

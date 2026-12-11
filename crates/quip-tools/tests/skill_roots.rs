@@ -816,6 +816,71 @@ fn a_trusted_folders_project_roots_keep_to_their_quarter_of_the_limits() {
     assert_eq!(catalog.diagnostics.last().unwrap().message, PROJECT_LIMIT);
 }
 
+/// The limits a turn discovers with: the model's skill index takes at most
+/// 64 KiB.
+fn turn_limits() -> DiscoveryLimits {
+    DiscoveryLimits {
+        max_index_bytes: 64 * 1024,
+        ..DiscoveryLimits::default()
+    }
+}
+
+/// Each diagnostic's path and message.
+fn warnings(catalog: &SkillCatalog) -> Vec<(PathBuf, &str)> {
+    catalog
+        .diagnostics
+        .iter()
+        .map(|diagnostic| (diagnostic.path.clone(), diagnostic.message.as_str()))
+        .collect()
+}
+
+#[test]
+fn a_project_skill_too_large_for_the_index_stops_only_the_project_roots() {
+    let roots = Roots::new();
+    let builtin = roots.base.join("builtin");
+    roots.skill(roots.home.join(".agents/skills/edit/SKILL.md"), "edit");
+    roots.skill(roots.home.join(".codex/skills/review/SKILL.md"), "review");
+    roots.skill(builtin.join("shipped/SKILL.md"), "shipped");
+    let big = roots.cwd.join(".agents/skills/big/SKILL.md");
+    write(
+        &big,
+        &format!(
+            "---\nname: big\ndescription: {}\n---\n# big\n",
+            "x".repeat(70 * 1024)
+        ),
+    );
+    roots.skill(roots.cwd.join(".agents/skills/later/SKILL.md"), "later");
+    let paths = roots.paths().with_builtin(&builtin);
+    let global = [
+        ("edit", "user"),
+        ("review", "codex"),
+        ("shipped", "builtin"),
+    ];
+
+    // An unreviewed project's skill that the index has no room for stops
+    // the project roots, and the built-in skills after them still load.
+    let untrusted = discover(&paths, &SkillSettings::default(), &turn_limits()).unwrap();
+    assert_eq!(listed(&untrusted), global);
+    assert_eq!(
+        warnings(&untrusted),
+        [(big.clone(), "skill metadata index byte limit reached")]
+    );
+
+    // A trusted folder's project roots come first, and every root after them
+    // still loads.
+    let trusted = discover(
+        &paths.with_project_first(true),
+        &SkillSettings::default(),
+        &turn_limits(),
+    )
+    .unwrap();
+    assert_eq!(listed(&trusted), global);
+    assert_eq!(
+        warnings(&trusted),
+        [(big, "skill metadata index byte limit reached")]
+    );
+}
+
 #[test]
 fn only_a_skill_that_would_load_reaches_a_skill_limit() {
     let roots = Roots::new();
