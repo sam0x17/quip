@@ -30,7 +30,22 @@
         "type": "input_text",
         "text": "You are Quip."
       }
-    ]
+    ],
+    "internal_chat_message_metadata_passthrough": {
+      "turn_id": "auto-compact-0",
+      "create_time": 1765400000.25,
+      "content_item_kinds": [
+        "model.base_instructions"
+      ],
+      "content_item_metadata": [
+        {
+          "provenance": {
+            "hook": false,
+            "type": "harness"
+          }
+        }
+      ]
+    }
   },
   {
     "type": "message",
@@ -42,18 +57,31 @@
       },
       {
         "type": "input_image",
-        "image_url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAQAAAADCAYAAAC09K7GAAAAPklEQVR4AQEzAMz/AChQeP8oUHj/KFB4/yhQeP8AKFB4/yhQeP8oUHj/KFB4/wAoUHj/KFB4/yhQeP8oUHj/P/EXNSvJTRsAAAAASUVORK5CYII="
+        "image_url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAQAAAADCAYAAAC09K7GAAAAPklEQVR4AQEzAMz/AChQeP8oUHj/KFB4/yhQeP8AKFB4/yhQeP8oUHj/KFB4/wAoUHj/KFB4/yhQeP8oUHj/P/EXNSvJTRsAAAAASUVORK5CYII=",
+        "detail": "original"
       },
       {
         "type": "input_image",
-        "image_url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAEElEQVR4AQEFAPr/AChQeP8DhAHwYchg3gAAAABJRU5ErkJggg=="
+        "image_url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAEElEQVR4AQEFAPr/AChQeP8DhAHwYchg3gAAAABJRU5ErkJggg==",
+        "detail": "original"
       },
       {
         "type": "input_image",
-        "image_url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAC7gAAAAKCAYAAAAkEBP9AAACn0lEQVR4Ae3AA6AkWZbG8f937o3IzKdyS2Oubdu2bdu2bdu2bWmMnpZKr54yMyLu+Xa3anqmhztr1a8++q0/2Vx11VVXXXXVVVddddVVV1111VVXXXXVVVddddVVV1111VVXXXXVVVddddVVV1111VVXXXXVVVddddV/L4Krrrrqqquuuuqqq6666qqrrrrqqquuuuqqq6666qqrrrrqqquuuuqqq6666qqrrrrqqquuuuqqq67670dw1VVXXXXVVVddddVVV1111VVXXXXVVVddddVVV1111VVXXXXVVVddddVVV1111VVXXXXVVVddddVV//0Irrrqqquuuuqqq6666qqrrrrqqquuuuqqq6666qqrrrrqqquuuuqqq6666qqrrrrqqquuuuqqq6666r8fwVVXXXXVVVddddVVV1111VVXXXXVVVddddVVV1111VVXXXXVVVddddVVV1111VVXXXXVVVddddVVV/33I7jqqquuuuqqq6666qqrrrrqqquuuuqqq6666qqrrrrqqquuuuqqq6666qqrrrrqqquuuuqqq6666qr/fgRXXXXVVVddddVVV1111VVXXXXVVVddddVVV1111VVXXXXVVVddddVVV1111VVXXXXVVVddddVVV13134/gqquuuuqqq6666qqrrrrqqquuuuqqq6666qqrrrrqqquuuuqqq6666qqrrrrqqquuuuqqq6666qqr/vsRXHXVVVddddVVV1111VVXXXXVVVddddVVV1111VVXXXXVVVddddVVV1111VVXXXXVVVddddVVV1111X8/gquuuuqqq6666qqrrrrqqquuuuqqq6666qqrrrrqqquuuuqqq6666qqrrrrqqquuuuqqq6666qqrrvrvxz8CRhICBss66PAAAAAASUVORK5CYII="
+        "image_url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAC7gAAAAKCAYAAAAkEBP9AAACn0lEQVR4Ae3AA6AkWZbG8f937o3IzKdyS2Oubdu2bdu2bdu2bWmMnpZKr54yMyLu+Xa3anqmhztr1a8++q0/2Vx11VVXXXXVVVddddVVV1111VVXXXXVVVddddVVV1111VVXXXXVVVddddVVV1111VVXXXXVVVddddV/L4Krrrrqqquuuuqqq6666qqrrrrqqquuuuqqq6666qqrrrrqqquuuuqqq6666qqrrrrqqquuuuqqq67670dw1VVXXXXVVVddddVVV1111VVXXXXVVVddddVVV1111VVXXXXVVVddddVVV1111VVXXXXVVVddddVV//0Irrrqqquuuuqqq6666qqrrrrqqquuuuqqq6666qqrrrrqqquuuuqqq6666qqrrrrqqquuuuqqq6666r8fwVVXXXXVVVddddVVV1111VVXXXXVVVddddVVV1111VVXXXXVVVddddVVV1111VVXXXXVVVddddVVV/33I7jqqquuuuqqq6666qqrrrrqqquuuuqqq6666qqrrrrqqquuuuqqq6666qqrrrrqqquuuuqqq6666qr/fgRXXXXVVVddddVVV1111VVXXXXVVVddddVVV1111VVXXXXVVVddddVVV1111VVXXXXVVVddddVVV13134/gqquuuuqqq6666qqrrrrqqquuuuqqq6666qqrrrrqqquuuuqqq6666qqrrrrqqquuuuqqq6666qqr/vsRXHXVVVddddVVV1111VVXXXXVVVddddVVV1111VVXXXXVVVddddVVV1111VVXXXXVVVddddVVV1111X8/gquuuuqqq6666qqrrrrqqquuuuqqq6666qqrrrrqqquuuuqqq6666qqrrrrqqquuuuqqq6666qqrrvrvxz8CRhICBss66PAAAAAASUVORK5CYII=",
+        "detail": "original"
       }
     ],
-    "id": "msg_codex01"
+    "id": "msg_codex01",
+    "internal_chat_message_metadata_passthrough": {
+      "turn_id": "auto-compact-0",
+      "create_time": 1765400000.25,
+      "content_item_kinds": [
+        "unknown",
+        "unknown",
+        "unknown",
+        "unknown"
+      ]
+    }
   },
   {
     "type": "reasoning",
@@ -65,7 +93,10 @@
       }
     ],
     "encrypted_content": "gAAAA-golden-rs_golden_1",
-    "content": null
+    "content": null,
+    "internal_chat_message_metadata_passthrough": {
+      "turn_id": "auto-compact-0"
+    }
   },
   {
     "type": "message",
@@ -87,7 +118,13 @@
         ]
       }
     ],
-    "phase": "commentary"
+    "phase": "commentary",
+    "internal_chat_message_metadata_passthrough": {
+      "turn_id": "auto-compact-0",
+      "content_item_kinds": [
+        "unknown"
+      ]
+    }
   },
   {
     "type": "function_call",
@@ -96,13 +133,20 @@
     "call_id": "call_golden_1",
     "name": "read",
     "arguments": "{\"path\": \"a.txt\",  \"n\": 1}",
-    "namespace": "quip"
+    "namespace": "quip",
+    "internal_chat_message_metadata_passthrough": {
+      "turn_id": "auto-compact-0"
+    }
   },
   {
     "type": "function_call_output",
     "call_id": "call_golden_1",
     "output": "contents of a.txt",
-    "id": "fco_codex02"
+    "id": "fco_codex02",
+    "internal_chat_message_metadata_passthrough": {
+      "turn_id": "auto-compact-0",
+      "create_time": 1765400000.25
+    }
   },
   {
     "type": "message",
@@ -113,7 +157,14 @@
         "text": "The user stepped away."
       }
     ],
-    "id": "msg_codex03"
+    "id": "msg_codex03",
+    "internal_chat_message_metadata_passthrough": {
+      "turn_id": "auto-compact-0",
+      "create_time": 1765400000.25,
+      "content_item_kinds": [
+        "unknown"
+      ]
+    }
   },
   {
     "type": "message",
@@ -125,7 +176,13 @@
       }
     ],
     "phase": "final_answer",
-    "id": "msg_codex04"
+    "id": "msg_codex04",
+    "internal_chat_message_metadata_passthrough": {
+      "turn_id": "auto-compact-0",
+      "content_item_kinds": [
+        "unknown"
+      ]
+    }
   },
   {
     "type": "message",
@@ -136,7 +193,14 @@
         "text": "And now?"
       }
     ],
-    "id": "msg_codex05"
+    "id": "msg_codex05",
+    "internal_chat_message_metadata_passthrough": {
+      "turn_id": "auto-compact-0",
+      "create_time": 1765400000.25,
+      "content_item_kinds": [
+        "unknown"
+      ]
+    }
   },
   {
     "type": "function_call",
@@ -144,7 +208,10 @@
     "name": "write",
     "arguments": "{\"n\":2}",
     "namespace": "quip",
-    "id": "fc_codex06"
+    "id": "fc_codex06",
+    "internal_chat_message_metadata_passthrough": {
+      "turn_id": "auto-compact-0"
+    }
   },
   {
     "type": "function_call_output",
@@ -156,10 +223,15 @@
       },
       {
         "type": "input_image",
-        "image_url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAHUlEQVR4AQESAO3/AChQeP8oUHj/AChQeP8oUHj/QFQHvXS6LicAAAAASUVORK5CYII="
+        "image_url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAHUlEQVR4AQESAO3/AChQeP8oUHj/AChQeP8oUHj/QFQHvXS6LicAAAAASUVORK5CYII=",
+        "detail": "original"
       }
     ],
-    "id": "fco_codex07"
+    "id": "fco_codex07",
+    "internal_chat_message_metadata_passthrough": {
+      "turn_id": "auto-compact-0",
+      "create_time": 1765400000.25
+    }
   },
   {
     "type": "message",
@@ -170,6 +242,13 @@
         "text": "Go on."
       }
     ],
-    "id": "msg_codex08"
+    "id": "msg_codex08",
+    "internal_chat_message_metadata_passthrough": {
+      "turn_id": "auto-compact-0",
+      "create_time": 1765400000.25,
+      "content_item_kinds": [
+        "unknown"
+      ]
+    }
   }
 ]

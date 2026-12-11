@@ -56,7 +56,9 @@
 //! thread's history, and echoes them, only for a model on the Responses
 //! Lite shape or a provider with incremental tools; for any other it sends
 //! the system prompt as the request's first item and the tools in its
-//! `tools`. Tool calls become `item/tool/call` requests that it
+//! `tools`. Every item it records carries the history metadata Codex
+//! stamps on that kind, which it leaves out of a request to any provider
+//! but OpenAI. Tool calls become `item/tool/call` requests that it
 //! holds until answered or interrupted, and records their outputs in the
 //! calls' order whatever order the answers come in; it counts the answers, and counts as
 //! executed by Codex every call that names no declared dynamic tool, which
@@ -94,7 +96,7 @@ use std::{
     os::unix::{ffi::OsStrExt, fs::PermissionsExt},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard, Weak},
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
@@ -111,6 +113,8 @@ use tokio_tungstenite::tungstenite::{
 const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 const MAX_FRAME_HEADER: &str = "x-codex-websocket-max-unfragmented-message-bytes";
 const ECHO_TURN_PREFIX: &str = "auto-compact-";
+/// The field of Codex's history metadata on a recorded item.
+const HISTORY_METADATA: &str = "internal_chat_message_metadata_passthrough";
 /// The providers that keep a thread's tools in its history on any model
 /// (`core/src/session/step_context.rs`).
 const TOOLS_IN_HISTORY_PROVIDERS: [&str; 3] = ["amazon-bedrock", "amazon-bedrock-runtime", "gcp"];
@@ -1160,13 +1164,16 @@ fn catalog_lite(path: &Path, model: &str) -> bool {
 /// there, the dynamic tools, sorted by name, and the base instructions as a
 /// developer message (other threads get them in each request instead), and
 /// the global AGENTS.md as a user message when there is one (CP §2.1,
-/// §9.3). The echo scenarios add what an impure thread would hold.
+/// §9.3), each stamped as the first injected items' echoes are. The echo
+/// scenarios add what an impure thread would hold.
 fn scaffold(
     state: &mut State,
     params: &Value,
     declarations: &[Value],
     in_history: bool,
 ) -> Vec<Value> {
+    let turn = format!("{ECHO_TURN_PREFIX}0");
+    let harness = json!({"hook": false, "type": "harness"});
     let mut scaffold = Vec::new();
     if in_history && !declarations.is_empty() {
         let mut tools = declarations.to_vec();
@@ -1185,25 +1192,40 @@ fn scaffold(
     }
     if in_history {
         let id = state.item_id("msg");
-        scaffold.push(json!({
-            "type": "message", "id": id, "role": "developer",
-            "content": [{"type": "input_text", "text": params["baseInstructions"]}],
-        }));
+        scaffold.push(stamp(
+            json!({
+                "type": "message", "id": id, "role": "developer",
+                "content": [{"type": "input_text", "text": params["baseInstructions"]}],
+            }),
+            &turn,
+            true,
+            Some(("model.base_instructions", harness)),
+        ));
     }
     if state.scenario == Scenario::EchoExtraDeveloper {
         let id = state.item_id("msg");
-        scaffold.push(json!({
-            "type": "message", "id": id, "role": "developer",
-            "content": [{"type": "input_text", "text": "<permissions instructions>"}],
-        }));
+        scaffold.push(stamp(
+            json!({
+                "type": "message", "id": id, "role": "developer",
+                "content": [{"type": "input_text", "text": "<permissions instructions>"}],
+            }),
+            &turn,
+            true,
+            None,
+        ));
     }
     if let Ok(text) = std::fs::read_to_string(state.home.join("AGENTS.md")) {
         let id = state.item_id("msg");
-        scaffold.push(json!({
-            "type": "message", "id": id, "role": "user",
-            "content": [{"type": "input_text",
-                         "text": format!("# AGENTS.md instructions\n\n<INSTRUCTIONS>\n{text}\n</INSTRUCTIONS>")}],
-        }));
+        scaffold.push(stamp(
+            json!({
+                "type": "message", "id": id, "role": "user",
+                "content": [{"type": "input_text",
+                             "text": format!("# AGENTS.md instructions\n\n<INSTRUCTIONS>\n{text}\n</INSTRUCTIONS>")}],
+            }),
+            &turn,
+            true,
+            Some(("agents_md.instructions", json!({"type": "agents_md"}))),
+        ));
     }
     scaffold
 }
@@ -1231,6 +1253,50 @@ fn declarations(tools: &[(String, String, Value)]) -> Vec<Value> {
                    "tools": functions})
         })
         .collect()
+}
+
+/// `item` with the history metadata Codex records it with on turn
+/// `turn_id` (`internal_chat_message_metadata_passthrough`), holding the
+/// fields real 0.175.0 sets on each kind in the spike's captures: the turn
+/// on every message, call, output and reasoning item; a creation time on
+/// every message but an injected assistant one, on every output and on the
+/// model's own calls; for a message, one content kind per part, `unknown`
+/// unless `special` gives the kind and provenance of one of Codex's own
+/// records. Tool declarations carry none.
+fn stamp(mut item: Value, turn_id: &str, injected: bool, special: Option<(&str, Value)>) -> Value {
+    let kind = item["type"].as_str().unwrap_or_default().to_owned();
+    let created = match kind.as_str() {
+        "message" => !(injected && item["role"] == "assistant"),
+        "function_call" => !injected,
+        "function_call_output" => true,
+        "reasoning" => false,
+        _ => return item,
+    };
+    let mut metadata = Map::new();
+    metadata.insert("turn_id".into(), json!(turn_id));
+    if created {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs_f64();
+        metadata.insert("create_time".into(), json!(now));
+    }
+    if kind == "message" {
+        let parts = item["content"].as_array().map_or(0, Vec::len);
+        let (name, provenance) = match special {
+            Some((name, provenance)) => (name, Some(provenance)),
+            None => ("unknown", None),
+        };
+        metadata.insert("content_item_kinds".into(), json!(vec![name; parts]));
+        if let Some(provenance) = provenance {
+            let each = json!({ "provenance": provenance });
+            metadata.insert("content_item_metadata".into(), json!(vec![each; parts]));
+        }
+    }
+    if let Some(object) = item.as_object_mut() {
+        object.insert(HISTORY_METADATA.into(), Value::Object(metadata));
+    }
+    item
 }
 
 /// CP §6.2's normalizations of an injected item: an id where there is
@@ -1297,6 +1363,10 @@ fn inject(state: &mut State, client: usize, id: &Value, params: &Value, bytes: u
     }
     let echo_turn = format!("{ECHO_TURN_PREFIX}{}", thread.injects);
     thread.injects += 1;
+    let items: Vec<Value> = items
+        .into_iter()
+        .map(|item| stamp(item, &echo_turn, true, None))
+        .collect();
     let mut echoes = Vec::new();
     if !thread.scaffold_echoed {
         thread.scaffold_echoed = true;
@@ -1394,7 +1464,8 @@ fn turn_start(state: &mut State, client: usize, id: &Value, params: &Value) {
 /// The request Codex would send now: the system prompt first unless the
 /// thread keeps it in its history (`client.rs`, `build_responses_request`),
 /// then scaffold plus history, with orphan calls given an `aborted` output
-/// and orphan outputs dropped (CP §6.2).
+/// and orphan outputs dropped (CP §6.2), and Codex's history metadata only
+/// as much as `build_responses_request` leaves for the thread's provider.
 fn request_input(thread: &Thread) -> Vec<Value> {
     let calls: HashSet<&str> = thread
         .history
@@ -1425,6 +1496,20 @@ fn request_input(thread: &Thread) -> Vec<Value> {
         if item["type"] == "function_call" && !outputs.contains(call_id) {
             input.push(json!({"type": "function_call_output", "call_id": call_id,
                               "output": "aborted"}));
+        }
+    }
+    let openai = thread.provider == "openai";
+    for item in &mut input {
+        let Some(object) = item.as_object_mut() else {
+            continue;
+        };
+        if !openai {
+            object.remove(HISTORY_METADATA);
+        } else if !thread.lite
+            && let Some(Value::Object(metadata)) = object.get_mut(HISTORY_METADATA)
+        {
+            // Only Responses Lite takes per-content attribution.
+            metadata.remove("content_item_metadata");
         }
     }
     input
@@ -1644,7 +1729,7 @@ fn emit(state: &mut State, thread_id: &str, turn_id: &str, output: Output) {
             );
             return;
         }
-        Output::Item(item) => item,
+        Output::Item(item) => stamp(item, turn_id, false, None),
     };
     if item["type"] == "message" {
         // Per-item progress the client opts out of.
@@ -1773,7 +1858,7 @@ fn finish(
         );
     }
     for output in answered.iter().cloned() {
-        let output = normalize(state, output);
+        let output = stamp(normalize(state, output), turn_id, false, None);
         if let Some(thread) = state.threads.get_mut(thread_id) {
             thread.history.push(output.clone());
         }
@@ -1833,7 +1918,7 @@ fn resume(state: &mut State, thread_id: &str) {
         records[..outputs].sort_by_key(position);
     }
     for record in records {
-        let record = normalize(state, record);
+        let record = stamp(normalize(state, record), &turn_id, true, None);
         if let Some(thread) = state.threads.get_mut(thread_id) {
             thread.history.push(record.clone());
         }
@@ -2111,8 +2196,21 @@ fn settle_interrupt(state: &mut State, thread_id: &str, turn_id: &str) {
         records.push(json!({"type": "function_call_output", "call_id": call_id,
                             "output": "dynamic tool call was cancelled before receiving a response"}));
     }
-    records.push(json!({"type": "message", "role": "user",
-                        "content": [{"type": "input_text", "text": "<turn_aborted>"}]}));
+    let aborted = json!({"type": "message", "role": "user",
+                         "content": [{"type": "input_text", "text": "<turn_aborted>"}]});
+    let mut records: Vec<Value> = records
+        .into_iter()
+        .map(|record| stamp(record, &turn_id, false, None))
+        .collect();
+    records.push(stamp(
+        aborted,
+        &turn_id,
+        false,
+        Some((
+            "generic.turn_aborted",
+            json!({"hook": false, "type": "harness"}),
+        )),
+    ));
     for record in records {
         let record = normalize(state, record);
         if let Some(thread) = state.threads.get_mut(&thread_id) {

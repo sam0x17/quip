@@ -13,7 +13,9 @@ use codex_fake::*;
 use quip_models::{
     AssistantPart, ErrorKind, RequestMessage, TransientCause,
     wire::{
-        codex_pipe::{CodexPipeSettings, PURITY, PureCatalog, RATE_LIMIT_FLOOR_MS},
+        codex_pipe::{
+            CodexPipeSettings, HISTORY_METADATA, PURITY, PureCatalog, RATE_LIMIT_FLOOR_MS,
+        },
         seals::SealMemory,
     },
 };
@@ -358,10 +360,49 @@ fn data_url(media_type: &str, bytes: &[u8]) -> String {
 /// A 1 x 1 GIF, which Codex always re-encodes as PNG.
 const GIF: &[u8] = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff!\xf9\x04\x01\x00\x00\x00\x00,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02D\x01\x00;";
 
-/// The items as Codex 0.175.0 records them, with every normalization of CP
-/// §6.2 the projection leaves it: an id on each item without one, `content`
-/// and `encrypted_content` on reasoning, no image `detail` on a Lite model,
-/// and a GIF re-encoded as PNG. Ids are numbered for the golden.
+/// When Codex recorded the golden's items, in its history metadata.
+const RECORDED: f64 = 1_765_400_000.25;
+
+/// The history metadata Codex 0.175.0 stamps on an item injected on turn
+/// `auto-compact-0`, as the spike's captures of the real binary show it:
+/// the turn on every message, call, output and reasoning item; a creation
+/// time on every message but an assistant one, and on every output; for a
+/// message, one content kind per part, `unknown` unless `special` gives the
+/// kind and provenance of one of Codex's own records.
+fn history_metadata(item: &Value, special: Option<(&str, Value)>) -> Option<Value> {
+    let kind = item["type"].as_str()?;
+    let created = match kind {
+        "message" => item["role"] != "assistant",
+        "function_call_output" => true,
+        "function_call" | "reasoning" => false,
+        _ => return None,
+    };
+    let mut metadata = json!({"turn_id": "auto-compact-0"});
+    if created {
+        metadata["create_time"] = json!(RECORDED);
+    }
+    if kind == "message" {
+        let parts = item["content"].as_array().map_or(0, Vec::len);
+        let (name, provenance) = match special {
+            Some((name, provenance)) => (name, Some(provenance)),
+            None => ("unknown", None),
+        };
+        metadata["content_item_kinds"] = json!(vec![name; parts]);
+        if let Some(provenance) = provenance {
+            metadata["content_item_metadata"] =
+                json!(vec![json!({"provenance": provenance}); parts]);
+        }
+    }
+    Some(metadata)
+}
+
+/// The items as Codex 0.175.0 records them, in the shapes the spike's
+/// captures of the real binary show, with every normalization of CP §6.2
+/// the projection leaves it: an id on each item without one, `content` and
+/// `encrypted_content` on reasoning, a GIF re-encoded as PNG, and Codex's
+/// history metadata on each item. Images keep the `original` detail they
+/// were sent with, as Codex records it for a model with its unified image
+/// budget. Ids are numbered for the golden.
 fn as_codex_records(items: &[Value]) -> Vec<Value> {
     let mut next = 0;
     items
@@ -394,7 +435,6 @@ fn as_codex_records(items: &[Value]) -> Vec<Value> {
                     .filter(|part| part["type"] == "input_image")
                 {
                     let part = part.as_object_mut().unwrap();
-                    part.remove("detail");
                     if part["image_url"]
                         .as_str()
                         .is_some_and(|url| url.starts_with("data:image/gif"))
@@ -402,6 +442,9 @@ fn as_codex_records(items: &[Value]) -> Vec<Value> {
                         part.insert("image_url".into(), json!(data_url("image/png", &png(1, 1))));
                     }
                 }
+            }
+            if let Some(metadata) = history_metadata(&item, None) {
+                item[HISTORY_METADATA] = metadata;
             }
             item
         })
@@ -577,14 +620,24 @@ async fn the_projection_and_codex_records_of_it_match_the_goldens() {
         in_history: true,
         agents: false,
     };
-    // The scaffold as Codex records it, its tools sorted by name.
+    // The scaffold as Codex records it, its tools sorted by name, and the
+    // system prompt marked as Codex's own.
+    let mut instructions = json!({"type": "message", "id": "msg_codex", "role": "developer",
+                                  "content": [{"type": "input_text", "text": "You are Quip."}]});
+    instructions[HISTORY_METADATA] = history_metadata(
+        &instructions,
+        Some((
+            "model.base_instructions",
+            json!({"hook": false, "type": "harness"}),
+        )),
+    )
+    .unwrap();
     let mut records = vec![
         json!({"type": "additional_tools", "id": "at_codex", "role": "developer", "tools": [
             {"type": "namespace", "name": "quip", "description": "Quip tools", "tools": [
                 {"type": "function", "name": history_name("read")},
                 {"type": "function", "name": history_name("write")}]}]}),
-        json!({"type": "message", "id": "msg_codex", "role": "developer",
-               "content": [{"type": "input_text", "text": "You are Quip."}]}),
+        instructions,
     ];
     records.extend(as_codex_records(&sent));
     golden("codex_records", &json!(records));
