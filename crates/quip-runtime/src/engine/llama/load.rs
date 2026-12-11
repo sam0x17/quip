@@ -50,7 +50,7 @@ use super::{
     GpuRead, LlamaError, ModelState, Router,
     gpu::{Admission, GpuState, LoadNeed, NeedSource, admission},
     idle::{Activity, GpuWait},
-    placement::{Mark, PlacementCheck, Verdict, Worker, WorkerVram, classify},
+    placement::{Evidence, Mark, PlacementCheck, Verdict, Worker, WorkerVram},
     vram::{ExpectedVram, FullLoad},
 };
 use crate::capacity::{
@@ -259,6 +259,12 @@ pub(super) enum LoadError {
 }
 
 /// What full GPU offload checks around each load.
+/// The persistent notice of a split load llama.cpp kept without pipeline
+/// parallelism (design section 2.6).
+pub(super) const PIPELINE_OFF_NOTICE: &str = "llama.cpp turned pipeline parallelism off for this \
+     load because its compute buffers did not fit with it on, so prompts prefill more slowly. A \
+     capacity probe finds a context that fits with it on.";
+
 pub(super) struct Offload {
     pub placement: PlacementCheck,
     /// Reads the host and GPU without creating a CUDA context.
@@ -535,13 +541,19 @@ impl Loader {
         }
     }
 
-    /// The free GPU memory a load needs, or nothing without GPU offload or
-    /// when partial offload may put what does not fit on the CPU.
+    /// The free GPU memory a load needs, or nothing without GPU offload,
+    /// when partial offload may put what does not fit on the CPU, or for a
+    /// split across several GPUs.
     fn need(&self) -> Option<LoadNeed> {
         if self.keep_partial {
             return None;
         }
         let offload = self.offload.as_ref()?;
+        // A split needs memory on each of its GPUs, which one reading of
+        // the first does not cover; it waits only for other compute jobs.
+        if offload.placement.split() {
+            return None;
+        }
         let (mib, source) = match (offload.expected.last(), offload.estimate) {
             // A load that fit with less than the reserve free does not wait
             // for more.
@@ -715,16 +727,23 @@ impl Loader {
                 used_mib,
                 expected_mib: last.worker_mib,
             });
-        let verdict = classify(placement.expected(), report, resident, vram);
-        if verdict == Verdict::Full {
+        let verdict = placement.classify(report.as_ref(), resident, vram);
+        if verdict.is_full() {
+            // The model is entirely on the GPUs, so a load whose pipeline
+            // parallelism llama.cpp turned off is kept, with a notice.
+            let fell_back = verdict == Verdict::FellBack;
             if let Some(health) = &self.health {
-                health.full_load();
+                health.full_load(fell_back.then(|| PIPELINE_OFF_NOTICE.to_owned()));
             }
             state.worker = worker;
             state.kept = None;
             // Another compute job could have changed what the GPU had free.
+            // A split's worker spans several GPUs, which one reading does
+            // not cover, and a load that fell back is never a measurement.
             if let (Some(gpu), Some(worker_mib)) = (&gpu, used)
                 && gpu.foreign.is_empty()
+                && !placement.split()
+                && !fell_back
             {
                 offload
                     .expected
@@ -742,7 +761,7 @@ impl Loader {
             _ => PlacementVerdict::Unknown,
         };
         if self.keep_partial {
-            let notice = self.kept_message(verdict);
+            let notice = self.kept_message(&verdict);
             if let Some(health) = &self.health {
                 health.degraded_load(
                     reported,
@@ -761,17 +780,18 @@ impl Loader {
         state.worker = None;
         state.kept = None;
         let unloaded = self.unload().await.is_ok();
-        Err(LoadError::Placement {
-            verdict,
-            message: self.placement_message(verdict, unloaded),
-        })
+        let message = self.placement_message(&verdict, unloaded);
+        Err(LoadError::Placement { verdict, message })
     }
 
     /// The persistent notice of a degraded load `allow_partial_offload`
     /// keeps.
-    fn kept_message(&self, verdict: Verdict) -> String {
+    fn kept_message(&self, verdict: &Verdict) -> String {
         let model = &self.router.model_id;
         let what = match verdict {
+            Verdict::Spilled(evidence @ Evidence::DeviceShort { .. }) => {
+                format!("llama.cpp put part of {model} on the CPU: {evidence}")
+            }
             Verdict::Spilled(evidence) => {
                 format!("llama.cpp loaded {model} with part of it on the CPU ({evidence})")
             }
@@ -779,7 +799,7 @@ impl Loader {
                 "Quip could not confirm that llama.cpp loaded {model} entirely on the GPU \
                  ({evidence})"
             ),
-            Verdict::Full => unreachable!("a full load needs no notice"),
+            Verdict::Full | Verdict::FellBack => unreachable!("a full load needs no notice"),
         };
         format!(
             "{what}. allow_partial_offload keeps the load, so replies at the {}-token context \
@@ -788,7 +808,7 @@ impl Loader {
         )
     }
 
-    fn placement_message(&self, verdict: Verdict, unloaded: bool) -> String {
+    fn placement_message(&self, verdict: &Verdict, unloaded: bool) -> String {
         let model = &self.router.model_id;
         let action = if unloaded {
             "Quip unloaded it"
@@ -796,6 +816,10 @@ impl Loader {
             "Quip asked llama.cpp to unload it but could not confirm the unload"
         };
         match verdict {
+            Verdict::Spilled(evidence @ Evidence::DeviceShort { .. }) => format!(
+                "llama.cpp put part of {model} on the CPU: {evidence}, so {action}{}",
+                self.hint()
+            ),
             Verdict::Spilled(evidence) => format!(
                 "llama.cpp loaded {model} with part of it on the CPU instead of the GPU ({evidence}), so {action}{}",
                 self.hint()
@@ -803,7 +827,7 @@ impl Loader {
             Verdict::Unknown(evidence) => format!(
                 "Quip could not confirm that llama.cpp loaded {model} entirely on the GPU ({evidence}), so {action}"
             ),
-            Verdict::Full => unreachable!("a full load needs no message"),
+            Verdict::Full | Verdict::FellBack => unreachable!("a full load needs no message"),
         }
     }
 

@@ -325,6 +325,7 @@ where
                     }
                     OracleError::LoadFailed { .. }
                     | OracleError::OutOfMemory(_)
+                    | OracleError::PipelineFellBack
                     | OracleError::LoadTimeout { .. }
                     | OracleError::Evicted
                     | OracleError::WorkerExited { .. } => {

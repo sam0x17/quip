@@ -335,6 +335,67 @@ pub(super) fn memory(gpu_model: u64, host_model: u64) -> Value {
     })
 }
 
+/// The pinned Q3_K_M weights' layer layout.
+pub(super) fn q3_layout() -> &'static quip_models::catalog::LayerLayout {
+    let entry =
+        quip_models::catalog::catalog_entry(quip_models::catalog::DEFAULT_MODEL_ID).unwrap();
+    quip_models::catalog::linux_model_files(entry)
+        .weights_bytes
+        .layer_layout
+        .unwrap()
+}
+
+/// The weight bytes each GPU of a Q3_K_M split into `counts` slots holds
+/// after a full load: its blocks, and the output layer on the last.
+pub(super) fn split_shares(counts: &[u32]) -> Vec<u64> {
+    let layout = q3_layout();
+    let mut start = 0;
+    counts
+        .iter()
+        .map(|&count| {
+            let bytes = (start..start + count)
+                .map(|slot| layout.slot_bytes(slot))
+                .sum();
+            start += count;
+            bytes
+        })
+        .collect()
+}
+
+/// Host compute bytes besides the KQ mask copies in [`split_memory`].
+pub(super) const SPLIT_HOST_COMPUTE_FIXED: u64 = 16 << 20;
+
+/// The `memory` object a full load of the Q3_K_M weights split into
+/// `counts` slots at `context` tokens reports: a row per GPU with its share
+/// of the weights, the KV cache of its attention blocks and a compute
+/// buffer, and the `Host` row with the host-side weights and `copies` copies
+/// of the 1,024-byte-per-token KQ mask, four with pipeline parallelism and
+/// one after llama.cpp dropped it.
+pub(super) fn split_memory(counts: &[u32], context: u64, copies: u64) -> Value {
+    let layout = q3_layout();
+    let mut start = 0;
+    let mut devices: Vec<Value> = counts
+        .iter()
+        .zip(split_shares(counts))
+        .enumerate()
+        .map(|(index, (&count, model))| {
+            let attention = (start..start + count)
+                .filter(|slot| layout.holds_kv(*slot))
+                .count() as u64;
+            start += count;
+            json!({
+                "kind": "device", "name": format!("CUDA{index}"), "model": model,
+                "context": attention * 2_560 * context, "compute": 417_836_672,
+            })
+        })
+        .collect();
+    devices.push(json!({
+        "kind": "host", "name": "Host", "model": 12_060_602_368_u64, "context": 0,
+        "compute": copies * 1_024 * context + SPLIT_HOST_COMPUTE_FIXED,
+    }));
+    json!({"n_ctx": context, "devices": devices})
+}
+
 impl FakeRouter {
     pub async fn start() -> Self {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();

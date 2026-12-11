@@ -3,11 +3,14 @@ use crate::engine::llama::{
     LlamaGate,
     fake_router::{
         FREE_AFTER_MIB, FakeProc, FakeRouter, LoadScript, MODEL, ProgressScript, ROUTER_PID,
-        WORKER_MIB, alive, full_offload_memory, memory,
+        WORKER_MIB, alive, full_offload_memory, memory, split_memory, split_shares,
     },
     gpu::ComputeApp,
     idle,
-    placement::{Evidence, MemoryReports, SseTask, WeightPlacement, watch_memory_reports},
+    placement::{
+        Evidence, Expectation, GpuShare, MemoryReports, SplitExpectation, SseTask, WeightPlacement,
+        watch_memory_reports,
+    },
 };
 use quip_agent::executor::InferenceGate;
 use std::{
@@ -200,6 +203,54 @@ impl Harness {
             context,
             Some(offload),
             timing,
+        );
+        Self::with_loader(fake, loader, vec![proc, records], Some(task))
+    }
+
+    /// GPU offload of the weights split 20 and 22 layer slots across two
+    /// GPUs at `context` tokens with pipeline parallelism, whose load
+    /// reports `copies` copies of the KQ mask on the host.
+    async fn split(context: u32, copies: u64) -> Self {
+        let counts = [20, 22];
+        let fake = FakeRouter::start().await;
+        let (proc, records) = (private_temp(), private_temp());
+        fake.with(|state| {
+            state.proc = Some(FakeProc {
+                root: proc.path().to_owned(),
+                rss_file_kib: FULL_RSS_KIB,
+            });
+            state.memory = Some(split_memory(&counts, u64::from(context), copies));
+        });
+        let reports = MemoryReports::for_gpus(counts.len());
+        let task = watch_memory_reports(fake.router(true), reports.clone());
+        let expected = Expectation {
+            weights: EXPECTED,
+            split: Some(SplitExpectation {
+                gpus: split_shares(&counts)
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, bytes)| GpuShare {
+                        label: format!("GPU {index} (GPU-0000000{index}…)"),
+                        model_bytes: Some(bytes),
+                    })
+                    .collect(),
+                pipeline_context: Some(u64::from(context)),
+            }),
+        };
+        let placement = PlacementCheck::expecting(expected, reports)
+            .with_proc_root(proc.path().to_owned(), Duration::from_millis(500));
+        let offload = Offload {
+            placement,
+            gpu: fake.gpu_read(),
+            expected: ExpectedVram::open(records.path(), PRESET.into(), context),
+            estimate: Some(ESTIMATE),
+        };
+        let loader = Loader::new(
+            fake.router(true),
+            ROUTER_PID,
+            context,
+            Some(offload),
+            timing(),
         );
         Self::with_loader(fake, loader, vec![proc, records], Some(task))
     }
@@ -1559,4 +1610,66 @@ async fn allow_partial_offload_keeps_a_spilled_load_with_a_notice() {
     assert!(message.contains("so Quip unloaded it"), "{message}");
     assert_unloaded(&harness, worker).await;
     assert_eq!(monitor.status(), None);
+}
+
+/// A split load that fit only after llama.cpp turned pipeline parallelism
+/// off has the model entirely on the GPUs, so it is kept with a notice and
+/// never recorded as a full load. A later load that keeps parallelism ends
+/// the notice.
+#[tokio::test]
+async fn a_split_load_without_pipeline_parallelism_is_kept_with_a_notice() {
+    let context = 831_488;
+    let mut harness = Harness::split(context, 1).await;
+    let monitor = health();
+    harness.gate.loader.health = Some(monitor.clone());
+    harness.dispatch().await.unwrap();
+    harness.dispatch().await.unwrap();
+    assert_eq!(harness.fake.load_requests(), 1);
+    assert_eq!(harness.fake.unload_requests(), 0);
+    let status = monitor.status().unwrap();
+    assert_eq!(
+        status.pipeline_off.as_deref(),
+        Some(
+            "llama.cpp turned pipeline parallelism off for this load because its compute \
+             buffers did not fit with it on, so prompts prefill more slowly. A capacity probe \
+             finds a context that fits with it on."
+        )
+    );
+    assert_eq!(status.degraded, None);
+    assert!(monitor.record().unwrap().loads.is_empty());
+    assert_eq!(harness.recorded(), None);
+
+    // After an idle unload, a load that keeps parallelism clears it. A
+    // split is still never recorded: one GPU reading does not cover it.
+    harness.fake.control().unload(MODEL).await.unwrap();
+    harness.fake.wait_for("unloaded").await;
+    harness.fake.with(|state| {
+        state.memory = Some(split_memory(&[20, 22], u64::from(context), 4));
+    });
+    harness.dispatch().await.unwrap();
+    assert_eq!(harness.fake.load_requests(), 2);
+    assert_eq!(monitor.status(), None);
+    assert_eq!(harness.recorded(), None);
+}
+
+/// A split load with one GPU short of its share is spilled, and the
+/// message names that GPU.
+#[tokio::test]
+async fn a_split_load_short_on_one_gpu_names_it() {
+    let context = 262_144;
+    let harness = Harness::split(context, 4).await;
+    let mut memory = split_memory(&[20, 22], u64::from(context), 4);
+    let shares = split_shares(&[20, 22]);
+    let moved = shares[1] - 6_912 * 1024 * 1024;
+    memory["devices"][1]["model"] = (shares[1] - moved).into();
+    memory["devices"][2]["model"] = (12_060_602_368 + moved).into();
+    harness.fake.with(|state| state.memory = Some(memory));
+    let (error, worker) = blocked(&harness).await;
+    assert_eq!(
+        error,
+        "llama.cpp put part of local-qwen4 on the CPU: GPU 1 (GPU-00000001…) holds 6,912 of its \
+         8,241 MiB share, so Quip unloaded it. The weights and the 262,144-token context must fit \
+         in free GPU memory; free GPU memory or lower context_tokens"
+    );
+    assert_unloaded(&harness, worker).await;
 }

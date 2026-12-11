@@ -165,7 +165,7 @@ fn a_kept_degraded_load_shows_until_a_full_load() {
         Some("kept".into()),
     );
     assert_eq!(monitor.status().unwrap().degraded.as_deref(), Some("kept"));
-    monitor.full_load();
+    monitor.full_load(None);
     assert_eq!(monitor.status(), None);
     monitor.degraded_load(
         PlacementVerdict::Spilled,
@@ -174,6 +174,35 @@ fn a_kept_degraded_load_shows_until_a_full_load() {
         Some("kept".into()),
     );
     monitor.launched(&applied(None, 184_320), None);
+    assert_eq!(monitor.status(), None);
+}
+
+/// A split load whose pipeline parallelism llama.cpp turned off shows its
+/// notice until a load keeps it, a degraded load replaces it, or the engine
+/// launches again. It never counts as a degraded load.
+#[test]
+fn a_pipeline_fallback_shows_until_a_load_keeps_parallelism() {
+    let monitor = HealthMonitor::in_memory();
+    monitor.launched(&applied(Some(digest('a')), 831_488), Some(765_952));
+    monitor.full_load(Some("fell back".into()));
+    let status = monitor.status().unwrap();
+    assert_eq!(status.pipeline_off.as_deref(), Some("fell back"));
+    assert_eq!(status.degraded, None);
+    assert!(monitor.record().unwrap().loads.is_empty());
+    monitor.full_load(None);
+    assert_eq!(monitor.status(), None);
+    monitor.full_load(Some("fell back".into()));
+    monitor.degraded_load(
+        PlacementVerdict::Spilled,
+        831_488,
+        false,
+        Some("kept".into()),
+    );
+    let status = monitor.status().unwrap();
+    assert_eq!(status.pipeline_off, None);
+    assert_eq!(status.degraded.as_deref(), Some("kept"));
+    monitor.full_load(Some("fell back".into()));
+    monitor.launched(&applied(Some(digest('a')), 831_488), Some(765_952));
     assert_eq!(monitor.status(), None);
 }
 

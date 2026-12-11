@@ -1,5 +1,8 @@
 use super::*;
-use crate::engine::llama::fake_router::{FakeRouter, MODEL, full_offload_memory, memory};
+use crate::engine::llama::fake_router::{
+    FakeRouter, MODEL, SPLIT_HOST_COMPUTE_FIXED, full_offload_memory, memory, split_memory,
+    split_shares,
+};
 use serde_json::json;
 
 const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
@@ -17,11 +20,10 @@ fn gib(value: f64) -> u64 {
     (value * GIB) as u64
 }
 
+/// The one-GPU report the fake router's memory object with these `model`
+/// bytes reads as.
 fn report(gpu_model: u64, host_model: u64) -> Option<MemoryReport> {
-    Some(MemoryReport {
-        gpu_model,
-        host_model,
-    })
+    memory_report(memory(gpu_model, host_model), 1)
 }
 
 /// The 184,320-token load recorded on the RTX 4090 with full offload.
@@ -224,7 +226,7 @@ fn worker_vram_below_the_last_full_load_is_a_spill() {
         (measured_full(), None),
     ] {
         assert_eq!(
-            classify(EXPECTED, report, rss_file, vram(minimum - 1)),
+            classify(EXPECTED, report.clone(), rss_file, vram(minimum - 1)),
             Verdict::Spilled(Evidence::VramShort {
                 used: minimum - 1,
                 expected: RECORDED_MIB,
@@ -390,7 +392,7 @@ fn only_status_changes_of_the_model_are_read() {
         }),
     );
     assert_eq!(
-        loaded(status_event(&full, MODEL)),
+        loaded(status_event(&full, MODEL, 1)),
         Some(report(17_157_376_512, 12_060_602_368))
     );
     // Other models and other kinds of event are ignored.
@@ -398,14 +400,14 @@ fn only_status_changes_of_the_model_are_read() {
         "other-model",
         json!({"status": "loaded", "memory": full_offload_memory()}),
     );
-    assert!(status_event(&other, MODEL).is_none());
+    assert!(status_event(&other, MODEL, 1).is_none());
     let model_status =
         json!({"model": MODEL, "event": "model_status", "data": {"status": "loaded"}});
-    assert!(status_event(model_status.to_string().as_bytes(), MODEL).is_none());
-    assert!(status_event(b"not json", MODEL).is_none());
+    assert!(status_event(model_status.to_string().as_bytes(), MODEL, 1).is_none());
+    assert!(status_event(b"not json", MODEL, 1).is_none());
     // A load without a memory report.
     let bare = status_change(MODEL, json!({"status": "loaded"}));
-    assert_eq!(loaded(status_event(&bare, MODEL)), Some(None));
+    assert_eq!(loaded(status_event(&bare, MODEL, 1)), Some(None));
     // Loading and unloaded end the previous report.
     assert!(matches!(
         status_event(
@@ -413,20 +415,22 @@ fn only_status_changes_of_the_model_are_read() {
                 MODEL,
                 json!({"status": "loading", "progress": {"stage": "model"}})
             ),
-            MODEL
+            MODEL,
+            1
         ),
         Some(Some(Status::Loading(None)))
     ));
     assert!(matches!(
         status_event(
             &status_change(MODEL, json!({"status": "unloaded", "exit_code": 1})),
-            MODEL
+            MODEL,
+            1
         ),
         Some(Some(Status::Other))
     ));
     // A status change of the model that cannot be read is not ignored.
     let unreadable = status_change(MODEL, json!({"progress": 3}));
-    assert!(matches!(status_event(&unreadable, MODEL), Some(None)));
+    assert!(matches!(status_event(&unreadable, MODEL, 1), Some(None)));
 }
 
 fn progress(stages: serde_json::Value, current: &str, value: f64) -> Option<Progress> {
@@ -434,7 +438,7 @@ fn progress(stages: serde_json::Value, current: &str, value: f64) -> Option<Prog
         MODEL,
         json!({"status": "loading", "progress": {"stages": stages, "current": current, "value": value}}),
     );
-    match status_event(&event, MODEL) {
+    match status_event(&event, MODEL, 1) {
         Some(Some(Status::Loading(progress))) => progress,
         _ => panic!("a loading status change"),
     }
@@ -475,7 +479,7 @@ fn loading_progress_is_read_as_a_stage_and_a_fraction() {
     ] {
         let event = status_change(MODEL, json!({"status": "loading", "progress": malformed}));
         assert!(matches!(
-            status_event(&event, MODEL),
+            status_event(&event, MODEL, 1),
             Some(Some(Status::Loading(None)))
         ));
     }
@@ -509,28 +513,62 @@ fn only_changed_progress_counts_and_survives_reconnects() {
     assert_eq!(reports.advances(), 5);
 }
 
+/// The `model` bytes of each GPU and of the host.
+fn models(report: Option<MemoryReport>) -> Option<(Vec<u64>, u64)> {
+    report.map(|report| {
+        (
+            report.devices.iter().map(|device| device.model).collect(),
+            report.host.model,
+        )
+    })
+}
+
 #[test]
-fn memory_reports_keep_only_the_cuda0_and_host_model_bytes() {
-    let parse = |memory: serde_json::Value| memory_report(memory);
+fn a_one_gpu_report_keeps_the_cuda0_and_host_rows() {
+    let parse = |memory: serde_json::Value| models(memory_report(memory, 1));
+    let full = memory_report(memory(17_157_376_512, 12_060_602_368), 1).unwrap();
     assert_eq!(
-        parse(memory(17_157_376_512, 12_060_602_368)),
-        report(17_157_376_512, 12_060_602_368)
+        full,
+        MemoryReport {
+            devices: vec![ReportedBytes {
+                model: 17_157_376_512,
+                context: Some(4_784_750_592),
+                compute: Some(417_836_672),
+            }],
+            host: ReportedBytes {
+                model: 12_060_602_368,
+                context: Some(0),
+                compute: Some(71_056_704),
+            },
+        }
     );
-    // Extra devices and fields are skipped.
+    // Extra devices and fields are skipped, and unreadable context or
+    // compute bytes are only missing.
     let extra = json!({"n_ctx": 4096, "devices": [
         {"kind": "device", "name": "CUDA1", "model": 5},
         {"kind": "device", "name": "CUDA0", "model": 7, "context": 1, "label": "text"},
-        {"kind": "host", "name": "Host", "model": 3},
+        {"kind": "device", "name": "CUDA00", "model": 9},
+        {"kind": "host", "name": "Host", "model": 3, "context": -1, "compute": "x"},
     ]});
-    assert_eq!(parse(extra), report(7, 3));
+    assert_eq!(parse(extra.clone()), Some((vec![7], 3)));
+    let read = memory_report(extra, 1).unwrap();
+    assert_eq!(
+        (read.devices[0].context, read.devices[0].compute),
+        (Some(1), None)
+    );
+    assert_eq!((read.host.context, read.host.compute), (None, None));
     assert_eq!(
         parse(json!({"devices": [{"kind": "host", "name": "Host", "model": 3}]})),
-        report(0, 3)
+        Some((vec![0], 3))
     );
     for malformed in [
         json!({"devices": [
             {"kind": "device", "name": "CUDA0", "model": 7},
             {"kind": "device", "name": "CUDA0", "model": 8},
+        ]}),
+        json!({"devices": [
+            {"kind": "host", "name": "Host", "model": 7},
+            {"kind": "host", "name": "Host", "model": 8},
         ]}),
         json!({"devices": [{"kind": "device", "name": "CUDA0", "model": "7"}]}),
         json!({"devices": [{"kind": "device", "name": "CUDA0", "model": -1}]}),
@@ -539,6 +577,218 @@ fn memory_reports_keep_only_the_cuda0_and_host_model_bytes() {
     ] {
         assert_eq!(parse(malformed.clone()), None, "{malformed}");
     }
+}
+
+/// A split's report has exactly one row per GPU of the launch: a missing,
+/// repeated or further `CUDA<k>` row makes it unreadable.
+#[test]
+fn a_split_report_has_one_row_per_gpu() {
+    let parse = |memory: serde_json::Value, gpus| models(memory_report(memory, gpus));
+    let shares = split_shares(&[20, 22]);
+    assert_eq!(
+        parse(split_memory(&[20, 22], 184_320, 4), 2),
+        Some((shares.clone(), 12_060_602_368))
+    );
+    let row = |name: &str, model: u64| json!({"kind": "device", "name": name, "model": model});
+    let host = json!({"kind": "host", "name": "Host", "model": 3});
+    assert_eq!(
+        parse(
+            json!({"devices": [row("CUDA1", 2), host, row("CUDA0", 1)]}),
+            2
+        ),
+        Some((vec![1, 2], 3))
+    );
+    for (rows, why) in [
+        (vec![row("CUDA0", 1)], "a gap"),
+        (vec![row("CUDA1", 2)], "a gap"),
+        (
+            vec![row("CUDA0", 1), row("CUDA1", 2), row("CUDA1", 3)],
+            "a repeat",
+        ),
+        (
+            vec![row("CUDA0", 1), row("CUDA1", 2), row("CUDA2", 3)],
+            "beyond the GPUs",
+        ),
+        (vec![row("CUDA0", 1), row("CUDA2", 3)], "a gap and beyond"),
+    ] {
+        let mut devices = rows;
+        devices.push(host.clone());
+        assert_eq!(parse(json!({"devices": devices}), 2), None, "{why}");
+    }
+    // Three GPUs: every row from CUDA0 to CUDA2.
+    assert_eq!(
+        parse(
+            json!({"devices": [row("CUDA0", 1), row("CUDA1", 2), row("CUDA2", 3), host]}),
+            3
+        ),
+        Some((vec![1, 2, 3], 3))
+    );
+}
+
+/// What a full-offload split of the Q3_K_M weights into `counts` puts on
+/// each GPU, with pipeline parallelism expected at `context` tokens, or
+/// never checked with `None`.
+fn split(counts: &[u32], pipeline_context: Option<u64>) -> Expectation {
+    Expectation {
+        weights: EXPECTED,
+        split: Some(SplitExpectation {
+            gpus: split_shares(counts)
+                .into_iter()
+                .enumerate()
+                .map(|(index, bytes)| GpuShare {
+                    label: format!("GPU {index} (GPU-0000000{index}…)"),
+                    model_bytes: Some(bytes),
+                })
+                .collect(),
+            pipeline_context,
+        }),
+    }
+}
+
+#[test]
+fn a_split_load_is_full_when_each_gpu_holds_its_share() {
+    let counts = [20, 22];
+    let expected = split(&counts, None);
+    let full = memory_report(split_memory(&counts, 184_320, 4), 2);
+    assert_eq!(
+        check(&expected, full.as_ref(), Some(gib(0.55)), None),
+        Verdict::Full
+    );
+    assert_eq!(
+        votes(&expected, full.as_ref(), Some(gib(0.55))),
+        (Some(true), Some(true))
+    );
+    // The shares sum to the weights llama.cpp allocates.
+    let shares = split_shares(&counts);
+    assert_eq!(shares.iter().sum::<u64>(), EXPECTED.gpu_bytes);
+
+    // GPU 1 holds 6,912 of its 8,241 MiB: a layer's expert tensors went to
+    // the host, so the GPUs together are short too, but the GPU is named.
+    let moved = shares[1] - 6_912 * MIB;
+    let mut spilled = full.clone().unwrap();
+    spilled.devices[1].model -= moved;
+    spilled.host.model += moved;
+    let verdict = check(&expected, Some(&spilled), Some(gib(0.55)), None);
+    let Verdict::Spilled(evidence) = verdict else {
+        panic!("{verdict:?}")
+    };
+    assert_eq!(
+        evidence.to_string(),
+        "GPU 1 (GPU-00000001…) holds 6,912 of its 8,241 MiB share"
+    );
+    assert_eq!(
+        votes(&expected, Some(&spilled), Some(gib(0.55))),
+        (Some(false), Some(true))
+    );
+    // A share moved between the GPUs, which the totals alone would accept.
+    let mut moved = full.clone().unwrap();
+    moved.devices[0].model -= 512 * MIB;
+    moved.devices[1].model += 512 * MIB;
+    assert!(matches!(
+        check(&expected, Some(&moved), Some(gib(0.55)), None),
+        Verdict::Spilled(Evidence::DeviceShort { ref label, .. }) if label.starts_with("GPU 0 ")
+    ));
+    // Within 1% of each share is full.
+    let mut close = full.clone().unwrap();
+    close.devices[1].model = shares[1] * 99 / 100 + 1;
+    close.host.model += shares[1] - close.devices[1].model;
+    assert_eq!(
+        check(&expected, Some(&close), Some(gib(0.55)), None),
+        Verdict::Full
+    );
+
+    // Partial offload leaves each GPU's share to llama.cpp's fit: only the
+    // total is checked.
+    let mut partial = expected.clone();
+    for gpu in &mut partial.split.as_mut().unwrap().gpus {
+        gpu.model_bytes = None;
+    }
+    assert_eq!(
+        check(&partial, Some(&moved), Some(gib(0.55)), None),
+        Verdict::Full
+    );
+    assert!(matches!(
+        check(&partial, Some(&spilled), Some(gib(0.55)), None),
+        Verdict::Spilled(Evidence::GpuShort { .. })
+    ));
+}
+
+/// With pipeline parallelism expected, the `Host` row's compute bytes show
+/// whether llama.cpp kept it: four copies of the KQ mask with it, one after
+/// it fell back. Only a full load is checked, and a one-GPU load never is.
+#[test]
+fn a_split_load_that_dropped_pipeline_parallelism_reads_as_fallen_back() {
+    let counts = [20, 22];
+    for context in [32_768, 262_144, 831_488] {
+        let expected = split(&counts, Some(context));
+        let kept = memory_report(split_memory(&counts, context, 4), 2);
+        let dropped = memory_report(split_memory(&counts, context, 1), 2);
+        assert_eq!(
+            check(&expected, kept.as_ref(), Some(gib(0.55)), None),
+            Verdict::Full,
+            "{context}"
+        );
+        assert_eq!(
+            pipeline_fell_back(kept.as_ref().unwrap(), context),
+            Some(false)
+        );
+        assert_eq!(
+            check(&expected, dropped.as_ref(), Some(gib(0.55)), None),
+            Verdict::FellBack,
+            "{context}"
+        );
+        assert!(Verdict::FellBack.is_full());
+        // Without the expectation, as under PipelineMode::Off or partial
+        // offload, nothing is checked.
+        assert_eq!(
+            check(
+                &split(&counts, None),
+                dropped.as_ref(),
+                Some(gib(0.55)),
+                None
+            ),
+            Verdict::Full
+        );
+        // A spilled load is spilled, whatever its compute bytes.
+        let mut spilled = dropped.clone().unwrap();
+        spilled.devices[1].model /= 2;
+        assert!(matches!(
+            check(&expected, Some(&spilled), Some(gib(0.55)), None),
+            Verdict::Spilled(_)
+        ));
+    }
+    // The threshold sits at 2.5 copies.
+    let context = 262_144;
+    let at = |compute: u64| {
+        let mut report = memory_report(split_memory(&counts, context, 4), 2).unwrap();
+        report.host.compute = Some(compute);
+        pipeline_fell_back(&report, context)
+    };
+    assert_eq!(at(5 * 1_024 * context / 2), Some(false));
+    assert_eq!(at(5 * 1_024 * context / 2 - 1), Some(true));
+    const { assert!(SPLIT_HOST_COMPUTE_FIXED < 1_024 * 32_768) };
+    // A row without compute bytes cannot tell, so the load is full.
+    let mut unknown = memory_report(split_memory(&counts, context, 1), 2).unwrap();
+    unknown.host.compute = None;
+    assert_eq!(pipeline_fell_back(&unknown, context), None);
+    assert_eq!(
+        check(
+            &split(&counts, Some(context)),
+            Some(&unknown),
+            Some(gib(0.55)),
+            None
+        ),
+        Verdict::Full
+    );
+    // A one-GPU load's host compute is never read.
+    let one = report(17_157_376_512, 12_060_602_368).map(|mut report| {
+        report.host.compute = Some(0);
+        report
+    });
+    assert_eq!(
+        classify(EXPECTED, one, Some(gib(0.55)), None),
+        Verdict::Full
+    );
 }
 
 fn frames(parser: &mut EventParser, bytes: &[u8]) -> Vec<Option<Vec<u8>>> {

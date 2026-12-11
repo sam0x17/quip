@@ -161,6 +161,7 @@ fn capacity_status_has_a_stable_wire_form_and_reads_sparse_replies() {
         cap_notice: Some("Capacity errors at 430,000 tokens (2 in 24 h)".into()),
         suspect: None,
         degraded: None,
+        pipeline_off: None,
     });
     unhealthy.auto_probe = AutoProbe::Idle;
     unhealthy.run.as_mut().unwrap().automatic = true;

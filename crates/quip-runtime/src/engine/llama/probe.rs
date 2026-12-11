@@ -25,7 +25,9 @@ use super::{
     Prepared, Router, STARTUP_TIMEOUT, STOP_TIMEOUT, Spawned, WeightPlacement,
     gpu::{GpuState, MINIMUM_AVAILABLE_RAM_KIB},
     load::{FALLBACK_OVERHEAD_MIB, RESERVE_MIB},
-    placement::{self, Mark, MemoryReport, MemoryReports, PlacementCheck, SseTask, Verdict},
+    placement::{
+        self, Evidence, Mark, MemoryReport, MemoryReports, PlacementCheck, SseTask, Verdict,
+    },
     wait_for_router,
 };
 use crate::{
@@ -657,13 +659,13 @@ impl LlamaOracle {
 
     fn facts(
         &self,
-        verdict: Verdict,
-        report: Option<MemoryReport>,
+        verdict: &Verdict,
+        report: Option<&MemoryReport>,
         rss_file: Option<u64>,
     ) -> PlacementFacts {
-        let (reported, resident) = placement::votes(self.placement.expected(), report, rss_file);
+        let (reported, resident) = placement::votes(self.placement.expectation(), report, rss_file);
         let (verdict, agreeing) = match verdict {
-            Verdict::Full => (PlacementVerdict::Full, Some(true)),
+            Verdict::Full | Verdict::FellBack => (PlacementVerdict::Full, Some(true)),
             Verdict::Spilled(_) => (PlacementVerdict::Spilled, Some(false)),
             Verdict::Unknown(_) => (PlacementVerdict::Unknown, None),
         };
@@ -684,16 +686,19 @@ impl LlamaOracle {
         }
     }
 
-    fn placement_message(&self, verdict: Verdict) -> String {
+    fn placement_message(&self, verdict: &Verdict) -> String {
         let model = &self.router.model_id;
         match verdict {
+            Verdict::Spilled(evidence @ Evidence::DeviceShort { .. }) => {
+                format!("llama.cpp put part of {model} on the CPU: {evidence}")
+            }
             Verdict::Spilled(evidence) => format!(
                 "llama.cpp loaded {model} with part of it on the CPU instead of the GPU ({evidence})"
             ),
             Verdict::Unknown(evidence) => format!(
                 "Quip could not confirm that llama.cpp loaded {model} entirely on the GPU ({evidence})"
             ),
-            Verdict::Full => String::new(),
+            Verdict::Full | Verdict::FellBack => String::new(),
         }
     }
 }
@@ -731,14 +736,19 @@ impl Oracle for LlamaOracle {
             Some(worker) => self.placement.rss_file(worker).await,
             None => None,
         };
-        let verdict = placement::classify(self.placement.expected(), report, rss_file, None);
-        let facts = self.facts(verdict, report, rss_file);
+        let verdict = self.placement.classify(report.as_ref(), rss_file, None);
+        let facts = self.facts(&verdict, report.as_ref(), rss_file);
         let memory = self.memory().await;
+        // A load that fit only without pipeline parallelism did not fit.
+        if verdict == Verdict::FellBack {
+            self.unload().await;
+            return Err(OracleError::PipelineFellBack);
+        }
         if verdict != Verdict::Full && !self.partial_offload {
             self.unload().await;
             return Err(OracleError::Placement {
                 facts,
-                message: self.placement_message(verdict),
+                message: self.placement_message(&verdict),
             });
         }
         let warmup = self.ask(warmup).await?;
@@ -746,8 +756,8 @@ impl Oracle for LlamaOracle {
             load_time,
             worker_pid: worker.map(|worker| worker.pid),
             placement: facts,
-            reported_gpu_model_bytes: report.map(|report| report.gpu_model),
-            reported_host_model_bytes: report.map(|report| report.host_model),
+            reported_gpu_model_bytes: report.as_ref().map(MemoryReport::gpu_model),
+            reported_host_model_bytes: report.as_ref().map(MemoryReport::host_model),
             memory,
             warmup,
         })

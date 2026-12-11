@@ -5,8 +5,10 @@ use crate::{
         engine_lease,
         fake_router::{
             FakeGpu, FakeProc, FakeRouter, KEY, LoadScript, ROUTER_PID, RecallScript, memory,
+            split_memory, split_shares,
         },
         gpu::ComputeApp,
+        placement::Expectation,
         tests::{device, fixture, private_temp, unreadable_gpu},
     },
 };
@@ -473,6 +475,46 @@ struct Harness {
 
 impl Harness {
     async fn new(rss_file_kib: u64) -> Self {
+        Self::expecting(
+            rss_file_kib,
+            memory(17_157_376_512, 12_060_602_368),
+            Expectation::one(EXPECTED),
+        )
+        .await
+    }
+
+    /// A probe of the weights split 20 and 22 layer slots across two GPUs
+    /// at `context` tokens with pipeline parallelism, whose loads report
+    /// `copies` copies of the KQ mask on the host.
+    async fn split(context: u64, copies: u64) -> Self {
+        let counts = [20, 22];
+        let expected = Expectation {
+            weights: EXPECTED,
+            split: Some(placement::SplitExpectation {
+                gpus: split_shares(&counts)
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, bytes)| placement::GpuShare {
+                        label: format!("GPU {index} (GPU-0000000{index}…)"),
+                        model_bytes: Some(bytes),
+                    })
+                    .collect(),
+                pipeline_context: Some(context),
+            }),
+        };
+        Self::expecting(
+            FULL_RSS_KIB,
+            split_memory(&counts, context, copies),
+            expected,
+        )
+        .await
+    }
+
+    async fn expecting(
+        rss_file_kib: u64,
+        memory: serde_json::Value,
+        expected: Expectation,
+    ) -> Self {
         let fake = FakeRouter::start().await;
         let proc = private_temp();
         fake.with(|state| {
@@ -480,14 +522,14 @@ impl Harness {
                 root: proc.path().to_owned(),
                 rss_file_kib,
             });
-            state.memory = Some(memory(17_157_376_512, 12_060_602_368));
+            state.memory = Some(memory);
             state.margin = Some((
                 measured(585_971_200, 24_830_017_536, 71_058_720),
                 measured(417_836_672, 1_237_057_536, 71_056_704),
             ));
         });
-        let reports = MemoryReports::new();
-        let placement = PlacementCheck::new(EXPECTED, reports.clone())
+        let reports = MemoryReports::for_gpus(expected.gpus());
+        let placement = PlacementCheck::expecting(expected, reports.clone())
             .with_proc_root(proc.path().to_owned(), Duration::from_millis(500));
         let address = fake.address;
         let endpoint = EndpointConfig::new(&format!("http://{address}/v1/chat/completions"))
@@ -740,6 +782,36 @@ async fn a_spilled_probe_load_is_unloaded_and_fails_with_its_placement() {
     assert_eq!(harness.fake.unload_requests(), 1);
     harness.fake.wait_for("unloaded").await;
     assert!(harness.fake.with(|state| state.chats.is_empty()));
+}
+
+/// A split load that fit only after llama.cpp turned pipeline parallelism
+/// off did not fit: it is unloaded and fails, so the search steps down and
+/// never measures it. The same load with parallelism is full.
+#[tokio::test]
+async fn a_split_probe_load_without_pipeline_parallelism_fails() {
+    let mut kept = Harness::split(262_144, 4).await;
+    kept.oracle.ready_to_count().await.unwrap();
+    let warmup = kept.prompt(4_096).await;
+    let load = kept.oracle.load(&warmup).await.unwrap();
+    assert_eq!(load.placement.verdict, PlacementVerdict::Full);
+    assert_eq!(
+        load.reported_gpu_model_bytes,
+        Some(split_shares(&[20, 22]).iter().sum())
+    );
+    assert_eq!(kept.fake.unload_requests(), 0);
+
+    let mut dropped = Harness::split(831_488, 1).await;
+    dropped.oracle.ready_to_count().await.unwrap();
+    let warmup = dropped.prompt(4_096).await;
+    let error = dropped.oracle.load(&warmup).await.unwrap_err();
+    assert_eq!(error, OracleError::PipelineFellBack);
+    assert_eq!(
+        error.to_string(),
+        "llama.cpp turned pipeline parallelism off for the load because its compute buffers did \
+         not fit with it on"
+    );
+    assert_eq!(dropped.fake.unload_requests(), 1);
+    dropped.fake.wait_for("unloaded").await;
 }
 
 /// A router measuring partial offload keeps a spilled load and reports its

@@ -367,6 +367,11 @@ pub struct CapacityHealth {
     /// CPU, which is slower until the next load lands on the GPU.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub degraded: Option<String>,
+    /// llama.cpp turned pipeline parallelism off for a load split across
+    /// several GPUs, because its compute buffers did not fit with it on, so
+    /// prompts prefill more slowly until a later load keeps it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pipeline_off: Option<String>,
 }
 
 /// The daemon's capacity and its latest probe run.

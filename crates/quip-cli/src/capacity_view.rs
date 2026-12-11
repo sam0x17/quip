@@ -636,7 +636,8 @@ pub(crate) fn status_line(
 
 /// What the daemon's capacity health adds to the status line: a cap
 /// repeated capacity errors set, a degraded load `allow_partial_offload`
-/// kept, and, unless `auto_probe = "off"`, a suspect receipt's re-probe
+/// kept, a split load llama.cpp ran without pipeline parallelism, and,
+/// unless `auto_probe = "off"`, a suspect receipt's re-probe
 /// suggestion.
 fn health_markers(status: &CapacityStatus) -> String {
     let Some(health) = &status.health else {
@@ -651,6 +652,9 @@ fn health_markers(status: &CapacityStatus) -> String {
     }
     if health.degraded.is_some() {
         markers.push_str(" · partly on the CPU");
+    }
+    if health.pipeline_off.is_some() {
+        markers.push_str(" · pipeline parallelism off");
     }
     if health.suspect.is_some() && status.auto_probe.notifies() {
         markers.push_str(" · re-probe suggested");
@@ -874,6 +878,7 @@ pub(crate) mod tests {
             cap_notice: Some("Capacity errors at 430,000 tokens (2 in 24 h)".into()),
             suspect: Some("3 llama.cpp loads".into()),
             degraded: Some("kept".into()),
+            pipeline_off: None,
         });
         assert_eq!(
             status_line(Some(&unhealthy), None).unwrap(),
@@ -886,6 +891,16 @@ pub(crate) mod tests {
             status_line(Some(&unhealthy), None).unwrap(),
             "Capacity: 589,824 tokens (measured 2026-12-09) · 1 instance · held to 387,000 \
              tokens after capacity errors · partly on the CPU · no probe running"
+        );
+        let mut fell_back = measured.clone();
+        fell_back.health = Some(quip_types::CapacityHealth {
+            pipeline_off: Some("llama.cpp turned pipeline parallelism off".into()),
+            ..quip_types::CapacityHealth::default()
+        });
+        assert_eq!(
+            status_line(Some(&fell_back), None).unwrap(),
+            "Capacity: 589,824 tokens (measured 2026-12-09) · 1 instance · pipeline parallelism \
+             off · no probe running"
         );
         let running = CapacityStatus {
             run: Some(CapacityRun {

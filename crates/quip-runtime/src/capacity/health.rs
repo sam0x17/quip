@@ -324,6 +324,9 @@ struct MonitorState {
     cap: Option<HealthCap>,
     /// The notice of a degraded load `allow_partial_offload` kept.
     degraded: Option<String>,
+    /// The notice of a split load whose pipeline parallelism llama.cpp
+    /// turned off.
+    pipeline_off: Option<String>,
     /// Runs that reported a capacity error, newest last, so a run counts
     /// once however many of its turns fail.
     runs: VecDeque<RunId>,
@@ -377,6 +380,7 @@ impl HealthMonitor {
         let mut state = self.lock();
         state.cap = None;
         state.degraded = None;
+        state.pipeline_off = None;
         state.ceiling = applied.context_tokens;
         state.measured = measured;
         let kept = state
@@ -467,11 +471,16 @@ impl HealthMonitor {
             self.write(&mut state);
         }
         state.degraded = kept;
+        state.pipeline_off = None;
     }
 
-    /// A load landed entirely on the GPU, ending a kept degraded load.
-    pub fn full_load(&self) {
-        self.lock().degraded = None;
+    /// A load landed entirely on the GPU, ending a kept degraded load. With
+    /// `pipeline_off`, llama.cpp turned pipeline parallelism off for this
+    /// split load, which the notice says until a later load keeps it.
+    pub fn full_load(&self, pipeline_off: Option<String>) {
+        let mut state = self.lock();
+        state.degraded = None;
+        state.pipeline_off = pipeline_off;
     }
 
     /// The record of the launched generation, as it would be written.
@@ -493,6 +502,7 @@ impl HealthMonitor {
             cap_notice: state.cap.map(|cap| cap.notice()),
             suspect: state.record.as_ref().and_then(HealthRecord::suspect_notice),
             degraded: state.degraded.clone(),
+            pipeline_off: state.pipeline_off.clone(),
         };
         (health != quip_types::CapacityHealth::default()).then_some(health)
     }

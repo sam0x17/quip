@@ -390,6 +390,7 @@ impl Probe {
         let notices = [
             health.cap_notice,
             health.degraded,
+            health.pipeline_off,
             health.suspect.filter(|_| notifies),
         ];
         if let Some(notice) = notices

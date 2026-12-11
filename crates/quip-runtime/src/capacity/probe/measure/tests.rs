@@ -402,6 +402,9 @@ enum Placed {
     Missing,
     /// The oracle unloads the model and fails the load as spilled.
     Refused,
+    /// The oracle unloads the model because llama.cpp turned pipeline
+    /// parallelism off for the split load.
+    FellBack,
 }
 
 fn placement(verdict: PlacementVerdict) -> PlacementFacts {
@@ -603,6 +606,7 @@ impl ProbeSession for Router {
                     message: "llama.cpp loaded the model with part of it on the CPU".into(),
                 });
             }
+            Placed::FellBack => return Err(OracleError::PipelineFellBack),
         };
         world.worker_vram = Some(vram);
         let shallow = world.script.shallow_decode;
@@ -1747,6 +1751,7 @@ async fn a_linux_load_not_verified_entirely_on_the_gpu_fails() {
                 Placed::Reported(verdict) => verdict,
                 Placed::Missing => PlacementVerdict::Unknown,
                 Placed::Refused => PlacementVerdict::Spilled,
+                Placed::FellBack => unreachable!("not scripted here"),
             }
         );
         assert_eq!(facts.expected_vram_bytes, Some(q3().predict(184_320)));
@@ -1767,6 +1772,51 @@ async fn a_linux_load_not_verified_entirely_on_the_gpu_fails() {
         );
         assert_eq!(lock(&probe.world).running, None);
     }
+}
+
+/// A split load that fit only after llama.cpp turned pipeline parallelism
+/// off failed like a load out of memory: the search goes on below it and
+/// never validates it.
+#[tokio::test]
+async fn a_linux_load_whose_pipeline_fell_back_fails() {
+    let target = linux_target();
+    let (_root, state) = state();
+    let mut probe = linux_probe(LinuxScript {
+        placements: vec![(0, Placed::FellBack)],
+        ..LinuxScript::default()
+    });
+    let run = probe_run(
+        &state,
+        Production::default(),
+        request("linux-fell-back", target.clone()),
+        &mut probe.measurement,
+        None,
+    )
+    .await;
+    assert_eq!(run.outcome.phase, ProbePhase::Applied, "{:?}", run.outcome);
+    let loads = loads(&probe.world);
+    assert_eq!(loads[0], (184_320, true));
+    assert!(loads.len() > 1, "{loads:?}");
+    assert!(
+        !lock(&probe.world)
+            .asks
+            .contains(&(184_320 - VALIDATION_MARGIN_TOKENS))
+    );
+    assert!(applied_receipt(&state, &target, 1).context_tokens < 184_320);
+    let report = read_report(&state, "llama", "qwen4-abliterated")
+        .unwrap()
+        .unwrap();
+    let first = &report.steps[0];
+    assert_eq!(first.outcome, ProbeStepOutcome::LoadFailed);
+    assert_eq!(first.placement, None);
+    assert_eq!(
+        first.detail.as_deref(),
+        Some(
+            "llama.cpp turned pipeline parallelism off for the load because its compute \
+             buffers did not fit with it on"
+        )
+    );
+    assert_eq!(lock(&probe.world).running, None);
 }
 
 /// `--allow-partial-offload` measures the ceiling entirely on the GPU,

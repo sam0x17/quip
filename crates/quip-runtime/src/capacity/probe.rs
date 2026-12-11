@@ -251,6 +251,13 @@ pub enum OracleError {
     },
     #[error("the probe did not load the model: {0}")]
     Gpu(GpuRefusal),
+    /// A split load fit only after llama.cpp turned pipeline parallelism
+    /// off, which counts as a load that did not fit (design section 2.6).
+    #[error(
+        "llama.cpp turned pipeline parallelism off for the load because its compute buffers did \
+         not fit with it on"
+    )]
+    PipelineFellBack,
     #[error("the backend unloaded the model")]
     Evicted,
     #[error("the connection to the probe engine closed before the response finished")]

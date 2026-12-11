@@ -478,6 +478,7 @@ fn the_banner_follows_auto_probe_and_shows_the_engine_s_capacity_health() {
         ),
         suspect: Some("3 llama.cpp loads in 24 hours did not land entirely on the GPU".into()),
         degraded: None,
+        pipeline_off: None,
     };
     off.current = Some(summary(524_288, true));
     off.health = Some(health.clone());
@@ -497,6 +498,18 @@ fn the_banner_follows_auto_probe_and_shows_the_engine_s_capacity_health() {
     assert_eq!(
         app.probe.banner.as_deref(),
         Some("3 llama.cpp loads in 24 hours did not land entirely on the GPU")
+    );
+    // A split load llama.cpp ran without pipeline parallelism shows too,
+    // whatever auto_probe says.
+    let mut fell_back = off.clone();
+    fell_back.health = Some(CapacityHealth {
+        pipeline_off: Some("llama.cpp turned pipeline parallelism off for this load".into()),
+        ..CapacityHealth::default()
+    });
+    capacity(&mut app, fell_back);
+    assert_eq!(
+        app.probe.banner.as_deref(),
+        Some("llama.cpp turned pipeline parallelism off for this load")
     );
 }
 
