@@ -327,6 +327,111 @@ async fn a_child_left_paused_by_a_resumed_root_pauses_when_its_worktree_is_gone(
 }
 
 #[tokio::test]
+async fn a_child_with_mail_waits_for_a_check_that_reads_no_snapshot_while_its_worktree_is_gone() {
+    timeout(Duration::from_secs(10), async {
+        let mut fixture = Fixture::new().await;
+        let root = root_chat(&fixture, fixture.directory.path()).await;
+        let worktree = fixture.directory.path().join("worktree");
+        let child = SessionId::new();
+        let workspace = AgentWorkspace::Worktree {
+            directory: worktree.to_str().unwrap().into(),
+            branch: format!("quip/{child}"),
+            base_commit: "a".repeat(40),
+        };
+        spawned(&fixture, root.id, child, workspace).await;
+        fixture.supervisor.schedule_agents().await.unwrap();
+        let paused = agent(&fixture, child).await;
+        assert_eq!(paused.paused_by(), Some(PauseCause::Environment));
+
+        // The user asks the paused child something, which keeps it among the
+        // scheduler's candidates.
+        let blobs = fixture.supervisor.blobs.clone();
+        fixture
+            .journal
+            .call(move |store| {
+                store.execute_agent(
+                    &AgentRequest {
+                        id: CommandId::new(),
+                        command: AgentCommand::SendMail(Box::new(AgentMail {
+                            id: MailId::new(),
+                            from: root.id,
+                            to: child,
+                            reply_to: None,
+                            kind: MailKind::Question,
+                            body: "Still there?".into(),
+                            attachments: Vec::new(),
+                        })),
+                    },
+                    quip_store::AgentActor::User,
+                    &quip_store::AgentPolicy::new("supervisor-test".into()),
+                    &blobs,
+                    crate::now_ms(),
+                )
+            })
+            .await
+            .unwrap();
+        let candidates = fixture
+            .journal
+            .call(|store| store.agent_candidates(None, 8))
+            .await
+            .unwrap();
+        assert!(candidates.contains(&child), "{candidates:?}");
+
+        // A snapshot that exists but cannot be read stays unseen: the
+        // scheduler leaves the paused child to the check, and the check
+        // reads no snapshot while the directory it names is missing.
+        let snapshot = fixture
+            .supervisor
+            .quip_paths
+            .state
+            .join("environments")
+            .join(format!("{}.json", root.environment.unwrap()));
+        let saved = std::fs::read(&snapshot).unwrap();
+        std::fs::write(&snapshot, b"not a snapshot").unwrap();
+        for _ in 0..2 {
+            fixture.supervisor.schedule_agents().await.unwrap();
+            assert_eq!(agent(&fixture, child).await, paused);
+        }
+        fixture.supervisor.binding_recheck_at = Some(crate::now_ms());
+        fixture.supervisor.schedule_goals().await.unwrap();
+        assert_eq!(agent(&fixture, child).await, paused);
+        assert_eq!(notices(&fixture, child, root.id).await.len(), 1);
+        assert!(fixture.supervisor.binding_recheck_at.is_some());
+
+        // Once the directory is back, the check reads the snapshot and tells
+        // the parent what is wrong now.
+        std::fs::create_dir(&worktree).unwrap();
+        fixture.supervisor.binding_recheck_at = Some(crate::now_ms());
+        fixture.supervisor.schedule_goals().await.unwrap();
+        let invalid = agent(&fixture, child).await;
+        assert_eq!(invalid.paused_by(), Some(PauseCause::Environment));
+        assert_eq!(
+            invalid.reason.as_deref(),
+            Some("environment snapshot invalid")
+        );
+        assert_eq!(notices(&fixture, child, root.id).await.len(), 2);
+
+        // With the snapshot readable again the check resumes the child, and
+        // the question still wakes it.
+        std::fs::write(&snapshot, saved).unwrap();
+        fixture.supervisor.binding_recheck_at = Some(crate::now_ms());
+        fixture.supervisor.schedule_goals().await.unwrap();
+        let resumed = agent(&fixture, child).await;
+        assert_eq!(resumed.state, AgentState::Pending);
+        assert_eq!(fixture.supervisor.binding_recheck_at, None);
+        let candidates = fixture
+            .journal
+            .call(|store| store.agent_candidates(None, 8))
+            .await
+            .unwrap();
+        assert!(candidates.contains(&child), "{candidates:?}");
+        assert!(fixture.supervisor.active.is_empty());
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn a_root_that_cannot_take_its_wake_is_skipped_and_logged_once_until_its_fix() {
     timeout(Duration::from_secs(10), async {
         let mut fixture = Fixture::new().await;

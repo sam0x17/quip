@@ -128,12 +128,21 @@ impl Supervisor {
                 {
                     continue;
                 }
-                let session = self.journal.get_session(id).await.map_err(runtime_error)?;
-                let mut child = self
+                let child = self
                     .coordination
                     .registered(id)
                     .await
                     .map_err(runtime_error)?;
+                // An agent paused because its chat could not run waits for a
+                // refresh, an override or the binding check to resume it, as
+                // does the mail that woke it.
+                if child
+                    .as_ref()
+                    .is_some_and(|child| child.paused_by() == Some(PauseCause::Environment))
+                {
+                    continue;
+                }
+                let session = self.journal.get_session(id).await.map_err(runtime_error)?;
                 // A finished child only answers mail. When its directory is
                 // gone it answers with mail tools from where its root runs:
                 // the root's override when it has one that exists, else the
@@ -175,14 +184,6 @@ impl Supervisor {
                 };
                 if !self.binding_skips.is_empty() {
                     self.binding_skips.retain(|(session, _)| *session != id);
-                }
-                // An agent paused because its chat could not run resumes
-                // now that it can, and takes the turn that woke it.
-                if child
-                    .as_ref()
-                    .is_some_and(|child| child.paused_by() == Some(PauseCause::Environment))
-                {
-                    child = self.resume_after_environment(id).await?;
                 }
                 prepared.child = child;
                 // A one-turn answer run only reads and sends mail, so it may
@@ -296,23 +297,6 @@ impl Supervisor {
             Err(error) => return Err(error),
         }
         Ok(())
-    }
-
-    /// Resume the agent `id`, paused because its chat could not run, once
-    /// its chat was prepared, and read it again.
-    async fn resume_after_environment(&mut self, id: AgentId) -> Result<Option<AgentRecord>> {
-        let resumed = self
-            .journal
-            .call(move |store| store.resume_agent_after_environment(id, crate::now_ms()))
-            .await;
-        match resumed {
-            Ok(_) | Err(StoreError::Conflict(_) | StoreError::Busy(_)) => {}
-            Err(error) => return Err(runtime_error(error)),
-        }
-        self.coordination
-            .registered(id)
-            .await
-            .map_err(runtime_error)
     }
 
     /// How an answer run executes: its tools, narrowed to mail when its

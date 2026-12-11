@@ -334,10 +334,14 @@ impl Supervisor {
 
     /// Check whether the agent `id`, paused because its chat could not run,
     /// can run now, and resume it if it can; the scheduler then starts the
-    /// turn it waits for. A chat that still cannot run keeps its pause, and a
-    /// problem that changed is recorded with a new notice to the parent.
-    /// Returns whether it stays paused for this reason. A failure is logged
-    /// by chat and error kind, and the agent stays paused for the next check.
+    /// turn it waits for. The check first looks only at the metadata of the
+    /// snapshot file and the directory, and makes the turn's full
+    /// preparation, which reads the snapshot, only once both exist or when
+    /// the directory alone is missing for an agent paused for something
+    /// else. A chat that still cannot run keeps its pause, and a problem that
+    /// changed is recorded with a new notice to the parent. Returns whether
+    /// it stays paused for this reason. A failure is logged by chat and error
+    /// kind, and the agent stays paused for the next check.
     async fn retry_environment_pause(&mut self, id: AgentId) -> bool {
         let read = self
             .journal
@@ -360,11 +364,25 @@ impl Supervisor {
                 return true;
             }
         };
-        let problem = match self.prepare_execution(session) {
-            Ok(_) => None,
-            Err(error) => error.detail.as_ref().and_then(BindingProblem::from_detail),
+        let problem = match stat_problem(&self.quip_paths.state, &session) {
+            // The preparation checks the snapshot before the directory, so a
+            // snapshot problem the metadata shows is the one it would find.
+            Some(problem @ BindingProblem::Environment(_)) => Some(problem),
+            // A missing directory the pause already names needs no read of
+            // the snapshot.
+            Some(problem) if agent.reason.as_deref() == Some(problem.reason().as_str()) => {
+                Some(problem)
+            }
+            _ => match self.prepare_execution(session) {
+                Ok(_) => None,
+                Err(error) => error.detail.as_ref().and_then(BindingProblem::from_detail),
+            },
         };
         if let Some(problem) = problem {
+            // The same problem again changes nothing.
+            if agent.reason.as_deref() == Some(problem.reason().as_str()) {
+                return true;
+            }
             if let Err(error) = self.pause_for_environment(&agent, problem).await {
                 eprintln!(
                     "quip: the pause of agent {id} could not record its problem ({:?})",
@@ -408,6 +426,25 @@ impl Supervisor {
 /// How long a goal blocked on its chat's directory or snapshot waits before
 /// the daemon checks again whether the chat could run.
 pub(super) const BINDING_RECHECK_MS: TimestampMs = 30_000;
+
+/// What the metadata of `session`'s snapshot file and directory show that
+/// keeps its chat from running, in the order a turn's preparation checks
+/// them, without reading the snapshot. A snapshot that exists may still be
+/// one the preparation cannot use.
+fn stat_problem(state: &Path, session: &Session) -> Option<BindingProblem> {
+    let Some(environment) = session.environment else {
+        return Some(BindingProblem::Environment(EnvironmentProblem::NotBound));
+    };
+    if let Err(error) = EnvironmentStore::check_file(state, environment) {
+        return Some(BindingProblem::Environment(EnvironmentStore::problem(
+            &error,
+        )));
+    }
+    let cwd = Path::new(session.effective_cwd());
+    (!cwd.is_absolute() || !cwd.is_dir()).then(|| BindingProblem::MissingDirectory {
+        path: session.effective_cwd().to_owned(),
+    })
+}
 
 /// The refusal for a chat whose snapshot cannot be used. It names the
 /// recovery and never a variable or value.
