@@ -63,6 +63,7 @@ use quip_models::{
             memory::EndpointMemory,
             model::{ModelTraits, ThinkingDisplay},
         },
+        claude_session,
         responses::ResponsesMemory,
     },
 };
@@ -440,6 +441,10 @@ pub(crate) struct ExternalProviders {
     checks: Arc<AtomicUsize>,
     /// The Codex pipe to each `CODEX_HOME`'s daemon (CP).
     pipes: codex_pipe::Pipes,
+    /// `$QUIP_STATE/claude-session`, where the claude-session transport
+    /// keeps its step directories (CT §5.1); `None` without a state
+    /// directory.
+    claude_session_root: Option<std::path::PathBuf>,
 }
 
 /// One chat environment's answers from the explicit login cross-checks.
@@ -481,13 +486,31 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 impl ExternalProviders {
     /// The providers of a daemon whose state is under `state`, where the
-    /// Codex pipe keeps its leases, catalogs and calibration records and
-    /// the one-time notices their shown-state.
+    /// Codex pipe keeps its leases, catalogs and calibration records, the
+    /// one-time notices their shown-state, and the claude-session transport
+    /// its step directories.
     pub(crate) fn with_state(state: &std::path::Path) -> Self {
         Self {
             pipes: codex_pipe::Pipes::new(state, env!("CARGO_PKG_VERSION")),
+            claude_session_root: Some(state.join(claude_session::STATE_DIR)),
             ..Self::default()
         }
+    }
+
+    /// Kills the `claude -p` steps an ended Quip daemon left running and
+    /// removes their step directories (CT §14.2), in the background, when
+    /// there are any. A live daemon's steps, its lock held, are never
+    /// touched, whatever the settings say: leftovers are cleaned up even
+    /// with the transport switched off. Returns the sweep it started.
+    pub(crate) fn sweep_claude_sessions_at_start(
+        &self,
+    ) -> Option<tokio::task::JoinHandle<claude_session::SweepReport>> {
+        let root = self.claude_session_root.clone()?;
+        if !claude_session::has_leftovers(&root) {
+            return None;
+        }
+        let runtime = tokio::runtime::Handle::try_current().ok()?;
+        Some(runtime.spawn_blocking(move || claude_session::sweep(&root)))
     }
 
     /// The chat's Claude resolution, from the cache while it is fresh and
@@ -1425,5 +1448,45 @@ mod tests {
             "us.anthropic.claude-sonnet-4-6-v1:0"
         );
         assert_eq!(display_name("claude-custom"), "claude-custom");
+    }
+
+    /// Daemon start removes the step directories an ended daemon left under
+    /// `$QUIP_STATE/claude-session`, settings or not, and never a live
+    /// daemon's; with nothing left over it starts no sweep.
+    #[tokio::test]
+    async fn the_start_sweep_removes_only_an_ended_daemons_claude_steps() {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        let providers = ExternalProviders::with_state(&state);
+        assert!(providers.sweep_claude_sessions_at_start().is_none());
+        assert!(
+            ExternalProviders::default()
+                .sweep_claude_sessions_at_start()
+                .is_none()
+        );
+
+        // A live daemon's step, its instance locked, and an ended daemon's,
+        // left without a lock.
+        let session_root = state.join(claude_session::STATE_DIR);
+        let (live, _) = claude_session::ClaudeSessionHost::open(&session_root).unwrap();
+        let step = live.step().unwrap();
+        assert!(providers.sweep_claude_sessions_at_start().is_none());
+        let ended = session_root
+            .join(claude_session::RUN_DIR)
+            .join("0193a6f0-0000-7000-8000-000000000000");
+        let left = ended.join(format!("{}left", claude_session::STEP_PREFIX));
+        std::fs::create_dir_all(left.join(claude_session::SESSION_DIR)).unwrap();
+        std::fs::write(left.join(claude_session::OVERLAY_FILE), "{}").unwrap();
+
+        let sweep = providers.sweep_claude_sessions_at_start().expect("a sweep");
+        let report = sweep.await.unwrap();
+        assert_eq!(
+            (report.instances, report.steps, report.killed, report.failed),
+            (1, 1, 0, 0)
+        );
+        assert!(!ended.exists());
+        assert!(step.path().is_dir());
+        assert!(providers.sweep_claude_sessions_at_start().is_none());
     }
 }

@@ -370,6 +370,7 @@ impl Supervisor {
             })
             .flatten();
         let external = Arc::new(external::ExternalProviders::with_state(&paths.state));
+        external.sweep_claude_sessions_at_start();
         if let Some(live) = &live_settings {
             let env = quip_external_config::EnvView::from_vars(std::env::vars_os());
             external.sweep_at_start(&live.current().providers, &env);
