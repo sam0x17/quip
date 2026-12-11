@@ -8,7 +8,9 @@
 //!
 //! - **Reading.** [`StepProcess::next_line`] reads one stdout line at a time
 //!   under the startup and idle watchdogs and the size caps. A watchdog or a
-//!   cap kills the group.
+//!   cap kills the group. It is cancel safe: a partial line waits in the
+//!   step for the next call, and the watchdogs count from the spawn or the
+//!   last line, not from the call.
 //! - **Cancel.** Dropping a [`StepProcess`] that hasn't finished kills its
 //!   group with `SIGKILL`, removes the step directory, and reaps the child in
 //!   the background, removing the directory again once it is gone. No
@@ -299,8 +301,7 @@ pub(crate) struct PidRecord {
     pub start: Option<String>,
 }
 
-/// A running step.
-#[derive(Debug)]
+/// A running step. Its `Debug` gives sizes, not the output it holds.
 pub struct StepProcess {
     /// `None` once reaped by [`Self::finish`].
     child: Option<Child>,
@@ -308,6 +309,11 @@ pub struct StepProcess {
     group: Pid,
     stdin: Option<ChildStdin>,
     stdout: Option<BufReader<ChildStdout>>,
+    /// The stdout line read so far, kept here so that a dropped
+    /// [`Self::next_line`] loses none of it.
+    partial: Vec<u8>,
+    /// When the current watchdog period began: the spawn, then each line.
+    last_line: Instant,
     stderr: Option<JoinHandle<(Vec<u8>, bool)>>,
     sampler: JoinHandle<()>,
     peak_rss: Arc<AtomicU64>,
@@ -318,6 +324,22 @@ pub struct StepProcess {
     killed: Option<KillReason>,
     /// `None` once handed to [`StepExit`] or the background reaper.
     step: Option<StepDir>,
+}
+
+impl fmt::Debug for StepProcess {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StepProcess")
+            .field("pid", &self.pid)
+            .field("running", &self.child.is_some())
+            .field("killed", &self.killed)
+            .field("limits", &self.limits)
+            .field("idle", &self.idle)
+            .field("lines", &self.lines)
+            .field("output", &self.output)
+            .field("partial_bytes", &self.partial.len())
+            .field("step", &self.step)
+            .finish()
+    }
 }
 
 /// How a step's process ended. Its `Debug` gives standard error's size,
@@ -418,6 +440,8 @@ impl StepProcess {
             group,
             stdin,
             stdout,
+            partial: Vec::new(),
+            last_line: Instant::now(),
             stderr,
             sampler,
             peak_rss,
@@ -469,7 +493,7 @@ impl StepProcess {
     }
 
     /// Changes the idle watchdog for the lines still to come, such as the
-    /// grace after `message_stop` (CT §8.2).
+    /// grace after `message_stop` (CT §8.2). It counts from the last line.
     pub fn set_idle(&mut self, idle: Duration) {
         self.idle = idle;
     }
@@ -502,10 +526,17 @@ impl StepProcess {
     }
 
     /// The next stdout line, without its newline, or `None` at the end of
-    /// stdout. The first line must come within [`Limits::startup`], each
-    /// later one within the idle limit; a missed watchdog, a line over
-    /// [`Limits::max_line`] or output over [`Limits::max_output`] kills the
-    /// group.
+    /// stdout. The first line must come within [`Limits::startup`] of the
+    /// spawn, each later one within the idle limit of the line before; a
+    /// missed watchdog, a line over [`Limits::max_line`] or output over
+    /// [`Limits::max_output`] kills the group.
+    ///
+    /// # Cancel safety
+    ///
+    /// Cancel safe. A dropped call, such as a `select!` branch that lost or
+    /// an outer timeout, loses nothing: the part of a line already read is
+    /// kept for the next call, and the watchdogs keep counting from the
+    /// spawn or the last line, whatever calls came between.
     pub async fn next_line(&mut self) -> Result<Option<Vec<u8>>, StepError> {
         let Some(stdout) = self.stdout.as_mut() else {
             return Ok(None);
@@ -524,13 +555,16 @@ impl StepProcess {
             )
         };
         let max_line = self.limits.max_line;
-        let read = tokio::time::timeout(limit, read_line(stdout, max_line)).await;
+        let deadline = self.last_line + limit;
+        let read =
+            tokio::time::timeout_at(deadline, read_line(stdout, &mut self.partial, max_line)).await;
         let line = match read {
             Err(_) => {
                 self.kill(reason);
                 return Err(timed_out);
             }
             Ok(Err(ReadError::TooLong)) => {
+                self.partial = Vec::new();
                 self.kill(KillReason::LineTooLong);
                 return Err(StepError::LineTooLong(max_line));
             }
@@ -538,6 +572,7 @@ impl StepProcess {
             Ok(Ok(None)) => return Ok(None),
             Ok(Ok(Some(line))) => line,
         };
+        self.last_line = Instant::now();
         self.lines += 1;
         self.output = self.output.saturating_add(line.len() + 1);
         if self.output > self.limits.max_output {
@@ -657,20 +692,22 @@ enum ReadError {
     Io(io::ErrorKind),
 }
 
-/// Reads one line, without its newline, refusing one longer than `max`.
-/// A last line without a newline is returned as it is.
+/// Reads one line into `line`, which may already hold its start, and takes
+/// it without its newline, refusing one longer than `max`. A last line
+/// without a newline is returned as it is. Bytes leave the reader only once
+/// they are in `line`, so a dropped call loses none.
 async fn read_line(
     reader: &mut BufReader<ChildStdout>,
+    line: &mut Vec<u8>,
     max: usize,
 ) -> Result<Option<Vec<u8>>, ReadError> {
-    let mut line = Vec::new();
     loop {
         let available = reader
             .fill_buf()
             .await
             .map_err(|error| ReadError::Io(error.kind()))?;
         if available.is_empty() {
-            return Ok((!line.is_empty()).then_some(line));
+            return Ok((!line.is_empty()).then(|| std::mem::take(line)));
         }
         let (taken, done) = match available.iter().position(|&byte| byte == b'\n') {
             Some(end) => (end, true),
@@ -682,7 +719,7 @@ async fn read_line(
         line.extend_from_slice(&available[..taken]);
         reader.consume(taken + usize::from(done));
         if done {
-            return Ok(Some(line));
+            return Ok(Some(std::mem::take(line)));
         }
     }
 }
@@ -997,6 +1034,95 @@ mod tests {
         assert_eq!(private(&shown), None, "{shown}");
         assert!(!shown.contains(&list[1..list.len() - 1]), "{shown}");
         assert!(shown.contains("stderr_bytes"));
+    }
+
+    /// `/bin/sh -c script` as a step, in a scratch step directory.
+    async fn shell(script: &str, limits: Limits) -> (tempfile::TempDir, StepProcess) {
+        let (dir, step) = scratch_step();
+        let command = StepCommand {
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), script.into()],
+            env: vec![("PATH".into(), "/usr/bin:/bin".into())],
+            cwd: dir.path().to_owned(),
+        };
+        let process = StepProcess::spawn(command, step, limits).await.unwrap();
+        (dir, process)
+    }
+
+    /// A `next_line` dropped mid-line, as an outer timeout or a lost
+    /// `select!` branch drops it, loses nothing: the next call returns the
+    /// whole line.
+    #[tokio::test]
+    async fn a_dropped_read_keeps_the_partial_line() {
+        let (_dir, mut process) = shell(
+            r#"printf '{"type":"stream_event","n":'; sleep 1; printf '1}\nlast'"#,
+            Limits::default(),
+        )
+        .await;
+        let dropped = tokio::time::timeout(Duration::from_millis(300), process.next_line()).await;
+        assert!(dropped.is_err(), "the line isn't finished yet");
+        assert_eq!(
+            process.next_line().await.unwrap().as_deref(),
+            Some(&br#"{"type":"stream_event","n":1}"#[..])
+        );
+        assert_eq!(
+            process.next_line().await.unwrap().as_deref(),
+            Some(&b"last"[..])
+        );
+        assert_eq!(process.next_line().await.unwrap(), None);
+        assert!(process.finish().await.status.unwrap().success());
+    }
+
+    /// Calls `next_line` under a 200 ms timeout until one returns: its
+    /// result, and how long that took.
+    async fn read_until_done(
+        process: &mut StepProcess,
+    ) -> (Result<Option<Vec<u8>>, StepError>, Duration) {
+        let started = Instant::now();
+        loop {
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "the watchdog never fired"
+            );
+            let read = tokio::time::timeout(Duration::from_millis(200), process.next_line()).await;
+            if let Ok(result) = read {
+                break (result, started.elapsed());
+            }
+        }
+    }
+
+    /// The watchdogs count from the spawn and from the last line, so reads
+    /// that an outer timeout keeps dropping still end in the watchdog's
+    /// kill.
+    #[tokio::test]
+    async fn dropped_reads_do_not_restart_the_watchdogs() {
+        let limit = Duration::from_millis(500);
+        let limits = Limits {
+            startup: limit,
+            ..Limits::default()
+        };
+        let (_dir, mut process) = shell("sleep 30", limits).await;
+        let (result, after) = read_until_done(&mut process).await;
+        assert_eq!(result.unwrap_err(), StepError::StartupTimeout(limit));
+        assert!(after < Duration::from_secs(2), "{after:?}");
+        assert_eq!(
+            process.finish().await.killed,
+            Some(KillReason::StartupTimeout)
+        );
+
+        let limits = Limits {
+            idle: limit,
+            ..Limits::default()
+        };
+        let (_dir, mut process) = shell("echo first; sleep 30", limits).await;
+        assert_eq!(
+            process.next_line().await.unwrap().as_deref(),
+            Some(&b"first"[..])
+        );
+        let (result, after) = read_until_done(&mut process).await;
+        assert_eq!(result.unwrap_err(), StepError::IdleTimeout(limit));
+        assert!(after < Duration::from_secs(2), "{after:?}");
+        assert_eq!(process.finish().await.killed, Some(KillReason::IdleTimeout));
     }
 
     fn scratch_step() -> (tempfile::TempDir, StepDir) {
