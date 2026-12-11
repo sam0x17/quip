@@ -25,11 +25,32 @@
 //!   environment's names (never a value), the working directory, its
 //!   `CLAUDE_CODE_TMPDIR` and socket, its process and group ids and those of
 //!   its grandchild.
-//! - **Protocol.** Answers `initialize`, prints `system/init`, reads the user
-//!   message, then makes one request to `$ANTHROPIC_BASE_URL/v1/messages`
-//!   (loopback only, or exit 96) built from the session and the stdin
-//!   message, and replays its SSE as `stream_event` frames, then an
-//!   `assistant` frame and a `result`. It exits once stdin is closed.
+//! - **Protocol.** Answers `initialize`; when it registers the `quip` sdk
+//!   MCP server, asks it over `mcp_message` for `initialize`, before that
+//!   answer, then `notifications/initialized` and `tools/list`, as Claude
+//!   Code 2.1.341 does before `system/init`; prints `system/init` naming the listed tools;
+//!   reads the user message, then makes one request to
+//!   `$ANTHROPIC_BASE_URL/v1/messages` (loopback only, or exit 96) built from
+//!   the session, the stdin message, the listed tools and
+//!   `CLAUDE_CODE_EXTRA_BODY`, and replays its SSE as `stream_event` frames.
+//!   At each block's `content_block_stop` it prints that block as an
+//!   `assistant` frame. As Claude Code 2.1.341 does, it asks `can_use_tool`
+//!   about one call at a time, the first right after its block, the next
+//!   once the one before is answered, and a denial with `interrupt` ends the
+//!   turn, so no later call is asked about. After `message_stop` it waits
+//!   for the asks, then prints `result`: `error_max_turns` with
+//!   `terminal_reason` `aborted_tools` when the response called tools, else
+//!   `success`. An allowed call runs through
+//!   `tools/call`. An API error prints a `<synthetic>` `assistant` error
+//!   frame and a `result` with `terminal_reason` `api_error`. A stop reason
+//!   other than `end_turn`, `tool_use`, `stop_sequence` or `pause_turn` is
+//!   continued with a second request 500 ms later, as Claude Code continues
+//!   after `max_tokens`. It exits once stdin is closed.
+//! - **Protocol log.** With `$FAKE_CLAUDE_PROTOCOL_LOG`, one JSON line per
+//!   protocol event: the tools listed, each ask, each answer (whether it
+//!   came after `message_stop` and whether it interrupts), each tool run,
+//!   each `tools/call` and its answer, `message_stop`, a continuation, and
+//!   stdin closing. Labels and ids only.
 //! - **Stdin EOF.** As Claude Code 2.1.341 does, EOF before the user message
 //!   ends it at once, and EOF during the request lets the request finish
 //!   first. Failed writes to stdout are ignored.
@@ -44,13 +65,19 @@
 //! | `hang_after_stop` | after `message_stop` prints nothing more and never exits |
 //! | `stderr_flood` | prints about 1 MiB to stderr before `system/init` |
 //! | `stderr_secret` | prints `$ANTHROPIC_API_KEY` to stderr twice, the second time across byte 512, and exits 1 before any stdout |
+//! | `mcp_tools_call` | asks nothing, as with an allow rule: after `message_stop` sends `tools/call` for each call and waits for answers that never come |
+//! | `late_asks` | asks only after `message_stop`, 100 ms later |
+//! | `second_message_start` | after `message_stop` starts streaming a second message |
+//! | `nonstreaming_fallback` | prints no `stream_event`, only the `assistant` frames and `result` |
+//! | `api_retry` | prints `system/api_retry` before the request |
+//! | `exit_mid_stream` | exits 1 after the first content delta, with a line on stderr |
 //!
 //! `FAKE_CLAUDE_GRANDCHILD=1` starts a long `sleep` in its process group
 //! first, as a child Claude Code might leave behind.
 
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet, VecDeque},
     env,
     io::{self, BufRead, BufReader, Read, Write},
     net::TcpStream,
@@ -451,6 +478,149 @@ fn emit(value: &Value) {
     let _ = stdout.flush();
 }
 
+/// Appends one line to the protocol log, when the test asked for one.
+fn protocol(entry: Value) {
+    let Some(path) = env::var_os("FAKE_CLAUDE_PROTOCOL_LOG") else {
+        return;
+    };
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(path)
+    {
+        let _ = file.write_all(format!("{entry}\n").as_bytes());
+    }
+}
+
+/// stdin and the request's events, in arrival order, with frames put back
+/// while the fake waits for one answer.
+struct Inbox {
+    received: mpsc::Receiver<Event>,
+    held: VecDeque<Event>,
+}
+
+impl Inbox {
+    fn next(&mut self) -> Event {
+        self.held
+            .pop_front()
+            .unwrap_or_else(|| self.received.recv().unwrap_or(Event::StdinClosed))
+    }
+
+    /// Waits for the answer to the control request `id`, keeping whatever
+    /// else arrives. EOF first ends the run, as it does before the user
+    /// message.
+    fn answer(&mut self, id: &str) -> Value {
+        let mut kept = VecDeque::new();
+        let answer = loop {
+            match self.received.recv().unwrap_or(Event::StdinClosed) {
+                Event::Stdin(frame)
+                    if frame["type"] == "control_response"
+                        && frame["response"]["request_id"] == id =>
+                {
+                    break frame["response"].clone();
+                }
+                Event::StdinClosed => finish(0),
+                other => kept.push_back(other),
+            }
+        };
+        self.held.extend(kept);
+        answer
+    }
+}
+
+/// Sends one JSON-RPC message to Quip's sdk MCP server and, unless it is a
+/// notification, waits for the answer.
+fn mcp(inbox: &mut Inbox, counter: &mut u64, method: &str, params: Value, notify: bool) -> Value {
+    let request_id = mcp_request(counter, method, params, notify);
+    mcp_answer(inbox, &request_id)
+}
+
+/// Sends one JSON-RPC message to Quip's sdk MCP server; returns the control
+/// request's id.
+fn mcp_request(counter: &mut u64, method: &str, params: Value, notify: bool) -> String {
+    *counter += 1;
+    let request_id = format!("fake-mcp-{counter}");
+    let mut message = json!({"jsonrpc": "2.0", "method": method, "params": params});
+    if !notify {
+        message["id"] = json!(*counter);
+    }
+    emit(&json!({"type": "control_request", "request_id": request_id,
+        "request": {"subtype": "mcp_message", "server_name": "quip", "message": message}}));
+    request_id
+}
+
+fn mcp_answer(inbox: &mut Inbox, request_id: &str) -> Value {
+    let answer = inbox.answer(request_id);
+    answer["response"]["mcp_response"].clone()
+}
+
+/// The stop reasons after which Claude Code ends its turn; it continues
+/// after any other.
+fn final_stop(reason: &Value) -> bool {
+    matches!(
+        reason.as_str(),
+        Some("end_turn" | "tool_use" | "stop_sequence" | "pause_turn")
+    )
+}
+
+/// One content block as it streams.
+struct Block {
+    start: Value,
+    text: String,
+    signature: String,
+    json: String,
+}
+
+impl Block {
+    /// The complete block, as an `assistant` frame carries it.
+    fn complete(&self) -> Value {
+        let mut block = self.start.clone();
+        match self.start["type"].as_str() {
+            Some("text") => block["text"] = json!(self.text),
+            Some("thinking") => {
+                block["thinking"] = json!(self.text);
+                block["signature"] = json!(self.signature);
+            }
+            Some("tool_use") => {
+                block["input"] = if self.json.trim().is_empty() {
+                    json!({})
+                } else {
+                    serde_json::from_str(&self.json).unwrap_or(Value::Null)
+                }
+            }
+            _ => {}
+        }
+        block
+    }
+}
+
+/// What the run has seen of the response and of Quip's answers.
+#[derive(Default)]
+struct Turn {
+    message: Value,
+    blocks: BTreeMap<u64, Block>,
+    stop_reason: Value,
+    text: String,
+    calls: Vec<Value>,
+    /// Asks by request id, with their call ids, not yet answered: at most
+    /// one, as Claude Code 2.1.341 asks about one call at a time.
+    asks: BTreeMap<String, String>,
+    /// Calls waiting for their ask.
+    queue: VecDeque<Value>,
+    /// A denial interrupted the turn: no later call is asked about.
+    interrupted: bool,
+    /// `tools/call` request ids, with their call ids.
+    calls_sent: BTreeMap<String, String>,
+    /// Asks held for after `message_stop` (`late_asks`).
+    late: Vec<Value>,
+    /// The blocks of a response that arrives whole (`nonstreaming_fallback`).
+    whole: Vec<Value>,
+    stopped: bool,
+    aborted: bool,
+    asked: u64,
+}
+
 fn run(invocation: &Invocation, scenario: &str, session: Vec<Value>) -> ! {
     let session_id = invocation
         .session
@@ -468,104 +638,409 @@ fn run(invocation: &Invocation, scenario: &str, session: Vec<Value>) -> ! {
         }
         let _ = stdin_events.send(Event::StdinClosed);
     });
-    let next = || received.recv().unwrap_or(Event::StdinClosed);
+    let mut inbox = Inbox {
+        received,
+        held: VecDeque::new(),
+    };
 
-    // initialize
-    match next() {
+    // initialize. As Claude Code 2.1.341 does, the MCP server's own
+    // initialize goes out before the answer, and the rest of its handshake
+    // before system/init.
+    let mut counter = 0;
+    let mut tools = Vec::new();
+    let mcp_init = match inbox.next() {
         Event::Stdin(frame)
             if frame["type"] == "control_request"
                 && frame["request"]["subtype"] == "initialize" =>
         {
+            let quip = frame["request"]["sdkMcpServers"]
+                .as_array()
+                .is_some_and(|servers| servers.contains(&json!("quip")));
+            let mcp_init = quip.then(|| {
+                mcp_request(
+                    &mut counter,
+                    "initialize",
+                    json!({"protocolVersion": "2025-11-25", "capabilities": {},
+                        "clientInfo": {"name": "claude-code", "version": VERSION}}),
+                    false,
+                )
+            });
             emit(
                 &json!({"type": "control_response", "response": {"subtype": "success",
                 "request_id": frame["request_id"],
                 "response": {"commands": [], "models": [], "output_style": "default"}}}),
             );
+            mcp_init
         }
         Event::StdinClosed => finish(0),
         _ => fail(94, "fake claude: expected initialize"),
+    };
+    if let Some(mcp_init) = mcp_init {
+        let answer = mcp_answer(&mut inbox, &mcp_init);
+        if answer["result"]["serverInfo"]["name"] != "quip" {
+            fail(93, "fake claude: the MCP server did not initialize");
+        }
+        mcp(
+            &mut inbox,
+            &mut counter,
+            "notifications/initialized",
+            json!({}),
+            true,
+        );
+        let listed = mcp(&mut inbox, &mut counter, "tools/list", json!({}), false);
+        tools = listed["result"]["tools"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
     }
+    let names: Vec<Value> = tools.iter().map(|tool| tool["name"].clone()).collect();
+    protocol(json!({"event": "tools_listed", "tools": names}));
     emit(
         &json!({"type": "system", "subtype": "init", "cwd": env::current_dir().ok(),
-        "session_id": session_id, "tools": [], "mcp_servers": [{"name": "quip", "status": "connected"}],
+        "session_id": session_id, "tools": names, "mcp_servers": [{"name": "quip", "status": "connected"}],
         "model": invocation.model, "permissionMode": "default", "apiKeySource": "none",
         "claude_code_version": VERSION}),
     );
     let user = loop {
-        match next() {
+        match inbox.next() {
             Event::Stdin(frame) if frame["type"] == "user" => break frame,
             Event::Stdin(_) => {}
             _ => finish(0),
         }
     };
 
-    let body = request_body(invocation, &session, &user);
-    thread::spawn(move || request(body, events));
+    if scenario == "api_retry" {
+        emit(
+            &json!({"type": "system", "subtype": "api_retry", "attempt": 1,
+            "max_retries": 0, "retry_delay_ms": 0, "session_id": session_id}),
+        );
+    }
+    let body = request_body(invocation, &session, &user, &tools);
+    {
+        let (body, events) = (body.clone(), events.clone());
+        thread::spawn(move || request(body, events));
+    }
     let mut stdin_open = true;
-    let mut text = String::new();
-    let mut stop_reason = Value::Null;
+    let mut turn = Turn::default();
+    let stream = |event: &Value| {
+        if scenario != "nonstreaming_fallback" {
+            emit(
+                &json!({"type": "stream_event", "event": event, "session_id": session_id,
+                "parent_tool_use_id": null}),
+            );
+        }
+    };
+    let assistant = |message: &Value, block: &Value| {
+        let mut message = message.clone();
+        message["content"] = json!([block]);
+        emit(&json!({"type": "assistant", "message": message,
+            "parent_tool_use_id": null, "session_id": session_id}));
+    };
+    let ask = |turn: &mut Turn, call: &Value| {
+        turn.asked += 1;
+        let request_id = format!("fake-ask-{}", turn.asked);
+        let id = call["id"].as_str().unwrap_or_default().to_owned();
+        protocol(json!({"event": "ask", "tool_use_id": id, "after_stop": turn.stopped}));
+        turn.asks.insert(request_id.clone(), id.clone());
+        emit(&json!({"type": "control_request", "request_id": request_id,
+            "request": {"subtype": "can_use_tool", "tool_name": call["name"],
+                "input": call["input"], "tool_use_id": id,
+                "permission_suggestions": [{"type": "addRules",
+                    "rules": [{"toolName": call["name"]}], "behavior": "allow",
+                    "destination": "localSettings"}]}}));
+    };
+    // The next call's ask, once the one before is answered.
+    let next_ask = |turn: &mut Turn| {
+        if turn.asks.is_empty()
+            && !turn.interrupted
+            && let Some(call) = turn.queue.pop_front()
+        {
+            ask(turn, &call);
+        }
+    };
     loop {
-        match next() {
-            Event::Stdin(_) => {}
-            Event::StdinClosed => stdin_open = false,
-            Event::Sse(event) => {
-                if event["type"] == "content_block_delta" && event["delta"]["type"] == "text_delta"
-                {
-                    text.push_str(event["delta"]["text"].as_str().unwrap_or_default());
-                }
-                if event["type"] == "message_delta" {
-                    stop_reason = event["delta"]["stop_reason"].clone();
-                }
-                let stop = event["type"] == "message_stop";
-                emit(
-                    &json!({"type": "stream_event", "event": event, "session_id": session_id,
-                    "parent_tool_use_id": null}),
-                );
-                if stop {
-                    if scenario == "hang_after_stop" {
-                        loop {
-                            thread::sleep(Duration::from_secs(3600));
+        match inbox.next() {
+            Event::Stdin(frame) if frame["type"] == "control_response" => {
+                let response = &frame["response"];
+                let request_id = response["request_id"].as_str().unwrap_or_default();
+                if let Some(id) = turn.asks.remove(request_id) {
+                    let answer = &response["response"];
+                    let behavior = answer["behavior"].as_str().unwrap_or_default();
+                    protocol(json!({"event": behavior, "tool_use_id": id,
+                        "after_stop": turn.stopped, "interrupt": answer["interrupt"],
+                        "message": answer["message"],
+                        "updated_permissions": answer.get("updatedPermissions").is_some(),
+                        "subtype": response["subtype"]}));
+                    if behavior == "allow" {
+                        // Claude Code runs an allowed call through the server.
+                        protocol(json!({"event": "executed", "tool_use_id": id}));
+                        counter += 1;
+                        let call_id = format!("fake-mcp-{counter}");
+                        turn.calls_sent.insert(call_id.clone(), id.clone());
+                        emit(&json!({"type": "control_request", "request_id": call_id,
+                            "request": {"subtype": "mcp_message", "server_name": "quip",
+                                "message": {"jsonrpc": "2.0", "id": counter,
+                                    "method": "tools/call", "params": {"name": "x"}}}}));
+                    } else if !turn.stopped && answer["interrupt"] == true {
+                        // A deny that interrupts mid-stream aborts it.
+                        turn.aborted = true;
+                        emit(
+                            &json!({"type": "result", "subtype": "error_during_execution",
+                            "is_error": true, "terminal_reason": "aborted_streaming",
+                            "session_id": session_id}),
+                        );
+                        break;
+                    } else if answer["interrupt"] == true {
+                        // The interrupt ends the turn: no later call is asked
+                        // about, and each call gets an error result.
+                        turn.interrupted = true;
+                        turn.queue.clear();
+                        for call in &turn.calls {
+                            emit(&json!({"type": "user", "message": {"role": "user",
+                                "content": [{"type": "tool_result", "tool_use_id": call["id"],
+                                    "is_error": true, "content": answer["message"]}]},
+                                "parent_tool_use_id": null, "session_id": session_id}));
                         }
                     }
-                    emit(&json!({"type": "assistant", "session_id": session_id,
-                        "message": {"role": "assistant", "model": invocation.model,
-                            "content": [{"type": "text", "text": text}]}}));
-                    emit(
-                        &json!({"type": "result", "subtype": "success", "is_error": false,
-                        "num_turns": 1, "stop_reason": stop_reason, "result": text,
-                        "session_id": session_id}),
-                    );
-                    break;
+                    next_ask(&mut turn);
+                } else if let Some(id) = turn.calls_sent.remove(request_id) {
+                    protocol(json!({"event": "tools_call_answered", "tool_use_id": id}));
+                }
+            }
+            Event::Stdin(_) => {}
+            Event::StdinClosed => {
+                stdin_open = false;
+                protocol(json!({"event": "stdin_closed", "after_stop": turn.stopped}));
+            }
+            Event::Sse(event) => {
+                if turn.aborted {
+                    continue;
+                }
+                let kind = event["type"].as_str().unwrap_or_default();
+                let index = event["index"].as_u64().unwrap_or_default();
+                match kind {
+                    "message_start" => turn.message = event["message"].clone(),
+                    "content_block_start" => {
+                        turn.blocks.insert(
+                            index,
+                            Block {
+                                start: event["content_block"].clone(),
+                                text: String::new(),
+                                signature: String::new(),
+                                json: String::new(),
+                            },
+                        );
+                    }
+                    "content_block_delta" => {
+                        let delta = &event["delta"];
+                        if let Some(block) = turn.blocks.get_mut(&index) {
+                            let piece = |field: &str| delta[field].as_str().unwrap_or_default();
+                            match delta["type"].as_str() {
+                                Some("text_delta") => {
+                                    block.text.push_str(piece("text"));
+                                    turn.text.push_str(piece("text"));
+                                }
+                                Some("thinking_delta") => block.text.push_str(piece("thinking")),
+                                Some("signature_delta") => {
+                                    block.signature.push_str(piece("signature"))
+                                }
+                                Some("input_json_delta") => {
+                                    block.json.push_str(piece("partial_json"))
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    "message_delta" => turn.stop_reason = event["delta"]["stop_reason"].clone(),
+                    _ => {}
+                }
+                stream(&event);
+                if kind == "content_block_delta" && scenario == "exit_mid_stream" {
+                    fail(1, "fake claude: lost the stream");
+                }
+                if kind == "content_block_stop"
+                    && let Some(block) = turn.blocks.get(&index)
+                {
+                    let block = block.complete();
+                    if scenario == "nonstreaming_fallback" {
+                        // A non-streaming response arrives whole.
+                        turn.whole.push(block);
+                    } else {
+                        assistant(&turn.message, &block);
+                        if block["type"] == "tool_use" {
+                            turn.calls.push(block.clone());
+                            match scenario {
+                                "mcp_tools_call" => {}
+                                "late_asks" => turn.late.push(block),
+                                _ => {
+                                    turn.queue.push_back(block);
+                                    next_ask(&mut turn);
+                                }
+                            }
+                        }
+                    }
+                }
+                if kind != "message_stop" {
+                    continue;
+                }
+                for block in std::mem::take(&mut turn.whole) {
+                    assistant(&turn.message, &block);
+                    if block["type"] == "tool_use" {
+                        turn.calls.push(block.clone());
+                        turn.queue.push_back(block);
+                    }
+                }
+                next_ask(&mut turn);
+                turn.stopped = true;
+                protocol(json!({"event": "message_stop"}));
+                match scenario {
+                    "hang_after_stop" => loop {
+                        thread::sleep(Duration::from_secs(3600));
+                    },
+                    "second_message_start" => {
+                        let mut message = turn.message.clone();
+                        message["id"] = json!("msg_second");
+                        stream(&json!({"type": "message_start", "message": message}));
+                        stream(&json!({"type": "content_block_start", "index": 0,
+                            "content_block": {"type": "text", "text": ""}}));
+                        thread::sleep(Duration::from_millis(500));
+                        stream(&json!({"type": "content_block_delta", "index": 0,
+                            "delta": {"type": "text_delta", "text": "again"}}));
+                    }
+                    "late_asks" => {
+                        thread::sleep(Duration::from_millis(100));
+                        turn.queue.extend(std::mem::take(&mut turn.late));
+                        next_ask(&mut turn);
+                    }
+                    "mcp_tools_call" => {
+                        for call in &turn.calls {
+                            counter += 1;
+                            let call_id = format!("fake-mcp-{counter}");
+                            let id = call["id"].as_str().unwrap_or_default().to_owned();
+                            protocol(json!({"event": "tools_call", "tool_use_id": id}));
+                            turn.calls_sent.insert(call_id.clone(), id);
+                            emit(&json!({"type": "control_request", "request_id": call_id,
+                                "request": {"subtype": "mcp_message", "server_name": "quip",
+                                    "message": {"jsonrpc": "2.0", "id": counter,
+                                        "method": "tools/call",
+                                        "params": {"name": call["name"], "arguments": call["input"]}}}}));
+                        }
+                        // Waits for answers that never come, past stdin's end.
+                        loop {
+                            match inbox.next() {
+                                Event::Stdin(frame) if frame["type"] == "control_response" => {
+                                    let request_id = frame["response"]["request_id"]
+                                        .as_str()
+                                        .unwrap_or_default();
+                                    if let Some(id) = turn.calls_sent.remove(request_id) {
+                                        protocol(json!({"event": "tools_call_answered",
+                                            "tool_use_id": id}));
+                                    }
+                                }
+                                Event::StdinClosed => {
+                                    protocol(json!({"event": "stdin_closed", "after_stop": true}));
+                                    loop {
+                                        thread::sleep(Duration::from_secs(3600));
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                if !final_stop(&turn.stop_reason) {
+                    // Claude Code continues: a second request, which only a
+                    // kill at message_stop prevents.
+                    thread::sleep(Duration::from_millis(500));
+                    protocol(json!({"event": "continued"}));
+                    let mut body = body.clone();
+                    if let Some(messages) = body["messages"].as_array_mut() {
+                        messages.push(json!({"role": "assistant", "content": [{"type": "text", "text": turn.text}]}));
+                        messages.push(json!({"role": "user", "content": [{"type": "text", "text": "Continue."}]}));
+                    }
+                    let events = events.clone();
+                    thread::spawn(move || request(body, events));
+                    turn = Turn::default();
+                    continue;
                 }
             }
             Event::HttpError(status, message) => {
+                if turn.stopped {
+                    continue;
+                }
+                let parsed: Value = serde_json::from_str(&message).unwrap_or(Value::Null);
+                let kind = parsed["error"]["type"].clone();
+                let category = match (status, kind.as_str()) {
+                    (429, _) => "rate_limit",
+                    (401 | 403, _) => "authentication_failed",
+                    (_, Some("overloaded_error")) | (500..=599, _) => "server_error",
+                    _ => "unknown",
+                };
+                let text = format!("API Error: {status} {message}");
+                emit(
+                    &json!({"type": "assistant", "message": {"id": "msg_synthetic",
+                    "model": "<synthetic>", "role": "assistant",
+                    "content": [{"type": "text", "text": text}], "stop_reason": "stop_sequence"},
+                    "error": category, "isApiErrorMessage": true, "api_error_status": status,
+                    "session_id": session_id}),
+                );
                 emit(
                     &json!({"type": "result", "subtype": "success", "is_error": true,
-                    "api_error_status": status, "result": message, "session_id": session_id}),
+                    "terminal_reason": "api_error", "api_error_status": status,
+                    "api_error_type": kind, "result": text, "session_id": session_id}),
                 );
                 break;
             }
             Event::HttpDone => {
-                emit(
-                    &json!({"type": "result", "subtype": "error_during_execution",
-                    "is_error": true, "session_id": session_id}),
-                );
-                break;
+                if !turn.stopped {
+                    emit(
+                        &json!({"type": "result", "subtype": "error_during_execution",
+                        "is_error": true, "terminal_reason": "model_error",
+                        "session_id": session_id}),
+                    );
+                    break;
+                }
+                continue;
             }
+        }
+        let answered = turn.asks.is_empty() && (turn.queue.is_empty() || turn.interrupted);
+        if turn.stopped && (answered || !stdin_open) {
+            let result = if turn.calls.is_empty() {
+                json!({"type": "result", "subtype": "success", "is_error": false,
+                    "terminal_reason": "completed", "num_turns": 1,
+                    "stop_reason": turn.stop_reason, "result": turn.text,
+                    "session_id": session_id})
+            } else {
+                json!({"type": "result", "subtype": "error_max_turns", "is_error": true,
+                    "terminal_reason": "aborted_tools", "num_turns": 2,
+                    "stop_reason": "tool_use", "result": "",
+                    "errors": ["Reached maximum number of turns (1)"],
+                    "session_id": session_id})
+            };
+            emit(&result);
+            break;
         }
     }
     // Claude Code exits once stdin is closed.
     while stdin_open {
-        if let Event::StdinClosed = next() {
+        if let Event::StdinClosed = inbox.next() {
             stdin_open = false;
+            protocol(json!({"event": "stdin_closed", "after_stop": turn.stopped}));
         }
     }
     finish(0)
 }
 
 /// The request: the session's messages up to the resume point, then the
-/// stdin message, behind the billing and SDK system blocks.
-fn request_body(invocation: &Invocation, session: &[Value], user: &Value) -> Value {
+/// stdin message, behind the billing and SDK system blocks, with the
+/// listed tools and `CLAUDE_CODE_EXTRA_BODY`.
+fn request_body(
+    invocation: &Invocation,
+    session: &[Value],
+    user: &Value,
+    tools: &[Value],
+) -> Value {
     let mut messages = Vec::new();
     for line in &session[..session.len() - 1] {
         if matches!(line["type"].as_str(), Some("user" | "assistant")) {
@@ -579,7 +1054,7 @@ fn request_body(invocation: &Invocation, session: &[Value], user: &Value) -> Val
         .ok()
         .and_then(|value| value.parse().ok())
         .unwrap_or(32_000);
-    json!({
+    let mut body = json!({
         "model": invocation.model,
         "max_tokens": max_tokens,
         "stream": true,
@@ -589,7 +1064,25 @@ fn request_body(invocation: &Invocation, session: &[Value], user: &Value) -> Val
             {"type": "text", "text": system},
         ],
         "messages": messages,
-    })
+        "thinking": {"type": "adaptive"},
+    });
+    if !tools.is_empty() {
+        body["tools"] = tools
+            .iter()
+            .map(|tool| {
+                json!({"name": tool["name"], "description": tool["description"],
+                    "input_schema": tool["inputSchema"]})
+            })
+            .collect();
+    }
+    let extra: Map<String, Value> = env::var("CLAUDE_CODE_EXTRA_BODY")
+        .ok()
+        .and_then(|extra| serde_json::from_str(&extra).ok())
+        .unwrap_or_default();
+    for (name, value) in extra {
+        body[name] = value;
+    }
+    body
 }
 
 /// Makes the one request and sends its events. Only a loopback

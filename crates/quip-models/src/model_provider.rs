@@ -6,6 +6,7 @@ use crate::{
     vision::ImageTokenProfile,
     wire::{
         anthropic::AnthropicProvider,
+        claude_session::ClaudeSessionProvider,
         codex_pipe::CodexPipeProvider,
         responses::{ResponsesProvider, request::COMPACT_AT_ITEMS},
     },
@@ -27,6 +28,9 @@ pub enum ModelProvider {
     /// A Codex model through the user's own Codex app-server daemon, one
     /// ephemeral thread per step (the codex-pipe transport, CP).
     CodexPipe(CodexPipeProvider),
+    /// Claude through Claude Code, one throwaway `claude -p` per step,
+    /// with the user's own login (the claude-session transport, CT).
+    ClaudeSession(ClaudeSessionProvider),
 }
 
 impl From<OpenAiProvider> for ModelProvider {
@@ -53,6 +57,12 @@ impl From<CodexPipeProvider> for ModelProvider {
     }
 }
 
+impl From<ClaudeSessionProvider> for ModelProvider {
+    fn from(provider: ClaudeSessionProvider) -> Self {
+        Self::ClaudeSession(provider)
+    }
+}
+
 impl ModelProvider {
     /// The model id messages from this provider carry: the wire id for a
     /// local backend, and the route's internal id, such as
@@ -75,6 +85,11 @@ impl ModelProvider {
                 .id
                 .as_deref()
                 .unwrap_or(provider.model()),
+            Self::ClaudeSession(provider) => provider
+                .settings()
+                .id
+                .as_deref()
+                .unwrap_or(provider.model()),
         }
     }
 
@@ -85,6 +100,7 @@ impl ModelProvider {
             Self::Anthropic(provider) => provider.image_tokens(),
             Self::Responses(provider) => provider.image_tokens(),
             Self::CodexPipe(provider) => provider.image_tokens(),
+            Self::ClaudeSession(provider) => provider.image_tokens(),
         }
     }
 
@@ -93,11 +109,15 @@ impl ModelProvider {
     /// trip that the external estimator makes only without a usage anchor
     /// (EP §5.5, A23), through [`AnthropicProvider::counts_tokens`]. Never
     /// for the Responses API, which has no counting call in v1, nor for the
-    /// Codex pipe, which reaches the same API.
+    /// Codex pipe, which reaches the same API, nor for a claude-session step,
+    /// whose login Quip never holds (CT §9).
     pub fn supports_token_counting(&self) -> bool {
         match self {
             Self::OpenAiChat(provider) => provider.supports_token_counting(),
-            Self::Anthropic(_) | Self::Responses(_) | Self::CodexPipe(_) => false,
+            Self::Anthropic(_)
+            | Self::Responses(_)
+            | Self::CodexPipe(_)
+            | Self::ClaudeSession(_) => false,
         }
     }
 
@@ -107,7 +127,10 @@ impl ModelProvider {
     /// request or none, by [`Self::supports_token_counting`].
     pub fn counts_unanchored(&self) -> bool {
         match self {
-            Self::OpenAiChat(_) | Self::Responses(_) | Self::CodexPipe(_) => false,
+            Self::OpenAiChat(_)
+            | Self::Responses(_)
+            | Self::CodexPipe(_)
+            | Self::ClaudeSession(_) => false,
             Self::Anthropic(provider) => provider.counts_tokens(),
         }
     }
@@ -125,6 +148,10 @@ impl ModelProvider {
                 crate::ErrorKind::Unsupported,
                 format!("{} has no token counting call", provider.model()),
             )),
+            Self::ClaudeSession(provider) => Err(crate::ModelError::new(
+                crate::ErrorKind::Unsupported,
+                format!("{} has no token counting call", provider.model()),
+            )),
         }
     }
 
@@ -135,13 +162,19 @@ impl ModelProvider {
             Self::Anthropic(provider) => provider.stream(request).await.map(CompletionStream::from),
             Self::Responses(provider) => provider.stream(request).await.map(CompletionStream::from),
             Self::CodexPipe(provider) => provider.stream(request).await.map(CompletionStream::from),
+            Self::ClaudeSession(provider) => {
+                provider.stream(request).await.map(CompletionStream::from)
+            }
         }
     }
 
     pub async fn complete(&self, request: CompletionRequest) -> Result<AssistantResponse> {
         match self {
             Self::OpenAiChat(provider) => provider.complete(request).await,
-            Self::Anthropic(_) | Self::Responses(_) | Self::CodexPipe(_) => {
+            Self::Anthropic(_)
+            | Self::Responses(_)
+            | Self::CodexPipe(_)
+            | Self::ClaudeSession(_) => {
                 let mut stream = self.stream(request).await?;
                 while stream.next_event().await?.is_some() {}
                 stream.into_result()
@@ -158,7 +191,10 @@ impl ModelProvider {
                 .qwen_reasoning
                 .then_some(ReasoningLevel::Off),
             // Effort is the provider's setting, not a reasoning level.
-            Self::Anthropic(_) | Self::Responses(_) | Self::CodexPipe(_) => None,
+            Self::Anthropic(_)
+            | Self::Responses(_)
+            | Self::CodexPipe(_)
+            | Self::ClaudeSession(_) => None,
         }
     }
 
@@ -167,11 +203,13 @@ impl ModelProvider {
     /// Chat Completions always sends the reserve, so local requests keep
     /// their bytes; Claude sizes `max_tokens` from the input (EP §5.7). A
     /// Responses request sends none, as Codex sends none (EP §5.3.1), and
-    /// the Codex pipe can't send one.
+    /// the Codex pipe can't send one. A claude-session step sizes it as
+    /// Claude does and passes it as `CLAUDE_CODE_MAX_OUTPUT_TOKENS` (CT §9).
     pub fn request_output_tokens(&self, output_reserve: u64, input_tokens: u64) -> Option<u64> {
         match self {
             Self::OpenAiChat(_) => Some(output_reserve),
             Self::Anthropic(provider) => Some(provider.request_max_tokens(input_tokens)),
+            Self::ClaudeSession(provider) => Some(provider.request_max_tokens(input_tokens)),
             Self::Responses(_) | Self::CodexPipe(_) => None,
         }
     }
@@ -185,7 +223,7 @@ impl ModelProvider {
         match self {
             Self::Responses(provider) => provider.count_items(request) >= COMPACT_AT_ITEMS,
             Self::CodexPipe(provider) => provider.count_items(request) >= COMPACT_AT_ITEMS,
-            Self::OpenAiChat(_) | Self::Anthropic(_) => false,
+            Self::OpenAiChat(_) | Self::Anthropic(_) | Self::ClaudeSession(_) => false,
         }
     }
 
@@ -212,11 +250,16 @@ impl ModelProvider {
     /// durable content, and dropping its breakpoints would bill every turn's
     /// whole prefix at the full input rate. A Responses request always
     /// sends `store: false`, so a private one is identical too, and a pipe
-    /// step runs on an ephemeral thread that Codex never writes down.
+    /// step runs on an ephemeral thread that Codex never writes down. A
+    /// claude-session step's session file lives in its step directory,
+    /// removed when the step ends (CT §14.1).
     pub fn without_cache_store(self) -> Self {
         match self {
             Self::OpenAiChat(provider) => Self::OpenAiChat(provider.without_cache_store()),
-            hosted @ (Self::Anthropic(_) | Self::Responses(_) | Self::CodexPipe(_)) => hosted,
+            hosted @ (Self::Anthropic(_)
+            | Self::Responses(_)
+            | Self::CodexPipe(_)
+            | Self::ClaudeSession(_)) => hosted,
         }
     }
 }

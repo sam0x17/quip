@@ -19,6 +19,7 @@ use quip_models::wire::claude_session::{
     Audit, CALIBRATION_API_KEY, ClaudeSessionHost, Controls, KillReason, Launch, LaunchError,
     Limits, PID_FILE, Profile, StepArgs, StepError, StepProcess, SweepReport, args,
     control_variables, find_claude, has_leftovers, is_removed,
+    protocol::{self, McpReply, McpServer},
 };
 use serde_json::{Value, json};
 use std::{
@@ -335,16 +336,36 @@ fn members(group: u32) -> Vec<u32> {
     }
 }
 
-/// Sends `initialize` and waits for its answer and `system/init`, then
-/// sends the final user message.
+/// Sends `initialize`, answers the MCP handshake for a server with no
+/// tools, which begins before the answer to `initialize`, waits for that
+/// answer and `system/init`, then sends the final user message.
 async fn begin(process: &mut StepProcess) {
     let init = json!({"type": "control_request", "request_id": "quip-init",
         "request": {"subtype": "initialize", "sdkMcpServers": ["quip"]}});
     process.send(init.to_string().as_bytes()).await.unwrap();
-    let answer = next(process).await.expect("an answer to initialize");
-    assert_eq!(answer["type"], "control_response");
-    assert_eq!(answer["response"]["request_id"], "quip-init");
-    let init = next(process).await.expect("system/init");
+    let server = McpServer::new(&[]);
+    let mut answered = false;
+    let init = loop {
+        let frame = next(process).await.expect("system/init");
+        if frame["type"] == "control_response" {
+            assert_eq!(frame["response"]["request_id"], "quip-init");
+            answered = true;
+            continue;
+        }
+        if frame["type"] != "control_request" {
+            break frame;
+        }
+        assert_eq!(frame["request"]["subtype"], "mcp_message");
+        let McpReply::Answer(reply) = server.answer(&frame["request"]["message"]) else {
+            panic!("the handshake calls no tool");
+        };
+        let request_id = frame["request_id"].as_str().unwrap();
+        process
+            .send(&protocol::mcp_response(request_id, &reply))
+            .await
+            .unwrap();
+    };
+    assert!(answered, "initialize was answered");
     assert_eq!(init["subtype"], "init");
     let user = json!({"type": "user", "uuid": Uuid::new_v4(), "parent_tool_use_id": null,
         "message": {"role": "user", "content": [{"type": "text", "text": "And in Tokyo?"}]}});

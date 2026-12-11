@@ -25,15 +25,33 @@
 //! - **Sweep** ([`sweep()`]): at start, the children, step directories and
 //!   scratch directories of a daemon that ended without cleaning up.
 //!
-//! The stream-json and control protocol, the per-event SSE mapping, the
-//! tool-call return and `ModelProvider::ClaudeSession` are the second half
-//! of milestone T1; the projection, calibration and audit are T2.
+//! The request runs through it (milestone T1, second half):
+//!
+//! - **Encoding** ([`encode()`]): the request as the step's session file,
+//!   system prompt, tools and final user message, from the direct path's
+//!   projection.
+//! - **Protocol** ([`protocol`]): the `initialize` and user frames on stdin,
+//!   Quip's in-process MCP server, which lists the request's tools and
+//!   answers no `tools/call`, the `can_use_tool` denial and the stdout
+//!   frames.
+//! - **Stream** ([`ClaudeSessionStream`]): each `stream_event` through the
+//!   direct path's SSE mapper, the asks held until `message_stop` and then
+//!   denied with `interrupt`, the post-stop grace, the hard stops, the
+//!   second-request guard, and the watchdog and cap failures as model
+//!   errors.
+//! - **Provider** ([`ClaudeSessionProvider`]): `ModelProvider::ClaudeSession`.
+//!
+//! Nothing routes to it yet: selection, its notice and settings are
+//! milestone T3; the projection profile, calibration, the audit and the
+//! rest of the error mapping are T2.
 
 mod command;
 mod encode;
 mod process;
 pub mod protocol;
+mod provider;
 mod step;
+mod stream;
 mod sweep;
 
 pub use command::{
@@ -47,9 +65,11 @@ pub use process::{
     MAX_STDERR, RSS_INTERVAL, STARTUP_LIMIT, StepCommand, StepError, StepExit, StepProcess,
     find_claude,
 };
+pub use provider::{ClaudeSessionProvider, ClaudeSessionSettings};
 pub use step::{
     CALIBRATION_PREFIX, CONFIG_DIR, CWD_DIR, CalibrationDirs, ClaudeSessionHost, DEBUG_FILE,
     LOCK_SUFFIX, MAX_SOCKET_PATH, OVERLAY_FILE, PID_FILE, RUN_DIR, SCRATCH_PREFIX, SESSION_DIR,
     STATE_DIR, STEP_PREFIX, SYSTEM_FILE, StepDir, default_scratch_root, socket_path_len,
 };
+pub use stream::{ClaudeSessionStream, Drift, ExitReport, POST_STOP_GRACE, StepReport, step_error};
 pub use sweep::{KEPT_BACKUPS, SweepReport, has_leftovers, sweep, sweep_with_scratch};

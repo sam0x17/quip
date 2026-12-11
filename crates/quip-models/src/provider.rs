@@ -7,7 +7,10 @@ use crate::{
     request::{encode_request, encode_tokenize_request},
     sse::{SseDecoder, SseError, SseEvent},
     token_count::{decode_count, decode_llama_count},
-    wire::{anthropic::AnthropicStream, codex_pipe::CodexPipeStream, responses::ResponsesStream},
+    wire::{
+        anthropic::AnthropicStream, claude_session::ClaudeSessionStream,
+        codex_pipe::CodexPipeStream, responses::ResponsesStream,
+    },
 };
 use bytes::Bytes;
 use reqwest::{Client, Response, Url};
@@ -470,6 +473,7 @@ enum StreamInner {
     Anthropic(Box<AnthropicStream>),
     Responses(Box<ResponsesStream>),
     CodexPipe(Box<CodexPipeStream>),
+    ClaudeSession(Box<ClaudeSessionStream>),
 }
 
 impl From<ChatStream> for CompletionStream {
@@ -504,6 +508,14 @@ impl From<CodexPipeStream> for CompletionStream {
     }
 }
 
+impl From<ClaudeSessionStream> for CompletionStream {
+    fn from(stream: ClaudeSessionStream) -> Self {
+        Self {
+            inner: StreamInner::ClaudeSession(Box::new(stream)),
+        }
+    }
+}
+
 impl fmt::Debug for CompletionStream {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.inner {
@@ -511,6 +523,7 @@ impl fmt::Debug for CompletionStream {
             StreamInner::Anthropic(stream) => stream.fmt(f),
             StreamInner::Responses(stream) => stream.fmt(f),
             StreamInner::CodexPipe(stream) => stream.fmt(f),
+            StreamInner::ClaudeSession(stream) => stream.fmt(f),
         }
     }
 }
@@ -522,6 +535,7 @@ impl CompletionStream {
             StreamInner::Anthropic(stream) => stream.partial(),
             StreamInner::Responses(stream) => stream.partial(),
             StreamInner::CodexPipe(stream) => stream.partial(),
+            StreamInner::ClaudeSession(stream) => stream.partial(),
         }
     }
 
@@ -531,6 +545,7 @@ impl CompletionStream {
             StreamInner::Anthropic(stream) => stream.result(),
             StreamInner::Responses(stream) => stream.result(),
             StreamInner::CodexPipe(stream) => stream.result(),
+            StreamInner::ClaudeSession(stream) => stream.result(),
         }
     }
 
@@ -540,6 +555,7 @@ impl CompletionStream {
             StreamInner::Anthropic(stream) => stream.failure(),
             StreamInner::Responses(stream) => stream.failure(),
             StreamInner::CodexPipe(stream) => stream.failure(),
+            StreamInner::ClaudeSession(stream) => stream.failure(),
         }
     }
 
@@ -549,6 +565,7 @@ impl CompletionStream {
             StreamInner::Anthropic(stream) => stream.into_result(),
             StreamInner::Responses(stream) => stream.into_result(),
             StreamInner::CodexPipe(stream) => stream.into_result(),
+            StreamInner::ClaudeSession(stream) => stream.into_result(),
         }
     }
 
@@ -558,6 +575,7 @@ impl CompletionStream {
             StreamInner::Anthropic(stream) => stream.cancel(),
             StreamInner::Responses(stream) => stream.cancel(),
             StreamInner::CodexPipe(stream) => stream.cancel(),
+            StreamInner::ClaudeSession(stream) => stream.cancel(),
         }
     }
 
@@ -570,6 +588,7 @@ impl CompletionStream {
             StreamInner::Anthropic(stream) => stream.seals_stripped(),
             StreamInner::Responses(stream) => stream.seals_stripped(),
             StreamInner::CodexPipe(stream) => stream.seals_stripped(),
+            StreamInner::ClaudeSession(stream) => stream.seals_stripped(),
         }
     }
 
@@ -579,6 +598,7 @@ impl CompletionStream {
             StreamInner::Anthropic(stream) => stream.next_event().await,
             StreamInner::Responses(stream) => stream.next_event().await,
             StreamInner::CodexPipe(stream) => stream.next_event().await,
+            StreamInner::ClaudeSession(stream) => stream.next_event().await,
         }
     }
 }

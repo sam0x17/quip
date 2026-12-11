@@ -1648,8 +1648,9 @@ these paths against `FakeAnthropic` with sentinel credentials.
 #### Claude-session steps
 
 The claude-session transport, which nothing routes to yet, runs each model
-step as one `claude -p` resuming a temporary session file. Its process layer
-is `quip_models::wire::claude_session`. Everything lives under
+step as one `claude -p` resuming a temporary session file. It is
+`quip_models::wire::claude_session`, and `ModelProvider::ClaudeSession`
+(`ClaudeSessionProvider`) drives it. Everything lives under
 `$QUIP_STATE/claude-session/`, created owner-only:
 
 ```text
@@ -1722,9 +1723,9 @@ The fake exits 97 on any other command line; 98 on a removed variable, an
 overlay variable the environment lacks or holds differently, or a
 `CLAUDE_CODE_TMPDIR` that is not an empty owner-only directory outside the
 step directory (naming the variable only); and 99 on a wrong file, mode or
-session chain. It answers `initialize`, makes one request to `FakeAnthropic`
-on loopback, replays its stream, and logs its arguments and environment names,
-never values, to `$FAKE_CLAUDE_LOG`. Like Claude Code it binds `<pid>.sock`
+session chain. It answers `initialize`, asks Quip's MCP server for its tools,
+makes one request to `FakeAnthropic` on loopback, replays its stream, and logs
+its arguments and environment names, never values, to `$FAKE_CLAUDE_LOG`. Like Claude Code it binds `<pid>.sock`
 under `XDG_RUNTIME_DIR`, else `CLAUDE_CODE_TMPDIR`, or in
 `$FAKE_CLAUDE_SHARED_SOCKS` when that path is too long, and the tests check
 that it lands in the step's scratch. `FAKE_CLAUDE_SCENARIO` picks `text`,
@@ -1747,6 +1748,83 @@ QUIP_TEST_CLAUDE_BIN="$(command -v claude)" cargo test -p quip-models --all-feat
 
 Daemon start runs the sweep from `Supervisor::new`
 (`ExternalProviders::sweep_claude_sessions_at_start`).
+
+A request becomes a step in `ClaudeSessionProvider::stream`. `encode` builds
+the session from the direct path's projection, the Messages request builder's
+`messages` and system prompt: every message is one session entry, each
+assistant entry is stamped with the request model, only seals bound to the
+transport's endpoint key are replayed, and the calibrated context lines
+(`ClaudeSessionSettings::pinned`) open the session, so even a first message
+has a line before it to resume at. The final user message goes on stdin with
+the session's last uuid, as the file's last line holds it. The effort reaches
+Claude Code as `output_config.effort` in `CLAUDE_CODE_EXTRA_BODY` and the
+request's output limit, capped by the model's, as
+`CLAUDE_CODE_MAX_OUTPUT_TOKENS`. The endpoint key,
+`EndpointKey::claude_session(config dir, profile, gateway host)`, hashes the
+config dir's real path, so a seal from this transport is never replayed to
+the Messages API and the reverse.
+
+On stdin the step writes the `initialize` control request, which registers
+Quip's in-process MCP server `quip`, then the user frame, and keeps stdin
+open for Claude Code's control requests (`protocol`): `mcp_message` gets the
+server's answer to `initialize`, `ping` and `tools/list` (the request's
+tools, sorted by name, as `{name, description, inputSchema}`), a notification
+gets an empty result, any other method "method not found", and a
+`tools/call` none at all; `can_use_tool` is held; anything else is refused.
+`ClaudeSessionStream` feeds each `stream_event` to the direct path's
+`EventMapper`, so the events and the result are those of the Messages API
+for the same response. Claude Code 2.1.341 asks about a tool call right after
+its block, before `message_stop`, and about the next call only once that ask
+is answered. At `message_stop` the stream denies the held asks with
+`{"behavior":"deny","message":"Tool calls are executed by Quip.","interrupt":true}`,
+never `updatedPermissions`; the interrupt ends the turn, so Claude Code asks
+about no other call and ends with `terminal_reason` `aborted_tools`, which is
+success. Stdin closes once every call is denied or held, or at `result`.
+After `message_stop` the idle watchdog drops to the 3 s post-stop grace: the
+step ends at `result`, at the end of stdout or when the grace kills the
+group, and the response stands. A stop reason other than `end_turn`,
+`tool_use`, `stop_sequence` or `pause_turn` kills the group at
+`message_stop`, before Claude Code continues by itself, and maps as on the
+direct path (`max_tokens` is `Truncated`); a second `message_start` kills it
+and keeps the first message. A step with `assistant` frames and no stream
+events, Claude Code's non-streaming fallback, is replayed through the mapper
+from those frames.
+
+| Failure | Kind |
+|---|---|
+| No stdout within 20 s of the spawn | `Transport`, `Timeout` |
+| No stdout line for 120 s | `Transport` before any stream event, `UncertainResponse` after, `Timeout` |
+| A stdout line over 32 MiB, or 64 MiB of output | `LimitExceeded`, not retried |
+| `claude` ends before `system/init` | `Transport`, `Connect`, with its scrubbed standard error |
+| stdout ends before `message_stop` | `Transport` or `UncertainResponse`, `StreamTruncated` |
+| A `result` with `api_error_status` | the direct path's classifier for that status and type |
+| Another error `result` | `Transport` or `UncertainResponse`, its `terminal_reason` as the code |
+| `claude` not found | `Unsupported`, `claude.cli_missing` |
+
+`StepReport` keeps `system/init`'s labels (version, `apiKeySource`, tool
+names), the asks, denials and held `tools/call`s, the `terminal_reason`, the
+exit and the drift a well-behaved Claude Code never shows (`Drift`). How the
+drift reaches the user, the audit of Claude Code's request records and the
+rest of the error mapping come with milestones T2 and T3.
+
+`crates/quip-models/tests/claude_session_provider.rs` runs the provider
+against the fake, which also answers the MCP handshake before `system/init`,
+sends the listed tools and `CLAUDE_CODE_EXTRA_BODY` in its request, prints an
+`assistant` frame per block, asks about calls one at a time and continues
+500 ms after a stop reason Claude Code would continue after. It writes its
+side of the protocol, labels and ids only, to `$FAKE_CLAUDE_PROTOCOL_LOG`:
+the tools listed, each ask and answer and whether it came after
+`message_stop`, each tool it ran (never, in these tests), each `tools/call`.
+More scenarios: `mcp_tools_call`, `late_asks`, `second_message_start`,
+`nonstreaming_fallback`, `api_retry` and `exit_mid_stream`. One test checks
+that the same scripted response gives the direct path's events and result.
+The ignored real-binary test runs the installed Claude Code the same way as
+the process test, through a `sandbox-exec` wrapper on macOS:
+
+```sh
+QUIP_TEST_CLAUDE_BIN="$(command -v claude)" cargo test -p quip-models --all-features \
+    --test claude_session_provider the_real_claude -- --ignored --nocapture
+```
 
 ### Codex models in chats
 
