@@ -389,7 +389,8 @@ impl Executor {
         // with no file tools.
         let mail_only = answer_tools == Some(AnswerTools::MailOnly);
         if session.active_branch != run.branch_id
-            || (!mail_only && self.tool_context.cwd != std::path::Path::new(&session.cwd))
+            || (!mail_only
+                && self.tool_context.cwd != std::path::Path::new(session.effective_cwd()))
         {
             return self
                 .block(

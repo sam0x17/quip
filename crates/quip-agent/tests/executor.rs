@@ -789,6 +789,8 @@ async fn user_shell_context_survives_resume_and_fork_without_private_results() {
                     target: SessionForkTarget::ActiveLeaf,
                     id: session_id,
                     branch_id,
+                    cwd: None,
+                    environment: None,
                 }),
                 1_003,
             )
@@ -810,6 +812,7 @@ async fn user_shell_context_survives_resume_and_fork_without_private_results() {
                     expected_revision: fork.context_revision,
                     user_node_id: NodeId::new(),
                     message: Message::text(Role::User, "Continue from this fork."),
+                    supersede: None,
                 }),
                 1_004,
             )
@@ -938,6 +941,80 @@ async fn tool_round_trip_persists_file_effects_results_and_final_answer() {
             .unwrap()
             .contains("The file contains saved λ.")
     );
+}
+
+impl Fixture {
+    /// Give the chat a directory override, as Pi's "Continue in" does, and
+    /// return the override directory.
+    fn override_directory(&self) -> std::path::PathBuf {
+        let moved = self.root.path().join("moved");
+        std::fs::create_dir(&moved).unwrap();
+        let moved = std::fs::canonicalize(moved).unwrap();
+        let mut store = self.journal.store.lock().unwrap();
+        let session = store.get_session(self.run.session_id).unwrap();
+        store
+            .execute(
+                &CommandRequest::new(Command::SetSessionCwdOverride {
+                    session_id: session.id,
+                    expected_revision: session.metadata_revision,
+                    cwd: Some(moved.to_string_lossy().into_owned()),
+                    descendants: false,
+                }),
+                1_000,
+            )
+            .unwrap();
+        moved
+    }
+}
+
+#[tokio::test]
+async fn a_turn_runs_in_the_directory_override_while_the_stored_cwd_stays() {
+    let server = FakeServer::start(vec![
+        tool_reply(
+            "write-1",
+            "write",
+            json!({"path":"result.txt","content":"moved\n"}),
+        ),
+        answer("Saved."),
+    ])
+    .await;
+    let mut fixture = Fixture::new(server.endpoint.clone());
+    let moved = fixture.override_directory();
+    fixture.executor.tool_context.cwd = moved.clone();
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(10),
+        fixture
+            .executor
+            .execute(fixture.run.lease(), Cancellation::new()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(matches!(outcome, TurnOutcome::Completed), "{outcome:?}");
+    assert_eq!(std::fs::read(moved.join("result.txt")).unwrap(), b"moved\n");
+    assert!(!fixture.root.path().join("result.txt").exists());
+    server.finish().await;
+
+    // A turn prepared for the stored directory after an override was set
+    // blocks instead of writing there.
+    let server = FakeServer::start(Vec::new()).await;
+    let fixture = Fixture::new(server.endpoint.clone());
+    fixture.override_directory();
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(10),
+        fixture
+            .executor
+            .execute(fixture.run.lease(), Cancellation::new()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(
+        matches!(&outcome, TurnOutcome::Blocked { reason } if reason == "session branch or captured working directory changed"),
+        "{outcome:?}"
+    );
+    assert_eq!(fixture.saved_run().state, RunState::Blocked);
+    assert!(server.finish().await.is_empty());
 }
 
 #[tokio::test]

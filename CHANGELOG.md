@@ -43,6 +43,33 @@ journal format or the library APIs.
   (default `true`) turns it off. A model Pirate Face does not mirror exits 7,
   a licence-gated listing 3, and no reachable source or no peers 8.
   [Model downloads and the Pirate Face fallback](https://github.com/sam0x17/quip/blob/main/docs/development.md#model-downloads-and-the-pirate-face-fallback)
+- `/env` shows the chat's environment snapshot and how many variables this
+  terminal would add, remove or change, by count only. `/env refresh` and
+  `quip session refresh-env CHAT_ID` bind the chat, and the agent chats that
+  share its snapshot, to this terminal's environment; `--cwd` also moves the
+  chat for good. A refresh applies from the chat's next turn, `!` command or
+  goal step, and a running turn keeps its own snapshot and directory until it
+  ends, extension processes included.
+  [Skills and captured environments](https://github.com/sam0x17/quip/blob/main/docs/development.md#skills-and-captured-environments)
+- When a chat's stored directory is gone, the terminal client asks Pi's
+  `Session cwd does not exist` question and offers to continue in another
+  directory, fork into it or cancel. Continue runs the chat in a directory
+  override and keeps its stored directory, so the next client asks again;
+  the override is cleared once the stored directory exists again. Print mode
+  stops with Pi's error, or runs in an override that exists and says so on
+  stderr.
+- `quip env purge` deletes the snapshots that no chat names, and
+  `quip env list` lists the snapshots with the chats that name each. Both work
+  offline with `--offline`.
+- `quip doctor` names the chats whose snapshot is gone, with the command that
+  binds them again, counts the snapshots `quip env purge` would delete, and
+  names the enabled MCP servers whose credential variable root chats'
+  snapshots lack.
+- `quip daemon rebind --offline` moves or copies a state directory, or gives it
+  another config home. It can remove the previous binding's user service and
+  move finished agents' worktrees. A daemon, print mode, a terminal chat and
+  `quip doctor` on a moved directory print the rebind command.
+  [Move a state or config directory](https://github.com/sam0x17/quip/blob/main/docs/development.md#move-a-state-or-config-directory)
 
 ### Changed
 
@@ -57,9 +84,20 @@ journal format or the library APIs.
   tool that has already started is not stopped. Sub-agents follow the settings
   within the limits their parent gave them.
   [Agent permissions](https://github.com/sam0x17/quip/blob/main/docs/development.md#agent-permissions)
-- The local protocol is now 6, for turns that wait while `settings.toml`
-  cannot be read. Run `quip restart` after updating; until then the client
-  reports a version mismatch with the running daemon.
+- The local protocol is now 7, for turns that wait while `settings.toml`
+  cannot be read and for environment bindings. Run `quip restart` after
+  updating; until then the client reports a version mismatch with the running
+  daemon.
+- The first environment refresh or directory override moves the journal to
+  schema 17 and saves a backup of the previous schema. Earlier builds refuse
+  the journal after that; roll back by restoring the backup.
+- A turn, `!` command or goal step whose directory or environment snapshot is
+  gone, or whose snapshot cannot be read, is refused before anything is
+  committed, never run with the daemon's own environment. The message names
+  the fix, and a typed detail lets clients act on it. A goal refused this way
+  waits, and runs again once a refresh or directory override fixes its chat.
+- `/env` is a built-in command, so a prompt template or extension command
+  named `env` no longer runs from the terminal client.
 - A `settings.toml` that is removed while the daemon runs now means the
   defaults, full access, as a file missing at startup already did. Before,
   once the daemon had read a settings file, removing it left agents no tools.
@@ -94,6 +132,14 @@ journal format or the library APIs.
 - `quip session import` into a 32,768-token chat now has about 12,500 usable
   tokens. It had about 5,300, below the 8,192 an import needs, so every import
   was refused.
+
+### Fixed
+
+- A settings save, or a step of a Quip update, could keep its lock for a
+  moment after it finished if Quip was starting another process at the time.
+  A `quip setup` or update right after it could then fail, saying that another
+  operation held the settings lock or that another process was staging or
+  applying a Quip update. Quip now unlocks these files before closing them.
 
 ## [0.1.0] - 2026-12-10
 

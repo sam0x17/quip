@@ -115,6 +115,7 @@ impl Fixture {
             created_at: nodes[0].created_at,
             updated_at: nodes.last().expect("fixture nodes").created_at,
             archived: false,
+            binding: None,
         }
     }
 

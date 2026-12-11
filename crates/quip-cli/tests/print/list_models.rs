@@ -271,10 +271,7 @@ fn a_daemon_error_warns_and_lists_the_settings_models_instead() {
     let server = std::thread::spawn(move || {
         serve(
             &fixture.listener,
-            Err(ProtocolError {
-                code: ErrorCode::Busy,
-                message: "fixture refusal".into(),
-            }),
+            Err(ProtocolError::new(ErrorCode::Busy, "fixture refusal")),
         );
     });
     let output = command.output().unwrap();

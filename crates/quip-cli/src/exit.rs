@@ -114,7 +114,12 @@ pub fn is_no_daemon(error: &RuntimeError) -> bool {
 }
 
 /// A connection error as a command reports it: no daemon listening exits 8.
-pub fn connect_error(error: RuntimeError) -> Box<dyn Error> {
+/// A daemon would refuse a state directory bound to other paths, so a
+/// missing daemon there names the rebind command instead of a start.
+pub fn connect_error(paths: &RuntimePaths, error: RuntimeError) -> Box<dyn Error> {
+    if let Some(mismatch) = quip_runtime::binding::unreachable_mismatch(paths, &error) {
+        return Box::new(CliExit::new(ExitCode::Unreachable, mismatch.to_string()));
+    }
     if is_no_daemon(&error) {
         Box::new(CliExit::new(ExitCode::Unreachable, NO_DAEMON))
     } else {
@@ -124,7 +129,9 @@ pub fn connect_error(error: RuntimeError) -> Box<dyn Error> {
 
 /// Connects to the running daemon; with none listening, the error exits 8.
 pub async fn connect(paths: &RuntimePaths) -> Result<Client, Box<dyn Error>> {
-    Client::connect(paths).await.map_err(connect_error)
+    Client::connect(paths)
+        .await
+        .map_err(|error| connect_error(paths, error))
 }
 
 /// The exit code for an error returned from a command.
@@ -222,16 +229,30 @@ mod tests {
         }
     }
 
+    /// Runtime paths in a fresh temporary directory, with no binding yet.
+    fn unbound_paths() -> (tempfile::TempDir, std::path::PathBuf, RuntimePaths) {
+        let directory = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(directory.path()).unwrap();
+        let state = root.join("state");
+        std::fs::create_dir(&state).unwrap();
+        let paths = RuntimePaths::new(&state, root.join("config")).unwrap();
+        (directory, root, paths)
+    }
+
     #[test]
     fn no_daemon_exits_8_and_other_connection_errors_exit_1() {
+        let (_directory, _root, paths) = unbound_paths();
         for kind in [io::ErrorKind::NotFound, io::ErrorKind::ConnectionRefused] {
-            let error = connect_error(RuntimeError::Io(kind.into()));
+            let error = connect_error(&paths, RuntimeError::Io(kind.into()));
             assert_eq!(code_for(error.as_ref()), ExitCode::Unreachable);
             assert_eq!(error.to_string(), NO_DAEMON);
         }
-        let denied = connect_error(RuntimeError::Io(io::ErrorKind::PermissionDenied.into()));
+        let denied = connect_error(
+            &paths,
+            RuntimeError::Io(io::ErrorKind::PermissionDenied.into()),
+        );
         assert_eq!(code_for(denied.as_ref()), ExitCode::Error);
-        let foreign = connect_error(RuntimeError::ForeignPeer);
+        let foreign = connect_error(&paths, RuntimeError::ForeignPeer);
         assert_eq!(code_for(foreign.as_ref()), ExitCode::Error);
         // A file that is missing is not a missing daemon.
         let missing: Box<dyn Error> = Box::new(RuntimeError::Io(io::ErrorKind::NotFound.into()));
@@ -359,6 +380,40 @@ mod tests {
             let error: Box<dyn Error> = Box::new(error);
             assert_eq!(code_for(error.as_ref()), expected, "{message}");
         }
+    }
+
+    #[test]
+    fn a_missing_daemon_on_a_state_directory_bound_elsewhere_exits_8_with_the_rebind_command() {
+        let (_directory, root, paths) = unbound_paths();
+        // binding.json written by a daemon whose state directory was elsewhere.
+        std::fs::write(
+            paths.state.join("binding.json"),
+            serde_json::json!({
+                "application": "quip",
+                "version": 1,
+                "state": root.join("old-state"),
+                "config": root.join("config"),
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let rebind = format!(
+            "If you moved it, stop Quip and run: quip --state-dir {} --config-dir {} daemon \
+             rebind --offline",
+            paths.state.display(),
+            root.join("config").display()
+        );
+        for kind in [io::ErrorKind::NotFound, io::ErrorKind::ConnectionRefused] {
+            let error = connect_error(&paths, RuntimeError::Io(kind.into()));
+            assert_eq!(code_for(error.as_ref()), ExitCode::Unreachable);
+            assert!(error.to_string().ends_with(&rebind), "{error}");
+        }
+        // A daemon this user cannot reach is not missing.
+        let denied = connect_error(
+            &paths,
+            RuntimeError::Io(io::ErrorKind::PermissionDenied.into()),
+        );
+        assert_eq!(code_for(denied.as_ref()), ExitCode::Error);
     }
 
     #[test]

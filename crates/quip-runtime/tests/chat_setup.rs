@@ -91,10 +91,10 @@ fn state(session_id: SessionId, revision: Revision) -> ChatModelState {
 }
 
 fn conflict() -> Reply {
-    Err(ProtocolError {
-        code: ErrorCode::Conflict,
-        message: "chat model settings changed".into(),
-    })
+    Err(ProtocolError::new(
+        ErrorCode::Conflict,
+        "chat model settings changed",
+    ))
 }
 
 fn off() -> PreparedSetup {

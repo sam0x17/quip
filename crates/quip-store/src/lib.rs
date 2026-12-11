@@ -11,6 +11,7 @@ mod branch_summary;
 mod chat_models;
 mod commands;
 mod compact;
+mod environment_binding;
 mod ephemeral;
 mod error;
 mod foreign_import;
@@ -36,6 +37,10 @@ pub use agents::{
 pub use blobs::{BlobReader, BlobStore, MAX_BLOB_RANGE_BYTES};
 pub use branch_summary::BranchSummaryPlan;
 pub use compact::checkpoint_payload;
+pub use environment_binding::{
+    AgentWorktree, DirectoryRewrite, DirectoryUse, EnvironmentReferences, read_environment_holders,
+    read_environment_references, read_environment_roots, sessions_under, worktrees_under,
+};
 pub use error::{Result, StoreError};
 pub use foreign_import::{
     ForeignCheckpoint, ForeignEntryRole, ForeignImportDetails, ForeignImportMetadata,
@@ -197,17 +202,13 @@ impl Store {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        match request.command {
-            Command::QueueInput { .. } => {
-                schema::activate_input_queue(&tx, self.path.as_deref())?;
-            }
-            // A refused deletion rolls the step back with the rest.
-            Command::ArchiveSession { .. } | Command::UnarchiveSession { .. } => {
-                schema::activate_archive(&tx, self.path.as_deref())?;
-            }
-            _ => {}
+        // Queued input needs its tables before the command runs. A step that
+        // only makes older builds refuse the journal is taken by its command,
+        // once the command's checks pass.
+        if matches!(request.command, Command::QueueInput { .. }) {
+            schema::activate_input_queue(&tx, self.path.as_deref())?;
         }
-        let execution = execute_command(&tx, request, &hash, now)?;
+        let execution = execute_command(&tx, self.path.as_deref(), request, &hash, now)?;
         tx.commit()?;
         Ok(execution)
     }
@@ -735,7 +736,8 @@ pub(crate) fn validate_record_size_within<T: Serialize + ?Sized>(
 }
 
 fn execute_command(
-    connection: &Connection,
+    connection: &rusqlite::Transaction<'_>,
+    path: Option<&Path>,
     request: &CommandRequest,
     hash: &str,
     now: TimestampMs,
@@ -748,7 +750,7 @@ fn execute_command(
     }
     sql_integer(now)?;
     let before = last_sequence(connection)?;
-    let result = commands::apply(connection, &request.command, now)?;
+    let result = commands::apply_request(connection, path, &request.command, now)?;
     let after = last_sequence(connection)?;
     if after < before
         || (after == before

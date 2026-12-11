@@ -35,10 +35,10 @@ async fn engine_commands_forward_force_and_report_daemon_results() {
         activity: None,
         affected_runs: Vec::new(),
     };
-    let refuses_external_control = ProtocolError {
-        code: ErrorCode::InvalidRequest,
-        message: "the inference backend is externally managed".into(),
-    };
+    let refuses_external_control = ProtocolError::new(
+        ErrorCode::InvalidRequest,
+        "the inference backend is externally managed",
+    );
 
     for (arguments, expected, result) in [
         (&["status"][..], EngineCommand::Status, Ok(external)),

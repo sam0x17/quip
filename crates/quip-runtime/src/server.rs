@@ -4,8 +4,9 @@ use crate::{
     engine::{
         EngineControl, EngineController, EnginePlan, ManagedLlamaPlan, omlx::ManagedOmlxPlan,
     },
+    environment_purge,
     ephemeral::{EphemeralChat, EphemeralChats},
-    execution::{Control, Supervisor, goals, protocol, store_error},
+    execution::{Control, Supervisor, environment, goals, protocol, store_error},
     journal::{Job, JournalHandle},
     lifecycle::{Admission, Lifecycle, LifecycleControl},
     live::{LivePreviews, WaitEvents, wait_events},
@@ -430,6 +431,7 @@ async fn serve_inner(
                         engine: engine_sender.clone(),
                         transfer: TransferServices {
                             database: paths.database(),
+                            state: paths.state.clone(),
                             staging: staging.clone(),
                             journal: journal.clone(),
                             blobs: blobs.clone(),
@@ -437,6 +439,7 @@ async fn serve_inner(
                             permits: blob_admission.clone(),
                             foreign: foreign_imports.clone(),
                         },
+                        state: paths.state.clone(),
                     };
                     clients.spawn(async move { let _ = connection(stream, services).await; });
                 }
@@ -490,6 +493,8 @@ struct ConnectionServices {
     lifecycle: mpsc::Sender<LifecycleControl>,
     engine: mpsc::Sender<EngineControl>,
     transfer: TransferServices,
+    /// The canonical state directory, whose snapshot files commands name.
+    state: PathBuf,
 }
 
 /// Resolves when the client closes its end of the connection. Bytes from a
@@ -517,6 +522,7 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
         lifecycle,
         engine,
         transfer: transfer_services,
+        state,
     } = services;
     if stream.peer_cred()?.uid() != rustix::process::geteuid().as_raw() {
         return Err(RuntimeError::ForeignPeer);
@@ -568,6 +574,8 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                 | ClientAction::StoreTextBlob { .. }
                 | ClientAction::SetChatModels(_)
                 | ClientAction::RunExtensionCommand(_)
+                | ClientAction::SessionEnvironment(_)
+                | ClientAction::Environments(EnvironmentAction::Purge { dry_run: false, .. })
         ) || matches!(&request.action, ClientAction::BranchSummary(action)
             if matches!(action.as_ref(), BranchSummaryAction::Start(_)))
             || matches!(&request.action, ClientAction::UserShell(action) if matches!(action.as_ref(), UserShellAction::Start(_)))
@@ -600,6 +608,11 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
             // connection bound to an ephemeral chat.
             let activity = activity.as_mut().ok().and_then(Option::take);
             transfer.handle(&transfer_services, *action, activity).await
+        } else if let ClientAction::Environments(action) = request.action {
+            // Snapshot files belong to the persistent store, even on a
+            // connection bound to an ephemeral chat.
+            let activity = activity.as_mut().ok().and_then(Option::take);
+            environment_purge::serve(&durable, &state, action, activity).await
         } else if let ClientAction::OpenEphemeral {
             request,
             environment,
@@ -666,6 +679,10 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                 ErrorCode::InvalidRequest,
                 "this operation requires a persistent chat",
             ))
+        } else if let Err(error) =
+            environment::check_command(journal, &state, &request.action).await
+        {
+            Err(error)
         } else if let ClientAction::GetSessionResources { session_id } = request.action {
             resources
                 .query(journal, bound.as_ref(), session_id, None)
@@ -909,6 +926,7 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                     ClientAction::BranchSummary(_)
                         | ClientAction::Compact(_)
                         | ClientAction::UserShell(_)
+                        | ClientAction::SessionEnvironment(_)
                 ) || matches!(&request.action, ClientAction::Execute(request)
                     if matches!(request.command, Command::ArchiveSession { .. }))))
             {
@@ -1018,12 +1036,12 @@ fn patch_error(error: quip_store::StoreError) -> ProtocolError {
 }
 
 fn version_mismatch(version: u32) -> ProtocolError {
-    ProtocolError {
-        code: ErrorCode::VersionMismatch,
-        message: format!(
+    ProtocolError::new(
+        ErrorCode::VersionMismatch,
+        format!(
             "protocol {version} is unsupported; daemon uses {PROTOCOL_VERSION}; upgrade client/daemon together"
         ),
-    }
+    )
 }
 
 /// The reply to a request whose envelope this daemon can read but whose action
@@ -1081,6 +1099,11 @@ fn mutation_session(action: &ClientAction) -> Option<SessionId> {
         ClientAction::UserShell(action) => Some(action.scope().session_id),
         ClientAction::GoalCommand(request) => Some(request.session_id),
         ClientAction::AgentCommand(request) => Some(request.session_id),
+        ClientAction::SessionEnvironment(request) => match &request.command {
+            Command::RefreshSessionEnvironment { session_id, .. }
+            | Command::SetSessionCwdOverride { session_id, .. } => Some(*session_id),
+            _ => None,
+        },
         ClientAction::BranchSummary(action) => match action.as_ref() {
             BranchSummaryAction::Inspect(request)
             | BranchSummaryAction::Start(request)
@@ -1101,7 +1124,8 @@ fn unsupported_ephemeral(action: &ClientAction) -> bool {
         | ClientAction::AgentCommand(_)
         | ClientAction::KillJob { .. }
         | ClientAction::ReconcileEphemeralEffect { .. }
-        | ClientAction::ListUncertainEphemeralEffects { .. } => true,
+        | ClientAction::ListUncertainEphemeralEffects { .. }
+        | ClientAction::SessionEnvironment(_) => true,
         ClientAction::Execute(request) => matches!(
             request.command,
             Command::CreateSession { .. } | Command::ForkSession { .. } | Command::SendMail { .. }
@@ -1194,11 +1218,26 @@ fn dispatch(
                     "goal continuation requires the goal scheduler".into(),
                 ));
             }
+            // The snapshot file and directory must be checked before these
+            // commit, which a plain journal command cannot do.
+            if matches!(
+                command.command,
+                Command::RefreshSessionEnvironment { .. } | Command::SetSessionCwdOverride { .. }
+            ) {
+                return Err(quip_store::StoreError::Invalid(
+                    "environment refreshes and directory overrides use the session environment request, which checks the snapshot and directory first".into(),
+                ));
+            }
             if matches!(command.command, Command::ArchiveSession { .. }) {
                 return Ok(ServerResult::Command(Box::new(
                     crate::execution::goals::archive_session(store, blobs, &command)?,
                 )));
             }
+            ServerResult::Command(Box::new(store.execute(&command, now_ms())?))
+        }
+        // Reached on a daemon without execution, after the connection
+        // checked the snapshot and directory.
+        ClientAction::SessionEnvironment(command) => {
             ServerResult::Command(Box::new(store.execute(&command, now_ms())?))
         }
         ClientAction::OpenEphemeral { .. }
@@ -1342,6 +1381,11 @@ fn dispatch(
         ClientAction::SessionTransfer(_) => {
             return Err(quip_store::StoreError::Invalid(
                 "session transfers belong to a connection".into(),
+            ));
+        }
+        ClientAction::Environments(_) => {
+            return Err(quip_store::StoreError::Invalid(
+                "environment snapshot requests belong to a connection".into(),
             ));
         }
         ClientAction::ListRuns {

@@ -590,10 +590,11 @@ fn create_private_dir(directory: &std::path::Path) -> std::io::Result<()> {
         .create(directory)
 }
 
-/// Where a job of `session` runs: the session's directory, and whether it
-/// is a shared child that writes there.
+/// Where a job of `session` runs: the directory the session executes in,
+/// which is its override when it has one, as for the run that started the
+/// job, and whether it is a shared child that writes there.
 fn job_place(store: &Store, session: SessionId) -> quip_store::Result<JobPlace> {
-    let directory = PathBuf::from(store.get_session(session)?.cwd);
+    let directory = PathBuf::from(store.get_session(session)?.effective_cwd());
     let shared_writer = match store.get_agent(session) {
         Ok(agent) => {
             matches!(agent.workspace, AgentWorkspace::Shared)

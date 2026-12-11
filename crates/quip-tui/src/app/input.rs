@@ -76,6 +76,11 @@ impl App {
             }
             return false;
         }
+        // The missing-directory question takes every other key before search
+        // and pause (env-robustness 4.5).
+        if self.directory_prompt.is_some() {
+            return self.directory_key(key, ctrl_c, actions);
+        }
         // Alt+O's item focus takes its keys first, and gives up any other.
         if self.focus.is_some() && self.focus_key(key) {
             return false;
@@ -306,14 +311,7 @@ impl App {
                 self.start_focus();
                 return false;
             }
-            KeyCode::Char('o') if control && !alt => {
-                // A second Ctrl+O while the first waits for patches leaves
-                // the transcript as it is.
-                match self.prefetch.as_ref().map(|prefetch| &prefetch.change) {
-                    Some(Change::Tools(_)) => self.prefetch = None,
-                    _ => self.change_display(Change::Tools(!self.tools)),
-                }
-            }
+            KeyCode::Char('o') if control && !alt => self.toggle_tool_output(),
             KeyCode::PageUp if !control => self.scroll.scroll_by(-REGULAR_PAGE),
             KeyCode::PageDown if !control => self.scroll.scroll_by(REGULAR_PAGE),
             KeyCode::PageUp | KeyCode::PageDown => {
@@ -408,6 +406,16 @@ impl App {
         !(self.screen == Screen::Picker && self.session.is_none())
     }
 
+    /// Ctrl+O, which Pi's questions in a chat pass on too.
+    pub(super) fn toggle_tool_output(&mut self) {
+        // A second Ctrl+O while the first waits for patches leaves the
+        // transcript as it is.
+        match self.prefetch.as_ref().map(|prefetch| &prefetch.change) {
+            Some(Change::Tools(_)) => self.prefetch = None,
+            _ => self.change_display(Change::Tools(!self.tools)),
+        }
+    }
+
     fn toggle_search(&mut self) {
         self.search = match self.search.take() {
             Some(_) => None,
@@ -487,7 +495,7 @@ impl App {
                 .session
                 .as_ref()
                 .map_or(self.launch_cwd.as_path(), |session| {
-                    std::path::Path::new(&session.cwd)
+                    std::path::Path::new(session.effective_cwd())
                 });
             self.input
                 .menu

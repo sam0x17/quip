@@ -56,7 +56,7 @@ impl SessionResources {
                     .map_err(|e| e.to_string())?,
                 (None, None) => Vec::new(),
             };
-            let cwd = Path::new(&session.cwd);
+            let cwd = Path::new(session.effective_cwd());
             let roots = ResourceRoots::new(&environment);
             let store = settings.map_or_else(|| SettingsStore::open(&paths.config), Ok);
             let extra = match store.and_then(|store| store.load_cached()) {

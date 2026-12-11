@@ -1,5 +1,6 @@
 //! One-shot clients attach to daemon-owned turns. Dropping this client detaches.
 
+use crate::diagnostics::Failure;
 use crate::exit::ExitCode;
 use quip_runtime::chat_setup::PreparedSetup;
 use quip_runtime::prompt::UserPrompt;
@@ -99,10 +100,20 @@ pub async fn run(paths: RuntimePaths, options: PrintOptions) -> Result<()> {
         _ = interrupts.recv() => return Err(before_turn_interrupt()),
     };
     // Print mode opens one chat, so it is the first and takes `--name`.
+    // Selecting it refuses a chat whose stored directory is missing, and
+    // clears an override the stored directory no longer needs, before the
+    // flags change the chat.
     let (session, ephemeral) = tokio::select! {
-        result = turn::select_session(&mut client, &paths, options.selection, &options.setup, true) => result?,
+        result = turn::select_session(&mut client, &paths, options.selection, &options.setup, true) => result.map_err(|error| selection_error(&paths, error))?,
         _ = interrupts.recv() => return Err(before_turn_interrupt()),
     };
+    // Pi cannot record such a choice, so this case has no Pi text.
+    if !ephemeral && let turn::Directory::Override(cwd_override) = turn::directory(&session) {
+        eprintln!(
+            "Using working directory {} (stored directory is missing)",
+            crate::terminal_safe(cwd_override)
+        );
+    }
     let private_scope = ephemeral.then_some(session.id);
     let run_id = RunId::new();
     let command = tokio::select! {
@@ -202,6 +213,45 @@ pub async fn run(paths: RuntimePaths, options: PrintOptions) -> Result<()> {
             user_interrupt,
             false,
         )))
+    }
+}
+
+/// Pi's error for a chat whose stored directory `cwd` no longer exists. The
+/// session file line names the journal, as `/session` does.
+fn missing_directory(paths: &RuntimePaths, cwd: &str) -> Box<dyn Error> {
+    match crate::process_cwd() {
+        Ok(current) => Box::new(Failure::new(format!(
+            "Stored session working directory does not exist: {}\nSession file: {}\nCurrent working directory: {}",
+            cwd,
+            paths.database().display(),
+            current.display()
+        ))),
+        Err(error) => error,
+    }
+}
+
+/// A selection's error, with Pi's text for a missing stored directory.
+fn selection_error(paths: &RuntimePaths, error: RuntimeError) -> Box<dyn Error> {
+    match error {
+        RuntimeError::MissingStoredDirectory { cwd, .. } => missing_directory(paths, &cwd),
+        error => error.into(),
+    }
+}
+
+/// Pi checks the stored directory of a chat it resumes before it resolves
+/// the model flags. When those fail, print mode looks the chat up and
+/// reports a missing stored directory with no usable override in their
+/// place. A chat that cannot be looked up, or that could run, leaves the
+/// flags' error to be reported.
+pub async fn check_stored_directory(paths: &RuntimePaths, session_id: SessionId) -> Result<()> {
+    let Ok(mut client) = Client::connect(paths).await else {
+        return Ok(());
+    };
+    match bind(&mut client, session_id).await {
+        Ok((session, false)) if turn::directory(&session) == turn::Directory::Missing => {
+            Err(missing_directory(paths, &session.cwd))
+        }
+        _ => Ok(()),
     }
 }
 

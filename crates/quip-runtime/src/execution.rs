@@ -3,6 +3,7 @@
 mod agents;
 mod branch_summary;
 mod chat_models;
+pub(crate) mod environment;
 mod extension_commands;
 pub(crate) mod goals;
 mod jobs;
@@ -379,6 +380,9 @@ pub(crate) struct Supervisor {
     /// When the next agent notice is due: a wait timeout, a cycle notice or
     /// a reminder.
     agent_notice_at: Option<TimestampMs>,
+    /// When goals blocked on their chat's directory or snapshot next check
+    /// whether it came back; `None` while no such goal is known.
+    binding_recheck_at: Option<TimestampMs>,
     tasks: JoinSet<(RunLease, std::result::Result<(), String>)>,
     branch_summaries: branch_summary::BranchSummaries,
     user_shells: user_shell::UserShells,
@@ -491,6 +495,7 @@ impl Supervisor {
             goal_wake_at: None,
             agent_wake_at: None,
             agent_notice_at: None,
+            binding_recheck_at: None,
             tasks: JoinSet::new(),
             branch_summaries: branch_summary::BranchSummaries::default(),
             user_shells: Default::default(),
@@ -764,6 +769,7 @@ impl Supervisor {
                 .await
                 .map(|job| ServerResult::Jobs(vec![job]))
                 .map_err(|error| protocol(ErrorCode::InvalidRequest, error.to_string())),
+            ClientAction::SessionEnvironment(request) => self.change_binding(*request).await,
             _ => Err(protocol(
                 ErrorCode::InvalidRequest,
                 "unsupported execution control",
@@ -1041,19 +1047,18 @@ impl Supervisor {
         session: Session,
         ephemeral: Option<Arc<EphemeralChat>>,
     ) -> std::result::Result<PreparedExecution, ProtocolError> {
+        // A chat runs with its own snapshot or not at all: the daemon's
+        // environment is never used in its place.
         let (environment, blobs) = match &ephemeral {
             Some(chat) => (chat.environment.clone(), chat.blobs.clone()),
             None => {
                 let id = session.environment.ok_or_else(|| {
-                    protocol(
-                        ErrorCode::InvalidRequest,
-                        "session has no captured environment; create it with this client",
-                    )
+                    environment::unavailable(&session, EnvironmentProblem::NotBound)
                 })?;
                 (
-                    self.environments
-                        .load(id)
-                        .map_err(|error| protocol(ErrorCode::InvalidRequest, error.to_string()))?,
+                    self.environments.load(id).map_err(|error| {
+                        environment::unavailable(&session, EnvironmentStore::problem(&error))
+                    })?,
                     self.blobs.clone(),
                 )
             }
@@ -1078,14 +1083,17 @@ impl Supervisor {
             .map(|(_, value)| PathBuf::from(value))
             .unwrap_or_else(|| PathBuf::from("/bin/sh"));
         if !shell.is_absolute() || !shell.is_file() {
-            return Err(protocol(
-                ErrorCode::InvalidRequest,
-                "captured SHELL must be an existing absolute file",
-            ));
+            return Err(environment::invalid_shell(&session, ephemeral.is_some()));
+        }
+        // An override chosen for a missing stored directory moves execution
+        // only; the stored `cwd` stays the chat's identity.
+        let cwd = PathBuf::from(session.effective_cwd());
+        if !cwd.is_absolute() || !cwd.is_dir() {
+            return Err(environment::missing_directory(&session));
         }
         let session_id = session.id.to_string();
         let mut tool_context = ToolContext {
-            cwd: PathBuf::from(session.cwd),
+            cwd,
             shell,
             exec_helper: self.config.exec_helper.clone(),
             environment,
@@ -1451,10 +1459,7 @@ impl ProcessObserver for UnboundProcess {
 }
 
 pub(crate) fn protocol(code: ErrorCode, message: impl Into<String>) -> ProtocolError {
-    ProtocolError {
-        code,
-        message: message.into(),
-    }
+    ProtocolError::new(code, message)
 }
 
 pub(crate) fn store_error(error: quip_store::StoreError) -> ProtocolError {

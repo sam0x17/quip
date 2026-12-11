@@ -619,6 +619,7 @@ fn imported_history_needs_a_new_user_turn_and_read_only_never_runs() {
                 expected_revision: revision,
                 user_node_id: NodeId::new(),
                 message: Message::text(Role::User, "continue here"),
+                supersede: None,
             }),
             3_100,
         )
@@ -646,6 +647,7 @@ fn imported_history_needs_a_new_user_turn_and_read_only_never_runs() {
                 expected_revision: revision,
                 user_node_id: NodeId::new(),
                 message: Message::text(Role::User, "continue here"),
+                supersede: None,
             }),
             4_100,
         ),
@@ -742,6 +744,7 @@ fn begin_turn(store: &mut Store, chat: &Session) -> quip_store::Result<CommandOu
             expected_revision: revision,
             user_node_id: NodeId::new(),
             message: Message::text(Role::User, "continue here"),
+            supersede: None,
         }),
         5_000,
     )

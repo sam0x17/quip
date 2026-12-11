@@ -657,6 +657,7 @@ fn transferred_history_needs_a_new_user_turn_before_it_runs() {
                 expected_revision: revision,
                 user_node_id: NodeId::new(),
                 message: Message::text(Role::User, "continue here"),
+                supersede: None,
             }),
             9_200,
         )
@@ -1502,6 +1503,7 @@ fn original_pi_sources_pass_through_byte_for_byte() {
                 expected_revision: revision,
                 user_node_id: NodeId::new(),
                 message: Message::text(Role::User, "continue"),
+                supersede: None,
             }),
             9_500,
         );

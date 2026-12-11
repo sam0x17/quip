@@ -731,6 +731,18 @@ fn spawn(
     if !active_schema {
         schema::activate_agents(tx, path)?;
     }
+    // A child working in its parent's directory also runs where the parent
+    // does; a worktree child has a directory of its own.
+    if matches!(
+        spec.workspace,
+        AgentWorkspace::Research | AgentWorkspace::Shared
+    ) && let Some(cwd_override) = parent
+        .binding
+        .as_ref()
+        .and_then(|binding| binding.cwd_override.as_deref())
+    {
+        environment_binding::inherit_override(tx, path, spec.id, parent.id, cwd_override, now)?;
+    }
     let agent = AgentRecord {
         id: spec.id,
         parent_id: parent.id,
@@ -1158,7 +1170,11 @@ fn cancel_family(
     }
 }
 
-fn put_agent(connection: &Connection, child: &mut AgentRecord, now: TimestampMs) -> Result<()> {
+pub(super) fn put_agent(
+    connection: &Connection,
+    child: &mut AgentRecord,
+    now: TimestampMs,
+) -> Result<()> {
     child.revision = increment(child.revision)?;
     child.updated_at = child.updated_at.max(now);
     connection.execute(

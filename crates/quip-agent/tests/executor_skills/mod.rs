@@ -34,6 +34,7 @@ pub(super) fn begin_followup(fixture: &mut Fixture, text: &str) {
                 expected_revision: revision,
                 user_node_id: NodeId::new(),
                 message: Message::text(Role::User, text),
+                supersede: None,
             }),
             1_001,
         )

@@ -648,6 +648,8 @@ fn copy(store: &mut Store, source: &Session, target: SessionForkTarget) -> Sessi
             target,
             id: SessionId::new(),
             branch_id: BranchId::new(),
+            cwd: None,
+            environment: None,
         },
     ) {
         CommandResult::Session(session) => session,

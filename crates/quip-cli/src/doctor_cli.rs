@@ -21,6 +21,8 @@ use std::{
     time::Duration,
 };
 
+mod environments;
+
 #[derive(Debug)]
 pub(crate) struct ChecksFailed;
 
@@ -144,6 +146,7 @@ pub(crate) async fn run(
         live_context,
     );
     check_goals(&mut report, status.as_ref());
+    environments::check(&mut report, paths).await;
 
     report.write(json, io::stdout().lock())?;
     if report
@@ -322,17 +325,44 @@ fn report_daemon(
 async fn inspect_service(
     paths: &RuntimePaths,
     executable: PathBuf,
-) -> Result<ServiceStatus, (Status, &'static str)> {
-    match paths.state.join("binding.json").try_exists() {
-        Ok(true) => {}
-        Ok(false) => {
+) -> Result<ServiceStatus, (Status, String)> {
+    use quip_runtime::binding::{self, BindingCheck};
+    match binding::check(paths) {
+        BindingCheck::Bound => {}
+        BindingCheck::Absent => {
             return Err((
                 Status::Notice,
-                "No daemon state binding at the selected state directory.",
+                "No daemon state binding at the selected state directory.".into(),
             ));
         }
-        Err(_) => return Err((Status::Failed, "Could not read the daemon state binding.")),
+        // A daemon would refuse these directories; say how to rebind them.
+        BindingCheck::Mismatch(mismatch) => {
+            return Err((Status::Failed, sentence(&mismatch.to_string())));
+        }
+        BindingCheck::Unusable(problem) => {
+            return Err((
+                Status::Failed,
+                format!("Could not use the daemon state binding: {problem}."),
+            ));
+        }
     }
+    inspect_bound_service(paths, executable)
+        .await
+        .map_err(|(status, detail)| (status, detail.into()))
+}
+
+/// Capitalize the first letter of a lower-case error for a report line.
+fn sentence(text: &str) -> String {
+    let mut characters = text.chars();
+    characters.next().map_or_else(String::new, |first| {
+        first.to_uppercase().chain(characters).collect()
+    })
+}
+
+async fn inspect_bound_service(
+    paths: &RuntimePaths,
+    executable: PathBuf,
+) -> Result<ServiceStatus, (Status, &'static str)> {
     let home = env::var_os("HOME").map(PathBuf::from).ok_or((
         Status::Notice,
         "HOME is unset. The user service could not be inspected.",
@@ -372,10 +402,7 @@ async fn inspect_service(
         })
 }
 
-fn report_service(
-    report: &mut Report,
-    service: Result<ServiceStatus, (Status, &'static str)>,
-) -> bool {
+fn report_service(report: &mut Report, service: Result<ServiceStatus, (Status, String)>) -> bool {
     let service = match service {
         Ok(service) => service,
         Err((status, detail)) => {

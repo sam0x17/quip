@@ -1,5 +1,5 @@
 use super::*;
-use crate::state::{Binding, InstallationName};
+use crate::binding::{BINDING_FILE, Binding, InstallationName, MAX_BINDING_BYTES};
 use rustix::fs::{AtFlags, Mode, OFlags, RenameFlags};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -113,7 +113,7 @@ pub(super) fn paths(spec: &ServiceSpec, initialize: bool) -> ServiceResult<Layou
     }
     let home = fs::canonicalize(&spec.home)?;
     owned_directory(&home, false)?;
-    if initialize && !spec.paths.state.join("binding.json").try_exists()? {
+    if initialize && !spec.paths.state.join(BINDING_FILE).try_exists()? {
         // StateGuard must initialize its binding before any service artifacts
         // enter a fresh state directory. A nested config would precede binding.
         if spec.paths.config != spec.paths.state && spec.paths.config.starts_with(&spec.paths.state)
@@ -130,30 +130,25 @@ pub(super) fn paths(spec: &ServiceSpec, initialize: bool) -> ServiceResult<Layou
     let config = fs::canonicalize(&spec.paths.config)?;
     owned_directory(&state, true)?;
     owned_directory(&config, true)?;
-    let binding: Binding =
-        serde_json::from_slice(&read_private(&state.join("binding.json"), 16 * 1024)?)?;
-    let name = binding
-        .installation_name(&state, &config)
-        .ok_or_else(|| ServiceError::Ownership("canonical state/config binding differs".into()))?;
-    let mut hasher = Sha256::new();
-    hasher.update(spec.uid.to_be_bytes());
-    hasher.update(state.as_os_str().as_bytes());
-    let digest = hex(&hasher.finalize());
-    let service_id = format!("io.{}.daemon.{}", name.as_str(), &digest[..32]);
-    let unit_directory = match spec.platform {
-        ServicePlatform::Launchd => home.join("Library/LaunchAgents"),
-        ServicePlatform::Systemd => home.join(".config/systemd/user"),
-    };
+    let binding: Binding = serde_json::from_slice(&read_private(
+        &state.join(BINDING_FILE),
+        MAX_BINDING_BYTES as usize,
+    )?)?;
+    let name = binding.installation_name(&state, &config).ok_or_else(|| {
+        ServiceError::Ownership(binding.mismatch(&state, &config).map_or_else(
+            || "canonical state/config binding differs".into(),
+            |mismatch| mismatch.to_string(),
+        ))
+    })?;
+    let service_id = service_id(name, spec.uid, &state);
+    let unit_directory = unit_directory(spec.platform, &home);
     let unit_directory = if initialize {
         create_directory(&unit_directory, false)?;
         fs::canonicalize(unit_directory)?
     } else {
         canonical_future(&unit_directory)?
     };
-    let registration_name = match spec.platform {
-        ServicePlatform::Launchd => format!("{service_id}.plist"),
-        ServicePlatform::Systemd => format!("{service_id}.service"),
-    };
+    let registration_name = registration_name(spec.platform, &service_id);
     let directory = config.join("service");
     if initialize {
         create_directory(&directory, true)?;
@@ -178,6 +173,51 @@ pub(super) fn paths(spec: &ServiceSpec, initialize: bool) -> ServiceResult<Layou
         stdout: logs.join("service.stdout.log"),
         stderr: logs.join("service.stderr.log"),
     })
+}
+
+/// The service label of the installation bound to `state` for this user.
+pub(crate) fn service_id(name: InstallationName, uid: u32, state: &Path) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(uid.to_be_bytes());
+    hasher.update(state.as_os_str().as_bytes());
+    let digest = hex(&hasher.finalize());
+    format!("io.{}.daemon.{}", name.as_str(), &digest[..32])
+}
+
+pub(crate) fn unit_directory(platform: ServicePlatform, home: &Path) -> PathBuf {
+    match platform {
+        ServicePlatform::Launchd => home.join("Library/LaunchAgents"),
+        ServicePlatform::Systemd => home.join(".config/systemd/user"),
+    }
+}
+
+pub(crate) fn registration_name(platform: ServicePlatform, service_id: &str) -> String {
+    match platform {
+        ServicePlatform::Launchd => format!("{service_id}.plist"),
+        ServicePlatform::Systemd => format!("{service_id}.service"),
+    }
+}
+
+/// The state and config directories that the service manifest in
+/// `config/service` was installed for, if there is a manifest. Only those
+/// two fields are read, so a manifest from another build still answers.
+pub(crate) fn manifest_binding(config: &Path) -> ServiceResult<Option<(PathBuf, PathBuf)>> {
+    #[derive(Deserialize)]
+    struct Recorded {
+        identity: RecordedIdentity,
+    }
+    #[derive(Deserialize)]
+    struct RecordedIdentity {
+        state: PathBuf,
+        config: PathBuf,
+    }
+    let bytes = match read_private(&config.join("service/owner.json"), MAX_MANIFEST_BYTES) {
+        Ok(bytes) => bytes,
+        Err(ServiceError::Io(error)) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let recorded: Recorded = serde_json::from_slice(&bytes)?;
+    Ok(Some((recorded.identity.state, recorded.identity.config)))
 }
 
 fn canonical_future(path: &Path) -> ServiceResult<PathBuf> {
@@ -831,7 +871,7 @@ fn open_private(path: &Path) -> ServiceResult<File> {
     Ok(file)
 }
 
-fn read_private(path: &Path, limit: usize) -> ServiceResult<Vec<u8>> {
+pub(super) fn read_private(path: &Path, limit: usize) -> ServiceResult<Vec<u8>> {
     let file = open_private(path)?;
     if file.metadata()?.len() > limit as u64 {
         return Err(ServiceError::Ownership(
