@@ -98,6 +98,10 @@ impl App {
             self.settings_effect(effect);
             return false;
         }
+        if self.pi_settings.panel.is_some() && !picker {
+            self.pi_settings_key(key);
+            return false;
+        }
         if let Some(editor) = &mut self.rename_dialog {
             if ctrl_c && self.input.press_ctrl_c(Instant::now()) {
                 return true;

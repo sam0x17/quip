@@ -264,6 +264,24 @@ impl App {
                 cursor: cursor.map(|(column, row)| (column, row.saturating_add(2))),
             };
         }
+        if let Some((body, cursor)) = self.pi_settings_rows(width) {
+            let border = role("border");
+            let mut dock = vec![Line::raw(""), rule(width, border)];
+            dock.extend(body);
+            dock.push(rule(width, border));
+            // As for the settings modal: two rows precede the list, and the
+            // footer's two rows follow the dock.
+            if let Some(panel) = &mut self.pi_settings.panel {
+                panel.origin = i64::from(height) - dock.len() as i64;
+            }
+            dock.extend(self.footer(width));
+            return Surface {
+                document,
+                prompts,
+                dock,
+                cursor: Some((cursor.0, cursor.1.saturating_add(2))),
+            };
+        }
 
         if let Some(tree) = &mut self.tree
             && tree.summary_progress().is_none()
@@ -423,6 +441,7 @@ impl App {
         self.screen == Screen::Chat
             && self.preferences.quiet_startup != quip_types::QuietStartup::On
             && self.settings.is_none()
+            && self.pi_settings.panel.is_none()
             && self.models.modal.is_none()
             && self.tree.is_none()
             && self.rename_dialog.is_none()

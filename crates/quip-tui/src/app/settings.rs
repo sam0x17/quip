@@ -1259,15 +1259,6 @@ impl super::App {
             }
         }
     }
-
-    /// `/pi-settings`, which `/settings` hands over to. Until Pi's settings
-    /// list lands, it opens the appearance settings, as `/appearance` does.
-    pub(super) fn open_pi_settings(&mut self) {
-        self.open_settings();
-        if let Some(modal) = &mut self.settings {
-            modal.open_appearance();
-        }
-    }
 }
 
 /// A modal over a fixture settings file, for other tests of the app.
@@ -2267,10 +2258,13 @@ mod tests {
                 modal.draft.codex_skills = false;
             }
             app.settings = Some(modal);
+            app.pi_settings.panel = None;
             app.settings_effect(Effect::PiSettings { discarded });
-            let modal = app.settings.as_ref().expect("/pi-settings opens a panel");
-            assert!(matches!(modal.mode, Mode::Appearance));
-            assert!(modal.draft == modal.original);
+            assert!(app.settings.is_none());
+            assert!(
+                app.pi_settings.panel.is_some(),
+                "/pi-settings opens its list"
+            );
             let text = app
                 .transcript
                 .rows(100)

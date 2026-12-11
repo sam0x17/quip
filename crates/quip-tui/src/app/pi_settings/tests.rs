@@ -1,0 +1,594 @@
+use super::super::tests::{attached, chat_model_update, key, model_state};
+use super::*;
+use crate::settings::{Draft, Preferences as Saved, ReplaceFuture, SaveFuture, Session, Source};
+use crossterm::event::MouseEvent;
+use quip_runtime::RuntimePaths;
+use std::sync::{Arc, Mutex};
+use tokio::sync::watch;
+
+/// Each palette role as a color of its own, as the model controls' tests
+/// resolve them.
+pub(super) fn role(name: &str) -> ratatui::style::Style {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hasher = DefaultHasher::new();
+    name.hash(&mut hasher);
+    let [red, green, blue, ..] = hasher.finish().to_le_bytes();
+    ratatui::style::Style::new().fg(ratatui::style::Color::Rgb(red, green, blue))
+}
+
+const HINT: &str = "  Type to search · enter/space to change · escape/ctrl+c to cancel";
+
+struct Refusing;
+
+impl Session for Refusing {
+    fn validate(&self, _: &Draft) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn save(self: Arc<Self>, _: Option<Draft>) -> SaveFuture {
+        Box::pin(async { Err("unused".into()) })
+    }
+}
+
+/// One replacing write: the key, the value it expected, the value it saves.
+type Recorded = (String, Option<String>, Option<String>);
+
+/// A settings source that records each replacing write and answers it once
+/// `lock` reads `true`, refusing the writes `refusals` lists in turn.
+struct Host {
+    preferences: Saved,
+    hide_thinking: bool,
+    writes: Mutex<Vec<Recorded>>,
+    refusals: Mutex<VecDeque<PreferenceRefusal>>,
+    lock: watch::Receiver<bool>,
+}
+
+impl Source for Host {
+    fn open(&self, _paths: &RuntimePaths) -> Result<Snapshot, String> {
+        let mut draft = Draft::default();
+        draft.appearance.hide_thinking = self.hide_thinking;
+        Ok(Snapshot {
+            draft,
+            models: Vec::new(),
+            max_instances: None,
+            session: Arc::new(Refusing),
+            preferences: self.preferences.clone(),
+            overview: Default::default(),
+        })
+    }
+
+    fn replace_preference(
+        &self,
+        _paths: &RuntimePaths,
+        path: &str,
+        expected: Option<&str>,
+        value: Option<&str>,
+    ) -> ReplaceFuture {
+        self.writes.lock().unwrap().push((
+            path.to_owned(),
+            expected.map(str::to_owned),
+            value.map(str::to_owned),
+        ));
+        let refusal = self.refusals.lock().unwrap().pop_front();
+        let mut lock = self.lock.clone();
+        Box::pin(async move {
+            let _ = lock.wait_for(|released| *released).await;
+            refusal.map_or(Ok(()), Err)
+        })
+    }
+}
+
+impl Host {
+    fn writes(&self) -> Vec<Recorded> {
+        std::mem::take(&mut self.writes.lock().unwrap())
+    }
+}
+
+fn recorded(path: &str, expected: &str, value: &str) -> Recorded {
+    (path.into(), Some(expected.into()), Some(value.into()))
+}
+
+/// An attached app over `preferences` whose writes wait until the returned
+/// sender sends `true` when `held`.
+fn with_host(
+    preferences: Saved,
+    held: bool,
+    refusals: Vec<PreferenceRefusal>,
+) -> (App, Arc<Host>, watch::Sender<bool>) {
+    let mut app = attached();
+    let (release, lock) = watch::channel(!held);
+    let host = Arc::new(Host {
+        preferences,
+        hide_thinking: false,
+        writes: Mutex::default(),
+        refusals: Mutex::new(refusals.into()),
+        lock,
+    });
+    app.paths = Some(RuntimePaths::new("/quip-test/state", "/quip-test/config").unwrap());
+    app.settings_source = Some(host.clone());
+    (app, host, release)
+}
+
+/// An attached app with `/pi-settings` open over the default settings.
+fn opened(held: bool, refusals: Vec<PreferenceRefusal>) -> (App, Arc<Host>, watch::Sender<bool>) {
+    let (mut app, host, release) = with_host(Saved::default(), held, refusals);
+    let (actions, _) = mpsc::channel(4);
+    app.command("/pi-settings", &actions);
+    assert!(app.pi_settings.panel.is_some(), "{}", app.status);
+    (app, host, release)
+}
+
+fn rows(app: &mut App, width: u16) -> Vec<String> {
+    app.pi_settings_rows(width)
+        .expect("the list is open")
+        .0
+        .iter()
+        .map(ToString::to_string)
+        .collect()
+}
+
+fn row(label: &str, value: &str, selected: bool) -> String {
+    format!("{}{label:<32}  {value}", if selected { "→ " } else { "  " })
+}
+
+fn press(app: &mut App, code: KeyCode, actions: &mpsc::Sender<Action>) {
+    assert!(!app.key(key(code, KeyModifiers::NONE), actions));
+}
+
+fn type_text(app: &mut App, text: &str, actions: &mpsc::Sender<Action>) {
+    for character in text.chars() {
+        press(app, KeyCode::Char(character), actions);
+    }
+}
+
+fn select(app: &mut App, setting: Setting, actions: &mpsc::Sender<Action>) {
+    while app.pi_settings.panel.as_ref().unwrap().shown
+        [app.pi_settings.panel.as_ref().unwrap().selected]
+        != setting
+    {
+        press(app, KeyCode::Down, actions);
+    }
+}
+
+fn value(app: &App, setting: Setting) -> &str {
+    app.pi_settings.panel.as_ref().unwrap().value(setting)
+}
+
+/// Lets the spawned writes finish and hands their results to the app.
+async fn finish_writes(app: &mut App, actions: &mpsc::Sender<Action>) {
+    for _ in 0..200 {
+        app.poll_settings(actions);
+        if !app.pi_settings.saving() {
+            return;
+        }
+        tokio::task::yield_now().await;
+    }
+    panic!("the settings writes did not finish");
+}
+
+/// The oracle's rows at 100 columns: the search row, a blank line, the rows
+/// with the value column at 36, the description and the hint. Ten rows
+/// need no position.
+#[test]
+fn the_list_draws_pi_rows_with_the_value_column_at_36() {
+    let (mut app, _, _) = opened(false, Vec::new());
+    let expected = [
+        "> ".to_owned(),
+        String::new(),
+        row("Auto-compact", "true", true),
+        row("Block images", "false", false),
+        row("Editor padding", "0", false),
+        row("Autocomplete max items", "5", false),
+        row("Hide thinking", "false", false),
+        row("Quiet startup", "false", false),
+        row("Double-escape action", "tree", false),
+        row("Tree filter mode", "default", false),
+        row("Default thinking level per model", "none", false),
+        row("TUI mode", "regular", false),
+        String::new(),
+        "  Automatically compact context when it gets too large".into(),
+        String::new(),
+        HINT.into(),
+    ];
+    assert_eq!(rows(&mut app, 100), expected);
+    let value_column: String = rows(&mut app, 100)[2].chars().skip(36).collect();
+    assert_eq!(value_column, "true");
+    let (lines, cursor) = app.pi_settings_rows(100).unwrap();
+    assert_eq!(cursor, (2, 0));
+    let selected = &lines[2].spans;
+    assert!(
+        selected
+            .iter()
+            .all(|span| span.content.trim().is_empty() || span.style == role("accent"))
+    );
+    let unselected = &lines[3].spans;
+    assert_eq!(unselected[1].style, ratatui::style::Style::default());
+    assert_eq!(unselected[3].style, role("muted"));
+    assert_eq!(lines[13].style, role("dim"));
+    assert_eq!(lines[15].style, role("dim"));
+}
+
+/// The rows show the saved values, Hide thinking what the transcript shows,
+/// TUI mode the live layout, and the per-model row Pi's summary.
+#[test]
+fn the_rows_show_saved_values_and_the_live_layout() {
+    let mut preferences = Saved::default();
+    preferences.context.auto_compaction = false;
+    preferences.images.block_images = true;
+    preferences.ui.editor_padding_x = 2;
+    preferences.ui.autocomplete_max_visible = 15;
+    preferences.ui.quiet_startup = QuietStartup::Header;
+    preferences.ui.double_escape_action = DoubleEscapeAction::None;
+    preferences.ui.tree_filter_mode = TreeFilterMode::LabeledOnly;
+    preferences.ui.tui_mode = TuiMode::Regular;
+    preferences.thinking.models = [("a".into(), "low".into()), ("b".into(), "off".into())].into();
+    let (mut app, _, _) = with_host(preferences, false, Vec::new());
+    app.thinking = false;
+    app.fullscreen = true;
+    let (actions, _) = mpsc::channel(4);
+    app.command("/pi-settings", &actions);
+    let text = rows(&mut app, 100);
+    for (index, (label, value)) in [
+        ("Auto-compact", "false"),
+        ("Block images", "true"),
+        ("Editor padding", "2"),
+        ("Autocomplete max items", "15"),
+        ("Hide thinking", "true"),
+        ("Quiet startup", "header"),
+        ("Double-escape action", "none"),
+        ("Tree filter mode", "labeled-only"),
+        ("Default thinking level per model", "2 configured"),
+        ("TUI mode", "fullscreen"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(text[index + 2], row(label, value, index == 0));
+    }
+}
+
+/// An eleventh row shows Pi's position, and the visible rows follow the
+/// selection.
+#[test]
+fn eleven_rows_show_the_position() {
+    let (mut app, _, _) = opened(false, Vec::new());
+    let panel = app.pi_settings.panel.as_mut().unwrap();
+    panel.items.push(Setting::AutoCompact);
+    panel.filter();
+    let text = rows(&mut app, 100);
+    assert_eq!(text[2], row("Auto-compact", "true", true));
+    assert_eq!(text[12], "  (1/11)");
+    assert_eq!(text[13], "");
+    let (actions, _) = mpsc::channel(4);
+    press(&mut app, KeyCode::Up, &actions);
+    let text = rows(&mut app, 100);
+    assert_eq!(text[2], row("Block images", "false", false));
+    assert_eq!(text[11], row("Auto-compact", "true", true));
+    assert_eq!(text[12], "  (11/11)");
+}
+
+/// Up and Down wrap; the page keys move by ten and stop at the ends.
+#[test]
+fn up_and_down_wrap_and_page_keys_stop_at_the_ends() {
+    let (mut app, _, _) = opened(false, Vec::new());
+    let (actions, _) = mpsc::channel(4);
+    let selected = |app: &App| app.pi_settings.panel.as_ref().unwrap().selected;
+    press(&mut app, KeyCode::Up, &actions);
+    assert_eq!(selected(&app), 9);
+    press(&mut app, KeyCode::Down, &actions);
+    assert_eq!(selected(&app), 0);
+    press(&mut app, KeyCode::PageDown, &actions);
+    assert_eq!(selected(&app), 9);
+    press(&mut app, KeyCode::PageDown, &actions);
+    assert_eq!(selected(&app), 9);
+    press(&mut app, KeyCode::Up, &actions);
+    press(&mut app, KeyCode::PageUp, &actions);
+    assert_eq!(selected(&app), 0);
+}
+
+/// Typing searches the labels with Pi's fuzzy filter and selects the first
+/// match; Space activates only with an empty search, and otherwise types.
+#[tokio::test]
+async fn space_activates_only_with_an_empty_search() {
+    let (mut app, host, _) = opened(false, Vec::new());
+    let (actions, _) = mpsc::channel(4);
+    press(&mut app, KeyCode::Down, &actions);
+    type_text(&mut app, "block", &actions);
+    let text = rows(&mut app, 100);
+    assert_eq!(text[0], "> block");
+    assert_eq!(text[2], row("Block images", "false", true));
+    assert_eq!(text[3], "");
+    assert_eq!(text[4], "  Prevent images from being sent to LLM providers");
+    press(&mut app, KeyCode::Char(' '), &actions);
+    assert_eq!(rows(&mut app, 100)[0], "> block ");
+    assert_eq!(value(&app, Setting::BlockImages), "false");
+    for _ in 0..6 {
+        press(&mut app, KeyCode::Backspace, &actions);
+    }
+    assert_eq!(rows(&mut app, 100)[2], row("Auto-compact", "true", true));
+    press(&mut app, KeyCode::Char(' '), &actions);
+    assert_eq!(value(&app, Setting::AutoCompact), "false");
+    finish_writes(&mut app, &actions).await;
+    assert_eq!(
+        host.writes(),
+        [recorded("context.auto_compaction", "true", "false")]
+    );
+}
+
+/// A search without matches says so above the hint.
+#[test]
+fn a_search_without_matches_says_so() {
+    let (mut app, _, _) = opened(false, Vec::new());
+    let (actions, _) = mpsc::channel(4);
+    type_text(&mut app, "zzz", &actions);
+    assert_eq!(
+        rows(&mut app, 100),
+        ["> zzz", "", "  No matching settings", "", HINT]
+    );
+    // Enter and the arrows have nothing to act on.
+    press(&mut app, KeyCode::Down, &actions);
+    press(&mut app, KeyCode::Enter, &actions);
+    assert!(app.pi_settings.panel.is_some());
+}
+
+/// Descriptions wrap at four columns less than the width, and a narrow
+/// width cuts rows with Pi's ellipsis.
+#[test]
+fn descriptions_wrap_and_narrow_rows_end_in_an_ellipsis() {
+    let (mut app, _, _) = opened(false, Vec::new());
+    let text = rows(&mut app, 30);
+    assert_eq!(text[2], format!("→ {:<25}...", "Auto-compact"));
+    let description: Vec<_> = text[13..text.len() - 2].to_vec();
+    assert_eq!(
+        description,
+        [
+            "  Automatically compact",
+            "  context when it gets too",
+            "  large",
+        ]
+    );
+    assert_eq!(text.last().unwrap(), "  Type to search · enter/sp...");
+    assert_eq!(wrap("abcdefgh", 3), ["abc", "def", "gh"]);
+    assert_eq!(fit(Line::raw("abcdef"), 2).to_string(), "..");
+}
+
+/// Escape and Ctrl+C close the list.
+#[test]
+fn escape_and_ctrl_c_close_the_list() {
+    let (actions, _) = mpsc::channel(4);
+    for (code, modifiers) in [
+        (KeyCode::Esc, KeyModifiers::NONE),
+        (KeyCode::Char('c'), KeyModifiers::CONTROL),
+    ] {
+        let (mut app, _, _) = opened(false, Vec::new());
+        assert!(!app.key(key(code, modifiers), &actions));
+        assert!(app.pi_settings.panel.is_none());
+    }
+}
+
+/// A change applies in this terminal at once and saves over the value the
+/// terminal read, with no status but its own.
+#[tokio::test]
+async fn a_change_applies_here_and_saves_at_once() {
+    let (mut app, host, _) = opened(false, Vec::new());
+    let (actions, _) = mpsc::channel(4);
+    app.status = "before".into();
+    select(&mut app, Setting::EditorPadding, &actions);
+    press(&mut app, KeyCode::Enter, &actions);
+    press(&mut app, KeyCode::Enter, &actions);
+    assert_eq!(app.preferences.ui.editor_padding_x, 2);
+    select(&mut app, Setting::AutocompleteMaxVisible, &actions);
+    press(&mut app, KeyCode::Enter, &actions);
+    assert_eq!(app.input.menu.max_visible.rows(), 7);
+    select(&mut app, Setting::QuietStartup, &actions);
+    press(&mut app, KeyCode::Enter, &actions);
+    assert_eq!(app.preferences.ui.quiet_startup, QuietStartup::On);
+    press(&mut app, KeyCode::Enter, &actions);
+    assert_eq!(app.preferences.ui.quiet_startup, QuietStartup::Header);
+    // The header keeps what the terminal started with, as in Pi.
+    assert_eq!(app.preferences.quiet_startup, QuietStartup::Off);
+    select(&mut app, Setting::DoubleEscapeAction, &actions);
+    press(&mut app, KeyCode::Enter, &actions);
+    assert_eq!(
+        app.preferences.ui.double_escape_action,
+        DoubleEscapeAction::Fork
+    );
+    select(&mut app, Setting::TreeFilterMode, &actions);
+    press(&mut app, KeyCode::Enter, &actions);
+    assert_eq!(app.preferences.ui.tree_filter_mode, TreeFilterMode::NoTools);
+    select(&mut app, Setting::HideThinking, &actions);
+    press(&mut app, KeyCode::Enter, &actions);
+    assert!(!app.thinking);
+    select(&mut app, Setting::BlockImages, &actions);
+    press(&mut app, KeyCode::Enter, &actions);
+    finish_writes(&mut app, &actions).await;
+    assert_eq!(
+        host.writes(),
+        [
+            recorded("ui.editor_padding_x", "0", "1"),
+            recorded("ui.editor_padding_x", "1", "2"),
+            recorded("ui.autocomplete_max_visible", "5", "7"),
+            // The second change replaced the first one's queued write.
+            recorded("ui.quiet_startup", "false", "header"),
+            recorded("ui.double_escape_action", "tree", "fork"),
+            recorded("ui.tree_filter_mode", "default", "no-tools"),
+            recorded("appearance.hide_thinking", "false", "true"),
+            recorded("images.block_images", "false", "true"),
+        ]
+    );
+    assert_eq!(app.status, "before");
+    // The list reads the saved settings again when it opens.
+    press(&mut app, KeyCode::Esc, &actions);
+    app.command("/pi-settings", &actions);
+    assert_eq!(value(&app, Setting::EditorPadding), "0");
+    assert_eq!(value(&app, Setting::HideThinking), "true");
+}
+
+/// One write runs at a time, and a newer change to a key replaces its
+/// queued write; each write expects what the one before it saved. The
+/// writes finish after the list closes.
+#[tokio::test]
+async fn writes_run_one_at_a_time_and_a_newer_change_replaces_a_queued_one() {
+    let (mut app, host, release) = opened(true, Vec::new());
+    let (actions, _) = mpsc::channel(4);
+    for _ in 0..3 {
+        press(&mut app, KeyCode::Enter, &actions);
+    }
+    press(&mut app, KeyCode::Down, &actions);
+    press(&mut app, KeyCode::Enter, &actions);
+    press(&mut app, KeyCode::Esc, &actions);
+    tokio::task::yield_now().await;
+    assert_eq!(
+        host.writes(),
+        [recorded("context.auto_compaction", "true", "false")]
+    );
+    assert!(app.pi_settings.saving());
+    // Reopening shows the values on their way.
+    app.command("/pi-settings", &actions);
+    assert_eq!(value(&app, Setting::AutoCompact), "false");
+    assert_eq!(value(&app, Setting::BlockImages), "true");
+    release.send(true).unwrap();
+    finish_writes(&mut app, &actions).await;
+    assert_eq!(
+        host.writes(),
+        [
+            recorded("context.auto_compaction", "false", "false"),
+            recorded("images.block_images", "false", "true"),
+        ]
+    );
+}
+
+/// A refused write restores the value its key showed before the first
+/// change not yet saved, here and in the list, and drops the key's queued
+/// write; the status says why.
+#[tokio::test]
+async fn a_refused_write_restores_the_value_and_says_why() {
+    for (refusal, status) in [
+        (PreferenceRefusal::Changed, CHANGED_ELSEWHERE.to_owned()),
+        (
+            PreferenceRefusal::Failed("disk full".into()),
+            "Could not save settings: disk full".to_owned(),
+        ),
+    ] {
+        let (mut app, host, release) = opened(true, vec![refusal]);
+        let (actions, _) = mpsc::channel(4);
+        select(&mut app, Setting::EditorPadding, &actions);
+        press(&mut app, KeyCode::Enter, &actions);
+        press(&mut app, KeyCode::Enter, &actions);
+        assert_eq!(app.preferences.ui.editor_padding_x, 2);
+        release.send(true).unwrap();
+        finish_writes(&mut app, &actions).await;
+        assert_eq!(host.writes(), [recorded("ui.editor_padding_x", "0", "1")]);
+        assert_eq!(value(&app, Setting::EditorPadding), "0");
+        assert_eq!(app.preferences.ui.editor_padding_x, 0);
+        assert_eq!(app.status, status);
+    }
+}
+
+/// Auto-compact changes the footer's `(auto)` at once, and a saved change
+/// reads the chat's model state again.
+#[tokio::test]
+async fn auto_compact_changes_the_footer_at_once() {
+    let (mut app, _, _) = opened(false, Vec::new());
+    let state = model_state(&app);
+    chat_model_update(&mut app, &state, None);
+    assert!(app.effective_profile().unwrap().automatic_compaction);
+    let (actions, mut messages) = mpsc::channel(4);
+    press(&mut app, KeyCode::Enter, &actions);
+    assert!(!app.effective_profile().unwrap().automatic_compaction);
+    finish_writes(&mut app, &actions).await;
+    let Ok(Action::ReadChatModels(session_id)) = messages.try_recv() else {
+        panic!("expected a chat model read");
+    };
+    assert_eq!(
+        Some(session_id),
+        app.session.as_ref().map(|session| session.id)
+    );
+}
+
+/// TUI mode asks the event loop for the other layout and shows Pi's status,
+/// unless another overlay is open; a refused save switches back.
+#[tokio::test]
+async fn tui_mode_switches_unless_an_overlay_is_open() {
+    let (mut app, host, release) = opened(true, vec![PreferenceRefusal::Changed]);
+    let (actions, _) = mpsc::channel(4);
+    press(&mut app, KeyCode::Up, &actions);
+    app.rename_dialog = Some(Editor::new());
+    press(&mut app, KeyCode::Enter, &actions);
+    assert_eq!(app.status, OVERLAYS_OPEN);
+    assert_eq!(value(&app, Setting::TuiMode), "regular");
+    assert_eq!(app.pi_settings.take_layout(), None);
+    assert!(!app.pi_settings.saving());
+    app.rename_dialog = None;
+    press(&mut app, KeyCode::Enter, &actions);
+    assert_eq!(app.status, "TUI mode: fullscreen");
+    assert_eq!(value(&app, Setting::TuiMode), "fullscreen");
+    assert_eq!(app.preferences.ui.tui_mode, TuiMode::Fullscreen);
+    assert_eq!(
+        app.pi_settings.take_layout(),
+        Some(TerminalMode::Fullscreen)
+    );
+    assert_eq!(app.pi_settings.take_layout(), None);
+    release.send(true).unwrap();
+    finish_writes(&mut app, &actions).await;
+    assert_eq!(
+        host.writes(),
+        [recorded("ui.tui_mode", "fullscreen", "fullscreen")]
+    );
+    assert_eq!(app.status, CHANGED_ELSEWHERE);
+    assert_eq!(value(&app, Setting::TuiMode), "regular");
+    assert_eq!(app.pi_settings.take_layout(), Some(TerminalMode::Regular));
+}
+
+/// In fullscreen the wheel moves the selection, a press selects a row and
+/// its release activates it; the search row takes events, the blank row
+/// and rows outside the list leave them to the transcript.
+#[tokio::test]
+async fn the_mouse_selects_and_activates_rows() {
+    let (mut app, host, _) = opened(false, Vec::new());
+    let (actions, _) = mpsc::channel(4);
+    rows(&mut app, 100);
+    app.pi_settings.panel.as_mut().unwrap().origin = 10;
+    let event = |kind, row| MouseEvent {
+        kind,
+        column: 4,
+        row,
+        modifiers: KeyModifiers::NONE,
+    };
+    let left = MouseButton::Left;
+    assert!(app.pi_settings_mouse(event(MouseEventKind::Down(left), 10)));
+    assert!(!app.pi_settings_mouse(event(MouseEventKind::Down(left), 11)));
+    assert!(!app.pi_settings_mouse(event(MouseEventKind::ScrollDown, 9)));
+    assert!(!app.pi_settings_mouse(event(MouseEventKind::ScrollDown, 26)));
+    assert!(app.pi_settings_mouse(event(MouseEventKind::ScrollUp, 20)));
+    assert_eq!(app.pi_settings.panel.as_ref().unwrap().selected, 0);
+    assert!(app.pi_settings_mouse(event(MouseEventKind::ScrollDown, 20)));
+    assert_eq!(app.pi_settings.panel.as_ref().unwrap().selected, 1);
+    assert!(app.pi_settings_mouse(event(MouseEventKind::Down(left), 14)));
+    assert_eq!(app.pi_settings.panel.as_ref().unwrap().selected, 2);
+    assert!(app.pi_settings_mouse(event(MouseEventKind::Up(left), 15)));
+    assert_eq!(value(&app, Setting::EditorPadding), "1");
+    finish_writes(&mut app, &actions).await;
+    assert_eq!(host.writes(), [recorded("ui.editor_padding_x", "0", "1")]);
+}
+
+/// Without a settings source the command says so, and an unreadable file
+/// leaves the list closed with the reason.
+#[test]
+fn the_list_needs_readable_settings() {
+    let mut app = attached();
+    let (actions, _) = mpsc::channel(4);
+    app.command("/pi-settings", &actions);
+    assert!(app.pi_settings.panel.is_none());
+    assert_eq!(app.status, "Global settings are unavailable.");
+}
+
+/// A model ID is one quoted key, whatever it holds.
+#[test]
+fn a_model_id_is_one_quoted_key() {
+    assert_eq!(
+        Target::Level("org/qwen.3 \"a\\b\"\n".into()).path(),
+        "thinking.models.\"org/qwen.3 \\\"a\\\\b\\\"\\u000A\""
+    );
+    assert_eq!(Target::Setting(Setting::TuiMode).path(), "ui.tui_mode");
+}

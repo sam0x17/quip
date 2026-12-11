@@ -140,6 +140,56 @@ impl TerminalGuard {
         Ok(())
     }
 
+    /// Leaves fullscreen for the regular layout, keeping raw mode. The main
+    /// screen still holds the regular document drawn before fullscreen, if
+    /// any, with the cursor below it, so the next inline draw repaints only
+    /// what changed since, as Pi's main-screen renderer restores its render
+    /// state.
+    pub fn activate_regular(&mut self) -> Result<(), TuiError> {
+        let mut output = io::stdout();
+        if self.keyboard {
+            execute!(output, PopKeyboardEnhancementFlags)?;
+            self.keyboard = false;
+        }
+        self.mode = TerminalMode::Regular;
+        execute!(output, DisableMouseCapture, LeaveAlternateScreen, Hide)?;
+        enable_keyboard(&mut output)?;
+        self.keyboard = true;
+        self.terminal = Terminal::new(CrosstermBackend::new(output))?;
+        Ok(())
+    }
+
+    /// Switches a running chat's layout, as Pi's `switchTuiMode` does. Unlike
+    /// [`TerminalGuard::activate_fullscreen`], entering fullscreen leaves the
+    /// regular document on the main screen, where returning to the regular
+    /// layout finds it.
+    pub fn switch_layout(&mut self, mode: TerminalMode) -> Result<(), TuiError> {
+        if mode == self.mode {
+            return Ok(());
+        }
+        if mode == TerminalMode::Regular {
+            return self.activate_regular();
+        }
+        let mut output = io::stdout();
+        if self.keyboard {
+            execute!(output, PopKeyboardEnhancementFlags)?;
+            self.keyboard = false;
+        }
+        self.mode = TerminalMode::Fullscreen;
+        execute!(
+            output,
+            EnterAlternateScreen,
+            Clear(ClearType::All),
+            MoveTo(0, 0),
+            EnableMouseCapture,
+            Hide
+        )?;
+        enable_keyboard(&mut output)?;
+        self.keyboard = true;
+        self.terminal = Terminal::new(CrosstermBackend::new(output))?;
+        Ok(())
+    }
+
     pub fn draw_inline(
         &mut self,
         width: u16,

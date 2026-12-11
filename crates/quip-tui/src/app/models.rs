@@ -138,6 +138,18 @@ impl Controls {
         self.state.as_deref()
     }
 
+    /// Shows a changed `[context].auto_compaction` in the footer at once,
+    /// as Pi's `setAutoCompactEnabled` does, until the chat's model state
+    /// is read again.
+    pub(super) fn show_automatic_compaction(&mut self, automatic: bool) {
+        if let Some(state) = &mut self.state {
+            state.display.automatic_compaction = automatic;
+            if let Some(policy) = &mut state.display.context_policy {
+                policy.automatic = automatic;
+            }
+        }
+    }
+
     pub(super) fn reasoning_visible(&self) -> bool {
         self.state.as_ref().is_none_or(|state| {
             thinking_levels(state)

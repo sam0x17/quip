@@ -6,6 +6,7 @@ mod extensions;
 mod input;
 mod keys;
 mod models;
+mod pi_settings;
 mod picker;
 mod preferences;
 pub(crate) mod render;
@@ -97,7 +98,7 @@ pub(crate) async fn run(
     // Read the settings before the terminal changes: `[ui].tui_mode` picks
     // the layout when the command line names none.
     let startup_settings = settings_source.as_deref().map(|source| source.open(&paths));
-    let terminal_mode = preferences::startup_layout(requested_mode, startup_settings.as_ref());
+    let mut terminal_mode = preferences::startup_layout(requested_mode, startup_settings.as_ref());
     let mut layout = if standalone_picker {
         TerminalMode::Regular
     } else {
@@ -216,7 +217,7 @@ pub(crate) async fn run(
                 },
                 None => return Err(TuiError::Message("terminal client worker stopped".into())),
             },
-            _ = draw.tick(), if dirty || app.is_working() || app.running_shell().is_some() || app.branch_summary_working() || app.compaction.is_some() || palette.needs_tick() || app.settings_pending() || app.picker_flash.is_some() => {
+            _ = draw.tick(), if dirty || app.is_working() || app.running_shell().is_some() || app.branch_summary_working() || app.compaction.is_some() || palette.needs_tick() || app.settings_pending() || app.pi_settings.saving() || app.picker_flash.is_some() => {
                 let mut exit = false;
                 let changed = palette.tick(|event| {
                     let (quit, redraw) = app.event(event, &actions);
@@ -295,6 +296,16 @@ pub(crate) async fn run(
                 }
                 Err(error) => app.notice(error),
             }
+            dirty = true;
+        }
+        // `/pi-settings` switched the layout, as Pi's `switchTuiMode` does.
+        if let Some(mode) = app.pi_settings.take_layout()
+            && mode != layout
+        {
+            terminal.switch_layout(mode)?;
+            layout = mode;
+            terminal_mode = mode;
+            app.fullscreen = mode == TerminalMode::Fullscreen;
             dirty = true;
         }
     }
@@ -386,6 +397,7 @@ struct App {
     settings: Option<settings::Modal>,
     models: models::Controls,
     tree: Option<tree::Picker>,
+    pi_settings: pi_settings::PiSettings,
     compaction: Option<compaction::State>,
     shells: Vec<UserShellRecord>,
     rename_dialog: Option<Editor>,
@@ -466,6 +478,7 @@ impl Default for App {
             settings: None,
             models: models::Controls::default(),
             tree: None,
+            pi_settings: pi_settings::PiSettings::default(),
             compaction: None,
             shells: Vec::new(),
             rename_dialog: None,
@@ -559,7 +572,7 @@ impl App {
     }
 
     fn poll_settings(&mut self, actions: &mpsc::Sender<Action>) -> bool {
-        let wrote_default = self.poll_default_thinking(actions);
+        let wrote_default = self.poll_default_thinking(actions) | self.poll_pi_settings(actions);
         let Some(modal) = self.settings.as_mut() else {
             return wrote_default;
         };
@@ -722,6 +735,8 @@ impl App {
                     && tree.summary_progress().is_none()
                 {
                     tree.paste(&text);
+                } else if self.pi_settings.panel.is_some() && self.screen != Screen::Picker {
+                    self.pi_settings_paste(&text);
                 } else if self.screen == Screen::Chat
                     && self.session.is_some()
                     && !self.switching
@@ -776,6 +791,11 @@ impl App {
                 _ => return false,
             };
             self.settings_effect(effect);
+            return true;
+        }
+        // `/pi-settings`' list, which Pi's settings selector draws in place
+        // of the editor.
+        if self.screen != Screen::Picker && self.pi_settings_mouse(mouse) {
             return true;
         }
         if mouse.kind == MouseEventKind::Down(MouseButton::Left)
@@ -1347,6 +1367,9 @@ impl App {
             if !self.settings_pending() {
                 self.settings = None;
             }
+            // Its saves still finish, and a refused one still restores the
+            // value it replaced.
+            self.pi_settings.panel = None;
         }
         if self
             .picker_rename

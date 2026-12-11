@@ -63,7 +63,7 @@ pub(super) const COMMANDS: &[(&str, &str)] = &[
         "qwen-settings",
         "Shared Qwen model, memory, browser, prompt, and skill settings",
     ),
-    ("pi-settings", "Alias for /appearance"),
+    ("pi-settings", "Pi appearance and session preferences"),
     ("appearance", "Change transcript display preferences"),
     ("goal", "Start, inspect, or control a persistent goal"),
     ("agents", "Inspect coordinated agents and their mail"),
