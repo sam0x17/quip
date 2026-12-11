@@ -1,14 +1,28 @@
-//! The run whose executor a command waits for: a resumed run, or the
-//! paused or interrupted one a new turn replaces, may still have its
-//! executor cleaning up, and the command is answered Busy until it finishes.
+//! A new turn that replaces a paused or interrupted run: that run's
+//! executor may still be cleaning up, and the turn is answered Busy until it
+//! finishes, as a resumed run is.
 
-use quip_types::{Command, RunId};
+use super::{ActiveRun, protocol};
+use quip_types::{Command, ErrorCode, ProtocolError, RunId};
+use std::collections::HashMap;
 
-/// The run `command` continues or replaces, if any.
-pub(super) fn finishing_run(command: &Command) -> Option<RunId> {
-    match command {
-        Command::ResumeRun { run_id, .. } => Some(*run_id),
-        Command::BeginTurn { supersede, .. } => supersede.map(|lease| lease.run_id),
-        _ => None,
-    }
+/// Why `command` cannot start yet while an executor in `active` still owns
+/// the run it replaces, if one does.
+pub(super) fn refusal(
+    command: &Command,
+    active: &HashMap<RunId, ActiveRun>,
+) -> Option<ProtocolError> {
+    let Command::BeginTurn {
+        supersede: Some(lease),
+        ..
+    } = command
+    else {
+        return None;
+    };
+    active.contains_key(&lease.run_id).then(|| {
+        protocol(
+            ErrorCode::Busy,
+            "previous executor is still finishing; retry the same command ID",
+        )
+    })
 }

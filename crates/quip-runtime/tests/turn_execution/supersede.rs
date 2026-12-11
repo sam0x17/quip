@@ -39,7 +39,18 @@ async fn a_new_turn_replaces_a_paused_one_once_its_executor_finishes() {
         vec![first, second]
     })));
     let fixture = Fixture::new();
-    let (daemon, mut client) = fixture.start(&endpoint).await;
+    let mut config = ExecutionConfig::qwen(
+        &endpoint,
+        "fixture-qwen",
+        std::env::current_exe().unwrap(),
+        65_536,
+        4096,
+    )
+    .unwrap();
+    // The active-run limit is checked first; with a free slot, the paused
+    // turn's executor is the only reason to wait.
+    config.max_active_runs = 2;
+    let (daemon, mut client) = fixture.start_config(Some(config)).await;
     let session = fixture.session(&mut client).await;
     let run = receipt_run(&command(
         ask(

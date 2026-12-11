@@ -905,20 +905,22 @@ impl Supervisor {
                 "a retired ephemeral run already recorded external effects",
             ));
         }
-        // The run's own executor may be what holds the limit.
-        if supersede::finishing_run(&request.command)
-            .is_some_and(|run_id| self.active.contains_key(&run_id))
+        if self.at_active_work_limit() {
+            return Err(protocol(
+                ErrorCode::Busy,
+                "active-run limit reached; retry the same command ID",
+            ));
+        }
+        if let Command::ResumeRun { run_id, .. } = &request.command
+            && self.active.contains_key(run_id)
         {
             return Err(protocol(
                 ErrorCode::Busy,
                 "previous executor is still finishing; retry the same command ID",
             ));
         }
-        if self.at_active_work_limit() {
-            return Err(protocol(
-                ErrorCode::Busy,
-                "active-run limit reached; retry the same command ID",
-            ));
+        if let Some(refusal) = supersede::refusal(&request.command, &self.active) {
+            return Err(refusal);
         }
         let session_id = match request.command {
             Command::BeginTurn { session_id, .. } => session_id,
