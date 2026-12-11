@@ -373,6 +373,30 @@ fn the_help_and_the_version_print_without_a_refused_option() {
     }
 }
 
+/// `quip session tools --help` describes its tool options in the reference
+/// CLI's words, `--exclude-tools` covering MCP tools too.
+#[test]
+fn the_session_tools_help_says_exclude_tools_covers_every_tool() {
+    let fixture = Fixture::new();
+    let output = fixture.run(&["session", "tools", "--help"]);
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    let help = String::from_utf8(output.stdout).unwrap();
+    for line in [
+        "--tools <TOOLS>\n          Comma-separated allowlist of tool names or patterns (*) to enable (-t). \
+         Only +name/-name entries add to or remove from the defaults\n",
+        "--exclude-tools <TOOLS>\n          Comma-separated denylist of tool names or patterns (*) to disable. \
+         Applies to all tools, MCP tools included\n",
+        "--no-mcp\n          Disable MCP servers and their tools\n",
+    ] {
+        assert!(help.contains(line), "{line}: {help}");
+    }
+    assert_eq!(
+        fixture.listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
 /// Another subcommand refuses the chat flags, and a chat alias.
 #[test]
 fn another_subcommand_refuses_the_chat_flags_and_aliases() {
