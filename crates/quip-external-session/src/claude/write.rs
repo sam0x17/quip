@@ -17,6 +17,12 @@
 //! calls and results, signed thinking, images) and [`SingleText::Block`]
 //! are here so a model transport that resumes a temporary session can use
 //! the same writer.
+//!
+//! A text block that is empty or only whitespace is refused wherever it
+//! would be written, inside a tool result too: Claude Code drops such blocks
+//! or rewrites the message, so the file and the request built from it would
+//! disagree. A tool result's one text written as a string may be empty,
+//! which Claude Code sends unchanged.
 
 use serde::Serialize;
 use serde_json::Value;
@@ -245,7 +251,8 @@ pub enum WriteError {
     NotAlternating { entry: usize },
     /// An entry with no blocks.
     EmptyEntry { entry: usize },
-    /// A text block, or a summary, that is empty or only whitespace.
+    /// A text block, or a summary, that is empty or only whitespace. For a
+    /// text inside a tool result, `block` is the tool result's index.
     EmptyText { entry: usize, block: usize },
     /// An image with no data.
     EmptyImage { entry: usize, block: usize },
@@ -568,9 +575,16 @@ fn validate(header: &SessionHeader, entries: &[Entry]) -> Result<(), WriteError>
                                 return Err(WriteError::ResultWithoutCall { entry, block });
                             }
                             answered += 1;
+                            // One text written as a string is not a block.
+                            let as_blocks =
+                                content.len() > 1 || header.single_text == SingleText::Block;
                             for part in content {
                                 match part {
-                                    ToolResultContent::Text(_) => {}
+                                    ToolResultContent::Text(text) => {
+                                        if as_blocks && text.trim().is_empty() {
+                                            return Err(WriteError::EmptyText { entry, block });
+                                        }
+                                    }
                                     ToolResultContent::Image { base64, .. } => {
                                         if base64.is_empty() {
                                             return Err(WriteError::EmptyImage { entry, block });

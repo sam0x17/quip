@@ -450,6 +450,27 @@ fn validation_failures_name_the_entry_without_content() {
         ),
         (
             vec![
+                secret_user(),
+                assistant(vec![
+                    tool_use("toolu_01", "Bash"),
+                    tool_use("toolu_02", "Read"),
+                ]),
+                Entry::User(vec![
+                    result("toolu_01", SECRET),
+                    UserBlock::ToolResult {
+                        tool_use_id: "toolu_02".into(),
+                        content: vec![
+                            ToolResultContent::Text(SECRET.into()),
+                            ToolResultContent::Text(" \n".into()),
+                        ],
+                        is_error: false,
+                    },
+                ]),
+            ],
+            WriteError::EmptyText { entry: 2, block: 1 },
+        ),
+        (
+            vec![
                 Entry::CompactBoundary { pre_tokens: 1 },
                 Entry::CompactSummary {
                     text: SECRET.into(),
@@ -485,6 +506,77 @@ fn validation_failures_name_the_entry_without_content() {
     assert_eq!(
         render(&relative, &verbatim()).unwrap_err(),
         WriteError::CwdNotAbsolute
+    );
+}
+
+#[test]
+fn empty_text_blocks_are_refused_in_tool_results_too() {
+    let session = |content: Vec<ToolResultContent>| {
+        vec![
+            user("Run it."),
+            assistant(vec![tool_use("toolu_01", "Bash")]),
+            Entry::User(vec![UserBlock::ToolResult {
+                tool_use_id: "toolu_01".into(),
+                content,
+                is_error: false,
+            }]),
+        ]
+    };
+    let image = || ToolResultContent::Image {
+        media_type: ImageMediaType::Png,
+        base64: "iVBORw0KGgo=".into(),
+    };
+    let refused = WriteError::EmptyText { entry: 2, block: 0 };
+    for single_text in [SingleText::String, SingleText::Block] {
+        let header = SessionHeader {
+            single_text,
+            ..header()
+        };
+        for blank in ["", " ", "\n\t"] {
+            // Beside another part the text is a block.
+            for content in [
+                vec![ToolResultContent::Text(blank.into()), image()],
+                vec![
+                    ToolResultContent::Text("output".into()),
+                    ToolResultContent::Text(blank.into()),
+                ],
+            ] {
+                assert_eq!(render(&header, &session(content)), Err(refused));
+            }
+            // Alone it is a string, which Claude Code sends unchanged, or a
+            // block when every text is one.
+            let alone = render(
+                &header,
+                &session(vec![ToolResultContent::Text(blank.into())]),
+            );
+            match single_text {
+                SingleText::String => {
+                    let lines = json_lines(&alone.unwrap().bytes);
+                    assert_eq!(lines[3]["message"]["content"][0]["content"], blank);
+                }
+                SingleText::Block => assert_eq!(alone, Err(refused)),
+            }
+        }
+        // No content at all is an empty list, not an empty block.
+        assert!(render(&header, &session(Vec::new())).is_ok());
+    }
+    // User and assistant text blocks were already held to the same rule.
+    let blank_user = vec![Entry::User(vec![
+        UserBlock::Text("question".into()),
+        UserBlock::Text(String::new()),
+    ])];
+    let blank_assistant = vec![user("question"), assistant(vec![text(""), text("x")])];
+    let header = SessionHeader {
+        single_text: SingleText::Block,
+        ..header()
+    };
+    assert_eq!(
+        render(&header, &blank_user),
+        Err(WriteError::EmptyText { entry: 0, block: 1 })
+    );
+    assert_eq!(
+        render(&header, &blank_assistant),
+        Err(WriteError::EmptyText { entry: 1, block: 0 })
     );
 }
 
