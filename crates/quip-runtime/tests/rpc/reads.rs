@@ -1,0 +1,394 @@
+use super::*;
+use base64::Engine as _;
+
+const ANSWER: &str = "Hello from the fixture.";
+const STORED: &str = "stored text for read_blob";
+
+/// A saved chat with one finished turn, a project prompt template and a
+/// user one.
+async fn chat_with_history(
+    fixture: &Fixture,
+    listener: &TcpListener,
+    client: &mut Client,
+) -> Session {
+    let project = fixture.cwd.join(".quip/prompts");
+    let user = fixture.paths.config.join("prompts");
+    for directory in [&project, &user] {
+        fs::create_dir_all(directory).unwrap();
+    }
+    fs::write(
+        project.join("review.md"),
+        "---\ndescription: Review the change\n---\nReview $1",
+    )
+    .unwrap();
+    fs::write(
+        user.join("summarize.md"),
+        "---\ndescription: Summarize the chat\n---\nSummarize it",
+    )
+    .unwrap();
+    let session = fixture.session(client, "rpc reads").await;
+    let turn = CommandRequest::new(Command::BeginTurn {
+        id: RunId::new(),
+        session_id: session.id,
+        branch_id: session.active_branch,
+        expected_revision: 0,
+        user_node_id: NodeId::new(),
+        message: Message::text(Role::User, "Say hello"),
+    });
+    let ServerResult::Command(outcome) = ask(client, ClientAction::StartTurn(Box::new(turn))).await
+    else {
+        panic!("expected a turn receipt");
+    };
+    let CommandResult::Run(run) = outcome.result else {
+        panic!("expected a run");
+    };
+    let mut stream = request(listener).await;
+    reply(&mut stream, ANSWER).await;
+    bounded(async {
+        loop {
+            let ServerResult::Run(run) = ask(client, ClientAction::GetRun { run_id: run.id }).await
+            else {
+                panic!("expected a run");
+            };
+            if !matches!(run.state, RunState::Running | RunState::Waiting) {
+                assert_eq!(run.state, RunState::Completed);
+                break;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    session
+}
+
+/// The entries of a `get_tree` result in depth-first order, with each
+/// entry's parent in the tree.
+fn walk(tree: &Value) -> Vec<(Value, Option<String>)> {
+    let mut entries = Vec::new();
+    let mut stack: Vec<(&Value, Option<String>)> = tree
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .map(|node| (node, None))
+        .collect();
+    while let Some((node, parent)) = stack.pop() {
+        let id = node["entry"]["id"].as_str().unwrap().to_owned();
+        for child in node["children"].as_array().unwrap().iter().rev() {
+            stack.push((child, Some(id.clone())));
+        }
+        entries.push((node["entry"].clone(), parent));
+    }
+    entries
+}
+
+#[tokio::test]
+async fn interleaved_reads_are_each_answered_once_by_id_in_pis_shapes() {
+    let (listener, endpoint) = listener().await;
+    let fixture = Fixture::new();
+    let (daemon, mut client) = fixture.start(&endpoint, None).await;
+    let session = chat_with_history(&fixture, &listener, &mut client).await;
+    let ServerResult::StoredBlob(blob) = ask(
+        &mut client,
+        ClientAction::StoreTextBlob {
+            base64: base64::engine::general_purpose::STANDARD.encode(STORED),
+        },
+    )
+    .await
+    else {
+        panic!("expected a stored blob");
+    };
+    let options = fixture.options(
+        RpcSelection::Existing(session.id),
+        PreparedSetup::default(),
+        RpcTuning::default(),
+    );
+    let (mut host, ready) = fixture.rpc(options, 1024 * 1024).await;
+    assert_eq!(ready["type"], "rpc_ready");
+    assert_eq!(ready["protocol"], "quip-rpc");
+    assert_eq!(
+        (&ready["version"], &ready["minVersion"]),
+        (&json!(1), &json!(1))
+    );
+    assert_eq!(
+        ready["session"],
+        json!({
+            "id": session.id.to_string(),
+            "ephemeral": false,
+            "cwd": fixture.cwd.to_str().unwrap(),
+            "name": "rpc reads",
+        })
+    );
+    assert_eq!(ready["capabilities"], json!(["cancel"]));
+    assert_eq!(ready["limits"]["maxInFlight"], 32);
+    let cursor = ready["eventCursor"].as_u64().unwrap();
+    assert!(cursor > 0, "{ready}");
+
+    let ids: Vec<String> = (0..18).map(|_| random_id()).collect();
+    let blob_ref =
+        json!({"sha256": blob.sha256, "bytes": blob.byte_length, "mimeType": blob.media_type});
+    let commands = vec![
+        json!({"id": ids[0], "type": "get_state"}),
+        json!({"id": ids[1], "type": "get_messages"}),
+        json!({"id": ids[2], "type": "get_entries"}),
+        json!({"id": ids[3], "type": "get_tree"}),
+        json!({"id": ids[4], "type": "get_available_models"}),
+        json!({"id": ids[5], "type": "get_available_thinking_levels"}),
+        json!({"id": ids[6], "type": "get_session_stats"}),
+        json!({"id": ids[7], "type": "get_fork_messages"}),
+        json!({"id": ids[8], "type": "get_commands"}),
+        json!({"id": ids[9], "type": "get_queue"}),
+        json!({"id": ids[10], "type": "get_last_assistant_text"}),
+        json!({"id": ids[11], "type": "ping"}),
+        json!({"id": ids[12], "type": "set_steering_mode", "mode": "one-at-a-time"}),
+        json!({"id": ids[13], "type": "set_follow_up_mode", "mode": "all"}),
+        json!({"id": ids[14], "type": "get_messages", "offset": 1, "limit": 1}),
+        json!({"id": ids[15], "type": "read_blob", "blob": blob_ref, "offset": 7, "length": 4}),
+        json!({"id": ids[16], "type": "hello", "protocol": "quip-rpc", "versions": [1],
+               "capabilities": ["cancel", "subscribe", "telepathy"]}),
+        json!({"id": ids[17], "type": "cancel", "targetId": "nobody"}),
+        json!({"type": "get_queue", "unknownField": true}),
+    ];
+    host.send_all(&commands).await;
+    let responses = host.responses(commands.len()).await;
+    for (id, command) in ids.iter().zip(&commands) {
+        assert_eq!(responses[id].len(), 1, "{id} answered once");
+        assert_eq!(responses[id][0]["command"], command["type"]);
+    }
+    let anonymous = &responses[""];
+    assert_eq!(anonymous.len(), 1);
+    assert!(anonymous[0].get("id").is_none());
+    assert_eq!(
+        data(&anonymous[0]),
+        &json!({"steering": [], "followUp": []})
+    );
+    let answer = |index: usize| &responses[&ids[index]][0];
+
+    let state = data(answer(0));
+    assert_eq!(state["model"]["id"], "fixture-qwen");
+    assert_eq!(state["model"]["api"], "openai-completions");
+    assert!(state["thinkingLevel"].is_string());
+    assert_eq!(
+        (&state["isStreaming"], &state["isCompacting"]),
+        (&json!(false), &json!(false))
+    );
+    assert_eq!(state["steeringMode"], "one-at-a-time");
+    assert_eq!(state["followUpMode"], "one-at-a-time");
+    assert_eq!(state["sessionFile"], Value::Null);
+    assert_eq!(state["sessionId"], session.id.to_string());
+    assert_eq!(state["sessionName"], "rpc reads");
+    assert_eq!(state["messageCount"], 2);
+    assert_eq!(state["pendingMessageCount"], 0);
+    assert_eq!(state["cwd"], fixture.cwd.to_str().unwrap());
+    assert_eq!(state["branchId"], session.active_branch.to_string());
+    assert_eq!(
+        (&state["ephemeral"], &state["archived"]),
+        (&json!(false), &json!(false))
+    );
+    // The turn finished, so no run is active.
+    assert_eq!(
+        (&state["runState"], &state["runId"]),
+        (&Value::Null, &Value::Null)
+    );
+    assert_eq!(state["goal"], Value::Null);
+    assert!(state["contextTokens"].as_u64().unwrap() > 0);
+    assert!(state["eventCursor"].as_u64().unwrap() >= cursor);
+
+    let messages = data(answer(1))["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 2, "{messages:?}");
+    assert_eq!(messages[0]["role"], "user");
+    assert_eq!(
+        messages[0]["content"][0],
+        json!({"type": "text", "text": "Say hello"})
+    );
+    assert!(messages[0]["timestamp"].is_u64());
+    assert_eq!(messages[1]["role"], "assistant");
+    assert_eq!(messages[1]["content"][0]["text"], ANSWER);
+    assert_eq!(messages[1]["model"], "fixture-qwen");
+    assert_eq!(messages[1]["api"], "openai-completions");
+    assert_eq!(messages[1]["stopReason"], "stop");
+    assert!(messages[1]["usage"]["cost"].is_object());
+    assert_eq!(data(answer(14))["messages"], json!([messages[1]]));
+
+    let entries = data(answer(2))["entries"].as_array().unwrap().clone();
+    let leaf = data(answer(2))["leafId"].clone();
+    // The turn's instructions are a system message between the two.
+    let roles: Vec<&str> = entries
+        .iter()
+        .map(|entry| {
+            assert_eq!(entry["type"], "message", "{entry}");
+            entry["message"]["role"].as_str().unwrap()
+        })
+        .collect();
+    assert_eq!(roles, ["user", "system", "assistant"]);
+    let (prompt, reply) = (&entries[0], &entries[2]);
+    assert_eq!(prompt["parentId"], Value::Null);
+    assert_eq!(reply["message"]["content"][0]["text"], ANSWER);
+    for pair in entries.windows(2) {
+        assert_eq!(pair[1]["parentId"], pair[0]["id"]);
+    }
+    assert_eq!(leaf, reply["id"]);
+    for entry in &entries {
+        let time = entry["timestamp"].as_str().unwrap();
+        assert!(time.ends_with('Z') && time.len() == 24, "{time}");
+    }
+
+    let tree = data(answer(3));
+    assert_eq!(tree["leafId"], leaf);
+    let walked = walk(&tree["tree"]);
+    assert_eq!(walked.len(), entries.len());
+    for (entry, parent) in &walked {
+        assert!(entries.contains(entry), "{entry}");
+        assert_eq!(entry["parentId"].as_str().map(str::to_owned), *parent);
+    }
+
+    let models = data(answer(4))["models"].as_array().unwrap();
+    let model = models
+        .iter()
+        .find(|model| model["id"] == "fixture-qwen")
+        .unwrap();
+    assert_eq!(model["api"], "openai-completions");
+    assert_eq!(
+        model["cost"],
+        json!({"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0})
+    );
+    assert!(model.get("baseUrl").is_none());
+    let levels = data(answer(5))["levels"].as_array().unwrap();
+    assert!(!levels.is_empty() && levels.iter().all(Value::is_string));
+
+    let stats = data(answer(6));
+    assert_eq!(stats["sessionId"], session.id.to_string());
+    assert_eq!(stats["sessionFile"], Value::Null);
+    assert_eq!(
+        (&stats["userMessages"], &stats["assistantMessages"]),
+        (&json!(1), &json!(1))
+    );
+    assert!(stats["tokens"]["total"].is_u64());
+    assert!(stats["cost"].is_number());
+    assert!(stats["contextUsage"]["contextWindow"].as_u64().unwrap() > 0);
+
+    assert_eq!(
+        data(answer(7))["messages"],
+        json!([{"entryId": prompt["id"], "text": "Say hello"}])
+    );
+    let commands = data(answer(8))["commands"].as_array().unwrap();
+    let listed: Vec<_> = commands
+        .iter()
+        .map(|command| {
+            (
+                command["name"].as_str().unwrap(),
+                command["description"].as_str().unwrap(),
+                command["source"].as_str().unwrap(),
+                command["sourceInfo"]["scope"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        listed,
+        [
+            ("review", "Review the change", "prompt", "project"),
+            ("summarize", "Summarize the chat", "prompt", "user"),
+        ]
+    );
+    assert_eq!(data(answer(9)), &json!({"steering": [], "followUp": []}));
+    assert_eq!(data(answer(10)), &json!({"text": ANSWER}));
+    assert_eq!(data(answer(11))["daemonPid"], std::process::id());
+    assert!(data(answer(11))["eventCursor"].is_u64());
+    assert_eq!(answer(12)["success"], true);
+    assert!(answer(12).get("data").is_none());
+    failure(answer(13), "unsupported");
+    let read = data(answer(15));
+    assert_eq!(read["offset"], 7);
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(read["base64"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(bytes, b"text");
+    assert_eq!(
+        data(answer(16)),
+        &json!({"version": 1, "capabilities": ["cancel"]})
+    );
+    assert_eq!(data(answer(17)), &json!({"state": "not_found"}));
+
+    // Failures repeat the id and say why.
+    host.send_line("{not json").await;
+    let parse = host.next().await;
+    assert!(parse.get("id").is_none());
+    failure(&parse, "parse_error");
+    let unknown = host.call(json!({"id": "u", "type": "teleport"})).await;
+    assert_eq!(
+        failure(&unknown, "unknown_command"),
+        "Unknown command: teleport"
+    );
+    let untyped = host.call(json!({"id": "t"})).await;
+    failure(&untyped, "invalid_request");
+    let missing = host
+        .call(json!({"id": "m", "type": "get_entries", "since": "nope"}))
+        .await;
+    assert_eq!(failure(&missing, "not_found"), "Entry not found: nope");
+    let mode = host
+        .call(json!({"id": "q", "type": "set_steering_mode", "mode": "sometimes"}))
+        .await;
+    failure(&mode, "invalid_request");
+    let past = host
+        .call(json!({"id": "b", "type": "read_blob", "blob": blob_ref, "offset": STORED.len() + 1}))
+        .await;
+    failure(&past, "invalid_request");
+    let versions = host
+        .call(json!({"id": "h", "type": "hello", "protocol": "quip-rpc", "versions": [2]}))
+        .await;
+    failure(&versions, "version_mismatch");
+
+    // Paging.
+    let since = host
+        .call(json!({"id": "s", "type": "get_entries", "since": entries[0]["id"]}))
+        .await;
+    assert_eq!(data(&since)["entries"], json!(entries[1..]));
+    let first = host
+        .call(json!({"id": "l", "type": "get_entries", "limit": 1}))
+        .await;
+    assert_eq!(data(&first)["entries"], json!(entries[..1]));
+    let references = host
+        .call(json!({"id": "r", "type": "get_messages", "blobs": "ref"}))
+        .await;
+    assert_eq!(data(&references)["messages"], json!(messages));
+
+    // A finished request reports completed.
+    let completed = host
+        .call(json!({"id": random_id(), "type": "cancel", "targetId": ids[0]}))
+        .await;
+    assert_eq!(data(&completed), &json!({"state": "completed"}));
+
+    // The process reads both lines before either runs: the second use of the
+    // id is refused while the first is in flight, and a cancel sent right
+    // after a read stops it.
+    host.send_all(&[
+        json!({"id": "same", "type": "get_tree"}),
+        json!({"id": "same", "type": "get_state"}),
+    ])
+    .await;
+    let same = host.responses(2).await.remove("same").unwrap();
+    let (tree, duplicate): (Vec<_>, Vec<_>) = same
+        .iter()
+        .partition(|response| response["command"] == "get_tree");
+    data(tree[0]);
+    assert_eq!(duplicate[0]["command"], "get_state");
+    failure(duplicate[0], "duplicate_id");
+    host.send_all(&[
+        json!({"id": "slow", "type": "get_messages"}),
+        json!({"id": "stop", "type": "cancel", "targetId": "slow"}),
+    ])
+    .await;
+    let mut stopped = host.responses(2).await;
+    assert_eq!(
+        data(&stopped.remove("stop").unwrap()[0]),
+        &json!({"state": "cancelled"})
+    );
+    assert_eq!(
+        failure(&stopped.remove("slow").unwrap()[0], "cancelled"),
+        "Request cancelled"
+    );
+
+    assert_eq!(host.close().await, RpcExit::InputClosed);
+    drop(client);
+    daemon.stop().await;
+}

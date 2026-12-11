@@ -1,0 +1,97 @@
+use super::*;
+
+/// Starts the RPC and returns its start error and whatever it wrote.
+async fn start_failure(fixture: &Fixture, selection: RpcSelection) -> (RpcStartError, Vec<u8>) {
+    let options = fixture.options(selection, PreparedSetup::default(), RpcTuning::default());
+    start_failure_with(fixture, options).await
+}
+
+async fn start_failure_with(fixture: &Fixture, options: RpcOptions) -> (RpcStartError, Vec<u8>) {
+    let (_stdin, rpc_stdin) = tokio::io::duplex(1024);
+    let (rpc_stdout, mut stdout) = tokio::io::duplex(1024);
+    let (_signals, receiver) = mpsc::channel(1);
+    let error = bounded(serve_rpc(
+        &fixture.paths,
+        options,
+        rpc_stdin,
+        rpc_stdout,
+        receiver,
+    ))
+    .await
+    .unwrap_err();
+    let mut written = Vec::new();
+    bounded(stdout.read_to_end(&mut written)).await.unwrap();
+    (error, written)
+}
+
+#[tokio::test]
+async fn startup_binds_the_chat_it_selects_and_a_failed_start_writes_nothing() {
+    let fixture = Fixture::new();
+    let (error, written) = start_failure(&fixture, RpcSelection::Continue).await;
+    assert!(
+        matches!(error, RpcStartError::DaemonUnavailable(_)),
+        "{error:?}"
+    );
+    assert!(written.is_empty());
+
+    let (_listener, endpoint) = listener().await;
+    let (daemon, mut client) = fixture.start(&endpoint, None).await;
+    let (error, written) = start_failure(&fixture, RpcSelection::Existing(SessionId::new())).await;
+    assert!(matches!(error, RpcStartError::NotFound(_)), "{error:?}");
+    assert!(written.is_empty());
+    let (error, written) = start_failure(&fixture, RpcSelection::Continue).await;
+    assert!(matches!(error, RpcStartError::NotFound(_)), "{error:?}");
+    assert!(written.is_empty());
+    let mut options = fixture.options(
+        RpcSelection::New { ephemeral: true },
+        PreparedSetup::default(),
+        RpcTuning::default(),
+    );
+    options.cwd = fixture.cwd.join("missing");
+    let (error, written) = start_failure_with(&fixture, options).await;
+    assert!(
+        matches!(&error, RpcStartError::Failed(message) if message.contains("missing")),
+        "{error:?}"
+    );
+    assert!(written.is_empty());
+
+    let older = fixture.session(&mut client, "older").await;
+    let newer = fixture.session(&mut client, "newer").await;
+    let options = fixture.options(
+        RpcSelection::Continue,
+        PreparedSetup::default(),
+        RpcTuning::default(),
+    );
+    let (host, ready) = fixture.rpc(options, 64 * 1024).await;
+    assert_eq!(ready["session"]["id"], newer.id.to_string());
+    assert_eq!(host.close().await, RpcExit::InputClosed);
+
+    // The chat gets the process's flags before rpc_ready reports it.
+    let setup = PreparedSetup {
+        name: Some("named by flag".into()),
+        ..PreparedSetup::default()
+    };
+    let options = fixture.options(
+        RpcSelection::Existing(older.id),
+        setup,
+        RpcTuning::default(),
+    );
+    let (host, ready) = fixture.rpc(options, 64 * 1024).await;
+    assert_eq!(ready["session"]["name"], "named by flag");
+    let exit = host.signal(RpcSignal::Terminate { exit_code: 143 }).await;
+    assert_eq!(
+        (exit, exit.code()),
+        (RpcExit::Terminated { exit_code: 143 }, 143)
+    );
+
+    let options = fixture.options(
+        RpcSelection::Existing(older.id),
+        PreparedSetup::default(),
+        RpcTuning::default(),
+    );
+    let (host, _) = fixture.rpc(options, 64 * 1024).await;
+    let exit = host.signal(RpcSignal::Interrupt).await;
+    assert_eq!((exit, exit.code()), (RpcExit::Interrupted, 130));
+    drop(client);
+    daemon.stop().await;
+}

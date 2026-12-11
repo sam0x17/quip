@@ -53,6 +53,8 @@ mod preparation;
 pub mod prompt;
 #[cfg(feature = "server")]
 mod resources;
+#[cfg(feature = "client")]
+pub mod rpc;
 #[cfg(feature = "server")]
 mod server;
 #[cfg(feature = "server")]

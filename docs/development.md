@@ -2400,6 +2400,37 @@ error codes and limits are `quip-rpc` version 1 in `quip_types::rpc`, versioned
 separately from the daemon's local protocol. Unlike Pi, which repeats any `id`
 and runs the command, it refuses an `id` that is not a string of at most 256
 bytes with an `invalid_request` failure that names the command but has no `id`.
+`quip_runtime::rpc::serve_rpc`, in the client build, serves it over any pair
+of byte streams; the command line does not start it yet. It checks the daemon
+with `Status`, reporting one that does not answer within 5 s as `busy`, as at
+its 64-connection cap, and asks for `WaitEvents` heads, so a daemon from before
+that action fails with a `quip restart` hint before any chat is made. It then
+creates a new chat with the model flags and name, binds a saved chat by ID or
+continues the newest saved chat in the working directory, applies the flags,
+and only then writes one `rpc_ready` record; a failed start writes nothing to
+stdout and returns the reason. Each input line runs in its own task and gets
+one response with its `id` when it finishes, in any order. `hello`, `ping` and
+`cancel` answer at once. The read commands share at most two general daemon
+connections, and at most two of `get_messages`, `get_entries`, `get_tree`,
+`get_last_assistant_text` and `read_blob` run at a time: `get_state`,
+`get_available_models`, `get_available_thinking_levels`, `get_session_stats`,
+`get_fork_messages`, `get_commands`, `get_queue`, and the steering and
+follow-up modes, which accept only `one-at-a-time`. Other commands answer Pi's
+`Unknown command` until they are served. At most 32 requests are in flight
+beside `hello`, `ping` and `cancel`; `cancel` drops a read's daemon request,
+which closes that connection. Results have Pi's shapes: `AgentMessage` values,
+session entries with ISO times, and models with zero costs and no `baseUrl`.
+Stored text and images are inline unless a read asks for `blobs: "ref"`, and a
+result over the 64 MiB record limit fails `too_large` with a paging hint. The
+control connection holds an ephemeral chat for the process and sends `Status`
+whenever it has been idle for 30 s, whatever stdout is doing. Other
+connections bind to the chat by replaying its creation request; a chat the
+daemon made again that way, as after the control connection was lost, is
+behind what the process saw, so chat reads then fail `session_unavailable`.
+One task writes stdout from bounded queues: responses wait within 128 MiB, so
+a host that stops reading in time stops the reading of stdin. The daemon's
+`ServeOptions::client_idle_limit` shortens its 60 s idle limit for tests of
+the keepalive.
 The daemon already serves that RPC's long-poll as the local action
 `WaitEvents`: one chat's journal events after a cursor, with the newest preview
 of a watched run, answered as soon as either has something new and otherwise
