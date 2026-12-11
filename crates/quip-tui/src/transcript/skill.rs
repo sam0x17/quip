@@ -5,6 +5,7 @@
 
 use super::{
     Builder, ContentBlock, Kind, MAX_BLOCKS, Rows, Section, TRUNCATED, TextBlobKind, fragment,
+    sanitize,
 };
 use ratatui::{
     style::{Color, Modifier},
@@ -21,6 +22,9 @@ pub(super) struct SkillCard {
     /// notice, drawn after the content. It stays out of the Markdown, where
     /// a code fence the cut left open would take it in.
     note: Option<String>,
+    /// For a `/skill:` command's card, the start of the message's text as
+    /// the chat's picker row gives it, which names an unnamed chat.
+    prompt: Option<String>,
 }
 
 impl SkillCard {
@@ -29,8 +33,34 @@ impl SkillCard {
         Self {
             markdown: false,
             note: None,
+            prompt: None,
         }
     }
+
+    /// The start of a `/skill:` command's message text, as the chat's picker
+    /// row gives it.
+    pub(super) fn prompt(&self) -> Option<&str> {
+        self.prompt.as_deref()
+    }
+}
+
+/// The start of a message's text as the store gives a picker row's first
+/// prompt (`Store::session_card`): each text part or saved preview followed
+/// by a space, up to 512 characters, trimmed. Sanitized like the
+/// transcript's other text.
+fn picker_prompt(blocks: &[ContentBlock]) -> String {
+    let text: String = blocks
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::Text { text } => Some(text.as_str()),
+            ContentBlock::TextBlob { preview, .. } => Some(preview.as_str()),
+            _ => None,
+        })
+        .flat_map(|text| text.chars().chain(std::iter::once(' ')))
+        .take(512)
+        .collect();
+    let mut scan = text.len();
+    sanitize(text.trim(), text.len(), &mut scan).0
 }
 
 /// Pi's `SkillInvocationMessageComponent`: a padded box with the custom
@@ -129,6 +159,7 @@ impl Builder {
                 self.scan_remaining.saturating_sub(scan_reserved),
             ),
             None,
+            picker_prompt(blocks),
         );
         if let Some(args) = block.args {
             self.section("", args, Kind::Markdown, Color::Reset);
@@ -173,6 +204,7 @@ impl Builder {
                 self.scan_remaining.saturating_sub(attachments_count * 512),
             ),
             Some(&reference),
+            picker_prompt(blocks),
         );
         self.content(rest, true, Color::Reset, false);
         true
@@ -182,37 +214,47 @@ impl Builder {
     /// the bytes the sanitizer may scan. The card's note is `saved`, the
     /// reference to a saved message's full text, or else, when the content
     /// was cut short, the truncation notice, so neither follows the
-    /// arguments.
+    /// arguments. The card keeps `prompt` to name the chat, in bytes taken
+    /// from its content.
     fn skill_section(
         &mut self,
         name: &str,
         content: &str,
         limits: (usize, usize),
         saved: Option<&str>,
+        prompt: String,
     ) {
         let omitted = std::mem::take(&mut self.omitted);
+        let sections = self.sections.len();
+        let prompt_bytes = prompt.len();
         let card = SkillCard {
             markdown: true,
             note: None,
+            prompt: Some(prompt),
         };
         self.limited_section(
             &fragment(name),
             content,
             Kind::Skill(card),
             Color::Reset,
-            limits,
+            (limits.0.saturating_sub(prompt_bytes), limits.1),
         );
-        let note = saved.or(self.omitted.then(|| TRUNCATED.trim_start_matches('\n')));
-        if let Some(note) = note
+        let added = self.sections.len() > sections;
+        if added
             && let Some(Section {
                 kind: Kind::Skill(card),
                 ..
             }) = self.sections.last_mut()
         {
-            card.note = Some(note.to_owned());
-            self.bytes += note.len();
+            self.bytes += prompt_bytes;
+            let note = saved.or(self.omitted.then(|| TRUNCATED.trim_start_matches('\n')));
+            if let Some(note) = note {
+                card.note = Some(note.to_owned());
+                self.bytes += note.len();
+            }
         }
-        self.omitted = omitted;
+        // A card with no room at all leaves the entry's truncation notice.
+        self.omitted = omitted || !added;
     }
 }
 
@@ -343,7 +385,11 @@ mod tests {
         }
         // Pi marks the arguments' user message as a prompt, not the card.
         assert_eq!(transcript.prompt_rows(), [5]);
-        assert_eq!(transcript.first_prompt(), Some("hi there"));
+        // The chat goes by the message's text, as its picker row does.
+        assert_eq!(
+            transcript.first_prompt(),
+            Some(format!("{BLOCK}\n\n  hi there").as_str())
+        );
     }
 
     #[test]
@@ -399,7 +445,43 @@ mod tests {
         assert!(rows[1..].iter().all(|row| row.style.bg == theme.custom.bg));
         // Without arguments there is no user message and no prompt mark.
         assert!(transcript.prompt_rows().is_empty());
-        assert_eq!(transcript.first_prompt(), None);
+        assert_eq!(transcript.first_prompt(), Some(BLOCK));
+    }
+
+    #[test]
+    fn a_skill_commands_chat_goes_by_the_text_its_picker_row_gives() {
+        // The store's picker row: each text part or saved preview followed
+        // by a space, up to 512 characters, trimmed.
+        let image = ContentBlock::Image {
+            source: BlobRef {
+                sha256: "a".repeat(64),
+                byte_length: 42,
+                media_type: "image/png".into(),
+            },
+        };
+        let (start, end) = BLOCK.split_at(30);
+        let transcript = transcript_with(vec![
+            ContentBlock::text(start),
+            image,
+            ContentBlock::text(format!("{end}\n\nlook\u{1b}[31m")),
+        ]);
+        assert_eq!(
+            transcript.first_prompt(),
+            Some(format!("{start} {end}\n\nlook").as_str())
+        );
+        // A saved message goes by its preview, cut at 512 characters.
+        let preview = format!("{BLOCK}\n\n{}", "é".repeat(600));
+        let transcript = transcript_with(vec![ContentBlock::TextBlob {
+            source: BlobRef {
+                sha256: "b".repeat(64),
+                byte_length: 300_000,
+                media_type: "text/plain".into(),
+            },
+            preview: preview.clone(),
+            kind: TextBlobKind::Text,
+        }]);
+        let expected: String = preview.chars().take(512).collect();
+        assert_eq!(transcript.first_prompt(), Some(expected.as_str()));
     }
 
     #[test]

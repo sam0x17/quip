@@ -302,6 +302,8 @@ impl Transcript {
     }
 
     /// The first prompt's text, when the window starts where the chat does.
+    /// A `/skill:` command's message goes by its text, block included, as the
+    /// chat's picker row does.
     pub(crate) fn first_prompt(&self) -> Option<&str> {
         if self.earlier_history {
             return None;
@@ -311,8 +313,10 @@ impl Transcript {
             .find(|entry| matches!(entry.kind, EntryKind::User))?
             .sections
             .iter()
-            .filter(|section| !matches!(section.kind, Kind::Skill(_)))
-            .map(|section| section.body.as_str())
+            .map(|section| match &section.kind {
+                Kind::Skill(card) => card.prompt().unwrap_or_default(),
+                _ => section.body.as_str(),
+            })
             .find(|body| !body.trim().is_empty())
     }
 
