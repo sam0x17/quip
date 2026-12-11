@@ -540,6 +540,9 @@ impl App {
             )
         };
         parts.push(context_stat);
+        if let Some(plan) = self.models.plan_usage() {
+            parts.push(plan);
+        }
 
         let mut model = self
             .effective_profile()

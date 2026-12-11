@@ -284,7 +284,9 @@ fn status_phrase(status: &ProviderStatus) -> String {
     };
     match status.state {
         ProviderState::Ready => {
-            let credential = if status.credentials.is_empty() {
+            let credential = if let Some(transport) = &status.transport {
+                transport.login.clone()
+            } else if status.credentials.is_empty() {
                 "no credential".to_owned()
             } else {
                 status.credential_label()

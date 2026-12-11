@@ -117,6 +117,22 @@ impl Controls {
         current_model(state).map(ChatModel::label)
     }
 
+    /// The plan usage the chat's model draws on, when it goes through the
+    /// Codex pipe and Codex reported it (CP §11.3): "plan 12%/40%".
+    pub(super) fn plan_usage(&self) -> Option<String> {
+        let state = self.state.as_ref()?;
+        let provider = current_model(state)?.external.as_ref()?.provider_id;
+        state
+            .providers
+            .iter()
+            .find(|status| status.provider_id == provider)?
+            .transport
+            .as_ref()?
+            .plan_usage
+            .as_ref()?
+            .label()
+    }
+
     pub(super) fn multiple_providers(&self) -> bool {
         self.state.as_ref().is_some_and(|state| {
             let models = model_pool(state, !state.preferences.scoped_models.is_empty());
@@ -1253,11 +1269,24 @@ impl Modal {
         rows.push(Line::raw(""));
         let detail = match panel.focus {
             Focus::List => model.map(|model| {
+                // Through the Codex pipe the login is Codex's own: say whose.
+                let login = model
+                    .external
+                    .as_ref()
+                    .and_then(|external| {
+                        state
+                            .providers
+                            .iter()
+                            .find(|status| status.provider_id == external.provider_id)
+                    })
+                    .and_then(|status| status.transport.as_ref())
+                    .map(|transport| format!(", {}", transport.login))
+                    .unwrap_or_default();
                 let via = model
                     .external
                     .as_ref()
                     .filter(|external| !external.endpoint_label.is_empty())
-                    .map(|external| format!(" via {}", external.endpoint_label))
+                    .map(|external| format!(" via {}{login}", external.endpoint_label))
                     .unwrap_or_default();
                 format!(
                     "Model Name: {}{via}. Enter applies the model, effort and context together.",

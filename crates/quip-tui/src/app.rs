@@ -390,6 +390,8 @@ struct App {
     goal: Option<GoalCard>,
     agent: Option<AgentCard>,
     preview: Option<TurnPreview>,
+    /// The provider notices already shown for a run attempt (CP §3.4).
+    preview_notices: (Option<RunLease>, Vec<String>),
     rows: Vec<PickerRow>,
     selected: usize,
     screen: Screen,
@@ -465,6 +467,7 @@ impl Default for App {
             goal: None,
             agent: None,
             preview: None,
+            preview_notices: (None, Vec::new()),
             rows: Vec::new(),
             selected: 0,
             screen: Screen::Chat,
@@ -977,6 +980,19 @@ impl App {
                     run.lease() == preview.lease
                         && matches!(run.state, RunState::Running | RunState::Waiting)
                 }) {
+                    // A provider notice goes in the transcript once per run
+                    // attempt, however many previews carry it.
+                    let (lease, shown) = &mut self.preview_notices;
+                    if *lease != Some(preview.lease) {
+                        *lease = Some(preview.lease);
+                        shown.clear();
+                    }
+                    for notice in &preview.notices {
+                        if !shown.contains(notice) {
+                            shown.push(notice.clone());
+                            self.transcript.add_notice(notice.clone(), false);
+                        }
+                    }
                     self.preview = Some(preview);
                 }
             }
@@ -4618,6 +4634,31 @@ mod tests {
         redraw(&mut app, &mut terminal);
         assert!(app.scroll.following());
         assert!(app.view.jump_button.is_none());
+    }
+
+    #[test]
+    fn a_provider_notice_enters_the_transcript_once_per_run_attempt() {
+        let mut app = attached();
+        let run = running(&app);
+        app.run = Some(run.clone());
+        for revision in [1, 2] {
+            app.update(Update::Preview(TurnPreview {
+                lease: run.lease(),
+                stream_id: "stream".into(),
+                revision,
+                phase: TurnPhase::Generating,
+                text: String::new(),
+                thinking: String::new(),
+                tools: Vec::new(),
+                usage: TokenUsage::default(),
+                truncated: false,
+                notices: vec!["Quip is using your Codex login through the Codex pipe.".into()],
+            }));
+        }
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        redraw(&mut app, &mut terminal);
+        let text = screen(&terminal).join("\n");
+        assert_eq!(text.matches("Quip is using").count(), 1, "{text}");
     }
 
     #[test]

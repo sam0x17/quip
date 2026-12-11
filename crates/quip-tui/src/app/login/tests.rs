@@ -833,3 +833,109 @@ fn sentences_and_variable_names_follow_pis_rules() {
     assert!(!environment_variable("_KEY"));
     assert!(!environment_variable(""));
 }
+
+#[test]
+fn a_codex_pipe_row_names_codexs_own_login_and_its_plan_usage() {
+    let mut codex = status(
+        ExternalProviderId::Codex,
+        ProviderState::Ready,
+        "",
+        "",
+        Vec::new(),
+    );
+    codex.endpoint = "Codex pipe".into();
+    codex.transport = Some(quip_types::ProviderTransport {
+        transport: "codex-pipe".into(),
+        kind: "chatgpt".into(),
+        login: "ChatGPT login (plus)".into(),
+        plan_usage: Some(quip_types::PlanUsage {
+            primary_percent: Some(12),
+            secondary_percent: Some(40),
+        }),
+    });
+    assert_eq!(
+        status_phrase(&codex),
+        "ready: ChatGPT login (plus) via Codex pipe"
+    );
+    assert_eq!(
+        codex
+            .transport
+            .as_ref()
+            .and_then(|transport| transport.plan_usage.as_ref())
+            .and_then(quip_types::PlanUsage::label)
+            .as_deref(),
+        Some("plan 12%/40%")
+    );
+}
+
+#[test]
+fn the_footer_shows_the_plan_usage_of_a_codex_pipe_model_only() {
+    let mut app = attached();
+    let mut state = model_state(&app);
+    state.models.push(quip_types::ChatModel {
+        id: "codex/gpt-5.5".into(),
+        name: "GPT-5.5".into(),
+        provider: "Codex".into(),
+        external: Some(quip_types::ExternalModelInfo {
+            provider_id: ExternalProviderId::Codex,
+            wire_model: "gpt-5.5".into(),
+            api_window: 272_000,
+            efforts: Vec::new(),
+            default_effort: None,
+            image_tier: None,
+            billing: quip_types::Billing::Unknown,
+            endpoint_label: "Codex pipe".into(),
+            via: None,
+            untested: false,
+        }),
+        ..Default::default()
+    });
+    let mut codex = status(
+        ExternalProviderId::Codex,
+        ProviderState::Ready,
+        "",
+        "",
+        Vec::new(),
+    );
+    codex.transport = Some(quip_types::ProviderTransport {
+        transport: "codex-pipe".into(),
+        kind: "chatgpt".into(),
+        login: "ChatGPT login".into(),
+        plan_usage: Some(quip_types::PlanUsage {
+            primary_percent: Some(12),
+            secondary_percent: None,
+        }),
+    });
+    state.providers = vec![codex];
+    let footer = |app: &mut App| {
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(WIDTH, 30)).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        (buffer.area.height - 3..buffer.area.height)
+            .map(|y| {
+                (0..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    app.update(Update::ChatModels {
+        session_id: state.session_id,
+        state: Some(Box::new(state.clone())),
+        change: None,
+        error: None,
+    });
+    let shown = footer(&mut app);
+    assert!(!shown.contains("plan 12%"), "{shown}");
+    state.display.model = "codex/gpt-5.5".into();
+    app.update(Update::ChatModels {
+        session_id: state.session_id,
+        state: Some(Box::new(state)),
+        change: None,
+        error: None,
+    });
+    let shown = footer(&mut app);
+    assert!(shown.contains("plan 12%"), "{shown}");
+}
