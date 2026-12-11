@@ -509,13 +509,15 @@ it alone.
 backend's `RequestRecord`s and places each finished completion request on
 the trace clock through a `Clock`, a reading of `Instant::now` and
 `perf_trace::now_us` together. `breakdown` divides each `run` span by the
-spans directly inside it into the report's `Timing` categories, splits a
+spans directly inside it into the report's `Timing` categories, counting
+each only within the run and after the span before it, splits a
 compaction by the backend time served within it, adds up `stream_cpu`, and
 matches each `generate` span with the unused served request that arrived
 closest to its start. `results` turns the turns into the report's timings,
 `timing.residual_pct`, `timing.generate_agreement` and
 `check.trace.timing`, which counts missing span kinds (`TURN_KINDS`),
-unmatched `generate` spans and a streaming fixture without a turn.
+unmatched `generate` spans, spans that overlap the one before them or lie
+outside their run, and a streaming fixture without a turn.
 
 `tests/quip_perf.rs` runs the `__pty-exec` self-test: `stty size` reads
 `40 120`, and the child leads its own session.

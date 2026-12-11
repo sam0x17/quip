@@ -226,8 +226,9 @@ timeline:
   and whether the logo is visible), and the `attach_done` mark when an
   attach has delivered its history;
 - the daemon executor's spans (`span`: the kind's name, the run's number,
-  the span's number in its run and its parent's, the duration, whether it
-  ended before its work did, and a count and size where the kind has one).
+  the span's number in its run and its parent's, the duration, whether its
+  work did not succeed (it returned an error, was cancelled or was dropped),
+  and a count and size where the kind has one).
   Each execution is a run under a `run` span, and each branch summary or
   requested compaction one under a `branch_summary` or `compaction` span.
   Inside a run: `load_context` (projected messages), `admission` (engine
@@ -281,7 +282,9 @@ streams text and tool calls. From the traces it reports:
   `prepare_request`, `commit`, `tool_dispatch`, `tool_settle` and the rest
   of a compaction; queue is `admission`, retry `retry_wait` and tool
   `tool_execute`. `stream_cpu` lies within `generate` and is shown beside
-  the categories, not added. The residual is the wall time no span covers.
+  the categories, not added. The residual is the wall time no span covers;
+  a span that overlaps the one before it or reaches outside its run counts
+  only where it lies inside the run and after the one before.
   The daemon runs no model retries yet, so the turn has no retry time;
   `quip-agent`'s tests cover `retry_wait`;
 - `timing.residual_pct`, the largest run's residual share of its wall time
@@ -290,9 +293,11 @@ streams text and tool calls. From the traces it reports:
   (arrival to last byte), as a share of max(5 ms, 2% of the backend's time)
   (budget under 1). Both validate the breakdown, so they gate a qualified
   full run, are `info` in smoke and are never compared with a baseline;
-- `check.trace.timing`, what the turn's trace lacks: a span kind that every
-  tool round with token counting records, or a request the fake backend
-  served for a `generate` span.
+- `check.trace.timing`, what the turn's trace lacks or cannot divide: a span
+  kind that every tool round with token counting records, a request the
+  fake backend served for a `generate` span, or a span directly inside a run
+  that overlaps the one before it or lies more than 50 µs outside its run,
+  as a tool's spans do when the tool outlives a dropped run.
 
 Journal work the supervisor does while it answers a request it serves
 (`get_chat_models`, `list_extension_commands`, turn control) counts as that

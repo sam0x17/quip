@@ -24,8 +24,12 @@
 //! `timing.generate_agreement` is the largest difference as a share of that
 //! allowance and `timing.residual_pct` the largest run's residual; both
 //! are gated in full mode and reported in smoke. `check.trace.timing`
-//! counts what the turn's trace lacks: a span kind a tool round records,
-//! or a served request for a `generate` span.
+//! counts what the turn's trace lacks or cannot divide: a span kind a tool
+//! round records, a served request for a `generate` span, and a span
+//! directly inside a run that overlaps the one before it or lies outside
+//! its run, as the spans of a tool that outlived a dropped run do. Such a
+//! span counts only where it lies inside its run and after the one before
+//! it, so the residual stays the share no span covers.
 
 use crate::{
     fake_backend::{RequestRecord, Route},
@@ -47,6 +51,9 @@ pub const AGREEMENT_BUDGET: f64 = 1.0;
 /// How far a served request's arrival may lie outside its `generate` span
 /// on the shared clock.
 const MATCH_SLACK_US: u64 = 1_000;
+/// How far a span's ends may stray from their order: the daemon places each
+/// span on the trace clock with its own reading of both clocks.
+const CLOCK_SLACK_US: u64 = 50;
 
 /// The span kinds of a turn that counts tokens and calls a tool. The
 /// daemon runs no model retries, and compaction only near its ceiling.
@@ -198,23 +205,62 @@ pub fn breakdown(scenario: &str, spans: &[&Span], served: &[Served]) -> Breakdow
             .filter(|span| span.run == root.run)
             .collect();
         let mut run_covered = 0;
-        for span in run.iter().filter(|span| span.parent == Some(root.seq)) {
+        let root_end = root.t_us + root.dur_us;
+        let mut children: Vec<&Span> = run
+            .iter()
+            .copied()
+            .filter(|span| span.parent == Some(root.seq))
+            .collect();
+        children.sort_by_key(|span| (span.t_us, span.seq));
+        let mut previous: Option<&Span> = None;
+        for span in children {
             let kind = Kind::named(&span.name);
-            run_covered += span.dur_us;
             let end = span.t_us + span.dur_us;
+            let outside = root
+                .t_us
+                .saturating_sub(span.t_us)
+                .max(end.saturating_sub(root_end));
+            if outside > CLOCK_SLACK_US {
+                result.problems.push(format!(
+                    "{} span {} of run {} lies {outside} µs outside its run",
+                    span.name, span.seq, span.run
+                ));
+            }
+            let after = previous.map_or(root.t_us, |previous| previous.t_us + previous.dur_us);
+            if let Some(previous) = previous
+                && span.t_us + CLOCK_SLACK_US < after
+            {
+                result.problems.push(format!(
+                    "{} span {} of run {} overlaps {} span {} by {} µs",
+                    span.name,
+                    span.seq,
+                    span.run,
+                    previous.name,
+                    previous.seq,
+                    after.min(end) - span.t_us
+                ));
+            }
+            if previous.is_none_or(|previous| end > previous.t_us + previous.dur_us) {
+                previous = Some(span);
+            }
+            // Only the part inside the run and after the span before it.
+            let from = span.t_us.max(after).max(root.t_us);
+            let to = end.min(root_end);
+            let counted = to.saturating_sub(from);
+            run_covered += counted;
             if kind == Some(Kind::Compaction) {
-                let backend = serving(served, span.t_us, end).min(span.dur_us);
+                let backend = serving(served, from, to).min(counted);
                 *sums[Category::Backend as usize]
                     .entry(span.name.to_string())
                     .or_default() += backend;
                 *sums[Category::Harness as usize]
                     .entry(span.name.to_string())
-                    .or_default() += span.dur_us - backend;
+                    .or_default() += counted - backend;
                 continue;
             }
             *sums[category(kind) as usize]
                 .entry(span.name.to_string())
-                .or_default() += span.dur_us;
+                .or_default() += counted;
         }
         for span in &run {
             seen.push(span.name.as_ref());
@@ -494,6 +540,44 @@ mod tests {
         assert!(timings.is_empty());
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].max, Some(1.0));
+    }
+
+    #[test]
+    fn spans_outside_their_run_or_over_another_count_once_and_are_reported() {
+        // A run dropped during its tool: the worker records the tool's
+        // spans after the run's end.
+        let spans = [
+            span("run", 1, None, 1_000_000, 100_000),
+            span("load_context", 2, Some(1), 1_000_000, 10_000),
+            span("tool_dispatch", 3, Some(1), 1_010_000, 10_000),
+            span("commit", 4, Some(1), 1_015_000, 10_000),
+            span("tool_execute", 5, Some(1), 1_030_000, 110_000),
+            span("tool_settle", 6, Some(1), 1_140_000, 5_000),
+            // Within the clocks' slack of its neighbour and its run.
+            span("commit", 7, Some(1), 1_000_000 - CLOCK_SLACK_US, 0),
+        ];
+        let spans: Vec<&Span> = spans.iter().collect();
+        let breakdown = breakdown("turn.tail", &spans, &[]);
+        let placed: Vec<&str> = breakdown
+            .problems
+            .iter()
+            .map(String::as_str)
+            .filter(|problem| !problem.starts_with("the turn recorded no"))
+            .collect();
+        assert_eq!(
+            placed,
+            [
+                "commit span 4 of run 1 overlaps tool_dispatch span 3 by 5000 µs",
+                "tool_execute span 5 of run 1 lies 40000 µs outside its run",
+                "tool_settle span 6 of run 1 lies 45000 µs outside its run",
+            ]
+        );
+        // 10 + 10 + 5 + 70 of the run's 100 ms are covered.
+        assert_eq!(breakdown.residual_pct, [5.0]);
+        let timing = &breakdown.timing;
+        assert_eq!(timing.harness_ms.get("commit"), Some(&Some(5.0)));
+        assert_eq!(timing.harness_ms.get("tool_settle"), Some(&Some(0.0)));
+        assert_eq!(timing.tool_ms.get("tool_execute"), Some(&Some(70.0)));
     }
 
     #[test]
