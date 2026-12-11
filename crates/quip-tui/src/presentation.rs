@@ -1,7 +1,13 @@
 //! The client's presentation files, loaded before the first frame: the keybinding file with its
-//! diagnostics. Reads are blocking and bounded by each file's cap.
+//! diagnostics, and the theme files with Pi's. Reads are blocking and bounded by each file's
+//! cap.
 
-use crate::keymap::{Keymap, Platform, conflicts, file};
+use crate::{
+    Presentation,
+    keymap::{Keymap, Platform, conflicts, file},
+    settings::{Snapshot, Source},
+    theme::registry::{self, Registry, Sources},
+};
 use quip_runtime::RuntimePaths;
 use std::{
     env,
@@ -12,6 +18,10 @@ use std::{
 /// Everything [`load`] read.
 pub(crate) struct Loaded {
     pub keybindings: Keybindings,
+    /// The saved settings, when the host has them and they can be read.
+    pub snapshot: Option<Snapshot>,
+    /// The theme files of the saved `theme_paths`, the theme directories and `--theme`.
+    pub themes: Registry,
 }
 
 /// The keybinding file in use, what it sets, and what is wrong with it. Messages leave out the
@@ -27,12 +37,55 @@ pub(crate) struct Keybindings {
     pub issues: Vec<String>,
 }
 
-/// Read the presentation files for `paths`, finding Pi's agent directory from this process's
-/// environment.
-pub(crate) fn load(paths: &RuntimePaths, platform: Platform) -> Loaded {
-    let pi = pi_agent_dir(|name| env::var_os(name));
+/// Read the presentation files for `paths`, finding Pi's agent directory and the home directory
+/// from this process's environment. Without settings, or with settings that cannot be read,
+/// themes still load from the theme directories and `--theme`.
+pub(crate) fn load(
+    paths: &RuntimePaths,
+    source: Option<&dyn Source>,
+    options: &Presentation,
+    platform: Platform,
+) -> Loaded {
+    let cwd = env::current_dir().unwrap_or_default();
+    load_in(
+        paths,
+        source,
+        options,
+        platform,
+        |name| env::var_os(name),
+        &cwd,
+    )
+}
+
+/// [`load`] with the environment and working directory given.
+fn load_in(
+    paths: &RuntimePaths,
+    source: Option<&dyn Source>,
+    options: &Presentation,
+    platform: Platform,
+    var: impl Fn(&str) -> Option<OsString>,
+    cwd: &Path,
+) -> Loaded {
+    let pi = pi_agent_dir(&var);
+    let home = var("HOME")
+        .filter(|home| !home.is_empty())
+        .map(PathBuf::from);
+    let snapshot = source.and_then(|source| source.open(paths).ok());
+    let themes = registry::build(&Sources {
+        config: &paths.config,
+        pi_agent_dir: pi.as_deref(),
+        home: home.as_deref(),
+        cwd,
+        settings: snapshot
+            .as_ref()
+            .map_or(&[], |snapshot| snapshot.theme_paths.as_slice()),
+        cli: &options.theme_paths,
+        no_themes: options.no_themes,
+    });
     Loaded {
         keybindings: keybindings(&paths.config, pi.as_deref(), platform),
+        snapshot,
+        themes,
     }
 }
 
@@ -129,6 +182,113 @@ mod tests {
             Some(PathBuf::from("/srv/pi"))
         );
         assert_eq!(pi_agent_dir(env(&[])), None);
+    }
+
+    /// A settings host whose saved theme is `setting` and whose `theme_paths` are `paths`.
+    struct Saved {
+        setting: Option<&'static str>,
+        paths: Vec<PathBuf>,
+    }
+
+    struct Unsaved;
+
+    impl crate::settings::Session for Unsaved {
+        fn validate(&self, _draft: &crate::settings::Draft) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn save(
+            self: std::sync::Arc<Self>,
+            _draft: Option<crate::settings::Draft>,
+        ) -> crate::settings::SaveFuture {
+            Box::pin(async { Err("unused".into()) })
+        }
+    }
+
+    impl Source for Saved {
+        fn open(&self, _paths: &RuntimePaths) -> Result<Snapshot, String> {
+            let mut draft = crate::settings::Draft::default();
+            draft.appearance.theme = self.setting.map(str::to_owned);
+            Ok(Snapshot {
+                draft,
+                models: Vec::new(),
+                max_instances: None,
+                session: std::sync::Arc::new(Unsaved),
+                theme_paths: self.paths.clone(),
+            })
+        }
+    }
+
+    #[test]
+    fn themes_load_from_saved_paths_both_theme_directories_and_flags() {
+        let root = tempfile::tempdir().unwrap();
+        let theme = |name: &str| {
+            let mut document: serde_json::Value =
+                serde_json::from_str(crate::theme::BUILTINS[0].1).unwrap();
+            document["name"] = name.into();
+            document.to_string()
+        };
+        for (path, name) in [
+            ("config/saved/a.json", "saved"),
+            ("config/themes/a.json", "configured"),
+            ("pi/themes/a.json", "from-pi"),
+            ("home/flag.json", "flag"),
+        ] {
+            let path = root.path().join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, theme(name)).unwrap();
+        }
+        let paths =
+            RuntimePaths::new(root.path().join("state"), root.path().join("config")).unwrap();
+        let home = root.path().join("home");
+        let pi = root.path().join("pi");
+        let var = |name: &str| match name {
+            "HOME" => Some(home.clone().into_os_string()),
+            "PI_CODING_AGENT_DIR" => Some(pi.clone().into_os_string()),
+            _ => None,
+        };
+        let options = Presentation {
+            theme_paths: vec!["~/flag.json".into()],
+            ..Presentation::default()
+        };
+        let source = Saved {
+            setting: Some("saved"),
+            paths: vec!["saved".into()],
+        };
+        let names = |loaded: &Loaded| -> Vec<String> {
+            loaded
+                .themes
+                .themes()
+                .iter()
+                .map(|entry| entry.name.clone())
+                .collect()
+        };
+        let loaded = load_in(
+            &paths,
+            Some(&source),
+            &options,
+            Platform::default(),
+            var,
+            root.path(),
+        );
+        assert_eq!(names(&loaded), ["saved", "configured", "from-pi", "flag"]);
+        let snapshot = loaded.snapshot.unwrap();
+        assert_eq!(snapshot.draft.appearance.theme.as_deref(), Some("saved"));
+        // Without a settings host, everything else still loads.
+        let loaded = load_in(
+            &paths,
+            None,
+            &options,
+            Platform::default(),
+            var,
+            root.path(),
+        );
+        assert_eq!(names(&loaded), ["configured", "from-pi", "flag"]);
+        assert!(loaded.snapshot.is_none());
+        assert_eq!(
+            loaded.keybindings.keymap.unwrap().keys(Action::AppExit)[0].raw(),
+            "ctrl+d"
+        );
     }
 
     #[test]

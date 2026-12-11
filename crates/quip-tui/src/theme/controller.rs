@@ -57,12 +57,14 @@ impl ThemeController {
     }
 
     /// The theme installed for the setting, without a preview.
+    // The Theme submenu highlights it.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn active(&self) -> &str {
         &self.active
     }
 
     /// The terminal's color reports so far, from which a re-query starts.
+    // `/reload` re-queries the terminal from these.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn reports(&self) -> &Reports {
         &self.reports

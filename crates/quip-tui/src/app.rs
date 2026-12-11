@@ -25,9 +25,10 @@ use crate::{
     external_editor, goal,
     keymap::{Keymap, Platform},
     network::{self, Action, PickerRow, Update},
-    palette::{self, Probe},
+    palette::Probe,
     presentation,
     terminal::TerminalGuard,
+    theme::{controller::ThemeController, registry::Registry},
     transcript::{Transcript, TranscriptTheme, safe_text},
 };
 use crossterm::event::{Event, EventStream, KeyCode, KeyEventKind, KeyModifiers, MouseEventKind};
@@ -55,6 +56,7 @@ pub(crate) async fn run(
     launch: Launch,
     terminal_mode: TerminalMode,
     settings_source: Option<Arc<dyn crate::settings::Source>>,
+    presentation: crate::Presentation,
 ) -> Result<(), TuiError> {
     let mut client = tokio::time::timeout(
         Duration::from_secs(2),
@@ -130,20 +132,39 @@ pub(crate) async fn run(
         ..App::default()
     };
     app.fullscreen = layout == TerminalMode::Fullscreen;
-    // Key bindings and display preferences apply before the first frame, including on resume.
+    // Key bindings, display preferences and the theme apply before the first frame, including
+    // on resume. A file theme shows at once; the system theme is solved when the terminal
+    // reports its colors.
     let platform = Platform::detect();
     app.keymap = Keymap::defaults(platform);
-    if let Some(paths) = &app.paths {
-        app.apply_keybindings(presentation::load(paths, platform).keybindings);
+    let loaded = app.paths.as_ref().map(|paths| {
+        presentation::load(
+            paths,
+            app.settings_source.as_deref(),
+            &presentation,
+            platform,
+        )
+    });
+    let mut registry = Registry::default();
+    let mut setting = None;
+    if let Some(loaded) = loaded {
+        app.apply_keybindings(loaded.keybindings);
+        if let Some(snapshot) = loaded.snapshot {
+            setting = snapshot.draft.appearance.theme.clone();
+            app.apply_appearance(snapshot.draft.appearance);
+        }
+        registry = loaded.themes;
     }
-    if let (Some(source), Some(paths)) = (&app.settings_source, &app.paths)
-        && let Ok(snapshot) = source.open(paths)
-    {
-        app.apply_appearance(snapshot.draft.appearance);
-    }
+    app.theme = ThemeController::new(
+        registry,
+        setting,
+        presentation.use_theme,
+        std::env::var("COLORFGBG").ok(),
+    );
     let mut probe = Probe::query();
     app.truecolor = probe.truecolor();
-    app.apply_palette();
+    app.theme.set_truecolor(app.truecolor);
+    app.apply_theme();
     let mut events = EventStream::new();
     let mut draw = tokio::time::interval(Duration::from_millis(33));
     draw.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -479,8 +500,9 @@ struct App {
     /// The pending copy of the last reply came from Ctrl+X in fullscreen,
     /// which Pi confirms with a flash.
     copy_flash: bool,
-    /// The colors the terminal reported, which the system theme is solved from.
-    reports: palette::Reports,
+    /// The theme setting, the loaded themes and the terminal's color reports, which together
+    /// decide the styles drawn.
+    theme: ThemeController,
     /// Whether the terminal renders 24-bit color.
     truecolor: bool,
     /// Pi's keybinding actions and their keys. Key handling and the header's
@@ -567,7 +589,7 @@ impl Default for App {
             selection: selection::Selection::default(),
             flashes: Vec::new(),
             copy_flash: false,
-            reports: palette::Reports::default(),
+            theme: ThemeController::default(),
             truecolor: false,
             // `run` replaces this with the detected platform's keymap before the first frame.
             keymap: Keymap::defaults(Platform::default()),
@@ -595,14 +617,17 @@ impl App {
         let Some(reports) = probe.take_changed() else {
             return false;
         };
-        self.reports = reports;
-        self.apply_palette();
+        self.theme.on_reports(reports);
+        self.update_theme();
         true
     }
 
-    /// Install Pi's system theme for the terminal's reports, and redraw the transcript with it.
-    fn apply_palette(&mut self) {
-        palette::install(palette::ActiveStyles::system(&self.reports, self.truecolor));
+    /// Install the theme the setting names, or the system theme with Pi's notice when it cannot
+    /// load, and redraw the transcript with it.
+    fn apply_theme(&mut self) {
+        if let Some(notice) = self.theme.apply() {
+            self.transcript.add_error(format!("Error: {notice}"));
+        }
         self.update_theme();
     }
 
@@ -3685,9 +3710,10 @@ mod tests {
             nodes,
             older: false,
         });
-        let mut probe = fixtures::probe(app.reports.clone());
+        let mut probe = fixtures::probe(app.theme.reports().clone());
         app.truecolor = probe.truecolor();
-        app.apply_palette();
+        app.theme.set_truecolor(app.truecolor);
+        app.apply_theme();
         let fallback = cell_style(&mut app, 60, 20, "Prompt about opal");
         assert_eq!(fallback.bg, Some(ratatui::style::Color::Reset));
 
@@ -3700,13 +3726,153 @@ mod tests {
             probe.filter(event, |event| panic!("a color reply leaked as {event:?}"));
         }
         assert!(app.take_palette(&mut probe));
-        assert_eq!(app.reports, fixtures::dark());
+        assert_eq!(app.theme.reports(), &fixtures::dark());
         let solved = role("userMessageBg").bg.unwrap();
         assert!(matches!(solved, ratatui::style::Color::Rgb(..)));
         assert_eq!(
             cell_style(&mut app, 60, 20, "Prompt about opal").bg,
             Some(solved)
         );
+    }
+
+    /// A registry whose config theme directory holds `fixture`, Pi's light theme with its own
+    /// user message background, dim text and editor border.
+    fn fixture_themes() -> (tempfile::TempDir, crate::theme::ResolvedTheme) {
+        let root = tempfile::tempdir().unwrap();
+        let mut document: serde_json::Value =
+            serde_json::from_str(crate::theme::BUILTINS[1].1).unwrap();
+        document["name"] = "fixture".into();
+        document["colors"]["userMessageBg"] = "#102030".into();
+        document["colors"]["dim"] = "#405060".into();
+        document["colors"]["thinkingOff"] = "#708090".into();
+        let text = document.to_string();
+        std::fs::create_dir_all(root.path().join("themes")).unwrap();
+        std::fs::write(root.path().join("themes/fixture.json"), &text).unwrap();
+        let theme = crate::theme::file::parse("fixture", text.as_bytes()).unwrap();
+        (root, theme)
+    }
+
+    fn themed_chat(config: &Path, setting: Option<&str>) -> (App, Terminal<TestBackend>) {
+        use crate::theme::registry::{self, Sources};
+        let mut app = attached();
+        app.fullscreen = true;
+        let nodes = vec![message(&app, Role::User, "Prompt about opal")];
+        let branch = app.branch.clone().unwrap();
+        app.update(Update::History {
+            branch,
+            nodes,
+            older: false,
+        });
+        let themes = registry::build(&Sources {
+            config,
+            pi_agent_dir: None,
+            home: None,
+            cwd: config,
+            settings: &[],
+            cli: &[],
+            no_themes: false,
+        });
+        app.theme = ThemeController::new(themes, setting.map(str::to_owned), None, None);
+        app.truecolor = true;
+        app.theme.set_truecolor(true);
+        app.apply_theme();
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        (app, terminal)
+    }
+
+    #[test]
+    fn a_saved_theme_colors_the_first_frame_and_leaves_the_logo_alone() {
+        use crate::theme::tokens;
+        use ratatui::style::Color;
+        let (root, fixture) = fixture_themes();
+        let cells = |terminal: &Terminal<TestBackend>| -> Vec<(String, Option<Color>)> {
+            terminal
+                .backend()
+                .buffer()
+                .content
+                .iter()
+                .map(|cell| (cell.symbol().to_owned(), cell.style().fg))
+                .collect()
+        };
+        // The logo's cells under the system theme, before any terminal reply.
+        let (_, terminal) = themed_chat(root.path(), None);
+        let logo_colors = crate::palette::logo().map(|style| style.fg);
+        let system = cells(&terminal);
+        let logo: Vec<usize> = (0..system.len())
+            .filter(|&index| logo_colors.contains(&system[index].1) && system[index].0 != " ")
+            .collect();
+        assert!(logo.len() > 10, "{logo:?}");
+        for (setting, theme) in [
+            ("dark", crate::theme::builtin("dark").unwrap()),
+            ("light", crate::theme::builtin("light").unwrap()),
+            ("fixture", fixture),
+        ] {
+            let (mut app, terminal) = themed_chat(root.path(), Some(setting));
+            assert_eq!(app.theme.active(), setting);
+            let color = |token| theme.color(tokens::find(token).unwrap()).terminal(true);
+            let rows = screen(&terminal);
+            let at = |text: &str| {
+                let (y, row) = rows
+                    .iter()
+                    .enumerate()
+                    .find(|(_, row)| row.contains(text))
+                    .unwrap_or_else(|| panic!("{text:?} is not on screen:\n{}", rows.join("\n")));
+                let x = row[..row.find(text).unwrap()].chars().count();
+                terminal.backend().buffer()[(x as u16, y as u16)].style()
+            };
+            assert_eq!(
+                at("Prompt about opal").bg,
+                Some(color("userMessageBg")),
+                "{setting}"
+            );
+            let version = format!("v{}", env!("CARGO_PKG_VERSION"));
+            assert_eq!(at(&version).fg, Some(color("dim")), "{setting}");
+            let border = rows
+                .iter()
+                .rposition(|row| row.chars().all(|ch| ch == '─'))
+                .unwrap();
+            assert_eq!(
+                terminal.backend().buffer()[(0, border as u16)].style().fg,
+                Some(color("thinkingOff")),
+                "{setting}"
+            );
+            let themed = cells(&terminal);
+            for &index in &logo {
+                assert_eq!(themed[index], system[index], "{setting}: logo cell {index}");
+            }
+            // The cached transcript rows follow a later theme change too.
+            app.theme = ThemeController::new(Registry::default(), None, None, None);
+            app.apply_theme();
+            assert_eq!(
+                cell_style(&mut app, 100, 30, "Prompt about opal").bg,
+                Some(Color::Reset)
+            );
+        }
+    }
+
+    #[test]
+    fn a_saved_theme_that_cannot_load_falls_back_with_pi_s_error() {
+        let mut app = attached();
+        app.theme = ThemeController::new(
+            Registry::default(),
+            Some("absent\u{1b}]0;title\u{7}".into()),
+            None,
+            None,
+        );
+        app.apply_theme();
+        assert_eq!(app.theme.active(), "system");
+        let shown = drawn_screen(&mut app, 100, 20);
+        assert!(!shown.contains('\u{1b}'));
+        assert!(
+            shown.contains(" Error: Failed to load theme \"absent\": Theme not found: absent"),
+            "{shown}"
+        );
+        assert!(shown.contains(" Fell back to the system theme."), "{shown}");
+        // Without a saved theme there is nothing to report.
+        let mut app = attached();
+        app.apply_theme();
+        assert!(!drawn_screen(&mut app, 100, 20).contains("Error:"));
     }
 
     #[test]

@@ -51,6 +51,8 @@ pub(crate) fn resolve(setting: &str, terminal: Appearance) -> Option<&str> {
 }
 
 /// The value of `--use-theme`. Pi refuses the flag without a theme name.
+// The `--use-theme` flag parses its value with it.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn parse_use_theme(text: &str) -> Result<String, String> {
     if text.is_empty() {
         Err("--use-theme requires a theme name".into())

@@ -50,8 +50,6 @@ impl ActiveStyles {
 
     /// A theme file's styles. It needs no terminal reply; the logo still follows the reported
     /// background.
-    // The theme controller installs file themes once a theme can be selected.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn theme(table: StyleTable, reports: &Reports, truecolor: bool) -> Self {
         Self {
             table: Some(Arc::new(table)),
@@ -215,8 +213,6 @@ pub(crate) fn editor_border(thinking: &str) -> Style {
 /// Pi's `detectTerminalTheme`: the reported background decides, classified as the system theme
 /// classifies it. Without one, `COLORFGBG` decides, then dark. Quip never asks for the
 /// terminal's own light or dark report (DEC mode 2031), so that step of Pi's never applies.
-// The theme controller resolves `light/dark` settings with it once a theme can be selected.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn detect_appearance(reports: &Reports, colorfgbg: Option<&str>) -> Appearance {
     system::terminal_appearance(reports)
         .or_else(|| setting::colorfgbg(colorfgbg))

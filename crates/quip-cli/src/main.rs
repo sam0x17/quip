@@ -847,6 +847,7 @@ async fn run_chat(
         },
         terminal_mode,
         Arc::new(settings_tui::SettingsSource),
+        quip_tui::Presentation::default(),
     )
     .await?;
     Ok(())

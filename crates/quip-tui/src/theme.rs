@@ -3,9 +3,6 @@
 //!
 //! Themes belong to the client. Nothing here crosses IPC or reaches the daemon.
 
-// The theme controller wires these readers into the running client.
-#![allow(dead_code)]
-
 pub(crate) mod color;
 pub(crate) mod controller;
 pub(crate) mod file;

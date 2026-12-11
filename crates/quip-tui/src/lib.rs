@@ -61,6 +61,20 @@ impl From<LaunchMode> for Launch {
     }
 }
 
+/// Theme options for one run of the terminal client, as Pi's `--theme`, `--use-theme` and
+/// `--no-themes` set them. None of them is saved.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Presentation {
+    /// Theme files or directories to load after every other theme source, in order. A name
+    /// another source already defined keeps that source's theme.
+    pub theme_paths: Vec<PathBuf>,
+    /// The theme setting for this run, a name or `light/dark`, in place of the saved one.
+    pub use_theme: Option<String>,
+    /// Load no themes from `theme_paths` or the theme directories. `theme_paths` above still
+    /// load.
+    pub no_themes: bool,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TerminalMode {
     #[default]
@@ -90,17 +104,26 @@ impl From<quip_types::ProtocolError> for TuiError {
 /// Attach a terminal without moving model/tool ownership into the client.
 /// Returning or dropping this future detaches; an explicit pause is separate.
 pub async fn run(paths: RuntimePaths, mode: LaunchMode) -> Result<(), TuiError> {
-    app::run(paths, mode.into(), TerminalMode::Fullscreen, None).await
+    app::run(
+        paths,
+        mode.into(),
+        TerminalMode::Fullscreen,
+        None,
+        Presentation::default(),
+    )
+    .await
 }
 
-/// Run chat with the selected terminal layout and a provider for global settings.
+/// Run chat with the selected terminal layout, a provider for global settings and this run's
+/// theme options.
 pub async fn run_with_settings(
     paths: RuntimePaths,
     launch: Launch,
     terminal: TerminalMode,
     source: Arc<dyn settings::Source>,
+    presentation: Presentation,
 ) -> Result<(), TuiError> {
-    app::run(paths, launch, terminal, Some(source)).await
+    app::run(paths, launch, terminal, Some(source), presentation).await
 }
 
 /// Identify a slash command that a prompt template can provide: a

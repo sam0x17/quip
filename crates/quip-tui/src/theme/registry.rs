@@ -169,6 +169,7 @@ impl Registry {
     }
 
     /// The loaded theme files, in precedence order.
+    // `quip doctor`'s presentation check counts these.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn themes(&self) -> &[Registered] {
         &self.themes
