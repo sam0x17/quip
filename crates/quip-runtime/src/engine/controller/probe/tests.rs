@@ -1858,26 +1858,30 @@ async fn two_guard_refusals_below_the_ceiling_cap_it_until_a_new_receipt() {
     assert_eq!(status.auto_probe, AutoProbe::Prompt);
 
     let (chats, server) = refuse_as_the_guard(upstream, 300_000);
-    let mut turn = async || {
-        let session = harness.session(&mut client).await;
+    let turn = async |client: &mut Client| {
+        let session = harness.session(client).await;
         let run = turn_run(
             ask(
-                &mut client,
+                client,
                 ClientAction::StartTurn(Box::new(begin_turn(&session))),
             )
             .await,
         );
-        settled(&mut client, run.id).await
+        settled(client, run.id).await
     };
-    for _ in 0..2 {
-        let run = turn().await;
-        assert_eq!(run.state, RunState::Blocked, "{run:?}");
-    }
+    // One refused turn is one error, which sets no cap.
+    let run = turn(&mut client).await;
+    assert_eq!(run.state, RunState::Blocked, "{run:?}");
+    assert_eq!(chats.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let status = capacity(&mut client, CapacityCommand::Status).await;
+    assert_eq!(status.health, None, "{status:?}");
+    let run = turn(&mut client).await;
+    assert_eq!(run.state, RunState::Blocked, "{run:?}");
     let refused = chats.load(std::sync::atomic::Ordering::SeqCst);
-    assert!(refused >= 2, "{refused}");
+    assert_eq!(refused, 2);
     // The next turn is held to 270,000 tokens, which its 300,000-token
     // prompt exceeds, so its request never reaches the model.
-    let held = turn().await;
+    let held = turn(&mut client).await;
     assert_eq!(held.state, RunState::Blocked);
     assert_eq!(chats.load(std::sync::atomic::Ordering::SeqCst), refused);
     server.abort();
@@ -1887,18 +1891,16 @@ async fn two_guard_refusals_below_the_ceiling_cap_it_until_a_new_receipt() {
     assert_eq!(health.cap_tokens, Some(270_000));
     let notice = health.cap_notice.unwrap();
     assert!(
-        notice.starts_with("Capacity errors at 300,000 tokens (")
-            && notice.ends_with(
-                " in 24 h); the measured ceiling may be too high for current memory use. Run \
-                 /probe or choose a lower ceiling in /model."
-            ),
+        notice
+            == "Capacity errors at 300,000 tokens (2 in 24 h); the measured ceiling may be too \
+                high for current memory use. Run /probe or choose a lower ceiling in /model.",
         "{notice}"
     );
     let record = read_health(&harness.paths.state, "omlx", &harness.profile.model)
         .unwrap()
         .unwrap();
     assert_eq!(record.receipt_digest, Some(measured.digest()));
-    assert!(record.errors.len() >= 2, "{record:?}");
+    assert_eq!(record.errors.len(), 2, "{record:?}");
     assert!(
         record
             .errors

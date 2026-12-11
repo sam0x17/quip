@@ -7,7 +7,10 @@
 //!
 //! - Two capacity errors within 24 hours at prompt sizes at or below 90% of
 //!   the generation's ceiling set a temporary cap at 90% of the smallest
-//!   failing prompt, with a notice. The cap lives in memory only: the next
+//!   failing prompt, never below the 32,768-token minimum supported
+//!   ceiling, with a notice. A run counts once: the executor reports each
+//!   model turn's first error, and a later error of a run that already
+//!   reported one is not recorded. The cap lives in memory only: the next
 //!   engine launch, a daemon restart or a new receipt clears it, because a
 //!   Mac's guard depends on what else runs at the time.
 //! - Three loads within 24 hours that were Spilled or Unknown with no
@@ -21,15 +24,18 @@
 //! bounded and rejects unknown fields; older builds ignore the file.
 
 use super::{
-    MINIMUM_RECEIPT_TOKENS, RECEIPT_DIRECTORY, grouped, profile_file_stem,
+    RECEIPT_DIRECTORY, grouped,
+    plan::MINIMUM_CONTEXT,
+    profile_file_stem,
     records::{
         AppliedCapacity, CAPACITY_RECORD_SCHEMA_VERSION, PlacementVerdict, read_record,
         write_record,
     },
 };
-use quip_types::TimestampMs;
+use quip_types::{RunId, TimestampMs};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::VecDeque,
     io,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -47,6 +53,8 @@ pub const CAP_ERRORS: usize = 2;
 pub const SUSPECT_LOADS: usize = 3;
 /// Entries each list keeps; older ones are dropped first.
 pub const MAX_HEALTH_ENTRIES: usize = 16;
+/// Runs the monitor remembers as having reported a capacity error.
+const REMEMBERED_RUNS: usize = 64;
 pub const MAX_HEALTH_BYTES: usize = 16 * 1024;
 
 /// What kind of capacity error a request met.
@@ -180,7 +188,7 @@ impl HealthRecord {
 
     /// The cap the errors of the last 24 hours call for, if two or more
     /// were at or below 90% of their ceiling. It never goes below the
-    /// smallest ceiling a receipt may set.
+    /// backend's minimum supported ceiling.
     pub fn cap(&self, now: TimestampMs) -> Option<HealthCap> {
         let counted: Vec<&CapacityError> = self
             .errors
@@ -192,7 +200,7 @@ impl HealthRecord {
         }
         let smallest_prompt = counted.iter().map(|error| error.prompt_tokens).min()?;
         Some(HealthCap {
-            tokens: (smallest_prompt * CAP_PERCENT / 100).max(MINIMUM_RECEIPT_TOKENS),
+            tokens: (smallest_prompt * CAP_PERCENT / 100).max(MINIMUM_CONTEXT),
             errors: counted.len(),
             smallest_prompt,
         })
@@ -316,6 +324,9 @@ struct MonitorState {
     cap: Option<HealthCap>,
     /// The notice of a degraded load `allow_partial_offload` kept.
     degraded: Option<String>,
+    /// Runs that reported a capacity error, newest last, so a run counts
+    /// once however many of its turns fail.
+    runs: VecDeque<RunId>,
     write_failed: bool,
 }
 
@@ -392,10 +403,20 @@ impl HealthMonitor {
         }
     }
 
-    /// A request of `prompt_tokens` met a capacity error.
-    pub fn capacity_error(&self, prompt_tokens: u64, kind: CapacityErrorKind) {
+    /// A request of `prompt_tokens` for `run` met a capacity error. A run
+    /// that already reported one in this daemon is not recorded again.
+    pub fn capacity_error(&self, prompt_tokens: u64, kind: CapacityErrorKind, run: Option<RunId>) {
         let now = (self.clock)();
         let mut state = self.lock();
+        if let Some(run) = run {
+            if state.runs.contains(&run) {
+                return;
+            }
+            if state.runs.len() == REMEMBERED_RUNS {
+                state.runs.pop_front();
+            }
+            state.runs.push_back(run);
+        }
         let ceiling_tokens = state.ceiling;
         let Some(record) = &mut state.record else {
             return;

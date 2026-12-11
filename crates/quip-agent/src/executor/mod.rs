@@ -106,7 +106,9 @@ pub trait InferenceGate: Send + Sync {
     /// A request of `prompt_tokens`, counted or estimated, met a capacity
     /// error: the backend's memory guard refused it or it overflowed the
     /// context. The engine keeps count so a ceiling too high for current
-    /// memory use can be lowered. It must not block.
+    /// memory use can be lowered. Each model turn reports its first error
+    /// only, so the smaller retry after a capacity compaction never counts
+    /// as a second error. It must not block.
     fn capacity_error(&self, _prompt_tokens: u64, _error: &ModelError) {}
 }
 
@@ -475,6 +477,8 @@ impl Executor {
                 }
             }
             let mut recovered_capacity = false;
+            // The gate hears of the turn's first capacity error only.
+            let mut reported_capacity = false;
             let generation = loop {
                 if revoked.is_some_and(Cancellation::is_cancelled) {
                     return self.block(lease, ENGINE_DISABLED_RUN_REASON).await;
@@ -562,6 +566,7 @@ impl Executor {
                     };
                     if let (Err(error), Some(gate)) = (&count, gate)
                         && is_capacity(error)
+                        && !std::mem::replace(&mut reported_capacity, true)
                     {
                         gate.capacity_error(fallback, error);
                     }
@@ -661,6 +666,7 @@ impl Executor {
                     .await;
                 if let (Generation::Interrupted { error, .. }, Some(gate)) = (&attempt, gate)
                     && is_capacity(error)
+                    && !std::mem::replace(&mut reported_capacity, true)
                 {
                     gate.capacity_error(input_tokens, error);
                 }

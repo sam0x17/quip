@@ -59,14 +59,14 @@ fn two_errors_below_the_ceiling_cap_it_until_the_next_launch() {
     assert_eq!(monitor.status(), None);
 
     // At 95% of the ceiling the prompt, not the ceiling, is too large.
-    monitor.capacity_error(560_000, CapacityErrorKind::MemoryAdmission);
-    monitor.capacity_error(412_000, CapacityErrorKind::MemoryAdmission);
+    monitor.capacity_error(560_000, CapacityErrorKind::MemoryAdmission, None);
+    monitor.capacity_error(412_000, CapacityErrorKind::MemoryAdmission, None);
     assert_eq!(monitor.cap(), None, "one error below the ceiling");
     clock.advance(25 * HOUR);
-    monitor.capacity_error(450_000, CapacityErrorKind::ContextOverflow);
+    monitor.capacity_error(450_000, CapacityErrorKind::ContextOverflow, None);
     assert_eq!(monitor.cap(), None, "the first is more than 24 h old");
     clock.advance(HOUR);
-    monitor.capacity_error(430_000, CapacityErrorKind::MemoryAdmission);
+    monitor.capacity_error(430_000, CapacityErrorKind::MemoryAdmission, None);
     assert_eq!(monitor.cap(), Some(387_000));
     let health = monitor.status().unwrap();
     assert_eq!(health.cap_tokens, Some(387_000));
@@ -78,7 +78,7 @@ fn two_errors_below_the_ceiling_cap_it_until_the_next_launch() {
         )
     );
     // A larger failing prompt never raises the cap.
-    monitor.capacity_error(500_000, CapacityErrorKind::MemoryAdmission);
+    monitor.capacity_error(500_000, CapacityErrorKind::MemoryAdmission, None);
     assert_eq!(monitor.cap(), Some(387_000));
     assert_eq!(
         monitor.status().unwrap().cap_notice.unwrap(),
@@ -105,7 +105,7 @@ fn two_errors_below_the_ceiling_cap_it_until_the_next_launch() {
     restarted.launched(&applied(Some(digest('a')), 589_824), Some(589_824));
     assert_eq!(restarted.cap(), None);
     // Within the window, one more error sets it again from the record.
-    restarted.capacity_error(440_000, CapacityErrorKind::MemoryAdmission);
+    restarted.capacity_error(440_000, CapacityErrorKind::MemoryAdmission, None);
     assert_eq!(restarted.cap(), Some(387_000));
 
     // A new receipt starts the record again.
@@ -116,7 +116,7 @@ fn two_errors_below_the_ceiling_cap_it_until_the_next_launch() {
         .unwrap();
     assert_eq!(record.receipt_digest, Some(digest('b')));
     assert!(record.errors.is_empty());
-    restarted.capacity_error(440_000, CapacityErrorKind::MemoryAdmission);
+    restarted.capacity_error(440_000, CapacityErrorKind::MemoryAdmission, None);
     assert_eq!(restarted.cap(), None);
 }
 
@@ -246,7 +246,7 @@ fn health_records_are_bounded_and_replace_what_they_cannot_read() {
     let (_root, state) = state_dir();
     let (_clock, read) = Clock::new();
     let monitor = HealthMonitor::with_clock(Some(&state), read);
-    monitor.capacity_error(1_000, CapacityErrorKind::MemoryAdmission);
+    monitor.capacity_error(1_000, CapacityErrorKind::MemoryAdmission, None);
     assert!(
         read_health(&state, "llama.cpp", "qwen4-abliterated")
             .unwrap()
@@ -265,7 +265,7 @@ fn health_records_are_bounded_and_replace_what_they_cannot_read() {
     assert!(read_health(&state, "llama.cpp", "qwen4-abliterated").is_err());
     monitor.launched(&applied(None, 184_320), None);
     for _ in 0..40 {
-        monitor.capacity_error(200_000, CapacityErrorKind::MemoryAdmission);
+        monitor.capacity_error(200_000, CapacityErrorKind::MemoryAdmission, None);
         monitor.degraded_load(PlacementVerdict::Spilled, 184_320, true, None);
     }
     let record = read_health(&state, "llama.cpp", "qwen4-abliterated")
@@ -273,15 +273,32 @@ fn health_records_are_bounded_and_replace_what_they_cannot_read() {
         .unwrap();
     assert_eq!(record.errors.len(), MAX_HEALTH_ENTRIES);
     assert_eq!(record.loads.len(), MAX_HEALTH_ENTRIES);
-    // The cap never goes below the smallest ceiling a receipt may set.
+    // The cap never goes below the minimum supported ceiling.
     let mut small = HealthRecord::new("llama.cpp", "qwen4-abliterated", None);
     for at_ms in [START, START + 1] {
         small.push_error(CapacityError {
             at_ms,
             kind: CapacityErrorKind::MemoryAdmission,
-            prompt_tokens: 1_000,
+            prompt_tokens: 20_000,
             ceiling_tokens: 184_320,
         });
     }
-    assert_eq!(small.cap(START + 1).unwrap().tokens, MINIMUM_RECEIPT_TOKENS);
+    assert_eq!(small.cap(START + 1).unwrap().tokens, 32_768);
+}
+
+/// A run counts once: however many of its turns fail, only its first
+/// capacity error is recorded, so one bad moment in one run never sets the
+/// cap. A second run's error does.
+#[test]
+fn a_run_counts_once_toward_the_cap() {
+    let monitor = HealthMonitor::in_memory();
+    monitor.launched(&applied(Some(digest('a')), 589_824), Some(589_824));
+    let (first, second) = (RunId::new(), RunId::new());
+    monitor.capacity_error(400_000, CapacityErrorKind::MemoryAdmission, Some(first));
+    monitor.capacity_error(100_000, CapacityErrorKind::MemoryAdmission, Some(first));
+    assert_eq!(monitor.cap(), None);
+    assert_eq!(monitor.record().unwrap().errors.len(), 1);
+    monitor.capacity_error(380_000, CapacityErrorKind::MemoryAdmission, Some(second));
+    assert_eq!(monitor.cap(), Some(342_000));
+    assert_eq!(monitor.record().unwrap().errors.len(), 2);
 }

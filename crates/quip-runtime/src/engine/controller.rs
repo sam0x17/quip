@@ -209,10 +209,11 @@ pub(crate) struct EngineRoutes {
 }
 
 /// An engine's gate that also tells the health monitor about capacity
-/// errors.
+/// errors, with the run whose request met them.
 struct HealthGate {
     gate: Arc<dyn InferenceGate>,
     health: Arc<HealthMonitor>,
+    run: Option<RunId>,
 }
 
 impl InferenceGate for HealthGate {
@@ -231,7 +232,7 @@ impl InferenceGate for HealthGate {
             ErrorKind::ContextOverflow => CapacityErrorKind::ContextOverflow,
             _ => CapacityErrorKind::MemoryAdmission,
         };
-        self.health.capacity_error(prompt_tokens, kind);
+        self.health.capacity_error(prompt_tokens, kind, self.run);
         self.gate.capacity_error(prompt_tokens, error);
     }
 }
@@ -429,6 +430,7 @@ impl EngineRoutes {
         let routes = self.current.lock().expect("engine routes mutex");
         let generation = routes.as_ref()?;
         let route = generation.inference.route_model(session, model)?;
+        let health_run = run;
         let run = run.map(|run| {
             generation
                 .runs
@@ -459,6 +461,7 @@ impl EngineRoutes {
             gate: Some(Arc::new(HealthGate {
                 gate: route.gate,
                 health: self.health.clone(),
+                run: health_run,
             })),
             reasoning: None,
             context_tokens: Some(generation.capacity.choices.effective(requested).min(limit)),

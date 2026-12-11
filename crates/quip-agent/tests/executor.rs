@@ -606,6 +606,7 @@ async fn read_request(stream: TcpStream) -> (TcpStream, Value) {
 
 struct FakeServer {
     endpoint: EndpointConfig,
+    address: std::net::SocketAddr,
     sent: Arc<Notify>,
     sent_count: Arc<AtomicUsize>,
     task: JoinHandle<Vec<Value>>,
@@ -614,11 +615,9 @@ struct FakeServer {
 impl FakeServer {
     async fn start(replies: Vec<Reply>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let endpoint = EndpointConfig::new(&format!(
-            "http://{}/v1/chat/completions",
-            listener.local_addr().unwrap()
-        ))
-        .unwrap();
+        let address = listener.local_addr().unwrap();
+        let endpoint =
+            EndpointConfig::new(&format!("http://{address}/v1/chat/completions")).unwrap();
         let sent = Arc::new(Notify::new());
         let notify = sent.clone();
         let sent_count = Arc::new(AtomicUsize::new(0));
@@ -657,6 +656,7 @@ impl FakeServer {
         });
         Self {
             endpoint,
+            address,
             sent,
             sent_count,
             task,
@@ -1447,14 +1447,12 @@ async fn capacity_failure_compacts_once_and_retries_with_a_changed_projection() 
             })
             .collect::<Vec<_>>();
         assert_eq!(checkpoints, vec![original_revision]);
-        // The engine hears of every capacity error with the prompt's size,
-        // so repeated errors below its ceiling can lower it.
+        // The engine hears of the turn's capacity error with the prompt's
+        // size, so errors below its ceiling in later turns can lower it. The
+        // retry after compaction is the same turn: its error is not a second
+        // one, and its smaller prompt never sizes the cap.
         let reported = inference.capacity_errors.lock().unwrap().clone();
-        assert_eq!(
-            reported.len(),
-            if fail_again { 2 } else { 1 },
-            "{reported:?}"
-        );
+        assert_eq!(reported.len(), 1, "{reported:?}");
         assert!(reported.iter().all(|tokens| *tokens > 0), "{reported:?}");
         assert!(history.iter().any(|node| matches!(&node.payload, NodePayload::Message(message) if message.role == Role::User)), "raw user history must survive compaction");
         assert!(fixture.tools().is_empty());
@@ -1478,6 +1476,44 @@ async fn capacity_failure_compacts_once_and_retries_with_a_changed_projection() 
             "compaction must preserve tool schemas"
         );
     }
+}
+
+/// A token count the backend refuses for capacity, then refuses again
+/// after the compaction it caused, is one turn's error: the gate hears of
+/// the first only.
+#[tokio::test]
+async fn a_turn_whose_token_counts_fail_twice_reports_one_capacity_error() {
+    let server = FakeServer::start(vec![
+        capacity_error(),
+        answer("The user requested a file write, a read, and a report. No tools have run yet."),
+        capacity_error(),
+    ])
+    .await;
+    let endpoint = server
+        .endpoint
+        .clone()
+        .with_tokenizer_endpoint(&format!("http://{}/tokenize", server.address))
+        .unwrap();
+    let mut fixture = Fixture::new(endpoint);
+    let inference = Arc::new(InferenceProbe::default());
+    fixture.executor.inference_gate = Some(inference.clone());
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(10),
+        fixture
+            .executor
+            .execute(fixture.run.lease(), Cancellation::new()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(
+        matches!(outcome, TurnOutcome::Blocked { .. }),
+        "{outcome:?}"
+    );
+    let requests = server.finish().await;
+    assert_eq!(requests.len(), 3, "{requests:?}");
+    let reported = inference.capacity_errors.lock().unwrap().clone();
+    assert_eq!(reported.len(), 1, "{reported:?}");
 }
 
 struct CeilingRouter {
