@@ -4421,6 +4421,124 @@ journal by its schema version, so roll back past them only by restoring that
 backup. From this build on, every build that reads the binding schema runs
 each chat in its override directory.
 
+#### Environment recovery
+
+Each case below says how Quip reports the problem and what fixes it. None
+needs a daemon restart, and none prints a variable's value.
+
+- **A chat's snapshot is missing or cannot be read.** Its turns, `!`
+  commands, goal attempts and extension commands are refused with the
+  recovery in the message and `EnvironmentUnavailable` as the detail, and the
+  terminal client says so when it opens a chat whose snapshot file is gone.
+  `quip doctor` names each chat that cannot load its snapshot, and `quip env
+  list` those whose file is gone or not private. From a terminal whose
+  environment the chat should have:
+
+  ```sh
+  quip session refresh-env CHAT_ID --dry-run  # the names that would change
+  quip session refresh-env CHAT_ID            # or /env refresh in the chat
+  ```
+
+  The refresh also rebinds the agent chats that shared the snapshot, unless
+  `--no-descendants` is given. A goal blocked on the snapshot runs again, and
+  an agent paused for it resumes, with nothing more to do.
+
+- **A chat's directory is gone.** Its turns are refused with
+  `MissingWorkingDirectory`. The terminal client asks, when it opens the
+  chat, whether to continue in the terminal's directory, which asks again
+  next time, or to fork into it. To move the chat for good, with the agent
+  chats that work in its directory:
+
+  ```sh
+  quip session refresh-env CHAT_ID --cwd /new/dir
+  ```
+
+  A directory that comes back, such as a volume mounted again, needs nothing:
+  the daemon checks blocked goals and paused agents when it starts and every
+  30 seconds.
+
+- **An agent paused for its environment.** Its parent got one status message
+  with the fix, `quip session refresh-env AGENT_CHAT_ID`, with `--cwd DIR` when
+  the directory is gone, or the root chat's fix when that reaches the agent.
+  Once it commits, the agent resumes on its own.
+
+- **A refresh whose outcome is unknown.** After an internal error, or retries
+  that got no answer, the command keeps the snapshot it captured, since the
+  chat may now be bound to it, and exits 1, or 8 when no daemon runs. Check
+  the revision `quip session show CHAT_ID` prints before refreshing again.
+
+- **Snapshots that pile up.** Each refresh leaves the previous snapshot
+  behind. List them and delete those no chat names:
+
+  ```sh
+  quip env list
+  quip env purge --dry-run
+  quip env purge             # files no chat names, older than an hour
+  ```
+
+  With the daemon stopped, add `--offline`. An offline purge is refused while
+  the journal is missing or empty, as during a backup restore, so it never
+  deletes a snapshot that the restored journal names.
+
+- **A state or config directory that moved.** The daemon refuses to start
+  and prints the rebind command. Stop the daemon on the state directory, then
+  run it:
+
+  ```sh
+  quip --state-dir NEW_STATE --config-dir CONFIG daemon rebind --offline
+  ```
+
+  Chats name snapshots by ID under `<state>/environments`, so the snapshots
+  move with the state directory and no chat needs a refresh. The directories
+  chats work in stay as they are, except agent worktrees under the previous
+  state directory, which `--rewrite-worktrees` moves; a chat whose own
+  directory moved needs `quip session refresh-env CHAT_ID --cwd DIR`.
+  [Move a state or config directory](#move-a-state-or-config-directory)
+  lists the refusals and flags.
+
+The environment requests, `SessionEnvironment` (refresh and override) and
+`Environments` (purge and list), and the typed details of a refusal are part
+of local protocol 7; an agent's `environment` pause cause and the
+`supersede` field of a new turn are part of protocol 8. A daemon answers a
+client on another protocol with a version mismatch that says to upgrade both
+together, so update every `quip` that talks to the daemon and run `quip
+restart`. A client reads a detail kind it does not know as unknown and still
+shows the message. A build from before the `environment` pause cause reads it
+as a pause by the user, so after a rollback such an agent stays paused until
+it is resumed by hand.
+
+#### Environment privacy
+
+Snapshot values stay in `<state>/environments`. The daemon loads a snapshot
+to start a chat's processes and to check a refresh, and never returns, logs
+or stores a value or a variable's name; the journal holds snapshot IDs. Only
+the client compares names: `/env` shows counts, and `quip session
+refresh-env --dry-run` names variables but never a value. Tools see the
+values in their own processes, and the model sees only what the tools print.
+
+`crates/quip-cli/tests/environment_privacy.rs` checks this end to end with
+the `quip` binary. Three terminals set random markers: two variables with the
+same value, a value with a quote, a line break and a brace, and a variable
+whose name holds a marker. A daemon started without them runs a chat through
+a turn, a refresh, a turn after it, a goal and its continuation, and an agent
+that pauses because its snapshot is gone, which wakes its parent; the bash
+tool, an MCP server and an extension each check that both variables match,
+without printing them. The CLI then lists and purges snapshots, is refused
+with typed details, and exports the chat as HTML, JSONL, and Claude Code and
+Codex sessions. The bytes on the daemon's socket in both directions, the
+requests the fake model received, the MCP server's and the extension's
+protocol messages, the daemon's standard output and error, every command's
+output and every file under the test's temporary root except the snapshot
+store are searched for the markers: raw, base64 encoded at each offset, and as
+the JSON array of numbers the snapshot store writes, and in the journal and
+its backups also value by value. The dry run's output may hold the marked
+name but no value. In the terminal client,
+`env_shows_no_name_or_value_of_the_snapshot_or_this_terminal` checks the
+`/env` screen the same way. The suite uses a temporary root under `/tmp`, for
+a short socket path, and a loopback fake model, and takes about ten seconds.
+It reads the fake Claude Code and Codex CLIs under `fixtures/`, so the
+package leaves it out.
+
 ### Project instructions and prompt templates
 
 Quip reads instructions when a turn starts or resumes. It puts the custom
