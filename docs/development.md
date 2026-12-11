@@ -116,9 +116,12 @@ cd /absolute/project/path
 
 Each line is a separate way to open a chat. `resume` opens the cross-project
 picker or attaches directly by ID. `continue` selects the most recently updated,
-nonarchived root chat for the current directory. `--resume`, `--continue`, and
-`--session SESSION_ID` provide equivalent top-level aliases. Attaching to an
-existing chat does not generate a turn. Enter a prompt after attaching.
+nonarchived root chat for the current directory. `--resume` (or `-r`),
+`--continue` (or `-c`), and `--session SESSION_ID` provide equivalent
+top-level aliases. Attaching to an existing chat does not generate a turn.
+Enter a prompt after attaching. A repeated option of the chat command, such as
+`-p`, `--json`, `--session`, `--tui-mode` or a chat flag, is not an error:
+its last occurrence wins.
 
 New installations store state in `~/.local/share/quip` and settings in
 `~/.quip/settings.toml`. An existing Strapon preview keeps its original state
@@ -3681,8 +3684,9 @@ If acceptance or cancellation cannot be confirmed, the diagnostic includes the
 run ID for inspection. A closed output pipe or client disconnect detaches without
 requesting cancellation.
 
-Use `quip --ephemeral` for an interactive chat or `quip --ephemeral --print 'task'`
-for one answer. The daemon keeps the transcript, attachments, environment, and tool
+Use `quip --ephemeral` (or `--no-session`) for an interactive chat or
+`quip --ephemeral --print 'task'` for one answer. Either spelling refuses
+`--resume`, `--continue` and `--session`, instead of letting one of them win. The daemon keeps the transcript, attachments, environment, and tool
 output in memory. Closing the terminal detaches it. While work runs, select the
 entry marked ephemeral in `quip resume`. The entry disappears when the work
 ends. An attached terminal can still read the answer and submit another turn.

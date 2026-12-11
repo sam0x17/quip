@@ -145,3 +145,56 @@ fn an_existing_chat_is_renamed_before_its_turn() {
     assert_eq!(output.stdout, b"done\n");
     assert!(output.stderr.is_empty(), "{output:?}");
 }
+
+/// `--no-session` is `--ephemeral`: the chat lives only in the daemon's
+/// memory, with the name the command line gives, and the last of a repeated
+/// `-p` and `--no-session` stand.
+#[test]
+fn no_session_opens_a_chat_only_the_daemon_memory_keeps() {
+    let fixture = Fixture::new();
+    let mut command = fixture.base_command();
+    command.current_dir("/tmp").args([
+        "--no-session",
+        "-p",
+        "--no-session",
+        "--print",
+        "-n",
+        "scratch",
+        "test input",
+    ]);
+    let server = std::thread::spawn(move || {
+        let mut stream = accept(&fixture.listener);
+        let request = read(&mut stream);
+        let ClientAction::OpenEphemeral {
+            request: create, ..
+        } = &request.action
+        else {
+            panic!("expected an ephemeral chat, got {:?}", request.action);
+        };
+        let Command::CreateSession {
+            name, environment, ..
+        } = &create.command
+        else {
+            panic!("expected the chat creation, got {:?}", create.command);
+        };
+        assert_eq!(name, "scratch");
+        assert_eq!(*environment, None);
+        reply(
+            &mut stream,
+            &request,
+            ServerResult::Command(Box::new(CommandOutcome {
+                command_id: create.id,
+                first_event: 1,
+                last_event: 1,
+                result: CommandResult::Session(fixture.session.clone()),
+            })),
+        );
+        complete_turn(&fixture, stream);
+        assert!(!fixture.directory.path().join("environments").exists());
+    });
+    let output = command.output().unwrap();
+    server.join().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"done\n");
+    assert!(output.stderr.is_empty(), "{output:?}");
+}

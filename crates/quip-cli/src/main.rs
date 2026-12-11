@@ -54,28 +54,50 @@ struct Arguments {
     #[arg(long, global = true)]
     config_dir: Option<PathBuf>,
     /// Choose how chat uses the terminal screen.
-    #[arg(long, global = true, value_enum, default_value = "fullscreen")]
+    #[arg(
+        long,
+        global = true,
+        value_enum,
+        default_value = "fullscreen",
+        overrides_with = "tui_mode"
+    )]
     tui_mode: TuiMode,
     /// Initial prompt and any @file attachments. Quote paths or prompts containing spaces.
     #[arg(value_name = "PROMPT_OR_@FILE")]
     prompt: Vec<String>,
+    // A repeated chat option is not an error: its last occurrence wins.
     /// Submit one prompt, print the final assistant answer, and exit.
-    #[arg(short = 'p', long)]
+    #[arg(short = 'p', long, overrides_with = "print")]
     print: bool,
     /// Emit versioned JSONL records in print mode.
-    #[arg(long)]
+    #[arg(long, overrides_with = "json")]
     json: bool,
     /// Start a chat whose transcript lives only in daemon memory.
-    #[arg(long, conflicts_with_all = ["resume", "continue_last", "session"])]
+    #[arg(
+        long,
+        visible_alias = "no-session",
+        overrides_with = "ephemeral",
+        conflicts_with_all = ["resume", "continue_last", "session"]
+    )]
     ephemeral: bool,
     /// Open the cross-project session picker (alias for `resume`).
-    #[arg(long, conflicts_with_all = ["continue_last", "session"])]
+    #[arg(
+        short = 'r',
+        long,
+        overrides_with = "resume",
+        conflicts_with_all = ["continue_last", "session"]
+    )]
     resume: bool,
     /// Continue the most recent chat in the current directory.
-    #[arg(long = "continue", conflicts_with_all = ["resume", "session"])]
+    #[arg(
+        short = 'c',
+        long = "continue",
+        overrides_with = "continue_last",
+        conflicts_with_all = ["resume", "session"]
+    )]
     continue_last: bool,
     /// Attach to this session (alias for `resume ID`).
-    #[arg(long, conflicts_with_all = ["resume", "continue_last"])]
+    #[arg(long, overrides_with = "session", conflicts_with_all = ["resume", "continue_last"])]
     session: Option<SessionId>,
     /// Export a Quip or Pi session file to HTML and exit.
     #[arg(
@@ -1688,12 +1710,71 @@ mod tests {
             assert!(chat_target(&arguments).is_err());
         }
         assert!(Arguments::try_parse_from(["quip", "--resume", "--continue"]).is_err());
+        // The short forms and `--no-session`, which keep their conflicts.
+        for (argv, expected) in [
+            (vec!["quip", "-r"], ChatTarget::Resume(None)),
+            (vec!["quip", "-c", "-p", "hi"], ChatTarget::Continue),
+            (vec!["quip", "-pc"], ChatTarget::Continue),
+            (vec!["quip", "--no-session"], ChatTarget::Ephemeral),
+            (
+                vec!["quip", "--no-session", "-p", "hi"],
+                ChatTarget::Ephemeral,
+            ),
+        ] {
+            let arguments = Arguments::try_parse_from(&argv).unwrap();
+            assert_eq!(chat_target(&arguments).unwrap(), Some(expected), "{argv:?}");
+        }
+        for argv in [
+            vec!["quip", "-r", "-c"],
+            vec!["quip", "--no-session", "-c"],
+            vec!["quip", "--no-session", "--resume"],
+            vec!["quip", "--ephemeral", "-r"],
+        ] {
+            assert!(Arguments::try_parse_from(&argv).is_err(), "{argv:?}");
+        }
+        assert!(
+            chat_target(&Arguments::try_parse_from(["quip", "-c", "status"]).unwrap()).is_err()
+        );
         let regular = Arguments::try_parse_from(["quip", "resume", "--tui-mode=regular"]).unwrap();
         assert_eq!(regular.tui_mode, TuiMode::Regular);
         assert_eq!(
             chat_target(&regular).unwrap(),
             Some(ChatTarget::Resume(None))
         );
+    }
+
+    /// A repeated chat option is no error, and its last value wins.
+    #[test]
+    fn the_last_of_a_repeated_chat_option_wins() {
+        let (first, last) = (SessionId::new(), SessionId::new());
+        let arguments = Arguments::try_parse_from([
+            "quip",
+            "-p",
+            "--print",
+            "--json",
+            "--json",
+            "--session",
+            &first.to_string(),
+            "--session",
+            &last.to_string(),
+            "--tui-mode",
+            "regular",
+            "--tui-mode=fullscreen",
+        ])
+        .unwrap();
+        assert!(arguments.print && arguments.json);
+        assert_eq!(arguments.session, Some(last));
+        assert_eq!(arguments.tui_mode, TuiMode::Fullscreen);
+        for argv in [
+            ["quip", "-r", "--resume"],
+            ["quip", "-c", "--continue"],
+            ["quip", "--no-session", "--ephemeral"],
+        ] {
+            let arguments = Arguments::try_parse_from(argv).unwrap();
+            assert!(chat_target(&arguments).unwrap().is_some(), "{argv:?}");
+        }
+        let regular = Arguments::try_parse_from(["quip", "status", "--tui-mode=regular"]).unwrap();
+        assert_eq!(regular.tui_mode, TuiMode::Regular);
     }
 
     #[tokio::test]
