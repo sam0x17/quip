@@ -3463,11 +3463,13 @@ a successful reload such a read never replaces the reload's inventory. Without
 an open chat only the settings file is read. Leaving the chat ends its reload
 without a message. A persistent chat's reload goes on a connection of its own,
 so it does not wait for a command's receipt, and a slow skill tree does not
-hold up the terminal's other requests. The settings warnings that Pi's reload
-shows in the place of its `models.json` error, for an invalid file and for
-settings that need a daemon restart, need the daemon's live settings, which
-this build does not have yet; an invalid file still appears under `[Resource
-diagnostics]`.
+hold up the terminal's other requests. Before the warning about MCP servers,
+the reload names the daemon's live settings problems: `settings.toml error:
+<error>` when the settings file cannot be read, and `Settings need a daemon
+restart to apply: <paths>. Choose "Apply saved settings / reload resources" in
+/settings.` when saved settings wait for a restart. The daemon reads its
+settings before it lists the resources, so the listing shows what the chat's
+next turn reads, and a daemon that runs without inference reports neither.
 
 After a `/settings` save the terminal reads the chat's resources again
 without a status, so the listing and the slash menu follow changed
@@ -3775,9 +3777,12 @@ name wins:
    `.pi/skills`, then `.agents/skills` in it and in each parent directory up
    to the one that holds `.git`, whether a directory or a worktree's file, or
    up to the filesystem root outside a repository.
+5. The built-in skills Quip writes under its state directory, unless
+   `builtin = false` in `[skills]`. Any other skill of the same name replaces
+   one without a warning.
 
-Project skills come last, so a repository cannot replace a user's skill of
-the same name; the startup listing names each such collision under
+Project skills come after the user's, so a repository cannot replace a user's
+skill of the same name; the startup listing names each such collision under
 `[Skill warnings]`. Pi puts a trusted folder's project skills first, which
 waits for Quip's project trust decisions to reach discovery. Project roots
 hold text the model reads, so project trust does not gate them, and

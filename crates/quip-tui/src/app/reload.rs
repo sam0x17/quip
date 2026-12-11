@@ -251,11 +251,13 @@ impl App {
             if menu_open {
                 self.refresh_completion();
             }
+            // A daemon without inference, or one from before the field,
+            // reports no live settings.
+            let (error, pending) = reload.settings.as_ref().map_or((None, &[][..]), |live| {
+                (live.error.as_deref(), live.restart_pending.as_slice())
+            });
+            warnings = reload_warnings(error, pending, &reload.mcp);
             self.resources = reload.inventory;
-            // The daemon on this branch reports no settings status; with
-            // external-providers' live settings its error and restart list
-            // come first.
-            warnings = reload_warnings(None, &[], &reload.mcp);
         }
         self.client_resources = client.resources;
         for warning in warnings {

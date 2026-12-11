@@ -467,6 +467,49 @@ async fn reload_succeeds(
     assert!(matches!(rx.try_recv(), Ok(Action::McpReloaded(_))));
 }
 
+/// The daemon's live settings add their warnings after a successful reload:
+/// the settings file's error, then the settings that wait for a restart,
+/// then why the MCP servers kept running, and the status last.
+#[tokio::test]
+async fn a_reload_warns_about_the_daemons_settings_before_its_mcp_servers() {
+    let (mut app, _root) = hosted();
+    let id = app.session.as_ref().unwrap().id;
+    let (tx, mut rx) = mpsc::channel(4);
+    assert!(!enter(&mut app, "/reload", &tx));
+    assert!(matches!(rx.try_recv(), Ok(Action::Reload(_))));
+    let mut reload = reloaded(
+        ResourceInventory::default(),
+        McpReload::NotRestarted {
+            reason: "MCP kept running.".into(),
+        },
+    )
+    .unwrap();
+    reload.settings = Some(quip_types::LiveSettingsStatus {
+        restart_pending: vec!["execution.model".into(), "model_storage".into()],
+        error: Some("unknown key `colour`".into()),
+        ..Default::default()
+    });
+    app.update(Update::Reloaded {
+        session_id: id,
+        result: Ok(reload),
+    });
+    finished(&mut app, &tx).await;
+    let rows = screen(&mut app);
+    let position = |needle: &str| {
+        rows.iter()
+            .position(|row| row.contains(needle))
+            .unwrap_or_else(|| panic!("{needle} in {rows:#?}"))
+    };
+    let order = [
+        "Warning: settings.toml error: unknown key `colour`",
+        "Warning: Settings need a daemon restart to apply: execution.model,",
+        "Warning: MCP kept running.",
+        "Reloaded keybindings",
+    ]
+    .map(position);
+    assert!(order.windows(2).all(|pair| pair[0] < pair[1]), "{rows:#?}");
+}
+
 #[tokio::test]
 async fn a_reload_keeps_a_ctrl_t_choice_unless_the_saved_choice_changed() {
     let hide = Arc::new(AtomicBool::new(false));
