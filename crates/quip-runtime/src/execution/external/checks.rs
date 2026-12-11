@@ -141,9 +141,13 @@ pub async fn claude_checks(
     } else {
         "providers.claude.credential"
     };
+    // A login the Claude-session transport serves, but whose every request
+    // its gate refuses, is named as served; the session's lines say why it
+    // is blocked, and the check fails.
+    let blocked = report.gate_session(cli.as_ref()) || report.session_blocked();
     let ready = report.verdict == ClaudeVerdict::Ready;
     let session = report.session.clone().filter(SessionReport::serves);
-    match (&report.endpoint, ready) {
+    match (&report.endpoint, ready || blocked) {
         (_, true)
             if session
                 .as_ref()
@@ -332,8 +336,9 @@ fn session_lines(
         return lines;
     };
     let version = cli.and_then(|cli| cli.version.clone());
+    let too_old = version.as_deref().is_some_and(wire::too_old);
     if let Some(version) = &version {
-        if wire::too_old(version) {
+        if too_old {
             lines.push((
                 "providers.claude.session_version",
                 Level::Failed,
@@ -360,6 +365,14 @@ fn session_lines(
         let record = wire::BinaryIdentity::of(program).ok().and_then(|identity| {
             wire::CalibrationStore::new(state).load(&identity.hash, env!("CARGO_PKG_VERSION"))
         });
+        // As the gate decides it (CT §12.3): a failed record blocks until
+        // another version calibrates, and a version too old to run is never
+        // calibrated.
+        let replaced = |record: &wire::CalibrationRecord| {
+            version
+                .as_deref()
+                .is_some_and(|version| wire::compare_versions(version, &record.version).is_ne())
+        };
         match record {
             Some(record) if record.passed => lines.push((
                 "providers.claude.calibration",
@@ -368,6 +381,16 @@ fn session_lines(
                     "calibrated for Claude Code {} ({} model setting(s))",
                     record.version,
                     record.models.len()
+                ),
+            )),
+            Some(record) if replaced(&record) && !too_old => lines.push((
+                "providers.claude.calibration",
+                Level::Notice,
+                format!(
+                    "calibration of Claude Code {} failed; Claude Code {} calibrates again \
+                     before its first request",
+                    record.version,
+                    version.as_deref().unwrap_or_default()
                 ),
             )),
             Some(record) => lines.push((
@@ -380,6 +403,7 @@ fn session_lines(
                     wire::CALIBRATION_FAILED
                 ),
             )),
+            None if too_old => {}
             None => lines.push((
                 "providers.claude.calibration",
                 Level::Notice,
@@ -510,7 +534,7 @@ pub async fn codex_checks(
             Level::Ok,
             format!(
                 "Codex's own login ({}) -> Codex pipe",
-                piped.unwrap_or_default()
+                piped.as_deref().unwrap_or_default()
             ),
         ),
         (Some(endpoint), true) => push(
@@ -567,6 +591,18 @@ pub async fn codex_checks(
     }
     for (name, level, detail) in pipe_lines(report, mode) {
         push(name, level, detail);
+    }
+    // A daemon too old for the pipe refuses every request of the login the
+    // pipe serves (CP §12.3).
+    if ready
+        && piped.is_some()
+        && report
+            .pipe
+            .as_ref()
+            .and_then(|pipe| pipe.server.as_ref())
+            .is_some_and(|server| server.too_old)
+    {
+        outcome = Outcome::Unusable;
     }
     if let Some(probe) = report.probe().await {
         let host = report
@@ -671,8 +707,9 @@ fn pipe_lines(report: &CodexReport, mode: Mode) -> Vec<(&'static str, Level, Str
             (
                 Level::Failed,
                 format!(
-                    "Codex {version} is older than {}, the oldest the Codex pipe runs on",
-                    quip_models::wire::codex_pipe::MIN_CODEX_PIPE
+                    "Codex {version} is older than {}, the oldest the Codex pipe runs on ({})",
+                    quip_models::wire::codex_pipe::MIN_CODEX_PIPE,
+                    quip_models::wire::codex_pipe::VERSION_BLOCKED
                 ),
             )
         } else if server.tested {

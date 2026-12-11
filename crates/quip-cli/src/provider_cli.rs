@@ -169,6 +169,29 @@ pub fn session_state(paths: &RuntimePaths) -> PathBuf {
     paths.state.join(CLAUDE_SESSION_STATE_DIR)
 }
 
+/// Names a login the Claude-session transport serves as blocked when its
+/// gate would refuse every request (CT §12.3): a Claude Code older than the
+/// minimum or a failed calibration of the binary. `cli` is the report's
+/// `claude` and version when the caller has them; otherwise `claude
+/// --version` runs here, only for a login the transport serves.
+pub fn gate_session(
+    report: &mut ClaudeReport,
+    paths: &RuntimePaths,
+    cli: Option<&quip_runtime::providers::ClaudeCli>,
+) {
+    report.set_session_state(session_state(paths));
+    if !report.session_serves() {
+        return;
+    }
+    match cli {
+        Some(cli) => report.gate_session(Some(cli)),
+        None => {
+            let cli = report.cli(&spawner());
+            report.gate_session(cli.as_ref())
+        }
+    };
+}
+
 /// `quip provider doctor <name> [--release]`: the provider's doctor lines.
 /// For Codex, `--release` releases the threads an ended Quip left in the
 /// daemon (CP §14.2) and lists what it released; it connects only through
@@ -478,7 +501,8 @@ fn phrase(key: &str, state: ProviderState, enabled: ProviderEnabled, code: Optio
 
 fn list(paths: &RuntimePaths, json: bool) -> Result<()> {
     let settings = saved_providers(paths)?;
-    let report = resolve(&settings, None)?;
+    let mut report = resolve(&settings, None)?;
+    gate_session(&mut report, paths, None);
     // Off hides Codex everywhere, so its catalog, which may run `codex`, is
     // not read for it.
     let codex = if settings.codex.enabled == ProviderEnabled::Off {
@@ -725,8 +749,9 @@ fn heading(cli: Option<&quip_runtime::providers::ClaudeCli>) -> String {
 
 fn show(paths: &RuntimePaths, cwd: Option<PathBuf>, json: bool) -> Result<()> {
     let settings = saved_providers(paths)?;
-    let report = resolve(&settings, cwd)?;
+    let mut report = resolve(&settings, cwd)?;
     let cli = report.cli(&spawner());
+    gate_session(&mut report, paths, cli.as_ref());
     let models: Vec<ModelLine<'_>> = report
         .models
         .iter()
@@ -844,8 +869,8 @@ fn session(paths: &RuntimePaths, cwd: Option<PathBuf>, json: bool) -> Result<()>
     let settings = &providers.claude;
     let spawner = spawner();
     let mut report = resolve(&providers, cwd)?;
-    report.set_session_state(session_state(paths));
     let cli = report.cli(&spawner);
+    gate_session(&mut report, paths, cli.as_ref());
     let lines = claude_session_lines(&report, &spawner);
     let enabled = match settings.session.enabled {
         ClaudeSessionEnabled::Auto => "auto",
@@ -899,6 +924,11 @@ fn session(paths: &RuntimePaths, cwd: Option<PathBuf>, json: bool) -> Result<()>
         _ if report.enabled == ProviderEnabled::Off => {
             "not used: Claude models are off ([providers.claude] enabled = \"off\")".to_owned()
         }
+        Some(session) if report.session_blocked() => format!(
+            "blocked for {}: every request is refused ({})",
+            session.kind.label(),
+            report.code.unwrap_or_default()
+        ),
         Some(session) if session.serves() => format!("in use for {}", session.kind.label()),
         Some(session) => match session.choice {
             ClaudeTransportChoice::Guidance {

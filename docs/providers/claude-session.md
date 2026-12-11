@@ -27,7 +27,10 @@ Every step passes two gates. Before a `claude` binary's first request for a mode
 a loopback server inside Quip, with a dummy key and no tokens; and after each request Quip compares what Claude
 Code sent with what Quip asked it to send. A failed calibration blocks the route
 (`claude.session_calibration_failed`), and so does a request Claude Code changed (`claude.session_drift`).
-Quip never falls back to another transport or model on its own.
+Quip never falls back to another transport or model on its own. While a block stands, or while Claude Code is
+older than the transport's minimum (`claude.session_version`), Claude is unavailable rather than ready:
+`/login`, `/model`, `quip provider show`, `list` and `session` and `quip setup` give the code, and `quip
+provider check claude` fails with exit 3.
 
 ## Setup
 

@@ -357,8 +357,8 @@ fn started(session: SessionId) -> Option<String> {
 
 impl ExternalProviders {
     /// A usable session endpoint for `kind` under `plan`, or why there is
-    /// none (CT §3.1, §3.4). Nothing runs but `claude --version`, once per
-    /// binary.
+    /// none (CT §3.1, §3.4), a binary the gate blocks included (CT §12.3).
+    /// Nothing runs but `claude --version`, once per binary.
     #[expect(clippy::too_many_arguments, reason = "one resolution's parts")]
     pub(super) fn session_endpoint(
         &self,
@@ -404,6 +404,16 @@ impl ExternalProviders {
             &codex::CachingSpawner::new(&spawner, &self.codex_statics),
             view,
         );
+        // A binary whose every step the gate would refuse, too old or with
+        // a failed calibration that its version doesn't replace (CT §12.3).
+        if let Some((code, text)) = self
+            .sessions
+            .gate
+            .as_ref()
+            .and_then(|gate| gate.standing_block(&program, version.as_deref()))
+        {
+            return ClaudeState::Unavailable { code, text };
+        }
         let billing = billing(kind, direct);
         let models: Vec<ClaudeModel> =
             models::fallback_listing(&config.env, &config.settings, &settings.models)
@@ -1071,6 +1081,50 @@ mod tests {
             .signed_out();
         rig.providers.claude(&environment, &settings, 5);
         assert_eq!(rig.auth_runs(), 2);
+    }
+
+    /// A binary whose every step the gate would refuse makes the chat's
+    /// Claude unavailable with the gate's code, as `quip provider` says it
+    /// (CT §12.3): a version older than the minimum, or a failed
+    /// calibration record that the version doesn't replace.
+    #[test]
+    fn a_binary_the_gate_blocks_makes_the_session_unavailable() {
+        let rig = Rig::new();
+        let old = rig.environment("config", &[("FAKE_CLAUDE_VERSION", "2.1.100")]);
+        let resolution = rig.providers.claude(&old, &defaults(), 0);
+        assert_eq!(
+            outcome(&resolution),
+            Outcome::Guidance("claude.session_version", None)
+        );
+
+        let failed = |version: &str| {
+            let rig = Rig::new();
+            let identity = wire::BinaryIdentity::of(&rig.path("bin/claude")).unwrap();
+            let gate = rig.providers.sessions.gate.as_ref().unwrap();
+            std::fs::create_dir_all(gate.store().directory()).unwrap();
+            gate.store()
+                .save(&wire::CalibrationRecord {
+                    version: "2.1.340".into(),
+                    identity: identity.hash,
+                    path_hash: identity.path_hash,
+                    quip: env!("CARGO_PKG_VERSION").into(),
+                    passed: false,
+                    failures: vec!["resend probe".into()],
+                    ..wire::CalibrationRecord::default()
+                })
+                .unwrap();
+            let environment = rig.environment("config", &[("FAKE_CLAUDE_VERSION", version)]);
+            outcome(&rig.providers.claude(&environment, &defaults(), 0))
+        };
+        assert_eq!(
+            failed("2.1.340"),
+            Outcome::Guidance("claude.session_calibration_failed", None)
+        );
+        // Another version behind the same path calibrates again.
+        assert_eq!(
+            failed("2.1.341"),
+            Outcome::Session("subscription", SessionProfile::UserConfig)
+        );
     }
 
     /// Rate-limit events (CT §11.3): each window's utilization reaches the

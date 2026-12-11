@@ -2537,6 +2537,15 @@ left (`providers.codex.release`).
   refused.
   It exits 3 when Claude is unusable or off in settings, 8 when the endpoint
   does not answer and 9 when it rejects the credential; a 5xx is a notice.
+  A login the Claude-session transport serves but whose every request its
+  gate refuses (a Claude Code older than 2.1.299, or a failed calibration
+  record that the detected version doesn't replace) is unusable too:
+  `ClaudeReport::gate_session` applies `claude_session::standing_block`, so
+  `check` exits 3 and `show`, `list`, `session`, `quip setup` and the
+  daemon's resolution (`/login`, `/model`) name `claude.session_version` or
+  `claude.session_calibration_failed` instead of ready. `check codex` exits
+  3 the same way when the pipe serves the login and the daemon is older
+  than the pipe's minimum (`codex.pipe_version`).
   With Claude off, `quip provider check` alone prints that it is disabled
   and runs nothing; `quip provider check claude` checks it anyway and still
   exits 3 when everything answers.

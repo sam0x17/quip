@@ -44,8 +44,15 @@ pub(super) struct Found {
 /// status --json` or `codex login status`, whose answer narrows the reason
 /// as `quip provider check` narrows it: a claude.ai or ChatGPT login is
 /// named as such rather than as no credential, and a claude.ai login the
-/// Claude-session transport serves is ready through it.
-pub(super) fn survey(env: &EnvView, cwd: &Path, saved: &ProvidersSettings) -> [Found; 2] {
+/// Claude-session transport serves is ready through it, unless its gate
+/// would refuse every request: `claude --version` runs for such a login,
+/// and the calibration records under `session_state` are read.
+pub(super) fn survey(
+    env: &EnvView,
+    cwd: &Path,
+    saved: &ProvidersSettings,
+    session_state: &Path,
+) -> [Found; 2] {
     let mut auto = saved.clone();
     auto.claude.enabled = ProviderEnabled::Auto;
     auto.codex.enabled = ProviderEnabled::Auto;
@@ -53,6 +60,11 @@ pub(super) fn survey(env: &EnvView, cwd: &Path, saved: &ProvidersSettings) -> [F
     let mut claude = ClaudeReport::resolve(env.clone(), cwd, &auto, &spawner);
     if claude.code == Some(CLAUDE_NO_USABLE_CREDENTIAL) {
         claude.check_login(&spawner);
+    }
+    claude.set_session_state(session_state.to_owned());
+    if claude.session_serves() {
+        let cli = claude.cli(&spawner);
+        claude.gate_session(cli.as_ref());
     }
     let mut codex = CodexReport::resolve_without_catalog(env.clone(), cwd, &auto);
     if codex.code == Some(CODEX_NEEDS_CODEX_LOGIN) {
@@ -303,6 +315,10 @@ mod tests {
             EnvView::from_vars(variables)
         }
 
+        fn session_state(&self) -> std::path::PathBuf {
+            self.state.join("claude-session")
+        }
+
         fn claude_settings(&self, env: serde_json::Value) {
             fs::write(
                 self.home.join(".claude/settings.json"),
@@ -348,6 +364,7 @@ mod tests {
             &home.env(&[]),
             &home.state,
             &saved(ProviderEnabled::Off, ProviderEnabled::Off),
+            &home.session_state(),
         );
         assert_eq!(
             found[0].line,
@@ -389,6 +406,7 @@ mod tests {
             &home.env(&[("CLAUDE_CODE_OAUTH_TOKEN", SETUP_TOKEN)]),
             &home.state,
             &ProvidersSettings::default(),
+            &home.session_state(),
         );
         assert!(
             found[0].line.starts_with("Claude: can't be used (claude."),
@@ -440,7 +458,12 @@ mod tests {
             .iter()
             .map(|(name, value)| (*name, value.as_str()))
             .collect();
-        let found = survey(&home.env(&env), &home.state, &ProvidersSettings::default());
+        let found = survey(
+            &home.env(&env),
+            &home.state,
+            &ProvidersSettings::default(),
+            &home.session_state(),
+        );
         // The Claude-session transport serves a claude.ai login by default,
         // and setup shows its one-time notice before the question.
         assert_eq!(
@@ -477,13 +500,35 @@ mod tests {
         // With the transport off, the login is named with the kill switch.
         let mut off = ProvidersSettings::default();
         off.claude.session.enabled = quip_runtime::providers::ClaudeSessionEnabled::Off;
-        let found = survey(&home.env(&env), &home.state, &off);
+        let found = survey(&home.env(&env), &home.state, &off, &home.session_state());
         assert_eq!(found[0].line, "Claude: can't be used (claude.subscription)");
         assert!(
             found[0].guidance.as_deref().is_some_and(|text| {
                 text.starts_with("Claude Code is signed in with a Claude subscription")
                     && text.contains("The Claude-session transport, which can use your Claude Code login, is off")
             }),
+            "{found:?}"
+        );
+
+        // A Claude Code too old for the transport is named as blocked, not
+        // ready, with no notice of a use that won't happen.
+        let mut old = env.clone();
+        old.push(("FAKE_CLAUDE_VERSION", "2.1.100"));
+        let found = survey(
+            &home.env(&old),
+            &home.state,
+            &ProvidersSettings::default(),
+            &home.session_state(),
+        );
+        assert_eq!(
+            found[0].line,
+            "Claude: can't be used (claude.session_version)"
+        );
+        assert!(
+            found[0]
+                .guidance
+                .as_deref()
+                .is_some_and(|text| text.starts_with("Claude Code 2.1.100 is older than 2.1.299")),
             "{found:?}"
         );
     }
@@ -547,7 +592,12 @@ mod tests {
         let store = SettingsStore::open(&home.config).unwrap();
         store.initialize(Settings::default()).unwrap();
         let loaded = store.load().unwrap().settings;
-        let found = survey(&home.env(&[]), &home.state, &loaded.providers);
+        let found = survey(
+            &home.env(&[]),
+            &home.state,
+            &loaded.providers,
+            &home.session_state(),
+        );
         assert!(
             found[0].line.starts_with("Claude: ready, API key"),
             "{found:?}"

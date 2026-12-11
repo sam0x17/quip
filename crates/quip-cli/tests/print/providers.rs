@@ -708,6 +708,115 @@ fn provider_show_check_session_and_doctor_describe_the_claude_session_transport(
     assert_eq!(usage.status.code(), Some(2), "{usage:?}");
 }
 
+/// A login the Claude-session transport serves but whose every request its
+/// gate refuses (CT §12.3) is named as blocked, not ready: a Claude Code
+/// older than the minimum, or a failed calibration of the binary, fails the
+/// check with exit 3, and show, list and session name the code.
+#[test]
+fn a_blocked_claude_session_is_unavailable_and_fails_the_check() {
+    let fixture = Providers::new(ProviderEnabled::Auto);
+    let claude_ai = auth_fixture("claude-ai");
+    let old = [
+        ("FAKE_CLAUDE_AUTH", claude_ai.as_str()),
+        ("FAKE_CLAUDE_VERSION", "2.1.100"),
+    ];
+
+    let check = fixture.run(&["provider", "check", "claude"], &old);
+    assert_eq!(check.status.code(), Some(3), "{check:?}");
+    let text = stdout(&check);
+    for line in [
+        "[ok] providers.claude.credential  Claude Code's own login (Claude subscription) -> Claude session\n",
+        "[failed] providers.claude.session_version  Claude Code 2.1.100 is older than 2.1.299",
+    ] {
+        assert!(text.contains(line), "{line}\n{text}");
+    }
+    // A version too old to run is never calibrated.
+    assert!(!text.contains("calibrat"), "{text}");
+
+    let show = fixture.run(&["provider", "show", "claude"], &old);
+    assert_eq!(show.status.code(), Some(3), "{show:?}");
+    let text = stdout(&show);
+    assert!(
+        text.lines()
+            .any(|line| line == "  status      unavailable (claude.session_version)"),
+        "{text}"
+    );
+    assert!(
+        text.contains("  reason      Claude Code 2.1.100 is older than 2.1.299"),
+        "{text}"
+    );
+    let value: Value = serde_json::from_slice(
+        &fixture
+            .run(&["provider", "show", "claude", "--json"], &old)
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(value["status"], "unavailable");
+    assert_eq!(value["reason"]["code"], "claude.session_version");
+    assert_eq!(value["session"]["serves"], true);
+
+    let list = stdout(&fixture.run(&["provider", "list"], &old));
+    assert!(
+        list.contains("unavailable  unavailable (claude.session_version)"),
+        "{list}"
+    );
+    let session = stdout(&fixture.run(&["provider", "session", "claude"], &old));
+    assert!(
+        session.lines().any(|line| line
+            == "  status      blocked for Claude subscription: every request is refused (claude.session_version)"),
+        "{session}"
+    );
+
+    // A failed calibration of this binary blocks it until another version
+    // calibrates.
+    let binary = std::fs::canonicalize(fixture.bin.join("claude")).unwrap();
+    let identity = quip_models::wire::claude_session::BinaryIdentity::of(&binary).unwrap();
+    let store = quip_models::wire::claude_session::CalibrationStore::new(
+        &fixture.paths.state.join("claude-session"),
+    );
+    std::fs::create_dir_all(store.directory()).unwrap();
+    store
+        .save(&quip_models::wire::claude_session::CalibrationRecord {
+            version: "2.1.340".into(),
+            identity: identity.hash,
+            path_hash: identity.path_hash,
+            quip: env!("CARGO_PKG_VERSION").into(),
+            passed: false,
+            failures: vec!["resend probe".into()],
+            ..Default::default()
+        })
+        .unwrap();
+    let env = [("FAKE_CLAUDE_AUTH", claude_ai.as_str())];
+    let check = fixture.run(&["provider", "check", "claude"], &env);
+    assert_eq!(check.status.code(), Some(3), "{check:?}");
+    assert!(
+        stdout(&check).contains(
+            "[failed] providers.claude.calibration  calibration of Claude Code 2.1.340 failed"
+        ),
+        "{}",
+        stdout(&check)
+    );
+    let show = stdout(&fixture.run(&["provider", "show", "claude"], &env));
+    assert!(
+        show.lines()
+            .any(|line| line == "  status      unavailable (claude.session_calibration_failed)"),
+        "{show}"
+    );
+    let newer = [
+        ("FAKE_CLAUDE_AUTH", claude_ai.as_str()),
+        ("FAKE_CLAUDE_VERSION", "2.1.341"),
+    ];
+    let check = fixture.run(&["provider", "check", "claude"], &newer);
+    assert_eq!(check.status.code(), Some(0), "{check:?}");
+    assert!(
+        stdout(&check).contains(
+            "[notice] providers.claude.calibration  calibration of Claude Code 2.1.340 failed; Claude Code 2.1.341 calibrates again before its first request"
+        ),
+        "{}",
+        stdout(&check)
+    );
+}
+
 /// A forced session for the `apiKeyHelper` of user settings loads user
 /// settings, where Claude Code finds the helper, and says so; without them
 /// Claude Code would use another login (CT §3.1).

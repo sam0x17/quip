@@ -198,6 +198,8 @@ pub struct ClaudeReport {
     /// `$QUIP_STATE/claude-session`, for the doctor's calibration and
     /// leftover lines.
     session_state: Option<PathBuf>,
+    /// [`Self::gate_session`] found the login the transport serves blocked.
+    blocked: bool,
 }
 
 impl ClaudeReport {
@@ -262,6 +264,7 @@ impl ClaudeReport {
             settings: settings.clone(),
             user_settings: None,
             session_state: None,
+            blocked: false,
         };
         let Ok(dir) = claude_config::config_dir(&report.env) else {
             report.code = Some("claude.no_home");
@@ -599,6 +602,51 @@ impl ClaudeReport {
     /// Whether the Claude-session transport serves the login.
     pub fn session_serves(&self) -> bool {
         self.session.as_ref().is_some_and(SessionReport::serves)
+    }
+
+    /// Applies the Claude-session transport's standing blocks to a report
+    /// whose ready login it serves (CT §12.3), as the daemon applies them to
+    /// a chat: a Claude Code older than the minimum, by `cli`'s version, or
+    /// a failed calibration record of the binary under
+    /// [`Self::session_state`] that the version doesn't replace. Every step
+    /// would be refused, so the report is unsupported with the gate's code
+    /// and message, and [`Self::state`] says unavailable. Runs nothing;
+    /// `cli` is [`Self::cli`]'s answer. Whether it blocked.
+    pub fn gate_session(&mut self, cli: Option<&ClaudeCli>) -> bool {
+        use quip_models::wire::claude_session as wire;
+        if self.verdict != ClaudeVerdict::Ready {
+            return false;
+        }
+        let Some(program) = self
+            .session
+            .as_ref()
+            .filter(|session| session.serves())
+            .and_then(|session| session.program.clone())
+        else {
+            return false;
+        };
+        let version = cli.and_then(|cli| cli.version.as_deref());
+        let record = self.session_state.as_ref().and_then(|state| {
+            wire::BinaryIdentity::of(&program)
+                .ok()
+                .and_then(|identity| {
+                    wire::CalibrationStore::new(state)
+                        .load(&identity.hash, env!("CARGO_PKG_VERSION"))
+                })
+        });
+        let Some((code, text)) = wire::standing_block(record.as_ref(), version) else {
+            return false;
+        };
+        self.verdict = ClaudeVerdict::Unsupported;
+        self.code = Some(code);
+        self.guidance = Some(text);
+        self.blocked = true;
+        true
+    }
+
+    /// Whether [`Self::gate_session`] found the login it serves blocked.
+    pub fn session_blocked(&self) -> bool {
+        self.blocked
     }
 
     /// `$QUIP_STATE/claude-session`, which the doctor's calibration and

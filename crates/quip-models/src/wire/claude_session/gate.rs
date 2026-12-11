@@ -309,6 +309,19 @@ impl ClaudeSessionGate {
         &self.inner.store
     }
 
+    /// [`standing_block`] for `program`, with its kept record: why its
+    /// steps are refused before anything runs, when they are.
+    pub fn standing_block(
+        &self,
+        program: &Path,
+        detected: Option<&str>,
+    ) -> Option<(&'static str, String)> {
+        let record = BinaryIdentity::of(program)
+            .ok()
+            .and_then(|identity| self.inner.store.load(&identity.hash, &self.inner.quip));
+        standing_block(record.as_ref(), detected)
+    }
+
     /// The notices not yet handed out, each once.
     pub fn take_notices(&self) -> Vec<GateNotice> {
         std::mem::take(&mut *lock(&self.inner.notices))
@@ -690,6 +703,35 @@ fn first(failures: &[String]) -> &str {
     failures.first().map_or("unknown", String::as_str)
 }
 
+/// Why every step on a binary is refused before it calibrates or sends
+/// anything, as [`ClaudeSessionGate::prepare`] decides it (CT §12.3): the
+/// code and the message. `detected` is the version `claude --version`
+/// reported, `record` the binary's kept calibration record. A version
+/// older than the minimum is blocked; so is a record that failed, unless
+/// the detected version is another, which calibrates again. Reports use it
+/// to say a login is blocked without running a step.
+pub fn standing_block(
+    record: Option<&CalibrationRecord>,
+    detected: Option<&str>,
+) -> Option<(&'static str, String)> {
+    if let Some(version) = detected
+        && too_old(version)
+    {
+        return Some((VERSION_BLOCKED, version_blocked(version).message));
+    }
+    let record = record.filter(|record| !record.passed)?;
+    if detected.is_some_and(|detected| compare_versions(detected, &record.version).is_ne()) {
+        return None;
+    }
+    let error = blocked(record);
+    let code = if error.provider_code.as_deref() == Some(VERSION_BLOCKED) {
+        VERSION_BLOCKED
+    } else {
+        CALIBRATION_FAILED
+    };
+    Some((code, error.message))
+}
+
 fn version_blocked(version: &str) -> ModelError {
     refused(
         VERSION_BLOCKED,
@@ -783,5 +825,46 @@ mod tests {
         assert!(state.recalibrate && !state.after_drift);
         assert_eq!(state.act(1, Verdict::Block), Action::Block);
         assert_eq!(state.act(2, Verdict::DebugLog), Action::DebugLog);
+    }
+
+    /// What a report says before any step (CT §12.3): a version older than
+    /// the minimum, or a failed record that the detected version doesn't
+    /// replace, blocks every step.
+    #[test]
+    fn a_standing_block_is_what_prepare_refuses_before_anything_runs() {
+        let record = |version: &str, passed: bool, failures: &[&str]| CalibrationRecord {
+            version: version.into(),
+            passed,
+            failures: failures
+                .iter()
+                .map(|failure| (*failure).to_owned())
+                .collect(),
+            ..CalibrationRecord::default()
+        };
+        let (code, message) = standing_block(None, Some("2.1.100")).unwrap();
+        assert_eq!(code, VERSION_BLOCKED);
+        assert!(message.starts_with("Claude Code 2.1.100 is older than 2.1.299"));
+        assert_eq!(standing_block(None, Some("2.1.340")), None);
+        assert_eq!(standing_block(None, None), None);
+
+        let failed = record("2.1.340", false, &["resend probe"]);
+        let (code, message) = standing_block(Some(&failed), Some("2.1.340")).unwrap();
+        assert_eq!(code, CALIBRATION_FAILED);
+        assert!(message.contains("(resend probe)"), "{message}");
+        assert_eq!(
+            standing_block(Some(&failed), None).map(|(code, _)| code),
+            Some(CALIBRATION_FAILED)
+        );
+        // Another version behind the same path calibrates again.
+        assert_eq!(standing_block(Some(&failed), Some("2.1.341")), None);
+        assert_eq!(
+            standing_block(Some(&record("2.1.340", true, &[])), Some("2.1.340")),
+            None
+        );
+        let old = record("2.1.200", false, &["version"]);
+        assert_eq!(
+            standing_block(Some(&old), None).map(|(code, _)| code),
+            Some(VERSION_BLOCKED)
+        );
     }
 }

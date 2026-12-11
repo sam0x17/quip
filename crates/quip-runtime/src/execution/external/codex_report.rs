@@ -1121,6 +1121,41 @@ mod tests {
         for report in [direct, absent, piped] {
             assert!(!labels(&report).contains(KEY));
         }
+
+        // A daemon the pipe can't run on fails the check of the login it
+        // serves (CP §12.3), as the pipe refuses every request.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let check = |too_old: bool| {
+            let mut piped = report(CodexTransportSetting::CodexPipe, DaemonPresence::Running);
+            let pipe = piped.pipe.as_mut().unwrap();
+            pipe.login = Some("Codex's own login".into());
+            pipe.server = Some(DaemonReport {
+                version: Some(if too_old { "0.174.0" } else { "0.175.0" }.into()),
+                tested: !too_old,
+                too_old,
+                originator: None,
+            });
+            runtime.block_on(super::super::checks::codex_checks(
+                &mut piped,
+                &NoCodex,
+                super::super::checks::Mode::Check,
+            ))
+        };
+        let (lines, outcome) = check(true);
+        assert_eq!(outcome, super::super::checks::Outcome::Unusable);
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.name == "providers.codex.daemon"
+                    && line
+                        .detail
+                        .ends_with("the oldest the Codex pipe runs on (codex.pipe_version)")),
+            "{lines:?}"
+        );
+        let (_, outcome) = check(false);
+        assert_eq!(outcome, super::super::checks::Outcome::Ok);
     }
 
     #[test]
