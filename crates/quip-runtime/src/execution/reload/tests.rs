@@ -211,7 +211,11 @@ async fn a_slow_reload_answers_on_its_own_connection_and_holds_up_no_other() {
         panic!("expected the reloaded resources, got {reply:?}");
     };
     assert_eq!(reloaded.mcp, McpReload::Restarted);
-    assert_eq!(reloaded.inventory.skills.len(), SKILLS);
+    // The skills shipped with Quip are listed after the tree's.
+    assert_eq!(
+        reloaded.inventory.skills.len(),
+        SKILLS + quip_tools::skills::BUILTIN_SKILLS.len()
+    );
     assert!(reloaded.inventory.skill_diagnostics.is_empty());
 
     // The worker connection still holds the ephemeral chat.
