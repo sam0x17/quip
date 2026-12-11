@@ -3519,7 +3519,8 @@ value it does not take. These lines follow the chat flags' own warnings and
 errors, such as an invalid `--thinking` level, and come before the help or the
 version, so `quip --help --foo` exits 1. Other subcommands, and chat options
 that conflict, such as `--resume --continue`, keep the parser's own error and
-exit 2.
+exit 2, and so does a command line with more than 64 options the parser
+refuses.
 
 The reference CLI's resource, prompt and trust flags that Quip does not
 implement yet are refused with a reason rather than as unknown options, so a

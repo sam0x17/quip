@@ -43,6 +43,11 @@ const CHAT_SUBCOMMANDS: [&str; 2] = ["resume", "continue"];
 
 const LIST_MODELS: &str = "list-models";
 
+/// The most options clap may refuse on one command line before
+/// [`read_leniently`] gives up and clap's own error stands. Finding each
+/// one takes several more parses of the line.
+const MOST_REFUSED: usize = 64;
+
 /// A command line in the form clap parses, with what [`normalize`] changed
 /// in it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -249,8 +254,8 @@ pub enum Refused {
 /// names and each option clap refuses as unknown, as missing its value or,
 /// for an option with a fixed set of values, as given another one, with
 /// that value. Returns what it read and the options it left out, in
-/// command-line order, or `None` when another error remains, which then
-/// stands as clap reports it.
+/// command-line order, or `None` when another error remains, or more than
+/// [`MOST_REFUSED`] such options, which then stands as clap reports it.
 pub fn read_leniently(line: &Line, mut command: Command) -> Option<(ArgMatches, Vec<Refused>)> {
     // Where each argument left stood on the command line, since clap can
     // refuse a later argument before an earlier option's missing value.
@@ -263,8 +268,9 @@ pub fn read_leniently(line: &Line, mut command: Command) -> Option<(ArgMatches, 
         .unzip();
     let mut refused: Vec<(usize, Refused)> =
         line.unknown.iter().copied().zip(line.refused()).collect();
-    // Each pass leaves out at least one argument after the program name.
-    for _ in 0..args.len() {
+    // Each pass but the last leaves out at least one argument after the
+    // program name.
+    for _ in 0..args.len().min(MOST_REFUSED + 1) {
         let error = match command.try_get_matches_from_mut(&args) {
             Ok(matches) => {
                 refused.sort_by_key(|(position, _)| *position);
@@ -276,6 +282,12 @@ pub fn read_leniently(line: &Line, mut command: Command) -> Option<(ArgMatches, 
             Err(error) => error,
         };
         let failure = Failure::of(&error);
+        if !matches!(
+            failure.kind,
+            ErrorKind::UnknownArgument | ErrorKind::InvalidValue
+        ) {
+            return None;
+        }
         let at = stopped_at(&mut command, &args, &failure);
         let (problem, range) = classify(&error, &args, at, line.typed(positions[at]))?;
         refused.push((positions[range.start], problem));
@@ -302,6 +314,12 @@ impl Failure {
             value: context(error, ContextKind::InvalidValue),
         }
     }
+
+    /// Whether an option lacks its value, or was given an empty one, which
+    /// is how clap reports both.
+    fn is_missing_value(&self) -> bool {
+        self.kind == ErrorKind::InvalidValue && self.value.as_deref().is_none_or(str::is_empty)
+    }
 }
 
 fn context(error: &clap::Error, kind: ContextKind) -> Option<String> {
@@ -316,17 +334,51 @@ fn context(error: &clap::Error, kind: ContextKind) -> Option<String> {
 /// refuses, so every prefix that holds that argument fails the same way. A
 /// shorter prefix can fail the same way only by cutting an option off from
 /// its value, so the argument is the first of the last run of prefixes
-/// that fail as the whole line does.
+/// that fail as the whole line does. That takes a parse for each argument
+/// after it, except when no option lacks a value: then only the prefixes
+/// that hold the argument fail that way, and a binary search finds the
+/// shortest. Clap checks an option's value only after the arguments of a
+/// subcommand that follows it, which can fail otherwise in a shorter
+/// prefix, so [`classify`] makes sure the argument found holds the value.
 fn stopped_at(command: &mut Command, args: &[OsString], failure: &Failure) -> usize {
-    let mut at = args.len().saturating_sub(1);
-    while at > 1
-        && command
-            .try_get_matches_from_mut(&args[..at])
+    let fails = |end: usize| {
+        command
+            .try_get_matches_from_mut(&args[..end])
             .is_err_and(|error| Failure::of(&error) == *failure)
-    {
+    };
+    if failure.is_missing_value() {
+        last_run_start(args.len(), fails)
+    } else {
+        first_failing(args.len(), fails)
+    }
+}
+
+/// The index of the argument that starts the last run of prefixes of a
+/// line of `len` arguments for which `fails` holds, given the prefix's
+/// length, or 1, after the program name.
+fn last_run_start(len: usize, mut fails: impl FnMut(usize) -> bool) -> usize {
+    let mut at = len.saturating_sub(1);
+    while at > 1 && fails(at) {
         at -= 1;
     }
     at
+}
+
+/// The index of the last argument of the shortest prefix of a line of
+/// `len` arguments for which `fails` holds, when it holds for the prefixes
+/// at least that long alone, or 1, after the program name.
+fn first_failing(len: usize, mut fails: impl FnMut(usize) -> bool) -> usize {
+    // The program name alone parses, and the whole line fails.
+    let (mut parses, mut failing) = (1, len.max(2));
+    while failing - parses > 1 {
+        let middle = parses + (failing - parses) / 2;
+        if fails(middle) {
+            failing = middle;
+        } else {
+            parses = middle;
+        }
+    }
+    failing - 1
 }
 
 /// What clap refused at the argument `at`, which was typed as `typed`, and
@@ -351,13 +403,22 @@ fn classify(
             let value = context(error, ContextKind::InvalidValue).unwrap_or_default();
             let token = args.get(at)?.to_string_lossy();
             let is_option = token.starts_with('-') && token != "-";
+            // Clap checks an option's value only after the arguments of a
+            // subcommand that follows it, so the argument found can be one
+            // of those, which is then not the value refused.
             let (given, range) = if !is_option {
                 // Clap stopped at the value, which follows its option.
+                if token != value {
+                    return None;
+                }
                 (Some(value.clone()), at.checked_sub(1)?..at + 1)
             } else if let Some((_, attached)) = token
                 .strip_prefix("--")
                 .and_then(|long| long.split_once('='))
             {
+                if attached != value {
+                    return None;
+                }
                 (Some(attached.to_owned()), at..at + 1)
             } else {
                 match args.get(at + 1).map(|next| next.to_string_lossy()) {
@@ -668,6 +729,12 @@ mod tests {
                 &["hi"],
             ),
             (&["--tui-mode=wide", "hi"], vec![invalid("wide")], &["hi"]),
+            // Clap checks the value after the subcommand's arguments.
+            (
+                &["--tui-mode", "q", "resume", "-xt", "a", "--thinking"],
+                vec![invalid("q"), missing("--thinking")],
+                &[],
+            ),
             // Clap refuses `-x` before the missing value it follows.
             (
                 &["-y", "--tui-mode", "-x", "--foo"],
@@ -699,6 +766,82 @@ mod tests {
         assert_eq!(refused, [unknown("--foo")]);
         let (_, refused) = lenient(&["--model", "a"]).unwrap();
         assert!(refused.is_empty());
+    }
+
+    /// Where clap stopped is found by a binary search unless an option
+    /// lacks its value, and the search lands where the scan of every
+    /// prefix does.
+    #[test]
+    fn the_refused_argument_is_found_with_fewer_parses() {
+        let lines: &[&[&str]] = &[
+            &["--foo", "hello"],
+            &["hello", "world", "--foo=bar"],
+            &["hi", "-x", "-y"],
+            &["-pz", "hi"],
+            &["--tui-mode", "wide", "hi"],
+            &["--tui-mode=wide", "hi"],
+            &["--tui-mode", "regular", "--tui-mode", "wide"],
+            &["-y", "--tui-mode", "-x", "--foo"],
+            &["--model", "--foo", "--foo", "x"],
+            &["--model", "a", "--model", "b", "--bar", "c"],
+            &["-t", "--foo", "-x", "-t", "-y"],
+            &["--export", "a.jsonl", "b.html", "--foo"],
+            &["resume", "--foo", "-t"],
+            &["continue", "-p", "hi", "-x"],
+            &["-p", "hello", "-y", "--", "--foo"],
+            &["status", "--foo"],
+        ];
+        for argv in lines {
+            let args = line(argv).args;
+            let mut command = crate::Arguments::command();
+            let Err(error) = command.try_get_matches_from_mut(&args) else {
+                panic!("{argv:?}");
+            };
+            let failure = Failure::of(&error);
+            assert!(!failure.is_missing_value(), "{argv:?}");
+            let mut fails = |end: usize| {
+                command
+                    .try_get_matches_from_mut(&args[..end])
+                    .is_err_and(|error| Failure::of(&error) == failure)
+            };
+            let found = first_failing(args.len(), &mut fails);
+            assert_eq!(found, last_run_start(args.len(), &mut fails), "{argv:?}");
+            assert_eq!(found, stopped_at(&mut command, &args, &failure), "{argv:?}");
+        }
+        // With a long prompt after it, the binary search parses a prefix a
+        // few times rather than once for each word.
+        let words: Vec<String> = (0..4000).map(|word| word.to_string()).collect();
+        let args: Vec<OsString> = ["quip", "-x"]
+            .into_iter()
+            .map(OsString::from)
+            .chain(words.iter().map(OsString::from))
+            .collect();
+        let mut command = crate::Arguments::command();
+        let failure = Failure::of(&command.try_get_matches_from_mut(&args).unwrap_err());
+        let mut parses = 0;
+        let at = first_failing(args.len(), |end| {
+            parses += 1;
+            command
+                .try_get_matches_from_mut(&args[..end])
+                .is_err_and(|error| Failure::of(&error) == failure)
+        });
+        assert_eq!(at, 1);
+        assert!(parses <= 12, "{parses}");
+    }
+
+    /// Past the limit on refused options, clap's own error stands.
+    #[test]
+    fn a_lenient_read_gives_up_after_the_most_refused_options() {
+        let most = vec!["-x"; MOST_REFUSED];
+        let (_, refused) = lenient(&most).unwrap();
+        assert_eq!(refused, vec![unknown("-x"); MOST_REFUSED]);
+        let more = vec!["-x"; MOST_REFUSED + 1];
+        assert!(lenient(&more).is_none());
+        // The options the normalizer refused do not count.
+        let mut mixed = vec!["-ntt"; MOST_REFUSED];
+        mixed.extend(vec!["--foo"; MOST_REFUSED]);
+        let (_, refused) = lenient(&mixed).unwrap();
+        assert_eq!(refused.len(), 2 * MOST_REFUSED);
     }
 
     /// Any other error stands, as clap reports it.

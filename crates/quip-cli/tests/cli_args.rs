@@ -297,6 +297,8 @@ fn other_commands_and_conflicts_keep_the_parsers_error() {
             "'--ephemeral' cannot be used with '--continue'",
         ),
         (&["resume", "not-an-id"], "invalid value 'not-an-id'"),
+        // More options the parser refuses than the CLI looks for.
+        (&["-x"; 65][..], "unexpected argument '-x'"),
     ] {
         let output = fixture.run(arguments);
         assert_eq!(output.status.code(), Some(2), "{arguments:?}: {output:?}");
