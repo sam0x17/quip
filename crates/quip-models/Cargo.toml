@@ -39,6 +39,11 @@ name = "codex_pipe_audit"
 path = "tests/codex_pipe_audit.rs"
 required-features = ["fake-codex-appserver"]
 
+[[test]]
+name = "codex_pipe_calibration"
+path = "tests/codex_pipe_calibration.rs"
+required-features = ["fake-codex-appserver"]
+
 [dependencies]
 quip-types.workspace = true
 # Fits images to Codex's limits before the pipe sends them (CP §6.4).
@@ -48,7 +53,8 @@ quip-secrets.workspace = true
 quip-codex-pipe.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-tokio.workspace = true
+# `process`: calibration runs a private `codex app-server` (CP §12.2).
+tokio = { workspace = true, features = ["process"] }
 base64 = "0.22.1"
 bytes = "1.10.1"
 reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls"] }

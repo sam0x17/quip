@@ -34,10 +34,12 @@
 //! audit and calibration are C2's; selection and the surfaces C3's.
 
 mod audit;
+mod calibrate;
 mod catalog;
 mod encode;
 mod errors;
 mod lease;
+mod loopback;
 mod pipe;
 mod project;
 mod provider;
@@ -46,13 +48,18 @@ mod session;
 mod stream;
 
 pub use audit::{AGENTS_PREFIX, Scaffold, audit, check_item};
+pub use calibrate::{
+    CALIBRATION_DIR, CALIBRATION_LIMIT, CalibrationRecord, CalibrationStore, CalibrationTarget,
+    CodexBinary, MIN_CODEX_PIPE, TESTED_CODEX_PIPE, calibrate, find_binary, tested, too_old,
+};
 pub use catalog::{
     CatalogFile, PURE_CONTEXT_WINDOW, PURE_TRUNCATION_BYTES, PureCatalog, pure_entry,
 };
 pub use encode::{ImageFacts, ImageFormat, JPEG_QUALITY, check_pairs, fit_images};
 pub use errors::{LOGIN, LOGIN_MESSAGE, RATE_LIMIT_FLOOR_MS, retried_error, turn_error};
 pub use lease::{LEASE_DIR, LeaseRecord, has_leftovers};
-pub use pipe::{CodexPipe, PipeNotice, SweepReport};
+pub use loopback::{Loopback, MAX_REQUESTS, Reply};
+pub use pipe::{CALIBRATION_FAILED, CodexPipe, PipeNotice, SweepReport, VERSION_BLOCKED};
 pub use project::{
     CHUNK_BYTES, INJECT_ENVELOPE_BYTES, ITEM_TOO_LARGE, MAX_ITEM_BYTES, Projected, check_items,
     chunk, history_name, limits_for, measure, project, project_response,

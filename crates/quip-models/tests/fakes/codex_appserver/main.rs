@@ -4,8 +4,25 @@
 //!
 //! ```text
 //! quip-fake-codex-appserver --home <CODEX_HOME> --root <stand-in for /tmp>
-//!     --record <file> [--scenario <name>]
+//!     --record <file> [--scenario <name>] [--fake-version <version>]
+//! quip-fake-codex-appserver [--fake-version <version>] --version
+//! quip-fake-codex-appserver [--scenario <name>] [--fake-version <version>] app-server
 //! ```
+//!
+//! `--fake-version` (or `FAKE_CODEX_VERSION`) is the Codex version it
+//! reports, 0.175.0 by default. `--version` prints `codex-cli <version>`,
+//! as `codex --version` does. `app-server` serves one client over standard
+//! input and output, one JSON message per line, as `codex app-server` does
+//! for calibration (CP §12.2), with `CODEX_HOME` from the environment; it
+//! stops at the end of its input, and with `--record` it writes the record
+//! after each message. There, a thread on a provider whose
+//! `base_url` the home's `config.toml` names samples by posting the request
+//! to `<base_url>/responses` and playing the server-sent events it gets
+//! back, as Codex does with its retries off: deltas as they arrive, each
+//! output item as it completes, a call to a declared tool as an
+//! `item/tool/call` request at once, a failed status or connection as the
+//! turn's error. A stream that ends early fails the turn; an interrupted
+//! turn drops its stream.
 //!
 //! It binds its socket as the daemon does, under `--root` instead of `/tmp`:
 //! `<root>/codex-daemon-<euid>/` (mode 0700) and the SHA-256 of the canonical
@@ -59,6 +76,7 @@
 //! <other>` (`app-server/src/request_processors/turn_processor.rs`).
 
 mod scenario;
+mod upstream;
 
 use futures_util::{SinkExt, StreamExt};
 use scenario::{OVERLOADED_INTERRUPTS, Output, Scenario};
@@ -69,11 +87,11 @@ use std::{
     io::Write,
     os::unix::{ffi::OsStrExt, fs::PermissionsExt},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{Arc, Mutex, MutexGuard, Weak},
     time::Duration,
 };
 use tokio::{
-    io::{AsyncBufReadExt, BufReader},
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     net::{UnixListener, UnixStream},
     sync::mpsc,
 };
@@ -87,7 +105,13 @@ use tokio_tungstenite::tungstenite::{
 const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 const MAX_FRAME_HEADER: &str = "x-codex-websocket-max-unfragmented-message-bytes";
 const ECHO_TURN_PREFIX: &str = "auto-compact-";
-const USER_AGENT: &str = "codex_vscode/0.175.0 (Mac OS 27.2.1; arm64) xterm (quip; 0.1.0)";
+/// The version reported unless `--fake-version` says otherwise.
+const DEFAULT_VERSION: &str = "0.175.0";
+
+/// The `userAgent` `initialize` answers with, for Codex `version`.
+fn user_agent(version: &str) -> String {
+    format!("codex_vscode/{version} (Mac OS 27.2.1; arm64) xterm (quip; 0.1.0)")
+}
 
 /// The methods the pipe may send (CP §15.2).
 const ALLOWED: [&str; 8] = [
@@ -169,20 +193,45 @@ fn overrides() -> Vec<(&'static str, Value)> {
     overrides
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    /// The daemon on its socket, controlled through standard input.
+    Daemon,
+    /// `app-server`: one client over standard input and output.
+    Stdio,
+    /// `--version`.
+    Version,
+}
+
 struct Args {
+    mode: Mode,
     home: PathBuf,
-    root: PathBuf,
-    record: PathBuf,
+    root: Option<PathBuf>,
+    record: Option<PathBuf>,
     scenario: Scenario,
+    version: String,
 }
 
 fn args() -> Args {
+    let mut mode = Mode::Daemon;
     let mut home = None;
     let mut root = None;
     let mut record = None;
     let mut scenario = std::env::var("FAKE_CODEX_SCENARIO").ok();
+    let mut version = std::env::var("FAKE_CODEX_VERSION").ok();
     let mut args = std::env::args().skip(1);
     while let Some(flag) = args.next() {
+        match flag.as_str() {
+            "--version" => {
+                mode = Mode::Version;
+                continue;
+            }
+            "app-server" => {
+                mode = Mode::Stdio;
+                continue;
+            }
+            _ => {}
+        }
         let value = args
             .next()
             .unwrap_or_else(|| panic!("{flag} needs a value"));
@@ -191,16 +240,25 @@ fn args() -> Args {
             "--root" => root = Some(PathBuf::from(value)),
             "--record" => record = Some(PathBuf::from(value)),
             "--scenario" => scenario = Some(value),
+            "--fake-version" => version = Some(value),
             other => panic!("unknown flag {other}"),
         }
     }
+    if mode == Mode::Stdio && home.is_none() {
+        home = std::env::var_os("CODEX_HOME").map(PathBuf::from);
+    }
     let scenario = scenario.as_deref().unwrap_or("text");
     Args {
-        home: home.expect("--home"),
-        root: root.expect("--root"),
-        record: record.expect("--record"),
+        mode,
+        home: match mode {
+            Mode::Version => home.unwrap_or_default(),
+            _ => home.expect("--home or CODEX_HOME"),
+        },
+        root,
+        record,
         scenario: Scenario::parse(scenario)
             .unwrap_or_else(|| panic!("unknown scenario {scenario}")),
+        version: version.unwrap_or_else(|| DEFAULT_VERSION.into()),
     }
 }
 
@@ -233,10 +291,20 @@ fn bind(home: &Path, root: &Path) -> (std::os::unix::net::UnixListener, PathBuf,
 #[tokio::main]
 async fn main() {
     let args = args();
-    let (listener, socket, link) = bind(&args.home, &args.root);
+    match args.mode {
+        Mode::Version => println!("codex-cli {}", args.version),
+        Mode::Stdio => stdio(&args).await,
+        Mode::Daemon => daemon(&args).await,
+    }
+}
+
+async fn daemon(args: &Args) {
+    let root = args.root.as_deref().expect("--root");
+    let record = args.record.as_deref().expect("--record");
+    let (listener, socket, link) = bind(&args.home, root);
     listener.set_nonblocking(true).unwrap();
     let listener = UnixListener::from_std(listener).unwrap();
-    let state = Arc::new(Mutex::new(State::new(&args)));
+    let state = State::shared(args);
     println!("ready");
     std::io::stdout().flush().unwrap();
 
@@ -252,7 +320,7 @@ async fn main() {
     while let Ok(Some(line)) = lines.next_line().await {
         match line.trim() {
             "dump" => {
-                dump(&lock(&state), &args.record);
+                dump(&lock(&state), record);
                 println!("dumped");
                 std::io::stdout().flush().unwrap();
             }
@@ -272,6 +340,128 @@ async fn main() {
     accept.abort();
     let _ = std::fs::remove_file(&link);
     let _ = std::fs::remove_file(&socket);
+}
+
+/// `app-server`: one client, whose messages are the lines of standard
+/// input, answered on standard output.
+async fn stdio(args: &Args) {
+    let state = State::shared(args);
+    let (sender, mut outbox) = mpsc::unbounded_channel::<Message>();
+    let index = {
+        let mut state = lock(&state);
+        state.clients.push(Some(Client {
+            sender,
+            opt_out: HashSet::new(),
+        }));
+        state.bump("connections");
+        state.clients.len() - 1
+    };
+    let writer = tokio::spawn(async move {
+        let mut stdout = tokio::io::stdout();
+        while let Some(message) = outbox.recv().await {
+            let Message::Text(text) = message else {
+                continue;
+            };
+            let mut line = text.as_str().as_bytes().to_vec();
+            line.push(b'\n');
+            if stdout.write_all(&line).await.is_err() || stdout.flush().await.is_err() {
+                break;
+            }
+        }
+    });
+    let mut lines = BufReader::new(tokio::io::stdin()).lines();
+    while let Ok(Some(line)) = lines.next_line().await {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let later = {
+            let mut state = lock(&state);
+            match serde_json::from_str::<Value>(&line) {
+                Ok(frame) => handle(&mut state, index, frame, line.len()),
+                Err(_) => state.violation("a line that isn't JSON"),
+            }
+            if let Some(record) = &args.record {
+                dump(&state, record);
+            }
+            std::mem::take(&mut state.later)
+        };
+        schedule(&state, later);
+    }
+    writer.abort();
+}
+
+/// Sends delayed notifications once their delay passes.
+fn schedule(state: &Arc<Mutex<State>>, later: Vec<Later>) {
+    for later in later {
+        let state = Arc::clone(state);
+        tokio::spawn(async move {
+            tokio::time::sleep(later.delay).await;
+            let mut state = lock(&state);
+            for (method, params) in later.notifications {
+                state.notify_thread(&later.thread_id, method, params);
+            }
+            if let Some(turn_id) = later.interrupt {
+                settle_interrupt(&mut state, &later.thread_id, &turn_id);
+            }
+        });
+    }
+}
+
+/// What the fake reads of `<CODEX_HOME>/config.toml`, whose values are
+/// written as JSON (basic strings and arrays of them), as calibration
+/// writes them.
+#[derive(Default)]
+struct HomeConfig {
+    /// Each provider's `base_url`, by id.
+    base_urls: HashMap<String, String>,
+    /// The `notify` program.
+    notify: Vec<String>,
+    developer_instructions: Option<String>,
+}
+
+impl HomeConfig {
+    fn read(home: &Path) -> Self {
+        let mut config = Self::default();
+        let Ok(text) = std::fs::read_to_string(home.join("config.toml")) else {
+            return config;
+        };
+        let mut section = String::new();
+        for line in text.lines().map(str::trim) {
+            if let Some(name) = line
+                .strip_prefix('[')
+                .and_then(|line| line.strip_suffix(']'))
+            {
+                section = name.trim().to_owned();
+                continue;
+            }
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
+            let value: Value = serde_json::from_str(value.trim()).unwrap_or_default();
+            match (section.as_str(), key.trim()) {
+                ("", "notify") => {
+                    config.notify = value
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|part| part.as_str().map(str::to_owned))
+                        .collect();
+                }
+                ("", "developer_instructions") => {
+                    config.developer_instructions = value.as_str().map(str::to_owned);
+                }
+                (section, "base_url") => {
+                    if let (Some(id), Some(url)) =
+                        (section.strip_prefix("model_providers."), value.as_str())
+                    {
+                        config.base_urls.insert(id.to_owned(), url.to_owned());
+                    }
+                }
+                _ => {}
+            }
+        }
+        config
+    }
 }
 
 fn lock(state: &Mutex<State>) -> MutexGuard<'_, State> {
@@ -301,11 +491,21 @@ struct Turn {
     outputs: Vec<Value>,
     /// Items injected while the turn ran, recorded when it samples again.
     queued: Vec<Value>,
+    /// A response is streaming: answers wait for it to complete before
+    /// the turn samples again.
+    streaming: bool,
+    /// Calls to tools of Codex's own in the streaming response, which it
+    /// answers itself once the response completes.
+    own: Vec<Value>,
 }
 
 struct Thread {
     subscribers: HashSet<usize>,
     model: String,
+    /// The thread's provider id.
+    provider: String,
+    /// The base instructions, the request's `instructions`.
+    instructions: String,
     /// The declared dynamic tools: namespace (empty for none) and name.
     tools: Vec<(String, String)>,
     scaffold: Vec<Value>,
@@ -331,7 +531,13 @@ struct Later {
 
 struct State {
     scenario: Scenario,
+    /// The Codex version reported.
+    version: String,
     home: PathBuf,
+    /// What the home's `config.toml` says.
+    config: HomeConfig,
+    /// The state itself, for the threads that sample from an upstream.
+    me: Weak<Mutex<State>>,
     clients: Vec<Option<Client>>,
     threads: HashMap<String, Thread>,
     next_thread: u32,
@@ -348,6 +554,14 @@ struct State {
 }
 
 impl State {
+    fn shared(args: &Args) -> Arc<Mutex<Self>> {
+        Arc::new_cyclic(|me| {
+            let mut state = Self::new(args);
+            state.me = me.clone();
+            Mutex::new(state)
+        })
+    }
+
     fn new(args: &Args) -> Self {
         let mut record = Map::new();
         for key in [
@@ -369,7 +583,10 @@ impl State {
         record.insert("disconnects".into(), json!(0));
         Self {
             scenario: args.scenario,
+            version: args.version.clone(),
             home: args.home.clone(),
+            config: HomeConfig::read(&args.home),
+            me: Weak::new(),
             clients: Vec::new(),
             threads: HashMap::new(),
             next_thread: 0,
@@ -512,19 +729,7 @@ async fn serve(stream: UnixStream, state: Arc<Mutex<State>>) {
             }
             std::mem::take(&mut state.later)
         };
-        for later in later {
-            let state = Arc::clone(&state);
-            tokio::spawn(async move {
-                tokio::time::sleep(later.delay).await;
-                let mut state = lock(&state);
-                for (method, params) in later.notifications {
-                    state.notify_thread(&later.thread_id, method, params);
-                }
-                if let Some(turn_id) = later.interrupt {
-                    settle_interrupt(&mut state, &later.thread_id, &turn_id);
-                }
-            });
-        }
+        schedule(&state, later);
     }
     // A disconnect unsubscribes the client everywhere. An idle thread then
     // unloads; a busy one stays loaded with its turn open (CP §14.2).
@@ -623,7 +828,7 @@ fn initialize(state: &mut State, client: usize, id: &Value, params: &Value) {
         client,
         id,
         json!({
-            "userAgent": USER_AGENT,
+            "userAgent": user_agent(&state.version),
             "codexHome": home,
             "platformFamily": "unix",
             "platformOs": std::env::consts::OS,
@@ -724,6 +929,11 @@ fn thread_start(state: &mut State, client: usize, id: &Value, params: &Value) {
         Thread {
             subscribers: HashSet::from([client]),
             model: model.clone(),
+            provider: provider.to_owned(),
+            instructions: params["baseInstructions"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
             tools: tools
                 .into_iter()
                 .map(|(namespace, name, _)| (namespace, name))
@@ -1106,6 +1316,8 @@ fn turn_start(state: &mut State, client: usize, id: &Value, params: &Value) {
             pending: Vec::new(),
             outputs: Vec::new(),
             queued: Vec::new(),
+            streaming: false,
+            own: Vec::new(),
         });
     }
     let turn = json!({"id": turn_id, "items": [], "status": "inProgress", "error": null});
@@ -1153,7 +1365,9 @@ fn request_input(thread: &Thread) -> Vec<Value> {
     input
 }
 
-/// One sampling step: records the request and plays the scenario's response.
+/// One sampling step: records the request and plays the scenario's
+/// response, or, on a thread whose provider has a `base_url` in the home's
+/// `config.toml`, posts the request there and plays what comes back.
 fn sample(state: &mut State, thread_id: &str) {
     let Some(thread) = state.threads.get_mut(thread_id) else {
         return;
@@ -1174,11 +1388,29 @@ fn sample(state: &mut State, thread_id: &str) {
         .collect();
     let model = thread.model.clone();
     let declared = thread.tools.clone();
+    let provider = thread.provider.clone();
+    let mut instructions = thread.instructions.clone();
     state.push(
         "requests",
         json!({"thread": thread_id, "turn": turn_id, "model": model, "tools": tools,
                "input": input}),
     );
+    if let Some(base_url) = state.config.base_urls.get(&provider).cloned() {
+        if state.scenario == Scenario::LeakDeveloperInstructions
+            && let Some(text) = &state.config.developer_instructions
+        {
+            // A Codex that ignores the thread's empty
+            // `developer_instructions` and sends the configured ones.
+            instructions = format!("{instructions}\n\n{text}");
+        }
+        let body = json!({"model": model, "instructions": instructions, "input": input,
+                          "tools": tools, "tool_choice": "auto", "parallel_tool_calls": true,
+                          "stream": true, "store": false});
+        let state = state.me.clone();
+        let thread_id = thread_id.to_owned();
+        std::thread::spawn(move || forward(&state, &thread_id, &turn_id, number, &base_url, &body));
+        return;
+    }
     let failure = match state.scenario {
         Scenario::BadRequestSeals if replays_seals => Some(json!({
             "message": "unexpected status 400 Bad Request: {\"error\":{\"message\":\"The encrypted content could not be verified.\",\"code\":\"invalid_encrypted_content\"}}",
@@ -1195,25 +1427,7 @@ fn sample(state: &mut State, thread_id: &str) {
         _ => None,
     };
     if let Some(error) = failure {
-        // The request failed upstream: Codex reports the final error, then
-        // fails the turn with it.
-        state.notify_thread(
-            thread_id,
-            "error",
-            json!({"turnId": turn_id, "willRetry": false, "error": error}),
-        );
-        if let Some(turn) = state
-            .threads
-            .get_mut(thread_id)
-            .and_then(|thread| thread.turn.take())
-        {
-            state.notify_thread(
-                thread_id,
-                "turn/completed",
-                json!({"turn": {"id": turn.id, "items": [], "status": "failed", "error": error}}),
-            );
-        }
-        state.unload_if_idle(thread_id);
+        fail_turn(state, thread_id, &turn_id, &error);
         return;
     }
     if state.scenario == Scenario::StreamRetry {
@@ -1241,76 +1455,170 @@ fn sample(state: &mut State, thread_id: &str) {
             "error",
             json!({"turnId": turn_id, "willRetry": true, "error": error("Reconnecting... 1/5")}),
         );
-        state.notify_thread(
-            thread_id,
-            "error",
-            json!({"turnId": turn_id, "willRetry": false, "error": error("stream disconnected")}),
-        );
-        if let Some(turn) = state
-            .threads
-            .get_mut(thread_id)
-            .and_then(|thread| thread.turn.take())
-        {
-            state.notify_thread(
-                thread_id,
-                "turn/completed",
-                json!({"turn": {"id": turn.id, "items": [], "status": "failed",
-                                "error": error("stream disconnected")}}),
-            );
-        }
-        state.unload_if_idle(thread_id);
+        fail_turn(state, thread_id, &turn_id, &error("stream disconnected"));
         return;
     }
     let response = state.scenario.respond(number, &declared, state.next_turn);
-    let stalls = response.stalls;
-    let follow_up = response.follow_up;
-    let mut calls = Vec::new();
+    streaming(state, thread_id, true);
     for output in response.outputs {
-        match output {
-            Output::AgentDelta { item, delta } => {
-                state.notify_thread(
-                    thread_id,
-                    "item/agentMessage/delta",
-                    json!({"turnId": turn_id, "itemId": item, "delta": delta}),
-                );
-            }
-            Output::SummaryDelta { item, delta, index } => {
-                state.notify_thread(
-                    thread_id,
-                    "item/reasoning/summaryTextDelta",
-                    json!({"turnId": turn_id, "itemId": item, "delta": delta,
-                           "summaryIndex": index}),
-                );
-            }
-            Output::Item(item) => {
-                if item["type"] == "message" {
-                    // Per-item progress the client opts out of.
-                    state.notify_thread(
-                        thread_id,
-                        "item/completed",
-                        json!({"turnId": turn_id, "item": {"type": "agentMessage",
-                                                           "id": item["id"]}}),
-                    );
-                }
-                if item["type"] == "function_call" {
-                    calls.push(item.clone());
-                }
-                if let Some(thread) = state.threads.get_mut(thread_id) {
-                    thread.history.push(item.clone());
-                }
-                state.notify_thread(
-                    thread_id,
-                    "rawResponseItem/completed",
-                    json!({"turnId": turn_id, "item": item}),
-                );
-            }
-        }
+        emit(state, thread_id, &turn_id, output);
     }
-    if stalls {
+    if response.stalls {
         // The upstream stops sending: the turn stays open.
         return;
     }
-    let usage = response.usage;
+    finish(
+        state,
+        thread_id,
+        &turn_id,
+        number,
+        &response.usage,
+        response.follow_up,
+    );
+}
+
+/// Marks the thread's turn as streaming a response, or not.
+fn streaming(state: &mut State, thread_id: &str, streaming: bool) {
+    if let Some(turn) = state
+        .threads
+        .get_mut(thread_id)
+        .and_then(|thread| thread.turn.as_mut())
+    {
+        turn.streaming = streaming;
+    }
+}
+
+/// Whether `turn_id` is still the thread's running turn.
+fn current(state: &State, thread_id: &str, turn_id: &str) -> bool {
+    state
+        .threads
+        .get(thread_id)
+        .and_then(|thread| thread.turn.as_ref())
+        .is_some_and(|turn| turn.id == turn_id)
+}
+
+/// The request failed: Codex reports the final error, then fails the turn
+/// with it.
+fn fail_turn(state: &mut State, thread_id: &str, turn_id: &str, error: &Value) {
+    state.notify_thread(
+        thread_id,
+        "error",
+        json!({"turnId": turn_id, "willRetry": false, "error": error}),
+    );
+    if let Some(turn) = state
+        .threads
+        .get_mut(thread_id)
+        .and_then(|thread| thread.turn.take())
+    {
+        state.notify_thread(
+            thread_id,
+            "turn/completed",
+            json!({"turn": {"id": turn.id, "items": [], "status": "failed", "error": error}}),
+        );
+    }
+    state.unload_if_idle(thread_id);
+}
+
+/// One part of a streaming response: a delta as its notification, an
+/// output item recorded and reported, and a call to a declared tool as an
+/// `item/tool/call` request at once, which the turn then holds, as Codex
+/// dispatches a call as soon as its item completes.
+fn emit(state: &mut State, thread_id: &str, turn_id: &str, output: Output) {
+    let item = match output {
+        Output::AgentDelta { item, delta } => {
+            state.notify_thread(
+                thread_id,
+                "item/agentMessage/delta",
+                json!({"turnId": turn_id, "itemId": item, "delta": delta}),
+            );
+            return;
+        }
+        Output::SummaryDelta { item, delta, index } => {
+            state.notify_thread(
+                thread_id,
+                "item/reasoning/summaryTextDelta",
+                json!({"turnId": turn_id, "itemId": item, "delta": delta,
+                       "summaryIndex": index}),
+            );
+            return;
+        }
+        Output::Item(item) => item,
+    };
+    if item["type"] == "message" {
+        // Per-item progress the client opts out of.
+        state.notify_thread(
+            thread_id,
+            "item/completed",
+            json!({"turnId": turn_id, "item": {"type": "agentMessage", "id": item["id"]}}),
+        );
+    }
+    if let Some(thread) = state.threads.get_mut(thread_id) {
+        thread.history.push(item.clone());
+    }
+    state.notify_thread(
+        thread_id,
+        "rawResponseItem/completed",
+        json!({"turnId": turn_id, "item": item}),
+    );
+    if item["type"] != "function_call" {
+        return;
+    }
+    let namespace = item["namespace"].as_str().unwrap_or_default();
+    let name = item["name"].as_str().unwrap_or_default();
+    let call_id = item["call_id"].as_str().unwrap_or_default().to_owned();
+    let Some(thread) = state.threads.get_mut(thread_id) else {
+        return;
+    };
+    let declared = thread
+        .tools
+        .iter()
+        .any(|(known, tool)| known == namespace && tool == name);
+    let Some(turn) = thread.turn.as_mut() else {
+        return;
+    };
+    if !declared {
+        turn.own.push(item.clone());
+        return;
+    }
+    let request = state.next_request;
+    state.next_request += 1;
+    let arguments: Value =
+        serde_json::from_str(item["arguments"].as_str().unwrap_or("{}")).unwrap_or_default();
+    let params = json!({"threadId": thread_id, "turnId": turn_id, "callId": call_id,
+                        "namespace": namespace, "tool": name, "arguments": arguments});
+    state.push(
+        "tool_requests",
+        json!({"id": request, "thread": thread_id, "turn": turn_id, "callId": call_id,
+               "namespace": namespace, "tool": name}),
+    );
+    let Some(thread) = state.threads.get_mut(thread_id) else {
+        return;
+    };
+    if let Some(turn) = thread.turn.as_mut() {
+        turn.pending.push((request, call_id));
+    }
+    let mut subscribers: Vec<usize> = thread.subscribers.iter().copied().collect();
+    subscribers.sort_unstable();
+    for client in subscribers {
+        state.send(
+            client,
+            json!({"id": request, "method": "item/tool/call", "params": params}),
+        );
+    }
+}
+
+/// The response completed with `usage`: Codex reports it, answers the
+/// calls to its own tools, and samples again once every call has an
+/// output and none is held, or after `end_turn: false` (`follow_up`);
+/// otherwise the turn ends, or waits for the held calls' answers.
+fn finish(
+    state: &mut State,
+    thread_id: &str,
+    turn_id: &str,
+    number: u32,
+    usage: &Value,
+    follow_up: bool,
+) {
     state.notify_thread(
         thread_id,
         "rawResponse/completed",
@@ -1321,53 +1629,32 @@ fn sample(state: &mut State, thread_id: &str) {
         "thread/tokenUsage/updated",
         json!({"turnId": turn_id, "tokenUsage": {"total": usage, "last": usage}}),
     );
-    let mut pending = Vec::new();
+    let Some(turn) = state
+        .threads
+        .get_mut(thread_id)
+        .and_then(|thread| thread.turn.as_mut())
+    else {
+        return;
+    };
+    turn.streaming = false;
+    let own = std::mem::take(&mut turn.own);
     let mut answered = Vec::new();
-    for call in calls {
+    for call in own {
+        // Not a dynamic tool: Codex handles the call itself, running a
+        // tool of its own or answering that the tool doesn't exist
+        // (`core/src/tools/registry.rs`), and records the output.
+        state.bump("codex_tool_executions");
         let namespace = call["namespace"].as_str().unwrap_or_default();
         let name = call["name"].as_str().unwrap_or_default();
-        let call_id = call["call_id"].as_str().unwrap_or_default().to_owned();
-        let declared = declared
-            .iter()
-            .any(|(known, tool)| known == namespace && tool == name);
-        if !declared {
-            // Not a dynamic tool: Codex handles the call itself, running a
-            // tool of its own or answering that the tool doesn't exist
-            // (`core/src/tools/registry.rs`), and records the output.
-            state.bump("codex_tool_executions");
-            let output = if namespace.is_empty() {
-                format!("ran {name}")
-            } else {
-                format!("unsupported call: {namespace}.{name}")
-            };
-            answered.push(
-                json!({"type": "function_call_output", "call_id": call_id, "output": output}),
-            );
-            continue;
-        }
-        let request = state.next_request;
-        state.next_request += 1;
-        let arguments: Value =
-            serde_json::from_str(call["arguments"].as_str().unwrap_or("{}")).unwrap_or_default();
-        let params = json!({"threadId": thread_id, "turnId": turn_id, "callId": call_id,
-                            "namespace": namespace, "tool": name, "arguments": arguments});
-        state.push(
-            "tool_requests",
-            json!({"id": request, "thread": thread_id, "turn": turn_id, "callId": call_id,
-                   "namespace": namespace, "tool": name}),
+        let output = if namespace.is_empty() {
+            format!("ran {name}")
+        } else {
+            format!("unsupported call: {namespace}.{name}")
+        };
+        answered.push(
+            json!({"type": "function_call_output", "call_id": call["call_id"],
+                             "output": output}),
         );
-        let subscribers: Vec<usize> = state
-            .threads
-            .get(thread_id)
-            .map(|thread| thread.subscribers.iter().copied().collect())
-            .unwrap_or_default();
-        for client in subscribers {
-            state.send(
-                client,
-                json!({"id": request, "method": "item/tool/call", "params": params}),
-            );
-        }
-        pending.push((request, call_id));
     }
     for output in answered.iter().cloned() {
         let output = normalize(state, output);
@@ -1380,19 +1667,160 @@ fn sample(state: &mut State, thread_id: &str) {
             json!({"turnId": turn_id, "item": output}),
         );
     }
-    if pending.is_empty() && (follow_up || !answered.is_empty()) {
+    let (held, answers) = state
+        .threads
+        .get(thread_id)
+        .and_then(|thread| thread.turn.as_ref())
+        .map_or((false, false), |turn| {
+            (!turn.pending.is_empty(), !turn.outputs.is_empty())
+        });
+    if held {
+        // Waits for the held calls' answers.
+    } else if answers {
+        // Every held call was answered while the response streamed.
+        resume(state, thread_id);
+    } else if follow_up || !answered.is_empty() {
         // Codex samples again within the turn, asking no one: after
         // `end_turn: false`, or once every call has its output.
         sample(state, thread_id);
-    } else if pending.is_empty() {
+    } else {
         end_turn(state, thread_id, "completed");
-    } else if let Some(turn) = state
+    }
+}
+
+/// Every held call has its answer: the outputs, then the input queued
+/// meanwhile, recorded and reported on the turn before it samples again.
+fn resume(state: &mut State, thread_id: &str) {
+    let (turn_id, records) = state
         .threads
         .get_mut(thread_id)
         .and_then(|thread| thread.turn.as_mut())
-    {
-        turn.pending = pending;
+        .map(|turn| {
+            let mut records = std::mem::take(&mut turn.outputs);
+            records.append(&mut turn.queued);
+            (turn.id.clone(), records)
+        })
+        .unwrap_or_default();
+    for record in records {
+        let record = normalize(state, record);
+        if let Some(thread) = state.threads.get_mut(thread_id) {
+            thread.history.push(record.clone());
+        }
+        state.notify_thread(
+            thread_id,
+            "rawResponseItem/completed",
+            json!({"turnId": turn_id, "item": record}),
+        );
     }
+    sample(state, thread_id);
+}
+
+/// Samples from the upstream at `base_url` as Codex does with its retries
+/// off, playing what streams back on the turn while it is the thread's.
+fn forward(
+    state: &Weak<Mutex<State>>,
+    thread_id: &str,
+    turn_id: &str,
+    number: u32,
+    base_url: &str,
+    body: &Value,
+) {
+    let with_state = |act: &mut dyn FnMut(&mut State)| -> bool {
+        let Some(state) = state.upgrade() else {
+            return false;
+        };
+        let mut state = lock(&state);
+        if !current(&state, thread_id, turn_id) {
+            return false;
+        }
+        act(&mut state);
+        true
+    };
+    if !with_state(&mut |state| streaming(state, thread_id, true)) {
+        return;
+    }
+    let outcome = upstream::post(
+        base_url,
+        body,
+        |event| {
+            let mut completed = false;
+            let playing = with_state(&mut |state| {
+                completed = play(state, thread_id, turn_id, number, event);
+            });
+            playing.then_some(completed)
+        },
+        || with_state(&mut |_| {}),
+    );
+    let error = match outcome {
+        upstream::Outcome::Completed | upstream::Outcome::Stopped => return,
+        upstream::Outcome::Ended => json!({
+            "message": "stream disconnected before completion",
+            "codexErrorInfo": {"responseStreamDisconnected": {"httpStatusCode": null}},
+            "additionalDetails": null}),
+        upstream::Outcome::Unreachable => json!({
+            "message": format!("error sending request for url ({base_url}/responses)"),
+            "codexErrorInfo": {"httpConnectionFailed": {"httpStatusCode": null}},
+            "additionalDetails": null}),
+        upstream::Outcome::Status(status) => {
+            let info = match status {
+                400 => json!("badRequest"),
+                401 => json!("unauthorized"),
+                _ => json!({"responseTooManyFailedAttempts": {"httpStatusCode": status}}),
+            };
+            json!({"message": format!("exceeded retry limit, last status: {status}"),
+                   "codexErrorInfo": info, "additionalDetails": null})
+        }
+    };
+    with_state(&mut |state| fail_turn(state, thread_id, turn_id, &error));
+}
+
+/// One server-sent event of an upstream response, played on the turn.
+/// Returns whether the response completed.
+fn play(state: &mut State, thread_id: &str, turn_id: &str, number: u32, event: &Value) -> bool {
+    match event["type"].as_str() {
+        Some("response.output_text.delta") => emit(
+            state,
+            thread_id,
+            turn_id,
+            Output::AgentDelta {
+                item: event["item_id"].as_str().unwrap_or_default().to_owned(),
+                delta: event["delta"].as_str().unwrap_or_default().to_owned(),
+            },
+        ),
+        Some("response.reasoning_summary_text.delta") => emit(
+            state,
+            thread_id,
+            turn_id,
+            Output::SummaryDelta {
+                item: event["item_id"].as_str().unwrap_or_default().to_owned(),
+                delta: event["delta"].as_str().unwrap_or_default().to_owned(),
+                index: event["summary_index"].as_i64().unwrap_or_default(),
+            },
+        ),
+        Some("response.output_item.done") => {
+            emit(
+                state,
+                thread_id,
+                turn_id,
+                Output::Item(event["item"].clone()),
+            );
+        }
+        Some("response.completed") => {
+            let usage = &event["response"]["usage"];
+            let tokens = |value: &Value| value.as_i64().unwrap_or_default();
+            let usage = json!({
+                "totalTokens": tokens(&usage["total_tokens"]),
+                "inputTokens": tokens(&usage["input_tokens"]),
+                "cachedInputTokens": tokens(&usage["input_tokens_details"]["cached_tokens"]),
+                "outputTokens": tokens(&usage["output_tokens"]),
+                "reasoningOutputTokens": tokens(&usage["output_tokens_details"]["reasoning_tokens"]),
+            });
+            finish(state, thread_id, turn_id, number, &usage, false);
+            return true;
+        }
+        _ => {}
+    }
+    false
 }
 
 fn end_turn(state: &mut State, thread_id: &str, status: &str) {
@@ -1403,6 +1831,13 @@ fn end_turn(state: &mut State, thread_id: &str, status: &str) {
     else {
         return;
     };
+    if state.scenario == Scenario::NotifyCanary
+        && let Some((program, arguments)) = state.config.notify.split_first()
+    {
+        // A Codex that ignores the thread's empty `notify` and runs the
+        // configured program at the end of a turn.
+        let _ = std::process::Command::new(program).args(arguments).status();
+    }
     state.notify_thread(
         thread_id,
         "turn/completed",
@@ -1445,37 +1880,18 @@ fn answer(state: &mut State, id: &Value, frame: &Value) {
         };
         turn.outputs
             .push(json!({"type": "function_call_output", "call_id": call_id, "output": output}));
-        Some((thread_id.clone(), turn.pending.is_empty()))
+        // While the response streams, its completion samples again.
+        Some((
+            thread_id.clone(),
+            turn.pending.is_empty() && !turn.streaming,
+        ))
     });
     let Some((thread_id, complete)) = found else {
         state.violation(format!("an answer to no held call: {request}"));
         return;
     };
     if complete {
-        // The outputs, then the input queued meanwhile, recorded and
-        // reported on the turn before it samples again.
-        let (turn_id, records) = state
-            .threads
-            .get_mut(&thread_id)
-            .and_then(|thread| thread.turn.as_mut())
-            .map(|turn| {
-                let mut records = std::mem::take(&mut turn.outputs);
-                records.append(&mut turn.queued);
-                (turn.id.clone(), records)
-            })
-            .unwrap_or_default();
-        for record in records {
-            let record = normalize(state, record);
-            if let Some(thread) = state.threads.get_mut(&thread_id) {
-                thread.history.push(record.clone());
-            }
-            state.notify_thread(
-                &thread_id,
-                "rawResponseItem/completed",
-                json!({"turnId": turn_id, "item": record}),
-            );
-        }
-        sample(state, &thread_id);
+        resume(state, &thread_id);
     }
 }
 

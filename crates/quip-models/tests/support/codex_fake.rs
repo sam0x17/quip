@@ -42,6 +42,15 @@ pub struct Fake {
 
 impl Fake {
     pub fn start(scenario: &str) -> Self {
+        Self::start_with(scenario, None)
+    }
+
+    /// A fake daemon that reports Codex `version`.
+    pub fn start_versioned(scenario: &str, version: &str) -> Self {
+        Self::start_with(scenario, Some(version))
+    }
+
+    fn start_with(scenario: &str, version: Option<&str>) -> Self {
         let directory = tempfile::tempdir().unwrap();
         for name in ["home", "state"] {
             std::fs::create_dir_all(directory.path().join(name)).unwrap();
@@ -62,7 +71,14 @@ impl Fake {
             .arg(directory.path().join("record.json"))
             .arg("--scenario")
             .arg(scenario)
+            .args(
+                version
+                    .map(|version| ["--fake-version", version])
+                    .into_iter()
+                    .flatten(),
+            )
             .env_remove("CODEX_HOME")
+            .env_remove("FAKE_CODEX_VERSION")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -116,6 +132,47 @@ impl Fake {
             CodexPipe::with_socket(self.home(), self.state(), self.socket(), VERSION)
                 .with_options(options),
         )
+    }
+
+    /// A `codex` executable for calibration: a script that reports Codex
+    /// `version` and runs the fake in `app-server` mode with `scenario`,
+    /// logging each run's arguments ([`Fake::codex_runs`]) and keeping
+    /// its record ([`Fake::codex_record`]). Each version and scenario gets
+    /// its own script, so its own digest.
+    pub fn codex(&self, version: &str, scenario: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = self
+            .directory
+            .path()
+            .join(format!("codex-{version}-{scenario}"));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("codex");
+        let script = format!(
+            "#!/bin/sh\necho \"$*\" >> '{log}'\nexec '{fake}' --fake-version '{version}' \
+             --scenario '{scenario}' --record '{record}' \"$@\"\n",
+            log = self.directory.path().join("codex-runs.log").display(),
+            fake = env!("CARGO_BIN_EXE_quip-fake-codex-appserver"),
+            record = self.directory.path().join("codex-record.json").display(),
+        );
+        std::fs::write(&path, script).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    /// The arguments of each run of a [`Fake::codex`] script, in order.
+    pub fn codex_runs(&self) -> Vec<String> {
+        std::fs::read_to_string(self.directory.path().join("codex-runs.log"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// The record of the last `app-server` run of a [`Fake::codex`]
+    /// script.
+    pub fn codex_record(&self) -> Value {
+        let bytes = std::fs::read(self.directory.path().join("codex-record.json")).unwrap();
+        serde_json::from_slice(&bytes).unwrap()
     }
 
     pub fn provider(&self, settings: CodexPipeSettings) -> CodexPipeProvider {

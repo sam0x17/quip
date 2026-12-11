@@ -18,10 +18,15 @@
 //!   most [`super::session::OVERLOAD_RETRIES`] more times; any other
 //!   refusal, or a failed connection, keeps the lease for the next sweep.
 
+use super::calibrate::{
+    CalibrationStore, CalibrationTarget, MIN_CODEX_PIPE, calibrate, find_binary, tested, too_old,
+};
 use super::{
     lease::{self, Leases},
     session::{self, Interrupt, LiveThread, PipeOptions, Pool, Session},
 };
+use crate::{ErrorKind, ModelError};
+use quip_codex_pipe::CodexVersion;
 use quip_codex_pipe::{
     ConnectOptions, Connection, Error as PipeError, ThreadId, TurnId,
     socket::{self, TrustedSocket},
@@ -137,6 +142,8 @@ impl CodexPipe {
                 reaper: AtomicBool::new(false),
                 extra_disabled: Mutex::new(BTreeSet::new()),
                 notices: Mutex::new((Vec::new(), HashSet::new())),
+                gate: tokio::sync::Mutex::new(None),
+                drifted: AtomicBool::new(false),
             }),
         }
     }
@@ -226,6 +233,40 @@ pub(crate) struct PipeInner {
     /// Notices not yet shown, and every notice ever queued, so each shows
     /// once.
     notices: Mutex<(Vec<PipeNotice>, HashSet<PipeNotice>)>,
+    /// The version policy's verdict for the daemon's version (CP §12.3).
+    gate: tokio::sync::Mutex<Option<Gate>>,
+    /// Drift was seen (CP §12.4): the next step recalibrates, once per
+    /// version.
+    drifted: AtomicBool,
+}
+
+/// The version policy's verdict for one Codex version.
+#[derive(Clone, Debug)]
+struct Gate {
+    version: CodexVersion,
+    verdict: std::result::Result<GateRun, ModelError>,
+    /// Whether drift already made this version recalibrate.
+    recalibrated: bool,
+}
+
+/// How steps run on a version the policy lets run.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct GateRun {
+    /// Calibration's word on raw events; `None` when not calibrated.
+    pub(crate) raw_events: Option<bool>,
+}
+
+/// EP's reason code for a Codex version the pipe won't run on.
+pub const VERSION_BLOCKED: &str = "codex.pipe_version";
+
+/// EP's reason code for a version that failed calibration.
+pub const CALIBRATION_FAILED: &str = "codex.pipe_calibration_failed";
+
+pub(crate) fn version_blocked(message: String) -> ModelError {
+    ModelError {
+        provider_code: Some(VERSION_BLOCKED.into()),
+        ..ModelError::new(ErrorKind::Refused, message)
+    }
 }
 
 /// Something the pipe tells the user once (CP §12.3, §12.4), for the
@@ -277,6 +318,118 @@ impl PipeInner {
         if notices.1.insert(notice.clone()) {
             notices.0.push(notice);
         }
+    }
+
+    /// Quip's version, as it introduces itself to Codex.
+    pub(crate) fn client_version(&self) -> &str {
+        &self.connect.client_version
+    }
+
+    /// Records drift (CP §12.4): the next step recalibrates the version,
+    /// once, and a failure blocks it.
+    pub(crate) fn drift(&self) {
+        self.drifted.store(true, Ordering::Relaxed);
+    }
+
+    /// The version policy for the daemon `live` is connected to (CP §12.3):
+    /// a version older than [`MIN_CODEX_PIPE`] is blocked; a tested one
+    /// runs; an untested one calibrates first when a `codex` of its
+    /// version is found ([`find_binary`]), runs with a notice on a pass and
+    /// is blocked on a failure, and runs on the per-step audit alone, with
+    /// the notice, when none is found. Drift makes the next step
+    /// recalibrate, once per version, even a tested one. The verdict is
+    /// kept per version; records are kept in the [`CalibrationStore`].
+    pub(crate) async fn check_version(
+        &self,
+        live: &Live,
+        target: CalibrationTarget<'_>,
+    ) -> Result<GateRun, ModelError> {
+        let Some(version) = live.connection.info().codex_version() else {
+            return Err(version_blocked(
+                "Quip couldn't read the Codex daemon's version, so the Codex pipe won't use it"
+                    .into(),
+            ));
+        };
+        let mut gate = self.gate.lock().await;
+        let same = gate.as_ref().filter(|gate| gate.version == version);
+        let recalibrated = same.is_some_and(|gate| gate.recalibrated);
+        let force = same.is_some() && !recalibrated && self.drifted.swap(false, Ordering::Relaxed);
+        if let Some(gate) = same
+            && !force
+        {
+            return gate.verdict.clone();
+        }
+        let verdict = self.decide(&version, target, force).await;
+        *gate = Some(Gate {
+            version,
+            verdict: verdict.clone(),
+            recalibrated: recalibrated || force,
+        });
+        verdict
+    }
+
+    async fn decide(
+        &self,
+        version: &CodexVersion,
+        target: CalibrationTarget<'_>,
+        force: bool,
+    ) -> Result<GateRun, ModelError> {
+        if too_old(version) {
+            return Err(version_blocked(format!(
+                "Codex {version} is older than the Codex pipe supports ({MIN_CODEX_PIPE}). Update Codex."
+            )));
+        }
+        let tested = tested(version);
+        if tested && !force {
+            return Ok(GateRun::default());
+        }
+        let store = CalibrationStore::new(&self.state_dir);
+        let scratch = store.directory().join("scratch");
+        let binary = find_binary(
+            self.options.codex_binary.as_deref(),
+            self.options.codex_path.as_deref(),
+            version,
+            &scratch,
+        )
+        .await;
+        let untested = || {
+            if !tested {
+                self.notice(PipeNotice::UntestedVersion {
+                    version: version.to_string(),
+                });
+            }
+        };
+        let Some(binary) = binary else {
+            untested();
+            return Ok(GateRun::default());
+        };
+        let kept = (!force)
+            .then(|| store.load(&binary.version.to_string(), &binary.sha16))
+            .flatten();
+        let record = match kept {
+            Some(record) => record,
+            None => {
+                let record = calibrate(&binary, target, &scratch).await;
+                let _ = store.save(&record);
+                record
+            }
+        };
+        if !record.passed {
+            return Err(ModelError {
+                provider_code: Some(CALIBRATION_FAILED.into()),
+                ..ModelError::new(
+                    ErrorKind::Refused,
+                    format!(
+                        "Codex {version} failed Quip's calibration ({}), so the Codex pipe stays off until Codex changes",
+                        record.failures.join("; ")
+                    ),
+                )
+            });
+        }
+        untested();
+        Ok(GateRun {
+            raw_events: Some(record.raw_events),
+        })
     }
 
     /// The MCP servers this pipe turned off besides the route's.

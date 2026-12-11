@@ -4,6 +4,7 @@
 
 use super::{
     audit::{self, Scaffold},
+    calibrate::CalibrationTarget,
     catalog::{CatalogFile, create_private_dir},
     encode,
     pipe::{self, Busy, CodexPipe, Live, StepGuard},
@@ -265,6 +266,32 @@ impl CodexPipeProvider {
         servers
     }
 
+    /// `thread/start`'s refusal as a model error. A refusal of an
+    /// experimental field the pipe relies on is drift (CP §12.4), which
+    /// blocks the version, and so is an unknown method.
+    fn start_refused(&self, error: PipeError) -> Opening {
+        if let PipeError::Rpc { code, message, .. } = &error {
+            let experimental = *code == -32600 && message.contains("experimentalApi");
+            if experimental || *code == -32601 {
+                self.pipe.inner.drift();
+                return Opening::Failed(pipe::version_blocked(
+                    "Codex refused a thread/start field the Codex pipe relies on; this Codex version isn't one the pipe can use".into(),
+                ));
+            }
+        }
+        Opening::Failed(pipe_error(error))
+    }
+
+    /// What calibration runs with for this route (CP §12.2).
+    fn target(&self) -> CalibrationTarget<'_> {
+        CalibrationTarget {
+            catalog: self.settings.catalog.path(),
+            model: &self.settings.model,
+            lite: self.settings.catalog.lite(&self.settings.model),
+            client_version: self.pipe.inner.client_version(),
+        }
+    }
+
     /// What a fresh thread's echoes must start with (CP §12.1).
     fn scaffold<'p>(&self, projected: &'p Projected, started: &ThreadStarted) -> Scaffold<'p> {
         let mut tools: Vec<String> = projected
@@ -380,6 +407,7 @@ impl CodexPipeProvider {
         let inner = &self.pipe.inner;
         let guard = inner.begin_step();
         let (live, _) = inner.connection().await.map_err(pipe_error)?;
+        inner.check_version(&live, self.target()).await?;
         let controls = self.controls(&projected, &live.connection);
         let step = Step {
             projected,
@@ -503,7 +531,7 @@ impl CodexPipeProvider {
             connection.thread_start(params),
         )
         .await
-        .map_err(pipe_error)?;
+        .map_err(|error| self.start_refused(error))?;
         // On a failure before the lease, dropping `route` releases the
         // thread; after it, dropping the live thread does.
         if let Err(what) = check_started(&started, &expected) {
@@ -520,7 +548,14 @@ impl CodexPipeProvider {
             })?;
         let mut thread = pipe::live_thread(inner, live, route, lease);
         let scaffold = self.scaffold(&step.projected, &started);
-        let (queued, echoes) = inject(&mut thread, chunks, rpc, Some(&scaffold), items).await?;
+        let injected = inject(&mut thread, chunks, rpc, Some(&scaffold), items).await;
+        if let Err(Opening::Failed(error)) = &injected
+            && error.provider_code.as_deref() == Some(PURITY)
+        {
+            // The echoes showed Codex changed something: drift (CP §12.4).
+            self.pipe.inner.drift();
+        }
+        let (queued, echoes) = injected?;
         let turn_id = start_turn(&mut thread, rpc).await?;
         Ok((thread, turn_id, queued, echoes))
     }

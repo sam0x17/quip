@@ -86,6 +86,12 @@ pub struct PipeOptions {
     pub rpc_watchdog: Duration,
     /// [`CANCEL_WAIT`] by default.
     pub cancel_wait: Duration,
+    /// The `codex` binary calibration runs (CP §12.2), when the caller
+    /// knows it; it must report the daemon's version.
+    pub codex_binary: Option<std::path::PathBuf>,
+    /// The `PATH` calibration looks for `codex` on: the snapshot of the
+    /// daemon environment's `PATH`. `None` looks nowhere.
+    pub codex_path: Option<std::ffi::OsString>,
 }
 
 impl Default for PipeOptions {
@@ -97,6 +103,8 @@ impl Default for PipeOptions {
             connection_idle: CONNECTION_IDLE,
             rpc_watchdog: RPC_WATCHDOG,
             cancel_wait: CANCEL_WAIT,
+            codex_binary: None,
+            codex_path: None,
         }
     }
 }

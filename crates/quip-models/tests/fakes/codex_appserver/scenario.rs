@@ -106,6 +106,13 @@ pub enum Scenario {
     /// A text answer after an output item of a type Quip doesn't replay: a
     /// `compaction` item with opaque content.
     UnknownItem,
+    /// Codex runs the `notify` program of the home's `config.toml` at the
+    /// end of each turn, ignoring the thread's override.
+    NotifyCanary,
+    /// Codex sends the `developer_instructions` of the home's
+    /// `config.toml` in each upstream request, ignoring the thread's
+    /// override.
+    LeakDeveloperInstructions,
 }
 
 /// How many `turn/interrupt` requests [`Scenario::OverloadedInterrupt`]
@@ -150,6 +157,8 @@ impl Scenario {
             "overloaded_unsubscribe" => Self::OverloadedUnsubscribe,
             "turn_start_answer_lost" => Self::TurnStartAnswerLost,
             "unknown_item" => Self::UnknownItem,
+            "notify_canary" => Self::NotifyCanary,
+            "leak_developer_instructions" => Self::LeakDeveloperInstructions,
             _ => return None,
         })
     }
