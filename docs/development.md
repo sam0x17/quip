@@ -2649,6 +2649,42 @@ place of an engine; a run against a real engine needs the owner's window.
 `quip-perf help __daemon` and `quip-perf help __alloc-probe` describe the
 internal commands below.
 
+Milestone 0 needs a qualified full run on each hardware profile, a Linux
+harness-only run and live runs, each published, with the full runs accepted
+as baselines. The first publication, an unqualified full run on the M5 Max
+Mac, is in the [reports index](performance/README.md#reports-index); its
+figures stand in the calibration table and hardware requirements until a
+qualified run replaces them. On a quiet host on AC power, with nothing else
+building:
+
+```sh
+cargo build --release --locked -p quip-cli
+cargo build --release --locked -p quip-bench --target-dir target/perf
+target/perf/release/quip-perf run --mode full --check \
+  --quip-bin target/release/quip --profile-id <profile-id>
+cargo bench -p quip-bench --bench micro --locked --target-dir target/perf
+target/perf/release/quip-perf report --ingest-criterion target/perf/criterion \
+  --publish .local/perf/<run> docs/performance/reports
+target/perf/release/quip-perf baseline --accept .local/perf/<run>
+```
+
+Build `quip-cli` in a Cargo invocation of its own, even into a shared target
+directory: `cargo build -p quip-cli -p quip-bench` unifies their features,
+and the `quip` it writes then carries the harness's `bench` features while
+the report's feature digest still describes `quip-cli` alone. On the shared
+Linux host, pin the run to two idle cores with `taskset` (see
+[Commands](performance/README.md#commands)). The live runs need the owner's
+window, with the engine already serving: oMLX on the Mac, and llama.cpp on
+Linux with `--allow-shared-host`:
+
+```sh
+target/perf/release/quip-perf live --quip-bin target/release/quip \
+  --upstream http://127.0.0.1:<port>/v1/chat/completions --model <model> \
+  --context-tokens <window> [--upstream-tokenizer <URL>] \
+  [--auth-env <VARIABLE>] --profile-id <profile-id>
+target/perf/release/quip-perf report --publish .local/perf/<run> docs/performance/reports
+```
+
 Their parts are in `quip-bench`. `fake_backend::FakeBackend` streams scripted
 chat completions at a set time to first token and token rate, answers
 `/v1/tokenize` with nominal counts, and records when each request arrived and
