@@ -967,7 +967,9 @@ fn llama_plan(context: &PlanContext<'_>, managed: &ManagedLlamaSettings) -> Opti
     }
     let plan_free_mib = free_mib.map(|mib| mib.saturating_add(quip_worker_mib));
 
-    let model_limit = target.model_limit.unwrap_or(target.configured);
+    // The model's own limit, never the pin, which a split's counts would
+    // follow.
+    let model_limit = u64::from(entry.mac_profile.context_tokens);
     let pin = managed.context_tokens.map(u64::from);
     let mut prediction = empty_prediction();
     let candidate = entry.linux_candidate;

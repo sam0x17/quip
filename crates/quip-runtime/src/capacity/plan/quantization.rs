@@ -34,7 +34,8 @@ pub struct QuantizationInputs {
     /// The GPUs the model would use, in CUDA order. With more than one the
     /// model is split by layers across them.
     pub devices: Vec<DeviceFree>,
-    /// The model's own context limit.
+    /// The model's own context limit, the catalog's, never a context pin:
+    /// a split's counts depend on it ([`plan_split`]).
     pub model_limit: u64,
     pub projector: ProjectorPlacement,
     pub overhead: OverheadEstimate,

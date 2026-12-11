@@ -10,11 +10,14 @@
 //! GPU, and with pipeline parallelism every GPU also keeps copies of the
 //! inputs passed between GPUs.
 //!
-//! The split is static: it depends only on each GPU's total memory, the
-//! tier's pinned [`LayerLayout`] and the planning coefficients, never on
-//! free memory, so a GPU set always gets the same counts and a preset that
-//! carries them digests the same. Like the coefficients, the result is a
-//! planning estimate that a probe measures.
+//! The split is static: it depends on each GPU's total memory, the tier's
+//! pinned [`LayerLayout`] and projector bytes, the planning coefficients,
+//! the pipeline mode and the model's own context limit, which caps the
+//! context the counts are planned at; never on free memory or a context
+//! pin. Every caller passes the catalog's limit, so a GPU set always gets
+//! the same counts and a preset that carries them digests the same. Like
+//! the coefficients, the result is a planning estimate that a probe
+//! measures.
 
 use super::{
     MIB, MINIMUM_CONTEXT, largest_context,
@@ -152,6 +155,12 @@ pub struct SplitPlan {
 /// counts. A dynamic program over (GPU, first slot) finds it in
 /// `O(n · S²)` per context, for `n` GPUs and `S` slots, which also decides
 /// feasibility exactly.
+///
+/// `model_limit` is the model's own context limit, the catalog's
+/// `mac_profile.context_tokens`, never a context pin. The counts leave the
+/// most headroom at the static ceiling, which the limit caps, so a lower
+/// limit can move them: three RTX 4090s split 15, 13 and 14 slots at
+/// 1,048,576 tokens and 14 each at 524,288.
 ///
 /// When no context of at least 32,768 tokens fits, the counts are
 /// proportional to the usable memory, rounded by largest remainder, with

@@ -170,6 +170,40 @@ fn two_rtx_4090s_split_20_and_22_slots_at_765_952_tokens() {
 }
 
 #[test]
+fn the_counts_are_planned_at_the_models_own_limit() {
+    // Every catalog model's own limit is the one the counts are pinned at.
+    for entry in MODEL_CATALOG {
+        assert_eq!(u64::from(entry.mac_profile.context_tokens), LIMIT);
+    }
+    let counts = |sizes: &[u64], limit: u64| {
+        plan_split(
+            &gpus(sizes),
+            layout("Q3_K_M"),
+            PROJECTOR,
+            &QWEN4_B13085_OVERHEAD,
+            PipelineMode::On,
+            limit,
+        )
+        .counts
+    };
+    assert_eq!(counts(&[RTX_4090; 2], LIMIT), [20, 22]);
+    assert_eq!(counts(&[RTX_4090; 3], LIMIT), [15, 13, 14]);
+    assert_eq!(
+        plan("Q3_K_M", &[RTX_4090; 3], PipelineMode::Off).counts,
+        [15, 13, 14]
+    );
+    // The counts leave the most headroom at the static ceiling, which the
+    // limit caps, so a lower limit such as a context pin can move them:
+    // callers pass the model's own limit, or one GPU set would get several
+    // tensor splits and preset digests.
+    assert_eq!(counts(&[RTX_4090; 3], 524_288), [14, 14, 14]);
+    assert_eq!(counts(&[RTX_4090; 3], 262_144), [12, 15, 15]);
+    assert_eq!(counts(&[RTX_4090; 3], 184_320), [12, 15, 15]);
+    assert_eq!(counts(&[RTX_4090; 2], 184_320), [20, 22]);
+    assert_eq!(counts(&[RTX_4090; 2], 131_072), [19, 23]);
+}
+
+#[test]
 fn the_chosen_split_has_the_largest_smallest_headroom_and_the_smallest_counts() {
     // Every two- and three-way split at the static ceiling, by brute force.
     for sizes in [

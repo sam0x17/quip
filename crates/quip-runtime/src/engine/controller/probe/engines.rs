@@ -181,7 +181,9 @@ impl DaemonMeasurement {
                                     .and_then(|used| used.device.memory_total_mib),
                                 free_bytes,
                             }],
-                            model_limit,
+                            // The model's own limit, never a pin, which a
+                            // split's counts would follow.
+                            model_limit: u64::from(entry.mac_profile.context_tokens),
                             projector: ProjectorPlacement::Pinned,
                             overhead,
                             pipeline: PIPELINE_MODE,
