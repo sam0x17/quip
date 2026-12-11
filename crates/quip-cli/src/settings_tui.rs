@@ -1440,11 +1440,12 @@ url = "https://example.invalid/mcp"
             [PathBuf::from("~/themes"), "work/solarized.json".into()]
         );
         assert_eq!(draft.appearance.theme.as_deref(), Some("light/dark"));
-        draft.appearance.hide_thinking = true;
+        // Show thinking saves at once, outside the draft.
+        draft.appearance.expand_tool_output = true;
         let result = session.save(Some(draft)).await.unwrap();
         assert_eq!(result.message, "Appearance saved.");
         let saved = store.load().unwrap();
-        assert!(saved.settings.appearance.hide_thinking);
+        assert!(saved.settings.appearance.expand_tool_output);
         assert_eq!(
             saved.settings.appearance.theme.as_deref(),
             Some("light/dark")
