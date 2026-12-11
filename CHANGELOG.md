@@ -116,9 +116,10 @@ journal format or the library APIs.
   within the limits their parent gave them.
   [Agent permissions](https://github.com/sam0x17/quip/blob/main/docs/development.md#agent-permissions)
 - The local protocol is now 8, for turns that wait while `settings.toml`
-  cannot be read, for environment bindings and for each chat's saved tool
-  selection. Run `quip restart` after updating; until then the client reports
-  a version mismatch with the running daemon.
+  cannot be read, for environment bindings, for each chat's saved tool
+  selection and for the pause of an agent whose chat cannot run. Run
+  `quip restart` after updating; until then the client reports a version
+  mismatch with the running daemon.
 - The first environment refresh or directory override moves the journal to
   schema 17 and saves a backup of the previous schema. Earlier builds refuse
   the journal after that; roll back by restoring the backup.
@@ -127,6 +128,12 @@ journal format or the library APIs.
   committed, never run with the daemon's own environment. The message names
   the fix, and a typed detail lets clients act on it. A goal refused this way
   waits, and runs again once a refresh or directory override fixes its chat.
+- A sub-agent whose directory or environment snapshot cannot be used pauses
+  instead of failing, and its parent gets one message with the fix. It
+  resumes on its own after a refresh or directory override, or within 30
+  seconds of its directory coming back. Before, an agent that had not started
+  failed, and one that had waited without a word.
+  [Skills and captured environments](https://github.com/sam0x17/quip/blob/main/docs/development.md#skills-and-captured-environments)
 - `/env` is a built-in command, so a prompt template or extension command
   named `env` no longer runs from the terminal client.
 - A `settings.toml` that is removed while the daemon runs now means the

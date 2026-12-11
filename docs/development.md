@@ -2568,8 +2568,10 @@ until `/agents wake AGENT_ID`, and a turn that began its own run, for a finished
 child or a blocked goal, completes that run.
 
 A pause records its cause: the user, the parent, Quip after a tool call with
-an unknown outcome, or a paused chat above. The user's cause outranks the
-parent's, which outranks Quip's and the ancestor's. A pause, including
+an unknown outcome, a working directory or environment snapshot the agent's
+chat cannot use (see **Skills and captured environments**), or a paused chat
+above. The user's cause outranks the parent's, which outranks Quip's, the
+environment's and the ancestor's. A pause, including
 `agent_interrupt`, stops a child at its next boundary: its model stops, started
 tools finish, and it pauses before its next model request. `agent_interrupt`
 takes an optional `reason` of up to 4,096 bytes. It becomes the pause's reason,
@@ -2633,7 +2635,8 @@ no longer starts or continues a turn. The recipient reads it in its next model
 request, which may come only in a turn that starts for another reason, and the
 sender's `agent_send` result says so. A question, answer, redirect or result,
 a message the user writes, a report that the child completed, failed, was
-cancelled or was paused by Quip, or that mail will not be read, or a turn that
+cancelled, was paused by Quip or paused because its chat cannot run, or that
+mail will not be read, or a turn that
 does other work on the edge resets the count, and so does
 `quip agents SESSION_ID wake AGENT_ID`, or `/agents wake AGENT_ID` in the
 terminal.
@@ -4099,6 +4102,25 @@ override has committed, its reply is the receipt: a goal the daemon cannot
 re-evaluate is reported on the daemon's standard error by its chat ID and the
 error kind only. The messages name the terminal client's `/env refresh` and
 `quip session refresh-env`.
+
+A coordinated agent whose turn is refused like this pauses instead of failing.
+Its pause cause is `environment`, which ranks with Quip's own and never
+replaces a pause by the user or the parent, and its reason names the problem,
+such as `working directory missing: /path` or `environment snapshot missing`,
+never a variable or value. Its parent gets one status message that names the
+problem and the fix (`quip session refresh-env CHAT_ID --cwd DIR` or a
+directory chosen in the root chat for a missing directory, `/env refresh` in
+the root chat or `quip session refresh-env CHAT_ID` for a snapshot) and says
+that the agent resumes on its own. The message wakes the parent, and a problem
+that changes sends one more. Mail to the paused agent waits for it, as the
+sender's result says, and starts no answering turn. A refresh or override that
+fixes the agent's chat resumes it, as does the daemon's check when it starts
+and every 30 seconds while one stays paused, so a worktree restored by hand
+resumes it too. It is pending again, reads at its next turn that its pause
+ended, and its parent hears nothing more; under a paused chat it stays paused
+with that chat. A root chat that mail woke while its directory or snapshot
+cannot be used keeps the wake and takes it after the fix. The daemon reports
+such a root once on its standard error, by chat ID and problem kind.
 
 ```sh
 quip session refresh-env CHAT_ID --dry-run       # names that would change
