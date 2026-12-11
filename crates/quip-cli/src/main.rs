@@ -963,11 +963,13 @@ async fn run_chat(
     let print_mode =
         print_requested || json || !stdin_is_terminal || !std::io::stdout().is_terminal();
     // The chat `--session` or `--fork` names is found before the model
-    // flags resolve; it opens once the prompt is read.
+    // flags resolve; it opens once the prompt is read. A terminal launch
+    // waits for the daemon only as long as the terminal would.
     let fork = matches!(target, ChatTarget::Fork(_));
     let named = match &target {
         ChatTarget::Session(value) | ChatTarget::Fork(value) => {
-            Some(session_flags::find(&paths, value, &process_cwd()?, fork).await?)
+            let wait = (!print_mode).then_some(session_flags::TERMINAL_WAIT);
+            Some(session_flags::find(&paths, value, &process_cwd()?, fork, wait).await?)
         }
         _ => None,
     };

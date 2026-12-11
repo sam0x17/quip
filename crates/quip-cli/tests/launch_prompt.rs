@@ -546,6 +546,74 @@ fn a_fork_opens_the_copy_with_its_history_and_new_name() {
     drop(terminal);
 }
 
+/// A terminal launch whose `--session` or `--fork` lookup the daemon takes
+/// but never answers stops with an error, as the terminal's own requests
+/// do, instead of waiting without a word.
+#[test]
+fn a_lookup_the_daemon_never_answers_stops_a_terminal_launch() {
+    use std::io::Read;
+    let state = tempfile::Builder::new()
+        .prefix("quip-lp-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    std::fs::set_permissions(state.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let listener = UnixListener::bind(state.path().join("daemon.sock")).unwrap();
+    // Takes every connection and reads its requests, but never answers.
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            std::thread::spawn(move || {
+                let mut buffer = [0; 4096];
+                while matches!(stream.read(&mut buffer), Ok(count) if count > 0) {}
+            });
+        }
+    });
+    for flag in ["--session", "--fork"] {
+        let (_controller, terminal) = terminal();
+        let started = Instant::now();
+        let mut command = Process::new(env!("CARGO_BIN_EXE_quip"));
+        command
+            .env_remove("HOME")
+            .env("NO_COLOR", "1")
+            .current_dir(state.path())
+            .arg("--state-dir")
+            .arg(state.path())
+            .arg("--config-dir")
+            .arg(state.path().join("config"))
+            .args([flag, "abc"])
+            .stdin(Stdio::from(terminal.try_clone().unwrap()))
+            .stdout(Stdio::from(terminal.try_clone().unwrap()))
+            .stderr(Stdio::piped());
+        let mut child = ChildGuard(command.spawn().unwrap());
+        drop(command);
+        let status = loop {
+            if let Some(status) = child.0.try_wait().unwrap() {
+                break status;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(20),
+                "{flag}: the launch kept waiting"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let mut stderr = String::new();
+        child
+            .0
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut stderr)
+            .unwrap();
+        assert_eq!(status.code(), Some(1), "{flag}: {stderr}");
+        assert_eq!(
+            stderr,
+            "Error: daemon connection timed out; run quip restart if the daemon stays unresponsive\n",
+            "{flag}"
+        );
+        drop(terminal);
+    }
+}
+
 /// The text an 80 by 24 terminal shows after `output`: only cursor
 /// positioning, screen clearing and printed characters count, which is all
 /// the client's frames use to place text.

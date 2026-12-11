@@ -3552,7 +3552,11 @@ matches no chat prints `No
 session found matching 'VALUE'` in red and exits 1 before the model flags
 resolve, piped input is read or a prompt is needed. Without a daemon the
 lookup waits until the chat opens, so the flags' own errors come first and
-the missing daemon then exits 8. `--session` opens the chat it names. A file
+the missing daemon then exits 8. A terminal launch waits at most two seconds
+for a running daemon to take the lookup and to answer each of its requests,
+as the terminal waits for its own, and otherwise prints `Error: daemon
+connection timed out; run quip restart if the daemon stays unresponsive` in
+red and exits 1; print mode waits for the answer. `--session` opens the chat it names. A file
 is imported as `quip session import FILE` imports it, a Claude Code session
 or a Codex rollout included, but without asking: the first time into a new
 chat, and after that into the chat the first import made, so the same file

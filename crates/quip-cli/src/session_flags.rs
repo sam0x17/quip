@@ -18,6 +18,7 @@ use quip_types::{ClientAction, ServerResult, Session, SessionId};
 use std::{
     error::Error,
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 /// The ways to choose a chat that the reference CLI refuses next to
@@ -86,23 +87,49 @@ impl Named {
     }
 }
 
+/// How long a terminal launch waits for the daemon to take the lookup's
+/// connection and to answer each of its requests, as long as the terminal
+/// waits for its own, so a daemon that never answers stops the launch with
+/// an error rather than leaving it without a word.
+pub const TERMINAL_WAIT: Duration = Duration::from_secs(2);
+
+/// What a launch prints when the daemon does not answer the lookup in time.
+const TIMED_OUT: &str =
+    "Error: daemon connection timed out; run quip restart if the daemon stays unresponsive";
+
 /// Finds the chat `value` names, working in `cwd`, for `--fork` when `fork`
-/// is set. A file is only named here; it is read when the chat opens.
+/// is set, waiting at most `wait` for each step when it is given. A file is
+/// only named here; it is read when the chat opens.
 pub async fn find(
     paths: &RuntimePaths,
     value: &str,
     cwd: &Path,
     fork: bool,
+    wait: Option<Duration>,
 ) -> Result<Named, Box<dyn Error>> {
     let reference = match Reference::parse(value, cwd) {
         Reference::File(path) => return Ok(Named::File(path)),
         Reference::Chat(reference) => reference,
     };
-    match Client::connect(paths).await {
+    match within(wait, Client::connect(paths)).await? {
         Ok(mut client) => Ok(Named::Chat(Box::new(
-            lookup(&mut client, &reference, cwd, fork).await?,
+            lookup(&mut client, &reference, cwd, fork, wait).await?,
         ))),
         Err(_) => Ok(Named::Later(reference)),
+    }
+}
+
+/// Runs `step`, failing with [`TIMED_OUT`] when `wait` is given and passes
+/// first.
+async fn within<T>(
+    wait: Option<Duration>,
+    step: impl Future<Output = T>,
+) -> Result<T, Box<dyn Error>> {
+    match wait {
+        Some(wait) => tokio::time::timeout(wait, step)
+            .await
+            .map_err(|_| -> Box<dyn Error> { Box::new(Failure::new(TIMED_OUT)) }),
+        None => Ok(step.await),
     }
 }
 
@@ -116,16 +143,19 @@ async fn lookup(
     reference: &str,
     cwd: &Path,
     fork: bool,
+    wait: Option<Duration>,
 ) -> Result<Session, Box<dyn Error>> {
     let id = reference.parse::<SessionId>().ok();
     let canonical = id.map_or_else(|| reference.to_owned(), |id| id.to_string());
-    match session_reference::resolve(client, &canonical, cwd).await {
+    match within(wait, session_reference::resolve(client, &canonical, cwd)).await? {
         Ok(Some(session)) => return Ok(session),
         Ok(None) => {}
         Err(error) => return Err(failure(error)),
     }
     if let Some(id) = id.filter(|_| !fork)
-        && let Some(chat) = active_ephemeral(client, id).await.map_err(failure)?
+        && let Some(chat) = within(wait, active_ephemeral(client, id))
+            .await?
+            .map_err(failure)?
     {
         return Ok(chat);
     }
@@ -169,7 +199,7 @@ pub async fn open(
     let mut client = exit::connect(paths).await?;
     let source = match named {
         Named::Chat(session) => *session,
-        Named::Later(reference) => lookup(&mut client, &reference, cwd, fork).await?,
+        Named::Later(reference) => lookup(&mut client, &reference, cwd, fork, None).await?,
         Named::File(path) => {
             let imported =
                 session_reference::import(&mut client, paths, &path, fork.then_some(cwd))
