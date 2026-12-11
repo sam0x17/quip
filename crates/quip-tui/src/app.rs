@@ -15,6 +15,7 @@ mod focus;
 #[cfg(test)]
 mod golden;
 mod input;
+mod interrupt;
 mod models;
 mod patches;
 mod permissions;
@@ -231,6 +232,7 @@ pub(crate) async fn run(
                         app.fullscreen = layout == TerminalMode::Fullscreen;
                     }
                     app.update(update);
+                    app.take_after_pause(&actions);
                     app.apply_requested_chat_model(&actions);
                     app.poll_prefetch();
                     app.sync_patches(&actions);
@@ -461,6 +463,8 @@ struct App {
     pending: bool,
     input_queue: Option<(BranchId, Vec<QueuedInputPreview>)>,
     restoring_inputs: bool,
+    /// Escape's pause, followed until the turn's queue is back in the editor.
+    pause_restore: Option<interrupt::Restore>,
     /// The fullscreen transcript viewport.
     scroll: scroll::Scroll,
     thinking: bool,
@@ -593,6 +597,7 @@ impl Default for App {
             pending: false,
             input_queue: None,
             restoring_inputs: false,
+            pause_restore: None,
             scroll: scroll::Scroll::default(),
             thinking: !quip_types::Appearance::default().hide_thinking,
             tools: quip_types::Appearance::default().expand_tool_output,
@@ -996,6 +1001,7 @@ impl App {
     }
 
     fn update(&mut self, update: Update) {
+        self.observe_pause_restore(&update);
         match update {
             Update::Attached {
                 ephemeral,
@@ -1405,6 +1411,9 @@ impl App {
                 }
                 self.pending = false;
                 self.restoring_inputs = false;
+                if self.restore_after_pause(&items) {
+                    return;
+                }
                 if items.is_empty() {
                     self.status = "No queued messages to restore".into();
                 } else {
@@ -1815,10 +1824,11 @@ impl App {
         }
     }
 
-    fn pause(&mut self, actions: &mpsc::Sender<Action>) {
+    /// Whether the pause of the working run was sent.
+    fn pause(&mut self, actions: &mpsc::Sender<Action>) -> bool {
         if self.pending {
             self.status = "Waiting for the command receipt.".into();
-            return;
+            return false;
         }
         if let Some(run) = &self.run
             && matches!(run.state, RunState::Running | RunState::Waiting)
@@ -1826,7 +1836,9 @@ impl App {
         {
             self.pending = true;
             self.status = "Requesting pause; waiting for tool cleanup.".into();
+            return true;
         }
+        false
     }
 
     fn submit(&mut self, actions: &mpsc::Sender<Action>, kind: QueuedInputKind) -> bool {
@@ -1940,6 +1952,7 @@ impl App {
             session_id: session.id,
             branch_id: branch.id,
             max_bytes: MAX_INPUT_BYTES.saturating_sub(occupied),
+            after_pause: false,
         };
         if self.send(actions, action) {
             self.pending = true;
@@ -2134,7 +2147,7 @@ impl App {
                     return false;
                 }
             },
-            "/pause" => self.pause(actions),
+            "/pause" => self.interrupt(actions),
             "/run-resume" => {
                 if let Some(run) = self.run.clone().filter(|run| {
                     matches!(

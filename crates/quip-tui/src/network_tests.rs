@@ -4543,6 +4543,9 @@ mod launch_prompt_tests;
 #[path = "network/supersede_tests.rs"]
 mod supersede_tests;
 
+#[path = "network/interrupt_tests.rs"]
+mod interrupt_tests;
+
 /// The chats a fake daemon serves while a missing directory is answered or
 /// the chat flags apply, and the refusals it gives the next commands, in
 /// order.

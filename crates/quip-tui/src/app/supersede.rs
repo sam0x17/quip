@@ -6,7 +6,7 @@
 use super::App;
 use crate::network::Action;
 use quip_runtime::prompt::Attachment;
-use quip_types::{Branch, QueuedInputKind, RunState, Session};
+use quip_types::{Branch, QueuedInputKind, Run, RunState, Session};
 
 /// The status when the chat's unfinished turn can only be continued.
 pub(super) const UNFINISHED: &str =
@@ -44,12 +44,7 @@ impl App {
                 supersede: None,
             });
         };
-        let replaceable = session.parent_id.is_none()
-            && run.branch_id == branch.id
-            && !self
-                .goal
-                .as_ref()
-                .is_some_and(|goal| !goal.status.is_terminal());
+        let replaceable = self.starts_over(&session, &branch, run);
         match run.state {
             RunState::Running | RunState::Waiting if !run.pause_requested => {
                 Ok(Action::QueueInput {
@@ -71,6 +66,21 @@ impl App {
             }),
             _ => Err(UNFINISHED),
         }
+    }
+
+    /// Whether the user can start the chat's unfinished turn `run` over: a
+    /// root chat's turn on the branch shown, which no goal that has not ended
+    /// holds. Once it stopped, Enter replaces it, and Escape brings the input
+    /// queued for it back to the editor. A sub-agent's turn, a goal's and one
+    /// on another branch go on with `/run-resume` and keep their queue.
+    pub(super) fn starts_over(&self, session: &Session, branch: &Branch, run: &Run) -> bool {
+        self.agent.is_none()
+            && session.parent_id.is_none()
+            && run.branch_id == branch.id
+            && !self
+                .goal
+                .as_ref()
+                .is_some_and(|goal| !goal.status.is_terminal())
     }
 }
 

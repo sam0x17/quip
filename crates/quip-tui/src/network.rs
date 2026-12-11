@@ -9,6 +9,7 @@ mod environment;
 mod extensions;
 mod goals;
 mod images;
+mod interrupt;
 mod launch_prompt;
 mod names;
 mod patches;
@@ -107,6 +108,8 @@ pub(crate) enum Action {
         session_id: SessionId,
         branch_id: BranchId,
         max_bytes: usize,
+        /// Taken after Escape paused the turn, rather than with Alt+Up.
+        after_pause: bool,
     },
     Rename {
         ephemeral: bool,
@@ -409,7 +412,9 @@ enum After {
         draft: String,
         uncertain: bool,
     },
-    TakeQueuedInputs,
+    TakeQueuedInputs {
+        after_pause: bool,
+    },
     Goal {
         draft: String,
         uncertain: bool,
@@ -1414,6 +1419,7 @@ impl Worker {
                 session_id,
                 branch_id,
                 max_bytes,
+                after_pause,
             } => {
                 self.pending = Some(Pending {
                     action: ClientAction::Execute(Box::new(CommandRequest::new(
@@ -1423,7 +1429,7 @@ impl Worker {
                             max_bytes,
                         },
                     ))),
-                    after: After::TakeQueuedInputs,
+                    after: After::TakeQueuedInputs { after_pause },
                 });
                 self.finish_pending().await?;
             }
@@ -1630,7 +1636,9 @@ impl Worker {
                         .await;
                     return Ok(());
                 }
-                if let Some(update) = supersede::refused(&pending, &error) {
+                if let Some(update) = supersede::refused(&pending, &error)
+                    .or_else(|| interrupt::refused(&pending, &error))
+                {
                     self.emit(update).await;
                     return Ok(());
                 }
@@ -1822,7 +1830,7 @@ impl Worker {
                 self.emit(Update::Accepted).await;
                 self.refresh().await?;
             }
-            (After::TakeQueuedInputs, CommandResult::TakenInputs(items)) => {
+            (After::TakeQueuedInputs { .. }, CommandResult::TakenInputs(items)) => {
                 self.emit(Update::RestoredInputs(items)).await;
                 self.refresh().await?;
             }
