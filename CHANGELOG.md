@@ -70,8 +70,48 @@ journal format or the library APIs.
   move finished agents' worktrees. A daemon, print mode, a terminal chat and
   `quip doctor` on a moved directory print the rebind command.
   [Move a state or config directory](https://github.com/sam0x17/quip/blob/main/docs/development.md#move-a-state-or-config-directory)
+- `/mcp` manages the chat's MCP servers, also during a turn: it lists them
+  with their state and scope, shows a connected server's tools, reconnects a
+  server, and saves Enable or Disable to the global settings file.
+  `/mcp reconnect [server]` reconnects from the editor, with Tab completing
+  the subcommands and server names. Opening a chat connects its enabled
+  servers in the background and warns once about any that failed, and a
+  server whose credential variable the chat's environment snapshot lacks
+  names the variable and `/env refresh`.
+  [Configured MCP servers](https://github.com/sam0x17/quip/blob/main/docs/development.md#configured-mcp-servers)
+- Below the startup header, the terminal lists the chat's context files,
+  skills, prompt templates and extensions. Ctrl+O expands the listing to
+  paths grouped by `project` and `user`, and unreadable skills, template
+  name conflicts and settings problems show without it.
+- `/skill:name args` sends a skill's instructions, from the terminal, print
+  mode or `quip session prompt`. The slash menu lists each skill as such a
+  command, tagged `[p]` for a project skill and `[u]` for a user skill, and
+  the transcript and the HTML export show the sent skill as a collapsed
+  `[skill]` card. When no skill has the name, a prompt template named
+  `skill:name` still expands.
+- Skills are also found in `~/.quip/skills`, `~/.agents/skills` and the legacy
+  agent directory's `skills`, and in the chat's project: its `.quip/skills`,
+  the legacy project directory's `skills`, and `.agents/skills` up to the
+  repository root. The new `[skills]` keys `user` and `project`, both on by
+  default and switchable in `/settings`, turn each group off; the settings
+  schema stays at version 1. The built-in `conversation-transfer` skill now
+  appears in the startup listing.
+  [Skills and captured environments](https://github.com/sam0x17/quip/blob/main/docs/development.md#skills-and-captured-environments)
+- The `default_project_trust` setting (`"ask"`, the default, `"always"` or
+  `"never"`) and the private `<state>/trust/projects.json` store, at format
+  version 1, prepare per-folder trust for the MCP servers and extensions a
+  project defines. The daemon does not start project resources yet: it
+  refuses the new trust requests and reads neither.
+- Typing `/env ` offers `refresh`, and Tab completes it.
 
 ### Changed
+
+- `/reload` asks the daemon to reload the chat: it restarts the chat's MCP
+  connections, unless a turn runs, and its extension processes, then lists
+  its context files, templates, skills and extensions again and rebuilds the
+  transcript. It refuses while a response streams or compaction runs, and
+  reports a settings file the daemon cannot read and saved settings that wait
+  for a daemon restart.
 
 - Verified downloads (models, Lightpanda and backend files) retry DNS
   failures once and connection failures, timeouts, cut transfers and HTTP 5xx
@@ -84,10 +124,11 @@ journal format or the library APIs.
   tool that has already started is not stopped. Sub-agents follow the settings
   within the limits their parent gave them.
   [Agent permissions](https://github.com/sam0x17/quip/blob/main/docs/development.md#agent-permissions)
-- The local protocol is now 7, for turns that wait while `settings.toml`
-  cannot be read and for environment bindings. Run `quip restart` after
-  updating; until then the client reports a version mismatch with the running
-  daemon.
+- The local protocol is now 8, for turns that wait while `settings.toml`
+  cannot be read, for environment bindings, and for the per-chat MCP view,
+  `/reload`, project trust, skill commands and the resource listing. Run
+  `quip restart` after updating; until then the client reports a version
+  mismatch with the running daemon.
 - The first environment refresh or directory override moves the journal to
   schema 17 and saves a backup of the previous schema. Earlier builds refuse
   the journal after that; roll back by restoring the backup.

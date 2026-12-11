@@ -377,7 +377,7 @@ this one on name the unknown table in the error. Likewise, before rolling back
 to a build without compact transcript rows, remove `[appearance.collapse]`;
 that build also shows thinking by default again. Before rolling back to a build
 without project trust, remove a `default_project_trust` line, which Quip writes
-only for `always` or `never`. Before rolling back to a build without Pi's user
+only for `always` or `never`. Before rolling back to a build without the user
 and project skill roots, remove `user = false` and `project = false` from
 `[skills]`; Quip writes them only while a source is off. A settings document
 may be up to 8 MiB. Builds before the preference tables refuse a document over
@@ -830,8 +830,8 @@ chat's captured environment. Use HTTPS or a loopback address when sending
 bearer credentials. Each enabled server gets its own connection per root chat.
 A turn opens it when it collects tool definitions, unless a client connected it
 for the chat already. The terminal connects a chat's enabled servers in the
-background when it opens the chat, as a Pi session does at startup, and keeps
-them open while the chat stays open in it. Requests to different servers in the
+background when it opens the chat, and keeps them open while the chat stays
+open in it. Requests to different servers in the
 same chat do not wait for each other, so a slow tool call holds up only its own
 server. A connection stays open while a turn runs in its chat or a client keeps
 the chat open. Without either, it closes after 60 idle seconds, or as soon as
@@ -921,8 +921,8 @@ process; not restarted, with `MCP servers were not restarted because a turn is
 running. Run /reload again after it finishes.`; or unavailable, for a child
 chat and for every chat of a daemon started without an inference endpoint,
 which still answers with the inventory. A restart also stops a connect that a
-view started and that still runs, and closes the server it started, as Pi's
-reload closes connections still connecting. Lightpanda is not restarted;
+view started and that still runs, and closes the server it started, so no
+connection still connecting outlives the reload. Lightpanda is not restarted;
 Reconnect in `/mcp` checks it again. A reload never changes a running turn.
 Unknown and deleted chats are refused as for the MCP request, an ephemeral
 chat must be bound first, and a stopping daemon refuses the request. The
@@ -941,11 +941,11 @@ daemon serves project trust.
 `quip mcp status` and `quip extension status` print rows from the global
 settings file as before.
 
-The settings file accepts Pi's fallback for a folder that no decision covers:
+The settings file accepts a fallback for a folder that no decision covers:
 `default_project_trust = "ask"`, the default, which the file leaves out,
 `"always"` or `"never"`. Saved decisions will be kept in
 `<state>/trust/projects.json`, a private file outside the journal, so chat
-exports and imports never carry them; a Pi `trust.json` and Pi's
+exports and imports never carry them; the legacy harness's `trust.json` and
 `defaultProjectTrust` are not imported. The daemon reads neither yet, so
 project MCP servers and extensions still never start.
 
@@ -3380,24 +3380,25 @@ when another project has a running or waiting chat. Use Tab to switch scopes.
 Use `/mcp` to manage the chat's MCP servers, also during a turn. The manager
 takes the editor's place, below the working row. Like any command, it is
 refused, with the draft kept, while a prompt or command you just sent awaits
-its receipt. It lists failed servers first, then disconnected, starting or connecting, connected and
-disabled ones, each with its state and scope. Enter opens a server's menu.
-Tools lists a connected server's tools, Reconnect starts a new connection, and
-Enable or Disable saves the server's `enabled` key in the global settings file
-and applies it to the chat; a server that a project's settings define or
-override has neither. Switches are saved one after another in the order you
-chose them, also after the manager closes. Exposure shows Pi's choices, but
-Quip declares MCP tools directly, so the others cannot be saved. Escape or
-Ctrl+C goes back, and closes the manager from the list. The mouse wheel
-scrolls the transcript, as in Pi. While the manager is open it connects the
-chat's enabled servers and refreshes the list every 2 seconds, or every 250
-milliseconds while a server connects, over its own connection to the daemon.
-A failed save shows on the server's menu until its next action, and the
-manager shows a server's message again when it reopens in the same chat.
+its receipt. It lists failed servers first, then disconnected, starting or
+connecting, connected and disabled ones, each with its state and scope. Enter
+opens a server's menu. Tools lists a connected server's tools, Reconnect
+starts a new connection, and Enable or Disable saves the server's `enabled`
+key in the global settings file and applies it to the chat; a server that a
+project's settings define or override has neither. Switches are saved one
+after another in the order you chose them, also after the manager closes.
+Exposure shows every exposure choice, but Quip declares MCP tools directly, so
+the others cannot be saved. Escape or Ctrl+C goes back, and closes the manager
+from the list. The mouse wheel scrolls the transcript. While the manager is
+open it connects the chat's enabled servers and refreshes the list every 2
+seconds, or every 250 milliseconds while a server connects, over its own
+connection to the daemon. A failed save shows on the server's menu until its
+next action, and the manager shows a server's message again when it reopens in
+the same chat.
 
 Opening a chat connects its enabled MCP servers in the background. Once none
 is connecting, or after 30 seconds, a warning lists settings errors and
-servers that failed, as Pi's does at startup:
+servers that failed:
 
 ```text
 Warning: MCP servers need attention:
@@ -3414,24 +3415,23 @@ the same chat again, as a tree change does, connects nothing new.
 `/mcp reconnect [server]` closes a server's connection and connects again. It
 takes a server that connects, is connected, disconnected or failed. Without a
 name it picks the only such server, or the only one that failed or
-disconnected, and otherwise asks which in Pi's selector, which takes the
+disconnected, and otherwise asks which in a selector, which takes the
 editor's place until Enter, Escape or Ctrl+C. A question that arrives while a
 dialog, the tree, or the model or settings panel is open waits until it
 closes, and a reconnect picked without asking leaves a delete confirmation
 open. It then waits for the attempt and reports
-`Reconnected to MCP server "<name>" (<state>).`, or the error's first line. Pi
-signs in to OAuth servers with `/mcp login` and `/mcp logout`; Quip's servers
-use bearer credentials from the settings, so these say how to configure one
-instead. An unknown server name is an error. Subcommands
-started right after opening a chat wait for its servers to settle, as Pi's
-wait for the startup connections. Other arguments show Pi's usage. Tab
+`Reconnected to MCP server "<name>" (<state>).`, or the error's first line.
+Quip's servers use bearer credentials from the settings rather than OAuth, so
+`/mcp login` and `/mcp logout` say how to configure one. An unknown server
+name is an error. Subcommands started right after opening a chat wait for its
+servers to settle. Other arguments show the usage. Tab
 completes the subcommands and, after `reconnect `, the chat's servers with
 their state.
 
-`/reload` reloads the chat's resources as Pi's does. While a response streams
-it only warns `Wait for the current response to finish before reloading.`, and
-while compaction, manual or automatic, or a `/tree` branch summary runs, `Wait
-for compaction to finish before reloading.` The first warning stands below the
+`/reload` reloads the chat's resources. While a response streams it only warns
+`Wait for the current response to finish before reloading.`, and while
+compaction, manual or automatic, or a `/tree` branch summary runs, `Wait for
+compaction to finish before reloading.` The first warning stands below the
 streaming reply and stays there once the reply is saved. Every status, warning
 and error line that arrives while a reply streams does the same, and stands
 before the reply's tool calls that start streaming after it. These warnings
@@ -3440,26 +3440,26 @@ any other `/reload` waits for a pending receipt with the draft kept. Otherwise
 it closes the `/mcp` manager and shows `Reloading keybindings, extensions,
 skills, prompts, themes, and context files...` in the editor's place, which
 takes every key but a double Ctrl+C, while the daemon reloads the chat's
-resources and the terminal reads its settings file again off the UI thread. The
-daemon restarts the chat's MCP connections, unless a turn runs in the chat, and
-its extension processes, and lists the chat's context files, templates, skills
-and extensions again. Other chats keep their MCP connections and extension
-processes, and Lightpanda keeps running, as the reload request above describes.
-Nothing changes until both halves answer. Then, as Pi rebuilds its chat,
-earlier status, warning and error lines leave the transcript, a Show thinking
-choice saved in `/appearance` since the terminal last applied one takes effect,
-while a Ctrl+T choice, which Pi saves and this terminal does not, and the Ctrl+O
-state stay, and the startup listing and the slash menu follow the new
-resources. A warning says when the MCP servers were not restarted because a
-turn runs, and `Reloaded keybindings, extensions, skills, prompts, themes, and
-context files` follows. The terminal then reads the chat's models again and
-connects its MCP servers again, which repeats the warning about servers that
-need attention. If the daemon refuses or does not answer within 30 seconds, the
-box goes and `Error: Reload failed: <message>` says why. The extensions have
-restarted anyway, since the listing request restarts them alongside, but the
-transcript, the listing and the slash menu stay as they were, and an inventory
-read still in flight, such as the one after attaching, arrives as usual; after
-a successful reload such a read never replaces the reload's inventory. Without
+resources and the terminal reads its settings file again off the UI thread.
+The daemon restarts the chat's MCP connections, unless a turn runs in the
+chat, and its extension processes, and lists the chat's context files,
+templates, skills and extensions again. Other chats keep their MCP connections
+and extension processes, and Lightpanda keeps running, as the reload request
+above describes. Nothing changes until both halves answer. Then the chat is
+rebuilt: earlier status, warning and error lines leave the transcript, a Show
+thinking choice saved in `/appearance` since the terminal last applied one
+takes effect, while an unsaved Ctrl+T choice and the Ctrl+O state stay, and
+the startup listing and the slash menu follow the new resources. A warning
+says when the MCP servers were not restarted because a turn runs, and
+`Reloaded keybindings, extensions, skills, prompts, themes, and context files`
+follows. The terminal then reads the chat's models again and connects its MCP
+servers again, which repeats the warning about servers that need attention. If
+the daemon refuses or does not answer within 30 seconds, the box goes and
+`Error: Reload failed: <message>` says why. The extensions have restarted
+anyway, since the listing request restarts them alongside, but the transcript,
+the listing and the slash menu stay as they were, and an inventory read still
+in flight, such as the one after attaching, arrives as usual; after a
+successful reload such a read never replaces the reload's inventory. Without
 an open chat only the settings file is read. Leaving the chat ends its reload
 without a message. A persistent chat's reload goes on a connection of its own,
 so it does not wait for a command's receipt, and a slow skill tree does not
@@ -3761,65 +3761,66 @@ started the client, so a `quip` run there reaches the daemon that knows the
 chat even when that daemon was started with `--state-dir` and
 `--config-dir`. None of them is a secret. Skill
 discovery reads `HOME`, with optional absolute `CODEX_HOME` and
-`CLAUDE_CONFIG_DIR` overrides and the `PI_CODING_AGENT_DIR` that also locates
-Pi's instruction files. Without a captured `HOME`, discovery finds no skills.
+`CLAUDE_CONFIG_DIR` overrides and the variable that also locates the legacy
+agent directory's instruction files. Without a captured `HOME`, discovery
+finds no skills.
 
 Discovery searches these roots in order, and the first skill with a given
 name wins:
 
 1. `additional_dirs` from settings.
-2. User roots, as Pi searches them: the `skills` directories of Quip's config
-   directory (`~/.quip/skills`) and of the Pi agent directory, then
+2. User roots: the `skills` directories of Quip's config directory
+   (`~/.quip/skills`) and of the legacy agent directory, then
    `~/.agents/skills`.
 3. Global Codex skills, global Claude skills, and enabled user-installed
    Claude plugin skills.
-4. Project roots of the chat's working directory: its `.quip/skills` and
-   `.pi/skills`, then `.agents/skills` in it and in each parent directory up
-   to the one that holds `.git`, whether a directory or a worktree's file, or
-   up to the filesystem root outside a repository.
+4. Project roots of the chat's working directory: its `.quip/skills` and the
+   legacy project directory's `skills`, then `.agents/skills` in it and in
+   each parent directory up to the one that holds `.git`, whether a directory
+   or a worktree's file, or up to the filesystem root outside a repository.
 5. The built-in skills Quip writes under its state directory, unless
    `builtin = false` in `[skills]`. Any other skill of the same name replaces
    one without a warning.
 
 Project skills come after the user's, so a repository cannot replace a user's
 skill of the same name; the startup listing names each such collision under
-`[Skill warnings]`. Pi puts a trusted folder's project skills first, which
-waits for Quip's project trust decisions to reach discovery. Project roots
+`[Skill warnings]`. A trusted folder's project skills could come first once
+Quip's project trust decisions reach discovery. Project roots
 hold text the model reads, so project trust does not gate them, and
 `project = false` in `[skills]` turns them off. A project root that is also a
 user root, such as `.agents/skills` or `.quip/skills` in a chat that runs in
 the home directory, counts as the user's, and `user = false` turns off the
 user roots.
 
-The user and project roots follow Pi's rules. A directory with a `SKILL.md`
-is one skill, and nothing below it is searched. Markdown files directly in
-the `skills` directories of Quip's config directory, the Pi agent directory,
-`.quip` and `.pi`, or anywhere below an `.agents/skills` directory, are
-skills when their frontmatter has a description, named by their `name` or
-else by the directory they were found in; other Markdown files are passed
-over without a warning. In every root, the directory that names a skill is
-the one discovery found, so a skill reached through a symbolic link takes the
-link's name rather than its target's, as in Pi. Hidden entries and
-`node_modules` are skipped. As in Pi, a missing root, a directory that cannot
-be read and a symbolic link that cannot be followed, whether broken, looping
-or barred, are passed over without a warning, while a skill file that cannot
-be read is reported. `.gitignore`, `.ignore` and `.fdignore` files in the
-root and below it hide what they match, without regard to case, with each
-file's patterns prefixed by its directory's path as Pi prefixes them. As in
-Pi, nothing in a hidden directory can be re-included, and a nested ignore
-file's `/` hides its own directory. As in Pi, an ignore file that cannot be
-read adds no rules and no warning. An ignore file over 64 KiB, or one past
-4,096 patterns in a root, leaves its directory out with a warning. The
-additional, Codex, Claude and plugin roots find only `SKILL.md` files and
-also skip `target`, `venv` and `__pycache__`. Project roots may use at most a
-quarter of each discovery limit, 128 skills, 4,096 directory entries, 256
-directories and 2 MiB of paths, so a large repository cannot crowd out the
-global roots; past that, `project skill limit reached; later project skills
-were not loaded` appears under `[Skill warnings]`, naming the first project
-skill left out. A file that is not a skill, a disabled skill or a duplicate
-name never counts toward a skill limit. Discovery runs when each turn starts,
-so a new project skill reaches the model at the chat's next turn, and the
-slash menu when the chat opens or after `/reload`.
+The user and project roots follow their own rules. A directory with a
+`SKILL.md` is one skill, and nothing below it is searched. Markdown files
+directly in the `skills` directories of Quip's config directory, the legacy
+agent directory, `.quip` and the legacy project directory, or anywhere below
+an `.agents/skills` directory, are skills when their frontmatter has a
+description, named by their `name` or else by the directory they were found
+in; other Markdown files are passed over without a warning. In every root, the
+directory that names a skill is the one discovery found, so a skill reached
+through a symbolic link takes the link's name rather than its target's. Hidden
+entries and `node_modules` are skipped. A missing root, a directory that
+cannot be read and a symbolic link that cannot be followed, whether broken,
+looping or barred, are passed over without a warning, while a skill file that
+cannot be read is reported. `.gitignore`, `.ignore` and `.fdignore` files in
+the root and below it hide what they match, without regard to case, with each
+file's patterns prefixed by its directory's path. Nothing in a hidden
+directory can be re-included, and a nested ignore file's `/` hides its own
+directory. An ignore file that cannot be read adds no rules and no warning. An
+ignore file over 64 KiB, or one past 4,096 patterns in a root, leaves its
+directory out with a warning. The additional, Codex, Claude and plugin roots
+find only `SKILL.md` files and also skip `target`, `venv` and `__pycache__`.
+Project roots may use at most a quarter of each discovery limit, 128 skills,
+4,096 directory entries, 256 directories and 2 MiB of paths, so a large
+repository cannot crowd out the global roots; past that, `project skill limit
+reached; later project skills were not loaded` appears under `[Skill
+warnings]`, naming the first project skill left out. A file that is not a
+skill, a disabled skill or a duplicate name never counts toward a skill limit.
+Discovery runs when each turn starts, so a new project skill reaches the model
+at the chat's next turn, and the slash menu when the chat opens or after
+`/reload`.
 
 The model initially receives a bounded metadata index of skill names,
 descriptions, and paths. That index uses some context; full bodies are read only
@@ -3830,8 +3831,9 @@ an already loaded body. The index gives a user or project skill's source as
 `[skills]` table using `enabled`, `codex`, `claude`, `claude_plugins`,
 `user`, `project`, `builtin`, `additional_dirs`, and `disabled_skills`; `user`
 and `project` are on unless set to `false`. Changes apply when the next turn
-starts, without a daemon restart. The terminal's startup listing shows the same skills under `[Skills]`,
-and a skill whose name an earlier source took under `[Skill warnings]`.
+starts, without a daemon restart. The terminal's startup listing shows the
+same skills under `[Skills]`, and a skill whose name an earlier source took
+under `[Skill warnings]`.
 
 Quip ships one skill, `conversation-transfer`, which drives `quip session
 external list`, `quip session import --from` and `quip session export --to`
@@ -3852,12 +3854,11 @@ The key is written only while it is `false`. A build from before the built-in
 skills refuses a file that has it, so turn it back on, or remove it, before
 rolling back to one.
 
-Enter `/skill:name args` to send a skill's instructions yourself, as in Pi.
-The name runs to the first space, and the terminal drops trailing whitespace
-before expansion, as Pi's editor does, so a newline after the name does not
-become part of it. The daemon looks the name up among the
-skills the chat's next turn would find, reads that skill's file again, and
-replaces the command with Pi's block:
+Enter `/skill:name args` to send a skill's instructions yourself. The name
+runs to the first space, and the terminal drops trailing whitespace before
+expansion, so a newline after the name does not become part of it. The daemon
+looks the name up among the skills the chat's next turn would find, reads that
+skill's file again, and replaces the command with a skill block:
 
 ```text
 <skill name="name" location="/path/where/discovery/found/SKILL.md">
@@ -3871,7 +3872,7 @@ args
 
 The block names the file where discovery found it, before symlinks are
 resolved, and the arguments follow only when there are any. Bytes in the
-file's body that are not UTF-8 become U+FFFD, as Pi reads them; the model's
+file's body that are not UTF-8 become U+FFFD; the model's
 `load_skill` still refuses such a body. A skill marked
 `disable-model-invocation: true` can be sent this way too. When no skill has
 the name, including while skills are off or the skill is listed in
@@ -3880,7 +3881,7 @@ named `skill:name` still expands; otherwise the text is sent as typed. If the
 skill's file cannot be read, for example because it changed since discovery
 or is larger than the 2 MiB skill limit, the terminal shows
 `Skill "name" could not be loaded: <reason>`, and print mode and
-`session prompt` write that message to stderr. Then, as Pi does, a template
+`session prompt` write that message to stderr. Then a template
 named `skill:name` expands in the command's place, and otherwise the command
 is sent as typed. For that second step the client asks the daemon to expand
 the command as a template only, with the optional `templates_only` field of
@@ -3891,29 +3892,28 @@ command as typed.
 
 The slash menu lists each skill the chat's inventory names as `skill:name`,
 after the built-in commands, the prompt templates, the extension commands and
-`mcp`, as Pi lists skills after its other commands. Each description starts
-with Pi's source tag: `[p]` for a project skill and `[u]` for a user skill,
-including Codex, Claude, plugin, `additional_dirs` and built-in skills. Pi's `[t]`, for a
-skill path given on the command line, waits for Quip to accept such paths. A
-name with whitespace, `/` or a control character is left out, because the
-command ends at the first space. The menu takes the list from the inventory
-read when a chat opens, after a settings save and after `/reload`.
+`mcp`. Each description starts with a source tag: `[p]` for a project skill
+and `[u]` for a user skill, including Codex, Claude, plugin, `additional_dirs`
+and built-in skills. A `[t]` tag, for a skill path given on the command line,
+waits for Quip to accept such paths. A name with whitespace, `/` or a control
+character is left out, because the command ends at the first space. The menu
+takes the list from the inventory read when a chat opens, after a settings
+save and after `/reload`.
 
-In the transcript a message that holds Pi's block shows as Pi's skill card,
+In the transcript a message that holds a skill block shows as a skill card,
 not the raw block: `[skill] name (ctrl+o to expand)` in the custom message
 colors, which Ctrl+O expands to the name in bold and the skill's text as
-Markdown. The arguments follow as an ordinary user message. A message over
-256 KiB is saved as a text blob with a 16 KiB preview, so its card shows the
-preview, arguments included, and the saved text's size on a line after it.
-A click toggles the card. An unnamed chat still goes by the
-message's text, block included, as its picker row and Pi's picker show it.
-The HTML export shows the same message as a collapsed `[skill]` card followed
-by the arguments, then any pasted text saved as a blob, and its tree names
-the entry `skill: name · user: args`, as Pi's export does. A message saved
-whole as a text blob shows as a card, and is named so in the tree, only when
-the page reads it back, up to its 4 MiB text limit; a larger one is an
-ordinary message in both. A JSONL export keeps the block's text as Pi writes
-it.
+Markdown. The arguments follow as an ordinary user message. A message over 256
+KiB is saved as a text blob with a 16 KiB preview, so its card shows the
+preview, arguments included, and the saved text's size on a line after it. A
+click toggles the card. An unnamed chat still goes by the message's text,
+block included, as its picker row shows it. The HTML export shows the same
+message as a collapsed `[skill]` card followed by the arguments, then any
+pasted text saved as a blob, and its tree names the entry `skill: name · user:
+args`. A message saved whole as a text blob shows as a card, and is named so
+in the tree, only when the page reads it back, up to its 4 MiB text limit; a
+larger one is an ordinary message in both. A JSONL export keeps the block's
+text as written.
 
 Each chat records the revision of its environment snapshot, starting at 1, and
 `quip session show` prints it once it changes. A chat runs in its directory
@@ -4255,19 +4255,19 @@ directories are searched last. Relative paths start at the chat's working
 directory.
 
 Use `/reload` to refresh slash completion after adding or removing templates.
-Below the startup header, the terminal lists the chat's resources as Pi
-does. `[Context]` names the instruction files in the order they are read,
-relative to the working directory when they are inside it. `[Skills]` names
-the skills the chat's next turn offers the model, `[Prompts]` the template
-commands, and `[Extensions]` the enabled extensions its turns may start, by
-their names in settings, each in sorted order. Extensions start only in root
-chats and only while the agent permissions are full, so a child chat, a chat
-under restricted permissions and a daemon without inference list none.
-Ctrl+O expands `[Context]` to one path per line, with `~` for the home
-directory, and groups the other sections under `project`, for the working
-directory's `.quip/prompts` and `.pi/prompts` and the project skill roots,
-and `user`, for everything else, with a Claude plugin's skills under
-`plugin:<name>` and each extension at its executable's path. A
+Below the startup header, the terminal lists the chat's resources. `[Context]`
+names the instruction files in the order they are read, relative to the
+working directory when they are inside it. `[Skills]` names the skills the
+chat's next turn offers the model, `[Prompts]` the template commands, and
+`[Extensions]` the enabled extensions its turns may start, by their names in
+settings, each in sorted order. Extensions start only in root chats and only
+while the agent permissions are full, so a child chat, a chat under restricted
+permissions and a daemon without inference list none. Ctrl+O expands
+`[Context]` to one path per line, with `~` for the home directory, and groups
+the other sections under `project`, for the working directory's
+`.quip/prompts`, the legacy project directory's `prompts` and the project
+skill roots, and `user`, for everything else, with a Claude plugin's skills
+under `plugin:<name>` and each extension at its executable's path. A
 `prompt_paths` template is a `user` template even inside the project's prompt
 directories.
 
@@ -4585,15 +4585,16 @@ test at a live installation's state directory. The
 projection behavior. Its committed fixtures can be consumed without installing
 Pi; recapturing them requires the pinned Pi and Node versions recorded there.
 
-Terminal parity is checked against the installed Pi 1.8.0 in a real
-pseudo-terminal. A local script drives Pi and a Quip binary built from the
-checkout with the same keys at the same size, with fake model endpoints, fake
-MCP servers where a check needs them, and temporary HOME, state and config
-directories. It compares each screen's text and visible styles after named
-allowances, such as the logo or a settings path. The scripts and captures are
-not part of the repository: they are kept on the maintainer's machine under
-the ignored `.local/verification/`, so a checkout cannot rerun them, and
-[progress](progress.md) records what they showed.
+Terminal parity is checked against the installed reference agent, version
+1.8.0, in a real pseudo-terminal. A local script drives the reference agent
+and a Quip binary built from the checkout with the same keys at the same size,
+with fake model endpoints, fake MCP servers where a check needs them, and
+temporary HOME, state and config directories. It compares each screen's text
+and visible styles after named allowances, such as the logo or a settings
+path. The scripts and captures are not part of the repository: they are kept
+on the maintainer's machine under the ignored `.local/verification/`, so a
+checkout cannot rerun them, and [progress](progress.md) records what they
+showed.
 
 The terminal's theme reader follows Pi 1.8.0's theme code, recorded in
 `crates/quip-tui/tests/fixtures/pi-theme.json`. The `pi-theme.mjs` script next to
