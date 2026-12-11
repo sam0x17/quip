@@ -1412,7 +1412,9 @@ chat import. A `defaultTools` list in the source's JSON settings becomes
 leaves out one of the seven built-in tools, keeping the built-in tools it
 enables. A list that keeps all seven maps to no value, so built-in tools a
 later Quip adds stay on. Its other names are agent, MCP or extension tools,
-which stay on, and the review lists them as unmapped.
+which stay on, and the review lists them as unmapped. As in Pi, a value that is
+not a list, `null` included, counts as an empty list, which leaves no built-in
+tool, and entries that are not text are skipped.
 
 ### Hand over the qwen-pi service
 

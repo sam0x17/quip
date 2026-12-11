@@ -112,31 +112,8 @@ impl QwenPiSource {
                             .ok_or(SettingsImportError::InvalidSettings(kind))?;
                         editor = Some(value.to_owned());
                     }
-                    if let Some(value) = fields.get("defaultTools")
-                        && !value.is_null()
-                    {
-                        let entries = value
-                            .as_array()
-                            .ok_or(SettingsImportError::InvalidSettings(kind))?
-                            .iter()
-                            .map(|entry| entry.as_str().map(str::to_owned))
-                            .collect::<Option<Vec<_>>>()
-                            .ok_or(SettingsImportError::InvalidSettings(kind))?;
-                        unmapped_fields.extend(
-                            entries
-                                .iter()
-                                .map(|entry| {
-                                    entry
-                                        .strip_prefix('+')
-                                        .or_else(|| entry.strip_prefix('-'))
-                                        .unwrap_or(entry)
-                                })
-                                .filter(|name| {
-                                    !name.is_empty() && !BUILTIN_TOOL_NAMES.contains(name)
-                                })
-                                .map(|name| report_name("pi.defaultTools", name)),
-                        );
-                        default_tools = Some(built_in_default(entries));
+                    if let Some(value) = fields.get("defaultTools") {
+                        default_tools = Some(pi_default_tools(value, &mut unmapped_fields));
                     }
                     unmapped_fields.extend(
                         fields
@@ -358,6 +335,32 @@ fn parse_qwen(
         }
     }
     Ok(values)
+}
+
+/// The `tools.default` for a Pi `defaultTools` value, read as Pi's
+/// `getDefaultTools` reads it: a value that is not a list, `null` included,
+/// is an empty list, and entries that are not text are skipped. Names in it
+/// other than built-in tools are reported in `unmapped`.
+fn pi_default_tools(value: &serde_json::Value, unmapped: &mut Vec<String>) -> Option<Vec<String>> {
+    let entries: Vec<String> = value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry.as_str().map(str::to_owned))
+        .collect();
+    unmapped.extend(
+        entries
+            .iter()
+            .map(|entry| {
+                entry
+                    .strip_prefix('+')
+                    .or_else(|| entry.strip_prefix('-'))
+                    .unwrap_or(entry)
+            })
+            .filter(|name| !name.is_empty() && !BUILTIN_TOOL_NAMES.contains(name))
+            .map(|name| report_name("pi.defaultTools", name)),
+    );
+    built_in_default(entries)
 }
 
 /// The `tools.default` that keeps the built-in tools a `defaultTools`

@@ -227,26 +227,27 @@ fn default_tools_map_to_tools_default_only_when_they_leave_out_a_built_in_tool()
         assert!(names(&review, "mapped_fields").contains(&"pi.defaultTools".to_owned()));
     }
 
-    // No list, or a null one, leaves the defaults and is not reviewed.
-    for text in ["{}", r#"{"defaultTools":null}"#] {
-        let (default, review) = default_tools_review(text);
-        assert_eq!(default, None);
-        assert!(!review.to_string().contains("defaultTools"), "{review}");
-    }
+    // No list leaves the defaults and is not reviewed.
+    let (default, review) = default_tools_review("{}");
+    assert_eq!(default, None);
+    assert!(!review.to_string().contains("defaultTools"), "{review}");
 
-    let root = tempfile::tempdir().unwrap();
-    for text in [
-        r#"{"defaultTools":"read"}"#,
-        r#"{"defaultTools":["read",3]}"#,
+    // As in Pi, a value that is not a list, null included, is an empty
+    // list, and entries that are not text are skipped. The rest of the
+    // settings still import.
+    for (value, expected) in [
+        ("null", &[][..]),
+        (r#""read""#, &[]),
+        ("3", &[]),
+        (r#"["read",3,null]"#, &["read"]),
     ] {
-        let source = with_json_settings(root.path(), text);
-        let inventory = source.inventory(InventoryLimits::default()).unwrap();
-        assert!(
-            matches!(
-                source.review_preferences(inventory),
-                Err(SettingsImportError::InvalidSettings(_))
-            ),
-            "{text}"
-        );
+        let (default, review) = default_tools_review(&format!(
+            r#"{{"defaultTools":{value},"externalEditor":"vi"}}"#
+        ));
+        assert_eq!(default, Some(strings(expected)), "{value}");
+        let mapped = names(&review, "mapped_fields");
+        for field in ["pi.defaultTools", "pi.externalEditor"] {
+            assert!(mapped.contains(&field.to_owned()), "{value}: {review}");
+        }
     }
 }
