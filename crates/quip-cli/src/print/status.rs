@@ -24,6 +24,7 @@ pub(super) enum State {
         attempt: u32,
         max_attempts: u32,
         seconds: u64,
+        cause: Option<TransientCause>,
         error: String,
     },
 }
@@ -40,11 +41,23 @@ impl State {
             Self::Wait(TurnWait::Engine) => "quip: Waiting for the engine…".into(),
             Self::Wait(TurnWait::Model) => "quip: Loading the model…".into(),
             Self::Wait(TurnWait::Unknown) => return None,
+            // The engine had no room for the model: say so, with its figures.
+            Self::Retry {
+                attempt,
+                max_attempts,
+                seconds,
+                cause: Some(TransientCause::Memory),
+                error,
+            } => format!(
+                "quip: {}; retrying ({attempt}/{max_attempts}) in {seconds}s",
+                memory_wait_label(error)
+            ),
             Self::Retry {
                 attempt,
                 max_attempts,
                 seconds,
                 error,
+                ..
             } => {
                 let mut line = format!("quip: Retrying ({attempt}/{max_attempts}) in {seconds}s");
                 if !error.is_empty() {
@@ -88,6 +101,7 @@ impl State {
                 attempt: retry.attempt,
                 max_attempts: retry.max_attempts,
                 seconds: delay_ms.div_ceil(1000),
+                cause: retry.cause,
                 error: retry.error.clone(),
             });
         }
@@ -192,6 +206,7 @@ mod tests {
             attempt: 1,
             max_attempts: 3,
             seconds: 5,
+            cause: Some(TransientCause::Connect),
             error: "connection refused".into(),
         };
         assert_eq!(
@@ -199,6 +214,17 @@ mod tests {
             "quip: Retrying (1/3) in 5s: connection refused"
         );
         assert_eq!(retry.record(), None);
+        let memory = State::Retry {
+            attempt: 1,
+            max_attempts: 2,
+            seconds: 2,
+            cause: Some(TransientCause::Memory),
+            error: "Model 'qwen' (60.68GB) does not fit under the dynamic memory ceiling (35.73GB). Close other apps to free RAM.".into(),
+        };
+        assert_eq!(
+            memory.line().unwrap(),
+            "quip: Waiting for memory: the model needs 60.68GB, and 35.73GB is available; retrying (1/2) in 2s"
+        );
     }
 
     #[test]

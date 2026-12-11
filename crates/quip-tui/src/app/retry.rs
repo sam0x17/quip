@@ -6,7 +6,7 @@
 use super::App;
 use quip_types::{
     ConversationNode, ModelRetry, ModelRetryStatus, NodeId, NodePayload, Run, RunId, RunState,
-    TimestampMs,
+    TimestampMs, TransientCause, memory_wait_label,
 };
 
 /// What upstream prints for its default `app.interrupt` binding. themes-keybindings
@@ -87,8 +87,13 @@ impl App {
         // The countdown reads the wall clock. The daemon and the client share
         // a host, so the daemon's `scheduled_at` is comparable with it.
         let seconds = seconds_left(delay_ms, scheduled_at, self.clock.now_ms());
+        // The engine had no room for the model; say so, with its figures.
+        let wait = match retry.cause {
+            Some(TransientCause::Memory) => format!("{}. ", memory_wait_label(&retry.error)),
+            _ => String::new(),
+        };
         Some(format!(
-            "Retrying ({}/{}) in {seconds}s... ({INTERRUPT_KEY_LABEL} to cancel)",
+            "{wait}Retrying ({}/{}) in {seconds}s... ({INTERRUPT_KEY_LABEL} to cancel)",
             retry.attempt, retry.max_attempts
         ))
     }
@@ -210,6 +215,22 @@ mod tests {
             .map(|line| line.to_string().trim().to_owned())
             .filter(|line| line.starts_with("Error:"))
             .collect()
+    }
+
+    #[test]
+    fn a_wait_for_memory_names_what_the_model_needs() {
+        let mut app = attached();
+        let run = running(&app);
+        let mut waiting = backoff(&run, 1, 2000);
+        let retry = waiting.model_retry.as_mut().unwrap();
+        retry.cause = Some(TransientCause::Memory);
+        retry.error = "Model 'qwen' (60.68GB) does not fit under the dynamic memory ceiling (35.73GB). Close other apps to free RAM.".into();
+        app.update(Update::Run(Some(waiting)));
+        app.clock = at(SCHEDULED_AT);
+        assert_eq!(
+            app.retry_progress().unwrap(),
+            "Waiting for memory: the model needs 60.68GB, and 35.73GB is available. Retrying (1/2) in 2s... (escape to cancel)"
+        );
     }
 
     #[test]

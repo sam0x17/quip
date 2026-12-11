@@ -1706,7 +1706,8 @@ async fn permanent_capacity_failure_is_bounded_at_the_unchanged_source_offset() 
         .unwrap_err(),
         CompactionError::CapacityExhausted {
             chunk_bytes: 4_096,
-            attempts: 3
+            attempts: 3,
+            message: "prefill rejected".into(),
         }
     );
     assert_eq!(

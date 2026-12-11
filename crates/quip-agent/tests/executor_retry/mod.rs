@@ -85,6 +85,16 @@ fn counted() -> Reply {
     }
 }
 
+/// oMLX's refusal of a model that does not fit in the memory free now, as
+/// on December 11, 2026 while a source update built beside it.
+fn memory_refusal() -> Reply {
+    Reply {
+        bytes: br#"{"error":{"message":"Model 'qwen' (60.68GB) does not fit under the dynamic memory ceiling (35.73GB). Close other apps to free RAM.","type":"server_error"}}"#.to_vec(),
+        hold_open: false,
+        status: 507,
+    }
+}
+
 /// The fake server's endpoint, counting tokens on the same server first.
 fn counting(server: &FakeServer) -> EndpointConfig {
     server
@@ -1334,4 +1344,93 @@ async fn a_boundary_pause_during_the_backoff_sends_no_retry() {
         }
         assert_eq!(server.finish().await.len(), 1, "journaled: {journaled}");
     }
+}
+
+/// A model that does not fit in the memory free now is waited for and
+/// asked again, from the token count or the request, instead of compacting
+/// the chat: a shorter prompt would not fit the model either. Before, the
+/// refusal compacted, the summary was refused too, and the turn blocked as
+/// an executor invariant.
+#[tokio::test]
+async fn a_model_that_does_not_fit_in_free_memory_is_waited_for_without_compacting() {
+    for count in [true, false] {
+        let mut replies = vec![memory_refusal()];
+        if count {
+            replies.push(counted());
+        }
+        replies.push(answer("Loaded once memory was free."));
+        let server = FakeServer::start(replies).await;
+        let endpoint = if count {
+            counting(&server)
+        } else {
+            server.endpoint.clone()
+        };
+        let mut fixture = Fixture::new(endpoint);
+        let clock = Arc::new(TestClock::default());
+        enable_retry(&mut fixture, clock.clone());
+        assert_eq!(
+            run(&fixture, Cancellation::new()).await,
+            TurnOutcome::Completed
+        );
+        assert_eq!(clock.delays(), [2_000]);
+        assert_eq!(checkpoints(&fixture), 0, "nothing was compacted");
+        assert_eq!(
+            failures(&fixture),
+            [Some((Some(TransientCause::Memory), Some(1)))]
+        );
+        assert_eq!(answers(&fixture, "Loaded once memory was free."), 1);
+        let requests = server.finish().await;
+        assert_eq!(requests.len(), if count { 3 } else { 2 });
+        assert_eq!(requests[0], requests[1], "the same request, no summary");
+    }
+}
+
+/// A wait for memory that outlasts the retries blocks the turn with the
+/// engine's own sentence, and the run's retry record names memory.
+#[tokio::test]
+async fn a_memory_wait_that_outlasts_the_retries_blocks_with_the_engines_sentence() {
+    let server =
+        FakeServer::start(vec![memory_refusal(), memory_refusal(), memory_refusal()]).await;
+    let mut fixture = Fixture::new(counting(&server));
+    let clock = Arc::new(TestClock::default());
+    enable_retry(&mut fixture, clock.clone());
+    let TurnOutcome::Blocked { reason } = run(&fixture, Cancellation::new()).await else {
+        panic!("exhausted retries must block");
+    };
+    assert_eq!(
+        reason,
+        "MemoryAdmission: Model 'qwen' (60.68GB) does not fit under the dynamic memory ceiling (35.73GB). Close other apps to free RAM."
+    );
+    assert_eq!(clock.delays(), [2_000, 4_000]);
+    assert_eq!(checkpoints(&fixture), 0);
+    let retry = fixture.saved_run().model_retry.unwrap();
+    assert_eq!(retry.cause, Some(TransientCause::Memory));
+    assert_eq!(
+        quip_types::memory_wait_label(&retry.error),
+        "Waiting for memory: the model needs 60.68GB, and 35.73GB is available"
+    );
+    let requests = server.finish().await;
+    assert_eq!(requests.len(), 3);
+    assert!(
+        requests.iter().all(|request| *request == requests[0]),
+        "only the count was asked again"
+    );
+}
+
+/// A model that refuses even the smallest summary request blocks the turn
+/// with its own refusal, not as an executor invariant.
+#[tokio::test]
+async fn a_summary_refused_at_its_smallest_chunk_blocks_with_the_refusal() {
+    let server = FakeServer::start(vec![capacity_error(), capacity_error()]).await;
+    let fixture = Fixture::new(server.endpoint.clone());
+    let TurnOutcome::Blocked { reason } = run(&fixture, Cancellation::new()).await else {
+        panic!("a summary that never fits must block");
+    };
+    assert!(
+        reason.starts_with("the model refused even a ")
+            && reason.ends_with("-byte summary request: Fixture context capacity exceeded"),
+        "{reason}"
+    );
+    assert_eq!(checkpoints(&fixture), 0);
+    assert_eq!(server.finish().await.len(), 2);
 }
