@@ -906,6 +906,10 @@ terminal on stderr the notice is printed and the download continues at
 once. `/settings` shows the same messages as muted rows above its bar and
 runs the countdown in its detail line, where Escape or Ctrl-C cancels the
 save; its title reads `Downloading from Pirate Face` during the swarm phase.
+When the terminal is too short for every message, the panel keeps its title,
+bar, detail line and cancel hint and fits the newest message first: the
+earlier ones go, then the blank rows around the panel, and only then is the
+privacy notice cut, from its end, with "…".
 
 The bar's text, and the line printed every 10 seconds without a terminal,
 show what the swarm is doing, with the connected peers and seeders:

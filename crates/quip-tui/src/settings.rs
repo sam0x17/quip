@@ -168,10 +168,11 @@ pub enum SaveStatus {
         phase: &'static str,
         percent: u8,
         detail: String,
-        /// Messages for the rest of the transfer, one per line, shown above
+        /// Messages for the rest of the transfer, oldest first, shown above
         /// the bar: why a model download continues from Pirate Face, and the
-        /// privacy notice before it joins the swarm.
-        notice: Option<String>,
+        /// privacy notice before it joins the swarm. One message may span
+        /// several lines. When the panel is short the newest is kept first.
+        notices: Vec<String>,
     },
     Cancelling,
     Applying,
@@ -199,7 +200,7 @@ impl SaveControl {
         &self.cancellation
     }
 
-    /// Show a transfer's progress. Its notice stays.
+    /// Show a transfer's progress. Its notices stay.
     pub fn transfer(&self, phase: &'static str, percent: u8, detail: String) {
         let percent = percent.min(100);
         self.status.send_if_modified(|state| match state {
@@ -208,7 +209,7 @@ impl SaveControl {
                     phase,
                     percent,
                     detail,
-                    notice: None,
+                    notices: Vec::new(),
                 };
                 true
             }
@@ -232,7 +233,7 @@ impl SaveControl {
         });
     }
 
-    /// Add `text` to the transfer's notice, below what it already says.
+    /// Add the message `text` below the transfer's earlier ones.
     pub fn notice(&self, text: &str) {
         self.status.send_if_modified(|state| {
             if matches!(state, SaveStatus::Preparing) {
@@ -240,19 +241,13 @@ impl SaveControl {
                     phase: "Downloading",
                     percent: 0,
                     detail: String::new(),
-                    notice: None,
+                    notices: Vec::new(),
                 };
             }
-            let SaveStatus::Transfer { notice, .. } = state else {
+            let SaveStatus::Transfer { notices, .. } = state else {
                 return false;
             };
-            match notice {
-                Some(notice) => {
-                    notice.push('\n');
-                    notice.push_str(text);
-                }
-                None => *notice = Some(text.to_owned()),
-            }
+            notices.push(text.to_owned());
             true
         });
     }
