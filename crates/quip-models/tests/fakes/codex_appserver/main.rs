@@ -24,7 +24,8 @@
 //! `jsonrpc` field, an `account/read` that would refresh, a `thread/start`
 //! without the pipe's constants or any of CP §4.3's overrides (transcribed
 //! here independently of the client), a config key outside them, a custom
-//! provider with its retries on, an impure catalog, a `turn/start` with input.
+//! provider with its retries on, a missing or impure catalog or one without
+//! the thread's model, a `turn/start` with input.
 //! Like 0.175.0 it refuses dynamic tools that break Codex's rules and
 //! overrides of a built-in provider. It applies CP §6.2's normalizations to
 //! injected items, echoes the scaffold and every injected item with turn id
@@ -686,7 +687,8 @@ fn thread_start(state: &mut State, client: usize, id: &Value, params: &Value) {
 
 /// The per-thread config: every override of CP §4.3, nothing else but the
 /// varying keys, no override of a built-in provider (refused, as 0.175.0
-/// does), retries off for a custom provider and a pure catalog.
+/// does), retries off for a custom provider and a pure catalog, which is
+/// required.
 fn check_config(
     state: &mut State,
     config: &Map<String, Value>,
@@ -737,11 +739,16 @@ fn check_config(
             }
         }
     }
-    if let Some(path) = config.get("model_catalog_json") {
-        let Some(path) = path.as_str() else {
-            return Err("model_catalog_json is not a path".into());
-        };
-        check_catalog(state, Path::new(path), model)?;
+    // Without the pure catalog, Codex uses its own: code mode, agent tools,
+    // truncated tool outputs and pre-compaction (CP §4.4).
+    match config.get("model_catalog_json") {
+        None => state.violation("config without model_catalog_json"),
+        Some(path) => {
+            let Some(path) = path.as_str() else {
+                return Err("model_catalog_json is not a path".into());
+            };
+            check_catalog(state, Path::new(path), model)?;
+        }
     }
     Ok(())
 }

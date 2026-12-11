@@ -112,6 +112,17 @@ impl Fake {
         CodexPipeProvider::new(self.pipe(), settings)
     }
 
+    /// Settings for [`MODEL`] on `provider_id`, with a pure catalog for it
+    /// written under the state directory, as every pipe step needs.
+    fn settings(&self, provider_id: &str) -> CodexPipeSettings {
+        let source = json!({"models": [{"slug": MODEL, "context_window": 272000}]});
+        let catalog = PureCatalog::build(source.to_string().as_bytes(), &[MODEL])
+            .unwrap()
+            .write(&self.state().join("catalog"))
+            .unwrap();
+        CodexPipeSettings::new(MODEL, provider_id, catalog)
+    }
+
     /// What the fake saw so far.
     fn record(&mut self) -> Value {
         writeln!(self.stdin, "dump").unwrap();
@@ -242,7 +253,7 @@ fn input_text(item: &Value) -> Option<&str> {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_text_step_streams_and_completes_on_one_connection() {
     let mut fake = Fake::start("text");
-    let provider = fake.provider(CodexPipeSettings::new(MODEL, PROVIDER));
+    let provider = fake.provider(fake.settings(PROVIDER));
     let mut stream = provider.stream(hello()).await.unwrap();
     let (events, error) = drain(&mut stream).await;
     assert_eq!(error, None);
@@ -315,7 +326,7 @@ async fn a_text_step_streams_and_completes_on_one_connection() {
 #[tokio::test(flavor = "multi_thread")]
 async fn parallel_tool_calls_are_held_and_never_answered() {
     let mut fake = Fake::start("tool_calls");
-    let provider = fake.provider(CodexPipeSettings::new(MODEL, PROVIDER));
+    let provider = fake.provider(fake.settings(PROVIDER));
     let conversation = request(
         vec![
             RequestMessage::system("You are Quip."),
@@ -379,7 +390,7 @@ async fn parallel_tool_calls_are_held_and_never_answered() {
 #[tokio::test(flavor = "multi_thread")]
 async fn reasoning_deltas_stream_as_thinking_with_the_seal() {
     let mut fake = Fake::start("reasoning");
-    let provider = fake.provider(CodexPipeSettings::new(MODEL, PROVIDER));
+    let provider = fake.provider(fake.settings(PROVIDER));
     let mut stream = provider.stream(hello()).await.unwrap();
     let (events, error) = drain(&mut stream).await;
     assert_eq!(error, None);
@@ -435,7 +446,8 @@ async fn thread_start_carries_the_overrides_the_pure_catalog_and_quip_tools() {
         {"slug": "gpt-unlisted", "context_window": 1},
     ]});
     let catalog = PureCatalog::build(source.to_string().as_bytes(), &[MODEL]).unwrap();
-    let catalog_path = catalog.write(&fake.state().join("catalog")).unwrap();
+    let catalog = catalog.write(&fake.state().join("catalog")).unwrap();
+    let catalog_path = catalog.path().to_owned();
     assert_eq!(
         std::fs::metadata(&catalog_path)
             .unwrap()
@@ -444,11 +456,10 @@ async fn thread_start_carries_the_overrides_the_pure_catalog_and_quip_tools() {
             & 0o777,
         0o600
     );
-    let mut settings = CodexPipeSettings::new(MODEL, PROVIDER);
+    let mut settings = CodexPipeSettings::new(MODEL, PROVIDER, catalog);
     settings.effort = Some("low".into());
     settings.summary = Some("auto".into());
     settings.verbosity = Some("low".into());
-    settings.catalog = Some(catalog_path.clone());
     settings.disabled_mcp_servers = vec!["docs".into()];
     let provider = fake.provider(settings);
     let conversation = request(
@@ -502,7 +513,7 @@ async fn thread_start_carries_the_overrides_the_pure_catalog_and_quip_tools() {
 #[tokio::test(flavor = "multi_thread")]
 async fn built_in_providers_get_no_retry_overrides() {
     let mut fake = Fake::start("text");
-    let provider = fake.provider(CodexPipeSettings::new(MODEL, "openai"));
+    let provider = fake.provider(fake.settings("openai"));
     let mut stream = provider.stream(hello()).await.unwrap();
     let (_, error) = drain(&mut stream).await;
     // Codex refuses any override of a built-in provider, so a step that
@@ -524,7 +535,7 @@ async fn built_in_providers_get_no_retry_overrides() {
 #[tokio::test(flavor = "multi_thread")]
 async fn long_histories_are_injected_in_frames_under_eight_mib() {
     let mut fake = Fake::start("text");
-    let provider = fake.provider(CodexPipeSettings::new(MODEL, PROVIDER));
+    let provider = fake.provider(fake.settings(PROVIDER));
     let mut messages = vec![RequestMessage::system("You are Quip.")];
     let mut expected = Vec::new();
     // Seven items of 1.5 MiB: more than one frame holds.
@@ -574,7 +585,7 @@ async fn long_histories_are_injected_in_frames_under_eight_mib() {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_item_over_twelve_mib_fails_before_anything_reaches_codex() {
     let mut fake = Fake::start("text");
-    let provider = fake.provider(CodexPipeSettings::new(MODEL, PROVIDER));
+    let provider = fake.provider(fake.settings(PROVIDER));
     let secret = "SENTINEL-CONTENT-NOT-IN-ERRORS";
     let big = format!("{secret}{}", "y".repeat(13 * 1024 * 1024));
     let error = provider
@@ -596,10 +607,29 @@ async fn an_item_over_twelve_mib_fails_before_anything_reaches_codex() {
     assert_eq!(len(&record, "frames"), 0);
 }
 
+/// A model the pure catalog lacks would run on Codex's own catalog, with
+/// its code mode, agent tools, truncation and compaction: nothing is sent.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_model_missing_from_the_pure_catalog_never_reaches_codex() {
+    let mut fake = Fake::start("text");
+    let source = json!({"models": [{"slug": "gpt-other"}]});
+    let catalog = PureCatalog::build(source.to_string().as_bytes(), &[])
+        .unwrap()
+        .write(&fake.state().join("catalog"))
+        .unwrap();
+    let provider = fake.provider(CodexPipeSettings::new(MODEL, PROVIDER, catalog));
+    let error = provider.stream(hello()).await.unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Refused);
+    assert_eq!(error.provider_code.as_deref(), Some(PURITY));
+    let record = fake.record();
+    assert_eq!(record["connections"], 0);
+    assert_eq!(len(&record, "frames"), 0);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_thread_start_answer_that_drifted_releases_the_thread() {
     let mut fake = Fake::start("thread_start_drift");
-    let provider = fake.provider(CodexPipeSettings::new(MODEL, PROVIDER));
+    let provider = fake.provider(fake.settings(PROVIDER));
     let error = provider.stream(hello()).await.unwrap_err();
     assert_eq!(error.kind, ErrorKind::Refused);
     assert_eq!(error.provider_code.as_deref(), Some(PURITY));
@@ -613,7 +643,7 @@ async fn a_thread_start_answer_that_drifted_releases_the_thread() {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_mcp_server_starting_for_the_thread_fails_before_the_turn() {
     let mut fake = Fake::start("mcp_startup_status");
-    let provider = fake.provider(CodexPipeSettings::new(MODEL, PROVIDER));
+    let provider = fake.provider(fake.settings(PROVIDER));
     let error = provider.stream(hello()).await.unwrap_err();
     assert_eq!(error.kind, ErrorKind::Refused);
     assert_eq!(error.provider_code.as_deref(), Some(PURITY));
@@ -629,7 +659,7 @@ async fn an_mcp_server_starting_for_the_thread_fails_before_the_turn() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_call_outside_quips_namespace_reaches_the_loop_as_unknown() {
     let mut fake = Fake::start("codex_tool");
-    let provider = fake.provider(CodexPipeSettings::new(MODEL, PROVIDER));
+    let provider = fake.provider(fake.settings(PROVIDER));
     let mut stream = provider.stream(hello()).await.unwrap();
     let (_, error) = drain(&mut stream).await;
     assert_eq!(error, None);
@@ -647,7 +677,7 @@ async fn a_call_outside_quips_namespace_reaches_the_loop_as_unknown() {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_model_provider_runs_a_pipe_step() {
     let mut fake = Fake::start("text");
-    let provider = ModelProvider::from(fake.provider(CodexPipeSettings::new(MODEL, PROVIDER)));
+    let provider = ModelProvider::from(fake.provider(fake.settings(PROVIDER)));
     assert_eq!(provider.model(), MODEL);
     assert!(!provider.supports_token_counting());
     let response = provider.complete(hello()).await.unwrap();
@@ -657,8 +687,8 @@ async fn the_model_provider_runs_a_pipe_step() {
 
 /// The fake's own checks, driven by hand with frames the pipe can't send:
 /// a refreshing `account/read`, a method outside the allowlist, a
-/// `thread/start` without the overrides, a `jsonrpc` field, an override of
-/// a built-in provider, and any path but `/`.
+/// `thread/start` without the overrides or the pure catalog, a `jsonrpc`
+/// field, an override of a built-in provider, and any path but `/`.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_fake_flags_what_the_pipe_must_never_send() {
     use futures_util::{SinkExt, StreamExt};
@@ -729,6 +759,7 @@ async fn the_fake_flags_what_the_pipe_must_never_send() {
         "config without notify",
         "config without developer_instructions",
         "config without features.unbounded_connection_retries",
+        "config without model_catalog_json",
         "retries left on for custom provider: request_max_retries",
         "a jsonrpc field",
     ] {

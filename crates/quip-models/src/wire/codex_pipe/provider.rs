@@ -2,9 +2,9 @@
 //! ephemeral thread in the user's Codex app-server daemon.
 
 use super::{
-    catalog::create_private_dir,
+    catalog::{CatalogFile, create_private_dir},
     project::{self, MAX_ITEM_BYTES, Projected},
-    stream::{self, CodexPipeStream, ECHO_TURN},
+    stream::{self, CodexPipeStream, ECHO_TURN, PURITY},
 };
 use crate::{
     CompletionRequest, ErrorKind, ModelError, Result, StreamLimits, TransientCause,
@@ -149,8 +149,10 @@ pub struct CodexPipeSettings {
     pub service_tier: ServiceTier,
     /// Whether the model takes images.
     pub images: bool,
-    /// The pure catalog's file ([`super::PureCatalog::write`]).
-    pub catalog: Option<PathBuf>,
+    /// The pure catalog ([`super::PureCatalog::write`]), which every thread
+    /// gets as `model_catalog_json`. A step for a model it doesn't list is
+    /// refused before anything reaches the daemon.
+    pub catalog: CatalogFile,
     /// The MCP servers the user's Codex configuration defines, turned off
     /// for the thread.
     pub disabled_mcp_servers: Vec<String>,
@@ -163,9 +165,14 @@ pub struct CodexPipeSettings {
 }
 
 impl CodexPipeSettings {
-    /// Settings for `model` on `provider_id`, with no effort, summary or
-    /// verbosity set, the service tier cleared, images on and no catalog.
-    pub fn new(model: impl Into<String>, provider_id: impl Into<String>) -> Self {
+    /// Settings for `model` on `provider_id` with the pure catalog `catalog`,
+    /// with no effort, summary or verbosity set, the service tier cleared and
+    /// images on.
+    pub fn new(
+        model: impl Into<String>,
+        provider_id: impl Into<String>,
+        catalog: CatalogFile,
+    ) -> Self {
         let provider_id = provider_id.into();
         Self {
             model: model.into(),
@@ -176,7 +183,7 @@ impl CodexPipeSettings {
             verbosity: None,
             service_tier: ServiceTier::Clear,
             images: true,
-            catalog: None,
+            catalog,
             disabled_mcp_servers: Vec::new(),
             limits: StreamLimits::default(),
             id: None,
@@ -280,7 +287,7 @@ impl CodexPipeProvider {
             service_tier: settings.service_tier.clone(),
             tools: projected.tools,
             config: ThreadConfig {
-                model_catalog: settings.catalog.clone(),
+                model_catalog: Some(settings.catalog.path().to_owned()),
                 reasoning_effort: settings.effort.clone(),
                 reasoning_summary: settings.summary.clone(),
                 verbosity: settings.verbosity.clone(),
@@ -294,12 +301,16 @@ impl CodexPipeProvider {
     /// and the overrides, the checks on its answer, the history injected in
     /// frames of at most 8 MiB, then `turn/start` with empty input. The
     /// returned stream holds the thread; ending or dropping it releases the
-    /// thread. An item over 12 MiB, or a request over the API's input item
-    /// cap, fails before anything reaches the daemon.
+    /// thread. A model the pure catalog doesn't list, an item over 12 MiB,
+    /// or a request over the API's input item cap fails before anything
+    /// reaches the daemon.
     ///
     /// Dropping this future releases whatever it started: a thread whose
     /// start is answered later, and a turn whose start is.
     pub async fn stream(&self, request: CompletionRequest) -> Result<CodexPipeStream> {
+        if !self.settings.catalog.lists(&self.settings.model) {
+            return Err(unlisted(&self.settings.model));
+        }
         let mut projected = self.project(&request)?;
         if projected.items.len() > MAX_INPUT_ITEMS {
             return Err(ModelError {
@@ -385,6 +396,25 @@ impl CodexPipeProvider {
             queued,
             echoes,
         ))
+    }
+}
+
+/// A model the pure catalog has no entry for: Codex would run it on its own
+/// catalog, with whatever tools, truncation and compaction that gives it.
+fn unlisted(model: &str) -> ModelError {
+    let model: String = model
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(128)
+        .collect();
+    ModelError {
+        provider_code: Some(PURITY.into()),
+        ..ModelError::new(
+            ErrorKind::Refused,
+            format!(
+                "Quip's pure Codex catalog has no entry for {model}, so the Codex pipe won't start a thread for it"
+            ),
+        )
     }
 }
 
@@ -656,9 +686,44 @@ mod tests {
         assert!(!refused.is_transient());
     }
 
+    fn catalog(directory: &Path, slugs: &[&str]) -> CatalogFile {
+        let source = serde_json::json!({"models": [{"slug": "m"}, {"slug": "other"}]});
+        super::super::PureCatalog::build(source.to_string().as_bytes(), slugs)
+            .unwrap()
+            .write(directory)
+            .unwrap()
+    }
+
     #[test]
     fn built_in_providers_get_no_retry_overrides() {
-        assert!(CodexPipeSettings::new("m", "openai").built_in);
-        assert!(!CodexPipeSettings::new("m", "codex-lb").built_in);
+        let directory = tempfile::tempdir().unwrap();
+        let catalog = catalog(directory.path(), &["m"]);
+        assert!(CodexPipeSettings::new("m", "openai", catalog.clone()).built_in);
+        assert!(!CodexPipeSettings::new("m", "codex-lb", catalog).built_in);
+    }
+
+    /// Without its model in the pure catalog, a step would run on Codex's
+    /// own catalog, so it is refused before any connection.
+    #[tokio::test]
+    async fn a_model_the_pure_catalog_lacks_is_refused_before_connecting() {
+        let directory = tempfile::tempdir().unwrap();
+        let home = directory.path().join("home");
+        let state = directory.path().join("state");
+        let pipe = Arc::new(CodexPipe::new(&home, &state, "0.1.0-test"));
+        for slugs in [&["other"][..], &["nothing-listed"]] {
+            let file = catalog(&directory.path().join("catalog"), slugs);
+            let provider =
+                CodexPipeProvider::new(Arc::clone(&pipe), CodexPipeSettings::new("m", "gw", file));
+            let request = CompletionRequest {
+                messages: vec![crate::RequestMessage::user("hi")],
+                ..CompletionRequest::default()
+            };
+            let error = provider.stream(request).await.unwrap_err();
+            assert_eq!(error.kind, ErrorKind::Refused);
+            assert_eq!(error.provider_code.as_deref(), Some(PURITY));
+            assert!(error.message.contains("catalog"), "{}", error.message);
+            // Nothing was created: not even the neutral directory.
+            assert!(!state.exists());
+        }
     }
 }

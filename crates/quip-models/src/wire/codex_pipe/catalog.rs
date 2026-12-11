@@ -8,6 +8,12 @@
 //! owner-only, so threads with the same catalog share it; the daemon reads it
 //! on `thread/start` through the `model_catalog_json` override. Quip's own
 //! context estimate and compaction keep using the real catalog's windows.
+//!
+//! The override is required: without it, or for a model the file doesn't
+//! list, Codex falls back to its own catalog, which can wrap Quip's tools in
+//! code mode, add agent tools, truncate tool results and pre-compact with a
+//! request of its own. A pipe provider therefore takes a [`CatalogFile`],
+//! which only [`PureCatalog::write`] makes, and runs only the models it lists.
 
 use crate::{ErrorKind, ModelError, Result};
 use serde_json::{Map, Value, json};
@@ -17,7 +23,10 @@ use std::{
     io::Write,
     os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 /// Tells apart temporary files written at once by one process.
@@ -59,15 +68,54 @@ pub fn pure_entry(entry: &Map<String, Value>) -> Map<String, Value> {
 pub struct PureCatalog {
     bytes: Vec<u8>,
     name: String,
-    models: usize,
+    /// The slugs of its entries, in order.
+    models: Arc<[String]>,
 }
 
 impl std::fmt::Debug for PureCatalog {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PureCatalog")
             .field("name", &self.name)
-            .field("models", &self.models)
+            .field("models", &self.models.len())
             .finish()
+    }
+}
+
+/// A pure catalog written to disk ([`PureCatalog::write`]): the file a
+/// thread's `model_catalog_json` names, and the models it lists.
+#[derive(Clone, PartialEq, Eq)]
+pub struct CatalogFile {
+    path: PathBuf,
+    models: Arc<[String]>,
+}
+
+impl std::fmt::Debug for CatalogFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CatalogFile")
+            .field("path", &self.path)
+            .field("models", &self.models.len())
+            .finish()
+    }
+}
+
+impl CatalogFile {
+    /// The file's path.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Whether the file has an entry for `slug`.
+    pub fn lists(&self, slug: &str) -> bool {
+        self.models.iter().any(|model| model == slug)
+    }
+
+    /// How many models it lists.
+    pub fn len(&self) -> usize {
+        self.models.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.models.is_empty()
     }
 }
 
@@ -92,20 +140,20 @@ impl PureCatalog {
             _ => None,
         }
         .ok_or_else(invalid)?;
+        let mut listed = Vec::new();
         let entries: Vec<Value> = models
             .iter()
             .filter_map(Value::as_object)
-            .filter(|entry| {
-                entry
-                    .get("slug")
-                    .and_then(Value::as_str)
-                    .is_some_and(|slug| {
-                        !slug.is_empty() && (slugs.is_empty() || slugs.contains(&slug))
-                    })
+            .filter_map(|entry| {
+                let slug = entry.get("slug").and_then(Value::as_str)?;
+                (!slug.is_empty() && (slugs.is_empty() || slugs.contains(&slug)))
+                    .then_some((slug, entry))
             })
-            .map(|entry| Value::Object(pure_entry(entry)))
+            .map(|(slug, entry)| {
+                listed.push(slug.to_owned());
+                Value::Object(pure_entry(entry))
+            })
             .collect();
-        let count = entries.len();
         let bytes = serde_json::to_vec(&json!({ "models": entries })).map_err(|_| invalid())?;
         let digest = Sha256::digest(&bytes);
         let name = digest[..8]
@@ -115,7 +163,7 @@ impl PureCatalog {
         Ok(Self {
             bytes,
             name,
-            models: count,
+            models: listed.into(),
         })
     }
 
@@ -126,11 +174,11 @@ impl PureCatalog {
 
     /// How many models it holds.
     pub fn len(&self) -> usize {
-        self.models
+        self.models.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.models == 0
+        self.models.is_empty()
     }
 
     /// The file name: the first 16 hex characters of the SHA-256 of the
@@ -143,8 +191,9 @@ impl PureCatalog {
     /// `$QUIP_STATE/codex-pipe/catalog`), created owner-only if missing, as
     /// [`Self::file_name`] with mode 0600. The write goes to a temporary file
     /// in the same directory that is then renamed over the name, so the
-    /// daemon never reads a partial file. Returns the file's path.
-    pub fn write(&self, directory: &Path) -> std::io::Result<PathBuf> {
+    /// daemon never reads a partial file. Returns the file, for the pipe's
+    /// settings.
+    pub fn write(&self, directory: &Path) -> std::io::Result<CatalogFile> {
         create_private_dir(directory)?;
         let path = directory.join(self.file_name());
         let temporary = directory.join(format!(
@@ -166,7 +215,10 @@ impl PureCatalog {
         if written.is_err() {
             let _ = fs::remove_file(&temporary);
         }
-        written.map(|()| path)
+        written.map(|()| CatalogFile {
+            path,
+            models: Arc::clone(&self.models),
+        })
     }
 }
 
@@ -249,22 +301,29 @@ mod tests {
         let state = tempfile::tempdir().unwrap();
         let directory = state.path().join("codex-pipe/catalog");
         let catalog = PureCatalog::build(&cache(), &["gpt-test"]).unwrap();
-        let path = catalog.write(&directory).unwrap();
+        let file = catalog.write(&directory).unwrap();
+        let path = file.path().to_owned();
         assert_eq!(path, directory.join(catalog.file_name()));
+        assert!(file.lists("gpt-test"));
+        assert!(!file.lists("gpt-other"));
+        assert_eq!(file.len(), 1);
         assert_eq!(catalog.file_name().len(), "0123456789abcdef.json".len());
         assert_eq!(fs::read(&path).unwrap(), catalog.bytes());
         let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(&path), 0o600);
         assert_eq!(mode(&directory), 0o700);
         // The same content lands on the same name; other content on another.
-        assert_eq!(catalog.write(&directory).unwrap(), path);
+        assert_eq!(catalog.write(&directory).unwrap(), file);
         let other = PureCatalog::build(&cache(), &[]).unwrap();
-        assert_ne!(other.write(&directory).unwrap(), path);
+        let other = other.write(&directory).unwrap();
+        assert_ne!(other.path(), path);
+        assert!(other.lists("gpt-other"));
         let names: Vec<_> = fs::read_dir(&directory)
             .unwrap()
             .map(|entry| entry.unwrap().file_name())
             .collect();
         assert_eq!(names.len(), 2, "no temporary file is left: {names:?}");
         assert!(!format!("{catalog:?}").contains("gpt-test"));
+        assert!(!format!("{file:?}").contains("gpt-test"));
     }
 }

@@ -26,7 +26,9 @@ mod project;
 mod provider;
 mod stream;
 
-pub use catalog::{PURE_CONTEXT_WINDOW, PURE_TRUNCATION_BYTES, PureCatalog, pure_entry};
+pub use catalog::{
+    CatalogFile, PURE_CONTEXT_WINDOW, PURE_TRUNCATION_BYTES, PureCatalog, pure_entry,
+};
 pub use project::{
     CHUNK_BYTES, INJECT_ENVELOPE_BYTES, ITEM_TOO_LARGE, MAX_ITEM_BYTES, Projected, check_items,
     chunk, history_name, limits_for, measure, project,
