@@ -181,6 +181,10 @@ pub(crate) fn agent_state(agent: &AgentRecord) -> String {
         Some(PauseCause::User) => format!("{state} by you"),
         Some(PauseCause::System) => format!("{state} after a tool call with an unknown outcome"),
         Some(PauseCause::Ancestor) => format!("{state} while a chat above it is paused"),
+        Some(PauseCause::Environment) => match agent.reason.as_deref() {
+            Some(reason) => format!("{state} until its chat can run ({reason})"),
+            None => format!("{state} until its chat can run"),
+        },
         Some(PauseCause::Unknown) | None => state.to_owned(),
     }
 }
@@ -490,6 +494,37 @@ mod tests {
             answer_run("Read the mail below."),
             ("Woken for one turn to answer mail".into(), "where it was")
         );
+    }
+
+    #[test]
+    fn an_agent_paused_because_its_chat_cannot_run_shows_the_problem() {
+        let id = SessionId::new();
+        let mut agent = AgentRecord {
+            id,
+            parent_id: SessionId::new(),
+            root_id: SessionId::new(),
+            branch_id: BranchId::new(),
+            parent_goal: None,
+            depth: 1,
+            objective: "Read the fixture.".into(),
+            model: "fixture".into(),
+            permissions: AgentPermissions::FULL,
+            workspace: AgentWorkspace::Shared,
+            state: AgentState::Paused,
+            reason: Some("working directory missing: /gone".into()),
+            result: None,
+            revision: 2,
+            created_at: 1,
+            updated_at: 2,
+            assignment_event: 0,
+            pause_cause: Some(PauseCause::Environment),
+        };
+        assert_eq!(
+            agent_state(&agent),
+            "paused until its chat can run (working directory missing: /gone)"
+        );
+        agent.reason = None;
+        assert_eq!(agent_state(&agent), "paused until its chat can run");
     }
 
     #[test]

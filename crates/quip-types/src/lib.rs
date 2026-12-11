@@ -65,7 +65,9 @@ pub const JOURNAL_VERSION: u32 = 1;
 /// purge (ER8) and listing (ER9). Version 8 adds per-chat tool flags: the
 /// `SetChatTools` command, its `ChatTools` result, the `ChatToolsChanged`
 /// journal event and `CreateSession.tools`, which an older daemon would drop
-/// and so create a restricted chat unrestricted (cli-flags CF2).
+/// and so create a restricted chat unrestricted (cli-flags CF2). It also adds
+/// the `Environment` pause cause of an agent whose chat could not run, which
+/// an earlier client would show as a pause by the user (env-robustness ER4).
 pub const PROTOCOL_VERSION: u32 = 8;
 /// Lifecycle requests must also work while replacing the previous executable.
 pub const LIFECYCLE_PROTOCOL_VERSION: u32 = 1;
