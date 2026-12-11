@@ -494,6 +494,59 @@ async fn an_interrupt_that_settles_late_keeps_the_lease_for_the_sweep() {
     assert_eq!(interrupted(&record).len(), 2);
 }
 
+/// A `turn/interrupt` the daemon refuses as overloaded (-32001) is sent
+/// again, at most three more times (CP §11.1). A turn still not interrupted
+/// keeps its lease, so a later sweep interrupts it: only "thread not found"
+/// and "no active turn" mean nothing is left to interrupt (CP §14.2).
+#[tokio::test(flavor = "multi_thread")]
+async fn an_interrupt_refused_as_overloaded_is_retried_then_left_to_the_sweep() {
+    let mut fake = Fake::start("overloaded_interrupt");
+    let pipe = fake.pipe();
+    let provider = CodexPipeProvider::new(Arc::clone(&pipe), chat(&fake, "chat-1"));
+    let mut stream = provider
+        .stream(request(opening(), &["read"]))
+        .await
+        .unwrap();
+    while !matches!(
+        stream.next_event().await.unwrap(),
+        Some(ModelEvent::Text(_))
+    ) {}
+    let thread = stream.thread_id().clone();
+    let turn = stream.turn_id().clone();
+    stream.cancel();
+    drop(stream);
+    let record = fake
+        .record_when(|record| unsubscribed(record).len() == 1)
+        .await;
+    // The first try and three more, each refused without being handled.
+    assert_eq!(len(&record, "overloaded"), 4);
+    assert!(interrupted(&record).is_empty());
+    // The turn runs on, so the thread stays loaded and keeps its lease.
+    assert_eq!(loaded(&record), [thread.as_str()]);
+    let leases = fake.leases();
+    assert_eq!(leases.len(), 1);
+    assert_eq!(leases[0].1.turn_id.as_deref(), Some(turn.as_str()));
+    assert_eq!(pipe.live_sessions(), 0);
+
+    drop(provider);
+    drop(pipe);
+    let next = fake.pipe();
+    let report = next.sweep().await.unwrap();
+    assert_eq!(
+        report,
+        SweepReport {
+            released: 1,
+            kept: 0
+        }
+    );
+    let record = fake.record();
+    no_violations(&record);
+    assert_eq!(len(&record, "overloaded"), 5);
+    assert_eq!(interrupted(&record), [(thread.as_str(), turn.as_str())]);
+    assert!(loaded(&record).is_empty());
+    assert!(fake.leases().is_empty());
+}
+
 /// A request the daemon never answers trips the watchdog, which closes the
 /// connection and fails the step as a timeout (CP §8.2). The thread's lease
 /// stays for the sweep, which the next connection runs.

@@ -61,7 +61,15 @@ pub enum Scenario {
     /// As `Stall`, and an interrupt settles the turn only 1.5 s after its
     /// answer.
     SlowInterrupt,
+    /// As `Stall`, and the first [`OVERLOADED_INTERRUPTS`] `turn/interrupt`
+    /// requests are refused with -32001, as a daemon whose ingress queue is
+    /// full refuses a request without handling it.
+    OverloadedInterrupt,
 }
+
+/// How many `turn/interrupt` requests [`Scenario::OverloadedInterrupt`]
+/// refuses.
+pub const OVERLOADED_INTERRUPTS: u32 = 5;
 
 impl Scenario {
     pub fn parse(name: &str) -> Option<Self> {
@@ -86,6 +94,7 @@ impl Scenario {
             "stall" => Self::Stall,
             "silent" => Self::Silent,
             "slow_interrupt" => Self::SlowInterrupt,
+            "overloaded_interrupt" => Self::OverloadedInterrupt,
             _ => return None,
         })
     }
@@ -175,7 +184,7 @@ impl Scenario {
             (Self::FollowUp | Self::FollowUpRetry, _) => {
                 response.text(&format!("msg_fake_{tag}_{number}"), &["Unasked."]);
             }
-            (Self::Stall | Self::SlowInterrupt, _) => {
+            (Self::Stall | Self::SlowInterrupt | Self::OverloadedInterrupt, _) => {
                 response.outputs.push(Output::AgentDelta {
                     item: format!("msg_fake_{tag}_{number}"),
                     delta: "Partial".into(),

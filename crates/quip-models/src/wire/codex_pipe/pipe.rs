@@ -12,12 +12,15 @@
 //! - **Sweep.** Every lease of this `CODEX_HOME` that no live pipe holds,
 //!   the leftovers of a Quip that crashed or of a connection that was lost,
 //!   gets `turn/interrupt` when it names a turn, then `thread/unsubscribe`,
-//!   then is deleted. "Thread not found" and `notLoaded` count as done: an
-//!   interrupted thread with no subscriber unloads by itself.
+//!   then is deleted. "Thread not found", "no active turn to interrupt" and
+//!   `notLoaded` count as done: an interrupted thread with no subscriber
+//!   unloads by itself. A request refused as overloaded is sent again, at
+//!   most [`super::session::OVERLOAD_RETRIES`] more times; any other
+//!   refusal, or a failed connection, keeps the lease for the next sweep.
 
 use super::{
     lease::{self, Leases},
-    session::{LiveThread, PipeOptions, Pool, Session, watch},
+    session::{self, Interrupt, LiveThread, PipeOptions, Pool, Session},
 };
 use quip_codex_pipe::{
     ConnectOptions, Connection, Error as PipeError, ThreadId, TurnId,
@@ -53,8 +56,8 @@ impl fmt::Debug for CodexPipe {
 pub struct SweepReport {
     /// Leftover threads released, their leases deleted.
     pub released: usize,
-    /// Leftovers whose release failed on the connection; their leases stay
-    /// for the next sweep.
+    /// Leftovers whose release failed: the daemon refused it, or the
+    /// connection failed. Their leases stay for the next sweep.
     pub kept: usize,
 }
 
@@ -276,35 +279,16 @@ impl PipeInner {
             let thread = ThreadId::new(&leftover.record.thread_id);
             if let Some(turn) = &leftover.record.turn_id {
                 let turn = TurnId::new(turn);
-                match watch(
-                    connection,
-                    rpc,
-                    "turn/interrupt request",
-                    connection.turn_interrupt(&thread, &turn),
-                )
-                .await
-                {
-                    // Interrupted, or no such thread or turn.
-                    Ok(()) | Err(PipeError::Rpc { .. }) => {}
-                    Err(_) => {
-                        report.kept += 1;
-                        continue;
-                    }
+                if session::interrupt(connection, rpc, &thread, &turn).await == Interrupt::Failed {
+                    report.kept += 1;
+                    continue;
                 }
             }
-            match watch(
-                connection,
-                rpc,
-                "thread/unsubscribe request",
-                connection.thread_unsubscribe(&thread),
-            )
-            .await
-            {
-                Ok(_) | Err(PipeError::Rpc { .. }) => {
-                    lease::remove(&leftover.path);
-                    report.released += 1;
-                }
-                Err(_) => report.kept += 1,
+            if session::unsubscribe(connection, rpc, &thread).await {
+                lease::remove(&leftover.path);
+                report.released += 1;
+            } else {
+                report.kept += 1;
             }
         }
         report

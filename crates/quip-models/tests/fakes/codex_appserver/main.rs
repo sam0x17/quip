@@ -53,12 +53,15 @@
 //! (`app-server/src/request_processors/thread_lifecycle.rs`, and Codex's test
 //! `websocket_disconnect_keeps_last_subscribed_thread_loaded_until_idle_timeout`).
 //! A thread with a turn running stays loaded until the turn is interrupted
-//! (CP §14.2, K9).
+//! (CP §14.2, K9). `turn/interrupt` is refused as 0.175.0 refuses it, with
+//! -32600: `thread not found: <id>` for a thread that isn't loaded, `no
+//! active turn to interrupt`, or `expected active turn id <turn> but found
+//! <other>` (`app-server/src/request_processors/turn_processor.rs`).
 
 mod scenario;
 
 use futures_util::{SinkExt, StreamExt};
-use scenario::{Output, Scenario};
+use scenario::{OVERLOADED_INTERRUPTS, Output, Scenario};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -337,6 +340,9 @@ struct State {
     /// Delayed notifications the connection's task sends once the current
     /// frame is handled.
     later: Vec<Later>,
+    /// The `turn/interrupt` requests [`Scenario::OverloadedInterrupt`] has
+    /// yet to refuse.
+    overloads_left: u32,
 }
 
 impl State {
@@ -350,6 +356,7 @@ impl State {
             "tool_requests",
             "tool_answers",
             "interrupts",
+            "overloaded",
             "unsubscribes",
         ] {
             record.insert(key.into(), json!([]));
@@ -369,6 +376,7 @@ impl State {
             next_item: 0,
             record,
             later: Vec::new(),
+            overloads_left: OVERLOADED_INTERRUPTS,
         }
     }
 
@@ -1373,9 +1381,41 @@ fn answer(state: &mut State, id: &Value, frame: &Value) {
 }
 
 fn interrupt(state: &mut State, client: usize, id: &Value, params: &Value) {
+    if state.scenario == Scenario::OverloadedInterrupt && state.overloads_left > 0 {
+        // Refused at ingress, unhandled (`app-server-transport`'s
+        // `enqueue_incoming_message`).
+        state.overloads_left -= 1;
+        state.push("overloaded", json!("turn/interrupt"));
+        state.refuse(client, id, -32001, "Server overloaded; retry later.");
+        return;
+    }
     let thread_id = params["threadId"].as_str().unwrap_or_default().to_owned();
     let turn_id = params["turnId"].as_str().unwrap_or_default().to_owned();
     state.push("interrupts", json!({"thread": thread_id, "turn": turn_id}));
+    let active = match state.threads.get(&thread_id) {
+        None => {
+            state.refuse(
+                client,
+                id,
+                -32600,
+                &format!("thread not found: {thread_id}"),
+            );
+            return;
+        }
+        Some(thread) => thread.turn.as_ref().map(|turn| turn.id.clone()),
+    };
+    match active {
+        None => {
+            state.refuse(client, id, -32600, "no active turn to interrupt");
+            return;
+        }
+        Some(active) if active != turn_id => {
+            let message = format!("expected active turn id {turn_id} but found {active}");
+            state.refuse(client, id, -32600, &message);
+            return;
+        }
+        Some(_) => {}
+    }
     state.reply(client, id, json!({}));
     if state.scenario == Scenario::SlowInterrupt {
         // The turn ends only after the pipe stopped waiting for it.

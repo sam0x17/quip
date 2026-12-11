@@ -17,8 +17,12 @@
 //! event route and its lease. Releasing it (CP §14.1) interrupts its open
 //! turn and waits, at most [`PipeOptions::cancel_wait`], for the turn to
 //! end, then unsubscribes and deletes the lease. A turn that doesn't end in
-//! time, or a connection that fails meanwhile, keeps the lease for the
-//! sweep. Dropping a `LiveThread` releases it in the background.
+//! time, an interrupt or unsubscribe the daemon refuses, or a connection
+//! that fails meanwhile, keeps the lease for the sweep. Only Codex's
+//! refusals for a thread it doesn't have or a turn that isn't running mean
+//! there is nothing to release; one refused as overloaded is sent again, at
+//! most [`OVERLOAD_RETRIES`] more times (CP §11.1). Dropping a `LiveThread`
+//! releases it in the background.
 
 use super::{lease::Lease, stream::HeldCall};
 use quip_codex_pipe::{
@@ -52,6 +56,14 @@ pub const RPC_WATCHDOG: Duration = Duration::from_secs(10);
 /// How long a release waits for an interrupted turn to end before it
 /// unsubscribes anyway and keeps the lease for the sweep (CP §8.3).
 pub const CANCEL_WAIT: Duration = Duration::from_secs(2);
+
+/// How many more times a release's `turn/interrupt` or `thread/unsubscribe`
+/// is sent while the daemon refuses it as overloaded (CP §11.1).
+pub const OVERLOAD_RETRIES: u32 = 3;
+
+/// The pause before such a request is sent again: from half to one and a
+/// half times this, at random.
+pub const OVERLOAD_BACKOFF: Duration = Duration::from_millis(250);
 
 /// The pipe's lifetimes and limits. `[providers.codex.pipe]` in Quip's
 /// settings sets the first three (CP §3.2, milestone C3).
@@ -100,6 +112,92 @@ pub(crate) async fn watch<T>(
             connection.close();
             Err(PipeError::Timeout(what))
         }
+    }
+}
+
+/// Runs a release's request under the watchdog ([`watch`]), sending it
+/// again, at most [`OVERLOAD_RETRIES`] more times, while the daemon refuses
+/// it as overloaded. Such a refusal comes from the daemon's ingress queue
+/// before anything is handled, so sending again is safe.
+async fn retried<T, F, Fut>(
+    connection: &Connection,
+    limit: Duration,
+    what: &'static str,
+    mut call: F,
+) -> Result<T, PipeError>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<T, PipeError>>,
+{
+    let mut retries = 0;
+    loop {
+        match watch(connection, limit, what, call()).await {
+            Err(error) if error.is_overloaded() && retries < OVERLOAD_RETRIES => {
+                retries += 1;
+                tokio::time::sleep(jittered(OVERLOAD_BACKOFF)).await;
+            }
+            result => return result,
+        }
+    }
+}
+
+/// `base`, scaled at random by a factor from 0.5 to 1.5.
+fn jittered(base: Duration) -> Duration {
+    use std::hash::{BuildHasher, RandomState};
+    let random = RandomState::new().hash_one(0_u8) % 1000;
+    base / 2 + base * u32::try_from(random).unwrap_or(0) / 1000
+}
+
+/// What a release's `turn/interrupt` did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Interrupt {
+    /// The daemon took it: the turn ends shortly.
+    Sent,
+    /// Nothing was running: the daemon has no such thread loaded, or the
+    /// turn isn't running.
+    NothingRunning,
+    /// The turn may still run: the daemon refused for another reason, or
+    /// as overloaded past the retries, or the connection failed.
+    Failed,
+}
+
+/// Interrupts `turn` on `thread` for a release or the sweep (CP §14.1,
+/// §14.2).
+pub(crate) async fn interrupt(
+    connection: &Connection,
+    limit: Duration,
+    thread: &ThreadId,
+    turn: &TurnId,
+) -> Interrupt {
+    let result = retried(connection, limit, "turn/interrupt request", || {
+        connection.turn_interrupt(thread, turn)
+    })
+    .await;
+    match result {
+        Ok(()) => Interrupt::Sent,
+        Err(error) if error.is_unknown_thread() || error.is_no_active_turn() => {
+            Interrupt::NothingRunning
+        }
+        Err(_) => Interrupt::Failed,
+    }
+}
+
+/// Unsubscribes from `thread` for a release or the sweep, and says whether
+/// that is done: unsubscribed, or not loaded at all. 0.175 answers
+/// `notLoaded` for a thread it doesn't have; it refuses only an id no
+/// thread can have, and requests to a draining or overloaded daemon.
+pub(crate) async fn unsubscribe(
+    connection: &Connection,
+    limit: Duration,
+    thread: &ThreadId,
+) -> bool {
+    let result = retried(connection, limit, "thread/unsubscribe request", || {
+        connection.thread_unsubscribe(thread)
+    })
+    .await;
+    match result {
+        Ok(_) => true,
+        Err(error) => error.is_unknown_thread(),
     }
 }
 
@@ -221,30 +319,16 @@ async fn release(inner: Inner) -> bool {
     let thread = route.thread_id().clone();
     let mut keep = false;
     if let Some(turn) = turn {
-        match watch(
-            &connection,
-            rpc,
-            "turn/interrupt request",
-            connection.turn_interrupt(&thread, &turn),
-        )
-        .await
-        {
-            Ok(()) => keep = !turn_ends(&mut route, &turn, cancel_wait).await,
-            // No such turn: nothing is running.
-            Err(PipeError::Rpc { .. }) => {}
-            Err(_) => keep = true,
+        match interrupt(&connection, rpc, &thread, &turn).await {
+            Interrupt::Sent => keep = !turn_ends(&mut route, &turn, cancel_wait).await,
+            Interrupt::NothingRunning => {}
+            Interrupt::Failed => keep = true,
         }
     }
-    match watch(
-        &connection,
-        rpc,
-        "thread/unsubscribe request",
-        connection.thread_unsubscribe(&thread),
-    )
-    .await
-    {
-        Ok(_) | Err(PipeError::Rpc { .. }) => {}
-        Err(_) => keep = true,
+    // Even when the turn may still run: dropping the route would
+    // unsubscribe anyway, and the kept lease names the turn for the sweep.
+    if !unsubscribe(&connection, rpc, &thread).await {
+        keep = true;
     }
     drop(route);
     if keep {

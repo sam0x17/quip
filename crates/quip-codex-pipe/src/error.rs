@@ -133,6 +133,27 @@ impl Error {
         matches!(self, Self::Rpc { code, .. } if *code == Self::OVERLOADED)
     }
 
+    /// The daemon has no such thread loaded: 0.175's `thread not found:
+    /// <id>`, or `invalid thread id: …` for an id no thread can have, both
+    /// -32600 (`app-server/src/request_processors/turn_processor.rs`,
+    /// `load_thread`).
+    pub fn is_unknown_thread(&self) -> bool {
+        self.is_invalid_request(&["thread not found", "invalid thread id"])
+    }
+
+    /// `turn/interrupt` found the turn not running: 0.175's `no active turn
+    /// to interrupt`, -32600 (`turn_interrupt_inner`). A turn that ended,
+    /// or never started, gives it.
+    pub fn is_no_active_turn(&self) -> bool {
+        self.is_invalid_request(&["no active turn to interrupt"])
+    }
+
+    /// A -32600 refusal whose message starts with one of `prefixes`.
+    fn is_invalid_request(&self, prefixes: &[&str]) -> bool {
+        matches!(self, Self::Rpc { code: -32600, message, .. }
+            if prefixes.iter().any(|prefix| message.starts_with(prefix)))
+    }
+
     /// The daemon's JSON-RPC error: its message made fit to show
     /// ([`daemon_text`]) before it is cut to 300 characters, so no cut
     /// leaves part of a credential.
@@ -230,6 +251,36 @@ mod tests {
         let text = Error::rpc("thread/start", -32600, &message).to_string();
         assert!(!text.contains("sk-FAKE"), "{text}");
         assert!(text.ends_with('…'), "{text}");
+    }
+
+    /// Only Codex's own words for a thread or turn that isn't there mean
+    /// there is nothing to release; an overloaded daemon, another active
+    /// turn, a draining daemon or an internal error don't.
+    #[test]
+    fn nothing_to_release_is_known_by_codex_words() {
+        let refusal = |code, message: &str| Error::rpc("turn/interrupt", code, message);
+        let unknown = refusal(
+            -32600,
+            "thread not found: 019a0000-0000-7000-8000-000000000000",
+        );
+        assert!(unknown.is_unknown_thread() && !unknown.is_no_active_turn());
+        assert!(refusal(-32600, "invalid thread id: bad").is_unknown_thread());
+        let idle = refusal(-32600, "no active turn to interrupt");
+        assert!(idle.is_no_active_turn() && !idle.is_unknown_thread());
+        for other in [
+            refusal(Error::OVERLOADED, "Server overloaded; retry later."),
+            refusal(-32600, "expected active turn id turn-1 but found turn-2"),
+            refusal(-32600, "thread runtime is no longer accepting interrupts"),
+            refusal(-32600, "Server is draining; retry after reconnecting"),
+            refusal(-32603, "thread not found: internal"),
+            Error::Closed(CloseReason::Closed),
+            Error::Timeout("turn/interrupt request"),
+        ] {
+            assert!(
+                !other.is_unknown_thread() && !other.is_no_active_turn(),
+                "{other}"
+            );
+        }
     }
 
     #[test]
