@@ -242,6 +242,156 @@ fn identical_copies_of_a_skill_are_not_collisions() {
     );
 }
 
+/// The names of the skills whose later copies `catalog` reports.
+fn collided(catalog: &SkillCatalog) -> Vec<&str> {
+    catalog
+        .diagnostics
+        .iter()
+        .filter_map(|diagnostic| diagnostic.collision.as_ref())
+        .map(|collision| collision.name.as_str())
+        .collect()
+}
+
+/// A copy is one only with the same files beside its `SKILL.md`, by name,
+/// kind and size, hidden files aside, and from the same plugin: the skill's
+/// references resolve against its directory and plugin.
+#[test]
+fn a_copy_needs_the_same_files_beside_it_and_the_same_plugin() {
+    let fixture = Fixture::new();
+    let file = |path: &str, text: &str| {
+        let path = fixture.root().join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    };
+    for root in [".codex", ".claude"] {
+        for name in ["same", "extra", "resized", "review"] {
+            fixture.skill(&format!("{root}/skills/{name}"), name);
+            file(
+                &format!("{root}/skills/{name}/scripts/run.sh"),
+                "echo run\n",
+            );
+        }
+    }
+    // Hidden files are not compared.
+    file(".claude/skills/same/.DS_Store", "finder");
+    file(".claude/skills/same/scripts/.cache", "cache");
+    file(".codex/skills/same/.git/HEAD", "ref: refs/heads/main\n");
+    // A file only one copy has, or one of another size, is a difference.
+    file(".claude/skills/extra/templates/page.html", "<p>\n");
+    file(".claude/skills/resized/scripts/run.sh", "echo run twice\n");
+    // The same skill from a plugin is another skill: its references can
+    // name the plugin's root.
+    fixture.skill("plugin-active/skills/review", "review");
+    file("plugin-active/skills/review/scripts/run.sh", "echo run\n");
+    fixture.plugins(serde_json::json!({"active@example": true}));
+
+    let catalog = fixture.catalog();
+    assert_eq!(catalog.skills.len(), 4);
+    assert!(
+        catalog.skills.iter().all(|skill| skill
+            .path
+            .starts_with(fs::canonicalize(fixture.root().join(".codex")).unwrap())),
+        "{:?}",
+        catalog.skills
+    );
+    // The Claude copy of `review` matches; the plugin's does not.
+    let reported: Vec<_> = catalog
+        .diagnostics
+        .iter()
+        .map(|diagnostic| diagnostic.path.strip_prefix(fixture.root()).unwrap())
+        .collect();
+    assert_eq!(
+        reported,
+        [
+            Path::new(".claude/skills/extra/SKILL.md"),
+            Path::new(".claude/skills/resized/SKILL.md"),
+            Path::new("plugin-active/skills/review/SKILL.md"),
+        ]
+    );
+    assert_eq!(collided(&catalog), ["extra", "resized", "review"]);
+}
+
+/// Comparing copies reads at most eight skill files' worth of bytes in one
+/// discovery, never a file over the skill byte limit, and lists at most the
+/// entry limit's directory entries; a copy past any of them is reported as
+/// before. A copy that matches after one that differs is not.
+#[test]
+fn copies_past_the_comparison_budget_or_the_size_limit_are_still_reported() {
+    let fixture = Fixture::new();
+    // Each comparison reads two 180-byte files of the 1,600 bytes eight
+    // 200-byte files allow, so the fifth pair finds too few left.
+    let sized = |directory: &str, name: &str, length: usize| {
+        let mut text = format!("---\nname: {name}\ndescription: A sized skill\n---\n");
+        text.push_str(&"x".repeat(length - text.len() - 1));
+        text.push('\n');
+        let path = fixture.raw(directory, &text);
+        assert_eq!(fs::metadata(&path).unwrap().len(), length as u64);
+        path
+    };
+    for root in [".codex", ".claude"] {
+        for name in ["a", "b", "c", "d", "e"] {
+            sized(&format!("{root}/skills/{name}"), name, 180);
+        }
+        sized(&format!("{root}/skills/large"), "large", 250);
+    }
+    let limits = DiscoveryLimits {
+        max_skill_bytes: 200,
+        ..DiscoveryLimits::default()
+    };
+    let catalog = discover(&fixture.paths, &SkillSettings::default(), &limits).unwrap();
+    assert_eq!(catalog.skills.len(), 6);
+    assert_eq!(collided(&catalog), ["e", "large"]);
+
+    // Listing the two directories takes 24 of the entry limit's 16.
+    let fixture = Fixture::new();
+    for root in [".codex", ".claude"] {
+        fixture.skill(&format!("{root}/skills/many"), "many");
+        for index in 0..10 {
+            let script = fixture
+                .root()
+                .join(format!("{root}/skills/many/scripts/{index}.sh"));
+            fs::create_dir_all(script.parent().unwrap()).unwrap();
+            fs::write(script, "echo\n").unwrap();
+        }
+    }
+    assert!(fixture.catalog().diagnostics.is_empty());
+    let limits = DiscoveryLimits {
+        max_entries: 16,
+        ..DiscoveryLimits::default()
+    };
+    let catalog = discover(&fixture.paths, &SkillSettings::default(), &limits).unwrap();
+    assert_eq!(catalog.skills.len(), 1);
+    assert_eq!(collided(&catalog), ["many"]);
+
+    // The first copy loads; a later one that differs is reported, and one
+    // after it that matches the first is not.
+    let fixture = Fixture::new();
+    let first = fixture.skill("custom/writing", "writing");
+    let second = fixture.variant(".codex/skills/writing", "writing", "DIFFERENT");
+    fixture.skill(".claude/skills/writing", "writing");
+    let settings = SkillSettings {
+        additional_dirs: vec![PathBuf::from("~/custom")],
+        ..SkillSettings::default()
+    };
+    let catalog = discover(&fixture.paths, &settings, &DiscoveryLimits::default()).unwrap();
+    assert_eq!(catalog.skills[0].origin(), first);
+    let diagnostics: Vec<_> = catalog
+        .diagnostics
+        .iter()
+        .map(|diagnostic| (diagnostic.path.clone(), diagnostic.collision.clone()))
+        .collect();
+    assert_eq!(
+        diagnostics,
+        [(
+            second,
+            Some(SkillCollision {
+                name: "writing".into(),
+                winner: first,
+            })
+        )]
+    );
+}
+
 #[test]
 fn source_toggles_and_disabled_names_apply() {
     let fixture = Fixture::new();

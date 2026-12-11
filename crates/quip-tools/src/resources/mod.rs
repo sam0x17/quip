@@ -604,3 +604,59 @@ fn nested_worktree<'a>(ancestors: &[&'a Path]) -> Option<(PathBuf, &'a Path)> {
         .find(|p| fs::canonicalize(p).ok().as_deref() == Some(main))?;
     Some((ancestor.to_owned(), root))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A budget with `compared` bytes left for comparisons.
+    fn budget(compared: usize) -> Budget {
+        Budget {
+            entries: MAX_ENTRIES,
+            bytes: MAX_TEMPLATE_CATALOG_BYTES,
+            metadata: 1024 * 1024,
+            compared,
+        }
+    }
+
+    /// Each comparison spends both files' bytes, and one the budget cannot
+    /// pay for counts as different without reading either file; the same
+    /// file through a link costs nothing.
+    #[test]
+    fn comparing_templates_spends_the_budget_and_then_reports_copies() {
+        let root = tempfile::tempdir().unwrap();
+        let path = |name: &str| root.path().join(name);
+        for name in ["a.md", "b.md", "c.md"] {
+            fs::write(path(name), "0123456789").unwrap();
+        }
+        std::os::unix::fs::symlink(path("a.md"), path("link.md")).unwrap();
+        let mut left = budget(40);
+        assert!(same_template(&path("a.md"), &path("b.md"), &mut left));
+        assert_eq!(left.compared, 20);
+        assert!(same_template(&path("a.md"), &path("link.md"), &mut left));
+        assert_eq!(left.compared, 20);
+        assert!(same_template(&path("a.md"), &path("c.md"), &mut left));
+        assert_eq!(left.compared, 0);
+        assert!(!same_template(&path("a.md"), &path("b.md"), &mut left));
+        assert!(same_template(&path("a.md"), &path("link.md"), &mut left));
+        // One byte short of a comparison.
+        assert!(!same_template(
+            &path("a.md"),
+            &path("b.md"),
+            &mut budget(19)
+        ));
+        assert!(same_template(&path("a.md"), &path("b.md"), &mut budget(20)));
+        // A file that is gone or has another length is different.
+        assert!(!same_template(
+            &path("a.md"),
+            &path("gone.md"),
+            &mut budget(40)
+        ));
+        fs::write(path("d.md"), "01234567890").unwrap();
+        assert!(!same_template(
+            &path("a.md"),
+            &path("d.md"),
+            &mut budget(40)
+        ));
+    }
+}
