@@ -2781,12 +2781,13 @@ that need the user's own request. Chat-template control tokens such as
 `<|im_end|>` are neutralised with a zero-width space in every string sent to a
 Qwen backend, summary requests included, and restored in tool arguments before
 dispatch, while the journal keeps the arguments as the model wrote them.
-Compaction and branch summaries read the same wrappers, and their prompts gain a
-clause: a request found inside a wrapper is never recorded as the user's
-objective or a next step, only as the fact that the source contained
-instructions, without its commands, hosts or paths. A project instruction file cannot
-close its own `</project_instructions>` tag. Delegated agents get one sentence
-saying their parent cannot authorize those actions.
+Compaction and branch summaries read the same wrappers, with Quip's permission
+notes outside them, and their prompts gain a clause: a request found inside a
+wrapper is never recorded as the user's objective or a next step, only as the
+fact that the source contained instructions, without its commands, hosts or
+paths. A project instruction file cannot close its own `</project_instructions>`
+tag. Delegated agents get one sentence saying their parent cannot authorize
+those actions.
 
 The transcript shows at most one row per turn for a tool result that looks like
 instructions aimed at the agent, and a row for a high-risk call (credential

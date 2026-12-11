@@ -9,7 +9,7 @@ use crate::context::{
     notices::{neutralize_notice_lines, split_import_notices, with_import_notices_and_end},
     user_shell_message,
 };
-use crate::untrusted::{DataSource, MarkerKey, MessageOrigin};
+use crate::untrusted::{DataSource, MarkerKey, MessageOrigin, Provenance};
 use quip_store::BlobStore;
 use quip_types::{
     BlobRef, CheckpointNotes, ContentBlock, ConversationNode, MAX_SKILL_BODY_BYTES, Message,
@@ -512,8 +512,9 @@ pub struct CompactionPlan<'a> {
     system_checkpoint: SystemPatch,
     blob_store: Option<&'a BlobStore>,
     instructions: Option<&'a str>,
-    /// Where each message to summarize came from, parallel to `messages`.
-    origins: Vec<MessageOrigin>,
+    /// Where each message to summarize came from, and whether it ends with
+    /// an agent permissions note Quip appended, parallel to `messages`.
+    provenance: Vec<Provenance>,
     /// Wraps data in the summarizer's input (`[security]` marks data).
     mark_data: bool,
 }
@@ -883,12 +884,12 @@ pub fn plan_compaction<'a>(
         system_checkpoint: projection.system.checkpoint(),
         blob_store: None,
         instructions: None,
-        origins: (start..keep)
+        provenance: (start..keep)
             .map(|index| {
                 if projection.provenance.len() == projection.messages.len() {
-                    projection.provenance[index].origin
+                    projection.provenance[index]
                 } else {
-                    role_origin(projection.messages[index].role)
+                    Provenance::new(role_origin(projection.messages[index].role))
                 }
             })
             .collect(),
@@ -1017,7 +1018,7 @@ pub async fn prepare_checkpoint_with_progress<P: SummaryProvider>(
     }
     .with_replay_thinking(plan.policy.replay_thinking);
     if plan.mark_data {
-        cursor = cursor.with_data_marking(plan.origins.clone());
+        cursor = cursor.with_data_provenance(plan.provenance.clone());
     }
     let result = summarize_transcript(
         cursor,
@@ -1412,16 +1413,16 @@ enum Piece<'a> {
 }
 
 /// How a cursor marks data: a key made for this summary, so its IDs are
-/// unpredictable and never reused, and each message's origin.
+/// unpredictable and never reused, and each message's provenance.
 struct DataMarking {
     key: MarkerKey,
-    origins: Vec<MessageOrigin>,
+    provenance: Vec<Provenance>,
 }
 
 impl DataMarking {
     /// The header and footer of message `index`, when it is data.
     fn wrapper(&self, index: usize, role: Role) -> Option<(Arc<str>, Arc<str>)> {
-        let origin = self.origins.get(index).copied()?;
+        let origin = self.provenance.get(index)?.origin;
         let source = match origin {
             MessageOrigin::ToolResult if role == Role::Tool => "tool",
             MessageOrigin::Mail => "mail",
@@ -1435,6 +1436,17 @@ impl DataMarking {
             .id("summary", u32::try_from(index).unwrap_or(u32::MAX));
         let header = crate::untrusted::header(&id, &DataSource::new(source, None), None, false);
         Some((header.into(), crate::untrusted::footer(&id).into()))
+    }
+
+    /// Whether message `index` is a tool result whose last block is an agent
+    /// permissions note Quip's context edit appended, which stays outside
+    /// the wrapper as it does in a model request.
+    fn appended_note(&self, index: usize, message: &Message) -> bool {
+        self.provenance
+            .get(index)
+            .is_some_and(|provenance| provenance.permissions_note)
+            && message.role == Role::Tool
+            && matches!(message.content.last(), Some(ContentBlock::Text { .. }))
     }
 }
 
@@ -1498,10 +1510,17 @@ impl<'a> TranscriptCursor<'a> {
     /// Wraps each data message (by `origins`, parallel to the messages) in
     /// delimiters with IDs from a key made for this cursor, and escapes
     /// serializer headers inside them.
-    pub fn with_data_marking(mut self, origins: Vec<MessageOrigin>) -> Self {
+    pub fn with_data_marking(self, origins: Vec<MessageOrigin>) -> Self {
+        self.with_data_provenance(origins.into_iter().map(Provenance::new).collect())
+    }
+
+    /// [`Self::with_data_marking`] from each message's whole provenance (a
+    /// projection's), so an agent permissions note Quip appended to a tool
+    /// result follows the wrapper's footer.
+    pub fn with_data_provenance(mut self, provenance: Vec<Provenance>) -> Self {
         self.fragments.marking = Some(Arc::new(DataMarking {
             key: MarkerKey::random(),
-            origins,
+            provenance,
         }));
         self
     }
@@ -1777,10 +1796,15 @@ impl<'a> Iterator for Fragments<'a> {
                 }
                 A::Messages(messages, index) => {
                     if let Some((message, rest)) = messages.split_first() {
-                        let wrapper = self
-                            .marking
-                            .as_ref()
-                            .and_then(|marking| marking.wrapper(index, message.role));
+                        let marking = self.marking.as_ref();
+                        let wrapper =
+                            marking.and_then(|marking| marking.wrapper(index, message.role));
+                        // Quip's appended permissions note follows the footer.
+                        let note = wrapper.is_some()
+                            && marking.is_some_and(|marking| marking.appended_note(index, message));
+                        let (data, note) = message
+                            .content
+                            .split_at(message.content.len() - usize::from(note));
                         let (open, close) = match wrapper {
                             Some((header, footer)) => (A::Open(header, footer), A::Close),
                             None => (text(""), text("")),
@@ -1791,8 +1815,9 @@ impl<'a> Iterator for Fragments<'a> {
                             text(message.tool_call_id.as_deref().unwrap_or("")),
                             text("\n"),
                             open,
-                            A::Blocks(&message.content),
+                            A::Blocks(data),
                             close,
+                            A::Blocks(note),
                             A::Messages(rest, index + 1),
                         ]);
                     }
