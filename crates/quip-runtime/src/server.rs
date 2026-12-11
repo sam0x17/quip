@@ -665,14 +665,6 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
             }
         } else if matches!(request.action, ClientAction::ListEphemeral) {
             ephemeral_chats.list().await
-        } else if let ClientAction::ResolveSession { reference, cwd } = request.action {
-            // Persistent chats only, even from a connection bound to an
-            // ephemeral chat.
-            durable
-                .call(move |store| store.resolve_session(&reference, &cwd))
-                .await
-                .map(ServerResult::SessionMatch)
-                .map_err(store_error)
         } else if let ClientAction::GetSessionCard { session_id } = request.action
             && let Some(chat) = ephemeral_chats.active(session_id).await
         {
@@ -1142,6 +1134,9 @@ fn unsupported_ephemeral(action: &ClientAction) -> bool {
         | ClientAction::ReconcileEphemeralEffect { .. }
         | ClientAction::ListUncertainEphemeralEffects { .. }
         | ClientAction::SessionEnvironment(_) => true,
+        // It names persistent chats only, so a connection bound to an
+        // ephemeral chat, whose journal holds just that chat, cannot ask.
+        ClientAction::ResolveSession { .. } => true,
         ClientAction::Execute(request) => matches!(
             request.command,
             Command::CreateSession { .. } | Command::ForkSession { .. } | Command::SendMail { .. }

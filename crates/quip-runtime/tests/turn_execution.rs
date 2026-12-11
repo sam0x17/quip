@@ -28,6 +28,8 @@ mod browser;
 mod builtin_skills;
 #[path = "turn_execution/chat_models.rs"]
 mod chat_models;
+#[path = "turn_execution/chat_references.rs"]
+mod chat_references;
 #[path = "turn_execution/chat_setup.rs"]
 mod chat_setup;
 #[path = "turn_execution/child_permissions.rs"]
