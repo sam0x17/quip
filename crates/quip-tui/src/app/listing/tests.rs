@@ -1,11 +1,13 @@
-//! Expected rows come from the reference agent 1.8.0:
+//! The expanded listing's expected rows come from the reference agent 1.8.0:
 //! `InteractiveMode.showLoadedResources` run with Node over the same resources,
 //! with `HOME=/home/u`, and drawn by the reference TUI's `Container` at the
 //! same width. The reference agent's sources are local (`user`, `project`),
 //! `cli` for Quip's `path` scope, and `plugin:x` drawn as the reference agent
 //! draws an npm or git package. The fixture's hidden directories are renamed
-//! to others of the same length. Each row is its style runs, with trailing
-//! spaces trimmed.
+//! to others of the same length. The wrapping cases are the reference agent's
+//! collapsed name lists, drawn by the same rows. The collapsed listing's count
+//! rows are Quip's own. Each row is its style runs, with trailing spaces
+//! trimmed.
 
 use super::*;
 use crate::{
@@ -20,8 +22,12 @@ type Expected = &'static [&'static [(&'static str, &'static str)]];
 
 /// The listing's palette under test: a style of its own for each role, so a
 /// row drawn with the wrong role fails even where the terminal's fallback
-/// palette draws both roles alike.
+/// palette draws both roles alike. A screen test that installed a test
+/// palette, such as a golden's, gets that palette's styles instead.
 pub(super) fn role(name: &str) -> Style {
+    if crate::palette::TestPalette::installed().is_some() {
+        return crate::palette::role(name);
+    }
     let index = ROLES
         .iter()
         .position(|role| *role == name)
@@ -250,9 +256,258 @@ fn fixture_rows(width: u16, expanded: bool) -> Vec<Line<'static>> {
     listing(&inventory, &issues, &NO_CLIENT).rows(width, expanded)
 }
 
+/// Collapsed, the listing counts what loaded in one row and each diagnostic
+/// section's problems in another: problems in the warning color, or the error
+/// color when one is an error, and names found more than once dimmed. A part
+/// that does not fit starts a new row, a column in from the edge.
 #[test]
-fn collapsed_listing_matches_the_reference() {
+fn collapsed_listing_counts_what_loaded_and_each_section_s_problems() {
     assert_rows(&fixture_rows(60, false), COLLAPSED_60);
+    assert_eq!(
+        text(&fixture_rows(120, false)),
+        [
+            " Loaded 5 skills, 4 prompts, 1 extension, 4 context files · ctrl+o to list",
+            " 2 problems loading skills · 2 skill names found more than once; the first copy is used · ctrl+o for details",
+            " 1 prompt name found twice; the first copy is used · ctrl+o for details",
+            " 1 problem loading extensions · ctrl+o for details",
+            "",
+        ]
+    );
+}
+
+/// Kinds with nothing loaded are left out, one of a kind is singular, and the
+/// kinds come in a fixed order whatever the inventory holds.
+#[test]
+fn the_count_row_names_only_what_loaded() {
+    let one = ResourceInventory {
+        instructions: vec!["/home/u/proj/AGENTS.md".into()],
+        skills: vec![skill(
+            "only",
+            "/home/u/.quip/skills/only/SKILL.md",
+            ResourceScope::User,
+            None,
+        )],
+        ..Default::default()
+    };
+    assert_eq!(
+        text(&listing(&one, &[], &NO_CLIENT).rows(100, false)),
+        [" Loaded 1 skill, 1 context file · ctrl+o to list", ""]
+    );
+    let templates = ResourceInventory {
+        templates: vec![
+            template("a", "/home/u/.quip/prompts/a.md"),
+            template("b", "/home/u/.quip/prompts/b.md"),
+        ],
+        ..Default::default()
+    };
+    let rows = listing(&templates, &[], &NO_CLIENT).rows(100, false);
+    assert_eq!(text(&rows), [" Loaded 2 prompts · ctrl+o to list", ""]);
+    assert_eq!(
+        runs(&rows[..1]),
+        expected(&[&[
+            ("default", " "),
+            ("dim", "Loaded 2 prompts · ctrl+o to list"),
+        ]])
+    );
+    assert!(
+        listing(&ResourceInventory::default(), &[], &NO_CLIENT)
+            .rows(100, false)
+            .is_empty()
+    );
+}
+
+/// Each diagnostic section collapses to one row of counts, in the sections'
+/// order, and expands to the full section. Names found twice are counted by
+/// name, and a name with more skipped copies is found more than once.
+#[test]
+fn diagnostics_collapse_to_counts_and_expand_in_full() {
+    let issues = vec![
+        "Extension broken: extension could not start".to_owned(),
+        "Extension slow: timed out".to_owned(),
+    ];
+    let inventory = ResourceInventory {
+        skill_diagnostics: vec![
+            collision(
+                "a",
+                "/home/u/.codex/skills/a/SKILL.md",
+                "/home/u/.claude/skills/a/SKILL.md",
+            ),
+            collision(
+                "b",
+                "/home/u/.codex/skills/b/SKILL.md",
+                "/home/u/.claude/skills/b/SKILL.md",
+            ),
+        ],
+        prompt_diagnostics: vec![diagnostic(
+            DiagnosticSeverity::Warning,
+            Some("/home/u/proj/.quip/prompts/bad.md"),
+            "resource is not valid UTF-8",
+        )],
+        context_diagnostics: vec![diagnostic(
+            DiagnosticSeverity::Error,
+            None,
+            "settings.toml error: expected a table",
+        )],
+        ..Default::default()
+    };
+    let client = ClientResources {
+        sources: Vec::new(),
+        diagnostics: vec![
+            ClientDiagnostic {
+                section: ClientSection::ThemeConflicts,
+                diagnostic: collision(
+                    "ocean",
+                    "/home/u/.quip/themes/ocean.json",
+                    "/home/u/work/ocean.json",
+                ),
+            },
+            ClientDiagnostic {
+                section: ClientSection::ThemeConflicts,
+                diagnostic: diagnostic(
+                    DiagnosticSeverity::Warning,
+                    Some("/home/u/.quip/themes/broken.json"),
+                    "Variable reference not found: base03",
+                ),
+            },
+            ClientDiagnostic {
+                section: ClientSection::KeybindingIssues,
+                diagnostic: diagnostic(
+                    DiagnosticSeverity::Error,
+                    Some("/home/u/.quip/keybindings.toml"),
+                    "\"app.sesion.new\": unknown keybinding action",
+                ),
+            },
+        ],
+    };
+    let rows = listing(&inventory, &issues, &client).rows(120, false);
+    assert_rows(&rows, DIAGNOSTICS_COLLAPSED);
+    let expanded = text(&listing(&inventory, &issues, &client).rows(120, true));
+    assert_eq!(
+        expanded,
+        [
+            "[Skill warnings]",
+            "  \"a\" collision:",
+            "    ✓ ~/.codex/skills/a/SKILL.md",
+            "    ✗ ~/.claude/skills/a/SKILL.md (skipped)",
+            "  \"b\" collision:",
+            "    ✓ ~/.codex/skills/b/SKILL.md",
+            "    ✗ ~/.claude/skills/b/SKILL.md (skipped)",
+            "",
+            "[Prompt conflicts]",
+            "  ~/proj/.quip/prompts/bad.md",
+            "    resource is not valid UTF-8",
+            "",
+            "[Extension issues]",
+            "  Extension broken: extension could not start",
+            "  Extension slow: timed out",
+            "",
+            "[Theme conflicts]",
+            "  \"ocean\" collision:",
+            "    ✓ ~/.quip/themes/ocean.json",
+            "    ✗ ~/work/ocean.json (skipped)",
+            "  ~/.quip/themes/broken.json",
+            "    Variable reference not found: base03",
+            "",
+            "[Keybinding issues]",
+            "  ~/.quip/keybindings.toml",
+            "    \"app.sesion.new\": unknown keybinding action",
+            "",
+            "[Resource diagnostics]",
+            "  settings.toml error: expected a table",
+            "",
+        ]
+    );
+
+    // A quiet startup leaves out the count of what loaded, never the
+    // diagnostics, collapsed or expanded.
+    let quiet = |inventory: &ResourceInventory, expanded| {
+        Listing {
+            quiet: true,
+            ..listing(inventory, &issues, &client)
+        }
+        .rows(120, expanded)
+    };
+    let loaded = ResourceInventory {
+        skills: fixture().skills,
+        ..inventory.clone()
+    };
+    assert_rows(&quiet(&loaded, false), DIAGNOSTICS_COLLAPSED);
+    assert_eq!(text(&quiet(&loaded, true)), expanded);
+    let mut listed = text(&listing(&loaded, &issues, &client).rows(120, false));
+    assert_eq!(listed.remove(0), " Loaded 5 skills · ctrl+o to list");
+    assert_eq!(listed, text(&quiet(&loaded, false)));
+}
+
+/// At 80 columns and narrower, the count rows break between their counts
+/// and phrases rather than inside them, each row a column in.
+#[test]
+fn count_rows_wrap_between_their_parts() {
+    let inventory = ResourceInventory {
+        instructions: vec!["/home/u/proj/AGENTS.md".into(); 12],
+        templates: vec![template("t", "/home/u/.quip/prompts/t.md"); 256],
+        skills: vec![
+            skill(
+                "s",
+                "/home/u/.quip/skills/s/SKILL.md",
+                ResourceScope::User,
+                None
+            );
+            128
+        ],
+        extensions: vec![
+            ExtensionInfo {
+                name: "e".into(),
+                path: "/home/u/bin/e".into(),
+                scope: ResourceScope::User,
+            };
+            3
+        ],
+        skill_diagnostics: vec![
+            diagnostic(
+                DiagnosticSeverity::Warning,
+                Some("/opt/s/SKILL.md"),
+                "skill description is missing",
+            ),
+            collision(
+                "a",
+                "/home/u/.codex/skills/a/SKILL.md",
+                "/home/u/.claude/skills/a/SKILL.md",
+            ),
+        ],
+        ..Default::default()
+    };
+    let rows = |width| text(&listing(&inventory, &[], &NO_CLIENT).rows(width, false));
+    assert_eq!(
+        rows(80),
+        [
+            " Loaded 128 skills, 256 prompts, 3 extensions, 12 context files · ctrl+o to list",
+            " 1 problem loading skills · 1 skill name found twice; the first copy is used",
+            " ctrl+o for details",
+            "",
+        ]
+    );
+    assert_eq!(
+        rows(40),
+        [
+            " Loaded 128 skills, 256 prompts,",
+            " 3 extensions, 12 context files",
+            " ctrl+o to list",
+            " 1 problem loading skills",
+            " 1 skill name found twice;",
+            " the first copy is used",
+            " ctrl+o for details",
+            "",
+        ]
+    );
+    // A phrase wider than a row wraps at its spaces, and no row is wider than
+    // the screen.
+    assert_eq!(rows(20)[5..7], [" 1 problem loading", " skills"]);
+    for width in [1, 2, 8, 20, 30, 80] {
+        let rows = listing(&inventory, &[], &NO_CLIENT).rows(width, false);
+        for row in &rows {
+            assert!(row.width() <= usize::from(width).max(2), "{width}: {row:?}");
+        }
+    }
 }
 
 #[test]
@@ -265,41 +520,47 @@ fn narrow_listing_wraps_as_the_reference() {
     assert_rows(&fixture_rows(30, true), EXPANDED_30);
 }
 
+/// The rows the listing draws for `sections` at `width`, after a blank row:
+/// each a title, its lines and a blank row.
+fn drawn(width: u16, sections: Vec<(&'static str, Vec<Spans>)>) -> Vec<Line<'static>> {
+    let mut out = Rows {
+        width: usize::from(width),
+        rows: Vec::new(),
+    };
+    out.blank();
+    for (title, lines) in sections {
+        out.section(title, role("mdHeading"), lines);
+    }
+    out.rows
+}
+
+/// The reference agent's collapsed `[Context]` and `[Skills]` lists, which
+/// Quip no longer draws, still pin down how its rows wrap.
 #[test]
 fn wrapping_keeps_empty_rows_and_breaks_around_cjk() {
-    let inventory = ResourceInventory {
-        instructions: vec![
-            "/w/資料/日本語のメモ.md".into(),
-            "/w/notes/日本語/AGENTS.md".into(),
+    let rows = drawn(
+        20,
+        vec![
+            (
+                "[Context]",
+                vec![dim("  資料/日本語のメモ.md, notes/日本語/AGENTS.md".into())],
+            ),
+            ("[Skills]", vec![dim("  café, 한국어스킬".into())]),
         ],
-        skills: vec![
-            skill("한국어스킬", "/w/s/SKILL.md", ResourceScope::User, None),
-            skill("café", "/w/c/SKILL.md", ResourceScope::User, None),
-        ],
-        ..Default::default()
-    };
-    let rows = |inventory| {
-        Listing {
-            inventory,
-            extension_issues: &[],
-            client: &NO_CLIENT,
-            cwd: Some(Path::new("/w")),
-            home: Some(Path::new(HOME)),
-            agent: None,
-            quiet: false,
-        }
-        .rows(20, false)
-    };
-    assert_rows(&rows(&inventory), CJK_20);
+    );
+    assert_rows(&rows, CJK_20);
 
     // A colored row broken at a space keeps the reference agent's escape codes,
     // so the word wider than a row after it leaves an empty row; the
     // default-colored path after a collision mark does not.
+    let mut rows = drawn(
+        30,
+        vec![(
+            "[Context]",
+            vec![dim(format!("  {}, {}", "a".repeat(27), "b".repeat(39)))],
+        )],
+    );
     let inventory = ResourceInventory {
-        instructions: vec![
-            format!("/w/{}", "a".repeat(27)),
-            format!("/w/{}", "b".repeat(39)),
-        ],
         skill_diagnostics: vec![collision(
             "n",
             "/w/c",
@@ -307,16 +568,18 @@ fn wrapping_keeps_empty_rows_and_breaks_around_cjk() {
         )],
         ..Default::default()
     };
-    let rows = Listing {
-        inventory: &inventory,
-        extension_issues: &[],
-        client: &NO_CLIENT,
-        cwd: Some(Path::new("/w")),
-        home: Some(Path::new(HOME)),
-        agent: None,
-        quiet: false,
-    }
-    .rows(30, false);
+    rows.extend(
+        Listing {
+            inventory: &inventory,
+            extension_issues: &[],
+            client: &NO_CLIENT,
+            cwd: Some(Path::new("/w")),
+            home: Some(Path::new(HOME)),
+            agent: None,
+            quiet: false,
+        }
+        .rows(30, true),
+    );
     assert_rows(&rows, WRAPPED_30);
 }
 
@@ -334,7 +597,7 @@ fn trailing_spaces_leave_an_empty_row_only_while_the_color_stays_open() {
         ..Default::default()
     };
     assert_rows(
-        &listing(&inventory, &issues, &NO_CLIENT).rows(11, false),
+        &listing(&inventory, &issues, &NO_CLIENT).rows(11, true),
         TRAILING_SPACES_11,
     );
 }
@@ -385,7 +648,7 @@ fn quip_sections_follow_the_daemon_diagnostics_in_order() {
             },
         ],
     };
-    let rows = text(&listing(&inventory, &issues, &client).rows(60, false));
+    let rows = text(&listing(&inventory, &issues, &client).rows(60, true));
     let tail = &rows[rows
         .iter()
         .position(|row| row == "[Extension issues]")
@@ -411,7 +674,7 @@ fn quip_sections_follow_the_daemon_diagnostics_in_order() {
             "",
         ]
     );
-    let lines = listing(&inventory, &issues, &client).rows(60, false);
+    let lines = listing(&inventory, &issues, &client).rows(60, true);
     let heading = rows
         .iter()
         .position(|row| row == "[Keybinding issues]")
@@ -453,7 +716,7 @@ fn theme_text_gives_the_listing_s_theme_conflicts_rows() {
         ],
     };
     let inventory = ResourceInventory::default();
-    let rows = text(&listing(&inventory, &[], &client).rows(400, false));
+    let rows = text(&listing(&inventory, &[], &client).rows(400, true));
     let start = rows
         .iter()
         .position(|row| row == "[Theme conflicts]")
@@ -496,7 +759,7 @@ fn an_older_daemon_lists_its_warnings_under_resource_diagnostics() {
         ],
         ..Default::default()
     };
-    let rows = listing(&legacy, &[], &NO_CLIENT).rows(100, false);
+    let rows = listing(&legacy, &[], &NO_CLIENT).rows(100, true);
     assert_eq!(
         text(&rows),
         [
@@ -506,6 +769,12 @@ fn an_older_daemon_lists_its_warnings_under_resource_diagnostics() {
         ]
     );
     assert_eq!(rows[1].spans[0].style, role("warning"));
+    let rows = listing(&legacy, &[], &NO_CLIENT).rows(100, false);
+    assert_eq!(
+        text(&rows),
+        [" 1 problem loading resources · ctrl+o for details", ""]
+    );
+    assert_eq!(rows[0].spans[1].style, role("warning"));
 
     // A daemon that sends the structured lists also sends the strings for
     // older clients; the listing draws only the structured lists.
@@ -519,7 +788,7 @@ fn an_older_daemon_lists_its_warnings_under_resource_diagnostics() {
         ..Default::default()
     };
     assert_eq!(
-        text(&listing(&structured, &[], &NO_CLIENT).rows(100, false)),
+        text(&listing(&structured, &[], &NO_CLIENT).rows(100, true)),
         [
             "[Prompt conflicts]",
             "  ~/a.md",
@@ -588,7 +857,7 @@ fn a_template_lists_in_the_group_the_daemon_sends() {
 }
 
 #[test]
-fn extensions_list_by_name_collapsed_and_by_path_expanded() {
+fn extensions_are_counted_collapsed_and_listed_by_path_expanded() {
     let extension = |name: &str, path: &str, scope| ExtensionInfo {
         name: name.into(),
         path: path.into(),
@@ -613,7 +882,10 @@ fn extensions_list_by_name_collapsed_and_by_path_expanded() {
         ..Default::default()
     };
     let rows = |expanded| listing(&inventory, &[], &NO_CLIENT).rows(100, expanded);
-    assert_rows(&rows(false), EXTENSIONS_COLLAPSED);
+    assert_eq!(
+        text(&rows(false)),
+        [" Loaded 8 extensions · ctrl+o to list", ""]
+    );
     assert_rows(&rows(true), EXTENSIONS_EXPANDED);
 }
 
@@ -656,27 +928,12 @@ fn paths_shorten_under_the_home_directory() {
     assert_eq!(listing.display("/home/u/a/../b.md"), "~/b.md");
     assert_eq!(listing.display("/home/user/b.md"), "/home/user/b.md");
     assert_eq!(listing.display("relative/b.md"), "relative/b.md");
-    assert_eq!(listing.context_path("/home/u/proj"), ".");
-    assert_eq!(
-        listing.context_path("/home/u/proj/./sub/AGENTS.md"),
-        "sub/AGENTS.md"
-    );
-    assert_eq!(listing.context_path("AGENTS.md"), "AGENTS.md");
-    assert_eq!(
-        listing.context_path("/home/u/proj/../AGENTS.md"),
-        "~/AGENTS.md"
-    );
-    assert_eq!(listing.context_path("/etc/AGENTS.md"), "/etc/AGENTS.md");
     let homeless = Listing {
         home: None,
         cwd: None,
         ..listing
     };
     assert_eq!(homeless.display("/home/u/b.md"), "/home/u/b.md");
-    assert_eq!(
-        homeless.context_path("/home/u/proj/AGENTS.md"),
-        "/home/u/proj/AGENTS.md"
-    );
 }
 
 #[test]
@@ -704,9 +961,13 @@ fn listing_text_is_terminal_safe() {
             );
         }
     }
-    let rows = text(&listing(&inventory, &[], &NO_CLIENT).rows(80, false));
-    assert!(rows.contains(&"  AGENTS.md".to_owned()), "{rows:?}");
-    assert!(rows.contains(&"  evil".to_owned()), "{rows:?}");
+    let rows = text(&listing(&inventory, &[], &NO_CLIENT).rows(80, true));
+    assert!(rows.contains(&"  ~/proj/AGENTS.md".to_owned()), "{rows:?}");
+    assert!(rows.contains(&"    plugin:x".to_owned()), "{rows:?}");
+    assert!(
+        rows.contains(&"      /opt/skill/SKILL.md".to_owned()),
+        "{rows:?}"
+    );
     assert!(
         rows.contains(&"  plugin:x (user) /opt/skill/SKILL.md".to_owned()),
         "{rows:?}"
@@ -732,11 +993,11 @@ fn tabs_are_three_spaces() {
         ["Extension commands are unavailable: x   y"]
     );
     assert_eq!(
-        text(&listing(&inventory, &["x\ty".to_owned()], &NO_CLIENT).rows(60, false)),
+        text(&listing(&inventory, &["x\ty".to_owned()], &NO_CLIENT).rows(60, true)),
         [
             "",
             "[Context]",
-            "  a   b.md",
+            "  ~/proj/a   b.md",
             "",
             "[Skill warnings]",
             "  /opt/x   y.md",
@@ -766,7 +1027,7 @@ fn the_listing_is_drawn_again_only_when_an_input_changes() {
     )];
     assert_eq!(
         draw(&mut app, 60),
-        (strings(&["[Prompts]", "  /review", ""]), 2)
+        (strings(&[" Loaded 1 prompt · ctrl+o to list", ""]), 2)
     );
     app.extension_issues = vec!["Extension broken".into()];
     app.client_resources.diagnostics.push(ClientDiagnostic {
@@ -774,14 +1035,9 @@ fn the_listing_is_drawn_again_only_when_an_input_changes() {
         diagnostic: diagnostic(DiagnosticSeverity::Error, None, "unknown action"),
     });
     let collapsed = strings(&[
-        "[Prompts]",
-        "  /review",
-        "",
-        "[Extension issues]",
-        "  Extension broken",
-        "",
-        "[Keybinding issues]",
-        "  unknown action",
+        " Loaded 1 prompt · ctrl+o to list",
+        " 1 problem loading extensions · ctrl+o for details",
+        " 1 problem loading keybindings · ctrl+o for details",
         "",
     ]);
     assert_eq!(draw(&mut app, 60), (collapsed.clone(), 3));
@@ -831,15 +1087,7 @@ fn the_listing_follows_the_directory_a_chat_continues_in() {
     });
     assert_eq!(
         text(app.loaded_resources(60)),
-        strings(&[
-            "",
-            "[Context]",
-            "  AGENTS.md",
-            "",
-            "[Prompts]",
-            "  /review",
-            ""
-        ])
+        strings(&[" Loaded 1 prompt, 1 context file · ctrl+o to list", ""])
     );
     app.tools = true;
     let rows = text(app.loaded_resources(60));
@@ -877,21 +1125,13 @@ fn listing_follows_the_header_and_ctrl_o() {
         .iter()
         .position(|row| row.contains("Quip can explain its own features"))
         .unwrap();
-    // The header ends with a blank row, and the reference agent adds one before
-    // `[Context]`.
+    // The header ends with a blank row, which the count rows follow.
     assert_eq!(
-        collapsed[intro + 1..intro + 12],
+        collapsed[intro + 1..intro + 5],
         [
             "",
-            "",
-            "[Context]",
-            "  AGENTS.md",
-            "",
-            "[Prompts]",
-            "  /review",
-            "",
-            "[Extension issues]",
-            "  Extension broken: extension could not start",
+            " Loaded 1 prompt, 1 context file · ctrl+o to list",
+            " 1 problem loading extensions · ctrl+o for details",
             "",
         ]
     );
@@ -899,7 +1139,7 @@ fn listing_follows_the_header_and_ctrl_o() {
         .iter()
         .position(|row| row.contains("Error: after the listing"))
         .unwrap();
-    assert!(collapsed[intro + 12..error].iter().all(String::is_empty));
+    assert!(collapsed[intro + 5..error].iter().all(String::is_empty));
 
     let (actions, _) = tokio::sync::mpsc::channel(1);
     app.key(key(KeyCode::Char('o'), KeyModifiers::CONTROL), &actions);
@@ -940,71 +1180,73 @@ fn listing_follows_the_header_and_ctrl_o() {
 }
 
 const COLLAPSED_60: Expected = &[
-    &[],
-    &[("mdHeading", "[Context]")],
-    &[("dim", "  ~/.ag/agent/AGENTS.md, ~/AGENTS.md, AGENTS.md,")],
-    &[("dim", "sub/CLAUDE.md")],
-    &[],
-    &[("mdHeading", "[Skills]")],
-    &[("dim", "  alpha, Beta, cli, docs, zeta")],
-    &[],
-    &[("mdHeading", "[Prompts]")],
-    &[("dim", "  /draft, /extra, /fix, /review")],
-    &[],
-    &[("mdHeading", "[Extensions]")],
-    &[("dim", "  ext-one")],
-    &[],
-    &[("warning", "[Skill warnings]")],
-    &[("warning", "  \"zeta\" collision:")],
     &[
-        ("dim", "    "),
-        ("success", "✓"),
-        ("default", " user ~/.quip/skills/zeta/SKILL.md"),
+        ("default", " "),
+        (
+            "dim",
+            "Loaded 5 skills, 4 prompts, 1 extension, 4 context files",
+        ),
     ],
+    &[("default", " "), ("dim", "ctrl+o to list")],
+    &[("default", " "), ("error", "2 problems loading skills")],
     &[
-        ("dim", "    "),
-        ("warning", "✗"),
-        ("default", " ~/.ag/agent/skills/zeta/SKILL.md (skipped)"),
+        ("default", " "),
+        (
+            "dim",
+            "2 skill names found more than once; the first copy is used",
+        ),
     ],
+    &[("default", " "), ("dim", "ctrl+o for details")],
     &[
-        ("dim", "    "),
-        ("warning", "✗"),
-        ("default", " ~/.claude/skills/zeta/SKILL.md (skipped)"),
+        ("default", " "),
+        ("dim", "1 prompt name found twice; the first copy is used"),
     ],
-    &[("warning", "  \"docs\" collision:")],
+    &[("default", " "), ("dim", "ctrl+o for details")],
     &[
-        ("dim", "    "),
-        ("success", "✓"),
-        ("default", " plugin:x (user)"),
-    ],
-    &[("default", "~/.claude/plugins/cache/x/skills/docs/SKILL.md")],
-    &[
-        ("dim", "    "),
-        ("warning", "✗"),
-        ("default", " ~/.codex/skills/docs/SKILL.md (skipped)"),
-    ],
-    &[("warning", "  user /opt/skills/beta/SKILL.md")],
-    &[("warning", "    description exceeds 1024 characters")],
-    &[("error", "  skill index exceeds 2 MiB")],
-    &[],
-    &[("warning", "[Prompt conflicts]")],
-    &[("warning", "  \"fix\" collision:")],
-    &[
-        ("dim", "    "),
-        ("success", "✓"),
-        ("default", " user ~/.ag/agent/prompts/fix.md"),
-    ],
-    &[
-        ("dim", "    "),
-        ("warning", "✗"),
-        ("default", " ~/more/fix.md (skipped)"),
+        ("default", " "),
+        ("warning", "1 problem loading extensions"),
+        ("dim", " · ctrl+o for details"),
     ],
     &[],
-    &[("warning", "[Extension issues]")],
-    &[(
-        "warning",
-        "  Extension broken: extension could not start: NotFound",
-    )],
+];
+
+/// The collapsed rows of `diagnostics_collapse_to_counts_and_expand_in_full`.
+const DIAGNOSTICS_COLLAPSED: Expected = &[
+    &[
+        ("default", " "),
+        (
+            "dim",
+            "2 skill names found twice; the first copy is used · ctrl+o for details",
+        ),
+    ],
+    &[
+        ("default", " "),
+        ("warning", "1 problem loading prompts"),
+        ("dim", " · ctrl+o for details"),
+    ],
+    &[
+        ("default", " "),
+        ("warning", "2 problems loading extensions"),
+        ("dim", " · ctrl+o for details"),
+    ],
+    &[
+        ("default", " "),
+        ("warning", "1 problem loading themes"),
+        (
+            "dim",
+            " · 1 theme name found twice; the first copy is used · ctrl+o for details",
+        ),
+    ],
+    &[
+        ("default", " "),
+        ("error", "1 problem loading keybindings"),
+        ("dim", " · ctrl+o for details"),
+    ],
+    &[
+        ("default", " "),
+        ("error", "1 problem loading resources"),
+        ("dim", " · ctrl+o for details"),
+    ],
     &[],
 ];
 
@@ -1225,18 +1467,9 @@ const WRAPPED_30: Expected = &[
 ];
 
 /// The rows for the extensions of
-/// `extensions_list_by_name_collapsed_and_by_path_expanded`: their sorted names
-/// collapsed, so two that run one interpreter stay apart, and the reference
-/// agent's display paths in scope groups expanded.
-const EXTENSIONS_COLLAPSED: Expected = &[
-    &[("mdHeading", "[Extensions]")],
-    &[(
-        "dim",
-        "  home, lint, node, notes, notes-two, py-a, py-b, slash",
-    )],
-    &[],
-];
-
+/// `extensions_are_counted_collapsed_and_listed_by_path_expanded`: the
+/// reference agent's display paths in scope groups, so two that run one
+/// interpreter both show.
 const EXTENSIONS_EXPANDED: Expected = &[
     &[("mdHeading", "[Extensions]")],
     &[("default", "  "), ("accent", "project")],
@@ -1297,13 +1530,6 @@ fn legacy_directories_show_by_their_labels() {
         text(&listing.rows(100, expanded))
     };
     let collapsed = shown(&inventory, false);
-    assert!(
-        collapsed.contains(
-            &"  compatible agent directory/AGENTS.md, legacy project directory/APPEND_SYSTEM.md, AGENTS.md"
-                .to_owned()
-        ),
-        "{collapsed:#?}"
-    );
     let expanded = shown(&inventory, true);
     for row in [
         "  compatible agent directory/AGENTS.md",
@@ -1330,7 +1556,7 @@ fn legacy_directories_show_by_their_labels() {
         ..Default::default()
     };
     assert_eq!(
-        shown(&older, false),
+        shown(&older, true),
         [
             "[Resource diagnostics]",
             "  compatible agent directory/prompts/bad.md: resource is not valid UTF-8",

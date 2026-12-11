@@ -1748,7 +1748,7 @@ mod header_tests {
     }
 
     #[test]
-    fn a_quiet_startup_lists_only_the_diagnostics_below_the_header_without_ctrl_o() {
+    fn a_quiet_startup_lists_only_the_diagnostics_below_the_header() {
         let mut app = crate::app::tests::attached();
         app.status.clear();
         app.resources = resources();
@@ -1766,7 +1766,14 @@ mod header_tests {
         ] {
             assert!(listed.iter().any(|row| row == label), "{label} {listed:?}");
         }
-        let diagnostics = [
+        // Collapsed, each diagnostic section is a row of counts; expanded,
+        // it shows in full.
+        let collapsed = [
+            " 1 problem loading extensions · ctrl+o for details",
+            " 1 problem loading resources · ctrl+o for details",
+            "",
+        ];
+        let expanded_diagnostics = [
             "[Extension issues]",
             "  Extension broken: extension could not start",
             "",
@@ -1782,13 +1789,30 @@ mod header_tests {
                 let (document, _) = app.document(100);
                 let shown = rows(&document);
                 assert_eq!(shown[..header_rows.len()], header_rows[..], "{quiet:?}");
+                let diagnostics: &[&str] = if expanded {
+                    &expanded_diagnostics
+                } else {
+                    &collapsed
+                };
                 assert_eq!(
                     shown[header_rows.len()..],
-                    diagnostics,
+                    *diagnostics,
                     "{quiet:?} {expanded}"
                 );
             }
         }
+        // Without a quiet startup the count of what loaded comes first.
+        app.preferences.quiet_startup = QuietStartup::Off;
+        app.tools = false;
+        let header_rows = quiet_rows(QuietStartup::Off, false);
+        let (document, _) = app.document(100);
+        assert_eq!(
+            rows(&document)[header_rows.len()..],
+            [" Loaded 1 prompt, 1 context file · ctrl+o to list"]
+                .into_iter()
+                .chain(collapsed)
+                .collect::<Vec<_>>()
+        );
     }
 
     #[test]

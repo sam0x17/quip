@@ -1,9 +1,13 @@
 //! The loaded-resources listing, drawn between the startup header and the
-//! transcript as the reference agent 1.8.0 draws it (`interactive-mode.js`
-//! `showLoadedResources`, `formatScopeGroups` and `formatDiagnostics`).
-//! `[Context]`, `[Skills]`, `[Prompts]` and `[Extensions]` list compactly and
-//! expand with Ctrl+O as the header does; the diagnostic sections show either
-//! way. The upstream MIT notice is the license file in this crate's `src`
+//! transcript. Collapsed, it is a few rows: one that counts the skills,
+//! prompts, extensions and context files that loaded, and one per diagnostic
+//! section that counts its problems, so a long listing never pushes the
+//! header off the screen. Ctrl+O, which expands the header, draws the
+//! sections in full as the reference agent 1.8.0 draws them
+//! (`interactive-mode.js` `showLoadedResources`, `formatScopeGroups` and
+//! `formatDiagnostics`). The reference agent lists names when collapsed and
+//! always shows its diagnostics in full; Quip departs from it at the owner's
+//! request. The upstream MIT notice is the license file in this crate's `src`
 //! directory.
 
 use super::{App, collate::locale_compare};
@@ -185,10 +189,10 @@ struct Listing<'a> {
     /// Sanitized extension diagnostics, which carry no path or severity.
     extension_issues: &'a [String],
     client: &'a ClientResources,
-    /// The chat's working directory: `[Context]` shows paths relative to it,
-    /// and from a daemon that sends no template groups, templates under its
-    /// `.quip/prompts` or the legacy project directory's `prompts` are
-    /// `project`.
+    /// The chat's working directory, against which a relative compatible
+    /// agent directory is resolved. From a daemon that sends no template
+    /// groups, templates under its `.quip/prompts` or the legacy project
+    /// directory's `prompts` are `project`.
     cwd: Option<&'a Path>,
     /// Paths under it show as `~/…`, as the reference agent's `shortenHomePath`
     /// shows them.
@@ -199,7 +203,8 @@ struct Listing<'a> {
     /// the path, such as `compatible agent directory/AGENTS.md`.
     agent: Option<&'a Path>,
     /// A quiet startup, `[ui].quiet_startup` `header` or `true`, which the
-    /// terminal read when it started: only the diagnostic sections show.
+    /// terminal read when it started: only the diagnostics show, as count
+    /// rows or, expanded, in full.
     quiet: bool,
 }
 
@@ -215,12 +220,12 @@ pub(crate) struct ThemeText<'a> {
 }
 
 impl ThemeText<'_> {
-    /// The `[Theme conflicts]` section of `client`, as the listing draws it,
-    /// in plain text without control characters: its title, then each row,
-    /// unwrapped. Empty when the section does not show.
+    /// The `[Theme conflicts]` section of `client`, as the expanded listing
+    /// draws it, in plain text without control characters: its title, then
+    /// each row, unwrapped. Empty when the section does not show.
     pub(crate) fn conflicts(&self, client: &ClientResources) -> Vec<String> {
         let inventory = ResourceInventory::default();
-        let rows = self.listing(&inventory, client).rows(u16::MAX, false);
+        let rows = self.listing(&inventory, client).rows(u16::MAX, true);
         let mut lines: Vec<String> = rows
             .iter()
             .map(|row| row.spans.iter().map(|span| span.content.as_ref()).collect())
@@ -275,157 +280,191 @@ struct Entry<'a> {
 
 impl Listing<'_> {
     fn rows(&self, width: u16, expanded: bool) -> Vec<Line<'static>> {
-        let inventory = self.inventory;
         let mut out = Rows {
             width: usize::from(width.max(1)),
             rows: Vec::new(),
         };
+        if expanded {
+            self.sections(&mut out);
+        } else {
+            self.summary(&mut out);
+        }
+        out.rows
+    }
+
+    /// The collapsed listing: a row that counts what loaded, which a quiet
+    /// startup leaves out, then a row for each diagnostic section with its
+    /// counts, and a blank row after them.
+    fn summary(&self, out: &mut Rows) {
+        let inventory = self.inventory;
+        let loaded: Vec<String> = [
+            (inventory.skills.len(), "skill"),
+            (inventory.templates.len(), "prompt"),
+            (inventory.extensions.len(), "extension"),
+            (inventory.instructions.len(), "context file"),
+        ]
+        .into_iter()
+        .filter(|(count, _)| *count > 0)
+        .map(|(count, noun)| counted(count, noun))
+        .collect();
+        if !self.quiet && !loaded.is_empty() {
+            let last = loaded.len() - 1;
+            let mut units: Vec<Unit> = loaded
+                .into_iter()
+                .enumerate()
+                .map(|(index, count)| {
+                    let (joint, text) = match index {
+                        0 => ("", format!("Loaded {count}")),
+                        _ => (" ", count),
+                    };
+                    let comma = if index < last { "," } else { "" };
+                    (joint, Span::styled(format!("{text}{comma}"), role("dim")))
+                })
+                .collect();
+            units.push((" · ", Span::styled("ctrl+o to list", role("dim"))));
+            out.summary(units);
+        }
+        for section in self.diagnostic_sections() {
+            if let Some(parts) = section.counts() {
+                out.summary(parts);
+            }
+        }
+        if !out.rows.is_empty() {
+            out.blank();
+        }
+    }
+
+    /// The expanded listing, as the reference agent draws it.
+    fn sections(&self, out: &mut Rows) {
+        let inventory = self.inventory;
         // The reference agent's `showListing`, which a quiet startup turns
         // off.
         let listed = !self.quiet;
         if listed && !inventory.instructions.is_empty() {
             out.blank();
-            let body = if expanded {
-                inventory
-                    .instructions
-                    .iter()
-                    .map(|path| dim(format!("  {}", self.display(path))))
-                    .collect()
-            } else {
-                vec![compact(
-                    inventory
-                        .instructions
-                        .iter()
-                        .map(|path| self.context_path(path)),
-                    false,
-                )]
-            };
+            let body = inventory
+                .instructions
+                .iter()
+                .map(|path| dim(format!("  {}", self.display(path))))
+                .collect();
             out.section("[Context]", role("mdHeading"), body);
         }
         if listed && !inventory.skills.is_empty() {
-            let body = if expanded {
-                scope_groups(
-                    inventory
-                        .skills
-                        .iter()
-                        .map(|skill| Entry {
-                            path: &skill.path,
-                            scope: skill.scope,
-                            package: skill.package.as_deref(),
-                            label: self.display(&skill.path),
-                        })
-                        .collect(),
-                )
-            } else {
-                vec![compact(
-                    inventory.skills.iter().map(|skill| skill.name.clone()),
-                    true,
-                )]
-            };
+            let body = scope_groups(
+                inventory
+                    .skills
+                    .iter()
+                    .map(|skill| Entry {
+                        path: &skill.path,
+                        scope: skill.scope,
+                        package: skill.package.as_deref(),
+                        label: self.display(&skill.path),
+                    })
+                    .collect(),
+            );
             out.section("[Skills]", role("mdHeading"), body);
         }
         if listed && !inventory.templates.is_empty() {
-            let body = if expanded {
-                scope_groups(
-                    inventory
-                        .templates
-                        .iter()
-                        .map(|template| Entry {
-                            path: &template.path,
-                            scope: self.template_scope(template),
-                            package: None,
-                            label: format!("/{}", template.name),
-                        })
-                        .collect(),
-                )
-            } else {
-                vec![compact(
-                    inventory
-                        .templates
-                        .iter()
-                        .map(|template| format!("/{}", template.name)),
-                    true,
-                )]
-            };
+            let body = scope_groups(
+                inventory
+                    .templates
+                    .iter()
+                    .map(|template| Entry {
+                        path: &template.path,
+                        scope: self.template_scope(template),
+                        package: None,
+                        label: format!("/{}", template.name),
+                    })
+                    .collect(),
+            );
             out.section("[Prompts]", role("mdHeading"), body);
         }
         if listed && !inventory.extensions.is_empty() {
-            let body = if expanded {
-                scope_groups(
-                    inventory
-                        .extensions
-                        .iter()
-                        .map(|extension| Entry {
-                            path: &extension.path,
-                            scope: extension.scope,
-                            package: None,
-                            label: self.extension_display(&extension.path),
-                        })
-                        .collect(),
-                )
-            } else {
-                // The reference agent labels an extension by the end of its
-                // file's path, which names it. A Quip extension is named in
-                // settings, and its command may be an interpreter that others
-                // share, so the collapsed list names it.
-                vec![compact(
-                    inventory
-                        .extensions
-                        .iter()
-                        .map(|extension| extension.name.clone()),
-                    true,
-                )]
-            };
+            let body = scope_groups(
+                inventory
+                    .extensions
+                    .iter()
+                    .map(|extension| Entry {
+                        path: &extension.path,
+                        scope: extension.scope,
+                        package: None,
+                        label: self.extension_display(&extension.path),
+                    })
+                    .collect(),
+            );
             out.section("[Extensions]", role("mdHeading"), body);
         }
 
         // The reference agent shows its diagnostics even when the listing is
         // quiet.
         let sources = self.sources();
+        for section in self.diagnostic_sections() {
+            let lines = match section.entries {
+                Entries::Structured(diagnostics) => sources.diagnostics(diagnostics.into_iter()),
+                Entries::Plain(diagnostics) => self.plain(diagnostics),
+            };
+            if !lines.is_empty() {
+                out.section(section.title, role("warning"), lines);
+            }
+        }
+    }
+
+    /// The diagnostic sections, in the order they are drawn: the reference
+    /// agent's, then Quip's `[Keybinding issues]` and `[Resource
+    /// diagnostics]`.
+    fn diagnostic_sections(&self) -> [Section<'_>; 6] {
+        let inventory = self.inventory;
         let client = |section| {
-            self.client
-                .diagnostics
-                .iter()
-                .filter(move |diagnostic| diagnostic.section == section)
-                .map(|diagnostic| &diagnostic.diagnostic)
+            Entries::Structured(
+                self.client
+                    .diagnostics
+                    .iter()
+                    .filter(|diagnostic| diagnostic.section == section)
+                    .map(|diagnostic| &diagnostic.diagnostic)
+                    .collect(),
+            )
         };
         let legacy =
             inventory.prompt_diagnostics.is_empty() && inventory.context_diagnostics.is_empty();
-        for (title, lines) in [
-            (
-                "[Skill warnings]",
-                sources.diagnostics(inventory.skill_diagnostics.iter()),
-            ),
-            (
-                "[Prompt conflicts]",
-                sources.diagnostics(inventory.prompt_diagnostics.iter()),
-            ),
-            ("[Extension issues]", self.plain(self.extension_issues)),
-            (
-                "[Theme conflicts]",
-                sources.diagnostics(client(ClientSection::ThemeConflicts)),
-            ),
-            (
-                "[Keybinding issues]",
-                sources.diagnostics(client(ClientSection::KeybindingIssues)),
-            ),
+        [
+            Section {
+                title: "[Skill warnings]",
+                things: ("skill", "skills"),
+                entries: Entries::Structured(inventory.skill_diagnostics.iter().collect()),
+            },
+            Section {
+                title: "[Prompt conflicts]",
+                things: ("prompt", "prompts"),
+                entries: Entries::Structured(inventory.prompt_diagnostics.iter().collect()),
+            },
+            Section {
+                title: "[Extension issues]",
+                things: ("extension", "extensions"),
+                entries: Entries::Plain(self.extension_issues),
+            },
+            Section {
+                title: "[Theme conflicts]",
+                things: ("theme", "themes"),
+                entries: client(ClientSection::ThemeConflicts),
+            },
+            Section {
+                title: "[Keybinding issues]",
+                things: ("keybinding", "keybindings"),
+                entries: client(ClientSection::KeybindingIssues),
+            },
             // Quip's own section for context file warnings. A daemon that
             // predates the structured lists sends them, with prompt
             // warnings, only as `<path>: <message>` strings.
-            (
-                "[Resource diagnostics]",
-                if legacy {
-                    self.plain(&inventory.diagnostics)
+            Section {
+                title: "[Resource diagnostics]",
+                things: ("resource", "resources"),
+                entries: if legacy {
+                    Entries::Plain(&inventory.diagnostics)
                 } else {
-                    sources.diagnostics(inventory.context_diagnostics.iter())
+                    Entries::Structured(inventory.context_diagnostics.iter().collect())
                 },
-            ),
-        ] {
-            if !lines.is_empty() {
-                out.section(title, role("warning"), lines);
-            }
-        }
-        out.rows
+            },
+        ]
     }
 
     /// The reference agent's `formatDisplayPath`: a path under the home
@@ -456,25 +495,6 @@ impl Listing<'_> {
             .strip_suffix("/index.js")
             .unwrap_or(display)
             .to_owned()
-    }
-
-    /// The reference agent's `formatContextPath`: relative to the working
-    /// directory when the file is inside it, otherwise as [`Self::display`]
-    /// shows it.
-    fn context_path(&self, path: &str) -> String {
-        let Some(cwd) = self.cwd else {
-            return self.display(path);
-        };
-        if let Some(shown) = self.labeled(Path::new(path)) {
-            return shown;
-        }
-        let cwd = normalize(cwd);
-        let absolute = normalize(&cwd.join(path));
-        match absolute.strip_prefix(&cwd) {
-            Ok(rest) if rest.as_os_str().is_empty() => ".".into(),
-            Ok(rest) => rest.display().to_string(),
-            Err(_) => self.display(&absolute.to_string_lossy()),
-        }
     }
 
     /// The directories whose paths show by their labels, the compatible
@@ -617,6 +637,89 @@ enum Label<'a> {
     Fixed(&'a str),
 }
 
+/// A diagnostic section of the listing.
+struct Section<'a> {
+    title: &'static str,
+    /// What its diagnostics are about, one and many, as its collapsed row
+    /// names them: `skill name` and `loading skills`.
+    things: (&'static str, &'static str),
+    entries: Entries<'a>,
+}
+
+/// A diagnostic section's entries.
+enum Entries<'a> {
+    Structured(Vec<&'a ResourceDiagnostic>),
+    /// Plain strings, which carry no path or severity and draw as warnings.
+    Plain(&'a [String]),
+}
+
+/// A piece of a collapsed listing row that stays on one row where it fits,
+/// after the text that joins it to the piece before on the same row.
+type Unit = (&'static str, Span<'static>);
+
+impl Section<'_> {
+    /// The section's collapsed row, or `None` when it has nothing to report:
+    /// how many problems it has, in the warning color, or the error color
+    /// when one is an error; how many names were found more than once, which
+    /// the first copy settles, dimmed; then where the details are.
+    fn counts(&self) -> Option<Vec<Unit>> {
+        let (one, many) = self.things;
+        let (problems, error, collisions) = match &self.entries {
+            Entries::Plain(diagnostics) => (diagnostics.len(), false, Vec::new()),
+            Entries::Structured(diagnostics) => {
+                let mut copies: Vec<(&str, usize)> = Vec::new();
+                let (mut problems, mut error) = (0, false);
+                for diagnostic in diagnostics {
+                    match &diagnostic.collision {
+                        Some(collision) => {
+                            match copies.iter_mut().find(|(name, _)| *name == collision.name) {
+                                Some((_, skipped)) => *skipped += 1,
+                                None => copies.push((&collision.name, 1)),
+                            }
+                        }
+                        None => {
+                            problems += 1;
+                            error |= diagnostic.severity == DiagnosticSeverity::Error;
+                        }
+                    }
+                }
+                (problems, error, copies)
+            }
+        };
+        let mut units: Vec<Unit> = Vec::new();
+        let joint = |units: &Vec<Unit>| if units.is_empty() { "" } else { " · " };
+        if problems > 0 {
+            let style = role(if error { "error" } else { "warning" });
+            let text = format!("{} loading {many}", counted(problems, "problem"));
+            units.push((joint(&units), Span::styled(text, style)));
+        }
+        if !collisions.is_empty() {
+            let twice = collisions.iter().all(|(_, skipped)| *skipped == 1);
+            let text = format!(
+                "{} found {};",
+                counted(collisions.len(), &format!("{one} name")),
+                if twice { "twice" } else { "more than once" }
+            );
+            units.push((joint(&units), Span::styled(text, role("dim"))));
+            units.push((" ", Span::styled("the first copy is used", role("dim"))));
+        }
+        if units.is_empty() {
+            return None;
+        }
+        units.push((" · ", Span::styled("ctrl+o for details", role("dim"))));
+        Some(units)
+    }
+}
+
+/// `count` and `noun`, with an `s` unless `count` is one.
+fn counted(count: usize, noun: &str) -> String {
+    if count == 1 {
+        format!("1 {noun}")
+    } else {
+        format!("{count} {noun}s")
+    }
+}
+
 impl Sources<'_> {
     /// The reference agent's `formatPathWithSource`: the path, after the label
     /// of the loaded resource at it or at its nearest ancestor, such as `user`
@@ -726,24 +829,6 @@ fn dim(text: String) -> Spans {
     vec![styled(text, role("dim"))]
 }
 
-/// The reference agent's `formatCompactList`: trimmed, non-empty labels, sorted
-/// unless `sort` is false, joined with commas on one dim, indented line.
-fn compact(labels: impl Iterator<Item = String>, sort: bool) -> Spans {
-    let mut labels: Vec<String> = labels
-        .map(|label| label.trim().to_owned())
-        .filter(|label| !label.is_empty())
-        .collect();
-    if sort {
-        labels.sort_by(|left, right| locale_compare(left, right));
-    }
-    // Each label is made safe on its own, so a long list is never cut.
-    let labels: Vec<String> = labels.iter().map(|label| safe(label)).collect();
-    vec![Span::styled(
-        format!("  {}", labels.join(", ")),
-        role("dim"),
-    )]
-}
-
 /// The reference agent's `formatScopeGroups`: `project`, `user` and `path` in
 /// turn, each with its entries sorted by path, then its packages by name with
 /// their entries.
@@ -829,6 +914,54 @@ impl Rows {
             self.line(line);
         }
         self.blank();
+    }
+
+    /// A collapsed listing row, a column in from the edge as the header's
+    /// intro is. A unit that does not fit after the others starts a new row
+    /// without the text that would have joined it, and one wider than a row
+    /// wraps at its spaces, its last row taking what follows.
+    fn summary(&mut self, units: Vec<Unit>) {
+        let width = self.width.saturating_sub(1).max(1);
+        let mut row: Spans = Vec::new();
+        let mut used = 0;
+        for (joint, unit) in units {
+            let unit_width = unit.content.width();
+            if !row.is_empty() {
+                if used + joint.width() + unit_width <= width {
+                    // A space joins text of one style; a dot is dimmed.
+                    let style = if joint == " " {
+                        unit.style
+                    } else {
+                        role("dim")
+                    };
+                    row.push(Span::styled(joint, style));
+                    used += joint.width();
+                } else {
+                    self.indented(std::mem::take(&mut row));
+                    used = 0;
+                }
+            }
+            if used + unit_width <= width {
+                used += unit_width;
+                row.push(unit);
+                continue;
+            }
+            let mut pieces = wrap(&[unit], width, Style::default());
+            let last = pieces.pop().unwrap_or_default();
+            for piece in pieces {
+                self.indented(piece.spans);
+            }
+            used = last.width();
+            row = last.spans;
+        }
+        if !row.is_empty() {
+            self.indented(row);
+        }
+    }
+
+    fn indented(&mut self, mut spans: Spans) {
+        spans.insert(0, Span::raw(" "));
+        self.rows.push(Line::from(spans));
     }
 
     /// One line of spans, split at its newlines, each part wrapped.

@@ -260,6 +260,15 @@ journal format or the library APIs.
 
 ### Changed
 
+- The listing below the startup header is now a row that counts the loaded
+  skills, prompts, extensions and context files, such as `Loaded 31 skills,
+  4 prompts, 2 extensions, 3 context files · ctrl+o to list`, and one row of
+  counts for each diagnostic section, such as `2 skill names found twice; the
+  first copy is used · ctrl+o for details`, so a long listing no longer
+  pushes the header and logo off the screen. Ctrl+O lists every section in
+  full, as before. With `quiet_startup` the count of what loaded stays
+  hidden and the diagnostic rows still show. The status line's note of
+  further extension problems now points at Ctrl+O.
 - A skill or prompt template found again under a later root is no longer
   reported as a name collision when its bytes match the one that loaded,
   such as a skill kept in both `~/.codex/skills` and `~/.claude/skills`, nor
