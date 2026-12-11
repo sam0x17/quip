@@ -29,7 +29,8 @@
 //! Like 0.175.0 it refuses dynamic tools that break Codex's rules and
 //! overrides of a built-in provider. It applies CP §6.2's normalizations to
 //! injected items, echoes the scaffold and every injected item with turn id
-//! `auto-compact-0`, builds each model request as scaffold plus history,
+//! `auto-compact-<n>`, numbered per thread from 0 for each
+//! `thread/inject_items`, builds each model request as scaffold plus history,
 //! records it in place of sending it upstream, and plays the scenario's
 //! response. Tool calls become `item/tool/call` requests that it holds
 //! until answered or interrupted; it counts the answers, and counts as
@@ -67,7 +68,7 @@ use tokio_tungstenite::tungstenite::{
 
 const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 const MAX_FRAME_HEADER: &str = "x-codex-websocket-max-unfragmented-message-bytes";
-const ECHO_TURN: &str = "auto-compact-0";
+const ECHO_TURN_PREFIX: &str = "auto-compact-";
 const USER_AGENT: &str = "codex_vscode/0.175.0 (Mac OS 27.2.1; arm64) xterm (quip; 0.1.0)";
 
 /// The methods the pipe may send (CP §15.2).
@@ -280,6 +281,8 @@ struct Thread {
     tools: Vec<(String, String)>,
     scaffold: Vec<Value>,
     scaffold_echoed: bool,
+    /// `thread/inject_items` calls recorded so far: the next echo's number.
+    injects: u32,
     history: Vec<Value>,
     turn: Option<Turn>,
     /// Responses sampled on this thread so far.
@@ -670,6 +673,7 @@ fn thread_start(state: &mut State, client: usize, id: &Value, params: &Value) {
                 .collect(),
             scaffold,
             scaffold_echoed: false,
+            injects: 0,
             history: Vec::new(),
             turn: None,
             responses: 0,
@@ -912,6 +916,8 @@ fn inject(state: &mut State, client: usize, id: &Value, params: &Value, bytes: u
         .collect();
     state.reply(client, id, json!({}));
     let thread = state.threads.get_mut(&thread_id).expect("checked above");
+    let echo_turn = format!("{ECHO_TURN_PREFIX}{}", thread.injects);
+    thread.injects += 1;
     let mut echoes = Vec::new();
     if !thread.scaffold_echoed {
         thread.scaffold_echoed = true;
@@ -924,7 +930,7 @@ fn inject(state: &mut State, client: usize, id: &Value, params: &Value, bytes: u
         .map(|item| {
             (
                 "rawResponseItem/completed",
-                json!({"turnId": ECHO_TURN, "item": item}),
+                json!({"turnId": echo_turn, "item": item}),
             )
         })
         .collect();

@@ -4,7 +4,7 @@
 use super::{
     catalog::{CatalogFile, create_private_dir},
     project::{self, MAX_ITEM_BYTES, Projected},
-    stream::{self, CodexPipeStream, ECHO_TURN, PURITY},
+    stream::{self, CodexPipeStream, PURITY, is_echo_turn},
 };
 use crate::{
     CompletionRequest, ErrorKind, ModelError, Result, StreamLimits, TransientCause,
@@ -425,8 +425,8 @@ fn echo_key(item: &Value) -> EchoKey {
 
 /// What the thread reports between the last inject answer and
 /// `turn/start` (CP §4.5 step 3, §12.1). Codex echoes the thread's scaffold
-/// and then each injected item, in order, with the turn id
-/// [`ECHO_TURN`]; the scaffold's size depends on the model, so the step
+/// and then each injected item, in order, with turn ids starting
+/// [`super::ECHO_TURN_PREFIX`]; the scaffold's size depends on the model, so the step
 /// waits, at most [`ECHO_WAIT`], for an echo of the last injected item
 /// (`last`, by [`echo_key`]) once at least `injected` echoes have arrived.
 /// An MCP server that reports starting for the thread meanwhile would put
@@ -467,7 +467,7 @@ async fn preflight(
                 return Err(stream::purity("an MCP server starting for the thread"));
             }
             ThreadEvent::Notification(ThreadNotification::RawItemCompleted { turn_id, item })
-                if turn_id.as_str() == ECHO_TURN =>
+                if is_echo_turn(turn_id) =>
             {
                 echoes += 1;
                 if waiting && echoes >= injected && last.as_ref() == Some(&echo_key(item)) {

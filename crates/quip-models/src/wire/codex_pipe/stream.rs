@@ -18,8 +18,8 @@
 //! | `rawResponse/completed` | `response.completed` with the usage |
 //!
 //! Items Codex records itself, such as a cancelled call's output or the
-//! `<turn_aborted>` marker, are not model output and are skipped. Items with
-//! the turn id `auto-compact-0` are the pre-flight echoes of what Quip
+//! `<turn_aborted>` marker, are not model output and are skipped. Items whose
+//! turn id starts with `auto-compact-` are the pre-flight echoes of what Quip
 //! injected (CP §12.1, milestone C2's audit); they are counted and skipped.
 //!
 //! **Tool calls.** The calls come from the raw `function_call` items. Each
@@ -72,9 +72,16 @@ use tokio::time::Instant;
 /// `turn/completed` when it has none, before the step ends anyway.
 pub const SETTLE: Duration = Duration::from_secs(2);
 
-/// The turn id Codex gives the pre-flight echoes of the thread's initial
-/// context and the injected items.
-pub const ECHO_TURN: &str = "auto-compact-0";
+/// How the turn ids Codex gives the pre-flight echoes of the thread's
+/// initial context and of injected items start: Codex numbers them per
+/// thread, `auto-compact-0` for the first `thread/inject_items` and one more
+/// for each later one (`core/src/session/mod.rs`, `next_internal_sub_id`).
+pub const ECHO_TURN_PREFIX: &str = "auto-compact-";
+
+/// Whether `turn_id` is a pre-flight echo's rather than a model turn's.
+pub fn is_echo_turn(turn_id: &TurnId) -> bool {
+    turn_id.as_str().starts_with(ECHO_TURN_PREFIX)
+}
 
 /// EP's reason code for a thread that isn't what Quip asked for.
 pub const PURITY: &str = "codex.pipe_purity";
@@ -577,7 +584,7 @@ impl CodexPipeStream {
     /// Whether a notification for `turn_id` is the step's; an echo is
     /// counted instead.
     fn ours(&mut self, turn_id: &TurnId) -> bool {
-        if turn_id.as_str() == ECHO_TURN {
+        if is_echo_turn(turn_id) {
             self.echoes += 1;
             return false;
         }
@@ -1044,6 +1051,21 @@ mod tests {
             .map(|call| call.name.as_str())
             .collect();
         assert_eq!(names, ["read", "nope", "mcp__x__y"]);
+    }
+
+    /// Codex numbers the echo turns per `thread/inject_items`; every one is
+    /// an echo, and no model turn is.
+    #[test]
+    fn echo_turns_are_known_by_their_prefix() {
+        for (turn, echo) in [
+            ("auto-compact-0", true),
+            ("auto-compact-1", true),
+            ("auto-compact-12", true),
+            ("turn-fake-0001", false),
+            ("019a-turn", false),
+        ] {
+            assert_eq!(is_echo_turn(&TurnId::new(turn)), echo, "{turn}");
+        }
     }
 
     #[test]

@@ -39,4 +39,6 @@ pub use provider::{
     GLOBAL_INSTRUCTIONS, check_started,
 };
 pub use quip_codex_pipe::ServiceTier;
-pub use stream::{CodexPipeStream, ECHO_TURN, HeldCall, PURITY, SETTLE, foreign_name};
+pub use stream::{
+    CodexPipeStream, ECHO_TURN_PREFIX, HeldCall, PURITY, SETTLE, foreign_name, is_echo_turn,
+};
