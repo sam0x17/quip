@@ -39,9 +39,11 @@ const MAX_SETTINGS_FILE: usize = 8 * 1024 * 1024;
 const RUNTIME_DIR: &str = ".local/share/qwen-pi";
 /// The earlier install's configuration directory, under the home directory.
 const CONFIG_DIR: &str = ".qwen-pi";
+/// The variable the earlier launcher read first for its runtime directory.
+const RUNTIME_VAR: &str = "QWEN_PI_HOME";
 /// The variables the earlier launcher read for its runtime directory, in order.
 pub(crate) const RUNTIME_VARS: [&str; 3] =
-    ["QWEN_PI_HOME", "QWEN4_HARNESS_HOME", "HARNESS_RUNTIME_DIR"];
+    [RUNTIME_VAR, "QWEN4_HARNESS_HOME", "HARNESS_RUNTIME_DIR"];
 /// The variable the earlier launcher read for its configuration directory.
 const CONFIG_VAR: &str = "QWEN_PI_CONFIG_HOME";
 /// The runtime directory's agent folder, which holds `sessions` and

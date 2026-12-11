@@ -5,13 +5,17 @@ Every file `git ls-files` lists is read, except binary ones. Each run of letters
 digits is split at camelCase boundaries, keeping a plural such as `IDs` or `APIs` whole,
 and a word that equals the reference agent's two-letter name, or that name with an `s`
 for its plural or possessive, ignoring case, is reported as `path:line` unless it lies
-inside a literal that the allowlist names for that exact file. An allowlisted literal that no
-longer covers any occurrence is reported too, so the allowlist cannot outlive its need.
+inside a literal that the allowlist names for that exact file. Each allowlisted literal
+must cover exactly the number of occurrences the allowlist gives, so a new use of it, even
+in the same file, fails, and so does a literal that no longer occurs, so the allowlist
+cannot outlive its need. In Rust code an allowlisted literal may stand only in a constant
+defined on one line or in a serde rename.
 """
 
 import re
 import subprocess
 import sys
+from collections import Counter
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -29,58 +33,65 @@ def _(*parts):
     return "".join(parts)
 
 
-# Literals that code reads or writes as they are, by exact file. Each allows every
-# occurrence of that literal in that file and nothing else.
+# Rust lines that may hold an allowlisted literal: a constant defined on one line, or a
+# serde rename.
+RUST_SITE = re.compile(
+    r'\s*(pub(\([a-z]+\))?\s+)?const\s+[A-Z][A-Z0-9_]*\s*:[^=]*=[^;]*;'
+    r'|\s*#\[serde\(rename = "[^"]*"\)\]'
+)
+
+# Literals that code reads or writes as they are, by exact file, each with the number of
+# occurrences of the name it covers in that file and the reason it stays.
 ALLOWED = {
     "crates/quip-types/src/compat.rs": {
-        _(NAME.upper(), "_CODING_AGENT_DIR"): "Variable another coding agent reads for its configuration directory; Quip reads it to find that directory.",
-        _(".", NAME, "/agent"): "That agent's default configuration directory under the home directory.",
-        _('"', ".", NAME, '"'): "That agent's project configuration directory, read for prompts and system files.",
+        _(NAME.upper(), "_CODING_AGENT_DIR"): (1, "Variable another coding agent reads for its configuration directory; Quip reads it to find that directory."),
+        _(".", NAME, "/agent"): (1, "That agent's default configuration directory under the home directory."),
+        _('"', ".", NAME, '"'): (1, "That agent's project configuration directory, read for prompts and system files."),
     },
     "crates/quip-types/src/message.rs": {
-        _(NAME, "-v3"): "The source_format journals keep for entries imported from version 3 session files.",
+        _(NAME, "-v3"): (1, "The source_format journals keep for entries imported from version 3 session files."),
     },
     "crates/quip-types/src/journal.rs": {
-        _(NAME, "_import_published"): "The journal event's serialized name; existing journals hold it.",
+        _(NAME, "_import_published"): (1, "The journal event's serialized name; existing journals hold it."),
     },
     "crates/quip-types/src/transfer.rs": {
-        _(NAME, "_v3"): "The SessionImportFormat value on the daemon wire.",
+        _(NAME, "_v3"): (1, "The SessionImportFormat value on the daemon wire."),
     },
     "crates/quip-store/src/transfer.rs": {
-        _(NAME, "_revisions"): "Count field name in written export files.",
-        _(NAME, "_entries"): "Count field name in written export files.",
-        _(NAME, "_branches"): "Count field name in written export files.",
-        _(NAME, "_revision"): "Record type name in written export files.",
-        _(NAME, "_entry"): "Record type name in written export files.",
-        _(NAME, "_branch"): "Record type name in written export files.",
+        _(NAME, "_revisions"): (1, "Count field name in written export files."),
+        _(NAME, "_entries"): (1, "Count field name in written export files."),
+        _(NAME, "_branches"): (1, "Count field name in written export files."),
+        _(NAME, "_revision"): (1, "Record type name in written export files."),
+        _(NAME, "_entry"): (1, "Record type name in written export files."),
+        _(NAME, "_branch"): (1, "Record type name in written export files."),
     },
     "crates/quip-store/src/legacy_import.rs": {
-        _(NAME, "_import_"): "Table names of the shipped import schema, which existing journals hold.",
-        _("reconvert-", NAME, ":"): "Hash domain of reconversion requests; stored receipts hold its hashes.",
+        _(NAME, "_import_"): (5, "Table names of the shipped import schema, which existing journals hold."),
+        _("reconvert-", NAME, ":"): (1, "Hash domain of reconversion requests; stored receipts hold its hashes."),
     },
     "crates/quip-store/src/legacy_import/schema.sql": {
-        _(NAME, "_import_"): "Shipped migration: table, index and trigger names that existing journals hold.",
-        _("'", NAME.capitalize(), " import "): "Shipped migration: trigger messages stored in existing journals' schema.",
+        _(NAME, "_import_"): (26, "Shipped migration: table, index and trigger names that existing journals hold."),
+        _("'", NAME.capitalize(), " import "): (6, "Shipped migration: trigger messages stored in existing journals' schema."),
     },
     "crates/quip-store/src/legacy_import/reconversion.sql": {
-        _(NAME, "_import_"): "Shipped migration: table, index and trigger names that existing journals hold.",
-        _("'", NAME.capitalize(), " import "): "Shipped migration: trigger messages stored in existing journals' schema.",
+        _(NAME, "_import_"): (13, "Shipped migration: table, index and trigger names that existing journals hold."),
+        _("'", NAME.capitalize(), " import "): (2, "Shipped migration: trigger messages stored in existing journals' schema."),
     },
     "crates/quip-runtime/src/migration.rs": {
-        _(".local/share/qwen-", NAME): "Runtime directory the earlier install wrote.",
-        _('".qwen-', NAME, '"'): "Configuration directory the earlier install wrote.",
-        _("QWEN_", NAME.upper(), "_HOME"): "Variable the earlier launcher read for its runtime directory.",
-        _("QWEN_", NAME.upper(), "_CONFIG_HOME"): "Variable the earlier launcher read for its configuration directory.",
-        _('"', NAME, '"'): "Agent folder inside the earlier install's runtime directory.",
-        _("qwen-", NAME, ":"): "Source identity prefix that import journals hold.",
-        _("strapon:qwen-", NAME, "-source:v1"): "Hash domain of stored source identities.",
-        _(NAME, "-file:"): "Source identity prefix of client-sent session files that journals hold.",
+        _(".local/share/qwen-", NAME): (1, "Runtime directory the earlier install wrote."),
+        _('".qwen-', NAME, '"'): (1, "Configuration directory the earlier install wrote."),
+        _("QWEN_", NAME.upper(), "_HOME"): (1, "Variable the earlier launcher read for its runtime directory."),
+        _("QWEN_", NAME.upper(), "_CONFIG_HOME"): (1, "Variable the earlier launcher read for its configuration directory."),
+        _('"', NAME, '"'): (1, "Agent folder inside the earlier install's runtime directory."),
+        _("qwen-", NAME, ":"): (1, "Source identity prefix that import journals hold."),
+        _("strapon:qwen-", NAME, "-source:v1"): (1, "Hash domain of stored source identities."),
+        _(NAME, "-file:"): (1, "Source identity prefix of client-sent session files that journals hold."),
     },
     "crates/quip-runtime/src/service/legacy/mod.rs": {
-        _("dev.qwen-", NAME, ".omlx"): "Launch agent label the earlier install registered with launchd.",
+        _("dev.qwen-", NAME, ".omlx"): (1, "Launch agent label the earlier install registered with launchd."),
     },
     "crates/quip-runtime/src/service/legacy/registration.rs": {
-        _("QWEN_", NAME.upper(), "_HOME"): "Variable name in the earlier install's launch agent plist.",
+        _("QWEN_", NAME.upper(), "_HOME"): (1, "Variable name in the earlier install's launch agent plist."),
     },
 }
 
@@ -106,7 +117,7 @@ def allowed(path, line, column):
 def main():
     listed = subprocess.check_output(["git", "ls-files", "-z"], cwd=ROOT, text=True)
     failures = []
-    used = set()
+    used = Counter()
     for path in sorted(filter(None, listed.split("\0"))):
         if any(True for _ in hits(path)):
             failures.append(f"{path}: the file name has the reference name")
@@ -125,12 +136,23 @@ def main():
                 literal = allowed(path, line, column)
                 if literal is None:
                     failures.append(f"{path}:{number}: {line.strip()[:160]}")
-                else:
-                    used.add((path, literal))
+                    continue
+                used[(path, literal)] += 1
+                if path.endswith(".rs") and not RUST_SITE.fullmatch(line):
+                    failures.append(
+                        f"{path}:{number}: allowlisted {literal!r} outside a one-line "
+                        f"constant or a serde rename: {line.strip()[:120]}"
+                    )
     for path, literals in sorted(ALLOWED.items()):
-        for literal in literals:
-            if (path, literal) not in used:
+        for literal, (expected, _reason) in literals.items():
+            found = used[(path, literal)]
+            if found == 0:
                 failures.append(f"{path}: allowlisted {literal!r}, but nothing in it needs it")
+            elif found != expected:
+                failures.append(
+                    f"{path}: allowlisted {literal!r} occurs {found} time(s), "
+                    f"but the allowlist expects {expected}"
+                )
     if failures:
         print("\n".join(failures), file=sys.stderr)
         print(f"{len(failures)} problem(s); see scripts/check-reference-name.py", file=sys.stderr)

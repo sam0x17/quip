@@ -33,11 +33,14 @@ The last command keeps the reference agent's name out of the tree. It splits
 every tracked text file, and every tracked path, into words, camelCase parts
 included, and fails on the name in any case, alone or with an `s` for its
 plural or possessive. The only exceptions are exact
-literals, listed per file with their reasons in the script, that Quip must
-read or write unchanged: the directories, variables and launch agent label of
-older installations, and the persisted or wire names that existing journals,
-export files and daemon clients still use. It also fails when one of those
-literals no longer occurs, so an exception goes when its need does.
+literals, listed per file in the script with their reasons and the number of
+times each occurs, that Quip must read or write unchanged: the directories,
+variables and launch agent label of older installations, and the persisted or
+wire names that existing journals, export files and daemon clients still use.
+In Rust code such a literal may stand only in a constant defined on one line
+or in a serde rename. A literal that occurs more or fewer times than listed
+fails too, so a new use needs the allowlist changed and an exception goes when its
+need does.
 
 Keep `Cargo.lock` checked in. Dependency updates must pass on both compilers;
 raising the MSRV requires an explicit change to the workspace metadata, CI,
