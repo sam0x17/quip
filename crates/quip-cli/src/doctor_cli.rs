@@ -696,6 +696,23 @@ fn check_applied(
 /// Goals the running daemon paused when it started, because the settings it
 /// started from do not resume goals after a restart. The count stays for the
 /// daemon's life, so the hint covers only goals that are still paused.
+fn check_goals(report: &mut Report, daemon: Option<&LifecycleStatus>) {
+    let Some(paused) = daemon
+        .map(|daemon| daemon.goals_paused_at_startup)
+        .filter(|paused| *paused > 0)
+    else {
+        return;
+    };
+    report.record(
+        "goals",
+        Status::Notice,
+        format!(
+            "{}. Resume any goal still paused with /goal resume in its chat or quip goal SESSION_ID resume.",
+            goals_paused_notice(paused)
+        ),
+    );
+}
+
 /// The saved project trust decisions: none, how many of each kind, or why
 /// the store cannot be used.
 fn check_trust(report: &mut Report, paths: &RuntimePaths) {
@@ -725,23 +742,6 @@ fn check_trust(report: &mut Report, paths: &RuntimePaths) {
         }
     };
     report.record("project_trust", status, detail);
-}
-
-fn check_goals(report: &mut Report, daemon: Option<&LifecycleStatus>) {
-    let Some(paused) = daemon
-        .map(|daemon| daemon.goals_paused_at_startup)
-        .filter(|paused| *paused > 0)
-    else {
-        return;
-    };
-    report.record(
-        "goals",
-        Status::Notice,
-        format!(
-            "{}. Resume any goal still paused with /goal resume in its chat or quip goal SESSION_ID resume.",
-            goals_paused_notice(paused)
-        ),
-    );
 }
 
 /// Up to four paths, then a count of the rest.
