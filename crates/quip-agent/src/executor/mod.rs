@@ -79,7 +79,7 @@ use tokio::sync::Semaphore;
 
 /// The reason a run blocks when its context needs compaction and automatic
 /// compaction is off, as Pi stops with `compaction.enabled = false`.
-pub const AUTO_COMPACTION_OFF_REASON: &str = "Context exceeds the model's capacity and auto-compaction is off. Run /compact, or turn on Auto-compact in /pi-settings.";
+pub const AUTO_COMPACTION_OFF_REASON: &str = "Context exceeds the model's capacity and auto-compaction is off. Run /compact, or turn on Automatic compaction under Context policy in /settings.";
 
 /// Why a run stopped at its boundary: its generation ended or never began,
 /// and the tools it started finished.

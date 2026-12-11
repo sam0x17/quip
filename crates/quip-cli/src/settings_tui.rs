@@ -36,9 +36,8 @@ const PREFERENCE_RETRIES: usize = 3;
 
 /// The end of the queue of preference writes: it closes when the newest
 /// write so far has finished or was dropped. Each write waits for the one
-/// made before it, as Pi's `enqueueWrite` chains its settings writes, so
-/// two Ctrl+S presses save the second level even when the first write
-/// waits for the settings lock.
+/// made before it, so two Ctrl+T presses save the second choice even when
+/// the first write waits for the settings lock.
 static PREFERENCE_QUEUE: std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>> =
     std::sync::Mutex::new(None);
 
@@ -230,16 +229,16 @@ fn overview(settings: &Settings) -> Overview {
 
 /// What a preference write requires of the saved setting before it writes.
 enum Expect {
-    /// Writes over whatever is saved, as Ctrl+S in `/thinking` does.
+    /// Writes over whatever is saved, as Ctrl+T's choice does.
     Any,
     /// Writes only while the setting holds this value (`None`: absent or
-    /// at its default), as `/pi-settings` saves over the value it showed.
+    /// at its default), as `/settings` saves over the value it showed.
     Holds(Option<String>),
 }
 
-/// Queues one preference write behind the writes made before it, as Pi's
-/// `enqueueWrite` chains its settings writes. `Ok(None)` means the setting
-/// no longer held the expected value, and nothing was written.
+/// Queues one preference write behind the writes made before it.
+/// `Ok(None)` means the setting no longer held the expected value, and
+/// nothing was written.
 fn queue_preference(
     paths: &RuntimePaths,
     path: &str,
@@ -413,6 +412,10 @@ impl Session for EditSession {
         self.save_with_progress(draft, SaveControl::new().0)
     }
 
+    fn note_preference(&self, path: &str) {
+        self.follow_preference(path);
+    }
+
     fn save_with_progress(
         self: Arc<Self>,
         draft: Option<Draft>,
@@ -458,6 +461,32 @@ impl EditSession {
     fn move_baseline(&self, saved: &SettingsSnapshot) {
         *self.baseline.lock().unwrap_or_else(PoisonError::into_inner) =
             (Some(saved.stamp.clone()), saved.settings.clone());
+    }
+
+    /// Moves the baseline past the terminal's own write of `path`, which it
+    /// saved at once, outside the draft, when the file differs from the
+    /// baseline in that setting alone. A change saved elsewhere since keeps
+    /// the baseline, so the next save still finds it.
+    fn follow_preference(&self, path: &str) {
+        let (Some(stamp), baseline) = self.baseline() else {
+            return;
+        };
+        let Ok(current) = self.store.load() else {
+            return;
+        };
+        if current.stamp == stamp {
+            return;
+        }
+        let ours = quip_runtime::settings::apply::changes(&baseline, &current.settings).is_ok_and(
+            |changed| {
+                changed
+                    .iter()
+                    .all(|change| quip_runtime::settings::apply::same_path(&change.path, path))
+            },
+        );
+        if ours {
+            self.move_baseline(&current);
+        }
     }
 
     /// Saves and applies the changes a live write does not cover, or with
@@ -598,7 +627,13 @@ impl EditSession {
         settings.system_prompt.clone_from(&draft.system_prompt);
         settings.auto_update = draft.auto_update;
         settings.agents = draft.agents;
-        settings.appearance = draft.appearance;
+        // The terminal saves whether thinking shows and automatic
+        // compaction at once, on its preference queue, which is their only
+        // writer: the draft keeps the saved values.
+        settings.appearance = quip_types::Appearance {
+            hide_thinking: settings.appearance.hide_thinking,
+            ..draft.appearance
+        };
         settings.skills.enabled = draft.skills_enabled;
         settings.skills.codex = draft.codex_skills;
         settings.skills.claude = draft.claude_skills;
@@ -606,7 +641,10 @@ impl EditSession {
             .skills
             .additional_dirs
             .clone_from(&draft.additional_skill_dirs);
-        settings.context = draft.context;
+        settings.context = quip_types::ContextPreferences {
+            auto_compaction: settings.context.auto_compaction,
+            ..draft.context
+        };
         settings.thinking.default = draft.thinking_default;
         settings.goals = draft.goals;
         settings.validate().map_err(|error| error.to_string())?;
@@ -852,9 +890,9 @@ mod tests {
         assert!(!root.path().join("state").exists());
     }
 
-    /// Preference writes land in the order they were made, as Pi queues
-    /// its settings writes: a later write that runs first waits for the
-    /// earlier one, so the later value is the one kept.
+    /// Preference writes land in the order they were made: a later write
+    /// that runs first waits for the earlier one, so the later value is the
+    /// one kept.
     #[tokio::test]
     async fn preference_writes_land_in_the_order_they_were_made() {
         use quip_types::PiThinkingLevel;
@@ -888,6 +926,62 @@ mod tests {
             store.load().unwrap().settings.thinking.default,
             Some(PiThinkingLevel::Xhigh)
         );
+    }
+
+    /// The terminal saves Show thinking and automatic compaction at once,
+    /// outside the draft, and the panel's session moves past those writes:
+    /// a draft saved after them neither conflicts with them nor writes the
+    /// draft's stale copies over them. A change saved elsewhere since keeps
+    /// the baseline, so the save still finds it.
+    #[tokio::test]
+    async fn a_draft_saved_after_a_preference_write_keeps_that_write() {
+        let root = tempfile::tempdir().unwrap();
+        let paths =
+            RuntimePaths::new(root.path().join("state"), root.path().join("config")).unwrap();
+        let store = SettingsStore::open(&paths.config).unwrap();
+        store.initialize(Settings::default()).unwrap();
+        let panel = SettingsSource.open(&paths).unwrap();
+        assert!(panel.draft.appearance.hide_thinking);
+        assert!(panel.draft.context.auto_compaction);
+        for (path, value) in [
+            ("appearance.hide_thinking", "false"),
+            ("context.auto_compaction", "false"),
+        ] {
+            SettingsSource
+                .set_preference(&paths, path, Some(value))
+                .await
+                .unwrap();
+            panel.session.note_preference(path);
+        }
+        let mut draft = panel.draft.clone();
+        draft.appearance.expand_tool_output = true;
+        draft.context.reserve_tokens = Some(32_768);
+        panel.session.clone().save(Some(draft)).await.unwrap();
+        let saved = store.load().unwrap().settings;
+        assert!(!saved.appearance.hide_thinking);
+        assert!(saved.appearance.expand_tool_output);
+        assert!(!saved.context.auto_compaction);
+        assert_eq!(saved.context.reserve_tokens, Some(32_768));
+
+        // Another writer's change of the same table, saved between the
+        // write and its note, is not the terminal's own.
+        let panel = SettingsSource.open(&paths).unwrap();
+        let current = store.load().unwrap();
+        store
+            .set(&current.stamp, "appearance.collapse.reads", Some("false"))
+            .unwrap();
+        SettingsSource
+            .set_preference(&paths, "appearance.hide_thinking", Some("true"))
+            .await
+            .unwrap();
+        panel.session.note_preference("appearance.hide_thinking");
+        let mut draft = panel.draft.clone();
+        draft.appearance.expand_tool_output = false;
+        assert!(panel.session.clone().save(Some(draft)).await.is_err());
+        let saved = store.load().unwrap().settings;
+        assert!(saved.appearance.hide_thinking);
+        assert!(!saved.appearance.collapse.reads);
+        assert!(saved.appearance.expand_tool_output);
     }
 
     /// A save from another writer between the read and the write makes the
@@ -943,7 +1037,7 @@ mod tests {
         assert_eq!(current.system_prompt, "other writer 4");
     }
 
-    /// `/pi-settings` saves over the value it showed: a change made
+    /// `/settings` saves over the value it showed: a change made
     /// elsewhere to the same key is kept and refused, while a change to
     /// another key is kept beside the write.
     #[tokio::test]
@@ -1600,6 +1694,8 @@ mod tests {
         let mut draft = panel.draft;
         assert!(draft.context.auto_compaction && draft.goals.resume_after_restart);
         assert_eq!(draft.thinking_default, None);
+        // The panel saves automatic compaction at once, never with the
+        // draft, so the draft's copy is not written.
         draft.context.auto_compaction = false;
         draft.context.reserve_tokens = Some(32_768);
         draft.thinking_default = Some(PiThinkingLevel::Xhigh);
@@ -1613,7 +1709,7 @@ mod tests {
             "{}",
             saved.toml
         );
-        assert!(!saved.settings.context.auto_compaction);
+        assert!(saved.settings.context.auto_compaction);
         assert_eq!(saved.settings.context.reserve_tokens, Some(32_768));
         assert_eq!(saved.settings.context.keep_recent_tokens, None);
         assert_eq!(
@@ -1641,7 +1737,7 @@ mod tests {
         let panel = SettingsSource.open(&paths).unwrap();
         let mut draft = panel.draft;
         draft.goals.resume_after_restart = true;
-        draft.appearance.hide_thinking = !draft.appearance.hide_thinking;
+        draft.appearance.expand_tool_output = true;
         assert_eq!(
             panel.session.save(Some(draft)).await.unwrap().message,
             "Settings saved."
@@ -1746,12 +1842,11 @@ mod tests {
 
         let mut panel = SettingsSource.open(&paths).unwrap();
         assert_eq!(panel.overview.backend.mode, BackendMode::ExternalQwen);
-        panel.draft.context.auto_compaction = false;
         panel.draft.context.reserve_tokens = Some(65_536);
         let applied = panel.session.save(Some(panel.draft)).await.unwrap();
         assert_eq!(applied.message, "Settings saved. New turns use them.");
         let profile = applied.profile.expect("the daemon answered");
-        assert!(!profile.automatic_compaction);
+        assert!(profile.automatic_compaction);
         let reserve = profile.context_policy.unwrap().reserve;
         assert_eq!(reserve.configured, Some(65_536));
         assert_eq!(reserve.tokens, 8_192);

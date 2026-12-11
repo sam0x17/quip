@@ -1,14 +1,17 @@
 //! The context policy page: `[context]`'s automatic compaction and the
-//! budgets it keeps, beside the values the daemon uses with the saved ones.
+//! budgets it keeps, beside the values the daemon uses with the saved ones,
+//! and `[images] block_images`, which keeps images out of the context.
+//! Automatic compaction and Block images save at once; the budgets save
+//! with the draft.
 
-use super::{Field, ListPage, Modal, Mode, checkbox};
+use super::{Field, ListPage, Modal, Mode, Setting, checkbox};
 use crate::app::models::grouped;
 use quip_types::{
     ContextBudget, ContextClamp, ContextPolicyView, ContextPreferences, MAX_CONTEXT_OVERRIDE_TOKENS,
 };
 
-/// Automatic compaction, the two budgets and the way back.
-pub(super) const ROWS: usize = 4;
+/// Automatic compaction, Block images, the two budgets and the way back.
+pub(super) const ROWS: usize = 5;
 
 const BUDGET_ERROR: &str = "Enter a whole number from 1 to 16,777,216, or leave empty for auto.";
 
@@ -149,24 +152,26 @@ impl Modal {
         }
         context.extend(policy.and_then(fixed_line));
         let draft = &self.draft.context;
+        let flag = |setting: Setting| checkbox(setting.label(), self.shown.flag(setting));
         ListPage {
             title: "Context policy".into(),
             context,
             options: vec![
-                checkbox("Automatic compaction", draft.auto_compaction),
+                flag(Setting::AutoCompact),
+                flag(Setting::BlockImages),
                 Budget::Reserve.row(draft, policy),
                 Budget::KeepRecent.row(draft, policy),
                 "Back to settings".into(),
             ],
-            note: None,
+            note: self.preference_note(),
         }
     }
 
-    /// Enter on a row other than the checkbox, which toggles.
+    /// Enter on a row other than the checkboxes, which toggle.
     pub(super) fn select_context_option(&mut self) {
         match self.selected {
-            1 => self.edit(Field::Budget(Budget::Reserve)),
-            2 => self.edit(Field::Budget(Budget::KeepRecent)),
+            2 => self.edit(Field::Budget(Budget::Reserve)),
+            3 => self.edit(Field::Budget(Budget::KeepRecent)),
             _ => self.show(Mode::Main),
         }
     }

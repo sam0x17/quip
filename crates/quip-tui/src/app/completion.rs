@@ -59,11 +59,6 @@ pub(super) const COMMANDS: &[(&str, &str)] = &[
         "delete",
         "Delete (archive) the current chat after a y/N confirmation",
     ),
-    (
-        "qwen-settings",
-        "Shared Qwen model, memory, browser, prompt, and skill settings",
-    ),
-    ("pi-settings", "Pi appearance and session preferences"),
     ("appearance", "Change transcript display preferences"),
     ("goal", "Start, inspect, or control a persistent goal"),
     ("agents", "List, message and control coordinated agents"),
@@ -624,7 +619,7 @@ mod tests {
                 "  tree           Navigate session tree (switch branches)",
                 "  thinking       <level> — Set thinking level",
                 "  scoped-models  Enable/disable models for Ctrl+P cycling",
-                "  (1/35)",
+                "  (1/33)",
             ]
         );
         menu.move_selection(false, false);

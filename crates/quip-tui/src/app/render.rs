@@ -339,16 +339,6 @@ impl App {
                 cursor: cursor.map(|(column, row)| (column, row.saturating_add(2))),
             };
         }
-        if let Some((mut dock, cursor)) = self.pi_settings_dock(width, height) {
-            dock.extend(self.footer(width));
-            return Surface {
-                document,
-                prompts,
-                dock,
-                cursor,
-            };
-        }
-
         if let Some(tree) = &mut self.tree
             && tree.summary_progress().is_none()
         {
@@ -597,7 +587,6 @@ impl App {
         self.screen == Screen::Chat
             && self.preferences.quiet_startup != quip_types::QuietStartup::On
             && self.settings.is_none()
-            && self.pi_settings.panel.is_none()
             && self.models.modal.is_none()
             && self.permissions.selector.is_none()
             && self.tree.is_none()

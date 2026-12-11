@@ -1,6 +1,8 @@
 mod agents;
 mod context;
+pub(super) mod immediate;
 mod info;
+mod levels;
 mod thinking;
 
 use crate::{
@@ -12,6 +14,7 @@ use crate::{
     transcript::safe_text,
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use immediate::{Setting, Shown};
 use quip_runtime::RuntimePaths;
 use quip_types::{ChatModelState, DisplayProfile, PiThinkingLevel, TranscriptPreset};
 use ratatui::{
@@ -38,14 +41,24 @@ const MODEL_TITLE: &str = "Model for all Quip agents";
 const INSTANCE_TITLE: &str = "Separate model copies in RAM";
 const IDLE_TITLE: &str = "Idle seconds before unloading (0 keeps models loaded)";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Effect {
     Stay,
     Close,
-    /// Close the panel and open `/pi-settings`. `discarded` is set when the
-    /// panel had unsaved changes.
-    PiSettings {
-        discarded: bool,
+    /// A setting that saves at once took its next value, which the panel
+    /// shows; `previous` is the value it showed before.
+    Change {
+        setting: Setting,
+        previous: String,
+    },
+    /// The thinking level per model pages open, over the chat's models.
+    OpenLevels,
+    /// A level was chosen for `model`, or `None` to clear its level;
+    /// `previous` is the level it replaced.
+    Level {
+        model: String,
+        level: Option<String>,
+        previous: Option<String>,
     },
 }
 
@@ -65,18 +78,19 @@ enum MainRow {
     SkillDirectories,
     Context,
     Thinking,
+    ModelThinking,
     ResumeGoals,
     Appearance,
+    Interface,
     Agents,
     McpServers,
     Extensions,
     AutoUpdate,
     Save,
-    PiSettings,
     Close,
 }
 
-const MAIN_ROWS: [MainRow; 21] = [
+const MAIN_ROWS: [MainRow; 22] = [
     MainRow::Model,
     MainRow::Instances,
     MainRow::IdleUnload,
@@ -89,14 +103,15 @@ const MAIN_ROWS: [MainRow; 21] = [
     MainRow::SkillDirectories,
     MainRow::Context,
     MainRow::Thinking,
+    MainRow::ModelThinking,
     MainRow::ResumeGoals,
     MainRow::Appearance,
+    MainRow::Interface,
     MainRow::Agents,
     MainRow::McpServers,
     MainRow::Extensions,
     MainRow::AutoUpdate,
     MainRow::Save,
-    MainRow::PiSettings,
     MainRow::Close,
 ];
 
@@ -127,7 +142,7 @@ struct ListPage {
     title: String,
     context: Vec<String>,
     options: Vec<String>,
-    note: Option<&'static str>,
+    note: Option<String>,
 }
 
 pub(super) struct Outcome {
@@ -150,10 +165,15 @@ pub(super) struct Modal {
     live: Live,
     original: Draft,
     draft: Draft,
+    /// The settings that save at once, outside the draft.
+    shown: Shown,
+    /// The chat's models, while the thinking level per model pages are open.
+    levels: Option<levels::Models>,
     selected: usize,
     main_selection: usize,
     agents_selection: usize,
     context_selection: usize,
+    models_selection: usize,
     hit_rows: Vec<(usize, usize)>,
     pub(super) body_origin: i64,
     mode: Mode,
@@ -180,9 +200,14 @@ enum Mode {
     Instances,
     Unavailable(&'static str, &'static str),
     Appearance,
+    Interface,
     Agents(agents::Page),
     Context,
     Thinking,
+    /// The thinking level per model pages: the chat's models, then the
+    /// levels of the model at this position.
+    Models,
+    ModelLevel(usize),
     Info(info::Page),
     Edit(Box<Edit>),
 }
@@ -237,11 +262,13 @@ impl Modal {
             models,
             max_instances,
             session,
-            preferences: _,
+            preferences,
             overview,
         } = source.open(paths)?;
         Ok(Self {
             path: paths.config.join("settings.toml"),
+            shown: Shown::new(&preferences, draft.appearance.hide_thinking),
+            levels: None,
             original: draft.clone(),
             draft,
             models,
@@ -256,6 +283,7 @@ impl Modal {
             main_selection: 0,
             agents_selection: 0,
             context_selection: 0,
+            models_selection: 0,
             hit_rows: Vec::new(),
             body_origin: 0,
             mode: Mode::Main,
@@ -301,6 +329,62 @@ impl Modal {
     pub(super) fn open_appearance(&mut self) {
         self.selected = MainRow::Appearance.index();
         self.show(Mode::Appearance);
+    }
+
+    /// Opens the default thinking level list on `level`, for Ctrl+S in
+    /// `/thinking`. Enter there chooses it for the draft.
+    pub(super) fn open_thinking(&mut self, level: PiThinkingLevel) {
+        self.selected = MainRow::Thinking.index();
+        self.show(Mode::Thinking);
+        if let Some(index) = self
+            .thinking_choices()
+            .iter()
+            .position(|choice| *choice == level)
+        {
+            self.selected = index;
+        }
+    }
+
+    /// Keeps the draft's copies of the settings that save at once equal to
+    /// what the panel shows, in the saved draft too, so they never count
+    /// as unsaved changes: the host saves the draft without them.
+    pub(super) fn sync_preferences(&mut self) {
+        let hide = self.shown.flag(Setting::HideThinking);
+        let automatic = self.shown.flag(Setting::AutoCompact);
+        for draft in [&mut self.draft, &mut self.original] {
+            draft.appearance.hide_thinking = hide;
+            draft.context.auto_compaction = automatic;
+        }
+    }
+
+    /// Tells the session that `path` was saved at once, outside the draft.
+    pub(super) fn note_preference(&self, path: &str) {
+        self.session.note_preference(path);
+    }
+
+    /// The saved `[thinking].default`, which a model without a level of
+    /// its own uses.
+    pub(super) fn saved_default_level(&self) -> Option<String> {
+        self.original
+            .thinking_default
+            .map(|level| level.as_str().to_owned())
+    }
+
+    /// The setting the selected row saves at once, if it is one.
+    fn preference_row(&self) -> Option<Setting> {
+        match (&self.mode, self.selected) {
+            (Mode::Context, 0) => Some(Setting::AutoCompact),
+            (Mode::Context, 1) => Some(Setting::BlockImages),
+            (Mode::Appearance, 0) => Some(Setting::HideThinking),
+            (Mode::Interface, row) => Setting::INTERFACE.get(row).copied(),
+            _ => None,
+        }
+    }
+
+    /// The selected row's description, for a row that saves at once.
+    fn preference_note(&self) -> Option<String> {
+        self.preference_row()
+            .map(|setting| setting.description().to_owned())
     }
 
     pub(super) fn changed_appearance(&self) -> Option<quip_types::Appearance> {
@@ -377,10 +461,15 @@ impl Modal {
         self.result = None;
         // The saved part is no longer an unsaved change; the rest stays in
         // the draft for a retry.
-        if let Some(saved) = outcome.saved.take() {
+        if let Some(mut saved) = outcome.saved.take() {
+            // The rows that save at once keep what the panel shows, which
+            // the host never saves from the draft.
+            saved.appearance.hide_thinking = self.draft.appearance.hide_thinking;
+            saved.context.auto_compaction = self.draft.context.auto_compaction;
             outcome.appearance =
                 (saved.appearance != self.original.appearance).then_some(saved.appearance);
             self.original = saved;
+            self.sync_preferences();
         }
         if !outcome.close {
             self.error = Some(outcome.message.clone());
@@ -436,8 +525,11 @@ impl Modal {
             Mode::Model => self.model_choice_count(),
             Mode::Instances => self.max_instances.unwrap_or_default() as usize,
             Mode::Appearance => 9,
+            Mode::Interface => Setting::INTERFACE.len() + 1,
             Mode::Context => context::ROWS,
             Mode::Thinking => self.thinking_choices().len() + 1,
+            Mode::Models => self.levels.as_ref().map_or(0, levels::Models::len) + 1,
+            Mode::ModelLevel(model) => self.level_rows(model),
             Mode::Info(page) => self.info_entries(page).len() + 1,
             Mode::Unavailable(..) => 1,
             Mode::Edit(_) => unreachable!(),
@@ -451,6 +543,11 @@ impl Modal {
             if matches!(self.mode, Mode::Agents(agents::Page::Permissions)) && self.agent_toggle() {
                 return Effect::Stay;
             }
+            if let Some(setting) = self.preference_row() {
+                let previous = self.shown.cycle(setting);
+                self.sync_preferences();
+                return Effect::Change { setting, previous };
+            }
             let toggle = match (&self.mode, self.selected) {
                 (Mode::Main, row) => match MAIN_ROWS[row] {
                     MainRow::Lightpanda => self.draft.lightpanda.as_mut(),
@@ -461,8 +558,6 @@ impl Modal {
                     MainRow::AutoUpdate => Some(&mut self.draft.auto_update),
                     _ => None,
                 },
-                (Mode::Context, 0) => Some(&mut self.draft.context.auto_compaction),
-                (Mode::Appearance, 0) => Some(&mut self.draft.appearance.hide_thinking),
                 (Mode::Appearance, 1) => Some(&mut self.draft.appearance.expand_tool_output),
                 (Mode::Appearance, 3) => Some(&mut self.draft.appearance.collapse.reads),
                 (Mode::Appearance, 4) => Some(&mut self.draft.appearance.collapse.shell),
@@ -506,16 +601,13 @@ impl Modal {
                 MainRow::SkillDirectories => self.edit(Field::Directories),
                 MainRow::Context => self.show(Mode::Context),
                 MainRow::Thinking => self.show(Mode::Thinking),
+                MainRow::ModelThinking => return Effect::OpenLevels,
                 MainRow::Appearance => self.open_appearance(),
+                MainRow::Interface => self.show(Mode::Interface),
                 MainRow::Agents => self.show(Mode::Agents(agents::Page::Permissions)),
                 MainRow::McpServers => self.show(Mode::Info(info::Page::McpServers)),
                 MainRow::Extensions => self.show(Mode::Info(info::Page::Extensions)),
                 MainRow::Save => self.save(),
-                MainRow::PiSettings => {
-                    return Effect::PiSettings {
-                        discarded: self.original != self.draft,
-                    };
-                }
                 MainRow::Close => return Effect::Close,
                 // Checkboxes change above.
                 MainRow::SkillDiscovery
@@ -544,19 +636,31 @@ impl Modal {
                     NonZeroU32::new(self.selected as u32 + 1).unwrap();
                 self.accept_edit(candidate);
             }
-            // The preset row goes from compact to Pi 1.8 and back; custom
-            // switches go to compact.
+            // The preset row goes from compact to full and back; custom
+            // switches go to compact. The switches change in the draft, and
+            // whether thinking shows saves at once, as Show thinking does.
             Mode::Appearance if self.selected == 2 => {
-                let appearance = &mut self.draft.appearance;
+                let mut appearance = self.draft.appearance;
                 appearance.apply(match appearance.preset() {
                     Some(TranscriptPreset::Compact) => TranscriptPreset::Pi,
                     Some(TranscriptPreset::Pi) | None => TranscriptPreset::Compact,
                 });
+                self.draft.appearance.collapse = appearance.collapse;
+                if appearance.hide_thinking != self.shown.flag(Setting::HideThinking) {
+                    let previous = self.shown.cycle(Setting::HideThinking);
+                    self.sync_preferences();
+                    return Effect::Change {
+                        setting: Setting::HideThinking,
+                        previous,
+                    };
+                }
             }
-            Mode::Appearance => self.show(Mode::Main),
+            Mode::Appearance | Mode::Interface => self.show(Mode::Main),
             Mode::Agents(page) => self.select_agent_option(page),
             Mode::Context => self.select_context_option(),
             Mode::Thinking => self.select_thinking_default(),
+            Mode::Models => self.select_model(),
+            Mode::ModelLevel(model) => return self.select_level(model),
             Mode::Info(_) | Mode::Unavailable(..) => self.show(Mode::Main),
             Mode::Edit(_) => unreachable!(),
         }
@@ -589,6 +693,7 @@ impl Modal {
                 Mode::Agents(agents::Page::Permissions)
             }
             Mode::Edit(edit) if matches!(edit.field, Field::Budget(_)) => Mode::Context,
+            Mode::ModelLevel(_) => Mode::Models,
             _ => Mode::Main,
         };
         self.show(parent);
@@ -600,9 +705,11 @@ impl Modal {
                 self.main_selection = self.selected;
                 self.agents_selection = 0;
                 self.context_selection = 0;
+                self.models_selection = 0;
             }
             Mode::Agents(agents::Page::Permissions) => self.agents_selection = self.selected,
             Mode::Context => self.context_selection = self.selected,
+            Mode::Models => self.models_selection = self.selected,
             _ => {}
         }
         self.selected = match mode {
@@ -610,6 +717,8 @@ impl Modal {
             Mode::Agents(page) => page.selected(self.draft.agents, self.agents_selection),
             Mode::Context => self.context_selection,
             Mode::Thinking => self.current_thinking_choice(),
+            Mode::Models => self.models_selection,
+            Mode::ModelLevel(model) => self.current_level_choice(model),
             Mode::Model if self.draft.managed_omlx.is_some() => self
                 .models
                 .iter()
@@ -869,18 +978,22 @@ impl Modal {
             MainRow::Thinking => {
                 thinking::row(self.draft.thinking_default, self.backend_thinking())
             }
+            MainRow::ModelThinking => format!(
+                "Thinking per model: {}",
+                immediate::levels_summary(&self.shown.levels)
+            ),
             MainRow::ResumeGoals => checkbox(
                 "Resume goals after restart",
                 self.draft.goals.resume_after_restart,
             ),
             MainRow::Appearance => "Appearance".into(),
+            MainRow::Interface => "Terminal interface".into(),
             MainRow::Agents => agents::Page::Permissions.title().into(),
             MainRow::McpServers => info::Page::McpServers.row(&self.overview),
             MainRow::Extensions => info::Page::Extensions.row(&self.overview),
             MainRow::AutoUpdate => checkbox("Automatic Quip updates", self.draft.auto_update),
             MainRow::Save if dirty => "Save and apply changes".into(),
             MainRow::Save => "Apply saved settings / reload resources".into(),
-            MainRow::PiSettings => "Pi appearance and session preferences".into(),
             MainRow::Close if dirty => "Discard changes and close".into(),
             MainRow::Close => "Close".into(),
         }
@@ -930,13 +1043,16 @@ impl Modal {
                 let collapse = appearance.collapse;
                 let preset = match appearance.preset() {
                     Some(TranscriptPreset::Compact) => "compact",
-                    Some(TranscriptPreset::Pi) => "Pi 1.8",
+                    Some(TranscriptPreset::Pi) => "full",
                     None => "custom",
                 };
-                page(
+                let mut page = page(
                     "Appearance",
                     vec![
-                        checkbox("Show thinking", !appearance.hide_thinking),
+                        checkbox(
+                            Setting::HideThinking.label(),
+                            !self.shown.flag(Setting::HideThinking),
+                        ),
                         checkbox("Expand tool output", appearance.expand_tool_output),
                         format!("Transcript: {preset}"),
                         checkbox("Collapse reads and searches", collapse.reads),
@@ -946,10 +1062,33 @@ impl Modal {
                         checkbox("Collapse agent mail", collapse.mail),
                         "Back to settings".into(),
                     ],
-                )
+                );
+                page.note = self.preference_note();
+                page
+            }
+            Mode::Interface => {
+                let mut options: Vec<String> = Setting::INTERFACE
+                    .iter()
+                    .map(|setting| {
+                        format!(
+                            "{}: {}",
+                            setting.label(),
+                            setting.display(self.shown.value(*setting))
+                        )
+                    })
+                    .collect();
+                options.push("Back to settings".into());
+                ListPage {
+                    title: "Terminal interface".into(),
+                    context: vec!["Each change applies and saves at once.".into()],
+                    options,
+                    note: self.preference_note(),
+                }
             }
             Mode::Context => self.context_page(),
             Mode::Thinking => self.thinking_page(),
+            Mode::Models => self.models_page(),
+            Mode::ModelLevel(model) => self.level_page(*model),
             Mode::Info(info_page) => self.info_page(*info_page),
             Mode::Unavailable(..) | Mode::Edit(_) => return None,
         })
@@ -1036,9 +1175,12 @@ impl Modal {
                 | Mode::Model
                 | Mode::Instances
                 | Mode::Appearance
+                | Mode::Interface
                 | Mode::Agents(_)
                 | Mode::Context
                 | Mode::Thinking
+                | Mode::Models
+                | Mode::ModelLevel(_)
                 | Mode::Info(_) => {
                     let ListPage {
                         title,
@@ -1060,14 +1202,19 @@ impl Modal {
                     let selection_is_checkbox = [CHECKED, UNCHECKED]
                         .iter()
                         .any(|marker| options[self.selected].starts_with(marker));
+                    let escape = if matches!(self.mode, Mode::Main) {
+                        "cancel"
+                    } else {
+                        "back"
+                    };
                     let footer = if selection_is_checkbox {
-                        let escape = if matches!(self.mode, Mode::Main) {
-                            "cancel"
-                        } else {
-                            "back"
-                        };
                         hint(
                             &[("↑↓", "move"), ("space/enter", "toggle"), ("esc", escape)],
+                            muted,
+                        )
+                    } else if self.preference_row().is_some() {
+                        hint(
+                            &[("↑↓", "move"), ("space/enter", "change"), ("esc", escape)],
                             muted,
                         )
                     } else {
@@ -1076,7 +1223,7 @@ impl Modal {
                     let mut note_rows = Vec::new();
                     if let Some(note) = note {
                         note_rows.push(Line::raw(""));
-                        push_text(&mut note_rows, note, " ", width, muted);
+                        push_text(&mut note_rows, &note, " ", width, muted);
                     }
                     // Reserve space for the position, controls, bottom padding,
                     // any note and any error.
@@ -1409,17 +1556,36 @@ fn padded_text(text: String, style: Style) -> Line<'static> {
 
 impl super::App {
     /// Carries out what a key or click in the settings panel asks.
-    pub(super) fn settings_effect(&mut self, effect: Effect) {
+    pub(super) fn settings_effect(
+        &mut self,
+        effect: Effect,
+        actions: &tokio::sync::mpsc::Sender<super::Action>,
+    ) {
         match effect {
             Effect::Stay => {}
             Effect::Close => self.settings = None,
-            Effect::PiSettings { discarded } => {
-                self.settings = None;
-                if discarded {
-                    self.notice("Unsaved Quip changes were discarded.".into());
+            Effect::Change { setting, previous } => self.change_preference(setting, previous),
+            Effect::OpenLevels => {
+                let state = self.models.state();
+                if let Some(modal) = &mut self.settings {
+                    modal.open_levels(state);
                 }
-                self.open_pi_settings();
             }
+            Effect::Level {
+                model,
+                level,
+                previous,
+            } => self.change_model_level(model, level, previous, actions),
+        }
+    }
+
+    /// Ctrl+S in `/thinking`: opens `/settings` on the default thinking
+    /// level list with `level` selected, which saves with the draft.
+    pub(super) fn open_default_thinking(&mut self, level: PiThinkingLevel) {
+        self.open_settings();
+        if let Some(modal) = &mut self.settings {
+            self.models.modal = None;
+            modal.open_thinking(level);
         }
     }
 }
@@ -1428,6 +1594,12 @@ impl super::App {
 #[cfg(test)]
 pub(super) fn test_modal() -> Modal {
     tests::fixture(false).1
+}
+
+/// The fixture settings file as a source, for other tests of the app.
+#[cfg(test)]
+pub(super) fn test_source() -> Arc<dyn Source> {
+    Arc::new(tests::fixture(false).0)
 }
 
 #[cfg(test)]
@@ -1823,14 +1995,33 @@ mod tests {
             ],
         );
 
-        // Enter on the preset row: Pi 1.8 turns every switch off and shows
-        // thinking, as Pi 1.8 draws its transcript.
-        select(&mut modal, 2);
+        // Enter on the preset row: full turns every switch off in the draft
+        // and shows thinking, which saves at once as Show thinking does.
+        let preset = |modal: &mut Modal| {
+            while modal.selected != 2 {
+                let step = if modal.selected < 2 {
+                    KeyCode::Down
+                } else {
+                    KeyCode::Up
+                };
+                modal.key(key(step));
+            }
+            modal.key(key(KeyCode::Enter))
+        };
+        assert_eq!(
+            preset(&mut modal),
+            Effect::Change {
+                setting: Setting::HideThinking,
+                previous: "true".into(),
+            }
+        );
         assert_eq!(modal.draft.appearance, Appearance::pi());
+        assert!(modal.original.appearance.collapse.reads);
+        assert!(!modal.original.appearance.hide_thinking);
         assert!(
             page(&mut modal)
                 .iter()
-                .any(|row| row.ends_with("Transcript Pi 1.8"))
+                .any(|row| row.ends_with("Transcript full"))
         );
         assert!(modal.changed_appearance().is_some());
 
@@ -1849,7 +2040,13 @@ mod tests {
         // From custom, the preset row goes to compact, which keeps Ctrl+O's
         // starting state.
         modal.draft.appearance.expand_tool_output = true;
-        select(&mut modal, 2);
+        assert_eq!(
+            preset(&mut modal),
+            Effect::Change {
+                setting: Setting::HideThinking,
+                previous: "false".into(),
+            }
+        );
         assert_eq!(
             modal.draft.appearance,
             Appearance {
@@ -2144,7 +2341,7 @@ mod tests {
             initial: modal.original.clone(),
         });
         modal.draft.agents.permissions = quip_types::AgentPermissions::RESEARCH;
-        modal.draft.appearance.hide_thinking = false;
+        modal.draft.appearance.collapse.reads = false;
         modal.draft.model_alias = Some("qwen4-standard".into());
         select_row(&mut modal, MainRow::Save);
         let outcome = tokio::time::timeout(std::time::Duration::from_secs(1), async {
@@ -2284,14 +2481,15 @@ mod tests {
                 "Additional skill directories: 0",
                 "Context policy: automatic compaction",
                 "Default thinking: backend default",
+                "Thinking per model: none",
                 "[✔]  Resume goals after restart",
                 "Appearance",
+                "Terminal interface",
                 "Agent permissions and coordination",
                 "MCP servers: 1 of 2 enabled",
                 "Extensions: 0 of 0 enabled",
                 "[ ]  Automatic Quip updates",
                 "Apply saved settings / reload resources",
-                "Pi appearance and session preferences",
                 "Close",
             ]
         );
@@ -2312,19 +2510,38 @@ mod tests {
             modal.context_page().options,
             [
                 "[✔]  Automatic compaction",
+                "[ ]  Block images",
                 "Reserve tokens: 65,536 (clamped to 8,192 for this backend)",
                 "Recent tail tokens: auto (2,048)",
                 "Back to settings",
             ]
         );
 
-        // Space toggles automatic compaction in the draft.
-        modal.key(key(KeyCode::Char(' ')));
+        // Space changes automatic compaction, which saves at once and so
+        // is never an unsaved change of the draft.
+        assert_eq!(
+            modal.key(key(KeyCode::Char(' '))),
+            Effect::Change {
+                setting: Setting::AutoCompact,
+                previous: "true".into(),
+            }
+        );
+        assert_eq!(modal.context_page().options[0], "[ ]  Automatic compaction");
         assert!(!modal.draft.context.auto_compaction);
-        assert!(modal.original.context.auto_compaction);
+        assert!(!modal.original.context.auto_compaction);
+        // Block images too.
+        modal.key(key(KeyCode::Down));
+        assert_eq!(
+            modal.key(key(KeyCode::Enter)),
+            Effect::Change {
+                setting: Setting::BlockImages,
+                previous: "false".into(),
+            }
+        );
+        assert_eq!(modal.context_page().options[1], "[✔]  Block images");
 
         // The reserve edits as a number; empty restores automatic sizing.
-        select(&mut modal, 1);
+        select(&mut modal, 2);
         let text = screen(&mut modal, 100, 40);
         assert_eq!(
             text[1],
@@ -2346,22 +2563,22 @@ mod tests {
         modal.key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
         modal.key(key(KeyCode::Enter));
         assert!(matches!(modal.mode, Mode::Context));
-        assert_eq!(modal.selected, 1);
+        assert_eq!(modal.selected, 2);
         assert_eq!(modal.draft.context.reserve_tokens, None);
         // The daemon's numbers describe the saved reserve, not this one.
-        assert_eq!(modal.context_page().options[1], "Reserve tokens: auto");
+        assert_eq!(modal.context_page().options[2], "Reserve tokens: auto");
 
-        select(&mut modal, 2);
+        select(&mut modal, 3);
         assert_eq!(
             screen(&mut modal, 100, 40)[1],
             " Recent tokens kept verbatim when compacting (empty restores auto)"
         );
         modal.paste("16777216");
         modal.key(key(KeyCode::Enter));
-        assert_eq!(modal.selected, 2);
+        assert_eq!(modal.selected, 3);
         assert_eq!(modal.draft.context.keep_recent_tokens, Some(16_777_216));
         assert_eq!(
-            modal.context_page().options[2],
+            modal.context_page().options[3],
             "Recent tail tokens: 16,777,216"
         );
 
@@ -2395,12 +2612,12 @@ mod tests {
             ]
         );
         assert_eq!(
-            page.options[1],
+            page.options[2],
             "Reserve tokens: 65,536 (clamped to 4,096 to fit the system prompt)"
         );
         profile.context_policy.as_mut().unwrap().reserve.clamp = Some(ContextClamp::Unknown);
         assert_eq!(
-            with_profile(profile.clone()).context_page().options[1],
+            with_profile(profile.clone()).context_page().options[2],
             "Reserve tokens: 65,536 (clamped to 4,096)"
         );
 
@@ -2409,7 +2626,7 @@ mod tests {
         let page = with_profile(profile).context_page();
         assert_eq!(page.context, ["Effective limit 32,768 tokens"]);
         assert_eq!(
-            page.options[1..3],
+            page.options[2..4],
             ["Reserve tokens: 65,536", "Recent tail tokens: auto"]
         );
         // Without a daemon there is nothing to report.
@@ -2446,7 +2663,7 @@ mod tests {
         assert_eq!(
             modal.thinking_page().options[2..4],
             [
-                "medium (current): Pi level; each model uses the nearest level it offers",
+                "medium (current): Each model uses the nearest level it offers",
                 "high: Deep reasoning",
             ]
         );
@@ -2658,22 +2875,19 @@ mod tests {
         );
     }
 
+    /// The per-model row asks the app for the models it lists, and the
+    /// Terminal interface row opens its page; neither changes the draft.
     #[test]
-    fn the_hand_over_row_reports_whether_changes_are_discarded() {
+    fn the_rows_that_save_at_once_open_their_pages() {
         let (host, mut modal) = fixture(false);
-        let row = MainRow::PiSettings.index();
-        for _ in 0..row {
+        for _ in 0..MainRow::ModelThinking.index() {
             modal.key(key(KeyCode::Down));
         }
-        assert_eq!(
-            modal.key(key(KeyCode::Enter)),
-            Effect::PiSettings { discarded: false }
-        );
-        modal.draft.codex_skills = false;
-        assert_eq!(
-            modal.key(key(KeyCode::Enter)),
-            Effect::PiSettings { discarded: true }
-        );
+        assert_eq!(modal.key(key(KeyCode::Enter)), Effect::OpenLevels);
+        assert!(matches!(modal.mode, Mode::Main));
+        select_row(&mut modal, MainRow::Interface);
+        assert!(matches!(modal.mode, Mode::Interface));
+        assert!(modal.draft == host.initial);
         assert!(host.session.saved.lock().unwrap().is_empty());
     }
 
@@ -2723,42 +2937,6 @@ mod tests {
                 modal.context_page().context[0].starts_with(&format!("Effective limit {limit}")),
                 "{:?}",
                 modal.context_page().context
-            );
-        }
-    }
-
-    /// The hand-over row closes the panel, says when unsaved changes were
-    /// discarded, and opens `/pi-settings`.
-    #[tokio::test]
-    async fn the_hand_over_closes_the_panel_and_opens_pi_settings() {
-        let mut app = crate::app::tests::attached();
-        let (host, _) = fixture(false);
-        app.paths = Some(RuntimePaths::new("/quip-test-state", "/quip-test-config").unwrap());
-        app.settings_source = Some(Arc::new(host));
-        for discarded in [false, true] {
-            let mut modal = test_modal();
-            if discarded {
-                modal.draft.codex_skills = false;
-            }
-            app.settings = Some(modal);
-            app.pi_settings.panel = None;
-            app.settings_effect(Effect::PiSettings { discarded });
-            assert!(app.settings.is_none());
-            assert!(
-                app.pi_settings.panel.is_some(),
-                "/pi-settings opens its list"
-            );
-            let text = app
-                .transcript
-                .rows(100)
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join("\n");
-            assert_eq!(
-                text.matches("Unsaved Quip changes were discarded.").count(),
-                usize::from(discarded),
-                "{text}"
             );
         }
     }

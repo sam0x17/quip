@@ -7,8 +7,8 @@ use quip_types::PiThinkingLevel;
 
 const TITLE: &str = "Default thinking level for new chats";
 const USE_BACKEND: &str = "Use backend default";
-/// A level only Pi has, such as one imported from Pi's settings.
-const PI_LEVEL: &str = "Pi level; each model uses the nearest level it offers";
+/// A saved level Quip's models do not offer, such as an imported `medium`.
+const NEAREST_LEVEL: &str = "Each model uses the nearest level it offers";
 
 /// The main page's row: the draft's level, else the backend's default and
 /// the level it gives when that is known, as a budget shows `auto (N)`.
@@ -33,7 +33,8 @@ impl Modal {
             .filter(|_| self.original.thinking_default.is_none())
     }
 
-    /// Quip's levels, with a saved level that only Pi has in Pi's order.
+    /// Quip's levels, with a saved level Quip's models do not offer in its
+    /// place among the levels.
     pub(super) fn thinking_choices(&self) -> Vec<PiThinkingLevel> {
         PiThinkingLevel::ALL
             .into_iter()
@@ -58,7 +59,7 @@ impl Modal {
             .thinking_choices()
             .into_iter()
             .map(|level| {
-                let description = level.reasoning().map_or(PI_LEVEL, level_description);
+                let description = level.reasoning().map_or(NEAREST_LEVEL, level_description);
                 format!(
                     "{}{}: {description}",
                     level.as_str(),

@@ -79,7 +79,7 @@ impl Modal {
             title: title.into(),
             context,
             options,
-            note,
+            note: note.map(Into::into),
         }
     }
 

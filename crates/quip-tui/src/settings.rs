@@ -17,12 +17,16 @@ pub struct Draft {
     pub agents: AgentSettings,
     pub managed_omlx: Option<ManagedOmlxDraft>,
     pub system_prompt: String,
+    /// `[appearance]`. Its `hide_thinking` saves at once, outside the
+    /// draft, so a host saves the draft without it.
     pub appearance: quip_types::Appearance,
     pub skills_enabled: bool,
     pub codex_skills: bool,
     pub claude_skills: bool,
     pub additional_skill_dirs: Vec<PathBuf>,
     /// `[context]`: automatic compaction and the budgets it keeps.
+    /// `auto_compaction` saves at once, outside the draft, so a host saves
+    /// the draft without it.
     pub context: quip_types::ContextPreferences,
     /// `[thinking].default`, the level new chats start at. `None` uses the
     /// backend's default.
@@ -55,14 +59,13 @@ pub trait Source: Send + Sync {
         None
     }
 
-    /// Saves one setting at once, as Pi saves each change it makes outside
-    /// a draft. `path` is a dotted TOML key, such as `thinking.default`;
-    /// `value` is read as the settings read a TOML literal, else as text,
-    /// and `None` removes the key. The write goes to the newest saved
-    /// revision, so it never needs a reload first. Writes land in the order
-    /// of the calls, as Pi queues its settings writes, even when a later
-    /// future runs first. It never creates the settings file, and a source
-    /// that cannot save settings refuses.
+    /// Saves one setting at once, outside a draft. `path` is a dotted TOML
+    /// key, such as `appearance.hide_thinking`; `value` is read as the
+    /// settings read a TOML literal, else as text, and `None` removes the
+    /// key. The write goes to the newest saved revision, so it never needs
+    /// a reload first. Writes land in the order of the calls, even when a
+    /// later future runs first. It never creates the settings file, and a
+    /// source that cannot save settings refuses.
     fn set_preference(
         &self,
         _paths: &RuntimePaths,
@@ -283,6 +286,14 @@ pub trait Session: Send + Sync {
 
     /// `None` applies the saved revision without revising it.
     fn save(self: Arc<Self>, draft: Option<Draft>) -> SaveFuture;
+
+    /// The terminal saved `path`, a dotted TOML key, at once, outside the
+    /// draft, with [`Source::replace_preference`] or
+    /// [`Source::set_preference`]. A host that checks a save against the
+    /// revision it read moves past that write when nothing else changed
+    /// since, so the draft's next save neither conflicts with it nor writes
+    /// over it.
+    fn note_preference(&self, _path: &str) {}
 
     fn save_with_progress(
         self: Arc<Self>,

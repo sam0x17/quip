@@ -17,7 +17,6 @@ mod keys;
 mod models;
 mod patches;
 mod permissions;
-mod pi_settings;
 mod picker;
 mod preferences;
 pub(crate) mod render;
@@ -241,7 +240,7 @@ pub(crate) async fn run(
                 },
                 None => return Err(TuiError::Message("terminal client worker stopped".into())),
             },
-            _ = draw.tick(), if dirty || app.is_working() || app.running_shell().is_some() || app.branch_summary_working() || app.compaction.is_some() || probe.needs_tick() || app.settings_pending() || app.pi_settings.saving() || app.picker_flash.is_some() || app.prefetch.is_some() => {
+            _ = draw.tick(), if dirty || app.is_working() || app.running_shell().is_some() || app.branch_summary_working() || app.compaction.is_some() || probe.needs_tick() || app.settings_pending() || app.preference_writes.saving() || app.picker_flash.is_some() || app.prefetch.is_some() => {
                 let mut exit = false;
                 probe.tick(|event| {
                     let (quit, redraw) = app.event(event, &actions);
@@ -328,9 +327,9 @@ pub(crate) async fn run(
             }
             dirty = true;
         }
-        dirty |= app.switch_pi_layout(&mut terminal, &mut layout, &mut terminal_mode)?;
+        dirty |= app.switch_layout(&mut terminal, &mut layout, &mut terminal_mode)?;
     }
-    app.finish_pi_settings(&actions).await;
+    app.finish_preference_writes(&actions).await;
     let size = terminal.terminal.size()?;
     terminal.finish(
         size.width,
@@ -427,7 +426,7 @@ struct App {
     models: models::Controls,
     permissions: permissions::Permissions,
     tree: Option<tree::Picker>,
-    pi_settings: pi_settings::PiSettings,
+    preference_writes: settings::immediate::PreferenceWrites,
     compaction: Option<compaction::State>,
     shells: Vec<UserShellRecord>,
     rename_dialog: Option<Editor>,
@@ -566,7 +565,7 @@ impl Default for App {
             models: models::Controls::default(),
             permissions: permissions::Permissions::default(),
             tree: None,
-            pi_settings: pi_settings::PiSettings::default(),
+            preference_writes: settings::immediate::PreferenceWrites::default(),
             compaction: None,
             shells: Vec::new(),
             rename_dialog: None,
@@ -702,14 +701,11 @@ impl App {
         self.settings
             .as_ref()
             .is_some_and(|modal| modal.polling(attached))
-            || self.models.writing_default()
             || self.permissions_pending()
     }
 
     fn poll_settings(&mut self, actions: &mpsc::Sender<Action>) -> bool {
-        let polled = self.poll_default_thinking(actions)
-            | self.poll_pi_settings(actions)
-            | self.poll_permissions(actions);
+        let polled = self.poll_preference_writes(actions) | self.poll_permissions(actions);
         let Some(modal) = self.settings.as_mut() else {
             return polled;
         };
@@ -752,6 +748,7 @@ impl App {
             Ok(mut modal) => {
                 modal.follow_daemon(self.models.state(), source.display_profile(paths));
                 self.settings = Some(modal);
+                self.prepare_preferences();
                 self.status.clear();
             }
             Err(error) => self.status = safe_text(&error),
@@ -900,8 +897,6 @@ impl App {
                     && tree.summary_progress().is_none()
                 {
                     tree.paste(&text);
-                } else if self.pi_settings.panel.is_some() && self.screen != Screen::Picker {
-                    self.pi_settings_paste(&text);
                 } else if self.screen == Screen::Chat
                     && self.session.is_some()
                     && !self.switching
@@ -966,12 +961,7 @@ impl App {
                 }
                 _ => return false,
             };
-            self.settings_effect(effect);
-            return true;
-        }
-        // `/pi-settings`' list, which Pi's settings selector draws in place
-        // of the editor.
-        if self.screen != Screen::Picker && self.pi_settings_mouse(mouse) {
+            self.settings_effect(effect, actions);
             return true;
         }
         if mouse.kind == MouseEventKind::Down(MouseButton::Left)
@@ -1665,12 +1655,11 @@ impl App {
             self.search = None;
             self.import_prompt = None;
             self.directory_prompt = None;
+            // The saves of settings that save at once still finish, and a
+            // refused one still restores the value it replaced.
             if !self.settings_pending() {
                 self.settings = None;
             }
-            // Its saves still finish, and a refused one still restores the
-            // value it replaced.
-            self.pi_settings.panel = None;
         }
         if self
             .picker_rename
@@ -2072,7 +2061,7 @@ impl App {
                     self.status = "Contacting the goal controller...".into();
                 }
             }
-            "/settings" | "/qwen-settings" => self.open_settings(),
+            "/settings" => self.open_settings(),
             "/model" => self.request_chat_model(actions, models::Request::Model(argument.into())),
             "/effort" => self.request_chat_model(actions, models::Request::Effort(argument.into())),
             "/thinking" => {
@@ -2089,7 +2078,6 @@ impl App {
                     modal.open_appearance();
                 }
             }
-            "/pi-settings" => self.open_pi_settings(),
             "/compact" => {
                 if !self.start_compaction(argument, actions) {
                     return false;

@@ -119,11 +119,7 @@ impl App {
         }
         if let Some(modal) = self.settings.as_mut().filter(|_| !picker) {
             let effect = modal.key(key);
-            self.settings_effect(effect);
-            return false;
-        }
-        if self.pi_settings.panel.is_some() && !picker {
-            self.pi_settings_key(key, actions);
+            self.settings_effect(effect, actions);
             return false;
         }
         if let Some(editor) = &mut self.rename_dialog {

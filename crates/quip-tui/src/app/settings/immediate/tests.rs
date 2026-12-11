@@ -1,0 +1,1054 @@
+use super::super::super::tests::{attached, chat_model_update, key, model_state, sent_change};
+use super::super::{MainRow, Modal, Mode};
+use super::*;
+use crate::settings::{
+    Draft, PreferenceFuture, Preferences as Saved, ReplaceFuture, SaveFuture, Session, Snapshot,
+    Source,
+};
+use crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use quip_runtime::RuntimePaths;
+use quip_types::ChatModelChange;
+use ratatui::style::Style;
+use std::sync::{Arc, Mutex};
+use tokio::sync::watch;
+
+/// A session that records the drafts it is asked to save and the keys the
+/// terminal saved at once.
+#[derive(Default)]
+struct Recording {
+    drafts: Mutex<Vec<Option<Draft>>>,
+    noted: Mutex<Vec<String>>,
+}
+
+impl Session for Recording {
+    fn validate(&self, _: &Draft) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn save(self: Arc<Self>, draft: Option<Draft>) -> SaveFuture {
+        Box::pin(async move {
+            self.drafts.lock().unwrap().push(draft);
+            Ok(crate::settings::Applied {
+                message: "Settings saved.".into(),
+                profile: None,
+                retry: None,
+            })
+        })
+    }
+
+    fn note_preference(&self, path: &str) {
+        self.noted.lock().unwrap().push(path.to_owned());
+    }
+}
+
+/// One write: the key, the value it expected ([`ANY`] for a write over
+/// whatever is saved), the value it saves.
+type Recorded = (String, Option<String>, Option<String>);
+
+/// What a write over whatever is saved, such as Ctrl+T's, records as the
+/// value it expected.
+const ANY: &str = "<any>";
+
+/// A settings source that records each write and answers it once `lock`
+/// reads `true`, refusing the writes `refusals` lists in turn.
+struct Host {
+    preferences: Saved,
+    hide_thinking: bool,
+    session: Arc<Recording>,
+    writes: Mutex<Vec<Recorded>>,
+    refusals: Mutex<VecDeque<PreferenceRefusal>>,
+    lock: watch::Receiver<bool>,
+}
+
+impl Source for Host {
+    fn open(&self, _paths: &RuntimePaths) -> Result<Snapshot, String> {
+        let mut draft = Draft::default();
+        draft.appearance.hide_thinking = self.hide_thinking;
+        draft.context = self.preferences.context;
+        draft.thinking_default = self.preferences.thinking.default;
+        Ok(Snapshot {
+            draft,
+            models: Vec::new(),
+            max_instances: None,
+            session: self.session.clone(),
+            preferences: self.preferences.clone(),
+            overview: Default::default(),
+        })
+    }
+
+    fn replace_preference(
+        &self,
+        _paths: &RuntimePaths,
+        path: &str,
+        expected: Option<&str>,
+        value: Option<&str>,
+    ) -> ReplaceFuture {
+        self.writes.lock().unwrap().push((
+            path.to_owned(),
+            expected.map(str::to_owned),
+            value.map(str::to_owned),
+        ));
+        let refusal = self.refusals.lock().unwrap().pop_front();
+        let mut lock = self.lock.clone();
+        Box::pin(async move {
+            let _ = lock.wait_for(|released| *released).await;
+            refusal.map_or(Ok(()), Err)
+        })
+    }
+
+    fn set_preference(
+        &self,
+        _paths: &RuntimePaths,
+        path: &str,
+        value: Option<&str>,
+    ) -> PreferenceFuture {
+        self.writes.lock().unwrap().push((
+            path.to_owned(),
+            Some(ANY.to_owned()),
+            value.map(str::to_owned),
+        ));
+        let refusal = self.refusals.lock().unwrap().pop_front();
+        let mut lock = self.lock.clone();
+        Box::pin(async move {
+            let _ = lock.wait_for(|released| *released).await;
+            match refusal {
+                None => Ok(()),
+                Some(PreferenceRefusal::Failed(reason)) => Err(reason),
+                Some(PreferenceRefusal::Changed) => Err("changed".into()),
+            }
+        })
+    }
+}
+
+impl Host {
+    fn writes(&self) -> Vec<Recorded> {
+        std::mem::take(&mut self.writes.lock().unwrap())
+    }
+}
+
+fn recorded(path: &str, expected: &str, value: &str) -> Recorded {
+    (path.into(), Some(expected.into()), Some(value.into()))
+}
+
+/// Ctrl+T's write of `hide`, over whatever is saved.
+fn hide_thinking(hide: bool) -> Recorded {
+    recorded("appearance.hide_thinking", ANY, &hide.to_string())
+}
+
+/// Ctrl+T, with `/settings` closed.
+fn toggle_thinking(app: &mut App, actions: &mpsc::Sender<Action>) {
+    assert!(app.settings.is_none());
+    assert!(!app.key(key(KeyCode::Char('t'), KeyModifiers::CONTROL), actions));
+}
+
+/// An attached app over `preferences` whose writes wait until the returned
+/// sender sends `true` when `held`.
+fn with_host(
+    preferences: Saved,
+    held: bool,
+    refusals: Vec<PreferenceRefusal>,
+) -> (App, Arc<Host>, watch::Sender<bool>) {
+    let mut app = attached();
+    let (release, lock) = watch::channel(!held);
+    let host = Arc::new(Host {
+        preferences,
+        hide_thinking: false,
+        session: Arc::default(),
+        writes: Mutex::default(),
+        refusals: Mutex::new(refusals.into()),
+        lock,
+    });
+    app.paths = Some(RuntimePaths::new("/quip-test/state", "/quip-test/config").unwrap());
+    app.settings_source = Some(host.clone());
+    // The terminal shows thinking as the saved settings say.
+    app.thinking = !host.hide_thinking;
+    (app, host, release)
+}
+
+/// An attached app with `/settings` open over the default settings.
+fn opened(held: bool, refusals: Vec<PreferenceRefusal>) -> (App, Arc<Host>, watch::Sender<bool>) {
+    let (mut app, host, release) = with_host(Saved::default(), held, refusals);
+    let (actions, _) = mpsc::channel(4);
+    app.command("/settings", &actions);
+    assert!(app.settings.is_some(), "{}", app.status);
+    (app, host, release)
+}
+
+fn modal(app: &App) -> &Modal {
+    app.settings.as_ref().expect("/settings is open")
+}
+
+fn press(app: &mut App, code: KeyCode, actions: &mpsc::Sender<Action>) {
+    assert!(!app.key(key(code, KeyModifiers::NONE), actions));
+}
+
+/// Moves to row `index` of the page shown and presses Enter.
+fn choose(app: &mut App, index: usize, actions: &mpsc::Sender<Action>) {
+    while modal(app).selected != index {
+        let step = if index < modal(app).selected {
+            KeyCode::Up
+        } else {
+            KeyCode::Down
+        };
+        press(app, step, actions);
+    }
+    press(app, KeyCode::Enter, actions);
+}
+
+/// Opens a page of the main page, from the main page.
+fn open(app: &mut App, row: MainRow, actions: &mpsc::Sender<Action>) {
+    assert!(matches!(modal(app).mode, Mode::Main));
+    choose(app, row.index(), actions);
+}
+
+/// Changes `setting` on the Terminal interface page, which is open.
+fn change(app: &mut App, setting: Setting, actions: &mpsc::Sender<Action>) {
+    assert!(matches!(modal(app).mode, Mode::Interface));
+    let row = Setting::INTERFACE
+        .iter()
+        .position(|candidate| *candidate == setting)
+        .unwrap();
+    choose(app, row, actions);
+}
+
+fn options(app: &App) -> Vec<String> {
+    modal(app).list_page().expect("a list page").options
+}
+
+fn screen(app: &mut App, width: u16) -> Vec<String> {
+    let modal = app.settings.as_mut().expect("/settings is open");
+    let (rows, _) = modal.rows(width, 40, Style::default(), Style::default());
+    rows.iter().map(ToString::to_string).collect()
+}
+
+fn value(app: &App, setting: Setting) -> &str {
+    modal(app).shown.value(setting)
+}
+
+/// Lets the spawned writes finish and hands their results to the app.
+async fn finish_writes(app: &mut App, actions: &mpsc::Sender<Action>) {
+    for _ in 0..200 {
+        app.poll_settings(actions);
+        if !app.preference_writes.saving() {
+            return;
+        }
+        tokio::task::yield_now().await;
+    }
+    panic!("the settings writes did not finish");
+}
+
+/// The Terminal interface page lists its rows with the saved values in
+/// Quip's words, says that changes save at once, describes the selected
+/// row and names Space and Enter as changing it.
+#[tokio::test]
+async fn the_terminal_interface_page_lists_its_rows() {
+    let (mut app, _, _) = opened(false, Vec::new());
+    let (actions, _) = mpsc::channel(4);
+    open(&mut app, MainRow::Interface, &actions);
+    assert_eq!(
+        options(&app),
+        [
+            "Editor padding: 0",
+            "Autocomplete rows: 5",
+            "Quiet startup: off",
+            "Double Escape: open /tree",
+            "Tree filter: default",
+            "TUI mode: regular",
+            "Back to settings",
+        ]
+    );
+    let text = screen(&mut app, 100);
+    assert_eq!(text[1], " Terminal interface");
+    assert_eq!(text[2], " Each change applies and saves at once.");
+    assert_eq!(text[4], " ▸ Editor padding      0");
+    let description = text
+        .iter()
+        .position(|row| row == " Columns of space on each side of the editor, 0 to 3.")
+        .expect("the selected row's description");
+    assert_eq!(
+        text[description + 2],
+        " ↑↓ move  space/enter change  esc back"
+    );
+    // The way back has neither a description nor the change hint.
+    choose(&mut app, Setting::INTERFACE.len(), &actions);
+    assert!(matches!(modal(&app).mode, Mode::Main));
+    assert_eq!(modal(&app).selected, MainRow::Interface.index());
+}
+
+/// The rows show the saved values, Show thinking what the transcript shows,
+/// TUI mode the live layout, and the per-model row how many levels are
+/// saved.
+#[tokio::test]
+async fn the_rows_show_saved_values_and_the_live_layout() {
+    let mut preferences = Saved::default();
+    preferences.context.auto_compaction = false;
+    preferences.images.block_images = true;
+    preferences.ui.editor_padding_x = 2;
+    preferences.ui.autocomplete_max_visible = 15;
+    preferences.ui.quiet_startup = QuietStartup::Header;
+    preferences.ui.double_escape_action = DoubleEscapeAction::None;
+    preferences.ui.tree_filter_mode = TreeFilterMode::LabeledOnly;
+    preferences.ui.tui_mode = TuiMode::Regular;
+    preferences.thinking.models = [("a".into(), "low".into()), ("b".into(), "off".into())].into();
+    let (mut app, _, _) = with_host(preferences, false, Vec::new());
+    app.thinking = false;
+    app.fullscreen = true;
+    let (actions, _) = mpsc::channel(4);
+    app.command("/settings", &actions);
+    let main = modal(&app).main_options();
+    assert_eq!(
+        main[MainRow::Context.index()],
+        "Context policy: compaction off"
+    );
+    assert_eq!(
+        main[MainRow::ModelThinking.index()],
+        "Thinking per model: 2 configured"
+    );
+    open(&mut app, MainRow::Interface, &actions);
+    assert_eq!(
+        options(&app)[..6],
+        [
+            "Editor padding: 2",
+            "Autocomplete rows: 15",
+            "Quiet startup: header only",
+            "Double Escape: nothing",
+            "Tree filter: labeled-only",
+            "TUI mode: fullscreen",
+        ]
+    );
+    press(&mut app, KeyCode::Esc, &actions);
+    open(&mut app, MainRow::Context, &actions);
+    assert_eq!(
+        options(&app)[..2],
+        ["[ ]  Automatic compaction", "[✔]  Block images"]
+    );
+    press(&mut app, KeyCode::Esc, &actions);
+    open(&mut app, MainRow::Appearance, &actions);
+    assert_eq!(options(&app)[0], "[ ]  Show thinking");
+    // Nothing that saves at once counts as an unsaved change.
+    assert!(modal(&app).original == modal(&app).draft);
+}
+
+/// A change applies in this terminal at once and saves over the value the
+/// terminal read, with no status but its own, and never counts as an
+/// unsaved change of the draft.
+#[tokio::test]
+async fn a_change_applies_here_and_saves_at_once() {
+    let (mut app, host, _) = opened(false, Vec::new());
+    let (actions, _) = mpsc::channel(4);
+    app.status = "before".into();
+    open(&mut app, MainRow::Interface, &actions);
+    change(&mut app, Setting::EditorPadding, &actions);
+    change(&mut app, Setting::EditorPadding, &actions);
+    assert_eq!(app.preferences.ui.editor_padding_x, 2);
+    change(&mut app, Setting::AutocompleteMaxVisible, &actions);
+    assert_eq!(app.input.menu.max_visible.rows(), 7);
+    change(&mut app, Setting::QuietStartup, &actions);
+    assert_eq!(app.preferences.ui.quiet_startup, QuietStartup::Header);
+    change(&mut app, Setting::QuietStartup, &actions);
+    assert_eq!(app.preferences.ui.quiet_startup, QuietStartup::On);
+    // The header keeps what the terminal started with.
+    assert_eq!(app.preferences.quiet_startup, QuietStartup::Off);
+    change(&mut app, Setting::DoubleEscapeAction, &actions);
+    assert_eq!(
+        app.preferences.ui.double_escape_action,
+        DoubleEscapeAction::Fork
+    );
+    change(&mut app, Setting::TreeFilterMode, &actions);
+    assert_eq!(app.preferences.ui.tree_filter_mode, TreeFilterMode::NoTools);
+    // Space changes a row too.
+    press(&mut app, KeyCode::Char(' '), &actions);
+    assert_eq!(
+        app.preferences.ui.tree_filter_mode,
+        TreeFilterMode::UserOnly
+    );
+    press(&mut app, KeyCode::Esc, &actions);
+    open(&mut app, MainRow::Appearance, &actions);
+    choose(&mut app, 0, &actions);
+    assert!(!app.thinking);
+    press(&mut app, KeyCode::Esc, &actions);
+    open(&mut app, MainRow::Context, &actions);
+    choose(&mut app, 1, &actions);
+    assert_eq!(options(&app)[1], "[✔]  Block images");
+    finish_writes(&mut app, &actions).await;
+    assert_eq!(
+        host.writes(),
+        [
+            recorded("ui.editor_padding_x", "0", "1"),
+            recorded("ui.editor_padding_x", "1", "2"),
+            recorded("ui.autocomplete_max_visible", "5", "7"),
+            // The second change replaced the first one's queued write.
+            recorded("ui.quiet_startup", "false", "true"),
+            recorded("ui.double_escape_action", "tree", "fork"),
+            // So did Space's change of the tree filter.
+            recorded("ui.tree_filter_mode", "default", "user-only"),
+            recorded("appearance.hide_thinking", "false", "true"),
+            recorded("images.block_images", "false", "true"),
+        ]
+    );
+    assert_eq!(app.status, "before");
+    assert!(modal(&app).original == modal(&app).draft);
+    assert_eq!(screen(&mut app, 100)[1], " Context policy");
+    // Each saved write told the panel's session, before the next started.
+    assert_eq!(
+        *host.session.noted.lock().unwrap(),
+        [
+            "ui.editor_padding_x",
+            "ui.editor_padding_x",
+            "ui.autocomplete_max_visible",
+            "ui.quiet_startup",
+            "ui.double_escape_action",
+            "ui.tree_filter_mode",
+            "appearance.hide_thinking",
+            "images.block_images",
+        ]
+    );
+    // The panel reads the saved settings again when it opens.
+    press(&mut app, KeyCode::Esc, &actions);
+    press(&mut app, KeyCode::Esc, &actions);
+    assert!(app.settings.is_none());
+    app.command("/settings", &actions);
+    assert_eq!(value(&app, Setting::EditorPadding), "0");
+    assert_eq!(value(&app, Setting::HideThinking), "true");
+}
+
+/// One write runs at a time, and a newer change to a key replaces its
+/// queued write; each write expects what the one before it saved. The
+/// writes finish after the panel closes.
+#[tokio::test]
+async fn writes_run_one_at_a_time_and_a_newer_change_replaces_a_queued_one() {
+    let (mut app, host, release) = opened(true, Vec::new());
+    let (actions, _) = mpsc::channel(4);
+    open(&mut app, MainRow::Context, &actions);
+    for _ in 0..3 {
+        press(&mut app, KeyCode::Enter, &actions);
+    }
+    choose(&mut app, 1, &actions);
+    press(&mut app, KeyCode::Esc, &actions);
+    press(&mut app, KeyCode::Esc, &actions);
+    assert!(app.settings.is_none());
+    tokio::task::yield_now().await;
+    assert_eq!(
+        host.writes(),
+        [recorded("context.auto_compaction", "true", "false")]
+    );
+    assert!(app.preference_writes.saving());
+    // Reopening shows the values on their way.
+    app.command("/settings", &actions);
+    assert_eq!(value(&app, Setting::AutoCompact), "false");
+    assert_eq!(value(&app, Setting::BlockImages), "true");
+    assert!(
+        modal(&app).draft.context.auto_compaction == modal(&app).original.context.auto_compaction
+    );
+    release.send(true).unwrap();
+    finish_writes(&mut app, &actions).await;
+    assert_eq!(
+        host.writes(),
+        [
+            recorded("context.auto_compaction", "false", "false"),
+            recorded("images.block_images", "false", "true"),
+        ]
+    );
+}
+
+/// Quitting waits for the writes still running or queued, so changes made
+/// just before quitting are saved; a write that does not finish holds the
+/// exit only until the limit.
+#[tokio::test]
+async fn quitting_waits_for_the_writes_not_finished() {
+    let (mut app, host, release) = opened(true, Vec::new());
+    let (actions, _) = mpsc::channel(4);
+    open(&mut app, MainRow::Interface, &actions);
+    for setting in [
+        Setting::EditorPadding,
+        Setting::AutocompleteMaxVisible,
+        Setting::QuietStartup,
+    ] {
+        change(&mut app, setting, &actions);
+    }
+    press(&mut app, KeyCode::Esc, &actions);
+    open(&mut app, MainRow::Appearance, &actions);
+    choose(&mut app, 0, &actions);
+    press(&mut app, KeyCode::Esc, &actions);
+    press(&mut app, KeyCode::Esc, &actions);
+    app.finish_preference_writes_within(&actions, Duration::from_millis(20))
+        .await;
+    assert!(app.preference_writes.saving());
+    assert_eq!(host.writes(), [recorded("ui.editor_padding_x", "0", "1")]);
+    release.send(true).unwrap();
+    app.finish_preference_writes(&actions).await;
+    assert!(!app.preference_writes.saving());
+    assert_eq!(
+        host.writes(),
+        [
+            recorded("ui.autocomplete_max_visible", "5", "7"),
+            recorded("ui.quiet_startup", "false", "header"),
+            recorded("appearance.hide_thinking", "false", "true"),
+        ]
+    );
+    assert_eq!(app.preferences.ui.editor_padding_x, 1);
+}
+
+/// A refused write restores the value its key showed before the first
+/// change not yet saved, here and in the panel, and drops the key's queued
+/// write; the status says why.
+#[tokio::test]
+async fn a_refused_write_restores_the_value_and_says_why() {
+    for (refusal, status) in [
+        (PreferenceRefusal::Changed, CHANGED_ELSEWHERE.to_owned()),
+        (
+            PreferenceRefusal::Failed("disk full".into()),
+            "Could not save settings: disk full".to_owned(),
+        ),
+    ] {
+        let (mut app, host, release) = opened(true, vec![refusal]);
+        let (actions, _) = mpsc::channel(4);
+        open(&mut app, MainRow::Interface, &actions);
+        change(&mut app, Setting::EditorPadding, &actions);
+        change(&mut app, Setting::EditorPadding, &actions);
+        assert_eq!(app.preferences.ui.editor_padding_x, 2);
+        release.send(true).unwrap();
+        finish_writes(&mut app, &actions).await;
+        assert_eq!(host.writes(), [recorded("ui.editor_padding_x", "0", "1")]);
+        assert_eq!(options(&app)[0], "Editor padding: 0");
+        assert_eq!(app.preferences.ui.editor_padding_x, 0);
+        assert_eq!(app.status, status);
+        assert!(host.session.noted.lock().unwrap().is_empty());
+    }
+}
+
+/// Automatic compaction changes the footer's `(auto)` at once, and a saved
+/// change reads the chat's model state again.
+#[tokio::test]
+async fn automatic_compaction_changes_the_footer_at_once() {
+    let (mut app, _, _) = opened(false, Vec::new());
+    let state = model_state(&app);
+    chat_model_update(&mut app, &state, None);
+    assert!(app.effective_profile().unwrap().automatic_compaction);
+    let (actions, mut messages) = mpsc::channel(4);
+    open(&mut app, MainRow::Context, &actions);
+    press(&mut app, KeyCode::Char(' '), &actions);
+    assert!(!app.effective_profile().unwrap().automatic_compaction);
+    assert_eq!(
+        modal(&app).main_options()[MainRow::Context.index()],
+        "Context policy: compaction off"
+    );
+    finish_writes(&mut app, &actions).await;
+    let Ok(Action::ReadChatModels(session_id)) = messages.try_recv() else {
+        panic!("expected a chat model read");
+    };
+    assert_eq!(
+        Some(session_id),
+        app.session.as_ref().map(|session| session.id)
+    );
+}
+
+/// TUI mode asks the event loop for the other layout and says so, unless
+/// another overlay is open; a refused save switches back.
+#[tokio::test]
+async fn tui_mode_switches_unless_an_overlay_is_open() {
+    let (mut app, host, release) = opened(true, vec![PreferenceRefusal::Changed]);
+    let (actions, _) = mpsc::channel(4);
+    open(&mut app, MainRow::Interface, &actions);
+    app.rename_dialog = Some(crate::editor::Editor::new());
+    change(&mut app, Setting::TuiMode, &actions);
+    assert_eq!(app.status, OVERLAYS_OPEN);
+    assert_eq!(value(&app, Setting::TuiMode), "regular");
+    assert_eq!(app.preference_writes.take_layout(), None);
+    assert!(!app.preference_writes.saving());
+    app.rename_dialog = None;
+    change(&mut app, Setting::TuiMode, &actions);
+    assert_eq!(app.status, "TUI mode: fullscreen");
+    assert_eq!(value(&app, Setting::TuiMode), "fullscreen");
+    assert_eq!(app.preferences.ui.tui_mode, TuiMode::Fullscreen);
+    assert_eq!(
+        app.preference_writes.take_layout(),
+        Some(TerminalMode::Fullscreen)
+    );
+    assert_eq!(app.preference_writes.take_layout(), None);
+    release.send(true).unwrap();
+    finish_writes(&mut app, &actions).await;
+    assert_eq!(
+        host.writes(),
+        [recorded("ui.tui_mode", "fullscreen", "fullscreen")]
+    );
+    assert_eq!(app.status, CHANGED_ELSEWHERE);
+    assert_eq!(value(&app, Setting::TuiMode), "regular");
+    assert_eq!(
+        app.preference_writes.take_layout(),
+        Some(TerminalMode::Regular)
+    );
+}
+
+/// A click on a row changes it, as Enter does.
+#[tokio::test]
+async fn a_click_changes_a_row() {
+    let (mut app, host, _) = opened(false, Vec::new());
+    let (actions, _) = mpsc::channel(4);
+    open(&mut app, MainRow::Interface, &actions);
+    screen(&mut app, 100);
+    let settings = app.settings.as_mut().unwrap();
+    settings.body_origin = 10;
+    let &(row, _) = settings
+        .hit_rows
+        .iter()
+        .find(|(_, index)| *index == 1)
+        .unwrap();
+    let click = MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: 4,
+        row: 10 + row as u16,
+        modifiers: KeyModifiers::NONE,
+    };
+    assert!(app.mouse(click, &actions));
+    assert_eq!(options(&app)[1], "Autocomplete rows: 7");
+    finish_writes(&mut app, &actions).await;
+    assert_eq!(
+        host.writes(),
+        [recorded("ui.autocomplete_max_visible", "5", "7")]
+    );
+}
+
+/// A model ID is one quoted key, whatever it holds.
+#[test]
+fn a_model_id_is_one_quoted_key() {
+    assert_eq!(
+        Target::Level("org/qwen.3 \"a\\b\"\n".into()).path(),
+        "thinking.models.\"org/qwen.3 \\\"a\\\\b\\\"\\u000A\""
+    );
+    assert_eq!(Target::Setting(Setting::TuiMode).path(), "ui.tui_mode");
+}
+
+/// Opens the thinking level per model pages over the fixture's models,
+/// with the saved default `global`.
+fn levels_open(global: Option<PiThinkingLevel>) -> (App, Arc<Host>) {
+    let mut preferences = Saved::default();
+    preferences.thinking.default = global;
+    let (mut app, host, _) = with_host(preferences, false, Vec::new());
+    let mut state = model_state(&app);
+    state.thinking_default = Some("low".into());
+    chat_model_update(&mut app, &state, None);
+    let (actions, _) = mpsc::channel(4);
+    app.command("/settings", &actions);
+    open(&mut app, MainRow::ModelThinking, &actions);
+    (app, host)
+}
+
+/// The first page lists `<id> [<provider>]` with each model's level, the
+/// chat's model first and then by provider; a model's page lists its levels
+/// with Quip's descriptions, and choosing one saves it, applies it to the
+/// chat when it is the chat's model, and shows the first page again.
+#[tokio::test]
+async fn the_level_pages_save_a_level_per_model_and_return() {
+    let (mut app, host) = levels_open(None);
+    let (actions, mut messages) = mpsc::channel(8);
+    app.status = "before".into();
+    let text = screen(&mut app, 100);
+    assert_eq!(text[1], " Thinking level per model");
+    assert_eq!(
+        options(&app),
+        [
+            "qwen-abliterated [local]: default",
+            "non-reasoning [external]: default",
+            "qwen-standard [local]: default",
+            "Back to settings",
+        ]
+    );
+
+    choose(&mut app, 0, &actions);
+    assert_eq!(
+        screen(&mut app, 100)[1],
+        " Thinking level for qwen-abliterated [local]"
+    );
+    assert_eq!(
+        options(&app),
+        [
+            "off: No reasoning",
+            "low: Light reasoning",
+            "high: Deep reasoning",
+            "xhigh: Extra-high reasoning",
+        ]
+    );
+    choose(&mut app, 2, &actions);
+    assert_eq!(
+        sent_change(&mut messages),
+        ChatModelChange::Thinking(ReasoningLevel::High)
+    );
+    // Back on the first page, on the model, which shows its level.
+    assert!(matches!(modal(&app).mode, Mode::Models));
+    assert_eq!(modal(&app).selected, 0);
+    assert_eq!(options(&app)[0], "qwen-abliterated [local]: high");
+    finish_writes(&mut app, &actions).await;
+    assert_eq!(
+        host.writes(),
+        [(
+            "thinking.models.\"qwen-abliterated\"".to_owned(),
+            None,
+            Some("high".to_owned())
+        )]
+    );
+    assert_eq!(app.status, "before");
+    let state = model_state(&app);
+    chat_model_update(
+        &mut app,
+        &state,
+        Some(ChatModelChange::Thinking(ReasoningLevel::High)),
+    );
+    assert_eq!(app.status, "before");
+
+    // A model's page marks and selects its level and offers to clear it.
+    press(&mut app, KeyCode::Enter, &actions);
+    assert_eq!(modal(&app).selected, 2);
+    assert_eq!(options(&app)[2], "high (current): Deep reasoning");
+    assert_eq!(options(&app)[4], "Use the default (low)");
+    choose(&mut app, 4, &actions);
+    finish_writes(&mut app, &actions).await;
+    assert_eq!(
+        host.writes(),
+        [(
+            "thinking.models.\"qwen-abliterated\"".to_owned(),
+            Some("high".to_owned()),
+            None
+        )]
+    );
+    // Escape on the first page returns to the main page on its row.
+    press(&mut app, KeyCode::Esc, &actions);
+    assert!(matches!(modal(&app).mode, Mode::Main));
+    assert_eq!(modal(&app).selected, MainRow::ModelThinking.index());
+    assert_eq!(
+        modal(&app).main_options()[MainRow::ModelThinking.index()],
+        "Thinking per model: none"
+    );
+    assert!(modal(&app).original == modal(&app).draft);
+}
+
+/// A level for the chat's model sets the chat's level without a status,
+/// and clearing it gives the chat the saved default clamped to the model;
+/// a level for another model leaves the chat alone.
+#[tokio::test]
+async fn a_level_for_the_chats_model_applies_to_the_chat() {
+    let (mut app, _) = levels_open(Some(PiThinkingLevel::Medium));
+    let (actions, mut messages) = mpsc::channel(8);
+    app.status = "before".into();
+    choose(&mut app, 0, &actions);
+    choose(&mut app, 3, &actions);
+    assert_eq!(
+        sent_change(&mut messages),
+        ChatModelChange::Thinking(ReasoningLevel::Xhigh)
+    );
+    assert_eq!(app.status, "before");
+    let mut state = model_state(&app);
+    state.display.thinking = "xhigh".into();
+    state.preferences.revision = 5;
+    chat_model_update(
+        &mut app,
+        &state,
+        Some(ChatModelChange::Thinking(ReasoningLevel::Xhigh)),
+    );
+    assert_eq!(app.status, "before");
+    finish_writes(&mut app, &actions).await;
+    while messages.try_recv().is_ok() {}
+    // Clearing names the saved default, which this model lacks, and the
+    // chat takes the nearest level above it.
+    press(&mut app, KeyCode::Enter, &actions);
+    assert_eq!(options(&app)[4], "Use the default (medium)");
+    choose(&mut app, 4, &actions);
+    assert_eq!(
+        sent_change(&mut messages),
+        ChatModelChange::Thinking(ReasoningLevel::High)
+    );
+    let state = model_state(&app);
+    chat_model_update(
+        &mut app,
+        &state,
+        Some(ChatModelChange::Thinking(ReasoningLevel::High)),
+    );
+    finish_writes(&mut app, &actions).await;
+    while messages.try_recv().is_ok() {}
+    // A model without reasoning offers `off` alone, and the chat keeps its
+    // level.
+    choose(&mut app, 1, &actions);
+    assert_eq!(
+        screen(&mut app, 100)[1],
+        " Thinking level for non-reasoning [external]"
+    );
+    assert_eq!(options(&app), ["off: No reasoning"]);
+    press(&mut app, KeyCode::Enter, &actions);
+    finish_writes(&mut app, &actions).await;
+    assert!(
+        !std::iter::from_fn(|| messages.try_recv().ok())
+            .any(|action| matches!(action, Action::SetChatModels(_)))
+    );
+    assert_eq!(modal(&app).shown.levels.len(), 1);
+}
+
+/// A refused level for the chat's model returns the chat to the level it
+/// had, quietly, once the chat change the level made has its receipt; a
+/// level another client set since stays.
+#[tokio::test]
+async fn a_refused_level_returns_the_chat_to_its_level() {
+    let refusals = vec![PreferenceRefusal::Changed, PreferenceRefusal::Changed];
+    let (mut app, _, release) = with_host(Saved::default(), true, refusals);
+    let mut state = model_state(&app);
+    chat_model_update(&mut app, &state, None);
+    let (actions, mut messages) = mpsc::channel(8);
+    app.command("/settings", &actions);
+    open(&mut app, MainRow::ModelThinking, &actions);
+    let choose_xhigh = |app: &mut App| {
+        choose(app, 0, &actions);
+        choose(app, 3, &actions);
+    };
+    choose_xhigh(&mut app);
+    assert_eq!(
+        sent_change(&mut messages),
+        ChatModelChange::Thinking(ReasoningLevel::Xhigh)
+    );
+
+    // The refusal comes before the chat change's receipt, which the
+    // chat's level waits for.
+    release.send(true).unwrap();
+    for _ in 0..200 {
+        app.poll_settings(&actions);
+        if app.preference_writes.queue.running.is_none() {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(app.status, CHANGED_ELSEWHERE);
+    assert!(modal(&app).shown.levels.is_empty());
+    assert!(messages.try_recv().is_err());
+    assert!(app.preference_writes.saving());
+    state.display.thinking = "xhigh".into();
+    chat_model_update(
+        &mut app,
+        &state,
+        Some(ChatModelChange::Thinking(ReasoningLevel::Xhigh)),
+    );
+    assert!(app.poll_settings(&actions));
+    assert_eq!(
+        sent_change(&mut messages),
+        ChatModelChange::Thinking(ReasoningLevel::High)
+    );
+    assert!(!app.preference_writes.saving());
+    state.display.thinking = "high".into();
+    chat_model_update(
+        &mut app,
+        &state,
+        Some(ChatModelChange::Thinking(ReasoningLevel::High)),
+    );
+    assert_eq!(app.status, CHANGED_ELSEWHERE);
+
+    // The receipt comes first, and another client then sets the chat's
+    // level: the refusal leaves that level.
+    choose_xhigh(&mut app);
+    assert_eq!(
+        sent_change(&mut messages),
+        ChatModelChange::Thinking(ReasoningLevel::Xhigh)
+    );
+    state.display.thinking = "xhigh".into();
+    chat_model_update(
+        &mut app,
+        &state,
+        Some(ChatModelChange::Thinking(ReasoningLevel::Xhigh)),
+    );
+    state.display.thinking = "low".into();
+    chat_model_update(&mut app, &state, None);
+    finish_writes(&mut app, &actions).await;
+    assert_eq!(app.status, CHANGED_ELSEWHERE);
+    assert!(messages.try_recv().is_err());
+}
+
+/// Without the chat's models, the first page says how to get one, and Esc
+/// on a model's page returns to the first page.
+#[tokio::test]
+async fn the_models_page_without_models_says_how_to_get_one() {
+    let (mut app, _, _) = with_host(Saved::default(), false, Vec::new());
+    let (actions, _) = mpsc::channel(4);
+    app.command("/settings", &actions);
+    open(&mut app, MainRow::ModelThinking, &actions);
+    let page = modal(&app).list_page().unwrap();
+    assert_eq!(
+        page.context,
+        [
+            "No models available.",
+            "Start the daemon or run quip setup to configure a model.",
+        ]
+    );
+    assert_eq!(page.options, ["Back to settings"]);
+    press(&mut app, KeyCode::Enter, &actions);
+    assert!(matches!(modal(&app).mode, Mode::Main));
+
+    let (mut app, _) = levels_open(None);
+    choose(&mut app, 2, &actions);
+    assert!(matches!(modal(&app).mode, Mode::ModelLevel(2)));
+    press(&mut app, KeyCode::Esc, &actions);
+    assert!(matches!(modal(&app).mode, Mode::Models));
+    assert_eq!(modal(&app).selected, 2);
+}
+
+/// Ctrl+T saves only whether thinking is hidden, over whatever is saved,
+/// one write at a time and the newest choice last: a newer choice replaces
+/// the queued one.
+#[tokio::test]
+async fn ctrl_t_saves_only_whether_thinking_is_hidden_and_the_latest_choice_last() {
+    let (mut app, host, release) = with_host(Saved::default(), true, Vec::new());
+    let (actions, _) = mpsc::channel(4);
+    for _ in 0..3 {
+        toggle_thinking(&mut app, &actions);
+    }
+    assert!(!app.thinking);
+    tokio::task::yield_now().await;
+    assert_eq!(host.writes(), [hide_thinking(true)]);
+    release.send(true).unwrap();
+    finish_writes(&mut app, &actions).await;
+    assert_eq!(host.writes(), [hide_thinking(true)]);
+    assert!(!app.thinking);
+}
+
+/// A refused Ctrl+T write, such as without a settings file, which a
+/// preference write never creates, is silent and the choice still holds;
+/// later choices still save.
+#[tokio::test]
+async fn a_refused_ctrl_t_save_is_silent_and_the_choice_still_holds() {
+    let refusal = PreferenceRefusal::Failed("no settings file".into());
+    let (mut app, host, _) = with_host(Saved::default(), false, vec![refusal]);
+    let (actions, _) = mpsc::channel(4);
+    app.status = "before".into();
+    toggle_thinking(&mut app, &actions);
+    finish_writes(&mut app, &actions).await;
+    assert_eq!(host.writes(), [hide_thinking(true)]);
+    assert!(!app.thinking);
+    assert_eq!(app.status, "before");
+    toggle_thinking(&mut app, &actions);
+    finish_writes(&mut app, &actions).await;
+    assert_eq!(host.writes(), [hide_thinking(false)]);
+    assert!(app.thinking);
+}
+
+/// Ctrl+T and **Show thinking** write on one queue, so their writes land in
+/// the order they were made and the file ends with what the terminal shows.
+/// Reopened while both wait, the panel shows the newest.
+#[tokio::test]
+async fn ctrl_t_and_show_thinking_write_in_the_order_they_were_made() {
+    let (mut app, host, release) = opened(true, Vec::new());
+    let (actions, _) = mpsc::channel(4);
+    app.status = "before".into();
+    open(&mut app, MainRow::Appearance, &actions);
+    choose(&mut app, 0, &actions);
+    assert!(!app.thinking);
+    press(&mut app, KeyCode::Esc, &actions);
+    press(&mut app, KeyCode::Esc, &actions);
+    toggle_thinking(&mut app, &actions);
+    assert!(app.thinking);
+    tokio::task::yield_now().await;
+    assert_eq!(
+        host.writes(),
+        [recorded("appearance.hide_thinking", "false", "true")]
+    );
+    app.command("/settings", &actions);
+    assert_eq!(value(&app, Setting::HideThinking), "false");
+    press(&mut app, KeyCode::Esc, &actions);
+    app.status = "before".into();
+    release.send(true).unwrap();
+    finish_writes(&mut app, &actions).await;
+    assert_eq!(host.writes(), [hide_thinking(false)]);
+    assert!(app.thinking);
+    assert_eq!(app.status, "before");
+}
+
+/// A refused **Show thinking** write restores the choice Ctrl+T made after
+/// it, and Ctrl+T's queued write still saves.
+#[tokio::test]
+async fn a_refused_show_thinking_write_keeps_a_later_ctrl_t_choice() {
+    let (mut app, host, release) = opened(true, vec![PreferenceRefusal::Changed]);
+    let (actions, _) = mpsc::channel(4);
+    open(&mut app, MainRow::Appearance, &actions);
+    choose(&mut app, 0, &actions);
+    press(&mut app, KeyCode::Esc, &actions);
+    press(&mut app, KeyCode::Esc, &actions);
+    toggle_thinking(&mut app, &actions);
+    toggle_thinking(&mut app, &actions);
+    assert!(!app.thinking);
+    release.send(true).unwrap();
+    finish_writes(&mut app, &actions).await;
+    assert_eq!(
+        host.writes(),
+        [
+            recorded("appearance.hide_thinking", "false", "true"),
+            hide_thinking(true),
+        ]
+    );
+    assert!(!app.thinking);
+    assert_eq!(app.status, CHANGED_ELSEWHERE);
+}
+
+/// The transcript preset changes the collapse switches in the draft and
+/// whether thinking shows at once, as Show thinking does: the draft's save
+/// carries the switches, and whether thinking shows never counts as a
+/// change of the draft.
+#[tokio::test]
+async fn the_preset_saves_thinking_at_once_and_the_switches_with_the_draft() {
+    let (mut app, host, _) = opened(false, Vec::new());
+    let (actions, _) = mpsc::channel(4);
+    open(&mut app, MainRow::Appearance, &actions);
+    assert_eq!(options(&app)[2], "Transcript: custom");
+    // From custom to compact, which keeps the switches and hides thinking.
+    choose(&mut app, 2, &actions);
+    assert_eq!(options(&app)[2], "Transcript: compact");
+    assert_eq!(options(&app)[0], "[ ]  Show thinking");
+    assert!(!app.thinking);
+    finish_writes(&mut app, &actions).await;
+    assert_eq!(
+        host.writes(),
+        [recorded("appearance.hide_thinking", "false", "true")]
+    );
+    assert!(modal(&app).original == modal(&app).draft);
+    // From compact to full, which turns every switch off in the draft and
+    // shows thinking at once.
+    choose(&mut app, 2, &actions);
+    assert_eq!(options(&app)[2], "Transcript: full");
+    assert!(app.thinking);
+    assert_eq!(
+        modal(&app).draft.appearance.collapse,
+        quip_types::Collapse::none()
+    );
+    assert!(modal(&app).original != modal(&app).draft);
+    finish_writes(&mut app, &actions).await;
+    assert_eq!(
+        host.writes(),
+        [recorded("appearance.hide_thinking", "true", "false")]
+    );
+    // The save carries the switches with the thinking choice the terminal
+    // shows, which the host leaves out.
+    press(&mut app, KeyCode::Esc, &actions);
+    choose(&mut app, MainRow::Save.index(), &actions);
+    for _ in 0..200 {
+        if app.settings.is_none() {
+            break;
+        }
+        app.poll_settings(&actions);
+        tokio::task::yield_now().await;
+    }
+    assert!(app.settings.is_none());
+    let drafts = host.session.drafts.lock().unwrap();
+    let saved = drafts[0].as_ref().expect("a draft with changes");
+    assert!(!saved.appearance.hide_thinking);
+    assert_eq!(saved.appearance.collapse, quip_types::Collapse::none());
+    assert!(host.writes().is_empty());
+    assert!(app.thinking);
+}
+
+/// `/settings` is the only settings command, and its completion entry the
+/// only one.
+#[test]
+fn settings_is_the_only_settings_command() {
+    let settings: Vec<_> = super::super::super::completion::COMMANDS
+        .iter()
+        .filter(|(name, _)| name.contains("settings"))
+        .collect();
+    assert_eq!(settings, [&("settings", "Open settings menu")]);
+    let (mut app, _, _) = with_host(Saved::default(), false, Vec::new());
+    let (actions, _) = mpsc::channel(4);
+    app.command("/qwen-settings", &actions);
+    assert!(app.settings.is_none());
+}

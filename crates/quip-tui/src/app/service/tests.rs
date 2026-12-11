@@ -39,7 +39,7 @@ fn pi_service_commands_explain_local_replacements() {
         assert!(text.contains(expected), "{command}: {text}");
         assert!(!text.contains("unavailable in this build"), "{command}");
     }
-    app.command("/pi-settings", &tx);
+    app.command("/settings", &tx);
     assert_eq!(app.status, "Global settings are unavailable.");
 }
 
