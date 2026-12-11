@@ -446,12 +446,17 @@ recorded escape sequences.
 
 `scenarios::Plan::smoke()` and `Plan::full()` list the cases by fixture, and
 `scenarios::run(options)` measures a plan and writes its report. For each
-group, `Bench::start` copies the fixture's state into a private directory
-under `/tmp` and binds it with `daemon::adopt`. It then starts a
-`FakeBackend` and runs `quip daemon run` against it, in its own process
-group, with only `PATH`, `SHELL` and `HOME` in its environment. `Bench`
-spawns each terminal through `quip-perf __pty-exec`, which is
-`quip_test_support::pty_exec::run`.
+run of cases in a group (`Group::benches`), `Bench::start` copies the
+fixture's state into a private directory under `/tmp` and binds it with
+`daemon::adopt`. It then starts a `FakeBackend` and runs `quip daemon run`
+against it, in its own process group, with only `PATH`, `SHELL` and `HOME`
+in its environment. A case that runs turns ends its run, so the next case
+starts on a new copy with the tail marker in view. `Bench` spawns each
+terminal through `quip-perf __pty-exec`, which is
+`quip_test_support::pty_exec::run`; every run first times that trampoline
+on `/usr/bin/true` (`pty.exec_calibration`). Before each run of cases and
+each case, the measured binary must still hash as it did at the start, or
+the run stops (`check.quip_binary`).
 
 There are three kinds of case:
 
@@ -464,10 +469,13 @@ There are three kinds of case:
   keys need.
 - `idle` samples the daemon's and terminal's footprint and CPU once a second
   after 2 s with no output. `idle_after_activity` first runs three tool-call
-  turns and opens and closes the picker, `/tree` and `/session`.
+  turns and opens and closes the picker, `/tree` and `/session`. The
+  terminal's output during the window (`output_chunks`, `output_bytes`) is
+  the redraw measure until the client marks its frames, and must be none.
 
-Problems such as timeouts, unrestored terminals, failed exits and unfinished
-turns are counted in `check.<case>`. With `--keep-screens`, the screens of
+Problems such as timeouts, unrestored terminals, failed exits, unfinished
+turns and output in an idle window are counted in `check.<case>`. A wait
+that ends because the client exited reports its exit status. With `--keep-screens`, the screens of
 passing samples are saved as well as those of failures.
 
 `tests/quip_perf.rs` runs the `__pty-exec` self-test: `stty size` reads
