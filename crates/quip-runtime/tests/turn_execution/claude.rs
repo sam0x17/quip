@@ -1124,3 +1124,113 @@ async fn a_profile_on_disk_yields_to_a_claude_ai_login() {
     assert_eq!(runs("claude").len(), 2, "the answer is reused");
     daemon.stop().await;
 }
+
+/// A Claude chat's `/compact` checks the system prompt and tool schemas
+/// against its route's context, as its turns do, not against the daemon's
+/// own window: a custom prompt the 32K local context cannot hold with a
+/// summary still fits Claude's 200K, so the chat compacts on Claude.
+#[tokio::test]
+async fn a_claude_chat_compacts_with_a_prompt_the_local_context_cannot_hold() {
+    let (_listener, endpoint) = listener().await;
+    let claude = FakeAnthropic::start().await;
+    let fixture = Fixture::new();
+    let mut config = ExecutionConfig::qwen(
+        &endpoint,
+        "fixture-qwen",
+        std::env::current_exe().unwrap(),
+        32_768,
+        4096,
+    )
+    .unwrap();
+    config.providers.claude.enabled = quip_runtime::settings::ProviderEnabled::On;
+    // About 29,000 estimated tokens: more than the 32K window's 24,576-token
+    // trigger holds with room for a summary.
+    config.custom_system_prompt = "Follow this house rule. ".repeat(3_000);
+    let (daemon, mut client) = fixture.start_config(Some(config)).await;
+    let base = claude.base_url();
+    let session = fixture
+        .session_with_environment(
+            &mut client,
+            environment(
+                &home(&fixture, "home"),
+                &[
+                    ("ANTHROPIC_BASE_URL", &base),
+                    ("ANTHROPIC_AUTH_TOKEN", SNAPSHOT_TOKEN),
+                ],
+            ),
+        )
+        .await;
+    let initial = state(&mut client, session.id).await;
+    change(&mut client, &initial, ChatModelChange::Model(OPUS.into()))
+        .await
+        .unwrap();
+    // More history than the 12,500 recent tokens Claude's 200K context
+    // keeps, so there is something to summarize.
+    for answer in [
+        "older-answer-padding|".repeat(4_000),
+        "newest-turn-marker".into(),
+    ] {
+        claude.push(anthropic::text("claude-opus-5-5", &answer));
+        let run = turn(&mut client, &session, "next").await;
+        let run = finished_run(&mut client, run.id).await;
+        assert_eq!(run.state, RunState::Completed, "{:?}", run.reason);
+    }
+
+    claude.push(anthropic::text(
+        "claude-opus-5-5",
+        "Summary of the earlier turns.",
+    ));
+    let ServerResult::Session(current) = ask(
+        &mut client,
+        ClientAction::GetSession {
+            session_id: session.id,
+        },
+    )
+    .await
+    else {
+        panic!("expected the session");
+    };
+    let ServerResult::Branch(branch) = ask(
+        &mut client,
+        ClientAction::GetBranch {
+            branch_id: session.active_branch,
+        },
+    )
+    .await
+    else {
+        panic!("expected the active branch");
+    };
+    let compaction = CompactionRequest {
+        id: CommandId::new(),
+        session_id: session.id,
+        expected_revision: current.metadata_revision,
+        expected_context_revision: branch.context_revision,
+        summary_node_id: NodeId::new(),
+        instructions: None,
+    };
+    let action = |action: fn(CompactionRequest) -> CompactionAction| {
+        ClientAction::Compact(Box::new(action(compaction.clone())))
+    };
+    let started = ask(&mut client, action(CompactionAction::Start)).await;
+    assert!(
+        matches!(started, ServerResult::Compaction(CompactionStatus::Running)),
+        "{started:?}"
+    );
+    bounded(async {
+        loop {
+            match ask(&mut client, action(CompactionAction::Inspect)).await {
+                ServerResult::Compaction(CompactionStatus::Completed(_)) => break,
+                ServerResult::Compaction(CompactionStatus::Running) => {
+                    sleep(Duration::from_millis(5)).await;
+                }
+                other => panic!("unexpected compaction status: {other:?}"),
+            }
+        }
+    })
+    .await;
+    // The summary request went to Claude with the older answer.
+    let requests = claude.requests();
+    assert_eq!(requests.len(), 3);
+    assert!(requests[2].text().contains("older-answer-padding|"));
+    daemon.stop().await;
+}

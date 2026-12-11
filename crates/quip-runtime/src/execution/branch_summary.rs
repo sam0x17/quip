@@ -359,20 +359,9 @@ impl Supervisor {
                 _ = token.cancelled() => return Err(protocol(ErrorCode::Busy, "summary cancelled")),
                 result = load_source(&journal, &candidate, &options, policy) => result?,
             };
-            let source = match source {
-                SummarySource::Unchanged(result) => return Ok(result),
-                SummarySource::Compaction(loaded, notes) => {
-                    // The shortfall compares only the system prompt and tool
-                    // schemas; images belong to messages that compaction frees.
-                    let fixed = LocalEstimator::for_policy(policy)
-                        .fixed_costs(&loaded.projection.system);
-                    if let Some(reason) = policy.ceiling_shortfall(maximum, fixed) {
-                        return Err(protocol(ErrorCode::InvalidRequest, reason));
-                    }
-                    SummarySource::Compaction(loaded, notes)
-                }
-                source => source,
-            };
+            if let SummarySource::Unchanged(result) = source {
+                return Ok(result);
+            }
             let route = tokio::select! {
                 biased;
                 _ = token.cancelled() => return Err(summary_cancelled()),
@@ -386,6 +375,25 @@ impl Supervisor {
                 routed.replay_thinking = policy.replay_thinking;
                 routed
             });
+            if let SummarySource::Compaction(loaded, _) = &source {
+                // The shortfall compares only the system prompt and tool
+                // schemas; images belong to messages that compaction frees.
+                // As for a turn, a route with its own policy is checked with
+                // its estimator against its model's context choices, and a
+                // local chat against the executor's window.
+                let fixed = route
+                    .estimator
+                    .as_deref()
+                    .unwrap_or(LocalEstimator::for_policy(policy))
+                    .fixed_costs(&loaded.projection.system);
+                let shortfall = match route.policy {
+                    Some(_) => policy.choice_shortfall(&route.larger_policies, fixed),
+                    None => policy.ceiling_shortfall(maximum, fixed),
+                };
+                if let Some(reason) = shortfall {
+                    return Err(protocol(ErrorCode::InvalidRequest, reason));
+                }
+            }
             let (provider, estimator, permit, gate, revoked, _assignment) = (
                 route.provider,
                 route.estimator,
