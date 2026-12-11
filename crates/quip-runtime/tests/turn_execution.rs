@@ -30,6 +30,8 @@ mod builtin_skills;
 mod chat_models;
 #[path = "turn_execution/chat_setup.rs"]
 mod chat_setup;
+#[path = "turn_execution/child_permissions.rs"]
+mod child_permissions;
 #[path = "turn_execution/extensions.rs"]
 mod extensions;
 #[path = "turn_execution/goals.rs"]
@@ -40,12 +42,24 @@ mod imports;
 mod live;
 #[path = "turn_execution/mcp.rs"]
 mod mcp;
+#[path = "turn_execution/permission_goals.rs"]
+mod permission_goals;
+#[path = "turn_execution/permission_notes.rs"]
+mod permission_notes;
+#[path = "turn_execution/permissions_live.rs"]
+mod permissions_live;
+#[path = "turn_execution/quip_paths.rs"]
+mod quip_paths;
+#[path = "turn_execution/refusals.rs"]
+mod refusals;
 #[path = "turn_execution/resources.rs"]
 mod resources;
 #[path = "turn_execution/retry.rs"]
 mod retry;
 #[path = "turn_execution/settings.rs"]
 mod settings;
+#[path = "turn_execution/settings_reads.rs"]
+mod settings_reads;
 #[path = "turn_execution/tool_patch.rs"]
 mod tool_patch;
 #[path = "turn_execution/tool_summaries.rs"]

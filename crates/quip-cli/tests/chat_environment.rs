@@ -176,13 +176,18 @@ fn fake_model(listener: TcpListener) -> thread::JoinHandle<Vec<Value>> {
     })
 }
 
-async fn user_shell(paths: &RuntimePaths, session: SessionId, branch: BranchId) -> String {
+async fn user_shell(
+    paths: &RuntimePaths,
+    session: SessionId,
+    branch: BranchId,
+    command: &str,
+) -> String {
     let mut client = Client::connect(paths).await.unwrap();
     let request = UserShellRequest {
         id: CommandId::new(),
         session_id: session,
         branch_id: branch,
-        command: PRINT_ID.into(),
+        command: command.into(),
         exclude_from_context: true,
     };
     let scope = request.scope();
@@ -283,6 +288,50 @@ async fn the_bash_tool_and_user_shell_commands_see_the_chat_id() {
     assert!(output.contains(&expected), "bash tool output: {output}");
     assert!(!output.contains("captured-from-an-outer-chat"));
 
-    let shell = user_shell(&fixture.paths(), session, branch).await;
+    let shell = user_shell(&fixture.paths(), session, branch, PRINT_ID).await;
     assert_eq!(shell, expected);
+}
+
+/// T37: the user's own `!` commands run whatever the agent permissions
+/// allow, as Pi runs them: the user is the one acting. `quip settings
+/// permissions` turns the agent's shell off while the daemon runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn user_shell_commands_run_while_the_agent_has_no_shell() {
+    let fixture = Fixture::new();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!(
+        "http://{}/v1/chat/completions",
+        listener.local_addr().unwrap()
+    );
+    let _daemon = fixture.daemon(&endpoint);
+    let work = fixture.path("work");
+    let created = fixture.json(&["session", "new", "--cwd", work.to_str().unwrap()]);
+    let (session, branch) = session_ids(&created);
+    let permissions = |arguments: &[&str]| {
+        let output = fixture
+            .command()
+            .args(["settings", "permissions"])
+            .args(arguments)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    assert!(
+        permissions(&["no-shell"])
+            .starts_with("Agent permissions: no-shell. They apply at the next tool call."),
+    );
+    let status = user_shell(
+        &fixture.paths(),
+        session,
+        branch,
+        "git init -q && git status --short --branch",
+    )
+    .await;
+    assert!(status.starts_with("## No commits yet on "), "{status}");
+
+    assert!(permissions(&["read-only"]).starts_with("Agent permissions: read-only."));
+    assert_eq!(permissions(&[]), "Agent permissions: read-only\n");
+    let shell = user_shell(&fixture.paths(), session, branch, "printf ran").await;
+    assert_eq!(shell, "ran");
 }

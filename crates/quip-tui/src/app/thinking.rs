@@ -112,6 +112,7 @@ mod tests {
                 Ok(Applied {
                     message: "Appearance saved.".into(),
                     profile: None,
+                    retry: None,
                 })
             })
         }

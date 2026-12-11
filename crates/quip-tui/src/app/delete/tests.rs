@@ -390,6 +390,7 @@ fn a_deleted_chat_leaves_no_state_and_its_notice_survives_the_picker() {
     app.goal = Some(GoalCard {
         objective: "goal".into(),
         status: GoalStatusKind::Paused,
+        blocked_on: None,
     });
     app.input_queue = Some((session.active_branch, Vec::new()));
     app.editor.set_text("unsent words").unwrap();

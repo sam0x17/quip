@@ -54,7 +54,11 @@ impl JournalHandle {
 
 enum EffectUpdate {
     Start,
-    Settled(bool),
+    Settled {
+        is_error: bool,
+        /// A refusal recorded as decided before the call started.
+        not_started: bool,
+    },
     Unknown,
 }
 
@@ -77,7 +81,14 @@ impl Journal for JournalHandle {
                     Command::SettleTool { lease, id, outcome }
                     | Command::SettleToolAndAppend {
                         lease, id, outcome, ..
-                    } => (lease.run_id, *id, EffectUpdate::Settled(outcome.is_error)),
+                    } => (
+                        lease.run_id,
+                        *id,
+                        EffectUpdate::Settled {
+                            is_error: outcome.is_error,
+                            not_started: outcome.not_started(),
+                        },
+                    ),
                     Command::MarkToolUncertain { lease, id, .. } => {
                         (lease.run_id, *id, EffectUpdate::Unknown)
                     }
@@ -105,9 +116,16 @@ impl Journal for JournalHandle {
                                 ))
                             }
                         }
-                        EffectUpdate::Settled(is_error) => {
-                            store.settle_ephemeral_effect(run, id, is_error)
-                        }
+                        EffectUpdate::Settled {
+                            is_error,
+                            not_started,
+                        } => match store.settle_ephemeral_effect(run, id, is_error) {
+                            // A call refused before it started recorded no
+                            // intent. One refused as it ran has an intent,
+                            // which settles like any other.
+                            Err(StoreError::NotFound { .. }) if not_started => Ok(()),
+                            settled => settled,
+                        },
                         EffectUpdate::Unknown => store.mark_ephemeral_effect_unknown(run, id),
                     })
                     .await?;

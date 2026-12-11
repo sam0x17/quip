@@ -431,6 +431,7 @@ fn walk(
         truncated: false,
         text_offset: 0,
         thinking_offset: 0,
+        settings_keys: None,
     }));
     walk.check("01b-bash-running");
 

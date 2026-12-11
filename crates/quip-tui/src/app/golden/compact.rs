@@ -547,6 +547,7 @@ pub(super) fn run_count(app: &mut App) {
         truncated: false,
         text_offset: 0,
         thinking_offset: 0,
+        settings_keys: None,
     }));
 }
 
@@ -678,6 +679,7 @@ fn queued(reads: usize) -> App {
         truncated: false,
         text_offset: 0,
         thinking_offset: 0,
+        settings_keys: None,
     }));
     app
 }

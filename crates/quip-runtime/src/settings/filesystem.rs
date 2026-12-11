@@ -5,6 +5,7 @@ use std::{
     io::{self, Read, Seek, SeekFrom, Write},
     os::unix::fs::MetadataExt,
     path::{Component, Path, PathBuf},
+    time::SystemTime,
 };
 
 const LOCK_OWNER: &[u8] = b"strapon settings lock v1\n";
@@ -132,6 +133,11 @@ impl Directory {
 
     pub(crate) fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// When a file in the directory was last created, removed or renamed.
+    pub(crate) fn modified(&self) -> SettingsResult<SystemTime> {
+        Ok(self.file.metadata()?.modified()?)
     }
 
     fn check(&self) -> SettingsResult<()> {

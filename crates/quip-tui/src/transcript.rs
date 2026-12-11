@@ -457,6 +457,7 @@ enum NoticeContent {
     Text(String),
     Status(String),
     Error(String),
+    Warning(String),
     Panel(Panel),
     /// Whether the fullscreen keys apply.
     Hotkeys(bool),
@@ -1118,6 +1119,21 @@ impl Transcript {
         self.push_notice(NoticeContent::Error(safe_text(&message)));
     }
 
+    /// Pi's `showWarning`: a `Warning: ` line in the warning color.
+    pub(crate) fn add_warning(&mut self, message: String) {
+        self.push_notice(NoticeContent::Warning(safe_text(&message)));
+    }
+
+    /// Removes the warning lines [`Transcript::add_warning`] added for
+    /// `message`.
+    pub(crate) fn remove_warning(&mut self, message: &str) {
+        let message = safe_text(message);
+        self.notices.retain(
+            |notice| !matches!(&notice.content, NoticeContent::Warning(text) if *text == message),
+        );
+        self.cached_width = None;
+    }
+
     /// Panel lines are untrusted display text; each is sanitized and kept on one row.
     pub(crate) fn add_panel(&mut self, label: &str, title: &str, lines: &[String]) {
         self.push_notice(NoticeContent::Panel(Panel {
@@ -1158,6 +1174,10 @@ impl Transcript {
                 }
                 NoticeContent::Error(message) => {
                     rows.padded(message, width, rows.theme.error, Style::default(), true);
+                }
+                NoticeContent::Warning(message) => {
+                    let message = format!("Warning: {message}");
+                    rows.padded(&message, width, rows.theme.warning, Style::default(), true);
                 }
                 NoticeContent::Panel(panel) => {
                     let (card, text) = (rows.theme.custom, rows.theme.custom_text);

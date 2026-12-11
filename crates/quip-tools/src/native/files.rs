@@ -9,7 +9,7 @@ use std::{
     fs::{self, File, Metadata, OpenOptions},
     io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
     os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     time::{Duration, Instant},
 };
 
@@ -502,6 +502,40 @@ fn append_preserving_breaks(output: &mut String, addition: &str) {
         output.push('\n');
     }
     output.push_str(addition);
+}
+
+/// The file a `write` or `edit` of `path` changes, with every symlink
+/// followed (see [`real_path`]). An error is one the tool reports for the
+/// same path.
+pub fn write_target(context: &ToolContext, path: &str) -> Result<PathBuf, ToolError> {
+    Ok(real_path(&resolve_path(context, path)?))
+}
+
+/// The absolute `path` with every symlink followed, whether or not it
+/// exists: each leading part that exists is canonicalized, and a part that
+/// does not is kept as a write creates it, with a `..` after it returning to
+/// its parent. A part that does not resolve, such as a dangling symlink, is
+/// one a write through it fails on too.
+pub fn real_path(path: &Path) -> PathBuf {
+    if let Ok(real) = fs::canonicalize(path) {
+        return real;
+    }
+    let mut real = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                real.pop();
+            }
+            part => {
+                real.push(part);
+                if let Ok(resolved) = fs::canonicalize(&real) {
+                    real = resolved;
+                }
+            }
+        }
+    }
+    real
 }
 
 fn mutation_path(path: PathBuf) -> Result<PathBuf, ToolError> {

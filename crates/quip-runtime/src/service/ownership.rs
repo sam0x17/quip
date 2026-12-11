@@ -78,6 +78,19 @@ pub(super) struct OperationLock {
     file: File,
 }
 
+impl OperationLock {
+    /// Holds a flock already taken on `file`, such as the legacy qwen-pi
+    /// setup lock, and releases it the same way.
+    pub(super) fn held(file: File) -> Self {
+        Self { file }
+    }
+
+    #[cfg(test)]
+    pub(super) fn file(&self) -> &File {
+        &self.file
+    }
+}
+
 impl Drop for OperationLock {
     fn drop(&mut self) {
         // A concurrent fork can briefly retain the same open file description

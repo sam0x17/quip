@@ -7,7 +7,7 @@ pub(super) const LOGO_FRAMES: usize = rotating_logo::FRAME_COUNT;
 use super::{App, Screen};
 use crate::{
     agents,
-    goal::status_label,
+    goal::{card_status, status_label},
     palette::{editor_border, logo, role},
     transcript::{Live, safe_text, wrap_preview},
 };
@@ -289,7 +289,10 @@ impl App {
                 cursor: None,
             };
         }
-        if let Some((body, cursor)) = self.model_rows(width, height) {
+        if let Some((body, cursor)) = self
+            .model_rows(width, height)
+            .or_else(|| self.permission_rows(width, height))
+        {
             let border = role("border");
             let mut dock = vec![Line::raw(""), rule(width, border)];
             dock.extend(
@@ -350,14 +353,24 @@ impl App {
         let progress = self
             .compaction
             .as_ref()
-            .map(super::compaction::State::progress)
+            .map(|compaction| std::borrow::Cow::Borrowed(compaction.progress()))
             .or_else(|| {
-                working.then(
-                    || match self.preview.as_ref().map(|preview| preview.phase) {
-                        Some(TurnPhase::Compacting) => "Auto-compacting... (esc to cancel)",
-                        _ => "Working",
-                    },
-                )
+                working.then(|| match self.preview.as_ref() {
+                    Some(preview) if preview.phase == TurnPhase::Compacting => {
+                        "Auto-compacting... (esc to cancel)".into()
+                    }
+                    Some(preview) if preview.phase == TurnPhase::WaitingForSettings => format!(
+                        "Waiting for settings.toml ({}). quip doctor shows the problem.",
+                        preview.settings_keys.as_deref().unwrap_or("unreadable")
+                    )
+                    .into(),
+                    Some(preview) if preview.settings_keys.is_some() => format!(
+                        "Working. settings.toml ({}): wider permissions wait until it is fixed.",
+                        preview.settings_keys.as_deref().unwrap_or_default()
+                    )
+                    .into(),
+                    _ => "Working".into(),
+                })
             });
         if let Some(message) = progress {
             dock.push(clip_line(
@@ -537,6 +550,7 @@ impl App {
         self.screen == Screen::Chat
             && self.settings.is_none()
             && self.models.modal.is_none()
+            && self.permissions.selector.is_none()
             && self.tree.is_none()
             && self.rename_dialog.is_none()
             && self.import_prompt.is_none()
@@ -658,7 +672,7 @@ impl App {
             cwd.push_str(&format!(" • {}", session.name));
         }
         if let Some(goal) = &self.goal {
-            cwd.push_str(&format!(" • goal {}", status_label(goal.status)));
+            cwd.push_str(&format!(" • goal {}", card_status(goal)));
         }
         if let Some(agent) = &self.agent {
             cwd.push_str(&format!(" • agent {}", agents::state_label(agent.state)));

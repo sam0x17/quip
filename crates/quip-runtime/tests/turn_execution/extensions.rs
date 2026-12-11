@@ -408,12 +408,15 @@ async fn disabled_extension_is_refused_without_starting() {
     let (disabled, disabled_ready) = oneshot::channel();
     let provider = ProviderTask(Some(tokio::spawn(async move {
         // Disabled from the start: nothing is advertised, and a guessed call
-        // is refused by the executor.
+        // is refused before any process starts.
         let (mut stream, first) = request(&provider).await;
         assert!(!has_tool(&first));
         reply(&mut stream, &tool("guess", GREET, json!({"name": "Ada"}))).await;
         let (mut stream, second) = request(&provider).await;
-        assert!(model_saw(&second, "exceeds this agent's permissions"));
+        assert!(model_saw(
+            &second,
+            "Extension is disabled in global settings."
+        ));
         reply(&mut stream, &done()).await;
 
         // Disabled after the tool was advertised to a running turn.

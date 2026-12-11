@@ -249,7 +249,20 @@ fn open_root(path: &Path) -> Result<Directory, ProvisionError> {
     ))
 }
 
-struct OperationLock(File);
+/// A provisioning operation's flock, released when dropped. The Linux CUDA
+/// provisioner holds its own operation lock with it too.
+pub(crate) struct OperationLock(File);
+
+impl OperationLock {
+    pub(crate) fn held(file: File) -> Self {
+        Self(file)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn file(&self) -> &File {
+        &self.0
+    }
+}
 
 impl Drop for OperationLock {
     fn drop(&mut self) {

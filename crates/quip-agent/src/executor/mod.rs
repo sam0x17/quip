@@ -3,11 +3,15 @@
 
 mod browser;
 mod coordinated;
+mod hold;
 mod journal;
 mod mail;
 mod model;
+mod notice;
 mod output;
 mod preview;
+mod quip_paths;
+mod refusal;
 mod retry;
 mod skills;
 mod tools;
@@ -21,14 +25,19 @@ pub use coordinated::{
     CoordinatedCall, CoordinatedFuture, CoordinatedResult, CoordinatedTools, MAIL_READ_LIMIT,
     NOT_RUN, coordinated_tool_definitions,
 };
+pub use hold::{Ceiling, settings_unreadable};
 pub use journal::load_context;
 use model::{Compacted, has_partial, is_capacity};
 pub use model::{ImageSizes, context_costs};
+use notice::Notice;
+pub use notice::PERMISSIONS_NOTE;
 use preview::Progress;
 pub use preview::{
     MAX_PREVIEW_TOOLS, PREVIEW_ARGUMENT_BYTES, PREVIEW_TEXT_BYTES, PREVIEW_THINKING_BYTES,
     TurnObserver,
 };
+pub use quip_paths::{QUIP_PATHS_REFUSAL, QuipPaths};
+pub use refusal::{Cause, permission_refusal, permission_refusal_with};
 use retry::{Decision, ModelFailure, RequestRetry, decide};
 pub use retry::{RETRY_CANCELLED_REASON, RetryClock, RetryPolicy};
 pub use tools::{answer_permits, tool_effect};
@@ -224,8 +233,18 @@ pub struct Executor {
     pub extensions: Option<Arc<dyn ExternalTools>>,
     /// Durable upper bound assigned to this chat.
     pub permissions: Option<AgentPermissions>,
-    /// Current global ceiling, sampled again immediately before tool dispatch.
-    pub permission_ceiling: Option<Arc<dyn Fn() -> AgentPermissions + Send + Sync>>,
+    /// The chat works in a read-only research workspace, which bounds it
+    /// within `RESEARCH` and is named as the cause of what that refuses.
+    pub research_workspace: bool,
+    /// Current global ceiling, sampled again before each model request and
+    /// immediately before each tool dispatch. While it is held, the turn
+    /// waits without an inference slot until it is ready again.
+    pub permission_ceiling: Option<Arc<dyn Fn() -> Ceiling + Send + Sync>>,
+    /// Quip's settings and state directories and the programs it starts
+    /// for tools, which `write` and `edit` refuse to change while the
+    /// effective permissions are narrower than full access, except the
+    /// sub-agents' worktrees in the state. `None` refuses nothing.
+    pub quip_paths: Option<QuipPaths>,
     pub coordinated: Option<Arc<dyn CoordinatedTools>>,
     /// Sampled at each model failure, so a changed setting applies to the next
     /// one. `None` uses [`RetryPolicy::DISABLED`].
@@ -360,6 +379,7 @@ impl Executor {
         let mut initialized_permissions = None;
         let mut skills_refreshed = false;
         let mut steering_checked = false;
+        let mut notice = Notice::default();
         // Set when unread mail continued the run at a final boundary, until
         // the response to that mail is appended.
         let mut continuing = false;
@@ -384,7 +404,19 @@ impl Executor {
                 Err(ExecutorError::Invariant(reason)) => return self.block(lease, reason).await,
                 Err(error) => return Err(error),
             };
-            let permissions = self.current_permissions();
+            self.begin_notice(&mut notice, &loaded).await?;
+            let permissions = match self.current_permissions() {
+                Ok(permissions) => permissions,
+                // Nothing is patched while the settings cannot be read.
+                Err(keys) => match self
+                    .hold(lease, keys, (&cancellation, Some(&stop), None), progress)
+                    .await?
+                {
+                    Some(outcome) => return Ok(outcome),
+                    None => continue,
+                },
+            };
+            progress.settings_unread(self.settings_unread().as_deref());
             if !skills_refreshed {
                 skills_refreshed = true;
                 match self
@@ -392,12 +424,17 @@ impl Executor {
                         lease,
                         &mut loaded.branch,
                         &loaded.projection,
+                        permissions,
                         &cancellation,
                     )
                     .await
                 {
-                    Ok(true) => continue,
-                    Ok(false) => {}
+                    Ok(skills::Refresh::Edited) => continue,
+                    Ok(skills::Refresh::Unchanged) => {}
+                    Ok(skills::Refresh::Retry) => {
+                        skills_refreshed = false;
+                        continue;
+                    }
                     Err(ExecutorError::Invariant(reason)) => {
                         return self.block(lease, reason).await;
                     }
@@ -478,7 +515,7 @@ impl Executor {
                             &mut loaded.branch,
                             (call_id.clone(), name, arguments),
                             prior_tools.pending.get(&call_id),
-                            cancellation.clone(),
+                            (cancellation.clone(), &stop),
                             answer_tools,
                             progress,
                         )
@@ -509,6 +546,7 @@ impl Executor {
                     .block(lease, "context contains unresolved projection issues")
                     .await;
             }
+            let external_seen = self.external_revisions();
             let external_patch = self
                 .external_tools_patch(&loaded.projection, &cancellation, permissions)
                 .await;
@@ -518,6 +556,11 @@ impl Executor {
                     .await;
             }
             if let Some(patch) = external_patch {
+                // Settings that broke during discovery may have hidden tools
+                // that are still allowed: the loop top waits for them.
+                if self.current_permissions().is_err() {
+                    continue;
+                }
                 self.append(lease, &loaded.branch, NodePayload::SystemPatch(patch))
                     .await?;
                 continue;
@@ -604,7 +647,22 @@ impl Executor {
                 }
                 permit = admission.acquire() => permit.map_err(|_| ExecutorError::Invariant("model admission closed".into()))?,
             };
-            let permit = (slot, inference_lease);
+            let mut permit = (slot, inference_lease);
+            // Settings that broke while the request waited send it back to
+            // the loop top, which waits without the permit.
+            let Ok(latest) = self.current_permissions() else {
+                drop(permit);
+                continue;
+            };
+            // Tools of a browser, MCP server or extension allowed, enabled or
+            // changed while the request waited are discovered at the loop
+            // top, never under a permit, so the request then queues again.
+            // Removing those of one switched off needs no discovery: every
+            // pass below does it under the permit.
+            if self.external_tools_changed(permissions, latest, &external_seen) {
+                drop(permit);
+                continue;
+            }
             if let Some(gate) = gate {
                 let dispatch = tokio::select! {
                     biased;
@@ -718,6 +776,42 @@ impl Executor {
                         return self.block(lease, error.to_string()).await;
                     }
                 };
+                // Every pass: after admission, after a compaction and after a
+                // capacity retry, so a change made while the request waited
+                // reaches it.
+                let prepared_permissions = match self
+                    .recheck_permissions(lease, &mut loaded, &mut initialized_permissions)
+                    .await?
+                {
+                    coordinated::Recheck::Ready(permissions) => permissions,
+                    coordinated::Recheck::Blocked(reason) => {
+                        drop(permit);
+                        return self.block(lease, reason).await;
+                    }
+                    // The request waits here, so the turn keeps its place.
+                    coordinated::Recheck::Held(keys) => {
+                        drop(permit);
+                        permit = match self
+                            .hold_and_readmit(
+                                lease,
+                                keys,
+                                &mut loaded,
+                                (gate, admission),
+                                (&cancellation, Some(&stop), revoked),
+                                progress,
+                            )
+                            .await?
+                        {
+                            Ok(permit) => permit,
+                            Err(outcome) => return Ok(outcome),
+                        };
+                        continue;
+                    }
+                };
+                // Where no tool call is pending, and before costs and the
+                // request are computed from the context.
+                self.tell(lease, &mut loaded, &mut notice, prepared_permissions)
+                    .await?;
                 let costs = context_costs(
                     &loaded.projection,
                     &self.blobs,
@@ -919,9 +1013,14 @@ impl Executor {
                         )
                         .await;
                 }
+                if !self.still_prepared(&loaded.projection, prepared_permissions) {
+                    // They changed while the request was prepared or counted.
+                    continue;
+                }
                 let mut request = request;
                 request.max_output_tokens =
                     Some(u32::try_from(policy.output_tokens).unwrap_or(u32::MAX));
+                notice.sent();
                 requests = requests.saturating_add(1);
                 let generation = self
                     .generate(provider, request, &stop, revoked, progress)

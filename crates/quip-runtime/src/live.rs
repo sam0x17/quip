@@ -172,6 +172,7 @@ mod tests {
             truncated: false,
             text_offset: 0,
             thinking_offset: 0,
+            settings_keys: None,
         }
     }
 

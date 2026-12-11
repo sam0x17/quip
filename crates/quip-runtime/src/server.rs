@@ -273,6 +273,7 @@ async fn serve_inner(
             supervisor.recover_goals().await?;
         }
         let agent_signal = supervisor.as_ref().map(Supervisor::agent_signal);
+        let tool_signal = supervisor.as_ref().map(Supervisor::tool_signal);
         let blobs = Arc::new(BlobStore::open(paths.state.join("blobs")).map_err(|error| RuntimeError::State(error.to_string()))?);
         let blob_admission = Arc::new(tokio::sync::Semaphore::new(4));
         let staging = crate::transfer::prepare_staging(&paths.state)?;
@@ -294,6 +295,8 @@ async fn serve_inner(
         let mut clients = JoinSet::new();
         let mut tool_reap = tokio::time::interval(Duration::from_secs(1));
         tool_reap.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut settings_watch = tokio::time::interval(Duration::from_millis(500));
+        settings_watch.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         tokio::pin!(shutdown);
         let loop_result = loop {
             lifecycle.advance(&journal, supervisor.as_ref()).await;
@@ -403,6 +406,18 @@ async fn serve_inner(
                 _ = tool_reap.tick(), if supervisor.as_ref().is_some_and(Supervisor::has_tool_sessions) => {
                     supervisor.as_mut().expect("enabled supervisor").reap_tool_sessions();
                 },
+                // A turn added a chat to a tool table: the guard above is
+                // evaluated again, so the tick runs while that chat has one.
+                () = async { tool_signal.as_ref().expect("enabled supervisor").notified().await },
+                    if tool_signal.is_some() => {},
+                // A scheduler held a turn back, or goal work waits for a
+                // permission: wake them once the settings read again or
+                // change.
+                _ = settings_watch.tick(), if supervisor.as_ref().is_some_and(Supervisor::watching_settings) => {
+                    if let Err(error) = supervisor.as_mut().expect("enabled supervisor").watch_settings().await {
+                        break Err(error);
+                    }
+                },
                 Some(_) = clients.join_next(), if !clients.is_empty() => {},
                 accepted = listener.accept(), if clients.len() < 64 => {
                     let (stream, _) = match accepted { Ok(accepted) => accepted, Err(error) => break Err(error.into()) };
@@ -413,6 +428,7 @@ async fn serve_inner(
                         display_profile: display_profile.clone(),
                         control: supervisor.as_ref().map(|_| control_sender.clone()),
                         previews: supervisor.as_ref().map(|supervisor| supervisor.previews.clone()),
+                        settings_hold: supervisor.as_ref().map(Supervisor::settings_hold),
                         mail_views: supervisor.as_ref().map(Supervisor::mail_views),
                         blobs: blobs.clone(),
                         blob_admission: blob_admission.clone(),
@@ -473,6 +489,7 @@ struct ConnectionServices {
     display_profile: Option<Arc<DisplayProfile>>,
     control: Option<mpsc::Sender<Control>>,
     previews: Option<LivePreviews>,
+    settings_hold: Option<goals::SettingsHold>,
     mail_views: Option<crate::execution::MailViews>,
     blobs: Arc<BlobStore>,
     blob_admission: Arc<tokio::sync::Semaphore>,
@@ -499,6 +516,7 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
         display_profile,
         control,
         previews: durable_previews,
+        settings_hold,
         mail_views,
         blobs: durable_blobs,
         blob_admission,
@@ -965,6 +983,13 @@ async fn connection(stream: UnixStream, services: ConnectionServices) -> Result<
                     }
                 }
             }
+        };
+        let result = match (result, &settings_hold) {
+            (Ok(ServerResult::Goal(Some(mut view))), Some(hold)) => {
+                goals::add_settings_reason(&mut view, hold);
+                Ok(ServerResult::Goal(Some(view)))
+            }
+            (result, _) => result,
         };
         let response = ServerResponse {
             version: if request.version == LIFECYCLE_PROTOCOL_VERSION {
